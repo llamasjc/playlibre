@@ -705,3 +705,15 @@ version 3 only ([LICENSE](LICENSE)).
 
 Games and scripts that creators make with Libroxel belong to them and
 are not covered by the AGPL.
+
+### Fonts and icons
+
+Libroxel's interface uses fonts and icons under their own open licences,
+included with the program:
+
+- [Chakra Petch](https://fonts.google.com/specimen/Chakra+Petch) for headings,
+  [Atkinson Hyperlegible](https://fonts.google.com/specimen/Atkinson+Hyperlegible)
+  for text and [IBM Plex Mono](https://github.com/IBM/plex) for code, all under
+  the SIL Open Font License 1.1 (see `crates/libroxel/assets/fonts/`).
+- [Phosphor](https://phosphoricons.com) icons, under the MIT License, through the
+  `egui-phosphor` crate.
