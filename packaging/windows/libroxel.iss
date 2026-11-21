@@ -1,8 +1,10 @@
 ; The Libroxel installer for Windows (Inno Setup 6). The release workflow
 ; builds it with:
 ;
-;   iscc /DVersion=<version> /DSource=<folder with libroxel.exe> /DOutput=<file name without .exe> packaging\windows\libroxel.iss
+;   iscc /DVersion=<version> /DNumericVersion=<a.b.c.d> /DSource=<folder with libroxel.exe> /DOutput=<file name without .exe> packaging\windows\libroxel.iss
 ;
+; It's the usual setup wizard, with the Libroxel icon on it and on
+; everything it makes.
 ; It installs for the current user only, so it needs no administrator:
 ; the app goes in %LOCALAPPDATA%\Programs\Libroxel, with a Start menu entry
 ; (and a desktop one if you tick it). It adds that folder to your PATH, so
@@ -15,6 +17,10 @@
 #endif
 #ifndef Source
   #define Source "..\..\target\x86_64-pc-windows-msvc\dist"
+#endif
+; Windows wants a plain a.b.c.d version in the installer's file details.
+#ifndef NumericVersion
+  #define NumericVersion "0.0.0.0"
 #endif
 #ifndef Output
   #define Output "libroxel-setup"
@@ -37,27 +43,36 @@ OutputBaseFilename={#Output}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\icons\libroxel.ico
+WizardImageFile=wizard-large.bmp
+WizardSmallImageFile=wizard-small.bmp
+AppSupportURL=https://libroxel.com
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductName=Libroxel
+CloseApplications=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-UninstallDisplayIcon={app}\libroxel.exe
+UninstallDisplayIcon={app}\libroxel.ico
 UninstallDisplayName=Libroxel
 
 [Tasks]
-Name: "desktopicon"; Description: "Put Libroxel on the desktop"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "Put Libroxel on the desktop"; GroupDescription: "Shortcuts:"; Flags: checkedonce
 
 [Files]
 Source: "{#Source}\libroxel.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\icons\libroxel.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Source}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\Libroxel"; Filename: "{app}\libroxel.exe"
-Name: "{autodesktop}\Libroxel"; Filename: "{app}\libroxel.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Libroxel"; Filename: "{app}\libroxel.exe"; IconFilename: "{app}\libroxel.ico"; Comment: "Make and play 3D games with friends"
+Name: "{autodesktop}\Libroxel"; Filename: "{app}\libroxel.exe"; IconFilename: "{app}\libroxel.ico"; Tasks: desktopicon
 
 [Registry]
 ; libroxel:// links open the app.
 Root: HKCU; Subkey: "Software\Classes\libroxel"; ValueType: string; ValueName: ""; ValueData: "URL:Libroxel"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\libroxel"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\libroxel\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\libroxel.ico"
 Root: HKCU; Subkey: "Software\Classes\libroxel\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\libroxel.exe"" ""%1"""
 
 [Run]
