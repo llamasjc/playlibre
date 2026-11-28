@@ -1775,3 +1775,18 @@ fn a_ui_scale_scales_the_content_size_of_a_list() {
     );
     assert_eq!(printed(&rt), vec!["200, 170", "100, 85"]);
 }
+
+#[test]
+fn enum_items_read_from_properties_work_as_table_keys() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local keys = { [Enum.Material.Neon] = "glow", [Enum.KeyCode.W] = "up" }
+        local p = Instance.new("Part")
+        p.Material = Enum.Material.Neon
+        print(keys[p.Material], rawequal(p.Material, Enum.Material.Neon), keys[Enum.KeyCode.W])
+    "#,
+    );
+    assert_eq!(printed(&rt), vec!["glow true up"]);
+}

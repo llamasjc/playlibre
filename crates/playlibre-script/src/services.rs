@@ -12,7 +12,7 @@ use playlibre_instance::{
 };
 
 use crate::bindings::{
-    LuaEnumItem, LuaInstance, LuaVector3, Signal, SignalKind, as_enum, as_instance, as_vector3, fire, host,
+    LuaInstance, LuaVector3, Signal, SignalKind, as_enum, as_instance, as_vector3, enum_item, fire, host,
     push_instance, require_class, take_errors,
 };
 use crate::names::{self, data_store, debris, methods, raycast, services, user_input};
@@ -88,7 +88,8 @@ impl UserData for UserInputService {
             Ok(host(lua).inputs_down.borrow().contains(&input))
         });
         methods.add_method(user_input::GET_LAST_INPUT_TYPE, |lua, _, ()| {
-            Ok(LuaEnumItem(EnumValue::UserInputType(host(lua).world.borrow().devices.last)))
+            let last = host(lua).world.borrow().devices.last;
+            enum_item(lua, EnumValue::UserInputType(last))
         });
         crate::lenient::add_service_members(methods, services::USER_INPUT_SERVICE);
     }
@@ -110,23 +111,23 @@ pub(crate) struct InputObject(pub UserInput, pub bool);
 
 impl UserData for InputObject {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get(user_input::KEY_CODE, |_, this| {
+        fields.add_field_method_get(user_input::KEY_CODE, |lua, this| {
             let key = match this.0 {
                 UserInput::Key(k) => k,
                 _ => KeyCode::Unknown,
             };
-            Ok(LuaEnumItem(EnumValue::KeyCode(key)))
+            enum_item(lua, EnumValue::KeyCode(key))
         });
-        fields.add_field_method_get(names::compat::USER_INPUT_STATE, |_, this| {
-            Ok(crate::compat::input_state(this.1))
+        fields.add_field_method_get(names::compat::USER_INPUT_STATE, |lua, this| {
+            crate::compat::input_state(lua, this.1)
         });
-        fields.add_field_method_get(user_input::USER_INPUT_TYPE, |_, this| {
+        fields.add_field_method_get(user_input::USER_INPUT_TYPE, |lua, this| {
             let kind = match this.0 {
                 UserInput::Key(_) => UserInputType::Keyboard,
                 UserInput::MouseButton1 => UserInputType::MouseButton1,
                 UserInput::MouseButton2 => UserInputType::MouseButton2,
             };
-            Ok(LuaEnumItem(EnumValue::UserInputType(kind)))
+            enum_item(lua, EnumValue::UserInputType(kind))
         });
         fields.add_field_method_get(user_input::POSITION, |lua, this| {
             let at = match this.0 {
@@ -797,8 +798,8 @@ impl UserData for RaycastParams {
                 .ok_or_else(|| runtime_err("FilterDescendantsInstances must be a list of Instances"))?;
             Ok(())
         });
-        fields.add_field_method_get(raycast::FILTER_TYPE, |_, this| {
-            Ok(LuaEnumItem(EnumValue::RaycastFilterType(this.filter_type)))
+        fields.add_field_method_get(raycast::FILTER_TYPE, |lua, this| {
+            enum_item(lua, EnumValue::RaycastFilterType(this.filter_type))
         });
         fields.add_field_method_set(raycast::FILTER_TYPE, |_, this, value: Value| {
             match as_enum(EnumKind::RaycastFilterType, &value) {
@@ -837,8 +838,8 @@ impl UserData for OverlapParams {
             this.filter = instance_list(list)?;
             Ok(())
         });
-        fields.add_field_method_get(raycast::FILTER_TYPE, |_, this| {
-            Ok(LuaEnumItem(EnumValue::RaycastFilterType(this.filter_type)))
+        fields.add_field_method_get(raycast::FILTER_TYPE, |lua, this| {
+            enum_item(lua, EnumValue::RaycastFilterType(this.filter_type))
         });
         fields.add_field_method_set(raycast::FILTER_TYPE, |_, this, value: Value| {
             match as_enum(EnumKind::RaycastFilterType, &value) {
@@ -952,7 +953,9 @@ impl UserData for RaycastResult {
         fields.add_field_method_get(raycast::POSITION, |_, this| Ok(LuaVector3(this.hit.position)));
         fields.add_field_method_get(raycast::NORMAL, |_, this| Ok(LuaVector3(this.hit.normal)));
         fields.add_field_method_get(raycast::DISTANCE, |_, this| Ok(this.hit.distance));
-        fields.add_field_method_get(raycast::MATERIAL, |_, this| Ok(this.material.map(LuaEnumItem)));
+        fields.add_field_method_get(raycast::MATERIAL, |lua, this| {
+            this.material.map(|m| enum_item(lua, m)).transpose()
+        });
         fields.add_meta_field(MetaMethod::Type, raycast::RESULT_TYPE_NAME);
     }
 }

@@ -280,7 +280,7 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
                 let item =
                     EnumKind::ALL.iter().find(|k| k.kind_name() == kind).and_then(|k| k.from_file_name(name));
                 return Ok(match item {
-                    Some(item) => Value::UserData(lua.create_userdata(LuaEnumItem(item))?),
+                    Some(item) => crate::bindings::enum_item(lua, item)?,
                     None => Value::Nil,
                 });
             }

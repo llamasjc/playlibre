@@ -5,7 +5,7 @@ use mlua::{Lua, MetaMethod, Table, UserData, UserDataFields, UserDataMethods, Va
 use playlibre_instance::pathfind::{Agent, Waypoint, find_path};
 use playlibre_instance::{ClassKind, EnumValue, InstanceId, PathStatus, PathWaypointAction};
 
-use crate::bindings::{LuaEnumItem, LuaVector3, as_vector3, host};
+use crate::bindings::{LuaVector3, as_vector3, host};
 use crate::names::pathfinding as names;
 
 fn runtime_err(message: impl Into<String>) -> mlua::Error {
@@ -43,8 +43,8 @@ struct Path {
 
 impl UserData for Path {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get(names::STATUS, |_, this| {
-            Ok(LuaEnumItem(EnumValue::PathStatus(this.status)))
+        fields.add_field_method_get(names::STATUS, |lua, this| {
+            crate::bindings::enum_item(lua, EnumValue::PathStatus(this.status))
         });
         fields.add_meta_field(MetaMethod::Type, names::PATH_TYPE_NAME);
     }
@@ -97,9 +97,9 @@ struct PathWaypoint(Waypoint);
 impl UserData for PathWaypoint {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(names::POSITION, |_, this| Ok(LuaVector3(this.0.position)));
-        fields.add_field_method_get(names::ACTION, |_, this| {
+        fields.add_field_method_get(names::ACTION, |lua, this| {
             let action = if this.0.jump { PathWaypointAction::Jump } else { PathWaypointAction::Walk };
-            Ok(LuaEnumItem(EnumValue::PathWaypointAction(action)))
+            crate::bindings::enum_item(lua, EnumValue::PathWaypointAction(action))
         });
         fields.add_field_method_get(names::LABEL, |_, _| Ok(""));
         fields.add_meta_field(MetaMethod::Type, names::WAYPOINT_TYPE_NAME);

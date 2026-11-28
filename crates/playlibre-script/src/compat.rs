@@ -229,14 +229,14 @@ fn find_part_on_ray(lua: &Lua, ray: &Value, listed: Vec<InstanceId>, only: bool)
             out.push_back(crate::bindings::vector_value(hit.position));
             out.push_back(crate::bindings::vector_value(hit.normal));
             let material = material.unwrap_or(EnumValue::Material(playlibre_instance::Material::Plastic));
-            out.push_back(Value::UserData(lua.create_userdata(LuaEnumItem(material))?));
+            out.push_back(crate::bindings::enum_item(lua, material)?);
         }
         None => {
             out.push_back(Value::Nil);
             out.push_back(crate::bindings::vector_value(ray.origin + ray.direction));
             out.push_back(crate::bindings::vector_value(Vec3::ZERO));
             let air = EnumValue::Material(playlibre_instance::Material::Air);
-            out.push_back(Value::UserData(lua.create_userdata(LuaEnumItem(air))?));
+            out.push_back(crate::bindings::enum_item(lua, air)?);
         }
     }
     Ok(out)
@@ -548,8 +548,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 pub(crate) fn add_enum_items(lua: &Lua, table: &Table, kind: EnumKind) -> mlua::Result<()> {
     table.set(
         GET_ENUM_ITEMS,
-        lua.create_function(move |_, _: Value| {
-            Ok(kind.items().iter().map(|i| LuaEnumItem(*i)).collect::<Vec<_>>())
+        lua.create_function(move |lua, _: Value| {
+            kind.items().iter().map(|i| crate::bindings::enum_item(lua, *i)).collect::<mlua::Result<Vec<_>>>()
         })?,
     )
 }
@@ -567,8 +567,11 @@ pub(crate) fn tween_value(alpha: f32, style: &Value, direction: &Value) -> mlua:
 }
 
 /// The state an input object reports.
-pub(crate) fn input_state(began: bool) -> LuaEnumItem {
-    LuaEnumItem(EnumValue::UserInputState(if began { UserInputState::Begin } else { UserInputState::End }))
+pub(crate) fn input_state(lua: &Lua, began: bool) -> mlua::Result<Value> {
+    crate::bindings::enum_item(
+        lua,
+        EnumValue::UserInputState(if began { UserInputState::Begin } else { UserInputState::End }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,15 +1857,18 @@ pub(crate) fn press_touch_button(lua: &Lua, name: &str, pressed: bool) -> mlua::
     let input = lua.create_table()?;
     input.set(
         "UserInputType",
-        LuaEnumItem(EnumValue::UserInputType(playlibre_instance::UserInputType::Touch)),
+        crate::bindings::enum_item(lua, EnumValue::UserInputType(playlibre_instance::UserInputType::Touch))?,
     )?;
-    input.set("UserInputState", input_state(pressed))?;
-    input.set("KeyCode", LuaEnumItem(EnumValue::KeyCode(playlibre_instance::KeyCode::Unknown)))?;
+    input.set("UserInputState", input_state(lua, pressed)?)?;
+    input.set(
+        "KeyCode",
+        crate::bindings::enum_item(lua, EnumValue::KeyCode(playlibre_instance::KeyCode::Unknown))?,
+    )?;
     input.set("Position", crate::bindings::LuaVector3(playlibre_instance::Vec3::ZERO))?;
     input.set("Delta", crate::bindings::LuaVector3(playlibre_instance::Vec3::ZERO))?;
     let args = MultiValue::from_iter([
         Value::String(lua.create_string(name)?),
-        Value::UserData(lua.create_userdata(input_state(pressed))?),
+        input_state(lua, pressed)?,
         Value::Table(input),
     ]);
     crate::bindings::spawn(lua, f, args, CONTEXT_ACTION_SERVICE, None)?;
@@ -1940,9 +1946,7 @@ fn cancel_action(lua: &Lua, name: &str) -> mlua::Result<()> {
             let object = lua.create_userdata(crate::services::InputObject(input, false))?;
             let args = MultiValue::from_iter([
                 Value::String(lua.create_string(name)?),
-                Value::UserData(
-                    lua.create_userdata(LuaEnumItem(EnumValue::UserInputState(UserInputState::Cancel)))?,
-                ),
+                crate::bindings::enum_item(lua, EnumValue::UserInputState(UserInputState::Cancel))?,
                 Value::UserData(object),
             ]);
             crate::bindings::spawn(lua, entry.get::<Function>(1)?, args, CONTEXT_ACTION_SERVICE, None)?;
@@ -1972,7 +1976,7 @@ pub(crate) fn action_input(lua: &Lua, input: UserInput, began: bool, object: &Va
     for (_, _, name, f) in calls {
         let args = MultiValue::from_iter([
             Value::String(lua.create_string(&name)?),
-            Value::UserData(lua.create_userdata(input_state(began))?),
+            input_state(lua, began)?,
             object.clone(),
         ]);
         let returned = crate::bindings::spawn_returning(lua, f, args, CONTEXT_ACTION_SERVICE)?;

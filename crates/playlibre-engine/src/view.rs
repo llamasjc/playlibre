@@ -1310,6 +1310,10 @@ impl GraphicsQuality {
         self.level >= if self.phone { 8 } else { 6 }
     }
 
+    pub fn neon_bloom(&self) -> bool {
+        self.level >= if self.phone { 6 } else { 4 }
+    }
+
     /// How many point and spot lights are drawn (the nearest ones).
     pub fn lights(&self) -> usize {
         Self::LIGHTS[self.index()]
@@ -1424,12 +1428,30 @@ pub fn sky_at(clock: f32, brightness: f32) -> (Vec3, f32, Color, Color) {
 
 const SUN_STEP: f32 = 0.0087;
 
+fn sky_reflection(
+    images: &mut Assets<Image>,
+    sky: Color,
+    intensity: f32,
+) -> bevy::light::EnvironmentMapLight {
+    let top = sky.to_linear();
+    let mid = top.mix(&LinearRgba::WHITE, 0.45);
+    let ground = LinearRgba::rgb(0.18, 0.17, 0.16);
+    let gradient = bevy::light::EnvironmentMapLight::hemispherical_gradient(images, top, mid, ground);
+    let dark = bevy::light::EnvironmentMapLight::solid_color(images, Color::BLACK);
+    bevy::light::EnvironmentMapLight { diffuse_map: dark.diffuse_map, ..gradient }.with_intensity(intensity)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_lighting(
     engine: NonSend<EngineState>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
+    cameras: Query<Entity, With<CameraRig>>,
+    mut images: ResMut<Assets<Image>>,
+    mut commands: Commands,
+    mut reflected: Local<Option<(Color, f32, Vec<Entity>)>>,
 ) {
     let (clock, brightness, tint, exposure, fog, haze) = {
         let tree = engine.tree.borrow();
@@ -1533,6 +1555,17 @@ fn update_lighting(
     if (ambient.brightness - ambient_brightness).abs() > 0.5 {
         ambient.brightness = ambient_brightness;
     }
+    let shine = ambient_brightness * 1.5;
+    let rigs: Vec<Entity> = cameras.iter().collect();
+    let stale =
+        reflected.as_ref().is_none_or(|(c, i, e)| *c != sky || (*i - shine).abs() > 0.5 || *e != rigs);
+    if stale && !rigs.is_empty() {
+        let light = sky_reflection(&mut images, sky, shine);
+        for &rig in &rigs {
+            commands.entity(rig).insert(light.clone());
+        }
+        *reflected = Some((sky, shine, rigs));
+    }
 }
 
 /// An atmosphere's haze: its colour and how fast it thickens (per stud).
@@ -1545,6 +1578,8 @@ pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre
         .unwrap_or(playlibre_instance::Color3::new(0.78, 0.78, 0.78));
     (colour, density)
 }
+
+const NEON_GLOW: f32 = 2.5;
 
 pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
     let mut alpha = (1.0 - appearance.transparency).clamp(0.0, 1.0);
@@ -1563,7 +1598,9 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         Material::SmoothPlastic => material.perceptual_roughness = 0.35,
         Material::Neon => {
             material.unlit = true;
-            material.emissive = appearance.color.to_linear() * 2.0;
+            let glow = appearance.color.to_linear() * NEON_GLOW;
+            material.base_color = Color::LinearRgba(glow.with_alpha(alpha));
+            material.emissive = glow;
         }
         Material::Metal => {
             material.metallic = 0.65;
@@ -1652,7 +1689,11 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         }
     }
     let shine = appearance.reflectance.clamp(0.0, 1.0);
-    if shine > 0.0 {
+    if shine > 0.0 && !material.unlit {
+        let own = material.base_color.to_linear();
+        let mix = |c: f32| c + (1.0 - c) * shine;
+        material.base_color =
+            Color::LinearRgba(LinearRgba::new(mix(own.red), mix(own.green), mix(own.blue), own.alpha));
         material.metallic = material.metallic.max(shine);
         material.reflectance = material.reflectance.max(0.5 + 0.5 * shine);
         material.perceptual_roughness = material.perceptual_roughness.min(1.0 - 0.9 * shine);

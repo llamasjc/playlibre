@@ -828,6 +828,26 @@ impl UserData for LuaColor3 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LuaEnumItem(pub(crate) EnumValue);
 
+const ENUM_ITEMS: &str = "playlibre.enum_items";
+
+pub(crate) fn enum_item(lua: &Lua, item: EnumValue) -> mlua::Result<Value> {
+    let cache: Table = match lua.named_registry_value::<Value>(ENUM_ITEMS)? {
+        Value::Table(t) => t,
+        _ => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(ENUM_ITEMS, &t)?;
+            t
+        }
+    };
+    let key = item.kind() as i64 * 65_536 + item.index() as i64;
+    if let Value::UserData(ud) = cache.raw_get::<Value>(key)? {
+        return Ok(Value::UserData(ud));
+    }
+    let ud = lua.create_userdata(LuaEnumItem(item))?;
+    cache.raw_set(key, &ud)?;
+    Ok(Value::UserData(ud))
+}
+
 impl UserData for LuaEnumItem {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         use names::enum_item::*;
@@ -986,7 +1006,7 @@ pub(crate) fn property_to_lua(lua: &Lua, value: PropertyValue) -> mlua::Result<V
         PropertyValue::String(s) => Value::String(lua.create_string(&s)?),
         PropertyValue::Vec3(v) => vector_value(v),
         PropertyValue::Color3(c) => Value::UserData(lua.create_userdata(LuaColor3(c))?),
-        PropertyValue::Enum(e) => Value::UserData(lua.create_userdata(LuaEnumItem(e))?),
+        PropertyValue::Enum(e) => enum_item(lua, e)?,
         PropertyValue::Ref(Some(id)) => Value::UserData(push_instance(lua, id)?),
         PropertyValue::Ref(None) => Value::Nil,
         PropertyValue::Vec2(v) => Value::UserData(lua.create_userdata(LuaVector2(v))?),
@@ -1710,11 +1730,11 @@ impl UserData for LuaTweenInfo {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         use names::tween::*;
         fields.add_field_method_get(TIME, |_, this| Ok(this.time));
-        fields.add_field_method_get(EASING_STYLE, |_, this| {
-            Ok(LuaEnumItem(EnumValue::EasingStyle(this.style)))
+        fields.add_field_method_get(EASING_STYLE, |lua, this| {
+            enum_item(lua, EnumValue::EasingStyle(this.style))
         });
-        fields.add_field_method_get(EASING_DIRECTION, |_, this| {
-            Ok(LuaEnumItem(EnumValue::EasingDirection(this.direction)))
+        fields.add_field_method_get(EASING_DIRECTION, |lua, this| {
+            enum_item(lua, EnumValue::EasingDirection(this.direction))
         });
         fields.add_field_method_get(REPEAT_COUNT, |_, this| Ok(this.repeat_count));
         fields.add_field_method_get(REVERSES, |_, this| Ok(this.reverses));
@@ -2763,7 +2783,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
     for &kind in EnumKind::ALL {
         let items = lua.create_table()?;
         for &item in kind.items() {
-            items.set(names::enum_item_name(item), LuaEnumItem(item))?;
+            items.set(names::enum_item_name(item), enum_item(lua, item)?)?;
         }
         crate::compat::add_enum_items(lua, &items, kind)?;
         enum_lib.set(names::enum_name(kind), items)?;

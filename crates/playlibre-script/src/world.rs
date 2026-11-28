@@ -735,7 +735,11 @@ pub(crate) fn focused_text_box(lua: &Lua) -> Option<InstanceId> {
 pub(crate) fn set_devices(lua: &Lua, devices: crate::Devices) {
     let before = std::mem::replace(&mut host(lua).world.borrow_mut().devices, devices);
     if before.last != devices.last {
-        let item = crate::bindings::LuaEnumItem(playlibre_instance::EnumValue::UserInputType(devices.last));
+        let Ok(item) =
+            crate::bindings::enum_item(lua, playlibre_instance::EnumValue::UserInputType(devices.last))
+        else {
+            return;
+        };
         let result = crate::lenient::fire_service_event(
             lua,
             crate::names::services::USER_INPUT_SERVICE,
