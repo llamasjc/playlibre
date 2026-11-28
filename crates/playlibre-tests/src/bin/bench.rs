@@ -19,7 +19,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use playlibre_engine::{CharacterInput, PlaySession};
-use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3, place};
+use playlibre_instance::{
+    ClassKind, Color3, EnumValue, InstanceTree, Material, Property, PropertyValue, Vec3, place,
+};
 use playlibre_tests::{DT, baseplate, corpus_games, play, start};
 
 /// A workload: its name, a line about it, and the function that runs it
@@ -73,6 +75,21 @@ const WORKLOADS: &[Workload] = &[
         name: "heavy_join",
         about: "joining a hosted 20,000 part game over the network",
         run: heavy_join,
+    },
+    Workload {
+        name: "rich_join",
+        about: "joining a hosted 60,000 instance game with varied parts",
+        run: rich_join,
+    },
+    Workload {
+        name: "live_updates",
+        about: "a host sending 3,000 moving parts to 4 players for 300 steps",
+        run: live_updates,
+    },
+    Workload {
+        name: "big_world_steps",
+        about: "a host with a 60,000 instance world and 2 players, 20 parts moving, for 300 steps",
+        run: big_world_steps,
     },
     Workload { name: "corpus_play", about: "playing the whole golden corpus", run: corpus_play },
 ];
@@ -319,6 +336,67 @@ fn big_tree(models: usize, parts_each: usize) -> InstanceTree {
     tree
 }
 
+/// A map built the way real games are: models of parts with their own
+/// sizes, colours and materials, meshes, decals, lights, attributes, tags
+/// and scripts.
+fn rich_tree(models: usize) -> InstanceTree {
+    let mut tree = baseplate();
+    let ws = tree.workspace();
+    let materials =
+        [Material::Plastic, Material::SmoothPlastic, Material::Neon, Material::Wood, Material::Metal];
+    for m in 0..models {
+        let model = tree.create(ClassKind::Model, format!("House{m}")).unwrap();
+        tree.set_parent(model, Some(ws)).unwrap();
+        tree.set_attribute(model, "Owner", Some(PropertyValue::String(format!("player{}", m % 7)))).unwrap();
+        tree.add_tag(model, "House").unwrap();
+        let base = Vec3::new((m % 40) as f32 * 30.0 - 600.0, 0.0, (m / 40) as f32 * 30.0 - 600.0);
+        for p in 0..12 {
+            let part = tree.create(ClassKind::Part, format!("Wall{p}")).unwrap();
+            tree.set_parent(part, Some(model)).unwrap();
+            let f = (m * 12 + p) as f32;
+            tree.set(
+                part,
+                Property::Position,
+                PropertyValue::Vec3(base + Vec3::new(p as f32 * 1.3, 2.0, 0.5)),
+            )
+            .unwrap();
+            tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(4.0 + p as f32 * 0.25, 6.5, 0.8)))
+                .unwrap();
+            tree.set(
+                part,
+                Property::Orientation,
+                PropertyValue::Vec3(Vec3::new(0.0, (f * 7.0) % 360.0, 0.0)),
+            )
+            .unwrap();
+            let c = Color3::new((f * 0.013) % 1.0, (f * 0.029) % 1.0, (f * 0.041) % 1.0);
+            tree.set(part, Property::Color, PropertyValue::Color3(c)).unwrap();
+            let material = materials[(m + p) % materials.len()];
+            tree.set(part, Property::Material, PropertyValue::Enum(EnumValue::Material(material))).unwrap();
+            tree.set(part, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            if p % 3 == 0 {
+                tree.set(part, Property::Transparency, PropertyValue::Number(0.25)).unwrap();
+            }
+            if p % 4 == 3 {
+                let mesh = format!("rbxassetid://{}", 1_000_000 + m % 50);
+                tree.set(part, Property::MeshId, PropertyValue::String(mesh)).unwrap();
+            }
+            if p == 0 {
+                let decal = tree.create(ClassKind::Decal, "Sign").unwrap();
+                tree.set_parent(decal, Some(part)).unwrap();
+                let light = tree.create(ClassKind::PointLight, "Lamp").unwrap();
+                tree.set_parent(light, Some(part)).unwrap();
+            }
+        }
+        if m % 10 == 0 {
+            let script = tree.create(ClassKind::Script, "Door").unwrap();
+            let source = "local door = script.Parent\nwhile true do task.wait(1) end\n".repeat(4);
+            tree.set(script, Property::Source, PropertyValue::String(source)).unwrap();
+            tree.set_parent(script, Some(model)).unwrap();
+        }
+    }
+    tree
+}
+
 fn place_save_load() -> Duration {
     let tree = big_tree(2000, 20);
     let began = Instant::now();
@@ -330,7 +408,17 @@ fn place_save_load() -> Duration {
 }
 
 fn heavy_join() -> Duration {
-    let mut host = PlaySession::host(Rc::new(RefCell::new(big_tree(1000, 20))), 0, None, false).unwrap();
+    join_time(big_tree(1000, 20))
+}
+
+fn rich_join() -> Duration {
+    let tree = rich_tree(4000);
+    assert!(tree.len() > 60_000, "{}", tree.len());
+    join_time(tree)
+}
+
+fn join_time(tree: InstanceTree) -> Duration {
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
     let port = host.host_address().unwrap().port();
     host.step(DT, CharacterInput::default());
     let began = Instant::now();
@@ -345,6 +433,57 @@ fn heavy_join() -> Duration {
             break;
         }
         assert!(began.elapsed() < Duration::from_secs(120), "the join never finished");
+    }
+    began.elapsed()
+}
+
+fn big_world_steps() -> Duration {
+    moving_parts(rich_tree(4000), 20, 2)
+}
+
+fn live_updates() -> Duration {
+    moving_parts(rich_tree(250), 3000, 4)
+}
+
+/// Steps a host and its players while `count` parts move every step, and
+/// times those steps (the joins are not timed).
+fn moving_parts(tree: InstanceTree, count: usize, players: usize) -> Duration {
+    let shared = Rc::new(RefCell::new(tree));
+    let movers: Vec<_> = {
+        let t = shared.borrow();
+        t.descendants_of_class(t.workspace(), ClassKind::Part).into_iter().take(count).collect()
+    };
+    let mut host = PlaySession::host(shared.clone(), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guests: Vec<PlaySession> = (0..players)
+        .map(|i| {
+            let tree = Rc::new(RefCell::new(InstanceTree::new()));
+            PlaySession::join(tree, &format!("127.0.0.1:{port}"), &format!("Bench{i}")).unwrap()
+        })
+        .collect();
+    let began = Instant::now();
+    while guests.iter().any(|g| g.joining().is_some() || g.character().is_none()) {
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+            assert!(!guest.disconnected(), "a guest was disconnected");
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "the joins never finished");
+    }
+    let began = Instant::now();
+    for step in 0..300 {
+        {
+            let mut t = shared.borrow_mut();
+            for (i, part) in movers.iter().enumerate() {
+                let y = 2.0 + ((step + i) % 20) as f32 * 0.1;
+                let at = t.get_vec3(*part, Property::Position).unwrap();
+                t.set(*part, Property::Position, PropertyValue::Vec3(Vec3::new(at.x, y, at.z))).unwrap();
+            }
+        }
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+        }
     }
     began.elapsed()
 }

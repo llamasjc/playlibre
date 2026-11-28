@@ -15,6 +15,7 @@ playlibre-avatar.workspace = true
 playlibre-script.workspace = true
 bevy.workspace = true
 rapier3d.workspace = true
+serde = "1"
 # Compresses long network messages (pure Rust).
 flate2 = "1"
 data-encoding = "2"

@@ -186,7 +186,7 @@ fn a_cheat_that_joins_gets_no_server_code_or_storage_and_no_readable_local_code(
 fn people_editing_together_still_get_everything() {
     let tree = game();
     let mut replicator = Replicator::edits();
-    let dump = Json::Array(replicator.delta(&tree)).to_string();
+    let dump = Json::Array(replicator.delta_json(&tree)).to_string();
     for word in ["SECRET_SERVER_CODE", "VaultOfSecrets", "SECRET_COMMENT", "secretLocalName"] {
         assert!(dump.contains(word), "an editor didn't get {word}");
     }

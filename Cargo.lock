@@ -7125,6 +7125,7 @@ dependencies = [
  "playlibre-script",
  "rapier3d",
  "rbx_mesh",
+ "serde",
  "snow",
 ]
 

@@ -20,6 +20,7 @@ pub mod net;
 pub mod npc;
 pub mod physics;
 pub mod pictures;
+mod rep;
 mod rigid;
 pub mod seat;
 pub mod session;
