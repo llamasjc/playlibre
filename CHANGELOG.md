@@ -3,6 +3,19 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.27 (2026-11-28)
+
+- **Scripts:** a BillboardGui's `Adornee` and `SizeOffset` place it, an
+  attachment's `CFrame` and `WorldCFrame` can be set, and `game.CreatorId`
+  says who made the game. Script calls are faster.
+- **Games:** joining and world updates are faster, and big places draw
+  faster. The mouse is only locked in first person, while turning, or when
+  a script asks. Fixes for the bullet hell game's avatar copies, zoomed
+  cameras and fall height.
+- **App:** text boxes with labels over them can be typed in, and Profile
+  shows the version.
+- Players need 0.1.27 to join servers running 0.1.27.
+
 ## 0.1.26 (2026-11-28)
 
 - **Scripts:** the PlayerModule's controls (`GetControls`, `Enable`,
