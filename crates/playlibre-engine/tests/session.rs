@@ -1193,3 +1193,30 @@ fn a_copy_of_the_character_moves_in_one_piece_on_its_joints() {
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert!(log.iter().any(|l| l == "head 40 3"), "{log:?}");
 }
+
+#[test]
+fn a_scripts_joint_transform_shows_in_the_final_pose() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Raise").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local char = game:GetService("Players").LocalPlayer.Character or game:GetService("Players").LocalPlayer.CharacterAdded:Wait()
+        local shoulder = char:WaitForChild("Torso"):WaitForChild("Right Shoulder")
+        game:GetService("RunService").Stepped:Connect(function()
+            shoulder.Transform = CFrame.Angles(0, 0, math.rad(90))
+        end)
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    let character = session.character().unwrap();
+    for _ in 0..30 {
+        session.step(DT, CharacterInput::default());
+    }
+    let tree = session.runtime().tree().clone();
+    let tree = tree.borrow();
+    let arm = tree.find_first_child(character.model, "Right Arm").unwrap().unwrap();
+    let up = tree.get_vec3(arm, Property::Position).unwrap().y
+        - tree.get_vec3(character.root, Property::Position).unwrap().y;
+    assert!(up > 1.5, "the arm is at {up}");
+}

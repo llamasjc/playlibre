@@ -1152,6 +1152,10 @@ pub fn billboards(
             continue;
         };
         let Some(pos) = anchor_position(tree, part) else { continue };
+        let part = match tree.class(part) {
+            Ok(ClassKind::Attachment) => tree.parent(part).ok().flatten().unwrap_or(part),
+            _ => part,
+        };
         let world_offset = match tree.get_extra(board, "StudsOffsetWorldSpace") {
             Ok(Some(PropertyValue::Vec3(v))) => v,
             _ => Vec3::default(),
@@ -1222,6 +1226,9 @@ pub fn billboards(
 /// Where a billboard on `anchor` sits: a part's position, or the middle of
 /// a model's parts.
 fn anchor_position(tree: &InstanceTree, anchor: InstanceId) -> Option<Vec3> {
+    if let Some((pos, _)) = playlibre_engine::movers::attachment_world(tree, anchor) {
+        return Some(pos);
+    }
     if let Some(pos) = tree.get_vec3(anchor, Property::Position) {
         return Some(pos);
     }
@@ -1507,6 +1514,10 @@ mod tests {
         let a = tree.find_first_child(model, "A").unwrap().unwrap();
         set(&mut tree, model, Property::PrimaryPart, PropertyValue::Ref(Some(a)));
         assert_eq!(anchor_position(&tree, model).unwrap().x, 0.0);
+        let spot = gui(&mut tree, ClassKind::Attachment, a, "Spot");
+        set(&mut tree, spot, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 3.0, 0.0)));
+        let at = anchor_position(&tree, spot).unwrap();
+        assert_eq!((at.x, at.y, at.z), (0.0, 5.0, 0.0));
     }
 
     #[test]

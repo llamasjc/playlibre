@@ -138,6 +138,10 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
 /// a stand-in was made as, so scripts see that class.
 pub const STAND_IN: &str = "ClassName";
 
+/// The kept properties that hold a model's `WorldPivot`.
+pub const PIVOT_POSITION: &str = "WorldPivotPosition";
+pub const PIVOT_ORIENTATION: &str = "WorldPivotOrientation";
+
 /// The stand-in class characters climb.
 pub const TRUSS_PART: &str = "TrussPart";
 
@@ -1623,6 +1627,7 @@ mod tests {
 
 /// Older and less-used parts of the scripting API (see `compat.rs`).
 pub mod compat {
+    pub const WORLD_PIVOT: &str = "WorldPivot";
     pub const BRICK_COLOR: &str = "BrickColor";
     pub const RAY: &str = "Ray";
     pub const DATE_TIME: &str = "DateTime";

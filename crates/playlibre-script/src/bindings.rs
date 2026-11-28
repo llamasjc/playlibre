@@ -1244,7 +1244,7 @@ pub(crate) fn set_part_cframe(lua: &Lua, id: InstanceId, cf: CFrame) -> mlua::Re
     let host = host(lua);
     note_move(host, id);
     let mut tree = host.tree.borrow_mut();
-    if tree.class(id) == Ok(ClassKind::Camera) {
+    if tree.class(id) == Ok(ClassKind::Camera) && tree.parent(id).ok().flatten() == Some(tree.workspace()) {
         host.camera_set.set(true);
     }
     tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos)).map_err(tree_err)?;
@@ -1263,6 +1263,67 @@ pub(crate) fn model_pivot_part(lua: &Lua, model: InstanceId) -> mlua::Result<Opt
     let parts = tree.descendants_of_class(model, ClassKind::Part);
     let root = parts.iter().copied().find(|p| tree.name(*p) == Ok(names::character::ROOT_PART));
     Ok(root.or_else(|| parts.first().copied()))
+}
+
+/// A model's own pivot, once set or once its first part went in.
+pub(crate) fn stored_pivot(tree: &playlibre_instance::InstanceTree, model: InstanceId) -> Option<CFrame> {
+    let Ok(Some(PropertyValue::Vec3(pos))) = tree.get_extra(model, names::PIVOT_POSITION) else {
+        return None;
+    };
+    let turn = match tree.get_extra(model, names::PIVOT_ORIENTATION) {
+        Ok(Some(PropertyValue::Vec3(v))) => v,
+        _ => Vec3::ZERO,
+    };
+    Some(CFrame::new(pos, Rotation::from_orientation(turn)))
+}
+
+pub(crate) fn store_pivot(tree: &mut playlibre_instance::InstanceTree, model: InstanceId, cf: CFrame) {
+    let _ = tree.set_extra(model, names::PIVOT_POSITION, Some(PropertyValue::Vec3(cf.pos)));
+    let _ =
+        tree.set_extra(model, names::PIVOT_ORIENTATION, Some(PropertyValue::Vec3(cf.rot.to_orientation())));
+}
+
+/// Where a model pivots: its primary part, its own pivot, else its root or first part.
+pub(crate) fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<Option<CFrame>> {
+    let (primary, stored) = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        let primary = tree
+            .get_ref(model, Property::PrimaryPart)
+            .filter(|p| tree.is_descendant_of(*p, model).unwrap_or(false));
+        (primary, stored_pivot(&tree, model))
+    };
+    if let Some(part) = primary {
+        return part_cframe(lua, part).map(Some);
+    }
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    model_pivot_part(lua, model)?.map(|part| part_cframe(lua, part)).transpose()
+}
+
+/// A model's pivot starts where the first part put in it is.
+fn note_first_part(lua: &Lua, child: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
+    let Some(model) = parent else { return Ok(()) };
+    let fresh = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        tree.class(model) == Ok(ClassKind::Model)
+            && tree.class(child).is_ok_and(|c| c.is_physical())
+            && tree.parent(child).ok().flatten() != Some(model)
+            && stored_pivot(&tree, model).is_none()
+            && tree.get_ref(model, Property::PrimaryPart).is_none()
+            && !tree
+                .descendants(model)
+                .unwrap_or_default()
+                .iter()
+                .any(|d| tree.class(*d).is_ok_and(|c| c.is_physical()))
+    };
+    if fresh {
+        let cf = part_cframe(lua, child)?;
+        store_pivot(&mut host(lua).tree.borrow_mut(), model, cf);
+    }
+    Ok(())
 }
 
 impl UserData for LuaInstance {
@@ -1475,10 +1536,7 @@ impl UserData for LuaInstance {
                 return Ok(LuaCFrame(part_cframe(lua, this.0)? * pivot_offset(lua, this.0)?));
             }
             require_class(lua, this.0, ClassKind::Model, names::methods::GET_PIVOT)?;
-            match model_pivot_part(lua, this.0)? {
-                Some(part) => Ok(LuaCFrame(part_cframe(lua, part)?)),
-                None => Ok(LuaCFrame(CFrame::IDENTITY)),
-            }
+            Ok(LuaCFrame(model_pivot(lua, this.0)?.unwrap_or(CFrame::IDENTITY)))
         });
         methods.add_method(names::methods::PIVOT_TO, |lua, this, target: Value| {
             let target =
@@ -1487,9 +1545,11 @@ impl UserData for LuaInstance {
                 return set_part_cframe(lua, this.0, target * pivot_offset(lua, this.0)?.inverse());
             }
             require_class(lua, this.0, ClassKind::Model, names::methods::PIVOT_TO)?;
-            let Some(pivot) = model_pivot_part(lua, this.0)? else { return Ok(()) };
+            let pivot = model_pivot(lua, this.0)?;
+            store_pivot(&mut host(lua).tree.borrow_mut(), this.0, target);
+            let Some(pivot) = pivot else { return Ok(()) };
             // Move every part by the same rigid motion that takes the pivot to the target.
-            let delta = target * part_cframe(lua, pivot)?.inverse();
+            let delta = target * pivot.inverse();
             let parts = host(lua).tree.borrow().descendants_of_class(this.0, ClassKind::Part);
             for part in parts {
                 let cf = part_cframe(lua, part)?;
@@ -1635,6 +1695,7 @@ impl UserData for LuaInstance {
                     ),
                 };
                 stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), Value::Nil)?;
+                note_first_part(lua, id, parent)?;
                 return host(lua).tree.borrow_mut().set_parent(id, parent).map_err(tree_err);
             }
             let class = class_of(lua, id)?;
@@ -1664,7 +1725,17 @@ impl UserData for LuaInstance {
                     value.type_name()
                 ))
             })?;
+            let primary = match (&value, class) {
+                (PropertyValue::Ref(Some(part)), ClassKind::Model) if property == Property::PrimaryPart => {
+                    Some(*part)
+                }
+                _ => None,
+            };
             set_heard_now(lua, id, class, property, value)?;
+            if let Some(part) = primary.filter(|p| class_of(lua, *p).is_ok_and(|c| c.is_physical())) {
+                let cf = part_cframe(lua, part)?;
+                store_pivot(&mut host(lua).tree.borrow_mut(), id, cf);
+            }
             crate::world::after_set(lua, id, class, property)?;
             if property == Property::Disabled && is_script_class(class) {
                 script_toggled(lua, id);

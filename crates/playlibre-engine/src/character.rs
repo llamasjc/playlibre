@@ -257,6 +257,9 @@ pub struct Pose {
     /// What the animations playing on it say, and whether they move the
     /// legs too (if not, the legs walk as usual).
     pub anim: Option<(playlibre_instance::animation::Pose, bool)>,
+    /// Only keeps the body on the root: scripts' joint Transforms stay for
+    /// the frame's real pose.
+    pub settle: bool,
 }
 
 /// Adds a head and limbs to `model`, coloured `colors`. Returns the head
@@ -400,6 +403,7 @@ fn joint_place(
     part1: InstanceId,
     part0: CFrame,
     r: Rotation,
+    settle: bool,
 ) -> Option<CFrame> {
     let joint = tree.find_first_child(holder, name).ok().flatten()?;
     if tree.class(joint) != Ok(ClassKind::Motor6D)
@@ -422,7 +426,7 @@ fn joint_place(
         };
     // As on the reference platform, a script's Transform holds for the frame it was set in:
     // scripts that pose a joint set it every frame.
-    if script.is_some() {
+    if script.is_some() && !settle {
         let _ = tree.set_extra(joint, "TransformPosition", None);
         let _ = tree.set_extra(joint, "TransformOrientation", None);
     }
@@ -513,16 +517,17 @@ pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, lim
     // joint's C0 (or its angle) turns the limb on top of them. A joint a
     // script took out leaves its part where it is.
     let root_cf = CFrame::new(at, turn);
-    let torso = joint_place(tree, root, joints::ROOT, limbs.torso, root_cf, Rotation::IDENTITY);
+    let settle = pose.settle;
+    let torso = joint_place(tree, root, joints::ROOT, limbs.torso, root_cf, Rotation::IDENTITY, settle);
     let torso_cf = torso.or_else(|| part_cframe(tree, limbs.torso));
     let mut head_cf = None;
     if let Some(torso_cf) = torso_cf {
         let t = limbs.torso;
-        head_cf = joint_place(tree, t, joints::NECK, head, torso_cf, neck);
-        joint_place(tree, t, joints::LEFT_SHOULDER, limbs.left_arm, torso_cf, left_arm);
-        joint_place(tree, t, joints::RIGHT_SHOULDER, limbs.right_arm, torso_cf, right_arm);
-        joint_place(tree, t, joints::LEFT_HIP, limbs.left_leg, torso_cf, left_leg);
-        joint_place(tree, t, joints::RIGHT_HIP, limbs.right_leg, torso_cf, right_leg);
+        head_cf = joint_place(tree, t, joints::NECK, head, torso_cf, neck, settle);
+        joint_place(tree, t, joints::LEFT_SHOULDER, limbs.left_arm, torso_cf, left_arm, settle);
+        joint_place(tree, t, joints::RIGHT_SHOULDER, limbs.right_arm, torso_cf, right_arm, settle);
+        joint_place(tree, t, joints::LEFT_HIP, limbs.left_leg, torso_cf, left_leg, settle);
+        joint_place(tree, t, joints::RIGHT_HIP, limbs.right_leg, torso_cf, right_leg, settle);
     }
     if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
         place_eyes(tree, head_cf, limbs);
@@ -651,6 +656,7 @@ impl Character {
         set(tree, root, Property::Position, PropertyValue::Vec3(at));
         // The root is the collision box; the body drawn around it is the rig.
         set(tree, root, Property::Transparency, PropertyValue::Number(1.0));
+        set(tree, model, Property::PrimaryPart, PropertyValue::Ref(Some(root)));
         let (head, limbs) = build_rig(tree, model, colors);
         add_joints(tree, root, head, &limbs);
         // The sounds a character makes by itself.
@@ -755,7 +761,7 @@ impl Character {
     /// Keeps the body on the root, standing straight. Call after
     /// [`Physics::step`]; the session poses it properly later in the frame.
     pub fn follow(&self, tree: &mut InstanceTree) {
-        self.pose(tree, Pose::default());
+        self.pose(tree, Pose { settle: true, ..Pose::default() });
     }
 }
 

@@ -3447,13 +3447,27 @@ impl PlaySession {
         change_events += at.elapsed().as_secs_f64();
         crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         let mut physics = 0.0;
-        if let Some(index) = self.avatars.iter().position(|a| !a.remote) {
+        let own = self.avatars.iter().position(|a| !a.remote);
+        if let Some(index) = own {
             self.advance_hold(index, dt);
             let at = Instant::now();
             self.move_own_character(&mut joined, index, input, dt);
             physics = at.elapsed().as_secs_f64();
             self.refresh_hotbar(index);
         }
+        if own.is_none() || !joined.owning {
+            let at = Instant::now();
+            let mut t = tree.borrow_mut();
+            let others = self.replicated_loose(&mut joined, &t);
+            self.physics.set_assemblies(others, []);
+            self.push_local_parts(&joined, &t, None, dt);
+            self.physics.step(&mut t, dt);
+            physics += at.elapsed().as_secs_f64();
+        }
+        self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
+        self.runtime.set_angular_velocities(
+            self.physics.angular_velocities().iter().map(|(k, v)| (*k, *v)).collect(),
+        );
         // Explosions only flash here: the host does what they do.
         let at = Instant::now();
         let fresh: Vec<(InstanceId, Vec3, f32)> = {
@@ -3638,6 +3652,33 @@ impl PlaySession {
     /// On a joined computer: walks our own character here, straight away,
     /// and tells the host where it got to. Everything else stays where the
     /// host puts it.
+    /// The loose parts the host moves: here they only follow what it sends.
+    fn replicated_loose(&self, joined: &mut Joined, t: &InstanceTree) -> HashSet<InstanceId> {
+        let back = &joined.back;
+        joined.loose.update(t).iter().copied().filter(|p| back.contains_key(p)).collect()
+    }
+
+    /// Scripts' pushes on the parts this computer moves: its own character
+    /// and the loose parts its scripts made.
+    fn push_local_parts(&mut self, joined: &Joined, t: &InstanceTree, own: Option<InstanceId>, dt: f32) {
+        for (id, request) in self.runtime.take_velocity_requests() {
+            let ours = !joined.back.contains_key(&id)
+                || own.is_some_and(|m| t.is_descendant_of(id, m).unwrap_or(false));
+            if !ours || t.get_bool(id, Property::Anchored) != Some(false) {
+                continue;
+            }
+            match request {
+                playlibre_script::VelocityRequest::Set(v) => self.physics.set_velocity(id, v),
+                playlibre_script::VelocityRequest::Add(dv) => {
+                    let v = self.physics.velocity(id) + dv;
+                    self.physics.set_velocity(id, v);
+                }
+                playlibre_script::VelocityRequest::Spin(spin) => self.physics.set_angular_velocity(id, spin),
+            }
+        }
+        crate::movers::apply(t, &self.welds, &mut self.physics, dt);
+    }
+
     fn move_own_character(&mut self, joined: &mut Joined, index: usize, input: CharacterInput, dt: f32) {
         let tree = self.runtime.tree().clone();
         let Some(c) = self.avatars[index].character else {
@@ -3656,7 +3697,7 @@ impl PlaySession {
                     input.jump = true;
                     let _ = t.set(c.humanoid, Property::Jump, PropertyValue::Bool(false));
                 }
-                let mut others = joined.loose.update(&t).clone();
+                let mut others = self.replicated_loose(joined, &t);
                 others.remove(&c.root);
                 // Other players' characters are where the host last put
                 // them. Bumping into them here as well as on the host made
@@ -3674,6 +3715,7 @@ impl PlaySession {
                     .map(|part| (c.root, part))
                     .collect();
                 self.physics.set_assemblies(others, theirs);
+                self.push_local_parts(joined, &t, Some(c.model), dt);
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
                 self.physics.step(&mut t, dt);
