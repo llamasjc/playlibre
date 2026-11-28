@@ -133,9 +133,13 @@ fn limited_items_sell_out_resell_and_trade() {
     hat_maker(&path, &maker);
     let hat = share_hat(&hub, &maker);
     let id = hat.item_id.clone();
+    price(&hub, &maker, &id, 100).unwrap();
+    assert!(make_limited(&hub, &maker, &id, Some(2), None).unwrap_err().contains("only PlayLibre"));
+    price(&hub, &maker, &id, 0).unwrap();
+    playlibre_hub::add_owner(&open_db(Some(&path)).unwrap(), "maker").unwrap();
     assert!(make_limited(&hub, &maker, &id, Some(2), None).unwrap_err().contains("price"));
     price(&hub, &maker, &id, 100).unwrap();
-    assert!(make_limited(&hub, &ann, &id, Some(2), None).unwrap_err().contains("creator"));
+    assert!(make_limited(&hub, &ann, &id, Some(2), None).unwrap_err().contains("only PlayLibre"));
     assert!(make_limited(&hub, &maker, &id, Some(0), None).is_err());
     let l = make_limited(&hub, &maker, &id, Some(2), Some(7)).unwrap();
     assert_eq!((l.stock, l.sold, l.on_sale), (Some(2), 0, true));
@@ -198,4 +202,58 @@ fn limited_items_sell_out_resell_and_trade() {
     );
     assert!(trade(&hub, &cat, TradeAction::Accept, d.trade_id, &bob, vec![], vec![]).is_err());
     assert!(trade(&hub, &bob, TradeAction::Offer, 0, &bob, vec![one], vec![]).is_err());
+}
+
+#[test]
+fn the_credit_crown_is_the_only_limited() {
+    let path = hub_at("crown");
+    let running = playlibre_hub::start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let hub = HubClient::new(&running.url());
+    let limited: Vec<_> = hub.catalog("").unwrap().into_iter().filter(|i| i.limited.is_some()).collect();
+    assert_eq!(limited.len(), 1);
+    let crown = &limited[0];
+    assert_eq!(
+        (crown.item_id.as_str(), crown.name.as_str(), crown.price),
+        (playlibre_hub::CREDIT_CROWN, "Credit Crown", playlibre_hub::CREDIT_CROWN_PRICE)
+    );
+    let l = crown.limited.as_ref().unwrap();
+    assert_eq!((l.stock, l.sold, l.on_sale), (Some(playlibre_hub::CREDIT_CROWN_STOCK), 0, true));
+    let ann = [70u8; 32];
+    save_look(&hub, &ann, "ann", serde_json::json!({})).unwrap();
+    pay(&path, &ann, playlibre_hub::CREDIT_CROWN_PRICE, "p_crown");
+    let w = buy(&hub, &ann, playlibre_hub::CREDIT_CROWN, playlibre_hub::CREDIT_CROWN_PRICE).unwrap();
+    assert_eq!(w.balance, 0);
+    assert_eq!(serials(&hub, &ann), vec![1]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    save_look(&hub, &ann, "ann", serde_json::json!({ "item": crown.data })).unwrap();
+}
+
+#[test]
+fn the_tall_hat_is_for_the_first_accounts() {
+    let path = hub_at("founders");
+    {
+        let running = playlibre_hub::start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+        let hub = HubClient::new(&running.url());
+        let first = [60u8; 32];
+        save_look(&hub, &first, "first", serde_json::json!({ "hat": "Tall hat" })).unwrap();
+        let db = open_db(Some(&path)).unwrap();
+        db.execute("UPDATE accounts SET number = number + 100", []).unwrap();
+        let late = [61u8; 32];
+        assert!(
+            save_look(&hub, &late, "late", serde_json::json!({ "hat": "Tall hat" }))
+                .unwrap_err()
+                .contains("first 100")
+        );
+        save_look(&hub, &late, "late", serde_json::json!({ "hat": "Cap" })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(
+            save_look(&hub, &late, "late", serde_json::json!({ "hat": "Tall hat" }))
+                .unwrap_err()
+                .contains("first 100")
+        );
+    }
+    let db = open_db(Some(&path)).unwrap();
+    let look: String =
+        db.query_row("SELECT look FROM accounts WHERE name = 'first'", [], |r| r.get(0)).unwrap();
+    assert!(!look.contains("Tall hat"));
 }

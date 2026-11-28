@@ -9,6 +9,9 @@ use crate::social::now_ms;
 
 pub const CURRENCY: &str = "Credits";
 pub const MAX_PRICE: u32 = 100_000;
+pub const CREDIT_CROWN: &str = "shop-credit-crown";
+pub const CREDIT_CROWN_PRICE: u32 = 10_000;
+pub const CREDIT_CROWN_STOCK: u32 = 25;
 const MONTH_SECS: i64 = 30 * 24 * 60 * 60;
 const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
