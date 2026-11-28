@@ -1748,3 +1748,30 @@ fn scripts_lock_the_mouse() {
     run(&rt, r#"game:GetService("UserInputService").MouseBehavior = Enum.MouseBehavior.Default"#);
     assert_eq!(rt.mouse_behavior().lock, MouseLock::Free);
 }
+
+#[test]
+fn a_ui_scale_scales_the_content_size_of_a_list() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui")
+        local frame = Instance.new("Frame")
+        frame.Parent = gui
+        local list = Instance.new("UIListLayout")
+        list.Padding = UDim.new(0, 10)
+        list.Parent = frame
+        for i = 1, 3 do
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.fromOffset(200, 50)
+            b.Parent = frame
+        end
+        print(list.AbsoluteContentSize)
+        local scale = Instance.new("UIScale")
+        scale.Scale = 0.5
+        scale.Parent = gui
+        print(list.AbsoluteContentSize)
+    "#,
+    );
+    assert_eq!(printed(&rt), vec!["200, 170", "100, 85"]);
+}

@@ -367,6 +367,7 @@ pub(crate) struct Host {
     /// Keys and mouse buttons held down right now.
     pub(crate) inputs_down: RefCell<std::collections::HashSet<crate::UserInput>>,
     pub(crate) watched: Cell<(Option<InstanceId>, bool)>,
+    pub(crate) camera_set: Cell<bool>,
     /// Saved data: store name, then key, then value.
     pub(crate) data: RefCell<crate::services::DataStores>,
     pub(crate) data_changed: Cell<bool>,
@@ -1215,6 +1216,9 @@ pub(crate) fn set_part_cframe(lua: &Lua, id: InstanceId, cf: CFrame) -> mlua::Re
     let host = host(lua);
     note_move(&host, id);
     let mut tree = host.tree.borrow_mut();
+    if tree.class(id) == Ok(ClassKind::Camera) {
+        host.camera_set.set(true);
+    }
     tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos)).map_err(tree_err)?;
     tree.set(id, Property::Orientation, PropertyValue::Vec3(cf.rot.to_orientation())).map_err(tree_err)
 }
@@ -2494,6 +2498,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         next_tween: Cell::new(1),
         inputs_down: RefCell::new(Default::default()),
         watched: Cell::new((None, false)),
+        camera_set: Cell::new(false),
         data: RefCell::new(Default::default()),
         animations: RefCell::new(Default::default()),
         data_changed: Cell::new(false),

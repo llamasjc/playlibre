@@ -508,3 +508,19 @@ fn streaming_settings_come_across_and_scripts_use_them() {
         }
     }
 }
+
+#[test]
+fn fallen_parts_go_at_the_reference_height_when_the_file_leaves_it_out() {
+    let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Workspace")));
+    let mut tree = InstanceTree::new();
+    playlibre_rbx::import_place(&mut tree, &dom);
+    assert_eq!(tree.get_number(tree.workspace(), Property::FallenPartsDestroyHeight), Some(-500.0));
+
+    let dom =
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("Workspace").with_property("FallenPartsDestroyHeight", -50.0f32),
+        ));
+    let mut tree = InstanceTree::new();
+    playlibre_rbx::import_place(&mut tree, &dom);
+    assert_eq!(tree.get_number(tree.workspace(), Property::FallenPartsDestroyHeight), Some(-50.0));
+}

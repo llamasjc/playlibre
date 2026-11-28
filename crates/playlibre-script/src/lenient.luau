@@ -413,6 +413,22 @@ local function layer_of(obj)
 	return at
 end
 
+local function ui_scale(obj)
+	local k = 1
+	local at = obj
+	while at ~= nil do
+		local s = at:FindFirstChildOfClass("UIScale")
+		if s then
+			k *= math.max(s.Scale, 0)
+		end
+		if at:IsA("LayerCollector") then
+			break
+		end
+		at = at.Parent
+	end
+	return k
+end
+
 -- A GUI object's size in pixels, worked out from its UDim2 and its parent's.
 local function abs_size(obj)
 	local ok, size = pcall(function()
@@ -429,7 +445,8 @@ local function abs_size(obj)
 	if not ok or typeof(size) ~= "UDim2" then
 		return within
 	end
-	return Vector2.new(size.X.Scale * within.X + size.X.Offset, size.Y.Scale * within.Y + size.Y.Offset)
+	local k = ui_scale(obj)
+	return Vector2.new(size.X.Scale * within.X + size.X.Offset * k, size.Y.Scale * within.Y + size.Y.Offset * k)
 end
 
 local function abs_position(obj)
@@ -443,8 +460,9 @@ local function abs_position(obj)
 	local pos = obj.Position
 	local anchor = obj.AnchorPoint
 	local size = abs_size(obj)
+	local k = parent and ui_scale(parent) or 1
 	return origin
-		+ Vector2.new(pos.X.Scale * within.X + pos.X.Offset, pos.Y.Scale * within.Y + pos.Y.Offset)
+		+ Vector2.new(pos.X.Scale * within.X + pos.X.Offset * k, pos.Y.Scale * within.Y + pos.Y.Offset * k)
 		- Vector2.new(anchor.X * size.X, anchor.Y * size.Y)
 end
 
@@ -1296,7 +1314,7 @@ local function content_size(self)
 	local pad = 0
 	pcall(function()
 		local p = abs_size(parent)
-		pad = self.Padding.Scale * (vertical and p.Y or p.X) + self.Padding.Offset
+		pad = self.Padding.Scale * (vertical and p.Y or p.X) + self.Padding.Offset * ui_scale(parent)
 	end)
 	local n = 0
 	for _, child in ipairs(parent:GetChildren()) do
@@ -1717,11 +1735,35 @@ add(methods, "Players", {
 	GetHumanoidDescriptionFromOutfitId = function()
 		return nil
 	end,
-	CreateHumanoidModelFromUserId = function()
-		return Instance.new("Model")
+	CreateHumanoidModelFromUserId = function(_, id)
+		local p = player_with_id(id)
+		return L.copy_character(p and p.Character) or Instance.new("Model")
 	end,
-	CreateHumanoidModelFromDescription = function()
-		return Instance.new("Model")
+	CreateHumanoidModelFromDescription = function(_, desc)
+		local model = L.copy_character(L.described[desc])
+		if not model then
+			for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+				model = L.copy_character(p.Character)
+				if model then
+					break
+				end
+			end
+		end
+		if not model then
+			return Instance.new("Model")
+		end
+		local colours = model:FindFirstChildOfClass("BodyColors")
+		if colours and desc then
+			for _, limb in ipairs({ "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" }) do
+				pcall(function()
+					local c = desc[limb .. "Color"]
+					if typeof(c) == "Color3" then
+						colours[limb .. "Color3"] = c
+					end
+				end)
+			end
+		end
+		return model
 	end,
 	BanAsync = function(_, config)
 		for _, id in ipairs(config and config.UserIds or {}) do
@@ -3250,10 +3292,38 @@ add(getters, "Terrain", {
 	end,
 })
 
+L.described = setmetatable({}, { __mode = "k" })
+function L.copy_character(model)
+	if typeof(model) ~= "Instance" or not model:FindFirstChildOfClass("Humanoid") then
+		return nil
+	end
+	local ok, copy = pcall(function()
+		model.Archivable = true
+		for _, d in ipairs(model:GetDescendants()) do
+			d.Archivable = true
+		end
+		return model:Clone()
+	end)
+	if not ok or not copy then
+		return nil
+	end
+	for _, d in ipairs(copy:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") then
+			d:Destroy()
+		end
+	end
+	local h = copy:FindFirstChildOfClass("Humanoid")
+	if h then
+		h.Health = h.MaxHealth
+	end
+	return copy
+end
+
 add(methods, "Humanoid", {
 	GetAppliedDescription = function(self)
 		local d = Instance.new("HumanoidDescription")
 		local model = self.Parent
+		L.described[d] = model
 		local colours = model and model:FindFirstChildOfClass("BodyColors")
 		if colours then
 			for _, limb in ipairs({ "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" }) do

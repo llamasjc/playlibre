@@ -1159,3 +1159,37 @@ fn the_player_playing_their_own_game_is_its_creator() {
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert!(log.iter().any(|l| l == "true true"), "{log:?}");
 }
+
+#[test]
+fn a_copy_of_the_character_moves_in_one_piece_on_its_joints() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Ship").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local Players = game:GetService("Players")
+        local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
+        local hum = character:WaitForChild("Humanoid")
+        local model = Players:CreateHumanoidModelFromDescription(hum:GetAppliedDescription(), hum.RigType)
+        local root = model:FindFirstChild("HumanoidRootPart")
+        for _, d in model:GetDescendants() do
+            if d:IsA("BasePart") then d.Anchored = d == root end
+        end
+        model.Parent = workspace
+        root.CFrame = CFrame.new(40, 30, 0)
+        task.wait(0.2)
+        print("head", math.round(model.Head.Position.X), math.round(model.Head.Position.Y - root.Position.Y))
+        local cam = workspace.CurrentCamera
+        game:GetService("RunService").RenderStepped:Connect(function()
+            cam.CFrame = CFrame.lookAt(Vector3.new(0, 50, 0), Vector3.new(10, 50, 0))
+        end)
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..60 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert!(session.camera_moved(), "a script set the camera this frame");
+    let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(log.iter().any(|l| l == "head 40 3"), "{log:?}");
+}

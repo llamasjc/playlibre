@@ -491,7 +491,19 @@ pub fn is_body_joint(tree: &InstanceTree, joint: InstanceId) -> bool {
         return false;
     }
     let model = tree.parent(joint).ok().flatten().and_then(|holder| tree.parent(holder).ok().flatten());
-    model.is_some_and(|m| find_rig(tree, m).is_some())
+    let Some(model) = model.filter(|m| find_rig(tree, *m).is_some()) else { return false };
+    let walks = tree
+        .find_first_child(model, names::ROOT_PART)
+        .ok()
+        .flatten()
+        .is_some_and(|root| tree.get_bool(root, Property::Anchored) == Some(false));
+    walks
+        || tree.service(ClassKind::Players).is_some_and(|players| {
+            tree.children(players)
+                .unwrap_or(&[])
+                .iter()
+                .any(|p| tree.get_ref(*p, Property::Character) == Some(model))
+        })
 }
 
 fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
