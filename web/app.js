@@ -487,6 +487,7 @@ async function refresh() {
       const signature = signText(secretKey(), `libroxel friends\n${session.playerId}\n${time}`);
       data.friends = await api(`/friends/${session.playerId}`, { query: { time, signature } });
     } catch (e) {
+      data.error = data.error || e.message;
       data.friends = data.friends || { friends: [], incoming: [], outgoing: [] };
     }
     try {
