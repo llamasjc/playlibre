@@ -3,12 +3,20 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
-## Unreleased
+## 0.1.28 (2026-11-28)
 
-- **Credit Crown:** the first limited item, 100 copies at 2,500 Credits in
-  the shop. Only PlayLibre makes limited items.
+- **Shop:** more hats and outfits, and new prices for the shop and Credit
+  packs. The Credit Crown is the first limited item, 100 copies at 2,500
+  Credits. Only PlayLibre makes limited items.
 - **Tall hat:** only the first 100 accounts can wear it. Later accounts
   wearing it go back to no hat.
+- **Avatar:** the brick body is gone. Characters fall apart when reset
+  while moving.
+- **Games:** shadows no longer shimmer while the sun moves, and the kart
+  race is faster on slow devices. Fixes for key input lookups, neon glow,
+  part reflectance, model pivots, client-side physics and camera follow.
+- **App:** the Hub's time comes from `/time`, and the friends list says why
+  it failed to load.
 
 ## 0.1.27 (2026-11-28)
 
