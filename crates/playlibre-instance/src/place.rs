@@ -51,6 +51,68 @@ pub fn value_to_json(value: &PropertyValue) -> Value {
     }
 }
 
+/// [`value_to_json`] written straight out as JSON text, with no `Value`
+/// built on the way.
+pub fn write_value(out: &mut Vec<u8>, value: &PropertyValue) {
+    match value {
+        PropertyValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        PropertyValue::Number(n) => write_f64(out, *n),
+        PropertyValue::String(s) => write_str(out, s),
+        PropertyValue::Vec3(v) => write_floats(out, &[v.x, v.y, v.z]),
+        PropertyValue::Color3(c) => write_floats(out, &[c.r, c.g, c.b]),
+        PropertyValue::Enum(v) => write_str(out, v.file_name()),
+        PropertyValue::Ref(_) => out.extend_from_slice(b"null"),
+        PropertyValue::Vec2(v) => write_floats(out, &[v.x, v.y]),
+        PropertyValue::UDim2(u) => write_floats(out, &[u.x_scale, u.x_offset, u.y_scale, u.y_offset]),
+        PropertyValue::UDim(u) => write_floats(out, &[u.scale, u.offset]),
+    }
+}
+
+/// [`attribute_to_json`] written straight out as JSON text.
+pub fn write_attribute(out: &mut Vec<u8>, value: &PropertyValue) {
+    match value {
+        PropertyValue::Bool(_) | PropertyValue::Number(_) | PropertyValue::String(_) => {
+            write_value(out, value)
+        }
+        other => {
+            out.extend_from_slice(b"{\"kind\":");
+            write_str(out, other.kind_name());
+            out.extend_from_slice(b",\"value\":");
+            write_value(out, other);
+            out.push(b'}');
+        }
+    }
+}
+
+/// `text` as a JSON string.
+pub fn write_str(out: &mut Vec<u8>, text: &str) {
+    let _ = serde_json::to_writer(&mut *out, text);
+}
+
+fn write_f64(out: &mut Vec<u8>, n: f64) {
+    if n.is_finite() {
+        out.extend_from_slice(ryu::Buffer::new().format_finite(n).as_bytes());
+    } else {
+        out.extend_from_slice(b"null");
+    }
+}
+
+fn write_floats(out: &mut Vec<u8>, xs: &[f32]) {
+    out.push(b'[');
+    let mut buffer = ryu::Buffer::new();
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        if x.is_finite() {
+            out.extend_from_slice(buffer.format_finite(*x).as_bytes());
+        } else {
+            out.extend_from_slice(b"null");
+        }
+    }
+    out.push(b']');
+}
+
 /// `xs` as JSON numbers, each the shortest decimal that reads back as the
 /// same `f32` (`1.37`, not `1.3700000047683716`): about a third as long to
 /// send or save and to read, and read back exactly the same.
@@ -423,6 +485,30 @@ pub fn load(text: &str) -> Result<(InstanceTree, LoadReport), PlaceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_written_out_read_back_the_same() {
+        let values = [
+            (Property::Anchored, PropertyValue::Bool(true)),
+            (Property::Transparency, PropertyValue::Number(0.35)),
+            (Property::Transparency, PropertyValue::Number(f64::NAN)),
+            (Property::Source, PropertyValue::String("print(\"hi\")\n\t\u{1F600}".into())),
+            (Property::Position, PropertyValue::Vec3(Vec3::new(1.37, -0.0, 1e-9))),
+            (Property::Position, PropertyValue::Vec3(Vec3::new(3e30, 2.0, f32::INFINITY))),
+            (Property::Color, PropertyValue::Color3(Color3::new(0.1, 0.5, 1.0))),
+            (Property::Material, PropertyValue::Enum(crate::EnumValue::Material(crate::Material::Neon))),
+        ];
+        for (property, value) in values {
+            let mut out = Vec::new();
+            write_value(&mut out, &value);
+            let read: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value_from_json(property, &read), value_from_json(property, &value_to_json(&value)));
+            let mut out = Vec::new();
+            write_attribute(&mut out, &value);
+            let read: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(attribute_from_json(&read), attribute_from_json(&attribute_to_json(&value)));
+        }
+    }
 
     #[test]
     fn terrain_cells_are_saved() {

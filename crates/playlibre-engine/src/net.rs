@@ -38,6 +38,7 @@ use playlibre_instance::{
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
 use crate::character::{Character, CharacterInput};
+use crate::rep::{self, Field, InOp, Kind};
 use crate::session::{Avatar, Blast, PlaySession};
 
 /// The port a hosted game listens on unless told otherwise.
@@ -222,6 +223,15 @@ pub(crate) struct Conn {
     /// Whether the other side sends keep-alives, so its silence means
     /// something.
     keeps_alive: bool,
+    /// Whether `rep` messages are read straight into operations.
+    typed: bool,
+}
+
+/// A message that has arrived.
+pub(crate) enum Incoming {
+    Message(Json),
+    /// A `rep` message's operations (on a [`typed`](Conn::typed) connection).
+    Rep(Vec<InOp>),
 }
 
 /// Eight digits from the key exchange: the same on both ends of one
@@ -252,17 +262,17 @@ struct Parser {
 
 enum Job {
     Parse(Vec<u8>),
-    Drop(#[allow(dead_code)] Vec<Json>),
+    Drop(#[allow(dead_code)] Vec<InOp>),
 }
 
 impl Parser {
-    fn start(limit: usize) -> Self {
+    fn start(limit: usize, typed: bool) -> Self {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel();
         std::thread::spawn(move || {
             for job in inbox {
                 let Job::Parse(line) = job else { continue };
-                if outbox.send(parse_line(&line, limit)).is_err() {
+                if outbox.send(parse_line(&line, limit, typed)).is_err() {
                     break;
                 }
             }
@@ -272,14 +282,17 @@ impl Parser {
 }
 
 /// One line as a message: `None` for one that isn't one.
-fn parse_line(line: &[u8], limit: usize) -> Option<Unpacked> {
+fn parse_line(line: &[u8], limit: usize, typed: bool) -> Option<Unpacked> {
+    if typed && let Some(rep) = rep::read(line) {
+        return rep.ok().map(|rep| Unpacked::Rep(rep.ops, 0));
+    }
     let message = serde_json::from_slice::<Json>(line).ok()?;
     if message.get("t").and_then(Json::as_str) != Some("z") {
         return Some(Unpacked::Message(message, 0));
     }
     // A compressed message: it mustn't unpack to more than one message
     // may be, so a small one can't fill this computer's memory.
-    match unpack(&message, limit) {
+    match unpack(&message, limit, typed) {
         Unpacked::Broken => None,
         other => Some(other),
     }
@@ -320,6 +333,7 @@ impl Conn {
             heard: Instant::now(),
             said: Instant::now(),
             keeps_alive: false,
+            typed: false,
         };
         if side == Side::Joining {
             conn.unsent.extend_from_slice(MAGIC);
@@ -378,7 +392,7 @@ impl Conn {
     /// A message [`encode`]d already: the same bytes can go to every
     /// player, so a step's changes are written out and compressed once,
     /// not once per player.
-    fn send_encoded(&mut self, body: &[u8]) {
+    pub(crate) fn send_encoded(&mut self, body: &[u8]) {
         if self.closed {
             return;
         }
@@ -388,11 +402,11 @@ impl Conn {
         self.seal();
     }
 
-    /// Lets go of messages already acted on, on the parser's thread if
+    /// Lets go of operations already acted on, on the parser's thread if
     /// there is one: freeing a world's worth takes a while.
-    pub(crate) fn discard(&self, messages: Vec<Json>) {
+    pub(crate) fn discard_ops(&self, ops: Vec<InOp>) {
         if let Some(parser) = &self.parser {
-            let _ = parser.jobs.send(Job::Drop(messages));
+            let _ = parser.jobs.send(Job::Drop(ops));
         }
     }
 
@@ -545,7 +559,7 @@ impl Conn {
     }
 
     /// Messages the parser's thread has finished, in order.
-    fn take_parsed(&mut self, messages: &mut Vec<Json>) {
+    fn take_parsed(&mut self, messages: &mut Vec<Incoming>) {
         let Some(parser) = &mut self.parser else { return };
         // Once the other side has hung up, what it sent before still
         // counts (a host's last words when it removes a player): wait for it.
@@ -559,7 +573,11 @@ impl Conn {
             match next {
                 Ok(Some(Unpacked::Message(message, _))) => {
                     parser.pending -= 1;
-                    messages.push(message);
+                    messages.push(Incoming::Message(message));
+                }
+                Ok(Some(Unpacked::Rep(ops, _))) => {
+                    parser.pending -= 1;
+                    messages.push(Incoming::Rep(ops));
                 }
                 Ok(Some(Unpacked::TooBig)) => {
                     parser.pending -= 1;
@@ -582,6 +600,18 @@ impl Conn {
     /// the connection when a message runs longer than the limit, so it can't
     /// fill this computer's memory either.
     pub(crate) fn receive(&mut self) -> Vec<Json> {
+        self.receive_all()
+            .into_iter()
+            .filter_map(|m| match m {
+                Incoming::Message(message) => Some(message),
+                Incoming::Rep(_) => None,
+            })
+            .collect()
+    }
+
+    /// [`receive`](Self::receive), with `rep` messages as operations on a
+    /// typed connection.
+    pub(crate) fn receive_all(&mut self) -> Vec<Incoming> {
         let mut buf = vec![0u8; 256 * 1024];
         let mut taken = 0;
         // Messages still waiting from last time come first: no more is read
@@ -631,7 +661,8 @@ impl Conn {
             // Long lines, and every line while some wait there (so they
             // stay in order), go to the parser's thread.
             if line.len() > PARSE_OFF_THREAD || self.parser.as_ref().is_some_and(|p| p.pending > 0) {
-                let parser = self.parser.get_or_insert_with(|| Parser::start(limit));
+                let typed = self.typed;
+                let parser = self.parser.get_or_insert_with(|| Parser::start(limit, typed));
                 if parser.jobs.send(Job::Parse(line.to_vec())).is_ok() {
                     parser.pending += 1;
                     continue;
@@ -639,10 +670,14 @@ impl Conn {
                 // Its thread is gone: read it here.
                 self.parser = None;
             }
-            match parse_line(line, limit) {
+            match parse_line(line, limit, self.typed) {
                 Some(Unpacked::Message(message, size)) => {
                     parsed += size;
-                    messages.push(message);
+                    messages.push(Incoming::Message(message));
+                }
+                Some(Unpacked::Rep(ops, size)) => {
+                    parsed += size;
+                    messages.push(Incoming::Rep(ops));
                 }
                 Some(Unpacked::TooBig) => {
                     self.closed = true;
@@ -693,11 +728,15 @@ fn worlds_for(
 /// `message` as it goes on the wire, before encryption: JSON, compressed
 /// when long (without the newline that ends it).
 fn encode(message: &Json) -> Option<std::sync::Arc<[u8]>> {
-    let line = serde_json::to_vec(message).ok()?;
-    Some(match (line.len() > COMPRESS_OVER).then(|| pack(&line)).flatten() {
+    Some(encode_line(serde_json::to_vec(message).ok()?))
+}
+
+/// A message already written out, as it goes on the wire.
+pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
+    match (line.len() > COMPRESS_OVER).then(|| pack(&line)).flatten() {
         Some(packed) => packed.into(),
         None => line.into(),
-    })
+    }
 }
 
 fn pack(line: &[u8]) -> Option<Vec<u8>> {
@@ -713,12 +752,13 @@ fn pack(line: &[u8]) -> Option<Vec<u8>> {
 enum Unpacked {
     /// The message, and how long it was unpacked.
     Message(Json, usize),
+    Rep(Vec<InOp>, usize),
     TooBig,
     Broken,
 }
 
 /// The message inside a `z` message, unless it would unpack to more than `limit` bytes.
-fn unpack(message: &Json, limit: usize) -> Unpacked {
+fn unpack(message: &Json, limit: usize, typed: bool) -> Unpacked {
     use flate2::read::DeflateDecoder;
     let Some(deflated) =
         message.get("d").and_then(Json::as_str).and_then(|d| data_encoding::BASE64.decode(d.as_bytes()).ok())
@@ -731,6 +771,9 @@ fn unpack(message: &Json, limit: usize) -> Unpacked {
     }
     if line.len() > limit {
         return Unpacked::TooBig;
+    }
+    if typed && let Some(rep) = rep::read(&line) {
+        return rep.map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
     }
     match serde_json::from_slice::<Json>(&line) {
         // No compressed messages inside compressed messages.
@@ -988,7 +1031,7 @@ pub(crate) struct Joined {
     /// there: the host's updates come unevenly, and set straight away they
     /// stutter.
     glide: HashMap<InstanceId, (Vec3, Vec3)>,
-    inbox: VecDeque<Json>,
+    inbox: VecDeque<Incoming>,
     waiting: Vec<(InstanceId, Property, u64)>,
     total: usize,
     got: usize,
@@ -1035,8 +1078,16 @@ impl LooseParts {
                 .filter(|p| t.get_bool(*p, Property::Anchored) == Some(false))
                 .collect();
         } else {
+            let mut seen = HashSet::new();
             for id in entries {
-                let mut ids = t.descendants(*id).unwrap_or_default();
+                if !seen.insert(*id) {
+                    continue;
+                }
+                let mut ids = if t.children(*id).is_ok_and(<[InstanceId]>::is_empty) {
+                    Vec::new()
+                } else {
+                    t.descendants(*id).unwrap_or_default()
+                };
                 ids.push(*id);
                 for id in ids {
                     let loose = t.class(id).is_ok_and(|c| c.is_a(ClassKind::Part))
@@ -1142,7 +1193,7 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
         .properties()
         .iter()
         .filter(|p| **p != Property::Name)
-        .filter_map(|p| Some((*p, tree.get(id, *p).ok()?)))
+        .filter_map(|p| Some((*p, tree.peek(id, *p)?.clone())))
         .collect();
     Some(Sent {
         revision: tree.revision(id).ok()?,
@@ -1156,17 +1207,52 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
     })
 }
 
-fn world_lines(ops: &[Json]) -> Vec<std::sync::Arc<[u8]>> {
-    let line = |ops: &[Json]| encode(&json!({ "t": "rep", "ops": ops }));
+/// One replication operation, written out as JSON once.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Op(Box<[u8]>);
+
+impl Op {
+    fn delete(id: InstanceId) -> Self {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(b"{\"d\":");
+        write_bits(&mut out, id);
+        out.push(b'}');
+        Self(out.into())
+    }
+
+    /// The operation as a JSON value, for code that looks inside it.
+    pub(crate) fn json(&self) -> Json {
+        serde_json::from_slice(&self.0).unwrap_or(Json::Null)
+    }
+}
+
+/// `{"t":"rep","ops":[...]}`, with `extra` (`,"key":value` pairs) before the end.
+pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ops.iter().map(|o| o.0.len() + 1).sum::<usize>() + 24 + extra.len());
+    out.extend_from_slice(b"{\"t\":\"rep\",\"ops\":[");
+    for (i, op) in ops.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&op.0);
+    }
+    out.push(b']');
+    out.extend_from_slice(extra.as_bytes());
+    out.push(b'}');
+    out
+}
+
+fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
+    let line = |ops: &[Op]| encode_line(rep_line(ops, ""));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
     if threads < 2 || ops.len() <= share {
-        return ops.chunks(CHUNK).filter_map(line).collect();
+        return ops.chunks(CHUNK).map(line).collect();
     }
     std::thread::scope(|scope| {
         let parts: Vec<_> = ops
             .chunks(share)
-            .map(|part| scope.spawn(move || part.chunks(CHUNK).filter_map(line).collect::<Vec<_>>()))
+            .map(|part| scope.spawn(move || part.chunks(CHUNK).map(line).collect::<Vec<_>>()))
             .collect();
         parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
     })
@@ -1176,13 +1262,34 @@ pub(crate) fn bits(id: InstanceId) -> Json {
     json!(id.to_bits())
 }
 
-fn wire_value(class: ClassKind, property: Property, value: &PropertyValue, edits: bool) -> Json {
+fn write_bits(out: &mut Vec<u8>, id: InstanceId) {
+    let _ = write!(out, "{}", id.to_bits());
+}
+
+fn write_parent(out: &mut Vec<u8>, parent: Option<InstanceId>) {
+    match parent {
+        Some(p) => write_bits(out, p),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+fn write_wire_value(
+    out: &mut Vec<u8>,
+    class: ClassKind,
+    property: Property,
+    value: &PropertyValue,
+    edits: bool,
+) {
     match value {
-        PropertyValue::Ref(Some(target)) => json!({ "$i": target.to_bits() }),
-        PropertyValue::Ref(None) => Json::Null,
+        PropertyValue::Ref(Some(target)) => {
+            out.extend_from_slice(b"{\"$i\":");
+            write_bits(out, *target);
+            out.push(b'}');
+        }
+        PropertyValue::Ref(None) => out.extend_from_slice(b"null"),
         // Server scripts' code stays on the host, except for people editing it.
         PropertyValue::String(_) if class == ClassKind::Script && property == Property::Source && !edits => {
-            json!("")
+            out.extend_from_slice(b"\"\"");
         }
         // Code players' computers run goes with no comments, indentation or
         // local names (see `playlibre_script::shield`).
@@ -1191,9 +1298,96 @@ fn wire_value(class: ClassKind, property: Property, value: &PropertyValue, edits
                 && property == Property::Source
                 && !edits =>
         {
-            json!(&*playlibre_script::shield::shield(source).0)
+            place::write_str(out, &playlibre_script::shield::shield(source).0);
         }
-        other => place::value_to_json(other),
+        other => place::write_value(out, other),
+    }
+}
+
+/// Writes one operation: its fields go in as they are found, and the
+/// properties, attributes and extras in maps of their own.
+#[derive(Default)]
+struct OpWriter {
+    out: Vec<u8>,
+    fields: usize,
+    created: bool,
+    v: Vec<u8>,
+    a: Vec<u8>,
+    e: Vec<u8>,
+}
+
+impl OpWriter {
+    fn start(&mut self, key: &str, id: InstanceId) {
+        self.out.clear();
+        self.v.clear();
+        self.a.clear();
+        self.e.clear();
+        self.fields = 1;
+        self.created = key == "c";
+        self.out.push(b'{');
+        place::write_str(&mut self.out, key);
+        self.out.push(b':');
+        write_bits(&mut self.out, id);
+    }
+
+    fn key(&mut self, key: &str) -> &mut Vec<u8> {
+        self.fields += 1;
+        self.out.push(b',');
+        place::write_str(&mut self.out, key);
+        self.out.push(b':');
+        &mut self.out
+    }
+
+    fn entry(map: &mut Vec<u8>, key: &str) {
+        map.push(if map.is_empty() { b'{' } else { b',' });
+        place::write_str(map, key);
+        map.push(b':');
+    }
+
+    fn prop(&mut self, class: ClassKind, property: Property, value: &PropertyValue, edits: bool) {
+        Self::entry(&mut self.v, property.file_name());
+        write_wire_value(&mut self.v, class, property, value, edits);
+    }
+
+    fn attribute(map: &mut Vec<u8>, name: &str, value: Option<&PropertyValue>) {
+        Self::entry(map, name);
+        match value {
+            Some(value) => place::write_attribute(map, value),
+            None => map.extend_from_slice(b"null"),
+        }
+    }
+
+    /// The operation, unless it changes nothing.
+    fn finish(&mut self) -> Option<Op> {
+        let maps = [std::mem::take(&mut self.v), std::mem::take(&mut self.a), std::mem::take(&mut self.e)];
+        for (key, map) in ["v", "a", "e"].into_iter().zip(&maps) {
+            if !map.is_empty() {
+                self.key(key).extend_from_slice(map);
+                self.out.push(b'}');
+            }
+        }
+        [self.v, self.a, self.e] = maps;
+        self.out.push(b'}');
+        (self.fields > 1 || self.created).then(|| Op(self.out.as_slice().into()))
+    }
+}
+
+/// Writes the changes between two maps of attributes (or extras): new and
+/// changed ones with their values, removed ones as `null`.
+fn write_map_changes(
+    map: &mut Vec<u8>,
+    old: Option<&BTreeMap<String, PropertyValue>>,
+    now: &BTreeMap<String, PropertyValue>,
+) {
+    for (name, value) in now {
+        if old.and_then(|o| o.get(name)) != Some(value) {
+            OpWriter::attribute(map, name, Some(value));
+        }
+    }
+    if let Some(old) = old {
+        for name in old.keys().filter(|n| !now.contains_key(*n)) {
+            OpWriter::attribute(map, name, None);
+        }
     }
 }
 
@@ -1221,6 +1415,11 @@ pub(crate) struct Replicator {
     structure: u64,
     /// Changes held back until their turn.
     later: HashSet<InstanceId>,
+    /// Whether [`delta`](Self::delta) has looked at every instance once,
+    /// and how many instances the tree held then.
+    looked: bool,
+    size: usize,
+    writer: OpWriter,
 }
 
 /// How many steps apart a streamed player's whole share is looked at again.
@@ -1233,15 +1432,48 @@ impl Replicator {
     }
 
     /// What changed since the last call, as operations; updates the record.
-    pub(crate) fn delta(&mut self, tree: &InstanceTree) -> Vec<Json> {
-        self.delta_within(tree, None)
+    /// While nothing is made, moved or destroyed, only what the tree logged
+    /// as touched is looked at, not every instance.
+    pub(crate) fn delta(&mut self, tree: &InstanceTree) -> Vec<Op> {
+        let (epoch, touched) = tree.touched_since(self.touched.1);
+        let shape = (tree.game_structure(), tree.len());
+        let ops = if self.looked && epoch == self.touched.0 && shape == (self.structure, self.size) {
+            let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
+            let mut ops = Vec::new();
+            let mut done = HashSet::new();
+            for &id in touched {
+                let Some(old) = self.sent.get(&id) else { continue };
+                if !done.insert(id) || tree.revision(id).is_ok_and(|r| r == old.revision) {
+                    continue;
+                }
+                let Ok(class) = tree.class(id) else { continue };
+                let service = services.iter().any(|c| tree.service(*c) == Some(id));
+                let voxels = (class == ClassKind::Terrain)
+                    .then(|| tree.voxels(id).map(|v| v.encode()).unwrap_or_default());
+                if let Some(op) = self.update(tree, class, id, service, voxels) {
+                    ops.push(op);
+                }
+            }
+            ops
+        } else {
+            self.delta_within(tree, None)
+        };
+        self.looked = true;
+        self.touched = (epoch, tree.touched_len());
+        (self.structure, self.size) = shape;
+        ops
+    }
+
+    /// [`delta`](Self::delta) as JSON values.
+    pub(crate) fn delta_json(&mut self, tree: &InstanceTree) -> Vec<Json> {
+        self.delta(tree).iter().map(Op::json).collect()
     }
 
     /// [`delta`](Self::delta) for a player whose computer is streamed to:
     /// only the parts of the workspace `focus` says are near enough.
     /// Parts that stop being near are sent as removed (streamed out), and
     /// come back as new ones when near again.
-    pub(crate) fn delta_streamed(&mut self, tree: &InstanceTree, focus: &Focus) -> Vec<Json> {
+    pub(crate) fn delta_streamed(&mut self, tree: &InstanceTree, focus: &Focus) -> Vec<Op> {
         self.tick += 1;
         let (epoch, touched) = tree.touched_since(self.touched.1);
         let full = self.wanted.is_none()
@@ -1283,7 +1515,7 @@ impl Replicator {
 
     /// The terrain chunks near enough that are new or changed, nearest
     /// first, and those gone or too far now, as air.
-    fn terrain_chunks(&mut self, tree: &InstanceTree, terrain: InstanceId, focus: &Focus) -> Option<Json> {
+    fn terrain_chunks(&mut self, tree: &InstanceTree, terrain: InstanceId, focus: &Focus) -> Option<Op> {
         let voxels = tree.voxels(terrain).ok()?;
         if voxels.version() == self.chunks_version
             && !self.chunks_waiting
@@ -1327,11 +1559,14 @@ impl Replicator {
         let air = playlibre_instance::voxels::Voxels::new().encode_chunks(gone);
         let near = voxels.encode_chunks(send.into_iter().map(|(_, c, _)| c));
         let text = [air, near].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(";");
-        Some(json!({ "u": bits(terrain), "xs": text }))
+        let w = &mut self.writer;
+        w.start("u", terrain);
+        place::write_str(w.key("xs"), &text);
+        w.finish()
     }
 
     /// The update for one instance already sent, between full looks.
-    fn changed(&mut self, tree: &InstanceTree, id: InstanceId, ops: &mut Vec<Json>) {
+    fn changed(&mut self, tree: &InstanceTree, id: InstanceId, ops: &mut Vec<Op>) {
         let Some(old) = self.sent.get(&id) else { return };
         let Ok(class) = tree.class(id) else { return };
         if tree.is_destroyed(id).unwrap_or(true) || tree.parent(id).ok().flatten() != old.parent {
@@ -1345,21 +1580,19 @@ impl Replicator {
         if tree.revision(id).unwrap_or(0) == old.revision {
             return;
         }
-        let Some(now) = snapshot(tree, id) else { return };
         let service = SHARED.iter().any(|c| tree.service(*c) == Some(id));
-        if let Some(op) = Self::op(class, id, Some(old), &now, service, None, self.edits) {
+        if let Some(op) = self.update(tree, class, id, service, None) {
             ops.push(op);
         }
-        self.sent.insert(id, now);
     }
 
     fn delta_within(
         &mut self,
         tree: &InstanceTree,
         workspace_filter: Option<&HashMap<InstanceId, u64>>,
-    ) -> Vec<Json> {
+    ) -> Vec<Op> {
         let mut ops = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(self.sent.len());
         let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
         for &class in services {
             if let Some(service) = tree.service(class) {
@@ -1367,10 +1600,12 @@ impl Replicator {
                 self.visit(tree, service, true, filter, &mut ops, &mut seen);
             }
         }
-        let gone: Vec<InstanceId> = self.sent.keys().copied().filter(|id| !seen.contains(id)).collect();
-        for id in gone {
-            self.sent.remove(&id);
-            ops.push(json!({ "d": bits(id) }));
+        if seen.len() != self.sent.len() {
+            let gone: Vec<InstanceId> = self.sent.keys().copied().filter(|id| !seen.contains(id)).collect();
+            for id in gone {
+                self.sent.remove(&id);
+                ops.push(Op::delete(id));
+            }
         }
         ops
     }
@@ -1381,7 +1616,7 @@ impl Replicator {
         id: InstanceId,
         service: bool,
         filter: Option<&HashMap<InstanceId, u64>>,
-        ops: &mut Vec<Json>,
+        ops: &mut Vec<Op>,
         seen: &mut HashSet<InstanceId>,
     ) {
         let Ok(class) = tree.class(id) else { return };
@@ -1403,99 +1638,105 @@ impl Replicator {
         let stale = old.is_none_or(|old| old.revision != revision || old.parent != parent);
         if stale && !due {
             self.later.insert(id);
-        } else if stale && let Some(now) = snapshot(tree, id) {
+        } else if stale {
             let voxels = (class == ClassKind::Terrain && filter.is_none())
                 .then(|| tree.voxels(id).map(|v| v.encode()).unwrap_or_default());
-            if let Some(op) = Self::op(class, id, old, &now, service, voxels, self.edits) {
+            if let Some(op) = self.update(tree, class, id, service, voxels) {
                 ops.push(op);
             }
-            self.sent.insert(id, now);
         }
         for child in tree.children(id).unwrap_or_default() {
             self.visit(tree, *child, false, filter, ops, seen);
         }
     }
 
-    /// The operation that brings `old` (nothing, for a new instance) to `now`.
-    fn op(
+    /// The operation that brings what was sent about `id` (nothing, for a
+    /// new instance) up to the tree, and the record up to date with it.
+    fn update(
+        &mut self,
+        tree: &InstanceTree,
         class: ClassKind,
         id: InstanceId,
-        old: Option<&Sent>,
-        now: &Sent,
         service: bool,
         voxels: Option<String>,
-        edits: bool,
-    ) -> Option<Json> {
-        let mut op = Map::new();
-        let mut props = Map::new();
-        // A new instance starts with its class's values on the other side
-        // too (tree.create), so only what differs from them is sent.
-        let fresh = old.is_none() && !service;
-        for (property, value) in &now.props {
-            let before = old.and_then(|o| o.props.iter().find(|(p, _)| p == property)).map(|(_, v)| v);
-            if fresh && class.default_value(*property).as_ref() == Some(value) {
-                continue;
+    ) -> Option<Op> {
+        let edits = self.edits;
+        let w = &mut self.writer;
+        let Some(old) = self.sent.get_mut(&id) else {
+            let now = snapshot(tree, id)?;
+            // A new instance starts with its class's values on the other
+            // side too (tree.create), so only what differs from them is sent.
+            if service {
+                w.start("u", id);
+            } else {
+                w.start("c", id);
+                place::write_str(w.key("k"), class.file_name());
+                place::write_str(w.key("n"), &now.name);
+                write_parent(w.key("p"), now.parent);
             }
-            if before != Some(value) {
-                props.insert(property.file_name().to_owned(), wire_value(class, *property, value, edits));
-            }
-        }
-        let mut attributes = Map::new();
-        for (name, value) in &now.attributes {
-            if old.and_then(|o| o.attributes.get(name)) != Some(value) {
-                attributes.insert(name.clone(), place::attribute_to_json(value));
-            }
-        }
-        if let Some(old) = old {
-            for name in old.attributes.keys().filter(|n| !now.attributes.contains_key(*n)) {
-                attributes.insert(name.clone(), Json::Null);
-            }
-        }
-        let mut extras = Map::new();
-        for (name, value) in &now.extras {
-            if old.and_then(|o| o.extras.get(name)) != Some(value) {
-                extras.insert(name.clone(), place::attribute_to_json(value));
-            }
-        }
-        if let Some(old) = old {
-            for name in old.extras.keys().filter(|n| !now.extras.contains_key(*n)) {
-                extras.insert(name.clone(), Json::Null);
-            }
-        }
-        match old {
-            None if !service => {
-                op.insert("c".into(), bits(id));
-                op.insert("k".into(), json!(class.file_name()));
-                op.insert("n".into(), json!(now.name));
-                op.insert("p".into(), now.parent.map_or(Json::Null, bits));
-            }
-            _ => {
-                op.insert("u".into(), bits(id));
-                if old.is_none_or(|o| o.name != now.name) && !service {
-                    op.insert("n".into(), json!(now.name));
-                }
-                if old.is_some_and(|o| o.parent != now.parent) && !service {
-                    op.insert("p".into(), now.parent.map_or(Json::Null, bits));
+            for (property, value) in &now.props {
+                if service || class.default_value(*property).as_ref() != Some(value) {
+                    w.prop(class, *property, value, edits);
                 }
             }
+            write_map_changes(&mut w.a, None, &now.attributes);
+            write_map_changes(&mut w.e, None, &now.extras);
+            if !now.tags.is_empty() {
+                let _ = serde_json::to_writer(w.key("g"), &now.tags);
+            }
+            if let Some(text) = voxels.filter(|_| now.voxels != 0) {
+                place::write_str(w.key("x"), &text);
+            }
+            self.sent.insert(id, now);
+            return w.finish();
+        };
+        w.start("u", id);
+        old.revision = tree.revision(id).ok()?;
+        let name = tree.name(id).ok()?;
+        if old.name != name {
+            if !service {
+                place::write_str(w.key("n"), name);
+            }
+            name.clone_into(&mut old.name);
         }
-        if !props.is_empty() {
-            op.insert("v".into(), Json::Object(props));
+        let parent = tree.parent(id).ok()?;
+        if old.parent != parent {
+            if !service {
+                write_parent(w.key("p"), parent);
+            }
+            old.parent = parent;
         }
-        if !attributes.is_empty() {
-            op.insert("a".into(), Json::Object(attributes));
+        for (property, value) in &mut old.props {
+            if let Some(now) = tree.peek(id, *property)
+                && now != value
+            {
+                w.prop(class, *property, now, edits);
+                value.clone_from(now);
+            }
         }
-        if !extras.is_empty() {
-            op.insert("e".into(), Json::Object(extras));
+        let attributes = tree.attributes(id).ok()?;
+        if *attributes != old.attributes {
+            write_map_changes(&mut w.a, Some(&old.attributes), attributes);
+            old.attributes.clone_from(attributes);
         }
-        if old.map_or(!now.tags.is_empty(), |o| o.tags != now.tags) {
-            op.insert("g".into(), json!(now.tags));
+        let extras = tree.extras(id).ok()?;
+        if *extras != old.extras {
+            write_map_changes(&mut w.e, Some(&old.extras), extras);
+            old.extras.clone_from(extras);
         }
-        if let Some(text) = voxels.filter(|_| old.map_or(now.voxels != 0, |o| o.voxels != now.voxels)) {
-            op.insert("x".into(), json!(text));
+        let tags = tree.tags(id).ok()?;
+        if *tags != *old.tags {
+            let _ = serde_json::to_writer(w.key("g"), tags);
+            old.tags = tags.to_vec();
         }
-        // An update that changes nothing isn't worth sending.
-        (op.len() > 1 || op.contains_key("c")).then_some(Json::Object(op))
+        let version = tree.voxels(id).ok()?.version();
+        if version != old.voxels {
+            if let Some(text) = voxels {
+                place::write_str(w.key("x"), &text);
+            }
+            old.voxels = version;
+        }
+        w.finish()
     }
 }
 
@@ -1688,71 +1929,61 @@ impl Joined {
     }
 
     /// Applies the host's operations to our tree.
-    fn apply(&mut self, tree: &mut InstanceTree, ops: &[Json]) {
+    fn apply(&mut self, tree: &mut InstanceTree, ops: &[InOp]) {
         let mut links: Vec<(InstanceId, Property, Option<u64>)> = Vec::new();
         for op in ops {
-            if let Some(host_id) = op.get("c").and_then(Json::as_u64)
-                && !self.ids.contains_key(&host_id)
-            {
-                let Some(class) = op.get("k").and_then(Json::as_str).and_then(ClassKind::from_file_name)
-                else {
-                    continue;
-                };
-                let name = op.get("n").and_then(Json::as_str).unwrap_or("Instance");
-                if tree.held() >= playlibre_instance::MOST_INSTANCES {
-                    continue;
-                }
-                let Ok(id) = tree.create(class, name) else { continue };
-                self.ids.insert(host_id, id);
-                self.back.insert(id, host_id);
-                Self::fields(tree, id, op, &mut links);
-                let parent = op.get("p").and_then(|p| self.local_of(p));
-                let _ = tree.set_parent(id, parent);
-            } else if let Some(id) = op.get("u").or_else(|| op.get("c")).and_then(|u| self.local_of(u)) {
-                if let Some(name) = op.get("n").and_then(Json::as_str) {
-                    let _ = tree.set_name(id, name);
-                }
-                // While we move our character, its parts are where we say.
-                let ours = self.owning
-                    && self
-                        .own_model
-                        .is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
-                if ours {
-                    let mut op = op.clone();
-                    if let Some(props) = op.get_mut("v").and_then(Json::as_object_mut) {
-                        props.remove(Property::Position.file_name());
-                        props.remove(Property::Orientation.file_name());
+            let (host, name, parent) = match &op.kind {
+                Kind::Create { host, class, name, parent } if !self.ids.contains_key(host) => {
+                    if tree.held() >= playlibre_instance::MOST_INSTANCES {
+                        continue;
                     }
-                    Self::fields(tree, id, &op, &mut links);
-                } else {
-                    let moves = op.get("v").and_then(Json::as_object).is_some_and(|v| {
-                        v.contains_key(Property::Position.file_name())
-                            || v.contains_key(Property::Orientation.file_name())
-                    });
-                    let was = moves.then(|| {
-                        (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
-                    });
-                    Self::fields(tree, id, op, &mut links);
-                    if let Some((Some(from), Some(turn))) = was {
-                        let to = tree.get_vec3(id, Property::Position).unwrap_or(from);
-                        let to_turn = tree.get_vec3(id, Property::Orientation).unwrap_or(turn);
-                        if (to - from).length() < GLIDE_JUMP {
-                            let _ = tree.set(id, Property::Position, PropertyValue::Vec3(from));
-                            let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(turn));
-                            self.glide.insert(id, (to, to_turn));
-                        } else {
-                            self.glide.remove(&id);
-                        }
+                    let Ok(id) = tree.create(*class, name.as_str()) else { continue };
+                    self.ids.insert(*host, id);
+                    self.back.insert(id, *host);
+                    Self::fields(tree, id, op, false, &mut links);
+                    let _ = tree.set_parent(id, parent.and_then(|p| self.local(p)));
+                    continue;
+                }
+                Kind::Create { host, name, parent, .. } => (*host, Some(name), Some(*parent)),
+                Kind::Update { host, name, parent } => (*host, name.as_ref(), *parent),
+                Kind::Delete(host) => {
+                    if let Some(id) = self.ids.remove(host) {
+                        self.back.remove(&id);
+                        let _ = tree.destroy(id);
+                    }
+                    continue;
+                }
+                Kind::Broken => continue,
+            };
+            let Some(id) = self.local(host) else { continue };
+            if let Some(name) = name {
+                let _ = tree.set_name(id, name);
+            }
+            // While we move our character, its parts are where we say.
+            let ours = self.owning
+                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+            if ours {
+                Self::fields(tree, id, op, true, &mut links);
+            } else {
+                let at = op.moves().then(|| {
+                    Some((tree.get_vec3(id, Property::Position)?, tree.get_vec3(id, Property::Orientation)?))
+                });
+                let at = at.flatten();
+                Self::fields(tree, id, op, at.is_some(), &mut links);
+                if let Some((from, turn)) = at {
+                    let to = op.vec3(Property::Position).unwrap_or(from);
+                    let to_turn = op.vec3(Property::Orientation).unwrap_or(turn);
+                    if (to - from).length() < GLIDE_JUMP {
+                        self.glide.insert(id, (to, to_turn));
+                    } else {
+                        let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to));
+                        let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to_turn));
+                        self.glide.remove(&id);
                     }
                 }
-                if let Some(parent) = op.get("p") {
-                    let _ = tree.set_parent(id, self.local_of(parent));
-                }
-            } else if let Some(host_id) = op.get("d").and_then(Json::as_u64)
-                && let Some(id) = self.ids.remove(&host_id)
-            {
-                self.back.remove(&id);
-                let _ = tree.destroy(id);
+            }
+            if let Some(parent) = parent {
+                let _ = tree.set_parent(id, parent.and_then(|p| self.local(p)));
             }
         }
         // Links last: they may point at instances made later in the batch.
@@ -1789,15 +2020,47 @@ impl Joined {
         }
     }
 
+    /// Sets an operation's properties, attributes, cells and tags on `id`
+    /// (but not where it is, when `placed` by us); links go in `links`.
     fn fields(
         tree: &mut InstanceTree,
         id: InstanceId,
-        op: &Json,
+        op: &InOp,
+        placed: bool,
         links: &mut Vec<(InstanceId, Property, Option<u64>)>,
     ) {
-        let mut found = Vec::new();
-        set_fields(tree, id, op, &mut found);
-        links.extend(found.into_iter().map(|(id, property, to)| (id, property, to.as_u64())));
+        for (property, field) in &op.props {
+            if placed && matches!(property, Property::Position | Property::Orientation) {
+                continue;
+            }
+            match field {
+                Field::Link(to) => links.push((id, *property, *to)),
+                Field::Value(value) => {
+                    let _ = tree.set(id, *property, value.clone());
+                }
+            }
+        }
+        for (name, value) in &op.attributes {
+            let _ = tree.set_attribute(id, name, value.clone());
+        }
+        for (name, value) in &op.extras {
+            let _ = tree.set_extra(id, name, value.clone());
+        }
+        if let Some(text) = &op.voxels {
+            let _ = tree.edit_voxels(id, |v| *v = playlibre_instance::voxels::Voxels::decode(text));
+        }
+        if let Some(text) = &op.voxel_patch {
+            let _ = tree.edit_voxels(id, |v| v.patch(text));
+        }
+        if let Some(want) = &op.tags {
+            let have: Vec<String> = tree.tags(id).map(|t| t.to_vec()).unwrap_or_default();
+            for tag in have.iter().filter(|t| !want.contains(t)) {
+                let _ = tree.remove_tag(id, tag);
+            }
+            for tag in want {
+                let _ = tree.add_tag(id, tag);
+            }
+        }
     }
 
     /// Moves parts on toward where the host last put them.
@@ -2076,6 +2339,7 @@ impl PlaySession {
             .map_err(|e| format!("could not reach the host: {e}"))?;
         let reached = began.elapsed().as_secs_f64();
         let mut conn = Conn::new(stream, Side::Joining).map_err(|e| e.to_string())?;
+        conn.typed = true;
         let join = crate::session::take_next_join_data();
         let mut hello = json!({ "t": "hello", "name": name, "version": PROTOCOL, "ka": true });
         if let Some(join) = &join {
@@ -2769,8 +3033,7 @@ impl PlaySession {
         let mut worlds =
             if joining > 0 { worlds_for(tree.borrow().clone(), joining, primed.take()) } else { Vec::new() };
         // Written out and compressed once, then sent to every player as is.
-        let delta =
-            (!delta.is_empty()).then(|| json!({ "t": "rep", "ops": delta })).as_ref().and_then(encode);
+        let delta = (!delta.is_empty()).then(|| encode_line(rep_line(&delta, "")));
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             for (who, seq, pos, yaw) in &teleports {
@@ -2911,7 +3174,7 @@ impl PlaySession {
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
             } else if !ops.is_empty() {
-                peer.send(json!({ "t": "rep", "ops": ops }));
+                peer.send_encoded(encode_line(rep_line(&ops, "")));
             }
             for message in &messages {
                 match message {
@@ -2939,7 +3202,7 @@ impl PlaySession {
         let tree = self.runtime.tree().clone();
         let started = Instant::now();
         let read_before = joined.conn.bytes_read;
-        let incoming = joined.conn.receive();
+        let incoming = joined.conn.receive_all();
         let received = started.elapsed().as_secs_f64();
         let bytes_in = joined.conn.bytes_read - read_before;
         joined.inbox.extend(incoming);
@@ -2960,9 +3223,15 @@ impl PlaySession {
         };
         let began = std::time::Instant::now();
         while began.elapsed() < budget
-            && let Some(mut message) = joined.inbox.pop_front()
+            && let Some(incoming) = joined.inbox.pop_front()
         {
-            match message.get("t").and_then(Json::as_str).unwrap_or("") {
+            let (mut message, mut typed) = match incoming {
+                Incoming::Message(message) => (message, None),
+                Incoming::Rep(ops) => (Json::Null, Some(ops)),
+            };
+            let kind =
+                if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
+            match kind {
                 "ka" => joined.conn.keeps_alive = true,
                 "ended" => {
                     self.warn("The host ended the game".to_owned());
@@ -3002,10 +3271,9 @@ impl PlaySession {
                     }
                 }
                 "rep" => {
-                    let ops = match message.get_mut("ops").map(Json::take) {
-                        Some(Json::Array(ops)) => ops,
-                        _ => Vec::new(),
-                    };
+                    let ops = typed.take().unwrap_or_else(|| {
+                        rep::from_json(message.get_mut("ops").map(Json::take).unwrap_or_default())
+                    });
                     if joined.me.is_none() {
                         joined.got += ops.len();
                     }
@@ -3013,7 +3281,7 @@ impl PlaySession {
                     joined.apply(&mut tree.borrow_mut(), &ops);
                     let took = at.elapsed().as_secs_f64();
                     let count = ops.len() as u64;
-                    joined.conn.discard(ops);
+                    joined.conn.discard_ops(ops);
                     applying += took;
                     slowest_apply = slowest_apply.max(took);
                     ops_applied += count;
@@ -3521,6 +3789,88 @@ fn log_from(line: &Json) -> Option<crate::session::LogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy_tree() -> InstanceTree {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let model = tree.create(ClassKind::Model, "Shop \"1\"").unwrap();
+        tree.set_parent(model, Some(ws)).unwrap();
+        tree.set_attribute(model, "Price", Some(PropertyValue::Number(12.5))).unwrap();
+        tree.set_attribute(
+            model,
+            "Tint",
+            Some(PropertyValue::Color3(playlibre_instance::Color3::new(1.0, 0.5, 0.0))),
+        )
+        .unwrap();
+        tree.add_tag(model, "Shop").unwrap();
+        for i in 0..5 {
+            let part = tree.create(ClassKind::Part, format!("Shelf{i}")).unwrap();
+            tree.set_parent(part, Some(model)).unwrap();
+            tree.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(i as f32 * 1.1, 2.0, -3.25)))
+                .unwrap();
+            tree.set(part, Property::Transparency, PropertyValue::Number(0.5)).unwrap();
+            if i == 0 {
+                tree.set(model, Property::PrimaryPart, PropertyValue::Ref(Some(part))).unwrap();
+            }
+        }
+        let script = tree.create(ClassKind::LocalScript, "Ui").unwrap();
+        tree.set(script, Property::Source, PropertyValue::String("-- note\nlocal x = 1 print(x)".into()))
+            .unwrap();
+        tree.set_parent(script, Some(model)).unwrap();
+        tree
+    }
+
+    #[test]
+    fn operations_read_the_same_typed_or_as_json() {
+        let mut tree = busy_tree();
+        let mut replicator = Replicator::default();
+        let mut batches = vec![replicator.delta(&tree)];
+        let ws = tree.workspace();
+        let model = tree.children(ws).unwrap()[0];
+        let part = tree.children(model).unwrap()[1];
+        tree.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(9.0, 9.5, 9.0))).unwrap();
+        tree.set_name(part, "Moved").unwrap();
+        tree.set_attribute(model, "Price", None).unwrap();
+        tree.remove_tag(model, "Shop").unwrap();
+        batches.push(replicator.delta(&tree));
+        assert_eq!(batches[1].len(), 2, "only what changed is sent");
+        tree.destroy(part).unwrap();
+        batches.push(replicator.delta(&tree));
+        for ops in batches {
+            let line = rep_line(&ops, "");
+            let sorted = |mut ops: Vec<InOp>| {
+                for op in &mut ops {
+                    op.props.sort_by_key(|(p, _)| p.file_name());
+                }
+                ops
+            };
+            let typed = sorted(rep::read(&line).unwrap().unwrap().ops);
+            let json: Json = serde_json::from_slice(&line).unwrap();
+            assert_eq!(typed, sorted(rep::from_json(json["ops"].clone())));
+            assert_eq!(typed.len(), ops.len());
+            assert!(typed.iter().all(|op| op.kind != Kind::Broken));
+        }
+    }
+
+    #[test]
+    fn an_update_says_only_what_changed() {
+        let mut tree = busy_tree();
+        let mut replicator = Replicator::default();
+        let first = replicator.delta(&tree);
+        let made = first.iter().filter(|op| op.json().get("c").is_some()).count();
+        assert_eq!(made, 7);
+        assert!(replicator.delta(&tree).is_empty());
+        let ws = tree.workspace();
+        let model = tree.children(ws).unwrap()[0];
+        let part = tree.children(model).unwrap()[2];
+        tree.set(part, Property::Transparency, PropertyValue::Number(1.0)).unwrap();
+        let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
+        assert_eq!(ops, vec![json!({ "u": part.to_bits(), "v": { "transparency": 1.0 } })]);
+        // Moving it to another parent is looked at in full.
+        tree.set_parent(part, Some(ws)).unwrap();
+        let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
+        assert_eq!(ops, vec![json!({ "u": part.to_bits(), "p": ws.to_bits() })]);
+    }
 
     /// A host's end of a connection on this machine, taking messages up to
     /// `limit` long, and the joining end, plain.

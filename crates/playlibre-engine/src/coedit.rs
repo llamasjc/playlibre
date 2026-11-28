@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use playlibre_instance::serde_json::{Map, Value as Json, json};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
-use crate::net::{Conn, Replicator, Side as End, bits, set_fields, with_port};
+use crate::net::{Conn, Replicator, Side as End, bits, encode_line, rep_line, set_fields, with_port};
 
 /// The port a shared game listens on unless told otherwise (one above
 /// [`crate::net::DEFAULT_PORT`], so a game can be shared and played at once).
@@ -442,12 +442,13 @@ impl Sharing {
                     .collect();
                 peer.conn.send(&json!({ "t": "welcome", "services": services }));
                 let ops = peer.replicator.delta(tree);
-                peer.conn.send(&json!({ "t": "rep", "ops": ops, "ack": peer.applied }));
+                peer.conn.send_encoded(&encode_line(rep_line(&ops, &format!(",\"ack\":{}", peer.applied))));
                 peer.told = peer.applied;
             } else {
                 let ops = peer.replicator.delta(tree);
                 if !ops.is_empty() || peer.told != peer.applied {
-                    peer.conn.send(&json!({ "t": "rep", "ops": ops, "ack": peer.applied }));
+                    peer.conn
+                        .send_encoded(&encode_line(rep_line(&ops, &format!(",\"ack\":{}", peer.applied))));
                     peer.told = peer.applied;
                 }
             }
@@ -515,7 +516,7 @@ fn fields_of(op: &Json) -> Vec<String> {
 impl Guest {
     fn step(&mut self, tree: &mut InstanceTree, log: &mut Vec<String>) -> bool {
         if self.welcomed {
-            let mut ops = self.replicator.delta(tree);
+            let mut ops = self.replicator.delta_json(tree);
             if !ops.is_empty() {
                 self.seq += 1;
                 for op in &mut ops {
