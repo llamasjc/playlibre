@@ -82,21 +82,7 @@ pub fn corpus_games() -> Vec<CorpusGame> {
 /// Reads one corpus game's folder.
 pub fn load_game(dir: &Path) -> Result<CorpusGame, String> {
     let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-    let mut tree = match std::fs::read_to_string(dir.join("place.lrx")) {
-        Ok(text) => place::load(&text).map_err(|e| format!("place.lrx: {e}"))?.0,
-        Err(_) => baseplate(),
-    };
-    let mut services: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir())
-        .collect();
-    services.sort();
-    for path in services {
-        let service = path.file_name().unwrap().to_string_lossy().into_owned();
-        let parent = container(&tree, &service).ok_or(format!("{service} is not a place scripts can go"))?;
-        add_folder(&mut tree, parent, &path)?;
-    }
+    let tree = load_folder(dir)?;
     let mut game = CorpusGame {
         name,
         tree,
@@ -121,6 +107,30 @@ pub fn load_game(dir: &Path) -> Result<CorpusGame, String> {
         return Err("expect.txt names nothing the game must print".into());
     }
     Ok(game)
+}
+
+/// Reads a folder laid out like a Rojo project into a place.
+pub fn load_folder(dir: &Path) -> Result<InstanceTree, String> {
+    let mut tree = match std::fs::read_to_string(dir.join("place.lrx")) {
+        Ok(text) => place::load(&text).map_err(|e| format!("place.lrx: {e}"))?.0,
+        Err(_) => baseplate(),
+    };
+    let mut services: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    services.sort();
+    while let Some(path) = services.pop() {
+        let service = path.file_name().unwrap().to_string_lossy().into_owned();
+        if service == "StarterPlayer" {
+            services.extend(std::fs::read_dir(&path).map_err(|e| e.to_string())?.map(|e| e.unwrap().path()));
+            continue;
+        }
+        let parent = container(&tree, &service).ok_or(format!("{service} is not a place scripts can go"))?;
+        add_folder(&mut tree, parent, &path)?;
+    }
+    Ok(tree)
 }
 
 /// A flat baseplate with a spawn, like a new place.
@@ -148,7 +158,9 @@ fn container(tree: &InstanceTree, name: &str) -> Option<InstanceId> {
         "ServerStorage" => tree.service(ClassKind::ServerStorage)?,
         "StarterGui" => tree.service(ClassKind::StarterGui)?,
         "StarterPack" => tree.service(ClassKind::StarterPack)?,
-        "StarterPlayerScripts" => tree.starter_scripts(ClassKind::StarterPlayerScripts)?,
+        "StarterPlayerScripts" | "ReplicatedFirst" => {
+            tree.starter_scripts(ClassKind::StarterPlayerScripts)?
+        }
         "StarterCharacterScripts" => tree.starter_scripts(ClassKind::StarterCharacterScripts)?,
         _ => return None,
     })
@@ -161,25 +173,61 @@ fn add_folder(tree: &mut InstanceTree, parent: InstanceId, dir: &Path) -> Result
     for path in entries {
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.is_dir() {
-            let folder = tree.create(ClassKind::Folder, file).map_err(|e| e.to_string())?;
-            tree.set_parent(folder, Some(parent)).map_err(|e| e.to_string())?;
+            let init = [
+                "init.luau",
+                "init.lua",
+                "init.server.luau",
+                "init.server.lua",
+                "init.client.luau",
+                "init.client.lua",
+            ]
+            .iter()
+            .map(|n| path.join(n))
+            .find(|p| p.is_file());
+            let folder = match init {
+                Some(init) => {
+                    let kind = init.file_name().unwrap().to_string_lossy().into_owned();
+                    add_script(tree, parent, &init, &kind, &file)?
+                }
+                None => {
+                    let folder = tree.create(ClassKind::Folder, file).map_err(|e| e.to_string())?;
+                    tree.set_parent(folder, Some(parent)).map_err(|e| e.to_string())?;
+                    folder
+                }
+            };
             add_folder(tree, folder, &path)?;
             continue;
         }
+        if file.starts_with("init.") {
+            continue;
+        }
         let Some(stem) = file.strip_suffix(".luau").or_else(|| file.strip_suffix(".lua")) else { continue };
-        let (class, name) = if let Some(n) = stem.strip_suffix(".server") {
-            (ClassKind::Script, n)
-        } else if let Some(n) = stem.strip_suffix(".client") {
-            (ClassKind::LocalScript, n)
-        } else {
-            (ClassKind::ModuleScript, stem)
-        };
-        let source = std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
-        let script = tree.create(class, name).map_err(|e| e.to_string())?;
-        tree.set(script, Property::Source, PropertyValue::String(source)).map_err(|e| e.to_string())?;
-        tree.set_parent(script, Some(parent)).map_err(|e| e.to_string())?;
+        let name = stem.strip_suffix(".server").or_else(|| stem.strip_suffix(".client")).unwrap_or(stem);
+        add_script(tree, parent, &path, &file, name)?;
     }
     Ok(())
+}
+
+fn add_script(
+    tree: &mut InstanceTree,
+    parent: InstanceId,
+    path: &Path,
+    file: &str,
+    name: &str,
+) -> Result<InstanceId, String> {
+    let stem = file.strip_suffix(".luau").or_else(|| file.strip_suffix(".lua")).unwrap_or(file);
+    let class = if stem.ends_with(".server") {
+        ClassKind::Script
+    } else if stem.ends_with(".client") {
+        ClassKind::LocalScript
+    } else {
+        ClassKind::ModuleScript
+    };
+    let source = std::fs::read_to_string(path).map_err(|e| format!("{file}: {e}"))?;
+    let script = tree.create(class, name).map_err(|e| e.to_string())?;
+    tree.set(script, Property::Source, PropertyValue::String(source)).map_err(|e| e.to_string())?;
+    tree.set_parent(script, Some(parent)).map_err(|e| e.to_string())?;
+    Ok(script)
 }
 
 /// Starts `tree` as a solo game with a character, the way the editor's
