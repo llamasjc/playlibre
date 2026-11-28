@@ -79,7 +79,13 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS trades_from ON trades(from_id, state);
         CREATE INDEX IF NOT EXISTS trades_to ON trades(to_id, state);",
     )
-    .map_err(|e| format!("could not set up limited items: {e}"))
+    .map_err(|e| format!("could not set up limited items: {e}"))?;
+    db.execute(
+        "INSERT OR IGNORE INTO limited (item_id, stock, ends, sold, made) VALUES (?1, ?2, NULL, 0, 0)",
+        params![wallet::CREDIT_CROWN, wallet::CREDIT_CROWN_STOCK],
+    )
+    .map_err(|e| format!("could not set up the Credit Crown: {e}"))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +201,9 @@ pub(crate) async fn make_limited(
         &m.signature,
         m.time,
     )?;
+    if !owner::is_owner(&db, &m.player_id) {
+        return Err((StatusCode::FORBIDDEN, "only PlayLibre makes limited items".into()));
+    }
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if m.stock.is_none() && m.days.is_none() {
         return bad("give it a stock, a number of days on sale, or both");

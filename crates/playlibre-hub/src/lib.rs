@@ -189,8 +189,9 @@ pub use social::{
 };
 pub use stats::{Crash, CrashGroup, PING_EVERY_SECS, Ping, Share, Usage, UsageDay, admin_message};
 pub use wallet::{
-    Buy, CURRENCY, Entry, MAX_PRICE, Refused, Sale, SetPrice, Wallet, balance, buy, buy_message, credit,
-    debit, free_to_take, has, history, owns, price_message, spent, take_back_free, top_up, wallet_message,
+    Buy, CREDIT_CROWN, CREDIT_CROWN_PRICE, CREDIT_CROWN_STOCK, CURRENCY, Entry, MAX_PRICE, Refused, Sale,
+    SetPrice, Wallet, balance, buy, buy_message, credit, debit, free_to_take, has, history, owns,
+    price_message, spent, take_back_free, top_up, wallet_message,
 };
 
 /// The port a Hub listens on unless told otherwise.
@@ -499,6 +500,39 @@ pub fn valid_account_name(name: &str) -> bool {
     (3..=20).contains(&name.len())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && name.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+pub const FOUNDERS: u64 = 100;
+pub const FOUNDER_HAT: &str = "Tall hat";
+
+pub fn founder(db: &Connection, player_id: &str) -> bool {
+    db.query_row(
+        "SELECT COALESCE((SELECT number FROM accounts WHERE player_id = ?1),
+                         (SELECT COALESCE(MAX(number), -1) + 1 FROM accounts))",
+        params![player_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|n| (0..FOUNDERS as i64).contains(&n))
+}
+
+fn wears_founder_hat(look: &serde_json::Value) -> bool {
+    look.get("hat").and_then(serde_json::Value::as_str) == Some(FOUNDER_HAT)
+}
+
+fn take_founder_hats(db: &Connection) -> rusqlite::Result<()> {
+    let wearing: Vec<(String, String)> = db
+        .prepare("SELECT player_id, look FROM accounts WHERE number >= ?1 AND look LIKE '%Tall hat%'")?
+        .query_map(params![FOUNDERS as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, look) in wearing {
+        let Ok(mut look) = serde_json::from_str::<serde_json::Value>(&look) else { continue };
+        if !wears_founder_hat(&look) {
+            continue;
+        }
+        look["hat"] = "No hat".into();
+        db.execute("UPDATE accounts SET look = ?2 WHERE player_id = ?1", params![id, look.to_string()])?;
+    }
+    Ok(())
 }
 
 /// Gives every account without a number the next ones, in the order they joined.
@@ -1049,6 +1083,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     // Hubs from before account numbers: number everyone in the order they joined.
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN number INTEGER", []);
     number_accounts(&db).map_err(|e| format!("could not number the Hub's accounts: {e}"))?;
+    take_founder_hats(&db).map_err(|e| format!("could not check founder hats: {e}"))?;
     social::create_tables(&db)?;
     parties::create_tables(&db)?;
     badges::create_tables(&db)?;
@@ -1707,6 +1742,12 @@ fn save_account(
     }
     if recovery::was_moved(&db, &account.player_id) {
         return Err((StatusCode::GONE, SIGNED_OUT.into()));
+    }
+    if wears_founder_hat(&account.look) && !founder(&db, &account.player_id) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("the {FOUNDER_HAT} is for the first {FOUNDERS} accounts"),
+        ));
     }
     if !wallet::may_wear(&db, &account.player_id, &account.look) {
         return Err((StatusCode::PAYMENT_REQUIRED, "buy that hat in the shop first".into()));

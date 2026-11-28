@@ -56,6 +56,7 @@ const C = {
 // The avatar, the same file the app is built with.
 const AVATAR = await fetch('/avatar.json').then((r) => r.json());
 const HATS = AVATAR.hats.map((h) => h.name);
+const FOUNDERS = 100;
 
 // The bot check for new accounts, and password stretching, as the Hub asks.
 const WORK_BITS = 20;
@@ -2878,7 +2879,7 @@ function avatar() {
     const same = (hat) => look.item && JSON.stringify(look.item.json) === JSON.stringify(hat.json);
     panel = [
       el('div', { class: 'owns' },
-        HATS.map((h) => tile(look.hat === h && !look.item, lookPicture({ ...lookFor(0n), hat: h }, 'head', 84), h, () => { look.hat = h; delete look.item; changed(); })),
+        HATS.filter((h) => h !== 'Tall hat' || (data.me?.number ?? FOUNDERS) < FOUNDERS || look.hat === h).map((h) => tile(look.hat === h && !look.item, lookPicture({ ...lookFor(0n), hat: h }, 'head', 84), h, () => { look.hat = h; delete look.item; changed(); })),
         hats.map(([item, hat]) => tile(same(hat), itemPicture(item, 84), item.name, () => { look.item = hat; wear(item); changed(); }))),
       look.hat !== 'No hat' && !look.item && [el('div', { class: 'caps' }, 'Hat colour'), swatches('hat_color', AVATAR.clothes)],
       !hats.length && none,
@@ -4071,7 +4072,7 @@ function itemPage() {
         session && !mine && el('button', { class: 'chip', onclick: () => startReport('item', item.item_id, item.name) }, icon(ICON.flag), 'Report')),
       mine && el('div', { class: 'form-actions' }, box,
         el('button', { class: 'chip', onclick: () => priceItem(item, Math.max(0, Math.min(100000, Math.floor(Number(box.value) || 0)))) }, 'Set price')),
-      mine && !item.limited && item.price > 0 && el('div', { class: 'form-actions' }, limitedFields(item)),
+      mine && data.me?.admin && !item.limited && item.price > 0 && el('div', { class: 'form-actions' }, limitedFields(item)),
       item.limited && session && salesPanel(item.item_id),
       reportPanel('item', item.item_id))));
   return out;

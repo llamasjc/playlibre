@@ -3,6 +3,13 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **Credit Crown:** the first limited item, 25 copies at 10,000 Credits in
+  the shop. Only PlayLibre makes limited items.
+- **Tall hat:** only the first 100 accounts can wear it. Later accounts
+  wearing it go back to no hat.
+
 ## 0.1.27 (2026-11-28)
 
 - **Scripts:** a BillboardGui's `Adornee` and `SizeOffset` place it, an

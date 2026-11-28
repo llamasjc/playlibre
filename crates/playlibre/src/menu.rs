@@ -809,7 +809,12 @@ impl Menu {
                     Part::Hats => {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                            let founder =
+                                platform.account.as_ref().is_some_and(|a| a.number < playlibre_hub::FOUNDERS);
                             for hat in Hat::ALL {
+                                if hat == Hat::TallHat && !founder && look.hat != hat {
+                                    continue;
+                                }
                                 let shown = Look { hat, item: None, ..Look::for_player(0) };
                                 let on = look.hat == hat && look.item.is_none();
                                 if tile(ui, &shown, true, t(hat.name()), on).clicked() {
