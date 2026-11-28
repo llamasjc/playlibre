@@ -1186,11 +1186,14 @@ pub fn fall_apart(
     for (piece, details) in &riding {
         stick(tree, *piece, details);
     }
-    // It topples backwards: the higher a piece, the harder it goes back,
+    // It topples the way it was going, or backwards: the higher a piece, the harder it goes,
     // and everything spreads out a little and tumbles.
     let facing = tree.get_vec3(limbs.torso, Property::Orientation).unwrap_or_default();
     let turn = Rotation::from_orientation(facing);
-    let (back, side) = (turn.apply(Vec3::new(0.0, 0.0, 1.0)), turn.apply(Vec3::new(1.0, 0.0, 0.0)));
+    let moving = Vec3::new(carried.x, 0.0, carried.z);
+    let back =
+        if moving.length() > 1.0 { moving.normalize_or_zero() } else { turn.apply(Vec3::new(0.0, 0.0, 1.0)) };
+    let side = Vec3::new(0.0, 1.0, 0.0).cross(back);
     let floor = middle.y - 3.0;
     if together {
         // Held to the torso, the body falls back as one.
