@@ -286,12 +286,14 @@ type PartPieces = (
 ///
 /// This does a full pass each frame, which is fine for hundreds of parts.
 /// It will move to the tree's change journal when worlds get bigger.
+type ViewCamera = (&'static GlobalTransform, &'static Projection);
+
 fn sync_parts(
     engine: NonSend<EngineState>,
     mut entities: ResMut<PartEntities>,
     mut commands: Commands,
     mut parts: Query<PartPieces, With<PartLink>>,
-    cameras: Query<&GlobalTransform, (With<Camera3d>, Without<PartLink>)>,
+    cameras: Query<ViewCamera, (With<Camera3d>, Without<PartLink>)>,
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
@@ -317,11 +319,17 @@ fn sync_parts(
     // changed (the tree's touched log) are copied, and the whole workspace
     // is looked over only when parts come or go, the camera moves a fair
     // bit, or now and then to be sure.
-    let eye = cameras.iter().next().map(|t| t.translation());
+    let eye = cameras.iter().next().map(|(t, _)| t.translation());
+    let fov = match cameras.iter().next().map(|(_, p)| p) {
+        Some(Projection::Perspective(p)) => p.fov,
+        _ => 70f32.to_radians(),
+    };
+    let lens = lens_reach(1.0, fov);
     let detail = engine.is_playing();
     let radius = if detail {
         // (No further than the camera sees at this graphics level.)
-        streaming_radius(&tree).min(quality.as_ref().map_or(f32::INFINITY, |q| q.view_distance() + 50.0))
+        streaming_radius(&tree)
+            .min(quality.as_ref().map_or(f32::INFINITY, |q| lens_reach(q.view_distance(), fov) + 50.0))
     } else {
         f32::INFINITY
     };
@@ -383,7 +391,9 @@ fn sync_parts(
         };
         let d = (Vec3::new(pos.x, pos.y, pos.z).distance(eye) - size.length() * 0.5).max(0.0);
         let limit = if detail {
-            radius.min((size.x.max(size.y).max(size.z) * DETAIL_PER_STUD * small).max(DETAIL_MIN * small))
+            radius.min(
+                (size.x.max(size.y).max(size.z) * DETAIL_PER_STUD * small).max(DETAIL_MIN * small) * lens,
+            )
         } else {
             radius
         };
@@ -1337,7 +1347,7 @@ fn auto_quality(
     let msaa = if quality.smoothing() { Msaa::Sample4 } else { Msaa::Off };
     for (entity, mut projection, mut samples) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
-            p.far = quality.view_distance();
+            p.far = lens_reach(quality.view_distance(), p.fov);
         }
         samples.set_if_neq(msaa);
         commands.entity(entity).insert(quality.shadow_filter());
@@ -2362,9 +2372,15 @@ pub fn first_person(rig: &CameraRig) -> bool {
     rig.mode == CameraMode::Follow && rig.following.is_some() && rig.zoom <= crate::camera::FIRST_PERSON
 }
 
+pub fn lens_reach(distance: f32, fov: f32) -> f32 {
+    let usual = 35f32.to_radians().tan();
+    distance * (usual / (fov * 0.5).tan().max(1e-3)).max(1.0)
+}
+
 fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,
+    quality: Option<Res<GraphicsQuality>>,
     mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection)>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -2413,6 +2429,9 @@ fn follow_camera(
             && (p.fov - wanted_fov).abs() > 1e-4
         {
             p.fov = wanted_fov;
+            if let Some(q) = &quality {
+                p.far = lens_reach(q.view_distance(), wanted_fov);
+            }
         }
         if engine.is_playing() {
             rig.mode = CameraMode::Follow;
@@ -2430,7 +2449,7 @@ fn follow_camera(
             continue;
         };
         let mut tree = engine.tree.borrow_mut();
-        if scripted {
+        if scripted || session.is_some_and(|s| s.camera_moved()) {
             let pos = tree.get_vec3(cam, Property::Position).unwrap_or_default();
             let orientation = tree.get_vec3(cam, Property::Orientation).unwrap_or_default();
             transform.translation = to_bevy(pos);

@@ -307,6 +307,15 @@ impl Importer<'_> {
                 let class = names::service_alias(inst.class.as_str());
                 match names::class_from_name(class).and_then(|c| tree.service(c)) {
                     Some(service) => {
+                        if inst.class == "Workspace"
+                            && !inst.properties.contains_key(&"FallenPartsDestroyHeight".into())
+                        {
+                            let _ = tree.set(
+                                service,
+                                Property::FallenPartsDestroyHeight,
+                                PropertyValue::Number(-500.0),
+                            );
+                        }
                         importer.properties(tree, inst, service);
                         importer.children(tree, inst, service);
                     }

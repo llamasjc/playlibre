@@ -78,9 +78,13 @@ pub fn keep_in_place(tree: &mut InstanceTree, joint: InstanceId) {
 /// and motors hold at the place their C0 and C1 give, working out from
 /// each assembly's root (which physics moves) so the root itself stays put.
 pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
+    pose_joints_of(tree, dt, &|_| true);
+}
+
+pub fn pose_joints_of(tree: &mut InstanceTree, dt: f32, ours: &dyn Fn(InstanceId) -> bool) {
     let ws = tree.workspace();
     let motors = tree.descendants_of_class(ws, ClassKind::Motor6D);
-    for motor in motors {
+    for motor in motors.into_iter().filter(|m| ours(*m)) {
         let now = tree.get_number(motor, Property::CurrentAngle).unwrap_or(0.0);
         let want = tree.get_number(motor, Property::DesiredAngle).unwrap_or(0.0);
         let step = tree.get_number(motor, Property::MaxVelocity).unwrap_or(0.0).abs() * f64::from(dt) * 60.0;
@@ -91,6 +95,7 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
     }
     // Each part's joints with C0 and C1: (joint, other part, this is Part0).
     let mut links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>> = HashMap::new();
+    let mut bodies: HashSet<InstanceId> = HashSet::new();
     for class in [ClassKind::Weld, ClassKind::Motor6D] {
         for joint in tree.descendants_of_class(ws, class) {
             // A character's own joints: the engine poses its body itself.
@@ -98,6 +103,12 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
                 || crate::character::is_body_joint(tree, joint)
             {
                 continue;
+            }
+            if tree.name(joint).is_ok_and(|n| n == crate::character::joints::NECK)
+                && let Some(model) =
+                    tree.parent(joint).ok().flatten().and_then(|h| tree.parent(h).ok().flatten())
+            {
+                bodies.insert(model);
             }
             let (Some(a), Some(b)) =
                 (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
@@ -116,6 +127,9 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
     }
     for parts in assemblies(tree) {
         let root = root_of(tree, &parts);
+        if !ours(root) {
+            continue;
+        }
         let mut done: HashSet<InstanceId> = HashSet::from([root]);
         let mut queue = std::collections::VecDeque::from([root]);
         while let Some(at) = queue.pop_front() {
@@ -153,6 +167,9 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
                 queue.push_back(other);
             }
         }
+    }
+    for model in bodies.into_iter().filter(|m| ours(*m)) {
+        crate::character::stick_to_head(tree, model);
     }
 }
 

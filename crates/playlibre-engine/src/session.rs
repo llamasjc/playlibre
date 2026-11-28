@@ -358,6 +358,7 @@ pub struct PlaySession {
     pub(crate) player_answers: Vec<(InstanceId, playlibre_instance::serde_json::Value)>,
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
+    camera_moved: bool,
 }
 
 impl PlaySession {
@@ -412,6 +413,7 @@ impl PlaySession {
             host_asks: Vec::new(),
             player_answers: Vec::new(),
             place_id: 0,
+            camera_moved: false,
         };
         // Scripts find the camera through the workspace, so it exists from the start.
         session.camera = {
@@ -1275,6 +1277,10 @@ impl PlaySession {
         self.local().and_then(|i| self.avatars[i].character)
     }
 
+    pub fn camera_moved(&self) -> bool {
+        self.camera_moved
+    }
+
     /// The workspace camera: the view writes where it is each frame, or
     /// follows it when scripts have taken it over.
     pub fn camera(&self) -> Option<InstanceId> {
@@ -1666,6 +1672,7 @@ impl PlaySession {
     /// the reference platform does): a screen that a handler turns straight back on never
     /// shows off for a frame.
     pub(crate) fn settle_changes(&mut self) {
+        self.camera_moved = self.runtime.take_camera_set();
         for _ in 0..4 {
             let changes = self.runtime.tree().borrow_mut().drain_changes();
             if changes.is_empty() {

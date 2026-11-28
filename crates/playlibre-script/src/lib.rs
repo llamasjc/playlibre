@@ -644,6 +644,10 @@ impl ScriptRuntime {
     }
 
     /// Takes the players whose characters `LoadCharacter` asked to respawn.
+    pub fn take_camera_set(&self) -> bool {
+        bindings::host(&self.lua).camera_set.replace(false)
+    }
+
     pub fn take_load_requests(&self) -> Vec<InstanceId> {
         world::take_load_requests(&self.lua)
     }

@@ -3177,6 +3177,7 @@ impl PlaySession {
         let at = Instant::now();
         self.settle_changes();
         change_events += at.elapsed().as_secs_f64();
+        crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         let mut physics = 0.0;
         if let Some(index) = self.avatars.iter().position(|a| !a.remote) {
             self.advance_hold(index, dt);
