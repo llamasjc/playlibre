@@ -282,7 +282,8 @@ fn creators_share_hats_and_others_find_and_wear_them() {
     };
     assert!(client.share_item(&bad).is_err());
 
-    let found = client.catalog("top hat").unwrap();
+    let found: Vec<_> =
+        client.catalog("top hat").unwrap().into_iter().filter(|i| i.creator_id == me).collect();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].data, hat);
     client.wore(&shared.item_id).unwrap();

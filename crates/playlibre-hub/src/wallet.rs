@@ -53,67 +53,15 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("could not set up wallets: {e}"))?;
     let _ = db.execute("ALTER TABLE items ADD COLUMN price INTEGER NOT NULL DEFAULT 0", []);
-    for (id, name, price, parts) in shop_items() {
-        let data = serde_json::json!({ "name": name, "parts": parts }).to_string();
+    for (id, name, kind, price, data) in crate::shop::items() {
         db.execute(
             "INSERT OR IGNORE INTO items (item_id, creator_id, name, kind, data, wears, created, price)
-             VALUES (?1, 'playlibre', ?2, 'hat', ?3, 0, 0, ?4)",
-            params![id, name, data, price],
+             VALUES (?1, 'playlibre', ?2, ?3, ?4, 0, 0, ?5)",
+            params![id, name, kind, data.to_string(), price],
         )
         .map_err(|e| format!("could not set up the shop: {e}"))?;
     }
     Ok(())
-}
-
-fn shop_items() -> Vec<(&'static str, &'static str, u32, serde_json::Value)> {
-    use serde_json::json;
-    let part = |size: [f32; 3], at: [f32; 3], turn: [f32; 3], shape: &str, color: [u8; 3], neon: bool| json!({ "size": size, "at": at, "turn": turn, "shape": shape, "color": color, "neon": neon });
-    let flat = [0.0, 0.0, 0.0];
-    vec![
-        (
-            "shop-party-hat",
-            "Party hat",
-            50,
-            json!([
-                part([1.2, 0.4, 1.2], [0.0, 0.9, 0.0], flat, "Block", [226, 86, 150], false),
-                part([0.8, 0.4, 0.8], [0.0, 1.3, 0.0], flat, "Block", [250, 220, 70], false),
-                part([0.45, 0.4, 0.45], [0.0, 1.7, 0.0], flat, "Block", [226, 86, 150], false),
-                part([0.35, 0.35, 0.35], [0.0, 2.05, 0.0], flat, "Ball", [240, 240, 240], false),
-            ]),
-        ),
-        (
-            "shop-headphones",
-            "Headphones",
-            80,
-            json!([
-                part([1.9, 0.2, 0.3], [0.0, 0.85, 0.0], flat, "Block", [40, 40, 46], false),
-                part([0.2, 0.9, 0.3], [-0.9, 0.4, 0.0], flat, "Block", [40, 40, 46], false),
-                part([0.2, 0.9, 0.3], [0.9, 0.4, 0.0], flat, "Block", [40, 40, 46], false),
-                part([0.3, 0.6, 0.6], [-0.95, -0.1, 0.0], flat, "Block", [70, 150, 230], false),
-                part([0.3, 0.6, 0.6], [0.95, -0.1, 0.0], flat, "Block", [70, 150, 230], false),
-            ]),
-        ),
-        (
-            "shop-viking-helmet",
-            "Viking helmet",
-            120,
-            json!([
-                part([1.75, 0.5, 1.55], [0.0, 0.95, 0.0], flat, "Block", [150, 150, 160], false),
-                part([1.8, 0.15, 1.6], [0.0, 0.75, 0.0], flat, "Block", [120, 80, 50], false),
-                part([0.25, 0.7, 0.25], [-1.0, 1.2, 0.0], [0.0, 0.0, 25.0], "Block", [240, 230, 200], false),
-                part([0.25, 0.7, 0.25], [1.0, 1.2, 0.0], [0.0, 0.0, -25.0], "Block", [240, 230, 200], false),
-            ]),
-        ),
-        (
-            "shop-star-crown",
-            "Star crown",
-            200,
-            json!([
-                part([1.7, 0.35, 1.5], [0.0, 0.88, 0.0], flat, "Block", [250, 200, 60], false),
-                part([0.5, 0.5, 0.5], [0.0, 1.4, -0.5], flat, "Ball", [250, 250, 140], true),
-            ]),
-        ),
-    ]
 }
 
 pub fn balance(db: &Connection, player_id: &str) -> i64 {
