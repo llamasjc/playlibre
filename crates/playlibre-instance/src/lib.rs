@@ -1091,6 +1091,7 @@ impl ClassKind {
             Property::StudsOffset,
             Property::AlwaysOnTop,
             Property::MaxDistance,
+            Property::Adornee,
         ];
         const LIGHTING: &[Property] = &[
             Property::Name,

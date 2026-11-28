@@ -484,6 +484,7 @@ fn teleports_wait_for_the_host_and_places_know_who_they_are() {
         game_id: 3,
         place_id: 40,
         job_id: "job".into(),
+        creator_id: 7,
         private_server_id: "abc".into(),
         private_server_owner_id: 9,
     });
@@ -496,7 +497,7 @@ fn teleports_wait_for_the_host_and_places_know_who_they_are() {
         r#"
         local TeleportService = game:GetService("TeleportService")
         local player = game:GetService("Players"):GetPlayers()[1]
-        print(game.GameId, game.PlaceId, game.JobId, game.PrivateServerId, game.PrivateServerOwnerId)
+        print(game.GameId, game.PlaceId, game.JobId, game.PrivateServerId, game.PrivateServerOwnerId, game.CreatorId)
         local join = player:GetJoinData()
         print(join.SourcePlaceId, join.TeleportData.coins)
         local code, id = TeleportService:ReserveServer(41)
@@ -505,7 +506,7 @@ fn teleports_wait_for_the_host_and_places_know_who_they_are() {
         TeleportService:Teleport(40, player)
     "#,
     );
-    assert_eq!(printed(&rt)[..2], ["3 40 job abc 9".to_owned(), "41 5".to_owned()]);
+    assert_eq!(printed(&rt)[..2], ["3 40 job abc 9 7".to_owned(), "41 5".to_owned()]);
     let sent = rt.take_teleports();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].user_id, 7);

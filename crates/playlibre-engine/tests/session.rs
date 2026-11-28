@@ -1144,3 +1144,18 @@ fn local_scripts_can_take_over_the_players_controls() {
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert!(log.iter().any(|l| l == "pointing 1"), "{log:?}");
 }
+
+#[test]
+fn the_player_playing_their_own_game_is_its_creator() {
+    let mut tree = world();
+    let source = r#"
+        local Players = game:GetService("Players")
+        local player = Players:GetPlayers()[1] or Players.PlayerAdded:Wait()
+        print(game.CreatorId == player.UserId, game.CreatorId ~= 0)
+    "#;
+    script(&mut tree, "Owner", source);
+    let mut session = start_on(tree, true).unwrap();
+    session.step(DT, CharacterInput::default());
+    let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(log.iter().any(|l| l == "true true"), "{log:?}");
+}

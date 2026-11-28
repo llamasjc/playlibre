@@ -4087,6 +4087,10 @@ local function axis_setter(primary)
 	end
 end
 add(getters, "Attachment", {
+	CFrame = function(self)
+		local o = self.Orientation
+		return CFrame.new(self.Position) * CFrame.fromOrientation(math.rad(o.X), math.rad(o.Y), math.rad(o.Z))
+	end,
 	Axis = function(self)
 		return self.CFrame.XVector
 	end,
@@ -4102,7 +4106,29 @@ add(getters, "Attachment", {
 		return cf and cf.YVector
 	end,
 })
+local function set_attachment(self, cf)
+	local rx, ry, rz = cf:ToOrientation()
+	self.Position = cf.Position
+	self.Orientation = Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz))
+end
+local function attachment_parent(self)
+	local part = self.Parent
+	return part and part:IsA("BasePart") and part.CFrame or CFrame.identity
+end
 add(setters, "Attachment", {
+	CFrame = function(self, v)
+		set_attachment(self, v)
+	end,
+	WorldCFrame = function(self, v)
+		set_attachment(self, attachment_parent(self):ToObjectSpace(v))
+	end,
+	WorldPosition = function(self, v)
+		self.Position = attachment_parent(self):PointToObjectSpace(v)
+	end,
+	WorldOrientation = function(self, v)
+		local cf = CFrame.fromOrientation(math.rad(v.X), math.rad(v.Y), math.rad(v.Z))
+		set_attachment(self, CFrame.new(self.Position) * (attachment_parent(self).Rotation:Inverse() * cf))
+	end,
 	Axis = axis_setter(true),
 	SecondaryAxis = axis_setter(false),
 })

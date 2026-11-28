@@ -496,6 +496,15 @@ impl ScriptRuntime {
         bindings::host(&self.lua).world.borrow_mut().teleports.identity = identity;
     }
 
+    /// Makes `user_id` the game's author unless one is already known.
+    pub fn set_default_creator(&self, user_id: i64) {
+        let host = bindings::host(&self.lua);
+        let mut world = host.world.borrow_mut();
+        if world.teleports.identity.creator_id == 0 {
+            world.teleports.identity.creator_id = user_id;
+        }
+    }
+
     /// What a player arrived with, for `Player:GetJoinData()`.
     pub fn set_join_data(&self, user_id: i64, join: JoinData) {
         bindings::host(&self.lua).world.borrow_mut().teleports.joins.insert(user_id, join);

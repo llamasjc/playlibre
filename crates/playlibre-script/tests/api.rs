@@ -1361,7 +1361,7 @@ fn joints_worlds_terrain_copies_and_older_names() {
         rocket:Fire()
         local att = Instance.new("Attachment")
         att.Axis = Vector3.new(0, 0, 1)
-        print(att.Axis, att.SecondaryAxis.Y)
+        print(att.Axis:FuzzyEq(Vector3.zAxis), math.round(att.SecondaryAxis.Y))
     "##,
     );
     assert_eq!(
@@ -1383,7 +1383,7 @@ fn joints_worlds_terrain_copies_and_older_names() {
             "3 Walk number",
             "false Http requests are not enabled",
             "Path",
-            "0, 0, 1 1",
+            "true 1",
         ]
     );
 }
@@ -1702,4 +1702,27 @@ fn window_focus_shared_tables_and_mesh_colours() {
         "#,
     );
     assert_eq!(printed(&rt), vec!["true", "7", "true"]);
+}
+
+#[test]
+fn attachment_frames_and_billboard_adornees() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part.Position = Vector3.new(10, 0, 0)
+        part.Parent = workspace
+        local a = Instance.new("Attachment")
+        a.Parent = part
+        a.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, math.rad(90), 0)
+        print(a.Position, math.round(a.Orientation.Y), a.WorldPosition)
+        a.WorldPosition = Vector3.new(11, 1, 1)
+        print(a.CFrame.Position)
+        local gui = Instance.new("BillboardGui")
+        gui.Adornee = part
+        print(gui.Adornee == part)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["1, 2, 3 90 11, 2, 3", "1, 1, 1", "true"]);
 }
