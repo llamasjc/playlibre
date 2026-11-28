@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use bevy::camera::visibility::NoFrustumCulling;
-use bevy::post_process::bloom::{Bloom, BloomPrefilter};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
@@ -37,7 +37,10 @@ pub struct BloomLook {
     pub intensity: f32,
     pub spread: f32,
     pub threshold: f32,
+    pub additive: bool,
 }
+
+pub const NEON_BLOOM: BloomLook = BloomLook { intensity: 0.25, spread: 0.3, threshold: 1.2, additive: true };
 
 /// The bloom the tree asks for, if any.
 pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
@@ -48,6 +51,7 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
         intensity: (n(Property::BloomIntensity, 1.0) * 0.25).clamp(0.0, 1.0),
         spread: (n(Property::BloomSize, 24.0) / 56.0).clamp(0.0, 0.95),
         threshold: (n(Property::Threshold, 2.0) * 0.5).max(0.0),
+        additive: false,
     })
 }
 
@@ -94,7 +98,10 @@ fn sync_screen_effects(
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let tree = engine.tree.borrow();
-    let wanted = bloom_look(&tree).filter(|_| quality.as_ref().is_none_or(|q| q.bloom()));
+    let wanted = match bloom_look(&tree) {
+        Some(look) => quality.as_ref().is_none_or(|q| q.bloom()).then_some(look),
+        None => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
+    };
     let grade = grading(&tree);
     for (entity, bloom, current) in &cameras {
         if wanted != *shown || (wanted.is_some() != bloom.is_some()) {
@@ -104,6 +111,11 @@ fn sync_screen_effects(
                         intensity: look.intensity,
                         low_frequency_boost: look.spread,
                         prefilter: BloomPrefilter { threshold: look.threshold, threshold_softness: 0.3 },
+                        composite_mode: if look.additive {
+                            BloomCompositeMode::Additive
+                        } else {
+                            BloomCompositeMode::EnergyConserving
+                        },
                         ..Bloom::NATURAL
                     });
                 }
