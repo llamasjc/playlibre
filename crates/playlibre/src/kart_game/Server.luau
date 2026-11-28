@@ -1195,6 +1195,8 @@ Players.PlayerRemoving:Connect(function(player)
 	end
 end)
 
+local moved = false
+
 local function update(dt)
 	local phase = folder:GetAttribute("Phase")
 	if phase == "menu" then
@@ -1258,6 +1260,7 @@ local function update(dt)
 		return
 	end
 	-- Racing.
+	moved = true
 	raceClock += dt
 	folder:SetAttribute("Clock", math.floor(raceClock * 100) / 100)
 	for _, r in racers do
@@ -1279,13 +1282,6 @@ local function update(dt)
 			end
 		end
 	end
-	for _, r in racers do
-		place(r)
-		publish(r)
-		if r.player and r.seat and r.seat.Occupant == nil then
-			seatPlayer(r)
-		end
-	end
 	if finishTimer then
 		finishTimer -= dt
 		folder:SetAttribute("FinishIn", math.max(0, math.ceil(finishTimer)))
@@ -1298,14 +1294,28 @@ local function update(dt)
 	end
 end
 
+local function show()
+	for _, r in racers do
+		place(r)
+		publish(r)
+		if r.player and r.seat and r.seat.Occupant == nil then
+			seatPlayer(r)
+		end
+	end
+end
+
 buildTrack(1)
 showVotes()
 
 RunService.Heartbeat:Connect(function(dt)
 	-- Small steps, so fast karts don't skip through walls or boxes.
 	dt = math.min(dt, 0.1)
-	local steps = math.max(1, math.ceil(dt / (1 / 60) - 0.01))
+	local steps = math.max(1, math.ceil(dt / (1 / 30) - 0.01))
 	for _ = 1, steps do
 		update(dt / steps)
+	end
+	if moved then
+		moved = false
+		show()
 	end
 end)
