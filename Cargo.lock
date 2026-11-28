@@ -7223,6 +7223,7 @@ dependencies = [
 name = "playlibre-tests"
 version = "0.1.26"
 dependencies = [
+ "bevy",
  "playlibre-engine",
  "playlibre-instance",
  "playlibre-rbx",

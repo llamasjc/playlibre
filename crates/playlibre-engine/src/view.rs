@@ -613,6 +613,7 @@ impl Plugin for RenderPlugin {
                     update_meshes,
                     use_mesh_files,
                     model_detail,
+                    shape_detail,
                     use_mesh_textures,
                     crate::clusters::cluster_parts,
                 )
@@ -646,6 +647,9 @@ pub(crate) struct PartMeshes {
     pub(crate) ball: Handle<Mesh>,
     pub(crate) cylinder: Handle<Mesh>,
     pub(crate) wedge: Handle<Mesh>,
+    /// Rougher balls and cylinders, for parts far from the camera.
+    pub(crate) ball_far: Handle<Mesh>,
+    pub(crate) cylinder_far: Handle<Mesh>,
     /// A 1 by 1 square facing +Z, for decals.
     pub(crate) quad: Handle<Mesh>,
 }
@@ -657,6 +661,15 @@ impl PartMeshes {
             PartShape::Ball => self.ball.clone(),
             PartShape::Cylinder => self.cylinder.clone(),
             PartShape::Wedge => self.wedge.clone(),
+        }
+    }
+
+    /// The rough copy of `shape`'s mesh, if it has one.
+    fn far(&self, shape: PartShape) -> Option<&Handle<Mesh>> {
+        match shape {
+            PartShape::Ball => Some(&self.ball_far),
+            PartShape::Cylinder => Some(&self.cylinder_far),
+            _ => None,
         }
     }
 }
@@ -995,12 +1008,11 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
     // Parts are unit meshes scaled by their Size.
     commands.insert_resource(PartMeshes {
         block: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        ball: meshes.add(Sphere::new(0.5).mesh().uv(32, 18)),
-        cylinder: meshes.add(
-            Mesh::from(Cylinder::new(0.5, 1.0))
-                .rotated_by(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
-        ),
+        ball: meshes.add(Sphere::new(0.5).mesh().uv(24, 14)),
+        cylinder: meshes.add(cylinder_mesh(24)),
         wedge: meshes.add(wedge_mesh()),
+        ball_far: meshes.add(Sphere::new(0.5).mesh().uv(12, 8)),
+        cylinder_far: meshes.add(cylinder_mesh(10)),
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
     });
     commands.insert_resource(material_textures(&mut images));
@@ -1031,6 +1043,15 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(ClearColor(Color::srgb(0.42, 0.66, 0.96)));
+}
+
+/// A cylinder along X, one stud across and long, with `sides` sides.
+fn cylinder_mesh(sides: u32) -> Mesh {
+    Cylinder::new(0.5, 1.0)
+        .mesh()
+        .resolution(sides)
+        .build()
+        .rotated_by(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
 }
 
 /// The world's main light, moved by the time of day.
@@ -1237,7 +1258,7 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.phone && self.level < 8 {
+        if self.level < if self.phone { 8 } else { 7 } {
             bevy::light::ShadowFilteringMethod::Hardware2x2
         } else {
             bevy::light::ShadowFilteringMethod::Gaussian
@@ -1249,7 +1270,11 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        if self.phone && self.level < 8 { far.min(250.0) } else { far }
+        match (self.phone, self.level) {
+            (true, 0..=7) => far.min(250.0),
+            (false, 0..=7) => far.min(350.0),
+            _ => far,
+        }
     }
 
     /// How soon small parts stop being drawn while playing, as a share of
@@ -1273,6 +1298,12 @@ impl GraphicsQuality {
     /// Whether edges are smoothed (MSAA).
     pub fn smoothing(&self) -> bool {
         self.level >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
+    }
+
+    /// Whether edges are smoothed with MSAA, which draws each pixel four
+    /// times; below level 8 they are smoothed after drawing (FXAA) instead.
+    pub fn msaa(&self) -> bool {
+        self.smoothing() && self.level >= 8
     }
 
     pub fn bloom(&self) -> bool {
@@ -1344,13 +1375,14 @@ fn auto_quality(
         quality.smoothing_dropped = true;
     }
     quality.applied = Some(quality.level);
-    let msaa = if quality.smoothing() { Msaa::Sample4 } else { Msaa::Off };
+    let msaa = if quality.msaa() { Msaa::Sample4 } else { Msaa::Off };
+    let fxaa = bevy::anti_alias::fxaa::Fxaa { enabled: quality.smoothing() && !quality.msaa(), ..default() };
     for (entity, mut projection, mut samples) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
             p.far = lens_reach(quality.view_distance(), p.fov);
         }
         samples.set_if_neq(msaa);
-        commands.entity(entity).insert(quality.shadow_filter());
+        commands.entity(entity).insert((quality.shadow_filter(), fxaa.clone()));
     }
     let (cascades, size) = quality.shadow_detail();
     if shadow_map.size != size {
@@ -1799,6 +1831,46 @@ fn model_detail(
         let away = transform.translation.distance(eye) / size;
         let showing_far = mesh.0 == far;
         let wanted = if away > switch || (showing_far && away > switch * 0.9) { far } else { near };
+        if mesh.0 != wanted {
+            mesh.0 = wanted;
+        }
+    }
+}
+
+/// How far away, in times its biggest side, a ball or cylinder is drawn
+/// with its rough copy.
+const FAR_SHAPE: f32 = 25.0;
+
+/// Draws balls and cylinders far from the camera with fewer sides, a few
+/// times a second. Parts merged into a cluster are left as they are.
+fn shape_detail(
+    part_meshes: Res<PartMeshes>,
+    cameras: Query<&GlobalTransform, (With<Camera3d>, Without<PartLink>)>,
+    mut parts: Query<(&PartGeometry, &PartMeshFile, &Transform, &Visibility, &mut Mesh3d), With<PartLink>>,
+    mut frame: Local<u32>,
+) {
+    *frame = frame.wrapping_add(1);
+    if !frame.is_multiple_of(10) {
+        return;
+    }
+    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
+        return;
+    };
+    for (geometry, file, transform, visibility, mut mesh) in &mut parts {
+        let Some(far) = part_meshes.far(geometry.0) else {
+            continue;
+        };
+        if !file.0.is_empty() || *visibility == Visibility::Hidden {
+            continue;
+        }
+        let size = transform.scale.max_element().max(0.01);
+        let away = transform.translation.distance(eye) / size;
+        let showing_far = mesh.0 == *far;
+        let wanted = if away > FAR_SHAPE || (showing_far && away > FAR_SHAPE * 0.9) {
+            far.clone()
+        } else {
+            part_meshes.get(geometry.0)
+        };
         if mesh.0 != wanted {
             mesh.0 = wanted;
         }
@@ -3212,7 +3284,10 @@ mod tests {
         let phone = GraphicsQuality::new(false, 5).phone();
         assert!(phone.is_phone() && !computer.is_phone());
         assert_eq!(
-            (computer.shadow_filter(), phone.shadow_filter()),
+            (
+                GraphicsQuality::new(false, 7).shadow_filter(),
+                GraphicsQuality::new(false, 7).phone().shadow_filter()
+            ),
             (Filter::Gaussian, Filter::Hardware2x2)
         );
         assert!(phone.shadow_distance() < computer.shadow_distance());
@@ -3223,6 +3298,15 @@ mod tests {
         assert_eq!(top.shadow_filter(), Filter::Gaussian);
         assert_eq!(top.shadow_distance(), GraphicsQuality::new(false, 10).shadow_distance());
         assert_eq!((top.small_part_reach(), top.far_model()), (1.0, FAR_MODEL));
+    }
+
+    #[test]
+    fn edges_are_smoothed_after_drawing_below_level_8() {
+        let mid = GraphicsQuality::new(false, 6);
+        assert!(mid.smoothing() && !mid.msaa());
+        let top = GraphicsQuality::new(false, 8);
+        assert!(top.smoothing() && top.msaa());
+        assert!(!GraphicsQuality::new(false, 3).smoothing());
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
