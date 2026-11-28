@@ -41,6 +41,23 @@ const WORKLOADS: &[Workload] = &[
         about: "Luau maths, tables and strings with no engine calls",
         run: script_pure_luau,
     },
+    Workload {
+        name: "script_lookups",
+        about: "finding children, descendants and classes",
+        run: script_lookups,
+    },
+    Workload {
+        name: "script_methods",
+        about: "attributes, IsA, events and other method calls",
+        run: script_methods,
+    },
+    Workload { name: "script_maths", about: "CFrame and Vector3 maths", run: script_maths },
+    Workload { name: "script_tasks", about: "task.spawn, task.defer and coroutines", run: script_tasks },
+    Workload {
+        name: "script_frames",
+        about: "200 Heartbeat handlers moving parts each frame",
+        run: script_frames,
+    },
     Workload { name: "instance_churn", about: "scripts creating and destroying parts", run: instance_churn },
     Workload {
         name: "physics_falling_parts",
@@ -128,6 +145,119 @@ fn script_pure_luau() -> Duration {
         for _ in joined:gmatch("W%d+") do count += 1 end
         assert(count == 20000)"#,
     )
+}
+
+fn script_lookups() -> Duration {
+    time_script(
+        r#"
+        for m = 1, 50 do
+            local model = Instance.new("Model")
+            model.Name = "Model" .. m
+            for p = 1, 20 do
+                local part = Instance.new("Part")
+                part.Name = "Part" .. p
+                part.Anchored = true
+                part.Parent = model
+            end
+            Instance.new("Humanoid").Parent = model
+            model.Parent = workspace
+        end"#,
+        r#"
+        local found = 0
+        for round = 1, 40 do
+            for m = 1, 50 do
+                local model = workspace:FindFirstChild("Model" .. m)
+                local part = model:FindFirstChild("Part10")
+                if part and part:IsA("BasePart") then found += 1 end
+                if model:FindFirstChildOfClass("Humanoid") then found += 1 end
+                if model:FindFirstChildWhichIsA("BasePart") then found += 1 end
+                local direct = model.Part5
+                if direct.Parent == model then found += 1 end
+                for _, child in model:GetChildren() do
+                    if child:IsA("Part") then found += 1 end
+                end
+            end
+            found += #workspace:GetDescendants()
+        end
+        assert(found > 0)"#,
+    )
+}
+
+fn script_methods() -> Duration {
+    time_script(
+        r#"
+        local part = Instance.new("Part")
+        part.Anchored = true
+        part.Parent = workspace
+        local event = Instance.new("BindableEvent")
+        local heard = 0
+        event.Event:Connect(function(n) heard += n end)"#,
+        r#"
+        for i = 1, 20000 do
+            part:SetAttribute("Count", i)
+            local n = part:GetAttribute("Count")
+            local _ = part:IsA("BasePart"), part.ClassName, part:GetFullName()
+            event:Fire(1)
+            local _ = workspace.Gravity, game:GetService("Players"), part.Size.X
+        end
+        assert(heard == 20000)"#,
+    )
+}
+
+fn script_maths() -> Duration {
+    time_script(
+        "",
+        r#"
+        local cf = CFrame.new(0, 5, 0)
+        local acc = Vector3.zero
+        for i = 1, 100000 do
+            local turn = CFrame.Angles(0, math.rad(i % 360), 0)
+            cf = cf * turn * CFrame.new(0, 0, -0.1)
+            local look = cf.LookVector
+            acc += look * 0.5 + Vector3.new(1, 0, 0):Cross(look)
+            local _ = (cf.Position - acc).Magnitude, cf:Inverse(), cf:ToWorldSpace(turn)
+        end
+        assert(acc.Magnitude >= 0)"#,
+    )
+}
+
+fn script_tasks() -> Duration {
+    time_script(
+        "",
+        r#"
+        local done = 0
+        for i = 1, 20000 do
+            task.spawn(function(n) done += n end, 1)
+            local co = coroutine.wrap(function(a) local b = coroutine.yield(a + 1) return b * 2 end)
+            co(1)
+            co(2)
+        end
+        assert(done == 20000)"#,
+    )
+}
+
+fn script_frames() -> Duration {
+    let source = r#"
+        local RunService = game:GetService("RunService")
+        for i = 1, 200 do
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Position = Vector3.new(i * 3, 5, 0)
+            p.Parent = workspace
+            local t = 0
+            RunService.Heartbeat:Connect(function(dt)
+                t += dt
+                p.CFrame = CFrame.new(i * 3, 5 + math.sin(t), 0) * CFrame.Angles(0, t, 0)
+                p.Transparency = (math.sin(t) + 1) / 4
+            end)
+        end"#;
+    let mut session = script_session(source);
+    session.step(DT, CharacterInput::default());
+    let began = Instant::now();
+    for _ in 0..300 {
+        session.step(DT, CharacterInput::default());
+    }
+    began.elapsed()
 }
 
 fn instance_churn() -> Duration {

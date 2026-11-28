@@ -287,6 +287,11 @@ impl<T: UserData + MaybeSend + MaybeSync + 'static> IntoLua for T {
     fn into_lua(self, lua: &Lua) -> Result<Value> {
         Ok(Value::UserData(lua.create_userdata(self)?))
     }
+
+    #[inline]
+    unsafe fn push_into_stack(self, lua: &RawLua) -> Result<()> {
+        lua.push_new_userdata(self)
+    }
 }
 
 impl IntoLua for Error {
@@ -752,7 +757,7 @@ where
     T: IntoLua + AsRef<[u8]>,
 {
     let bytes = this.as_ref();
-    if lua.unlikely_memory_error() && bytes.len() < (1 << 30) {
+    if lua.unlikely_memory_error_for(bytes.len()) && bytes.len() < (1 << 30) {
         // Fast path: push directly into the Lua stack.
         ffi::lua_pushlstring(lua.state(), bytes.as_ptr() as *const _, bytes.len());
         return Ok(());

@@ -2315,6 +2315,27 @@ impl Lua {
         extra.app_data.try_insert(data)
     }
 
+    /// Sets the one fixed application data object, kept until the Lua
+    /// state is dropped. Gives `data` back if one is already set.
+    pub fn set_fixed_app_data<T: 'static>(&self, data: T) -> StdResult<(), T> {
+        let lua = self.lock();
+        let extra = unsafe { &*lua.extra.get() };
+        if extra.fixed_app_data.get().is_some() {
+            return Err(data);
+        }
+        let _ = extra.fixed_app_data.set(Box::new(data));
+        Ok(())
+    }
+
+    /// The object [`Lua::set_fixed_app_data`] set, if it is a `T`. It has no
+    /// borrow guard, so it is cheap enough to ask for on every call.
+    #[inline]
+    pub fn fixed_app_data<T: 'static>(&self) -> Option<&T> {
+        let lua = self.lock();
+        let extra = unsafe { &*lua.extra.get() };
+        extra.fixed_app_data.get()?.downcast_ref::<T>()
+    }
+
     /// Gets a reference to an application data object stored by [`Lua::set_app_data`] of type
     /// `T`.
     ///

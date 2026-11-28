@@ -982,7 +982,7 @@ impl ScriptRuntime {
     pub fn script_times(&self) -> Vec<(String, f64, u64)> {
         let host = bindings::host(&self.lua);
         let mut out: Vec<(String, f64, u64)> =
-            host.script_time.borrow().iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect();
+            host.script_time.borrow().iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }

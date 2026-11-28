@@ -920,7 +920,7 @@ fn query(
         match scope {
             None => geometry::parts_in_indexed(
                 &tree,
-                &crate::bindings::part_index(&host, &tree),
+                &crate::bindings::part_index(host, &tree),
                 region,
                 limit,
                 keep,
@@ -1005,7 +1005,7 @@ fn workspace_raycast(
         let hit = match scope {
             None => geometry::raycast_indexed(
                 &tree,
-                &crate::bindings::part_index(&host, &tree),
+                &crate::bindings::part_index(host, &tree),
                 origin,
                 direction,
                 keep,

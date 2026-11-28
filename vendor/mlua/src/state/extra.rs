@@ -49,6 +49,7 @@ pub(crate) struct ExtraData {
     // Containers to store arbitrary data (extensions)
     pub(super) app_data: AppData,
     pub(super) app_data_priv: AppData,
+    pub(super) fixed_app_data: std::cell::OnceCell<Box<dyn std::any::Any>>,
 
     pub(super) safe: bool,
     pub(super) libs: StdLib,
@@ -182,6 +183,7 @@ impl ExtraData {
             registry_unref_list: Arc::new(Mutex::new(Some(Vec::new()))),
             app_data: AppData::default(),
             app_data_priv: AppData::default(),
+            fixed_app_data: std::cell::OnceCell::new(),
             safe: false,
             libs: StdLib::NONE,
             unlikely_memory_error: owned && {

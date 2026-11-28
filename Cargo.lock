@@ -7207,6 +7207,7 @@ name = "playlibre-script"
 version = "0.1.26"
 dependencies = [
  "data-encoding",
+ "foldhash 0.2.0",
  "full_moon",
  "getrandom 0.3.4",
  "mlua",
