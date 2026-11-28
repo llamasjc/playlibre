@@ -568,7 +568,7 @@ impl RawLua {
     /// See [`Lua::create_string`]
     pub(crate) unsafe fn create_string(&self, s: &[u8]) -> Result<LuaString> {
         let state = self.state();
-        if self.unlikely_memory_error() {
+        if self.unlikely_memory_error_for(s.len()) {
             push_string(state, s, false)?;
             return Ok(LuaString(self.try_pop_ref()?));
         }
@@ -613,7 +613,7 @@ impl RawLua {
     /// See [`Lua::create_table_with_capacity`]
     pub(crate) unsafe fn create_table_with_capacity(&self, narr: usize, nrec: usize) -> Result<Table> {
         let state = self.state();
-        if self.unlikely_memory_error() {
+        if self.unlikely_memory_error_for(narr.saturating_mul(16).saturating_add(nrec.saturating_mul(40))) {
             push_table(state, narr, nrec, false)?;
             return Ok(Table(self.try_pop_ref()?));
         }
@@ -1085,14 +1085,29 @@ impl RawLua {
             return false;
         }
 
-        if self.owned {
-            return (*self.extra.get()).unlikely_memory_error;
+        if self.owned && (*self.extra.get()).unlikely_memory_error {
+            return true;
         }
 
         // Externally managed states may change their allocator.
         match MemoryState::get(self.state()) {
-            mem_state if !mem_state.is_null() => (*mem_state).memory_limit() == 0,
+            mem_state if !mem_state.is_null() => far_from_limit(&*mem_state, 0),
             _ => (*self.extra.get()).skip_memory_check, // Check the special flag (only for module mode)
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn unlikely_memory_error_for(&self, size: usize) -> bool {
+        if size == 0 {
+            return self.unlikely_memory_error();
+        }
+        #[cfg(debug_assertions)]
+        if cfg!(force_memory_limit) {
+            return false;
+        }
+        match MemoryState::get(self.state()) {
+            mem_state if !mem_state.is_null() => far_from_limit(&*mem_state, size),
+            _ => (*self.extra.get()).skip_memory_check,
         }
     }
 
@@ -1100,19 +1115,37 @@ impl RawLua {
     where
         T: UserData + 'static,
     {
-        self.make_userdata_with_metatable(data, || {
-            // Check if userdata/metatable is already registered
-            let type_id = TypeId::of::<T>();
-            if let Some(&table_id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {
-                return Ok(table_id);
-            }
+        self.make_userdata_with_metatable(data, || self.userdata_metatable_id::<T>())
+    }
 
-            // Create a new metatable from `UserData` definition
-            let mut registry = UserDataRegistry::new(self.lua());
-            T::register(&mut registry);
+    unsafe fn userdata_metatable_id<T: UserData + 'static>(&self) -> Result<c_int> {
+        // Check if userdata/metatable is already registered
+        let type_id = TypeId::of::<T>();
+        if let Some(&table_id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {
+            return Ok(table_id);
+        }
 
-            self.create_userdata_metatable(registry.into_raw())
-        })
+        // Create a new metatable from `UserData` definition
+        let mut registry = UserDataRegistry::new(self.lua());
+        T::register(&mut registry);
+
+        self.create_userdata_metatable(registry.into_raw())
+    }
+
+    /// Pushes a new userdata straight onto the stack, without keeping a
+    /// reference to it on the side as [`Self::make_userdata`] does.
+    pub(crate) unsafe fn push_new_userdata<T>(&self, data: T) -> Result<()>
+    where
+        T: UserData + 'static,
+    {
+        let state = self.state();
+        check_stack(state, 3)?;
+        let mt_id = self.userdata_metatable_id::<T>()?;
+        let protect = !self.unlikely_memory_error_for(mem::size_of::<UserDataStorage<T>>());
+        push_userdata(state, UserDataStorage::new(data), protect)?;
+        ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, mt_id as _);
+        ffi::lua_setmetatable(state, -2);
+        Ok(())
     }
 
     pub(crate) unsafe fn make_any_userdata<T>(&self, data: UserDataStorage<T>) -> Result<AnyUserData>
@@ -1146,7 +1179,7 @@ impl RawLua {
 
         // We generate metatable first to make sure it *always* available when userdata pushed
         let mt_id = get_metatable_id()?;
-        let protect = !self.unlikely_memory_error();
+        let protect = !self.unlikely_memory_error_for(mem::size_of::<UserDataStorage<T>>());
         push_userdata(state, data, protect)?;
         ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, mt_id as _);
         ffi::lua_setmetatable(state, -2);
@@ -1821,4 +1854,20 @@ unsafe fn load_std_libs(state: *mut ffi::lua_State, libs: StdLib) -> Result<()> 
     }
 
     Ok(())
+}
+
+/// Whether the memory in use is so far below the limit that making `size`
+/// bytes more, or any one table or string doubling, can't reach it. Those
+/// allocations then skip the protected call each would otherwise take.
+#[inline]
+fn far_from_limit(mem_state: &MemoryState, size: usize) -> bool {
+    const HEADROOM: usize = 32 * 1024 * 1024;
+    let limit = mem_state.memory_limit();
+    limit == 0
+        || mem_state
+            .used_memory()
+            .saturating_mul(2)
+            .saturating_add(size)
+            .saturating_add(HEADROOM)
+            < limit
 }

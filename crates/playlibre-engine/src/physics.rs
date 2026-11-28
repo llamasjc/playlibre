@@ -1103,79 +1103,74 @@ impl Physics {
     }
 
     fn part_bodies(&self, tree: &InstanceTree, parts: &[InstanceId]) -> Vec<Body> {
-        parts
-            .iter()
-            .copied()
-            .flat_map(|id| -> Vec<Body> {
-                let one = |b: Option<Body>| b.into_iter().collect::<Vec<_>>();
-                let Some(size) = tree.get_vec3(id, Property::Size) else { return Vec::new() };
-                let Some(anchored) = tree.get_bool(id, Property::Anchored) else { return Vec::new() };
-                // A sleeping part stands still like an anchored one until woken.
-                let anchored = anchored || self.carried.contains(&id) || self.asleep(id);
-                let shape = match tree.get_enum(id, Property::Shape) {
-                    Some(EnumValue::Shape(shape)) => shape,
-                    _ => PartShape::Block,
-                };
-                let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-                let held = self.held.contains(&id);
-                let character = tree.name(id) == Ok(names::character::ROOT_PART);
-                let sim = !anchored && !held && !character;
-                let Some(pos) = tree.get_vec3(id, Property::Position) else { return Vec::new() };
-                let Some(can_collide) = tree.get_bool(id, Property::CanCollide) else { return Vec::new() };
-                if !character && let Some(mesh) = mesh_shape(tree, id) {
-                    let pieces = mesh_bodies(pos, size, orientation, mesh, sim || held);
-                    if !pieces.is_empty() {
-                        return pieces
-                            .into_iter()
-                            .map(|(pos, half, collider)| Body {
-                                id,
-                                pos,
-                                half,
-                                anchored,
-                                held,
-                                can_collide,
-                                collider,
-                                climb: STEP_HEIGHT,
-                                water: None,
-                                sim,
-                                hip: 0.0,
-                            })
-                            .collect();
-                    }
+        let mut out = Vec::with_capacity(parts.len());
+        for &id in parts {
+            let Some(size) = tree.get_vec3(id, Property::Size) else { continue };
+            let Some(anchored) = tree.get_bool(id, Property::Anchored) else { continue };
+            // A sleeping part stands still like an anchored one until woken.
+            let anchored = anchored || self.carried.contains(&id) || self.asleep(id);
+            let shape = match tree.get_enum(id, Property::Shape) {
+                Some(EnumValue::Shape(shape)) => shape,
+                _ => PartShape::Block,
+            };
+            let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
+            let held = self.held.contains(&id);
+            let character = tree.name(id) == Ok(names::character::ROOT_PART);
+            let sim = !anchored && !held && !character;
+            let Some(pos) = tree.get_vec3(id, Property::Position) else { continue };
+            let Some(can_collide) = tree.get_bool(id, Property::CanCollide) else { continue };
+            if !character && let Some(mesh) = mesh_shape(tree, id) {
+                let pieces = mesh_bodies(pos, size, orientation, mesh, sim || held);
+                if !pieces.is_empty() {
+                    out.extend(pieces.into_iter().map(|(pos, half, collider)| Body {
+                        id,
+                        pos,
+                        half,
+                        anchored,
+                        held,
+                        can_collide,
+                        collider,
+                        climb: STEP_HEIGHT,
+                        water: None,
+                        sim,
+                        hip: 0.0,
+                    }));
+                    continue;
                 }
-                let (mut half, collider) = if character && !anchored {
-                    // Characters stay upright, whichever way they face.
-                    (size * 0.5, Collider::Aabb)
-                } else {
-                    collider_for(size, shape, orientation)
-                };
-                // A humanoid stands on its legs even when its root doesn't
-                // collide (the reference platform floats it at its hip height).
-                let hip = if character && !anchored && !can_collide && !held {
-                    self.hips.get(&id).copied().unwrap_or_else(|| hip_height(tree, id))
-                } else {
-                    0.0
-                };
-                let mut pos = pos;
-                if hip > 0.0 {
-                    pos.y -= hip * 0.5;
-                    half.y += hip * 0.5;
-                }
-                one(Some(Body {
-                    id,
-                    pos,
-                    half,
-                    anchored,
-                    held,
-                    can_collide: can_collide || hip > 0.0,
-                    collider,
-                    climb: STEP_HEIGHT,
-                    water: None,
-                    sim,
-                    hip,
-                }))
-            })
-            .collect()
+            }
+            let (mut half, collider) = if character && !anchored {
+                // Characters stay upright, whichever way they face.
+                (size * 0.5, Collider::Aabb)
+            } else {
+                collider_for(size, shape, orientation)
+            };
+            // A humanoid stands on its legs even when its root doesn't
+            // collide (the reference platform floats it at its hip height).
+            let hip = if character && !anchored && !can_collide && !held {
+                self.hips.get(&id).copied().unwrap_or_else(|| hip_height(tree, id))
+            } else {
+                0.0
+            };
+            let mut pos = pos;
+            if hip > 0.0 {
+                pos.y -= hip * 0.5;
+                half.y += hip * 0.5;
+            }
+            out.push(Body {
+                id,
+                pos,
+                half,
+                anchored,
+                held,
+                can_collide: can_collide || hip > 0.0,
+                collider,
+                climb: STEP_HEIGHT,
+                water: None,
+                sim,
+                hip,
+            });
+        }
+        out
     }
 
     /// What each part is to the rigid-body simulation this step.
@@ -1509,6 +1504,9 @@ impl Physics {
         };
         let mut near = vec![Vec::new(); n];
         let mut found: Vec<usize> = Vec::new();
+        // The last box each mover was found for, so one spanning several
+        // cells is looked at once (cheaper than sorting the finds).
+        let mut seen = vec![usize::MAX; n];
         for j in 0..n {
             let (lo, hi) = grown[j];
             found.clear();
@@ -1539,19 +1537,15 @@ impl Physics {
                     }
                 }
             }
-            // (A mover spans several cells: look at it once.)
-            found.sort_unstable();
-            found.dedup();
             for &m in &found {
-                if m != j && meet(&grown[m], &grown[j]) {
+                if m != j && seen[m] != j && meet(&grown[m], &grown[j]) {
                     near[m].push(j);
                 }
+                seen[m] = j;
             }
         }
-        for list in &mut near {
-            list.sort_unstable();
-            list.dedup();
-        }
+        // Each list is in order with no repeats: boxes were taken in order,
+        // each at most once for every mover.
         near
     }
 

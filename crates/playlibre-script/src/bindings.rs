@@ -140,7 +140,7 @@ impl SignalKind {
 struct Connection {
     id: u64,
     signal: SignalKind,
-    script: String,
+    script: Rc<str>,
     /// The script instance that connected it; destroying that script disconnects it.
     owner: Option<InstanceId>,
     handler: RegistryKey,
@@ -277,7 +277,7 @@ struct Waiting {
     since: f64,
     /// `None`: resume with the elapsed time (a wait). `Some`: resume with these (a delay).
     args: Option<Vec<Value>>,
-    script: String,
+    script: Rc<str>,
     owner: Option<InstanceId>,
     /// An Actor's message handler: on the reference platform it runs on another core, so
     /// it is never held back for the frame's sake.
@@ -352,7 +352,7 @@ pub(crate) struct Host {
     next_connection: Cell<u64>,
     pub(crate) output: RefCell<Vec<OutputLine>>,
     pub(crate) errors: RefCell<Vec<ScriptError>>,
-    current_script: RefCell<String>,
+    current_script: RefCell<Rc<str>>,
     /// The script instance whose code is running, if it came from one.
     current_owner: Cell<Option<InstanceId>>,
     pub(crate) clock: Cell<f64>,
@@ -395,7 +395,7 @@ pub(crate) struct Host {
     /// Scripts enabled while the game runs, started on the next step.
     to_start: RefCell<Vec<InstanceId>>,
     /// How long each script has run, and how many times it was resumed.
-    pub(crate) script_time: RefCell<std::collections::HashMap<String, (f64, u64)>>,
+    pub(crate) script_time: RefCell<foldhash::HashMap<Rc<str>, (f64, u64)>>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     /// Scripts already compiled, by a hash of their name and source (with
@@ -407,7 +407,7 @@ pub(crate) struct Host {
     /// How long each script's last resume from a wait took, for its threads
     /// not seen yet (a `pcall` or `task.spawn` inside a long loop makes a new
     /// thread for every piece of the work).
-    script_cost: RefCell<std::collections::HashMap<String, Duration>>,
+    script_cost: RefCell<foldhash::HashMap<Rc<str>, Duration>>,
     /// Heavy background work run beyond its share of recent frames: each
     /// frame pays [`RESUME_BUDGET`] of it off, and heavy work waits while
     /// any is owed.
@@ -455,8 +455,8 @@ pub(crate) fn is_character(tree: &playlibre_instance::InstanceTree, id: Instance
         && tree.find_first_child_of_class(id, ClassKind::Humanoid).ok().flatten().is_some()
 }
 
-pub(crate) fn host(lua: &Lua) -> mlua::AppDataRef<'_, Host> {
-    lua.app_data_ref::<Host>().expect("playlibre host state is installed")
+pub(crate) fn host(lua: &Lua) -> &Host {
+    lua.fixed_app_data::<Host>().expect("playlibre host state is installed")
 }
 
 pub(crate) fn tree_err(err: TreeError) -> mlua::Error {
@@ -515,7 +515,7 @@ fn resume(
     lua: &Lua,
     thread: Thread,
     args: MultiValue,
-    script: &str,
+    script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> Option<ScriptError> {
     resume_returning(lua, thread, args, script, owner).err()
@@ -527,22 +527,21 @@ fn resume_returning(
     lua: &Lua,
     thread: Thread,
     args: MultiValue,
-    script: &str,
+    script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> Result<Option<MultiValue>, ScriptError> {
-    let previous = host(lua).current_script.replace(script.to_owned());
-    let previous_owner = host(lua).current_owner.replace(owner);
-    let deadline = host(lua).deadline.clone();
-    let due = Instant::now() + RUN_LIMIT;
-    let previous_deadline = deadline.replace(Some(due));
-    host(lua).watchdog.set_deadline(Some(due));
+    let host = host(lua);
+    let previous = host.current_script.replace(script.clone());
+    let previous_owner = host.current_owner.replace(owner);
     let began = Instant::now();
+    let due = began + RUN_LIMIT;
+    let previous_deadline = host.deadline.replace(Some(due));
+    host.watchdog.set_deadline(Some(due));
     let result = thread.resume::<MultiValue>(args);
     let took = began.elapsed().as_secs_f64();
-    deadline.set(previous_deadline);
-    host(lua).watchdog.set_deadline(previous_deadline);
+    host.deadline.set(previous_deadline);
+    host.watchdog.set_deadline(previous_deadline);
     {
-        let host = host(lua);
         let mut times = host.script_time.borrow_mut();
         // A nested resume's time is counted in its caller's too.
         match times.get_mut(script) {
@@ -551,16 +550,16 @@ fn resume_returning(
                 entry.1 += 1;
             }
             None => {
-                times.insert(script.to_owned(), (took, 1));
+                times.insert(script.clone(), (took, 1));
             }
         }
     }
-    *host(lua).current_script.borrow_mut() = previous;
-    host(lua).current_owner.set(previous_owner);
+    *host.current_script.borrow_mut() = previous;
+    host.current_owner.set(previous_owner);
     // A thread of a script destroyed before the last look (one it didn't
     // find waiting) may have waited or connected again: look again.
-    if owner.is_some() && host(lua).tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner)) {
-        host(lua).destroys_seen.set(None);
+    if owner.is_some() && host.tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner)) {
+        host.destroys_seen.set(None);
     }
     match result {
         Ok(yielded) => {
@@ -574,14 +573,13 @@ fn resume_returning(
                     Value::Integer(n) => Some(*n as f64),
                     _ => None,
                 });
-                let host = host(lua);
                 let now = host.clock.get();
                 host.waiting.borrow_mut().push(Waiting {
                     thread,
                     resume_at: now + seconds.unwrap_or(0.0).max(0.0),
                     since: now,
                     args: None,
-                    script: script.to_owned(),
+                    script: script.clone(),
                     owner,
                     parallel: false,
                 });
@@ -589,7 +587,7 @@ fn resume_returning(
             }
             Ok(Some(yielded))
         }
-        Err(err) => Err(ScriptError { script: script.to_owned(), message: err.to_string() }),
+        Err(err) => Err(ScriptError { script: script.to_string(), message: err.to_string() }),
     }
 }
 
@@ -621,7 +619,7 @@ pub(crate) fn spawn_returning(
     script: &str,
 ) -> mlua::Result<Option<MultiValue>> {
     let thread = lua.create_thread(func)?;
-    match resume_returning(lua, thread, args, script, None) {
+    match resume_returning(lua, thread, args, &Rc::from(script), None) {
         Ok(values) => Ok(values),
         Err(err) => {
             host(lua).errors.borrow_mut().push(err);
@@ -635,6 +633,16 @@ pub(crate) fn spawn(
     func: Function,
     args: MultiValue,
     script: &str,
+    owner: Option<InstanceId>,
+) -> mlua::Result<()> {
+    spawn_named(lua, func, args, &Rc::from(script), owner)
+}
+
+fn spawn_named(
+    lua: &Lua,
+    func: Function,
+    args: MultiValue,
+    script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> mlua::Result<()> {
     // Threads that ran to the end are reused: making a new one for every
@@ -1067,12 +1075,12 @@ pub(crate) fn waiting_report(lua: &Lua) -> Vec<crate::WaitingThread> {
             .collect::<Vec<_>>()
             .join("\n");
         let seconds = now - w.since;
-        match out.iter_mut().find(|o| o.script == w.script && o.trace == trace) {
+        match out.iter_mut().find(|o| *o.script == *w.script && o.trace == trace) {
             Some(o) => {
                 o.count += 1;
                 o.seconds = o.seconds.max(seconds);
             }
-            None => out.push(crate::WaitingThread { script: w.script.clone(), trace, count: 1, seconds }),
+            None => out.push(crate::WaitingThread { script: w.script.to_string(), trace, count: 1, seconds }),
         }
     }
     out.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
@@ -1214,7 +1222,7 @@ fn note_move(host: &Host, id: InstanceId) {
 
 pub(crate) fn set_part_cframe(lua: &Lua, id: InstanceId, cf: CFrame) -> mlua::Result<()> {
     let host = host(lua);
-    note_move(&host, id);
+    note_move(host, id);
     let mut tree = host.tree.borrow_mut();
     if tree.class(id) == Ok(ClassKind::Camera) {
         host.camera_set.set(true);
@@ -1584,8 +1592,10 @@ impl UserData for LuaInstance {
             }
         });
 
-        methods.add_meta_method(MetaMethod::NewIndex, |lua, this, (key, value): (String, Value)| {
+        methods.add_meta_method(MetaMethod::NewIndex, |lua, this, (key, value): (mlua::LuaString, Value)| {
             let id = this.0;
+            let key = key.to_str()?;
+            let key: &str = &key;
             if key == CLASS_NAME {
                 return Err(mlua::Error::runtime("ClassName can't be changed"));
             }
@@ -1612,20 +1622,20 @@ impl UserData for LuaInstance {
                 let cf = as_cframe(&value).ok_or_else(|| mlua::Error::runtime("CFrame expects a CFrame"))?;
                 return set_part_cframe(lua, id, cf);
             }
-            if crate::world::new_index(lua, id, class, &key, &value)? {
+            if crate::world::new_index(lua, id, class, key, &value)? {
                 return Ok(());
             }
-            if crate::compat::new_index(lua, id, class, &key, &value)? {
+            if crate::compat::new_index(lua, id, class, key, &value)? {
                 return Ok(());
             }
-            if crate::calls::new_index(lua, id, class, &key, &value)? {
+            if crate::calls::new_index(lua, id, class, key, &value)? {
                 return Ok(());
             }
-            let Some(property) = names::property_from_name(class, &key) else {
-                if crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, &key, value)? {
+            let Some(property) = names::property_from_name(class, key) else {
+                if crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value)? {
                     return Ok(());
                 }
-                return Err(not_a_member(lua, id, &key));
+                return Err(not_a_member(lua, id, key));
             };
             let value = property_from_lua(property, &value).ok_or_else(|| {
                 mlua::Error::runtime(format!(
@@ -1963,7 +1973,7 @@ fn set_heard_now(
     let heard_now = is_value_object(class) && names::property_name(property) == "Value";
     let before = heard_now.then(|| host(lua).tree.borrow().get(id, property).ok()).flatten();
     if matches!(property, Property::Position | Property::Orientation) {
-        note_move(&host(lua), id);
+        note_move(host(lua), id);
     }
     host(lua).tree.borrow_mut().set(id, property, value).map_err(tree_err)?;
     if !heard_now || host(lua).tree.borrow().get(id, property).ok() == before {
@@ -2319,7 +2329,7 @@ impl UserData for ConnectionHandle {
 
 pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
-    let handlers: Vec<(String, Option<InstanceId>, mlua::Result<Function>)> = {
+    let handlers: Vec<(Rc<str>, Option<InstanceId>, mlua::Result<Function>)> = {
         let host = host(lua);
         let tree = host.tree.borrow();
         host.connections
@@ -2350,9 +2360,12 @@ pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Resul
         }
     };
     for (script, owner, handler) in handlers {
-        let result = handler.and_then(|f| spawn(lua, f, args.clone(), &script, owner));
+        let result = handler.and_then(|f| spawn_named(lua, f, args.clone(), &script, owner));
         if let Err(err) = result {
-            host(lua).errors.borrow_mut().push(ScriptError { script, message: err.to_string() });
+            host(lua)
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: script.to_string(), message: err.to_string() });
         }
     }
 }
@@ -2468,7 +2481,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         watched.set_deadline(check.get());
         Ok(mlua::VmState::Continue)
     });
-    lua.set_app_data(Host {
+    lua.set_fixed_app_data(Host {
         watchdog,
         deadline,
         tree,
@@ -2476,17 +2489,17 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         next_connection: Cell::new(1),
         output: RefCell::new(Vec::new()),
         errors: RefCell::new(Vec::new()),
-        current_script: RefCell::new(String::new()),
+        current_script: RefCell::new(Rc::from("")),
         current_owner: Cell::new(None),
         clock: Cell::new(0.0),
         waiting: RefCell::new(Vec::new()),
         running_scripts: RefCell::new(std::collections::HashSet::new()),
         to_start: RefCell::new(Vec::new()),
-        script_time: RefCell::new(std::collections::HashMap::new()),
+        script_time: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
         compiled: RefCell::new(std::collections::HashMap::new()),
         thread_cost: RefCell::new(std::collections::HashMap::new()),
-        script_cost: RefCell::new(std::collections::HashMap::new()),
+        script_cost: RefCell::new(Default::default()),
         heavy_debt: Cell::new(Duration::ZERO),
         last_step: Cell::new(None),
         steady: Cell::new(false),
@@ -2513,7 +2526,8 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         instance_cache: RefCell::new(None),
         fill_instances: RefCell::new(None),
         values_heard: RefCell::new(Default::default()),
-    });
+    })
+    .map_err(|_| mlua::Error::runtime("the host state is already installed"))?;
 
     // Weak-valued cache so each instance has exactly one userdata.
     let cache = lua.create_table()?;
@@ -2858,7 +2872,7 @@ pub(crate) fn run_chunk(
     if let Some(id) = script_instance {
         host(lua).running_scripts.borrow_mut().insert(id);
     }
-    match resume(lua, thread, MultiValue::new(), script_name, script_instance) {
+    match resume(lua, thread, MultiValue::new(), &Rc::from(script_name), script_instance) {
         Some(err) => Err(err),
         None => Ok(()),
     }
@@ -2900,7 +2914,7 @@ pub(crate) fn run_plugin(
     let func =
         lua.load(source).set_name(format!("={name}")).set_environment(env).into_function().map_err(fail)?;
     let thread = lua.create_thread(func).map_err(fail)?;
-    match resume(lua, thread, MultiValue::new(), name, None) {
+    match resume(lua, thread, MultiValue::new(), &Rc::from(name), None) {
         Some(err) => Err(err),
         None => Ok(()),
     }
@@ -3679,7 +3693,7 @@ pub(crate) fn close(lua: &Lua) -> Vec<ScriptError> {
     }
     let mut errors = take_errors(lua);
     for _ in 0..300 {
-        if !host(lua).waiting.borrow().iter().any(|w| w.script == CLOSING) {
+        if !host(lua).waiting.borrow().iter().any(|w| &*w.script == CLOSING) {
             break;
         }
         errors.extend(step(lua, 0.1));

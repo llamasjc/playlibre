@@ -206,7 +206,7 @@ fn find_part_on_ray(lua: &Lua, ray: &Value, listed: Vec<InstanceId>, only: bool)
         };
         geometry::raycast_indexed(
             &tree,
-            &crate::bindings::part_index(&host, &tree),
+            &crate::bindings::part_index(host, &tree),
             ray.origin,
             ray.direction,
             |part| inside(part) == only && tree.get_bool(part, Property::CanQuery) != Some(false),
