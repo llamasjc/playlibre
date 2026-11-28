@@ -490,6 +490,9 @@ impl PlaySession {
             t.set(player, Property::UserId, PropertyValue::Number(user_id as f64)).expect("players have ids");
             player
         };
+        if !remote {
+            self.runtime.set_default_creator(user_id);
+        }
         let mut avatar = Avatar::new(player, remote);
         {
             let mut t = tree.borrow_mut();

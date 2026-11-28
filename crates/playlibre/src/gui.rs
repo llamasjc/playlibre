@@ -1191,7 +1191,11 @@ pub fn billboards(
         let size = udim2(tree, board, Property::GuiSize);
         let size =
             egui::vec2(size.x_scale * per_stud + size.x_offset, size.y_scale * per_stud + size.y_offset);
-        let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y), size);
+        let shift = match tree.get_extra(board, "SizeOffset") {
+            Ok(Some(PropertyValue::Vec2(v))) => egui::vec2(v.x * size.x, -v.y * size.y),
+            _ => egui::Vec2::ZERO,
+        };
+        let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y) + shift, size);
         if selected == Some(board) {
             painter.rect_stroke(
                 rect,

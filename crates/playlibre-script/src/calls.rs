@@ -110,7 +110,7 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
             } as f64)));
         }
         game_info::CREATOR_ID if class == ClassKind::DataModel => {
-            return Ok(Some(Value::Integer(0)));
+            return Ok(Some(Value::Number(host(lua).world.borrow().teleports.identity.creator_id as f64)));
         }
         _ => return Ok(None),
     };

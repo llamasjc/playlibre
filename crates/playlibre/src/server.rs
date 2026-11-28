@@ -247,6 +247,7 @@ fn game_by_id(
     let who = |place_id| playlibre_script::GameIdentity {
         game_id: info.number.map_or(0, |n| n as i64),
         place_id,
+        creator_id: info.author_id.as_deref().map_or(0, playlibre_engine::session::user_id_for_key),
         ..Default::default()
     };
     match place.filter(|p| *p != start) {

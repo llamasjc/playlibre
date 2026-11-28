@@ -50,7 +50,7 @@ pub const DEFAULT_PORT: u16 = 7420;
 ///    aren't sent (both sides start from them), and numbers are written
 ///    short. Changing any class's starting value needs a new version; the
 ///    `starting_values_belong_to_the_protocol` test says when.
-pub const PROTOCOL: u64 = 5;
+pub const PROTOCOL: u64 = 6;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How much unsent data a connection may build up before it is dropped,
@@ -3552,7 +3552,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (5, 16128808556911983565),
+            (6, 10437543385395768300),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

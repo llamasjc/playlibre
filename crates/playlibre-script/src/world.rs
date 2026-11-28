@@ -77,12 +77,15 @@ pub(crate) struct WorldState {
 }
 
 /// Which game, place and server this is: `game.GameId`, `game.PlaceId`,
-/// `game.JobId`, `game.PrivateServerId` and `game.PrivateServerOwnerId`.
+/// `game.JobId`, `game.CreatorId`, `game.PrivateServerId` and
+/// `game.PrivateServerOwnerId`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GameIdentity {
     pub game_id: i64,
     pub place_id: i64,
     pub job_id: String,
+    /// The user id of the game's author.
+    pub creator_id: i64,
     /// The server's own code on a private or reserved server.
     pub private_server_id: String,
     /// The owner's user id on a private server (0 on a reserved one).
