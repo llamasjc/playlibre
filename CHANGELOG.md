@@ -5,7 +5,7 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
-- **Credit Crown:** the first limited item, 25 copies at 10,000 Credits in
+- **Credit Crown:** the first limited item, 100 copies at 2,500 Credits in
   the shop. Only PlayLibre makes limited items.
 - **Tall hat:** only the first 100 accounts can wear it. Later accounts
   wearing it go back to no hat.

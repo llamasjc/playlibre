@@ -92,13 +92,13 @@ fn credits_buy_a_hat_once() {
 
     let party =
         hub.catalog("Party hat").unwrap().into_iter().find(|i| i.item_id == "shop-party-hat").unwrap();
-    assert_eq!((party.price, party.creator.as_str()), (50, "PlayLibre"));
+    assert_eq!((party.price, party.creator.as_str()), (250, "PlayLibre"));
     assert!(
         save_look(&hub, &me, "shopper", serde_json::json!({ "item": party.data }))
             .unwrap_err()
             .contains("buy")
     );
-    assert!(buy(&hub, &me, "shop-party-hat", 50).unwrap_err().contains("enough"));
+    assert!(buy(&hub, &me, "shop-party-hat", 250).unwrap_err().contains("enough"));
 
     let hat = share_hat(&hub, &maker);
     assert!(price(&hub, &me, &hat.item_id, 10).unwrap_err().contains("creator"));
