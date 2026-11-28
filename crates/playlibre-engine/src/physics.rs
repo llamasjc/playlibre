@@ -49,7 +49,7 @@ const BROADPHASE_MIN: usize = 64;
 /// The size of a broadphase grid cell, in studs.
 const CELL: f32 = 8.0;
 /// Below this many parts, every part is simulated.
-const NEAR_MOVERS_MIN: usize = 2000;
+const NEAR_MOVERS_MIN: usize = 256;
 /// Anchored parts within about this far (in studs) of a moving part take part in a step.
 const MOVER_MARGIN: f32 = 8.0;
 /// Boxes covering more cells than this are compared with everything.
