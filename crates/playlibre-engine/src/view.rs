@@ -1422,6 +1422,8 @@ pub fn sky_at(clock: f32, brightness: f32) -> (Vec3, f32, Color, Color) {
     (dir, illuminance, Color::srgb(sky.x, sky.y, sky.z), Color::srgb(sun.x, sun.y, sun.z))
 }
 
+const SUN_STEP: f32 = 0.0087;
+
 fn update_lighting(
     engine: NonSend<EngineState>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
@@ -1521,7 +1523,7 @@ fn update_lighting(
             light.color = sun_colour;
         }
         let wanted = Transform::from_translation(dir * 30.0).looking_at(Vec3::ZERO, Vec3::Y);
-        if transform.rotation.angle_between(wanted.rotation) > 1e-4 {
+        if transform.rotation.angle_between(wanted.rotation) > SUN_STEP {
             *transform = wanted;
         }
     }
