@@ -178,6 +178,24 @@ class HubError extends Error {
   }
 }
 
+let clockAt = 0;
+async function syncClock() {
+  if (clockAt && Date.now() - clockAt < 10 * 60 * 1000) return;
+  try {
+    const sent = Date.now();
+    const response = await fetch(`${HUB}/time`, { cache: 'no-store' });
+    if (!response.ok) return;
+    const hub = Number(await response.text());
+    const got = Date.now();
+    if (!hub) return;
+    const offset = hub + (got - sent) / 2 - got;
+    hubOffset = Math.abs(offset) > 5 * 60 * 1000 ? Math.round(offset) : 0;
+    clockAt = got;
+  } catch {
+    /* keep the last offset */
+  }
+}
+
 async function api(path, { method = 'GET', body, query } = {}) {
   let url = HUB + path;
   if (query) url += `?${new URLSearchParams(query)}`;
@@ -192,14 +210,10 @@ async function api(path, { method = 'GET', body, query } = {}) {
     remember(`${method} ${path} failed`);
     throw new HubError(0, 'Could not reach the Hub. Check your connection and try again.');
   }
-  const date = Date.parse(response.headers.get('Date') || '');
-  if (date) {
-    const offset = date + 500 - Date.now();
-    hubOffset = Math.abs(offset) > 5 * 60 * 1000 ? offset : 0;
-  }
   const text = await response.text();
   if (!response.ok) {
     remember(`${method} ${path} ${response.status}`);
+    if (text.includes('clock is too far off')) clockAt = 0;
     const why = text.trim() === 'this Hub is older than the site' ? 'The Hub is updating. Try again in a few minutes.' : text.trim() || response.statusText || `error ${response.status}`;
     throw new HubError(response.status, why.charAt(0).toUpperCase() + why.slice(1));
   }
@@ -467,6 +481,7 @@ async function refresh() {
     if (e.status === 404) return [];
     throw e;
   });
+  await syncClock();
   for (let tries = 2; tries > 0; tries--) {
     try {
       const [official, games, servers] = await Promise.all([list('/official'), list('/games'), list('/servers')]);

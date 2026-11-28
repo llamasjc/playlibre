@@ -1173,6 +1173,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
     );
     Router::new()
         .route("/", get(status))
+        .route("/time", get(hub_time))
         .route("/servers", get(list_servers))
         .route("/servers/heartbeat", post(heartbeat))
         .route("/servers/{id}", delete(remove_server))
@@ -1306,6 +1307,10 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
                 .expose_headers([axum::http::header::DATE]),
         )
         .with_state(hub)
+}
+
+async fn hub_time() -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(social::now_ms()))
 }
 
 async fn status(State(db): State<Db>) -> Json<HubStatus> {
