@@ -10,8 +10,8 @@ use crate::social::now_ms;
 pub const CURRENCY: &str = "Credits";
 pub const MAX_PRICE: u32 = 100_000;
 pub const CREDIT_CROWN: &str = "shop-credit-crown";
-pub const CREDIT_CROWN_PRICE: u32 = 10_000;
-pub const CREDIT_CROWN_STOCK: u32 = 25;
+pub const CREDIT_CROWN_PRICE: u32 = 2_500;
+pub const CREDIT_CROWN_STOCK: u32 = 100;
 const MONTH_SECS: i64 = 30 * 24 * 60 * 60;
 const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
@@ -58,8 +58,9 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     let _ = db.execute("ALTER TABLE items ADD COLUMN price INTEGER NOT NULL DEFAULT 0", []);
     for (id, name, kind, price, data) in crate::shop::items() {
         db.execute(
-            "INSERT OR IGNORE INTO items (item_id, creator_id, name, kind, data, wears, created, price)
-             VALUES (?1, 'playlibre', ?2, ?3, ?4, 0, 0, ?5)",
+            "INSERT INTO items (item_id, creator_id, name, kind, data, wears, created, price)
+             VALUES (?1, 'playlibre', ?2, ?3, ?4, 0, 0, ?5)
+             ON CONFLICT(item_id) DO UPDATE SET price = excluded.price WHERE items.creator_id = 'playlibre'",
             params![id, name, kind, data.to_string(), price],
         )
         .map_err(|e| format!("could not set up the shop: {e}"))?;

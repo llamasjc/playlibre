@@ -23,10 +23,10 @@ pub struct Pack {
 
 pub const PACKS: [Pack; 5] = [
     Pack { id: 1, credits: 400, cents: 499 },
-    Pack { id: 2, credits: 800, cents: 999 },
-    Pack { id: 3, credits: 1700, cents: 1999 },
-    Pack { id: 4, credits: 4500, cents: 4999 },
-    Pack { id: 5, credits: 10000, cents: 9999 },
+    Pack { id: 2, credits: 850, cents: 999 },
+    Pack { id: 3, credits: 1800, cents: 1999 },
+    Pack { id: 4, credits: 5000, cents: 4999 },
+    Pack { id: 5, credits: 11000, cents: 9999 },
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

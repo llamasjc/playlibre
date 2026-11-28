@@ -65,7 +65,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
     vec![
         (
             "Party hat",
-            50,
+            250,
             vec![
                 b([1.2, 0.4, 1.2], [0.0, 0.9, 0.0], [226, 86, 150]),
                 b([0.8, 0.4, 0.8], [0.0, 1.3, 0.0], [250, 220, 70]),
@@ -75,7 +75,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Headphones",
-            80,
+            400,
             vec![
                 b([1.9, 0.2, 0.3], [0.0, 0.85, 0.0], [40, 40, 46]),
                 b([0.2, 0.9, 0.3], [-0.9, 0.4, 0.0], [40, 40, 46]),
@@ -86,7 +86,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Viking helmet",
-            120,
+            600,
             vec![
                 b([1.75, 0.5, 1.55], [0.0, 0.95, 0.0], [150, 150, 160]),
                 b([1.8, 0.15, 1.6], [0.0, 0.75, 0.0], [120, 80, 50]),
@@ -109,7 +109,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Star crown",
-            200,
+            1000,
             vec![
                 b([1.7, 0.35, 1.5], [0.0, 0.88, 0.0], [250, 200, 60]),
                 glow_ball([0.5, 0.5, 0.5], [0.0, 1.4, -0.5], [250, 250, 140]),
@@ -147,7 +147,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Baseball cap",
-            10,
+            50,
             vec![
                 b([1.7, 0.4, 1.5], [0.0, 0.9, 0.0], [40, 90, 200]),
                 b([1.4, 0.1, 0.7], [0.0, 0.72, -0.95], [40, 90, 200]),
@@ -156,7 +156,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Beret",
-            10,
+            50,
             vec![
                 t([1.9, 0.25, 1.7], [-0.1, 0.85, 0.0], [0.0, 0.0, 8.0], [120, 30, 50]),
                 b([0.1, 0.15, 0.1], [0.0, 1.05, 0.0], [120, 30, 50]),
@@ -164,7 +164,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Nerd glasses",
-            10,
+            50,
             vec![
                 b([0.55, 0.42, 0.06], [-0.38, 0.1, -0.73], BLACK),
                 b([0.55, 0.42, 0.06], [0.38, 0.1, -0.73], BLACK),
@@ -176,7 +176,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Bucket hat",
-            15,
+            75,
             vec![
                 b([1.6, 0.45, 1.4], [0.0, 0.92, 0.0], [190, 170, 120]),
                 b([2.2, 0.1, 2.0], [0.0, 0.72, 0.0], [170, 150, 100]),
@@ -184,7 +184,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Traffic cone",
-            15,
+            75,
             vec![
                 b([1.8, 0.15, 1.6], [0.0, 0.78, 0.0], [240, 110, 30]),
                 b([1.2, 0.5, 1.1], [0.0, 1.1, 0.0], [240, 110, 30]),
@@ -195,7 +195,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Fez",
-            15,
+            75,
             vec![
                 b([1.1, 0.65, 1.0], [0.0, 1.02, 0.0], [170, 30, 40]),
                 b([0.4, 0.06, 0.06], [0.22, 1.36, 0.0], BLACK),
@@ -204,7 +204,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Hard hat",
-            15,
+            75,
             vec![
                 b([1.7, 0.45, 1.5], [0.0, 0.92, 0.0], [245, 200, 40]),
                 b([1.9, 0.08, 1.7], [0.0, 0.72, 0.0], [245, 200, 40]),
@@ -213,12 +213,12 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Sailor cap",
-            15,
+            75,
             vec![b([1.7, 0.4, 1.5], [0.0, 0.9, 0.0], WHITE), b([1.74, 0.12, 1.54], [0.0, 0.74, 0.0], NAVY)],
         ),
         (
             "Flower crown",
-            15,
+            75,
             vec![
                 b([1.7, 0.12, 1.5], [0.0, 0.75, 0.0], [70, 150, 70]),
                 ball([0.32, 0.32, 0.32], [-0.5, 0.82, -0.72], PINK),
@@ -231,7 +231,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Sunglasses",
-            15,
+            75,
             vec![
                 b([1.5, 0.3, 0.08], [0.0, 0.1, -0.74], BLACK),
                 b([0.06, 0.1, 1.2], [-0.8, 0.15, -0.1], BLACK),
@@ -241,7 +241,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Ninja mask",
-            15,
+            75,
             vec![
                 b([1.66, 0.35, 1.46], [0.0, 0.55, 0.0], BLACK),
                 b([1.66, 0.55, 1.46], [0.0, -0.42, 0.0], BLACK),
@@ -251,12 +251,12 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Chef hat",
-            20,
+            100,
             vec![b([1.6, 0.5, 1.4], [0.0, 0.95, 0.0], WHITE), ball([1.9, 1.1, 1.7], [0.0, 1.6, 0.0], WHITE)],
         ),
         (
             "Santa hat",
-            20,
+            100,
             vec![
                 b([1.75, 0.3, 1.55], [0.0, 0.75, 0.0], WHITE),
                 b([1.5, 0.45, 1.3], [0.0, 1.1, 0.0], RED),
@@ -267,7 +267,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Cat ears",
-            20,
+            100,
             vec![
                 b([1.7, 0.12, 0.3], [0.0, 0.76, 0.0], BLACK),
                 t([0.5, 0.5, 0.15], [-0.5, 0.95, 0.0], [0.0, 0.0, 45.0], BLACK),
@@ -278,7 +278,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Mushroom cap",
-            20,
+            100,
             vec![
                 ball([2.2, 0.9, 2.0], [0.0, 0.85, 0.0], RED),
                 ball([0.35, 0.2, 0.35], [0.45, 1.2, -0.35], WHITE),
@@ -289,7 +289,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Spiky hair",
-            20,
+            100,
             vec![
                 b([1.7, 0.3, 1.5], [0.0, 0.8, 0.0], [245, 210, 60]),
                 b([1.7, 0.9, 0.2], [0.0, 0.3, 0.76], [245, 210, 60]),
@@ -301,7 +301,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Top hat",
-            25,
+            125,
             vec![
                 b([1.3, 1.2, 1.2], [0.0, 1.35, 0.0], BLACK),
                 b([1.34, 0.2, 1.24], [0.0, 0.88, 0.0], [150, 30, 40]),
@@ -310,7 +310,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Graduation cap",
-            25,
+            125,
             vec![
                 b([1.6, 0.35, 1.4], [0.0, 0.88, 0.0], BLACK),
                 t([1.9, 0.08, 1.9], [0.0, 1.1, 0.0], [0.0, 45.0, 0.0], BLACK),
@@ -320,7 +320,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Bunny ears",
-            25,
+            125,
             vec![
                 b([1.7, 0.15, 0.3], [0.0, 0.8, 0.0], PINK),
                 b([0.3, 1.1, 0.15], [-0.35, 1.35, 0.0], WHITE),
@@ -331,7 +331,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Police cap",
-            25,
+            125,
             vec![
                 b([1.65, 0.25, 1.45], [0.0, 0.82, 0.0], BLACK),
                 b([1.9, 0.3, 1.8], [0.0, 1.05, 0.0], NAVY),
@@ -341,7 +341,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Mohawk",
-            25,
+            125,
             vec![
                 b([0.3, 0.6, 1.4], [0.0, 0.95, 0.0], [60, 220, 90]),
                 b([0.3, 0.4, 0.4], [0.0, 1.4, -0.4], [60, 220, 90]),
@@ -350,7 +350,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Shark fin",
-            25,
+            125,
             vec![
                 b([0.15, 0.6, 0.9], [0.0, 0.95, 0.1], [110, 120, 135]),
                 b([0.15, 0.45, 0.5], [0.0, 1.45, 0.3], [110, 120, 135]),
@@ -358,7 +358,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Fedora",
-            30,
+            150,
             vec![
                 b([2.2, 0.1, 2.0], [0.0, 0.75, 0.0], [90, 90, 95]),
                 b([1.5, 0.55, 1.3], [0.0, 1.05, 0.0], [90, 90, 95]),
@@ -367,7 +367,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Propeller cap",
-            30,
+            150,
             vec![
                 b([0.85, 0.4, 0.75], [-0.42, 0.9, -0.37], RED),
                 b([0.85, 0.4, 0.75], [0.42, 0.9, -0.37], [250, 210, 50]),
@@ -380,7 +380,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Firefighter helmet",
-            30,
+            150,
             vec![
                 b([1.7, 0.45, 1.5], [0.0, 0.92, 0.0], [190, 30, 30]),
                 b([1.9, 0.08, 1.0], [0.0, 0.7, 0.5], [190, 30, 30]),
@@ -390,7 +390,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Antlers",
-            30,
+            150,
             vec![
                 t([0.12, 0.7, 0.12], [-0.5, 1.0, 0.0], [0.0, 0.0, 25.0], BROWN),
                 t([0.1, 0.35, 0.1], [-0.55, 1.35, 0.0], [0.0, 0.0, -25.0], BROWN),
@@ -402,7 +402,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Bird nest",
-            30,
+            150,
             vec![
                 b([1.4, 0.3, 1.2], [0.0, 0.85, 0.0], [140, 100, 55]),
                 ball([0.55, 0.5, 0.6], [0.0, 1.2, 0.0], [80, 150, 230]),
@@ -411,7 +411,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Devil horns",
-            35,
+            175,
             vec![
                 t([0.22, 0.45, 0.22], [-0.5, 0.92, -0.2], [0.0, 0.0, 20.0], RED),
                 t([0.14, 0.3, 0.14], [-0.6, 1.18, -0.2], [0.0, 0.0, 40.0], RED),
@@ -421,7 +421,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Cowboy hat",
-            35,
+            175,
             vec![
                 b([2.0, 0.1, 2.2], [0.0, 0.75, 0.0], [130, 85, 45]),
                 t([0.6, 0.1, 2.2], [-1.25, 0.88, 0.0], [0.0, 0.0, -30.0], [130, 85, 45]),
@@ -432,7 +432,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Robot visor",
-            35,
+            175,
             vec![
                 b([1.66, 0.4, 1.46], [0.0, 0.15, 0.0], [140, 145, 155]),
                 glow([1.3, 0.15, 0.05], [0.0, 0.15, -0.74], [255, 50, 50]),
@@ -440,7 +440,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Pirate hat",
-            40,
+            200,
             vec![
                 b([1.8, 0.5, 1.5], [0.0, 0.95, 0.0], BLACK),
                 t([2.2, 0.6, 0.15], [0.0, 1.3, -0.75], [-15.0, 0.0, 0.0], BLACK),
@@ -451,17 +451,17 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Sombrero",
-            40,
+            200,
             vec![
                 b([3.0, 0.1, 3.0], [0.0, 0.75, 0.0], [220, 190, 110]),
                 b([1.3, 0.7, 1.3], [0.0, 1.15, 0.0], [220, 190, 110]),
                 b([1.34, 0.15, 1.34], [0.0, 0.9, 0.0], RED),
             ],
         ),
-        ("Witch hat", 45, pointy(BLACK, [60, 160, 80])),
+        ("Witch hat", 225, pointy(BLACK, [60, 160, 80])),
         (
             "Pumpkin head",
-            45,
+            225,
             vec![
                 b([1.9, 1.7, 1.7], [0.0, 0.0, 0.0], [240, 130, 30]),
                 b([0.2, 1.72, 1.72], [-0.45, 0.0, 0.0], [215, 110, 25]),
@@ -474,7 +474,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Rainbow beanie",
-            50,
+            250,
             vec![
                 b([1.76, 0.15, 1.56], [0.0, 0.66, 0.0], [230, 60, 60]),
                 b([1.72, 0.15, 1.52], [0.0, 0.8, 0.0], [245, 150, 40]),
@@ -486,7 +486,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Space helmet",
-            50,
+            250,
             vec![
                 b([1.9, 0.25, 1.7], [0.0, 0.85, 0.0], [235, 235, 240]),
                 b([0.15, 1.6, 1.7], [-0.92, 0.05, 0.0], [235, 235, 240]),
@@ -499,7 +499,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
                 glow_ball([0.22, 0.22, 0.22], [0.7, 1.55, 0.5], [255, 60, 60]),
             ],
         ),
-        ("Wizard hat", 60, {
+        ("Wizard hat", 300, {
             let mut parts = pointy([90, 50, 160], [250, 210, 60]);
             parts.push(glow_ball([0.3, 0.3, 0.1], [0.0, 1.1, -0.72], [255, 230, 90]));
             parts.push(glow_ball([0.2, 0.2, 0.1], [0.3, 1.6, -0.52], [255, 230, 90]));
@@ -507,7 +507,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         }),
         (
             "Knight helmet",
-            75,
+            375,
             vec![
                 b([1.8, 0.3, 1.6], [0.0, 0.85, 0.0], STEEL),
                 b([0.15, 1.5, 1.6], [-0.88, 0.05, 0.0], STEEL),
@@ -521,7 +521,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Gold tiara",
-            90,
+            450,
             vec![
                 b([1.66, 0.12, 1.46], [0.0, 0.8, 0.0], GOLD),
                 t([0.35, 0.35, 0.06], [0.0, 0.95, -0.74], [0.0, 0.0, 45.0], GOLD),
@@ -530,7 +530,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Samurai helmet",
-            90,
+            450,
             vec![
                 b([1.8, 0.4, 1.6], [0.0, 0.9, 0.0], [120, 25, 30]),
                 t([0.12, 0.8, 1.6], [-0.95, 0.45, 0.1], [0.0, 0.0, -15.0], [120, 25, 30]),
@@ -542,7 +542,7 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
         ),
         (
             "Mini UFO",
-            120,
+            600,
             vec![
                 ball([1.6, 0.35, 1.6], [0.0, 1.6, 0.0], [170, 175, 185]),
                 glow_ball([0.7, 0.5, 0.7], [0.0, 1.8, 0.0], [120, 230, 140]),
@@ -552,8 +552,8 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
                 glow_ball([0.15, 0.15, 0.15], [0.0, 1.6, 0.7], [255, 220, 70]),
             ],
         ),
-        ("Fire crown", 150, crown([255, 140, 30], [255, 90, 20], [255, 200, 60])),
-        ("Ice crown", 150, crown([120, 220, 255], WHITE, [80, 170, 255])),
+        ("Fire crown", 750, crown([255, 140, 30], [255, 90, 20], [255, 200, 60])),
+        ("Ice crown", 750, crown([120, 220, 255], WHITE, [80, 170, 255])),
     ]
 }
 
@@ -567,33 +567,33 @@ fn clothes() -> Vec<(String, &'static str, u32, Rgb, bool)> {
         ("Jeans", "pants", 0, JEANS, false),
         ("Black trousers", "pants", 0, BLACK, false),
         ("Khaki trousers", "pants", 0, [190, 170, 120], false),
-        ("Gray sweatpants", "pants", 5, [130, 130, 135], false),
-        ("Gray hoodie", "shirt", 15, [130, 130, 135], true),
-        ("Denim jacket", "shirt", 20, [70, 100, 150], true),
-        ("Leather jacket", "shirt", 30, BLACK, true),
-        ("Astronaut shirt", "shirt", 25, [235, 235, 240], true),
-        ("Astronaut trousers", "pants", 15, [235, 235, 240], false),
-        ("Ninja shirt", "shirt", 15, BLACK, true),
-        ("Ninja trousers", "pants", 10, BLACK, false),
-        ("Firefighter coat", "shirt", 25, [180, 150, 90], true),
-        ("Firefighter trousers", "pants", 15, [180, 150, 90], false),
-        ("Chef jacket", "shirt", 15, WHITE, true),
-        ("Chef trousers", "pants", 10, [60, 60, 60], false),
-        ("Knight armor", "shirt", 40, STEEL, true),
-        ("Knight leggings", "pants", 25, STEEL, false),
-        ("Pirate shirt", "shirt", 20, [150, 30, 40], true),
-        ("Pirate trousers", "pants", 10, BROWN, false),
-        ("Wizard robe", "shirt", 30, [90, 50, 160], true),
-        ("Wizard trousers", "pants", 15, [90, 50, 160], false),
-        ("Builder vest", "shirt", 10, [245, 130, 30], false),
-        ("Doctor scrubs", "shirt", 15, [60, 170, 170], false),
-        ("Doctor trousers", "pants", 10, [60, 170, 170], false),
-        ("Cowboy shirt", "shirt", 15, [150, 100, 60], true),
-        ("Police shirt", "shirt", 20, NAVY, true),
-        ("Police trousers", "pants", 10, NAVY, false),
-        ("Sailor shirt", "shirt", 15, WHITE, false),
-        ("Sailor trousers", "pants", 10, NAVY, false),
-        ("Samurai robe", "shirt", 35, [120, 25, 30], true),
+        ("Gray sweatpants", "pants", 25, [130, 130, 135], false),
+        ("Gray hoodie", "shirt", 75, [130, 130, 135], true),
+        ("Denim jacket", "shirt", 100, [70, 100, 150], true),
+        ("Leather jacket", "shirt", 150, BLACK, true),
+        ("Astronaut shirt", "shirt", 125, [235, 235, 240], true),
+        ("Astronaut trousers", "pants", 75, [235, 235, 240], false),
+        ("Ninja shirt", "shirt", 75, BLACK, true),
+        ("Ninja trousers", "pants", 50, BLACK, false),
+        ("Firefighter coat", "shirt", 125, [180, 150, 90], true),
+        ("Firefighter trousers", "pants", 75, [180, 150, 90], false),
+        ("Chef jacket", "shirt", 75, WHITE, true),
+        ("Chef trousers", "pants", 50, [60, 60, 60], false),
+        ("Knight armor", "shirt", 200, STEEL, true),
+        ("Knight leggings", "pants", 125, STEEL, false),
+        ("Pirate shirt", "shirt", 100, [150, 30, 40], true),
+        ("Pirate trousers", "pants", 50, BROWN, false),
+        ("Wizard robe", "shirt", 150, [90, 50, 160], true),
+        ("Wizard trousers", "pants", 75, [90, 50, 160], false),
+        ("Builder vest", "shirt", 50, [245, 130, 30], false),
+        ("Doctor scrubs", "shirt", 75, [60, 170, 170], false),
+        ("Doctor trousers", "pants", 50, [60, 170, 170], false),
+        ("Cowboy shirt", "shirt", 75, [150, 100, 60], true),
+        ("Police shirt", "shirt", 100, NAVY, true),
+        ("Police trousers", "pants", 50, NAVY, false),
+        ("Sailor shirt", "shirt", 75, WHITE, false),
+        ("Sailor trousers", "pants", 50, NAVY, false),
+        ("Samurai robe", "shirt", 175, [120, 25, 30], true),
     ]
     .into_iter()
     .map(|(name, kind, price, color, sleeves)| (name.to_owned(), kind, price, color, sleeves))
