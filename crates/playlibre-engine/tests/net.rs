@@ -1064,3 +1064,40 @@ fn values_and_collision_groups_reach_a_joined_player() {
     assert!(seen.iter().any(|l| l == "groups true false"), "{seen:?}");
     assert!(back.iter().any(|l| l == "back abc 2 inf"), "{back:?}");
 }
+
+#[test]
+fn parts_a_joined_players_scripts_make_fall_and_get_pushed() {
+    let mut tree = InstanceTree::new();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Confetti").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local c = Instance.new("Part")
+        c.Name = "Paper"
+        c.Size = Vector3.new(0.4, 0.05, 0.2)
+        c.Position = Vector3.new(0, 100, 0)
+        c.Parent = workspace
+        local lift = Instance.new("VectorForce")
+        lift.Attachment0 = Instance.new("Attachment", c)
+        lift.RelativeTo = Enum.ActuatorRelativeTo.World
+        lift.Force = Vector3.new(0, c.AssemblyMass * workspace.Gravity * 0.5, 0)
+        lift.Parent = c
+        c.AssemblyLinearVelocity = Vector3.new(10, 0, 0)
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        find(g, |t| t.workspace(), "Paper").is_some()
+    });
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+    }
+    let paper = find(&guest, |t| t.workspace(), "Paper").unwrap();
+    let at = guest.runtime().tree().borrow().get_vec3(paper, Property::Position).unwrap();
+    assert!(at.x > 5.0 && at.y < 99.0, "{at:?}");
+}

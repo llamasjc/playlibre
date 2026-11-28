@@ -342,7 +342,7 @@ pub struct PlaySession {
     /// Walks that scripts started with `MoveTo`, and humanoids that died.
     npcs: crate::npc::Npcs,
     /// Parts that welds hold together.
-    welds: crate::weld::Welds,
+    pub(crate) welds: crate::weld::Welds,
     /// Parts that hinges let turn.
     hinges: crate::hinge::Hinges,
     /// The network connection, when the game is hosted or joined.
@@ -949,7 +949,8 @@ impl PlaySession {
         let slash = if avatar.slash > 0.0 { crate::character::slash_angle(avatar.slash) } else { 0.0 };
         avatar.slash = (avatar.slash - dt).max(0.0);
         let anim = self.runtime.animation_pose(character.humanoid);
-        let pose = crate::character::Pose { swing, sitting, holding: tool.is_some(), slash, anim };
+        let pose =
+            crate::character::Pose { swing, sitting, holding: tool.is_some(), slash, anim, settle: false };
         character.pose(&mut tree, pose);
         let Some(tool) = tool else {
             return;

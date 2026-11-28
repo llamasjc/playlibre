@@ -806,16 +806,6 @@ add(props, "Model", {
 	LevelOfDetail = "ModelLevelOfDetail.Automatic",
 	ModelStreamingMode = "ModelStreamingMode.Default",
 })
-add(getters, "Model", {
-	WorldPivot = function(self, s)
-		return stored(s, "WorldPivot", nil) or self:GetPivot()
-	end,
-})
-add(setters, "Model", {
-	WorldPivot = function(_, v, s)
-		s.values.WorldPivot = v
-	end,
-})
 add(methods, "Model", {
 	GetScale = function()
 		return stored(CURRENT, "__scale", 1)

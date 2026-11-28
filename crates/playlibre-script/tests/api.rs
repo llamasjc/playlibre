@@ -1790,3 +1790,25 @@ fn enum_items_read_from_properties_work_as_table_keys() {
     );
     assert_eq!(printed(&rt), vec!["glow true up"]);
 }
+
+#[test]
+fn a_models_pivot_stays_when_its_parts_are_gone() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local m = Instance.new("Model")
+        local p = Instance.new("Part")
+        p.Position = Vector3.new(5, 1, 7)
+        p.Parent = m
+        m.Parent = workspace
+        p.Parent = nil
+        print(m:GetPivot().Position, (m:GetBoundingBox()).Position)
+        m:PivotTo(CFrame.new(1, 2, 3))
+        print(m.WorldPivot.Position)
+        m.WorldPivot = CFrame.new(9, 9, 9)
+        print(m:GetPivot().Position)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["5, 1, 7 5, 1, 7", "1, 2, 3", "9, 9, 9"]);
+}

@@ -2564,20 +2564,31 @@ fn follow_camera(
             continue;
         };
         let mut tree = engine.tree.borrow_mut();
-        if scripted || session.is_some_and(|s| s.camera_moved()) {
+        let shown = (scripted || session.is_some_and(|s| s.camera_moved())).then(|| {
             let pos = tree.get_vec3(cam, Property::Position).unwrap_or_default();
             let orientation = tree.get_vec3(cam, Property::Orientation).unwrap_or_default();
-            transform.translation = to_bevy(pos);
-            transform.rotation = crate::physics::orientation_quat(orientation);
+            (to_bevy(pos), crate::physics::orientation_quat(orientation))
+        });
+        if scripted && let Some((translation, rotation)) = shown {
+            transform.translation = translation;
+            transform.rotation = rotation;
             continue;
         }
+        if let Some((translation, rotation)) = shown {
+            transform.translation = translation;
+            transform.rotation = rotation;
+        }
+        let mut follow = *transform;
         if let Some(f) = &followed {
-            place_follow(&mut rig, &mut transform, &tree, f, limits, dt);
+            place_follow(&mut rig, &mut follow, &tree, f, limits, dt);
+        }
+        if shown.is_none() {
+            *transform = follow;
         }
         // Tell scripts where the camera is.
-        let (y, x, z) = transform.rotation.to_euler(EulerRot::YXZ);
+        let (y, x, z) = follow.rotation.to_euler(EulerRot::YXZ);
         let round = |r: f32| (r.to_degrees() * 1000.0).round() / 1000.0;
-        let t = transform.translation;
+        let t = follow.translation;
         let _ = tree.set(
             cam,
             Property::Position,

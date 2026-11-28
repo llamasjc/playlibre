@@ -16,7 +16,7 @@ use playlibre_instance::{
 use crate::UserInput;
 use crate::bindings::{
     LuaColor3, LuaEnumItem, LuaInstance, LuaVector3, as_enum, as_instance, as_number, as_vector3, class_of,
-    clock, host, model_pivot_part, part_cframe, push_instance, require_class, set_part_cframe, tree_err,
+    clock, host, part_cframe, push_instance, require_class, set_part_cframe, tree_err,
 };
 use crate::names::{self, compat::*};
 use crate::types::{LuaCFrame, LuaVector2, as_cframe};
@@ -673,6 +673,11 @@ fn move_model(lua: &Lua, model: InstanceId, delta: CFrame) -> mlua::Result<()> {
         let cf = part_cframe(lua, part)?;
         set_part_cframe(lua, part, delta * cf)?;
     }
+    let host = host(lua);
+    let mut tree = host.tree.borrow_mut();
+    if let Some(pivot) = crate::bindings::stored_pivot(&tree, model) {
+        crate::bindings::store_pivot(&mut tree, model, delta * pivot);
+    }
     Ok(())
 }
 
@@ -684,10 +689,7 @@ pub(crate) fn model_move_to(lua: &Lua, model: InstanceId, target: Value) -> mlua
 }
 
 fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<CFrame> {
-    match model_pivot_part(lua, model)? {
-        Some(part) => part_cframe(lua, part),
-        None => Ok(CFrame::IDENTITY),
-    }
+    Ok(crate::bindings::model_pivot(lua, model)?.unwrap_or(CFrame::IDENTITY))
 }
 
 /// The two saved halves (position, orientation) of a joint's C0 or C1.
@@ -711,6 +713,9 @@ fn is_target_turn(class: ClassKind, key: &str) -> bool {
 pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> mlua::Result<Option<Value>> {
     if let Some(v) = crate::effects::gradient_index(lua, id, class, key)? {
         return Ok(Some(v));
+    }
+    if class == ClassKind::Model && key == WORLD_PIVOT {
+        return Ok(Some(Value::UserData(lua.create_userdata(LuaCFrame(model_pivot(lua, id)?))?)));
     }
     if is_target_turn(class, key) {
         let turn = host(lua).tree.borrow().get_vec3(id, Property::TargetOrientation).unwrap_or_default();
@@ -776,6 +781,11 @@ pub(crate) fn new_index(
     value: &Value,
 ) -> mlua::Result<bool> {
     if crate::effects::gradient_new_index(lua, id, class, key, value)? {
+        return Ok(true);
+    }
+    if class == ClassKind::Model && key == WORLD_PIVOT {
+        let cf = as_cframe(value).ok_or_else(|| runtime_err("WorldPivot expects a CFrame"))?;
+        crate::bindings::store_pivot(&mut host(lua).tree.borrow_mut(), id, cf);
         return Ok(true);
     }
     if is_target_turn(class, key) {
@@ -866,8 +876,12 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
     m.add_method(GET_BOUNDING_BOX, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_BOUNDING_BOX)?;
-        let (middle, size) = model_box(lua, this.0)?.unwrap_or((Vec3::ZERO, Vec3::ZERO));
-        Ok((LuaCFrame(CFrame::new(middle, Rotation::IDENTITY)), LuaVector3(size)))
+        match model_box(lua, this.0)? {
+            Some((middle, size)) => {
+                Ok((LuaCFrame(CFrame::new(middle, Rotation::IDENTITY)), LuaVector3(size)))
+            }
+            None => Ok((LuaCFrame(model_pivot(lua, this.0)?), LuaVector3(Vec3::ZERO))),
+        }
     });
     m.add_method(GET_EXTENTS_SIZE, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_EXTENTS_SIZE)?;
