@@ -987,6 +987,11 @@ pub fn editor_ui(
         && let (Some(pos), Ok((cam, gt, _, _))) = (pointer, cameras.single())
         && let Ok(ray) = cam.viewport_to_world(gt, Vec2::new(pos.x, pos.y))
     {
+        let text_box = boxes
+            .input
+            .or(gui_hit)
+            .filter(|(_, class)| playing && *class == ClassKind::TextBox)
+            .map(|(id, _)| id);
         match gui_hit {
             _ if on_hotbar.is_some() => {
                 if let Some((slot, _)) = on_hotbar {
@@ -998,8 +1003,10 @@ pub fn editor_ui(
                     actions.push(Action::TriggerPrompt(prompt));
                 }
             }
-            Some((id, ClassKind::TextBox)) if playing => {
-                if editor.typing != Some(id) {
+            _ if text_box.is_some() => {
+                if let Some(id) = text_box
+                    && editor.typing != Some(id)
+                {
                     actions.push(Action::FocusTextBox(Some(id), false));
                 }
             }
