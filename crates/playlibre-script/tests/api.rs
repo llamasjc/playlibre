@@ -1726,3 +1726,25 @@ fn attachment_frames_and_billboard_adornees() {
     );
     assert_eq!(printed(&rt), vec!["1, 2, 3 90 11, 2, 3", "1, 1, 1", "true"]);
 }
+
+#[test]
+fn scripts_lock_the_mouse() {
+    use playlibre_script::MouseLock;
+    let rt = runtime();
+    assert_eq!(rt.mouse_behavior().lock, MouseLock::Free);
+    run(&rt, r#"game:GetService("UserInputService").MouseBehavior = Enum.MouseBehavior.LockCenter"#);
+    assert_eq!(rt.mouse_behavior().lock, MouseLock::Center);
+    assert!(rt.mouse_behavior().shown);
+    run(
+        &rt,
+        r#"
+        local uis = game:GetService("UserInputService")
+        uis.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+        uis.MouseIconEnabled = false
+        "#,
+    );
+    assert_eq!(rt.mouse_behavior().lock, MouseLock::Here);
+    assert!(!rt.mouse_behavior().shown);
+    run(&rt, r#"game:GetService("UserInputService").MouseBehavior = Enum.MouseBehavior.Default"#);
+    assert_eq!(rt.mouse_behavior().lock, MouseLock::Free);
+}

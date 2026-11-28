@@ -1477,6 +1477,10 @@ impl PlaySession {
         self.runtime.take_vibration()
     }
 
+    pub fn mouse_behavior(&self) -> playlibre_script::MouseBehavior {
+        self.runtime.mouse_behavior()
+    }
+
     /// Whether the game wants the on-screen stick and jump button.
     pub fn touch_controls_shown(&self) -> bool {
         self.runtime.touch_controls_shown()

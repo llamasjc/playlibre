@@ -225,6 +225,26 @@ pub const GUI_INSET: f32 = 58.0;
 pub const MEMORY_LIMIT: usize = 2048 * 1024 * 1024;
 pub const PLUGIN_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseLock {
+    #[default]
+    Free,
+    Center,
+    Here,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseBehavior {
+    pub lock: MouseLock,
+    pub shown: bool,
+}
+
+impl Default for MouseBehavior {
+    fn default() -> Self {
+        Self { lock: MouseLock::Free, shown: true }
+    }
+}
+
 /// Marks a `ModuleScript` the engine made (`PlayerModule`, `ControlModule`,
 /// `CameraModule`): requiring it gives the engine's own module of that name.
 pub const BUILT_IN_MODULE: &str = "BuiltInModule";
@@ -829,6 +849,16 @@ impl ScriptRuntime {
     /// can hide them as on the reference platform).
     pub fn touch_controls_shown(&self) -> bool {
         lenient::touch_controls_shown(&self.lua)
+    }
+
+    pub fn mouse_behavior(&self) -> MouseBehavior {
+        let (name, shown) = lenient::mouse_behavior(&self.lua);
+        let lock = match name.as_str() {
+            "LockCenter" => MouseLock::Center,
+            "LockCurrentPosition" => MouseLock::Here,
+            _ => MouseLock::Free,
+        };
+        MouseBehavior { lock, shown }
     }
 
     /// Tells scripts where each screen GUI object was drawn (its corner
