@@ -5092,6 +5092,13 @@ function L.touch_controls_shown()
 	return true
 end
 
+function L.mouse_behavior()
+	local uis = store[UIS]
+	local v = uis and uis.values.MouseBehavior
+	local name = v ~= nil and string.match(tostring(v), "([^%.]+)$") or "Default"
+	return name, not (uis and uis.values.MouseIconEnabled == false)
+end
+
 -- The player's own controls, as the reference platform's PlayerModule hands
 -- them to local scripts: the ControlModule turns them off and on and says
 -- where they point. The CameraModule is there for scripts that look for it.

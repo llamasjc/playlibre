@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, Material, NormalId, PartShape, Property,
 };
-use playlibre_script::SharedTree;
+use playlibre_script::{MouseLock, SharedTree};
 
 use crate::{CharacterInput, LogEntry, PlaySession};
 
@@ -45,7 +45,6 @@ impl EngineState {
 pub struct InputCapture {
     pub pointer: bool,
     pub keyboard: bool,
-    pub confine: bool,
 }
 
 /// This frame's character input, filled from the keyboard.
@@ -1914,6 +1913,7 @@ fn use_mesh_textures(
 
 #[allow(clippy::too_many_arguments)]
 fn camera_controls(
+    engine: NonSend<EngineState>,
     capture: Res<InputCapture>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1924,7 +1924,10 @@ fn camera_controls(
     mut touch: ResMut<crate::devices::VirtualInput>,
     mut rigs: Query<(&mut CameraRig, &mut Transform)>,
 ) {
-    let held = mouse.pressed(MouseButton::Right) && !capture.pointer;
+    let scripted = engine.is_playing()
+        && !capture.keyboard
+        && engine.session.as_ref().is_some_and(|s| s.mouse_behavior().lock != MouseLock::Free);
+    let held = scripted || (mouse.pressed(MouseButton::Right) && !capture.pointer);
     let pad = crate::devices::read_pads(gamepads.iter());
     // Fingers dragging and the right stick look round too.
     let turn = pad.look * crate::devices::LOOK_SPEED * time.delta_secs() + touch.look * 0.006;
@@ -2534,6 +2537,7 @@ fn hide_self_in_first_person(
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera
 /// with the right button held keeps it where it was.
+#[allow(clippy::too_many_arguments)]
 fn lock_cursor(
     engine: NonSend<EngineState>,
     capture: Res<InputCapture>,
@@ -2541,11 +2545,15 @@ fn lock_cursor(
     rigs: Query<&CameraRig>,
     mut windows: Query<(&mut Window, &mut bevy::window::CursorOptions), With<bevy::window::PrimaryWindow>>,
     mut held_at: Local<Option<Vec2>>,
+    mut locked_at: Local<Option<Vec2>>,
 ) {
     let playing = engine.is_playing() && !capture.keyboard;
+    let asked = engine.session.as_ref().map(|s| s.mouse_behavior()).unwrap_or_default();
+    let scripted = if playing { asked.lock } else { MouseLock::Free };
     let first = playing && rigs.iter().any(first_person);
     let turning = playing
         && !first
+        && scripted == MouseLock::Free
         && mouse.pressed(MouseButton::Right)
         && (held_at.is_some() || !capture.pointer)
         && rigs.iter().any(|r| r.mode == CameraMode::Follow);
@@ -2556,20 +2564,24 @@ fn lock_cursor(
         if !turning && let Some(at) = held_at.take() {
             window.set_cursor_position(Some(at));
         }
-        let lock = window.focused && (first || turning);
-        let mode = if lock {
-            bevy::window::CursorGrabMode::Locked
-        } else if window.focused && playing && capture.confine {
-            bevy::window::CursorGrabMode::Confined
-        } else {
-            bevy::window::CursorGrabMode::None
-        };
+        if scripted != MouseLock::Here {
+            *locked_at = None;
+        } else if locked_at.is_none() {
+            *locked_at = window.cursor_position();
+        }
+        let lock = window.focused && (first || turning || scripted != MouseLock::Free);
+        let mode =
+            if lock { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
+        let visible = !playing || (asked.shown && !first && !turning);
         if cursor.grab_mode != mode {
             cursor.grab_mode = mode;
-            cursor.visible = !lock;
+        }
+        if cursor.visible != visible {
+            cursor.visible = visible;
         }
         if lock {
-            let keep = held_at.unwrap_or(Vec2::new(window.width(), window.height()) / 2.0);
+            let middle = Vec2::new(window.width(), window.height()) / 2.0;
+            let keep = held_at.or(*locked_at).unwrap_or(middle);
             if window.cursor_position().is_some_and(|at| at.distance(keep) > 1.0) {
                 window.set_cursor_position(Some(keep));
             }

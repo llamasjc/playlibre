@@ -484,6 +484,12 @@ pub(crate) fn touch_controls_shown(lua: &Lua) -> bool {
     layer(lua).and_then(|l| l.get::<Function>("touch_controls_shown")?.call(())).unwrap_or(true)
 }
 
+pub(crate) fn mouse_behavior(lua: &Lua) -> (String, bool) {
+    layer(lua)
+        .and_then(|l| l.get::<Function>("mouse_behavior")?.call(()))
+        .unwrap_or_else(|_| ("Default".into(), true))
+}
+
 pub(crate) fn flush_drawn(lua: &Lua) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("flush_editables")?.call(())
 }
