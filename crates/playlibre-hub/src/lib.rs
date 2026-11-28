@@ -162,6 +162,7 @@ pub use recovery::{
 pub mod scrub;
 mod seal;
 mod security;
+mod shop;
 mod social;
 mod stats;
 mod wallet;
