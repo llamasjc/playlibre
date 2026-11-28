@@ -481,6 +481,8 @@ impl Menu {
                         platform.account_ui(ui);
                         ui.add_space(8.0);
                         crate::voice::toggle(ui);
+                        ui.add_space(8.0);
+                        ui.weak(format!("{} {}", t("Version"), crate::update::VERSION));
                         None
                     }
                 };
