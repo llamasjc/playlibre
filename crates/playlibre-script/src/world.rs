@@ -74,6 +74,7 @@ pub(crate) struct WorldState {
     pub(crate) passes: Passes,
     pub(crate) products: Products,
     pub(crate) teleports: Teleports,
+    pub(crate) invites: Invites,
 }
 
 /// Which game, place and server this is: `game.GameId`, `game.PlaceId`,
@@ -170,6 +171,15 @@ pub(crate) struct Passes {
     pub(crate) known: std::collections::HashSet<i64>,
     /// `PromptGamePassPurchase` calls waiting for the host: user id, pass id.
     pub(crate) prompts: Vec<(i64, i64)>,
+}
+
+/// `SocialService` game invites.
+#[derive(Debug, Default)]
+pub(crate) struct Invites {
+    /// Whether the app can send invites now (`CanSendGameInviteAsync`).
+    pub(crate) can: bool,
+    /// `PromptGameInvite` calls waiting for the app: user ids.
+    pub(crate) prompts: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

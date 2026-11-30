@@ -461,10 +461,7 @@ impl Menu {
                         None
                     }
                     Tab::Create => self.create_tab(ui, platform),
-                    Tab::Messages => {
-                        crate::messages::messages_tab(ui, platform);
-                        None
-                    }
+                    Tab::Messages => crate::messages::messages_tab(ui, platform, &name),
                     Tab::Avatar => {
                         egui::ScrollArea::vertical()
                             .id_salt("avatar")

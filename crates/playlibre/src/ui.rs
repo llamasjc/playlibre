@@ -293,6 +293,11 @@ pub fn editor_ui(
         let credits = editor.platform.balance().map(|(n, _)| n);
         let signed_in = editor.platform.account.is_some();
         editor.platform.shop.ui(&ctx, engine.session.as_mut(), &hub, credits, signed_in);
+        let code = invite_code(editor);
+        let game = invite_game(editor);
+        let platform = &mut editor.platform;
+        let friends = &platform.social.friends.friends;
+        platform.invites.ui(&ctx, engine.session.as_mut(), &hub, friends, code.as_deref(), &game);
     }
     keep_unsaved_copy(engine, editor, now);
     // Model files dropped on the window come in as parts.
@@ -334,6 +339,8 @@ pub fn editor_ui(
         let game = editor.platform.playing_game_id(engine.session.is_some());
         let account = editor.platform.account.as_ref().map(|a| a.player_id.clone());
         editor.platform.shop.tick(engine.session.as_mut(), &hub, game.as_deref(), account.as_deref());
+        let code = invite_code(editor);
+        editor.platform.invites.tick(engine.session.as_mut(), code.as_deref(), account.is_some());
         let teleported =
             editor.platform.teleport.tick(engine.session.as_mut(), &hub, game.as_deref(), account.is_some());
         match teleported {
@@ -5826,5 +5833,26 @@ mod tests {
         sort_rows(&mut rows, team_order, first);
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(names, ["Di", "Cy", "Ana", "bo"]);
+    }
+}
+
+/// The join code friends can use to come into the game this player is in,
+/// for game invites: this computer's own while it hosts, else the one it
+/// joined with.
+fn invite_code(editor: &Editor) -> Option<String> {
+    match &editor.tunnel {
+        Some(Tunnel::Host(tunnel)) => tunnel.code(),
+        Some(Tunnel::Join(tunnel)) => Some(tunnel.code().to_owned()),
+        None => editor.platform.social.joined.as_ref().map(|s| s.code.clone()),
+    }
+}
+
+/// The name of the game this player is in, for game invites.
+fn invite_game(editor: &Editor) -> String {
+    let social = &editor.platform.social;
+    match (&social.joined, &social.next_game) {
+        (Some(server), _) => server.game.clone(),
+        (None, Some(next)) => next.title.clone(),
+        (None, None) => String::new(),
     }
 }

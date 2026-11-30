@@ -81,6 +81,8 @@ pub struct Platform {
     pub awards: crate::awards::Awards,
     /// Game passes bought inside games.
     pub shop: crate::game_passes::Shop,
+    /// Game invite prompts (`SocialService:PromptGameInvite`).
+    pub invites: crate::game_invites::Invites,
     pub buy_credits: crate::buy_credits::BuyCredits,
     /// Teleports scripts send this player on.
     pub teleport: crate::teleport::Teleporter,
@@ -319,6 +321,7 @@ impl Default for Platform {
             item_shared: Arc::default(),
             wallet: None,
             shop: Default::default(),
+            invites: Default::default(),
             buy_credits: Default::default(),
             teleport: Default::default(),
             wallet_found: Arc::default(),
