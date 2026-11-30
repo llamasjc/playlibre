@@ -83,7 +83,7 @@ fn model(scripts: std::ops::Range<usize>) -> String {
                 "source": format!("local value{n} = {n}\n{}", "print(value) ".repeat(30)) } })
         })
         .collect();
-    serde_json::json!({ "format": "libroxel-place", "version": 1,
+    serde_json::json!({ "format": "playlibre-place", "version": 1,
         "children": [{ "class": "model", "name": "Tower", "children": children }] })
     .to_string()
 }
@@ -126,7 +126,7 @@ fn creators_share_models_and_plugins() {
         None,
         AssetKind::Model,
         "Two",
-        r#"{"format":"libroxel-place","children":[]}"#,
+        r#"{"format":"playlibre-place","children":[]}"#,
         &[],
         time,
     );

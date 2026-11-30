@@ -235,23 +235,14 @@ can't be read.
 
 ## A server set up before the rename
 
-PlayLibre was called Libroxel. A server set up back then (with
-`/etc/libroxel`, the `libroxel-hub` service and `hub.libroxel.com`) moves to
-the new names by itself the first time the new `setup-hub.sh` runs: the
-settings go to `/etc/playlibre`, the data to `/var/lib/playlibre`, the
-service account and services take the new names, and the old folders stay
-as links to the new ones. Game servers running then are stopped once, so
-their account can be renamed. The Hub then answers on `hub.playlibre.net`
-and on `hub.libroxel.com`, which copies of the app from before the rename
-use (or stays on the old name, with the new one added, until
-`hub.playlibre.net` points at the server). Mail settings are renamed from
-`LIBROXEL_…` to `PLAYLIBRE_…` in `mail.conf` (the Hub reads either).
-
-A server on releases does this with its next update. One that builds from
-source can't build the renamed code with its old updater, so run the new
-script once by hand:
+PlayLibre was called Libroxel. `setup-hub.sh` no longer moves a server set
+up under that name (with `/etc/libroxel`): it stops and says so. Move such
+a server once with the script from just before support for the old names
+ended, then run today's:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/llamasjc/playlibre/main/packaging/hub/setup-hub.sh -o /tmp/setup-hub.sh
+curl -fsSL https://raw.githubusercontent.com/llamasjc/playlibre/v0.1.19/packaging/hub/setup-hub.sh -o /tmp/setup-hub.sh
 sudo bash /tmp/setup-hub.sh
 ```
+
+The Hub's data moves to today's names by itself the first time it opens.

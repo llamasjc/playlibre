@@ -198,7 +198,7 @@ fn place(seed: &str) -> String {
             )
         })
         .collect();
-    format!(r#"{{"format":"libroxel-place","version":1,"children":[{}]}}"#, scripts.join(","))
+    format!(r#"{{"format":"playlibre-place","version":1,"children":[{}]}}"#, scripts.join(","))
 }
 
 fn publish(hub: &HubClient, key: &[u8; 32], place: String) -> Result<String, String> {

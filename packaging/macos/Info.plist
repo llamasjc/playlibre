@@ -33,7 +33,6 @@
       <key>CFBundleURLSchemes</key>
       <array>
         <string>playlibre</string>
-        <string>libroxel</string>
       </array>
     </dict>
   </array>

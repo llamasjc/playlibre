@@ -7145,6 +7145,7 @@ dependencies = [
  "iroh-base",
  "lettre",
  "playlibre-avatar",
+ "playlibre-instance",
  "rusqlite",
  "rustrict",
  "serde",

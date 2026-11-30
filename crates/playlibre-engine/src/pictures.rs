@@ -693,11 +693,6 @@ mod tests {
         let middle = (32 * 64 + 40) * 4;
         assert!(pixels[middle] > 150 && pixels[middle + 3] == 255, "{:?}", &pixels[middle..middle + 4]);
         assert!(bytes_for("playlibre://nothing").is_none());
-        assert_eq!(
-            bytes_for("libroxel://coin"),
-            bytes_for("playlibre://coin"),
-            "games saved before the rename"
-        );
         assert!(bytes_for("  ").is_none());
     }
 

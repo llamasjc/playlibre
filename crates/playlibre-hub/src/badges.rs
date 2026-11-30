@@ -206,7 +206,7 @@ pub struct BadgeChange {
 
 pub fn badge_message(game_id: &str, c: &BadgeChange) -> Vec<u8> {
     format!(
-        "libroxel badge\n{}\n{game_id}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre badge\n{}\n{game_id}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         c.player_id,
         c.action.word(),
         c.badge_id,
@@ -229,7 +229,7 @@ pub struct BadgeAward {
 }
 
 pub fn award_message(player_id: &str, game_id: &str, badge_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel award\n{player_id}\n{game_id}\n{badge_id}\n{time}").into_bytes()
+    format!("playlibre award\n{player_id}\n{game_id}\n{badge_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

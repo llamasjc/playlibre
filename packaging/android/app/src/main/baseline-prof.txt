@@ -1,5 +1,5 @@
-HSPLcom/libroxel/app/MainActivity;->**(**)**
-Lcom/libroxel/app/MainActivity;
+HSPLnet/playlibre/app/MainActivity;->**(**)**
+Lnet/playlibre/app/MainActivity;
 HSPLcom/google/androidgamesdk/**;->**(**)**
 Lcom/google/androidgamesdk/**;
 HSPLandroidx/core/view/WindowCompat**;->**(**)**

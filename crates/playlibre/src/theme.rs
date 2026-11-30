@@ -194,7 +194,7 @@ fn symbol_font() -> Option<std::sync::Arc<FontData>> {
     FOUND.clone()
 }
 
-const INSTALLED: &str = "libroxel theme installed";
+const INSTALLED: &str = "playlibre theme installed";
 
 /// Loads the fonts again on the next frame, for a new language.
 pub fn reload_fonts(ctx: &egui::Context) {

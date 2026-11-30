@@ -101,7 +101,7 @@ fn starter_games_are_in_top_playing() {
         name: name.into(),
         about: String::new(),
         symbol: String::new(),
-        place: r#"{"format":"libroxel-place","children":[]}"#.into(),
+        place: r#"{"format":"playlibre-place","children":[]}"#.into(),
     };
     playlibre_hub::set_official(&db, &[starter("Kart race"), starter("Chess")]).unwrap();
     drop(db);

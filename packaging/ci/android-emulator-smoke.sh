@@ -4,7 +4,7 @@
 # with no crash in the log.
 set -euo pipefail
 apk="$1"
-package=com.libroxel.app
+package=net.playlibre.app
 fail() { echo "::error::$1"; adb logcat -d -t 400 || true; exit 1; }
 
 adb wait-for-device

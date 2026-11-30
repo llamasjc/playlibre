@@ -78,7 +78,7 @@ pub struct Birthday {
 
 pub fn birthday_message(b: &Birthday) -> Vec<u8> {
     format!(
-        "libroxel birthday\n{}\n{}\n{}\n{}\n{}",
+        "playlibre birthday\n{}\n{}\n{}\n{}\n{}",
         b.player_id,
         b.born.trim(),
         b.parent_email.as_deref().map(tidy).unwrap_or_default(),
@@ -97,7 +97,7 @@ pub struct ParentEmail {
 }
 
 pub fn parent_email_message(player_id: &str, parent_email: &str, time: i64) -> Vec<u8> {
-    format!("libroxel parent email\n{player_id}\n{}\n{time}", tidy(parent_email)).into_bytes()
+    format!("playlibre parent email\n{player_id}\n{}\n{time}", tidy(parent_email)).into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -110,7 +110,7 @@ pub struct Consent {
 }
 
 pub fn consent_message(c: &Consent) -> Vec<u8> {
-    format!("libroxel consent\n{}\n{}\n{}\n{}", c.player_id, c.code.trim(), c.pin, c.time).into_bytes()
+    format!("playlibre consent\n{}\n{}\n{}\n{}", c.player_id, c.code.trim(), c.pin, c.time).into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -126,7 +126,7 @@ pub struct FamilyChange {
 
 pub fn family_message(c: &FamilyChange) -> Vec<u8> {
     format!(
-        "libroxel family\n{}\n{}\n{}\n{}\n{}",
+        "playlibre family\n{}\n{}\n{}\n{}\n{}",
         c.player_id,
         c.pin,
         c.new_pin.as_deref().unwrap_or(""),
@@ -241,6 +241,8 @@ fn pin_ok(pin: &str) -> bool {
     pin.len() == 4 && pin.chars().all(|c| c.is_ascii_digit())
 }
 
+// The prefix keeps the project's old name: parents' PINs are kept as these
+// hashes, and a new prefix would make every one of them stop matching.
 fn hash(db: &Connection, player_id: &str, kind: &str, secret: &str) -> String {
     crate::seal::pepper(
         db,
@@ -728,7 +730,7 @@ fn view(db: &Connection, mail: &Mail, player_id: &str) -> Result<Family, Failure
 }
 
 pub fn family_read_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel family read\n{player_id}\n{time}").into_bytes()
+    format!("playlibre family read\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Deserialize)]

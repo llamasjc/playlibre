@@ -5,7 +5,7 @@
 //! names, so renaming the scripting API never breaks saved games.
 //!
 //! ```json
-//! { "format": "libroxel-place", "version": 1,
+//! { "format": "playlibre-place", "version": 1,
 //!   "children": [ { "class": "workspace", "name": "Workspace", "children": [
 //!       { "class": "part", "name": "Floor", "properties": { "size": [32, 1, 32] } } ] } ] }
 //! ```
@@ -14,9 +14,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, TreeError, Vec3};
 
-/// Written in every saved game. It keeps the app's name from before the
-/// rename to PlayLibre, so copies from before it still open new files.
-pub const FORMAT: &str = "libroxel-place";
+/// Written in every saved game.
+pub const FORMAT: &str = "playlibre-place";
 pub const VERSION: u64 = 1;
 
 #[derive(Debug, thiserror::Error)]
@@ -455,7 +454,9 @@ fn load_node(
 
 /// Builds a fresh tree from a saved place.
 pub fn load(text: &str) -> Result<(InstanceTree, LoadReport), PlaceError> {
-    let doc: Value = serde_json::from_str(text)?;
+    // Games saved before the rename to PlayLibre are read as today's.
+    let text = crate::old_names::convert(text);
+    let doc: Value = serde_json::from_str(&text)?;
     if doc.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(PlaceError::WrongFormat);
     }
@@ -631,13 +632,22 @@ mod tests {
     #[test]
     fn rejects_other_files_and_tolerates_unknown_properties() {
         assert!(matches!(load("{}"), Err(PlaceError::WrongFormat)));
-        assert!(matches!(load(r#"{"format":"libroxel-place","version":99}"#), Err(PlaceError::TooNew(99))));
-        let text = r#"{"format":"libroxel-place","version":1,"children":[
+        assert!(matches!(load(r#"{"format":"playlibre-place","version":99}"#), Err(PlaceError::TooNew(99))));
+        let text = r#"{"format":"playlibre-place","version":1,"children":[
             {"class":"workspace","name":"Workspace","children":[
                 {"class":"part","name":"P","properties":{"sparkles":true,"size":"big"}}]}]}"#;
         let (_, report) = load(text).unwrap();
         assert_eq!(report.warnings.len(), 2);
-        let bad = r#"{"format":"libroxel-place","version":1,"children":[{"class":"dragon"}]}"#;
+        let bad = r#"{"format":"playlibre-place","version":1,"children":[{"class":"dragon"}]}"#;
         assert!(matches!(load(bad), Err(PlaceError::UnknownClass(_))));
+    }
+
+    #[test]
+    fn opens_games_saved_before_the_rename() {
+        let old = r#"{"format":"libroxel-place","version":1,"children":[
+            {"class":"workspace","name":"Workspace"}]}"#;
+        let (place, _) = load(old).unwrap();
+        let saved = save(&place).unwrap();
+        assert!(saved.contains(FORMAT) && !saved.contains("libroxel"), "{saved}");
     }
 }

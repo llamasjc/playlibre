@@ -17,7 +17,7 @@ const SESSION_GAP_SECS: i64 = 90;
 const SIGNED_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub fn creator_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel creator\n{player_id}\n{time}").into_bytes()
+    format!("playlibre creator\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

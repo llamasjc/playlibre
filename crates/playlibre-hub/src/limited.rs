@@ -165,7 +165,7 @@ pub fn limited_message(
     time: i64,
 ) -> Vec<u8> {
     let or_none = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
-    format!("libroxel limited\n{player_id}\n{item_id}\n{}\n{}\n{time}", or_none(stock), or_none(days))
+    format!("playlibre limited\n{player_id}\n{item_id}\n{}\n{}\n{time}", or_none(stock), or_none(days))
         .into_bytes()
 }
 
@@ -374,7 +374,7 @@ pub fn resale_message(
     price: u32,
     time: i64,
 ) -> Vec<u8> {
-    format!("libroxel resale\n{player_id}\n{}\n{item_id}\n{serial}\n{price}\n{time}", action.word())
+    format!("playlibre resale\n{player_id}\n{}\n{item_id}\n{serial}\n{price}\n{time}", action.word())
         .into_bytes()
 }
 
@@ -671,7 +671,7 @@ pub fn trade_message(
     time: i64,
 ) -> Vec<u8> {
     format!(
-        "libroxel trade\n{player_id}\n{}\n{trade_id}\n{to_id}\n{}\n{}\n{time}",
+        "playlibre trade\n{player_id}\n{}\n{trade_id}\n{to_id}\n{}\n{}\n{time}",
         action.word(),
         pieces_text(give),
         pieces_text(get)
@@ -680,7 +680,7 @@ pub fn trade_message(
 }
 
 pub fn trades_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel trades\n{player_id}\n{time}").into_bytes()
+    format!("playlibre trades\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

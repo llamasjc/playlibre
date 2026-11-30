@@ -29,10 +29,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 /// The protocol name both sides agree on. Bump the number when the game's
-/// wire protocol changes in a way old versions cannot read. It keeps the
-/// app's name from before the rename to PlayLibre, so copies from before
-/// and after it can still play together.
-pub const ALPN: &[u8] = b"libroxel/game/0";
+/// wire protocol changes in a way old versions cannot read.
+pub const ALPN: &[u8] = b"playlibre/game/1";
 
 /// Every join code starts with this, so the Join box can tell a code from an
 /// address.
@@ -40,7 +38,7 @@ pub const CODE_PREFIX: &str = "lrx1";
 
 /// The protocol server lists use to time a round trip to a host. A host
 /// echoes back whatever arrives on each stream.
-pub const PING_ALPN: &[u8] = b"libroxel/ping/0";
+pub const PING_ALPN: &[u8] = b"playlibre/ping/1";
 
 /// How long a host waits to reach a relay before handing out a code that
 /// only holds its direct addresses.

@@ -293,7 +293,7 @@ pub fn data_edit_message(
     value: Option<&str>,
 ) -> Vec<u8> {
     let what = value.map_or_else(|| "remove".to_owned(), |v| format!("set\n{v}"));
-    format!("libroxel data\n{player_id}\n{game_id}\n{time}\n{store}\n{key}\n{what}").into_bytes()
+    format!("playlibre data\n{player_id}\n{game_id}\n{time}\n{store}\n{key}\n{what}").into_bytes()
 }
 
 /// Whether `player_id` may see and change `game_id`'s saved data: its

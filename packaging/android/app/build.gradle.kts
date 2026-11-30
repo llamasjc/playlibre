@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace = "com.libroxel.app"
+    namespace = "net.playlibre.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.libroxel.app"
+        applicationId = "net.playlibre.app"
         minSdk = 26
         targetSdk = 36
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()

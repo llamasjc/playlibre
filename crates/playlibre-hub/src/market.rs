@@ -98,7 +98,7 @@ pub fn asset_message(
 ) -> Vec<u8> {
     let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(data.as_bytes()));
     format!(
-        "libroxel market\n{creator_id}\n{}\n{}\n{name}\n{about}\n{hash}\n{}\n{price}\n{time}",
+        "playlibre market\n{creator_id}\n{}\n{}\n{name}\n{about}\n{hash}\n{}\n{price}\n{time}",
         asset_id.unwrap_or_default(),
         kind.word(),
         permissions.join(",")
@@ -107,7 +107,7 @@ pub fn asset_message(
 }
 
 pub fn unmarket_message(asset_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel unmarket\n{asset_id}\n{time}").into_bytes()
+    format!("playlibre unmarket\n{asset_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,7 +259,7 @@ fn plugin_prints(source: &str) -> HashSet<String> {
 
 fn model_ok(data: &str) -> Result<(), &'static str> {
     let doc: serde_json::Value = serde_json::from_str(data).map_err(|_| "that is not a saved model")?;
-    if doc.get("format").and_then(serde_json::Value::as_str) != Some("libroxel-place") {
+    if doc.get("format").and_then(serde_json::Value::as_str) != Some(playlibre_instance::place::FORMAT) {
         return Err("that is not a saved model");
     }
     let children = doc.get("children").and_then(serde_json::Value::as_array).ok_or("that model is empty")?;
@@ -450,10 +450,10 @@ mod tests {
     #[test]
     fn a_model_is_one_thing() {
         assert!(
-            model_ok(r#"{"format":"libroxel-place","version":1,"children":[{"class":"model","name":"M"}]}"#)
+            model_ok(r#"{"format":"playlibre-place","version":1,"children":[{"class":"model","name":"M"}]}"#)
                 .is_ok()
         );
-        assert!(model_ok(r#"{"format":"libroxel-place","version":1,"children":[]}"#).is_err());
+        assert!(model_ok(r#"{"format":"playlibre-place","version":1,"children":[]}"#).is_err());
         assert!(model_ok("print(1)").is_err());
     }
 

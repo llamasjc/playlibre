@@ -18,6 +18,7 @@ pub mod animation;
 mod enums;
 pub mod geometry;
 mod math;
+pub mod old_names;
 pub mod pathfind;
 pub mod physical;
 pub mod place;

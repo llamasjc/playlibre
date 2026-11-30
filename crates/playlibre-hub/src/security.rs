@@ -29,7 +29,7 @@ pub const WORK_BITS: u32 = 20;
 
 fn work_zero_bits(player_id: &str, name: &str, nonce: u64) -> u32 {
     let hash =
-        sha2::Sha256::digest(format!("libroxel work\n{player_id}\n{}\n{nonce}", name.to_ascii_lowercase()));
+        sha2::Sha256::digest(format!("playlibre work\n{player_id}\n{}\n{nonce}", name.to_ascii_lowercase()));
     let mut bits = 0;
     for byte in hash {
         if byte == 0 {
@@ -115,7 +115,7 @@ pub struct TwoStepSet {
 /// What a player signs to change two-step sign-in.
 pub fn two_step_message(set: &TwoStepSet) -> Vec<u8> {
     format!(
-        "libroxel two-step\n{}\n{}\n{}\n{}",
+        "playlibre two-step\n{}\n{}\n{}\n{}",
         set.player_id,
         set.secret.as_deref().unwrap_or(""),
         set.code,
@@ -211,7 +211,7 @@ pub(crate) async fn set_two_step(
 
 /// What a player signs to read their own account's security.
 pub fn security_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel security\n{player_id}\n{time}").into_bytes()
+    format!("playlibre security\n{player_id}\n{time}").into_bytes()
 }
 
 /// One sign-in on another computer.

@@ -4,8 +4,6 @@ Section: games
 Priority: optional
 Architecture: amd64
 Depends: libasound2 | libasound2t64, libudev1, libxkbcommon0, libwayland-client0, libvulkan1, libx11-6, libxcursor1, libxrandr2, libxi6
-Conflicts: libroxel
-Replaces: libroxel
 Maintainer: PlayLibre <hello@playlibre.net>
 Homepage: https://playlibre.net
 Description: Make and play 3D games with friends

@@ -271,7 +271,7 @@ async function stretchFor(name, password) {
 /** Signs in with keys from `stretchFor`; `code` is the two-step code, if any. */
 async function signIn(name, keys, code) {
   const time = hubNow();
-  const signature = signText(keys.login, `libroxel sign in\n${name.toLowerCase()}\n${time}`);
+  const signature = signText(keys.login, `playlibre sign in\n${name.toLowerCase()}\n${time}`);
   const signedIn = await api('/accounts/sign-in', { method: 'POST', body: { name, time, signature, code: code || null, device: deviceName() } });
   const sealed = unhex(signedIn.sealed);
   if (sealed.length < 12) throw new Error('The Hub sent a bad key.');
@@ -353,7 +353,7 @@ function weakPassword(password) {
 
 /** The bot check: a number whose hash starts with WORK_BITS zero bits. */
 async function work(playerId, name, progress) {
-  const prefix = `libroxel work\n${playerId}\n${name.toLowerCase()}\n`;
+  const prefix = `playlibre work\n${playerId}\n${name.toLowerCase()}\n`;
   for (let nonce = 0; ; nonce++) {
     const hash = crypto.sha256Bytes(utf8(prefix + nonce));
     let bits = 0;
@@ -381,7 +381,7 @@ async function createAccount(name, password, email, onStep, [born, parent]) {
   const look = usualLook(name);
   const time = nowSecs();
   const about = '';
-  const signature = signText(secret, `libroxel account\n${playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
+  const signature = signText(secret, `playlibre account\n${playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
   onStep('Claiming your name…');
   await api('/accounts', { method: 'POST', body: { player_id: playerId, name, about, look, time, signature, work: nonce, email } });
   lastSigned.account = time;
@@ -405,7 +405,7 @@ async function sealPassword(secret, playerId, password, time) {
     player_id: playerId, salt, memory_kib: PASSWORD_MEMORY_KIB, passes: PASSWORD_PASSES,
     login_id: playerIdOf(keys.login), sealed, time,
   };
-  set.signature = signText(secret, `libroxel password\n${set.player_id}\n${set.salt}\n${set.memory_kib}\n${set.passes}\n${set.login_id}\n${set.sealed}\n${set.time}`);
+  set.signature = signText(secret, `playlibre password\n${set.player_id}\n${set.salt}\n${set.memory_kib}\n${set.passes}\n${set.login_id}\n${set.sealed}\n${set.time}`);
   return set;
 }
 
@@ -459,7 +459,7 @@ async function signOutEverywhere(password, code) {
   const playerId = playerIdOf(secret);
   const set = await sealPassword(secret, playerId, password, nowSecs());
   const time = hubNow();
-  const text = `libroxel sign out everywhere\n${session.playerId}\n${set.signature}\n${time}`;
+  const text = `playlibre sign out everywhere\n${session.playerId}\n${set.signature}\n${time}`;
   const done = await api('/accounts/sign-out-everywhere', {
     method: 'POST',
     body: {
@@ -499,7 +499,7 @@ async function refresh() {
   if (session) {
     try {
       const time = hubNow();
-      const signature = signText(secretKey(), `libroxel friends\n${session.playerId}\n${time}`);
+      const signature = signText(secretKey(), `playlibre friends\n${session.playerId}\n${time}`);
       data.friends = await api(`/friends/${session.playerId}`, { query: { time, signature } });
     } catch (e) {
       data.error = data.error || e.message;
@@ -507,14 +507,14 @@ async function refresh() {
     }
     try {
       const time = hubNow();
-      const signature = signText(secretKey(), `libroxel party view\n${session.playerId}\n${time}`);
+      const signature = signText(secretKey(), `playlibre party view\n${session.playerId}\n${time}`);
       data.party = await api(`/parties/${session.playerId}`, { query: { time, signature } });
     } catch {
       data.party = data.party || null;
     }
     try {
       const time = hubNow();
-      const signature = signText(secretKey(), `libroxel for you\n${session.playerId}\n${time}`);
+      const signature = signText(secretKey(), `playlibre for you\n${session.playerId}\n${time}`);
       data.forYou = await api(`/for-you/${session.playerId}`, { query: { time, signature } });
     } catch {
       data.forYou = data.forYou || null;
@@ -1335,7 +1335,7 @@ function signedTime() {
 
 async function rate(key, vote, favorite) {
   const time = signedTime();
-  const signature = signText(secretKey(), `libroxel rate\n${session.playerId}\n${key}\n${vote}\n${favorite}\n${time}`);
+  const signature = signText(secretKey(), `playlibre rate\n${session.playerId}\n${key}\n${vote}\n${favorite}\n${time}`);
   try {
     rated.ratings = await api(`/games/${encodeURIComponent(key)}/ratings`, { method: 'POST', body: { player_id: session.playerId, vote, favorite, time, signature } });
     favorites.delete(session.playerId);
@@ -1364,7 +1364,7 @@ async function postComment(key) {
   const text = rated.text.trim();
   if (!text) return;
   const time = signedTime();
-  const signature = signText(secretKey(), `libroxel comment\n${session.playerId}\n${key}\n${rated.text}\n${time}`);
+  const signature = signText(secretKey(), `playlibre comment\n${session.playerId}\n${key}\n${rated.text}\n${time}`);
   rated.busy = true;
   render();
   try {
@@ -1380,7 +1380,7 @@ async function postComment(key) {
 
 async function removeComment(c) {
   const time = signedTime();
-  const signature = signText(secretKey(), `libroxel uncomment\n${session.playerId}\n${c.comment_id}\n${time}`);
+  const signature = signText(secretKey(), `playlibre uncomment\n${session.playerId}\n${c.comment_id}\n${time}`);
   try {
     await api(`/comments/${c.comment_id}`, { method: 'DELETE', body: { player_id: session.playerId, time, signature } });
     rated.comments = rated.comments.filter((x) => x.comment_id !== c.comment_id);
@@ -1403,7 +1403,7 @@ async function sendReport() {
   const time = nowSecs();
   const evidence = r.note.trim();
   const tail = evidence ? `\n${evidence}` : '';
-  const signature = signText(secretKey(), `libroxel report\n${session.playerId}\n${r.kind}\n${r.target}\n${r.reason}\n${time}${tail}`);
+  const signature = signText(secretKey(), `playlibre report\n${session.playerId}\n${r.kind}\n${r.target}\n${r.reason}\n${time}${tail}`);
   r.busy = true;
   render();
   try {
@@ -1436,7 +1436,7 @@ async function reportComment(c) {
   const time = nowSecs();
   const target = String(c.comment_id);
   const reason = 'Not OK';
-  const signature = signText(secretKey(), `libroxel report\n${session.playerId}\ncomment\n${target}\n${reason}\n${time}`);
+  const signature = signText(secretKey(), `playlibre report\n${session.playerId}\ncomment\n${target}\n${reason}\n${time}`);
   try {
     await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'comment', target, reason, time, signature } });
     flash = { text: 'Reported. Thanks.' };
@@ -1600,7 +1600,7 @@ function searchPage() {
 async function changeParty(action, target, done) {
   const time = Math.max(hubNow(), lastSigned.party + 1);
   lastSigned.party = time;
-  const signature = signText(secretKey(), `libroxel party\n${session.playerId}\n${action}\n${target}\n${time}`);
+  const signature = signText(secretKey(), `playlibre party\n${session.playerId}\n${action}\n${target}\n${time}`);
   try {
     data.party = await api('/parties', { method: 'POST', body: { player_id: session.playerId, action, target, time, signature } });
     if (done) flash = { text: done };
@@ -1645,7 +1645,7 @@ function partyRows() {
 async function changeFriend(otherId, action, done) {
   const time = Math.max(hubNow(), lastSigned.friends + 1);
   lastSigned.friends = time;
-  const signature = signText(secretKey(), `libroxel friend\n${session.playerId}\n${otherId}\n${action}\n${time}`);
+  const signature = signText(secretKey(), `playlibre friend\n${session.playerId}\n${otherId}\n${action}\n${time}`);
   try {
     await api('/friends', { method: 'POST', body: { player_id: session.playerId, other_id: otherId, action, time, signature } });
     flash = { text: done };
@@ -1726,7 +1726,7 @@ const chats = { list: null, with: null, talk: [], draft: '', busy: false, error:
 
 function readSigned() {
   const time = hubNow();
-  return { time, signature: signText(secretKey(), `libroxel messages\n${session.playerId}\n${time}`) };
+  return { time, signature: signText(secretKey(), `playlibre messages\n${session.playerId}\n${time}`) };
 }
 
 async function loadChats() {
@@ -1763,7 +1763,7 @@ async function sendChat() {
   const to = chats.with;
   const time = Math.max(hubNow(), lastSigned.message + 1);
   lastSigned.message = time;
-  const signature = signText(secretKey(), `libroxel message\n${session.playerId}\n${to}\n${text}\n${time}`);
+  const signature = signText(secretKey(), `playlibre message\n${session.playerId}\n${to}\n${text}\n${time}`);
   chats.busy = true;
   try {
     await api('/messages', { method: 'POST', body: { from_id: session.playerId, to_id: to, text, time, signature } });
@@ -1782,7 +1782,7 @@ async function sendChat() {
 async function reportChat(message) {
   const time = hubNow();
   const reason = 'message';
-  const signature = signText(secretKey(), `libroxel report\n${session.playerId}\nmessage\n${message.message_id}\n${reason}\n${time}`);
+  const signature = signText(secretKey(), `playlibre report\n${session.playerId}\nmessage\n${message.message_id}\n${reason}\n${time}`);
   try {
     await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'message', target: message.message_id, reason, time, signature } });
     flash = { text: 'Reported.' };
@@ -1796,7 +1796,7 @@ async function reportChat(message) {
 async function readAllChats() {
   const time = Math.max(hubNow(), lastSigned.read + 1);
   lastSigned.read = time;
-  const signature = signText(secretKey(), `libroxel messages read\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre messages read\n${session.playerId}\n${time}`);
   try {
     await api('/messages/read', { method: 'POST', body: { player_id: session.playerId, time, signature } });
   } catch (e) {
@@ -1809,7 +1809,7 @@ async function readAllChats() {
 async function changeBlock(otherId, block, name) {
   const time = Math.max(hubNow(), lastSigned.block + 1);
   lastSigned.block = time;
-  const signature = signText(secretKey(), `libroxel block\n${session.playerId}\n${otherId}\n${block ? 1 : 0}\n${time}`);
+  const signature = signText(secretKey(), `playlibre block\n${session.playerId}\n${otherId}\n${block ? 1 : 0}\n${time}`);
   try {
     chats.blocked = await api('/blocks', { method: 'POST', body: { player_id: session.playerId, other_id: otherId, block, time, signature } });
     flash = { text: block ? `Blocked ${name}.` : `Unblocked ${name}.` };
@@ -2021,7 +2021,7 @@ async function changeGroup(action, groupId, fields, done) {
   const time = Math.max(hubNow(), lastSigned.group + 1);
   lastSigned.group = time;
   const c = { player_id: session.playerId, action, group_id: groupId, name: '', tag: '', about: '', other_id: '', role: null, text: '', join: null, color: '', time, ...fields };
-  c.signature = signText(secretKey(), `libroxel group\n${c.player_id}\n${c.action}\n${c.group_id}\n${c.name}\n${c.tag}\n${c.about}\n${c.other_id}\n${c.role || ''}\n${c.text}\n${c.join || ''}\n${c.color}\n${c.time}`);
+  c.signature = signText(secretKey(), `playlibre group\n${c.player_id}\n${c.action}\n${c.group_id}\n${c.name}\n${c.tag}\n${c.about}\n${c.other_id}\n${c.role || ''}\n${c.text}\n${c.join || ''}\n${c.color}\n${c.time}`);
   let answer = null;
   try {
     answer = await api('/groups', { method: 'POST', body: c });
@@ -2065,7 +2065,7 @@ function groupsPage() {
     groupInvites = [];
     const time = Math.max(hubNow(), lastSigned.group + 1);
     lastSigned.group = time;
-    const signature = signText(secretKey(), `libroxel group invites\n${session.playerId}\n${time}`);
+    const signature = signText(secretKey(), `playlibre group invites\n${session.playerId}\n${time}`);
     api(`/groups/invites/${session.playerId}`, { query: { time, signature } })
       .then((r) => { groupInvites = r; if (route.name === 'groups' && r.length) render(); })
       .catch(() => {});
@@ -2110,7 +2110,7 @@ function groupPage() {
     if (session) {
       const time = Math.max(hubNow(), lastSigned.group + 1);
       lastSigned.group = time;
-      query = { viewer: session.playerId, time, signature: signText(secretKey(), `libroxel group view\n${session.playerId}\n${id}\n${time}`) };
+      query = { viewer: session.playerId, time, signature: signText(secretKey(), `playlibre group view\n${session.playerId}\n${id}\n${time}`) };
     }
     api(`/groups/${encodeURIComponent(id)}`, { query })
       .then((g) => groupPages.set(id, g))
@@ -2270,7 +2270,7 @@ function groupPage() {
 async function reportGroup(group) {
   const time = nowSecs();
   const reason = 'Not OK';
-  const signature = signText(secretKey(), `libroxel report\n${session.playerId}\ngroup\n${group.group_id}\n${reason}\n${time}`);
+  const signature = signText(secretKey(), `playlibre report\n${session.playerId}\ngroup\n${group.group_id}\n${reason}\n${time}`);
   try {
     await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'group', target: group.group_id, reason, time, signature } });
     flash = { text: 'Reported. Thanks.' };
@@ -2284,7 +2284,7 @@ async function reportPost(post) {
   const time = nowSecs();
   const target = String(post.post_id);
   const reason = 'Not OK';
-  const signature = signText(secretKey(), `libroxel report\n${session.playerId}\npost\n${target}\n${reason}\n${time}`);
+  const signature = signText(secretKey(), `playlibre report\n${session.playerId}\npost\n${target}\n${reason}\n${time}`);
   try {
     await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'post', target, reason, time, signature } });
     flash = { text: 'Reported. Thanks.' };
@@ -2303,7 +2303,7 @@ function loadUsage() {
   if (usage.loading || usage.for === key) return;
   usage.loading = true;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel admin\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre admin\n${session.playerId}\n${time}`);
   api(`/admin/${session.playerId}`, { query: { time, signature, days: usage.days } })
     .then((r) => { usage.result = r; usage.error = null; })
     .catch((e) => { usage.error = e.message; })
@@ -2354,7 +2354,7 @@ function loadModeration() {
   mod.for = session.playerId;
   mod.at = Date.now();
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel moderation\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre moderation\n${session.playerId}\n${time}`);
   api(`/moderation/${session.playerId}`, { query: { time, signature } })
     .then((b) => { mod.board = b; mod.error = null; })
     .catch((e) => { mod.error = e.message; })
@@ -2365,7 +2365,7 @@ async function moderate(action, fields, done) {
   const time = Math.max(hubNow(), lastSigned.moderate + 1);
   lastSigned.moderate = time;
   const c = { moderator_id: session.playerId, action, kind: '', target: '', player_id: '', reason: '', hours: 0, time, ...fields };
-  c.signature = signText(secretKey(), `libroxel moderate\n${c.moderator_id}\n${c.action}\n${c.kind}\n${c.target}\n${c.player_id}\n${c.reason}\n${c.hours}\n${c.time}`);
+  c.signature = signText(secretKey(), `playlibre moderate\n${c.moderator_id}\n${c.action}\n${c.kind}\n${c.target}\n${c.player_id}\n${c.reason}\n${c.hours}\n${c.time}`);
   mod.busy = true;
   render();
   try {
@@ -2497,7 +2497,7 @@ const appealing = { key: null, text: '', busy: false };
 async function sendAppeal(kind, warningId) {
   const time = hubNow();
   const text = appealing.text.trim();
-  const signature = signText(secretKey(), `libroxel appeal\n${session.playerId}\n${kind}\n${warningId}\n${text}\n${time}`);
+  const signature = signText(secretKey(), `playlibre appeal\n${session.playerId}\n${kind}\n${warningId}\n${text}\n${time}`);
   appealing.busy = true;
   render();
   try {
@@ -2551,7 +2551,7 @@ function bannedBar() {
 function warningsBar() {
   const seen = async () => {
     const time = hubNow();
-    const signature = signText(secretKey(), `libroxel warnings seen\n${session.playerId}\n${time}`);
+    const signature = signText(secretKey(), `playlibre warnings seen\n${session.playerId}\n${time}`);
     try {
       await api('/accounts/warnings/seen', { method: 'POST', body: { player_id: session.playerId, time, signature } });
       securityInfo.warnings = [];
@@ -2579,7 +2579,7 @@ function loadWallet() {
   if (!session || (walletInfo && walletInfo.for === session.playerId)) return;
   walletInfo = { for: session.playerId, loading: true };
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel wallet\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre wallet\n${session.playerId}\n${time}`);
   api(`/wallet/${session.playerId}`, { query: { time, signature } })
     .then((w) => { walletInfo = { for: session.playerId, ...w }; })
     .catch((e) => { walletInfo = { for: session.playerId, error: e.message }; })
@@ -2602,11 +2602,11 @@ async function walletPost(path, body, message) {
 }
 
 const buyItem = (item) => walletPost('/shop/buy', { item_id: item.item_id, price: item.price },
-  (t) => `libroxel buy\n${session.playerId}\n${item.item_id}\n${item.price}\n${t}`);
+  (t) => `playlibre buy\n${session.playerId}\n${item.item_id}\n${item.price}\n${t}`);
 
 async function priceItem(item, price) {
   const ok = await walletPost(`/catalog/${encodeURIComponent(item.item_id)}/price`, { price },
-    (t) => `libroxel price\n${session.playerId}\n${item.item_id}\n${price}\n${t}`);
+    (t) => `playlibre price\n${session.playerId}\n${item.item_id}\n${price}\n${t}`);
   if (ok) { shop.key = null; shop.item = null; walletInfo = null; }
 }
 
@@ -2627,7 +2627,7 @@ function loadLimited(force) {
   trading.mine = { for: session.playerId, list: trading.mine?.list || [] };
   api(`/accounts/${session.playerId}/limited`).then((list) => { trading.mine = { for: session.playerId, list }; render(); }).catch(() => {});
   const time = walletTime();
-  const signature = signText(secretKey(), `libroxel trades\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre trades\n${session.playerId}\n${time}`);
   api(`/trades/${session.playerId}`, { query: { time, signature } }).then((t) => { trading.trades = t; render(); }).catch(() => {});
 }
 
@@ -2651,7 +2651,7 @@ async function makeLimited(item, stock, days) {
   const s = stock || null;
   const d = days || null;
   const time = walletTime();
-  const signature = signText(secretKey(), `libroxel limited\n${session.playerId}\n${item.item_id}\n${s ?? ''}\n${d ?? ''}\n${time}`);
+  const signature = signText(secretKey(), `playlibre limited\n${session.playerId}\n${item.item_id}\n${s ?? ''}\n${d ?? ''}\n${time}`);
   try {
     await api(`/catalog/${encodeURIComponent(item.item_id)}/limited`, { method: 'POST', body: { player_id: session.playerId, stock: s, days: d, time, signature } });
     shop.key = null;
@@ -2663,11 +2663,11 @@ async function makeLimited(item, stock, days) {
 }
 
 const resale = (action, itemId, serial, price) => walletPost('/resale', { action, item_id: itemId, serial, price },
-  (t) => `libroxel resale\n${session.playerId}\n${action}\n${itemId}\n${serial}\n${price}\n${t}`).then(afterTrade);
+  (t) => `playlibre resale\n${session.playerId}\n${action}\n${itemId}\n${serial}\n${price}\n${t}`).then(afterTrade);
 
 async function tradePost(action, { trade_id = 0, to_id = '', give = [], get = [] }) {
   const time = walletTime();
-  const signature = signText(secretKey(), `libroxel trade\n${session.playerId}\n${action}\n${trade_id}\n${to_id}\n${piecesText(give)}\n${piecesText(get)}\n${time}`);
+  const signature = signText(secretKey(), `playlibre trade\n${session.playerId}\n${action}\n${trade_id}\n${to_id}\n${piecesText(give)}\n${piecesText(get)}\n${time}`);
   try {
     await api('/trades', { method: 'POST', body: { player_id: session.playerId, action, trade_id, to_id, give, get, time, signature } });
     return true;
@@ -2924,7 +2924,7 @@ async function shareClothes() {
   if (f.kind === 'shirt') data.sleeves = f.sleeves;
   // Keys in the order the Hub writes them, as the signature covers the text.
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel item\n${session.playerId}\n${name}\n${f.kind}\n${JSON.stringify(data)}\n${time}`);
+  const signature = signText(secretKey(), `playlibre item\n${session.playerId}\n${name}\n${f.kind}\n${JSON.stringify(data)}\n${time}`);
   try {
     await api('/catalog', { method: 'POST', body: { creator_id: session.playerId, name, kind: f.kind, data, time, signature } });
     flash = { text: `${name} is in the Marketplace.` };
@@ -2986,7 +2986,7 @@ async function saveAccount(button) {
   const about = draft.about;
   const time = Math.max(nowSecs(), lastSigned.account + 1);
   lastSigned.account = time;
-  const signature = signText(secretKey(), `libroxel account\n${session.playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
+  const signature = signText(secretKey(), `playlibre account\n${session.playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
   try {
     await api('/accounts', { method: 'POST', body: { player_id: session.playerId, name, about, look, time, signature } });
     draft.message = { text: 'Saved. You look like this in every game now.' };
@@ -3008,12 +3008,12 @@ function loadSecurity() {
     if (!session.session) {
       const time = hubNow();
       const device = deviceName();
-      const signature = signText(secretKey(), `libroxel session\n${session.playerId}\n${device}\n${time}`);
+      const signature = signText(secretKey(), `playlibre session\n${session.playerId}\n${device}\n${time}`);
       const started = await api('/accounts/session', { method: 'POST', body: { player_id: session.playerId, device, time, signature } }).catch(() => null);
       if (started) saveSession({ ...session, session: started.session }, isRemembered());
     }
     const time = hubNow();
-    const signature = signText(secretKey(), `libroxel security\n${session.playerId}\n${time}`);
+    const signature = signText(secretKey(), `playlibre security\n${session.playerId}\n${time}`);
     return api(`/accounts/${session.playerId}/security`, { query: { time, signature, session: session.session || '' } });
   })()
     .then((s) => { securityInfo = { for: session.playerId, ...s }; render(); })
@@ -3028,7 +3028,7 @@ const twoStep = { secret: null, codes: null, message: null, busy: false };
 
 async function changeTwoStep(secret, code) {
   const time = nowSecs();
-  const signature = signText(secretKey(), `libroxel two-step\n${session.playerId}\n${secret || ''}\n${code}\n${time}`);
+  const signature = signText(secretKey(), `playlibre two-step\n${session.playerId}\n${secret || ''}\n${code}\n${time}`);
   twoStep.busy = true;
   render();
   try {
@@ -3046,7 +3046,7 @@ async function changeTwoStep(secret, code) {
 
 async function newRecoveryCodes() {
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel recovery codes\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre recovery codes\n${session.playerId}\n${time}`);
   try {
     twoStep.codes = (await api('/accounts/recovery-codes', { method: 'POST', body: { player_id: session.playerId, time, signature } })).codes;
     securityInfo = null;
@@ -3141,7 +3141,7 @@ let emailMessage = null;
 async function sendEmailCode(address) {
   const time = hubNow();
   const email = address.trim().toLowerCase();
-  const signature = signText(secretKey(), `libroxel email\n${session.playerId}\n${email}\n${time}`);
+  const signature = signText(secretKey(), `playlibre email\n${session.playerId}\n${email}\n${time}`);
   try {
     const sent = await api('/accounts/email', { method: 'POST', body: { player_id: session.playerId, email, time, signature } });
     emailMessage = { text: sent.verified ? `${email} is already proved.` : sent.sent ? `We sent a code to ${email}. Type it below.` : `Saved ${email}. (The Hub can't send mail yet, so there's no code.)` };
@@ -3154,7 +3154,7 @@ async function sendEmailCode(address) {
 
 async function proveEmail(code) {
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel email code\n${session.playerId}\n${code.trim()}\n${time}`);
+  const signature = signText(secretKey(), `playlibre email code\n${session.playerId}\n${code.trim()}\n${time}`);
   try {
     await api('/accounts/email/verify', { method: 'POST', body: { player_id: session.playerId, code: code.trim(), time, signature } });
     emailMessage = { text: 'Your email is proved. Thanks!' };
@@ -3215,7 +3215,7 @@ function loadCreator() {
   if (creator.loading || creator.for === key) return;
   creator.loading = true;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel creator\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/creator/${session.playerId}`, { query: { time, signature, days: creator.days } })
     .then((r) => { creator.result = r; creator.error = null; })
     .catch((e) => { creator.error = e.message; })
@@ -3229,7 +3229,7 @@ function loadMine(again) {
   if (mine.loading || mine.for === session.playerId) return;
   mine.loading = true;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel creator\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/creator/${session.playerId}/games`, { query: { time, signature } })
     .then((r) => { mine.list = r; mine.error = null; })
     .catch((e) => { mine.error = e.message; })
@@ -3240,7 +3240,7 @@ function loadVersions(id, again) {
   if (!again && mine.versions[id]) return;
   mine.versions[id] = { loading: true };
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel creator\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/games/${encodeURIComponent(id)}/versions`, { query: { player_id: session.playerId, time, signature } })
     .then((list) => { mine.versions[id] = { list }; })
     .catch((e) => { mine.versions[id] = { error: e.message }; })
@@ -3256,7 +3256,7 @@ async function manageGame(id, change, said, then) {
     ? `settings\n${change.private ? 1 : 0}\n${change.max_players}\n${change.title}\n${change.description}`
     : change.do === 'details' ? `details\n${change.genre}\n${change.tags.join(',')}`
     : change.do === 'restore' ? `restore\n${change.version}` : 'remove';
-  const signature = signText(secretKey(), `libroxel manage\n${session.playerId}\n${id}\n${time}\n${what}`);
+  const signature = signText(secretKey(), `playlibre manage\n${session.playerId}\n${id}\n${time}\n${what}`);
   try {
     await api(`/games/${encodeURIComponent(id)}/manage`, { method: 'POST', body: { player_id: session.playerId, time, signature, change } });
     flash = { text: said };
@@ -3453,7 +3453,7 @@ function loadSaved(id, again) {
   if (saved.game !== id) Object.assign(saved, { game: id, store: '', prefix: '', view: null, error: null, editing: null, adding: false });
   saved.loading = true;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel creator\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   const query = { player_id: session.playerId, time, signature };
   if (saved.store) query.store = saved.store;
   if (saved.store && saved.prefix) query.prefix = saved.prefix;
@@ -3477,7 +3477,7 @@ async function editSaved(id, store, key, value, said) {
   const time = Math.max(hubNow(), lastSigned.data + 1);
   lastSigned.data = time;
   const what = value === null ? 'remove' : `set\n${value}`;
-  const signature = signText(secretKey(), `libroxel data\n${session.playerId}\n${id}\n${time}\n${store}\n${key}\n${what}`);
+  const signature = signText(secretKey(), `playlibre data\n${session.playerId}\n${id}\n${time}\n${store}\n${key}\n${what}`);
   try {
     await api(`/games/${encodeURIComponent(id)}/data/edit`, { method: 'POST', body: { player_id: session.playerId, time, store, key, value, signature } });
     flash = { text: said };
@@ -3549,7 +3549,7 @@ async function changeBadge(gameId, action, b, said) {
   const time = Math.max(hubNow(), lastSigned.badge + 1);
   lastSigned.badge = time;
   const c = { player_id: session.playerId, action, badge_id: b.badge_id || '', name: b.name || '', description: b.description || '', icon: b.icon || '', color: b.color || '', time };
-  c.signature = signText(secretKey(), `libroxel badge\n${c.player_id}\n${gameId}\n${c.action}\n${c.badge_id}\n${c.name}\n${c.description}\n${c.icon}\n${c.color}\n${c.time}`);
+  c.signature = signText(secretKey(), `playlibre badge\n${c.player_id}\n${gameId}\n${c.action}\n${c.badge_id}\n${c.name}\n${c.description}\n${c.icon}\n${c.color}\n${c.time}`);
   try {
     const list = await api(`/games/${encodeURIComponent(gameId)}/badges`, { method: 'POST', body: c });
     badgeLists.set(`/games/${encodeURIComponent(gameId)}/badges`, list);
@@ -3688,7 +3688,7 @@ async function buyPass(p) {
   passList.busy = true;
   render();
   const time = walletTime();
-  const signature = signText(secretKey(), `libroxel buy pass\n${session.playerId}\n${p.pass_id}\n${p.price}\n${time}`);
+  const signature = signText(secretKey(), `playlibre buy pass\n${session.playerId}\n${p.pass_id}\n${p.price}\n${time}`);
   try {
     await api('/passes/buy', { method: 'POST', body: { player_id: session.playerId, pass_id: p.pass_id, price: p.price, time, signature } });
     flash = { text: `You have ${p.name}.` };
@@ -3775,7 +3775,7 @@ async function changePass(gameId, c, said) {
   mine.busy = true;
   render();
   const body = { player_id: session.playerId, action: c.action, pass_id: c.pass_id || 0, name: c.name || '', about: c.about || '', price: c.price || 0, time: walletTime() };
-  body.signature = signText(secretKey(), `libroxel pass\n${body.player_id}\n${gameId}\n${body.action}\n${body.pass_id}\n${body.name}\n${body.about}\n${body.price}\n${body.time}`);
+  body.signature = signText(secretKey(), `playlibre pass\n${body.player_id}\n${gameId}\n${body.action}\n${body.pass_id}\n${body.name}\n${body.about}\n${body.price}\n${body.time}`);
   try {
     passList.list = await api(`/games/${encodeURIComponent(gameId)}/passes`, { method: 'POST', body });
     passList.key = gameId;
@@ -3872,7 +3872,7 @@ function loadEarnings(again) {
   if (earned.loading || earned.for === session.playerId) return;
   earned.loading = true;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel earnings\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre earnings\n${session.playerId}\n${time}`);
   api(`/earnings/${session.playerId}`, { query: { time, signature } })
     .then((r) => { earned.result = r; earned.error = null; })
     .catch((e) => { earned.error = e.message; })
@@ -3883,7 +3883,7 @@ async function cashOut(amount, details) {
   earned.busy = true;
   render();
   const body = { player_id: session.playerId, credits: amount, details, time: walletTime() };
-  body.signature = signText(secretKey(), `libroxel cash out\n${body.player_id}\n${body.credits}\n${body.details}\n${body.time}`);
+  body.signature = signText(secretKey(), `playlibre cash out\n${body.player_id}\n${body.credits}\n${body.details}\n${body.time}`);
   try {
     earned.result = await api('/earnings/cash-out', { method: 'POST', body });
     flash = { text: 'Cash out asked for.' };
@@ -3976,7 +3976,7 @@ function permissionsLine(item) {
 
 async function takeDown(item) {
   const time = nowSecs();
-  const signature = signText(secretKey(), `libroxel unmarket\n${item.asset_id}\n${time}`);
+  const signature = signText(secretKey(), `playlibre unmarket\n${item.asset_id}\n${time}`);
   try {
     await api(`/market/${encodeURIComponent(item.asset_id)}`, { method: 'DELETE', body: { time, signature } });
     flash = { text: 'Taken down.' };
@@ -4214,7 +4214,7 @@ function loadFamily() {
   if (!session || (familyInfo && familyInfo.for === session.playerId)) return;
   familyInfo = { for: session.playerId, loading: true };
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel family read\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre family read\n${session.playerId}\n${time}`);
   api(`/accounts/${session.playerId}/family`, { query: { time, signature } })
     .then((f) => { familyInfo = { for: session.playerId, ...f }; })
     .catch((e) => { familyInfo = { for: session.playerId, error: e.message }; })
@@ -4233,7 +4233,7 @@ async function setBirthday(secret, playerId, born, parentEmail) {
   const parent = (parentEmail || '').trim().toLowerCase();
   const offset = -new Date().getTimezoneOffset();
   const time = hubNow();
-  const signature = signText(secret, `libroxel birthday\n${playerId}\n${born}\n${parent}\n${offset}\n${time}`);
+  const signature = signText(secret, `playlibre birthday\n${playerId}\n${born}\n${parent}\n${offset}\n${time}`);
   return api('/accounts/birthday', { method: 'POST', body: { player_id: playerId, born, parent_email: parent || null, utc_offset_mins: offset, time, signature } });
 }
 
@@ -4293,13 +4293,13 @@ function parentPanel() {
       el('p', { style: 'color:var(--amber)' }, 'Friend requests are off until a parent approves.'),
       el('div', { class: 'search' }, code, pin, el('button', { class: 'btn go small', onclick: () => familyCall(() => {
         const time = hubNow();
-        const signature = signText(secretKey(), `libroxel consent\n${id}\n${code.value.trim()}\n${pin.value}\n${time}`);
+        const signature = signText(secretKey(), `playlibre consent\n${id}\n${code.value.trim()}\n${pin.value}\n${time}`);
         return api('/accounts/family/consent', { method: 'POST', body: { player_id: id, code: code.value.trim(), pin: pin.value, time, signature } });
       }, 'Approved.') }, 'Approve')),
       el('div', { class: 'search' }, email, el('button', { class: 'chip', onclick: () => familyCall(async () => {
         const to = (email.value.trim() || f.parent_email || '').toLowerCase();
         const time = hubNow();
-        const signature = signText(secretKey(), `libroxel parent email\n${id}\n${to}\n${time}`);
+        const signature = signText(secretKey(), `playlibre parent email\n${id}\n${to}\n${time}`);
         await api('/accounts/family/parent', { method: 'POST', body: { player_id: id, parent_email: to, time, signature } });
         return null;
       }, 'Sent.') }, 'Send code')),
@@ -4334,7 +4334,7 @@ function parentPanel() {
           const { pin } = parentPin;
           familyCall(() => {
             const time = hubNow();
-            const signature = signText(secretKey(), `libroxel family\n${id}\n${pin}\n${fresh || ''}\n${JSON.stringify(settings)}\n${time}`);
+            const signature = signText(secretKey(), `playlibre family\n${id}\n${pin}\n${fresh || ''}\n${JSON.stringify(settings)}\n${time}`);
             return api('/accounts/family', { method: 'POST', body: { player_id: id, pin, new_pin: fresh, settings, time, signature } });
           }, 'Saved.', () => { if (fresh) parentPin = { pin: fresh, newPin: null }; });
         } }, 'Save'),
@@ -4790,7 +4790,7 @@ async function checkout(pack) {
   buying.error = '';
   render();
   const time = walletTime();
-  const signature = signText(secretKey(), `libroxel checkout\n${session.playerId}\n${pack.id}\n${time}`);
+  const signature = signText(secretKey(), `playlibre checkout\n${session.playerId}\n${pack.id}\n${time}`);
   try {
     const { url } = await api('/credits/checkout', { method: 'POST', body: { player_id: session.playerId, pack: pack.id, time, signature } });
     location.href = url;
@@ -4887,7 +4887,7 @@ window.addEventListener('popstate', render);
 function sayOnline() {
   if (!session || document.hidden) return;
   const time = hubNow();
-  const signature = signText(secretKey(), `libroxel web\n${session.playerId}\n${time}`);
+  const signature = signText(secretKey(), `playlibre web\n${session.playerId}\n${time}`);
   api('/presence/web', { method: 'POST', body: { player_id: session.playerId, time, signature } }).catch(() => {});
 }
 

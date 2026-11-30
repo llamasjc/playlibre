@@ -50,7 +50,7 @@ pub struct CheckoutUrl {
 }
 
 pub fn checkout_message(player_id: &str, pack: u32, time: i64) -> Vec<u8> {
-    format!("libroxel checkout\n{player_id}\n{pack}\n{time}").into_bytes()
+    format!("playlibre checkout\n{player_id}\n{pack}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +63,8 @@ pub struct Stripe {
 
 impl Stripe {
     pub fn from_env() -> Option<Stripe> {
-        let get = |name: &str| crate::setting(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let get =
+            |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         Some(Stripe {
             key: get("PLAYLIBRE_STRIPE_KEY")?,
             webhook_secret: get("PLAYLIBRE_STRIPE_WEBHOOK_SECRET")?,
