@@ -20,7 +20,9 @@ const DEFAULT_SPAWN: Vec3 = Vec3::new(0.0, 10.0, 0.0);
 /// What the player is asking the character to do this frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CharacterInput {
-    /// Desired direction in world space. Y is ignored; length is clamped to 1.
+    /// Desired direction in world space; length is clamped to 1. Y is how
+    /// far the camera looks up (1) or down (-1) along that way, for
+    /// swimming; walking ignores it.
     pub move_dir: Vec3,
     pub jump: bool,
     /// The forward (1) and back (-1) keys, for driving a vehicle seat.
@@ -767,6 +769,8 @@ impl Character {
 
 /// How fast swimmers rise holding Space, and drift up otherwise (studs a second).
 const SWIM_UP: f32 = 10.0;
+/// How fast swimmers go, for each stud a second they walk.
+const SWIM_SPEED: f32 = 0.75;
 const FLOAT_UP: f32 = 2.0;
 
 /// How quickly a walker speeds up, slows down or changes direction, on the
@@ -914,11 +918,16 @@ pub fn drive(
         }
         let mut v = physics.velocity(root);
         if physics.is_in_water(root) {
-            // Swimming: a little slower. Swimmers drift up to the top and
-            // tread water there; Space swims up faster, and at the top
-            // leaps out (onto a bank, say).
-            v.x = dir.x * walk * 0.75;
-            v.z = dir.z * walk * 0.75;
+            // Swimming: a little slower, and where the camera looks, so
+            // looking down while swimming forward dives. Swimmers left
+            // alone drift up to the top and tread water there; Space swims
+            // up faster, and at the top leaps out (onto a bank, say).
+            let swim = walk * SWIM_SPEED;
+            let moving = dir.length();
+            let tilt = input.move_dir.y.clamp(-1.0, 1.0) * moving.min(1.0);
+            let level = (1.0 - tilt * tilt).max(0.0).sqrt();
+            v.x = dir.x * swim * level;
+            v.z = dir.z * swim * level;
             let head = tree.get_vec3(root, Property::Position).map(|p| p + Vec3::new(0.0, 1.5, 0.0));
             let surfacing = head.is_some_and(|h| {
                 let wet = tree.terrain().and_then(|t| tree.voxels(t).ok()).is_some_and(|w| w.water_at(h));
@@ -927,7 +936,9 @@ pub fn drive(
             v.y = match (input.jump, surfacing) {
                 (true, true) => jump * 0.8,
                 (true, false) => SWIM_UP,
-                (false, true) => 0.0,
+                // At the top, swimming up stays at the top.
+                (false, true) => (tilt * swim).min(0.0),
+                (false, false) if tilt.abs() > 0.05 => tilt * swim,
                 (false, false) => FLOAT_UP,
             };
             physics.set_velocity(root, v);

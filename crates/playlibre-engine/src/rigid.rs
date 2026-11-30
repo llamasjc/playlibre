@@ -13,7 +13,10 @@
 use bevy::platform::collections::{HashMap, HashSet};
 
 use bevy::math::{Quat, Vec3 as GVec3};
-use playlibre_instance::{InstanceId, PartShape, Vec3, voxels::Voxels};
+use playlibre_instance::{
+    InstanceId, PartShape, Vec3,
+    voxels::{CHUNK, Voxels},
+};
 use rapier3d::glamx::{Quat as RQuat, Vec3 as RVec};
 use rapier3d::prelude::*;
 
@@ -155,6 +158,63 @@ pub(crate) struct Rigid {
     joints: HashMap<InstanceId, (ImpulseJointHandle, JointSpec, RigidBodyHandle, RigidBodyHandle)>,
     /// Bodies given extra turning weight for being in a joint.
     steadied: HashSet<RigidBodyHandle>,
+    /// The terrain version, and the chunks holding water then.
+    water_chunks: Option<(u64, HashSet<Chunk>)>,
+}
+
+/// How heavy water is for its size, in the same units as a part's density
+/// (plastic is 0.7, so it floats seven tenths under).
+pub(crate) const WATER_DENSITY: f32 = 1.0;
+/// How strongly water holds back what moves through it (per second, for
+/// something all the way under).
+const WATER_DRAG: f32 = 2.5;
+/// Points sampled along each side of a part to find how much of it is under water.
+const WATER_SAMPLES: usize = 3;
+
+/// How much of a part (as its box) is in terrain water, from 0 to 1, and the
+/// middle of the part that is. Each sample stands for a slice of the part's
+/// height, and counts by how much of that slice is under, so a part sinks
+/// in smoothly instead of a layer of samples at a time.
+pub(crate) fn submerged(voxels: &Voxels, pos: Vec3, rot: Quat, size: Vec3) -> (f32, GVec3) {
+    let (centre, half) = (GVec3::new(pos.x, pos.y, pos.z), GVec3::new(size.x, size.y, size.z) * 0.5);
+    let n = WATER_SAMPLES;
+    let along = |i: usize| (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+    // How tall a slice each sample stands for, upright in the world.
+    let tall = (bevy::math::Mat3::from_quat(rot).row(1).abs().dot(half) * 2.0 / n as f32).max(1e-3);
+    let (mut wet, mut sum) = (0.0f32, GVec3::ZERO);
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let p = centre + rot * (half * GVec3::new(along(i), along(j), along(k)));
+                let under = water_between(voxels, p.x, p.z, p.y - tall * 0.5, p.y + tall * 0.5) / tall;
+                if under > 0.0 {
+                    wet += under;
+                    sum += p * under;
+                }
+            }
+        }
+    }
+    if wet <= 0.0 {
+        return (0.0, centre);
+    }
+    (wet / (n * n * n) as f32, sum / wet)
+}
+
+/// How many studs of the upright line at `(x, z)` from `lo` up to `hi` are in water.
+fn water_between(voxels: &Voxels, x: f32, z: f32, lo: f32, hi: f32) -> f32 {
+    if !(lo.is_finite() && hi.is_finite() && x.is_finite() && z.is_finite()) || hi - lo > 64.0 {
+        // (A slice this tall: just its middle.)
+        let mid = (lo + hi) * 0.5;
+        return if voxels.water_at(Vec3::new(x, mid, z)) { (hi - lo).max(0.0) } else { 0.0 };
+    }
+    let (cx, cz) = (x.floor() as i32, z.floor() as i32);
+    let mut wet = 0.0;
+    for y in lo.floor() as i32..=hi.floor() as i32 {
+        if voxels.is_water(cx, y, cz) {
+            wet += (hi.min(y as f32 + 1.0) - lo.max(y as f32)).max(0.0);
+        }
+    }
+    wet
 }
 
 impl std::fmt::Debug for Rigid {
@@ -401,6 +461,66 @@ impl Rigid {
         }
     }
 
+    /// Water holds up whatever is in it by the weight of the water it
+    /// pushes aside, at the middle of the part that is under: a part
+    /// lighter than water floats with as much of it under as it is heavy
+    /// (plastic sits seven tenths under), a heavier one sinks slowly, and
+    /// a boat rights itself. Water also holds back what moves through it.
+    fn float(&mut self, specs: &[Spec], voxels: Option<&Voxels>, gravity: f32) {
+        let Some(voxels) = voxels else {
+            self.water_chunks = None;
+            return;
+        };
+        if self.water_chunks.as_ref().is_none_or(|(v, _)| *v != voxels.version()) {
+            self.water_chunks = Some((voxels.version(), voxels.water_chunks().into_iter().collect()));
+        }
+        let Some((_, chunks)) = &self.water_chunks else { return };
+        if chunks.is_empty() {
+            return;
+        }
+        let near_water = |spec: &Spec| {
+            let r = spec.size.x.abs() + spec.size.y.abs() + spec.size.z.abs();
+            let chunk = |v: f32| ((v.clamp(-1.0e7, 1.0e7)) / CHUNK as f32).floor() as i32;
+            let (lo, hi) = (spec.pos - Vec3::new(r, r, r) * 0.5, spec.pos + Vec3::new(r, r, r) * 0.5);
+            let (x0, x1, y0, y1, z0, z1) =
+                (chunk(lo.x), chunk(hi.x), chunk(lo.y), chunk(hi.y), chunk(lo.z), chunk(hi.z));
+            if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64 {
+                return true; // huge: just look
+            }
+            (x0..=x1).any(|x| (y0..=y1).any(|y| (z0..=z1).any(|z| chunks.contains(&(x, y, z)))))
+        };
+        let mut wet: HashMap<RigidBodyHandle, f32> = HashMap::new();
+        for spec in specs {
+            let loose = matches!(spec.role, Role::Dynamic | Role::Member { .. });
+            if !loose || spec.floats == Some(false) || !near_water(spec) {
+                continue;
+            }
+            let Some(entry) = self.parts.get(&spec.id) else { continue };
+            let (under, middle) = submerged(voxels, spec.pos, spec.rot, spec.size);
+            if under <= 0.0 {
+                continue;
+            }
+            let volume = self.world.colliders.get(entry.collider).map_or(0.0, |c| c.volume());
+            let Some(body) = self.world.bodies.get_mut(entry.parent) else { continue };
+            if !body.is_dynamic() {
+                continue;
+            }
+            let lift = RVec::new(0.0, WATER_DENSITY * volume * under * gravity, 0.0);
+            body.add_force_at_point(lift, RVec::new(middle.x, middle.y, middle.z), true);
+            let w = wet.entry(entry.parent).or_insert(0.0);
+            *w = w.max(under);
+        }
+        for (handle, under) in wet {
+            if let Some(body) = self.world.bodies.get_mut(handle) {
+                let drag = WATER_DRAG * under;
+                if body.linear_damping() < drag {
+                    body.set_linear_damping(drag);
+                    body.set_angular_damping(drag);
+                }
+            }
+        }
+    }
+
     /// Brings the world in line with `specs`, runs it for `dt` seconds,
     /// and returns where every dynamic part ended up. `velocities` and
     /// `spins` are read for dynamic parts before the step (scripts and
@@ -495,10 +615,12 @@ impl Rigid {
                     }
                     let v = rv(velocities.get(&spec.id).copied().unwrap_or_default());
                     let w = rv(spins.get(&spec.id).copied().unwrap_or_default());
+                    // In water, what holds a part up is worked out below,
+                    // from how much of it is under. (A character's body
+                    // hangs there: it swims by itself.)
                     let (scale, damping) = match spec.floats {
-                        Some(true) => (-0.3, 3.0),
                         Some(false) => (0.0, 3.0),
-                        None => (1.0, 0.0),
+                        _ => (1.0, 0.0),
                     };
                     if body.gravity_scale() != scale {
                         body.set_gravity_scale(scale, true);
@@ -573,6 +695,7 @@ impl Rigid {
             }
         }
 
+        self.float(specs, voxels, gravity);
         self.sync_joints(joints);
         self.drive_servos(gravity, dt);
 

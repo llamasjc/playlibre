@@ -421,7 +421,14 @@ pub(crate) struct TerrainDrawn {
     /// Each drawn chunk's fingerprint and its entities.
     chunks: HashMap<(i32, i32, i32), (u64, Vec<Entity>)>,
     materials: HashMap<Material, Handle<StandardMaterial>>,
+    /// How far water's ripples have drifted (in texture repeats, 0 to 5).
+    flowed: f32,
 }
+
+/// How fast water's ripples drift by default (the terrain's WaterWaveSpeed).
+const WATER_WAVE_SPEED: f32 = 10.0;
+/// Texture repeats a second the ripples drift, for each unit of WaterWaveSpeed.
+const WATER_FLOW: f32 = 0.004;
 
 pub(crate) fn sync_terrain(
     engine: NonSend<EngineState>,
@@ -430,10 +437,29 @@ pub(crate) fn sync_terrain(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut drawn: Local<TerrainDrawn>,
+    time: Res<Time>,
 ) {
     let Some(textures) = textures else { return };
     let tree = engine.tree.borrow();
     let terrain = tree.terrain();
+    // Water flows: its ripples drift along at the terrain's WaterWaveSpeed.
+    if let Some(handle) = drawn.materials.get(&Material::Water).cloned()
+        && let Some(t) = terrain
+    {
+        let extra = |name: &str| match tree.get_extra(t, name) {
+            Ok(Some(playlibre_instance::PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
+            _ => None,
+        };
+        let speed = extra("WaterWaveSpeed").unwrap_or(WATER_WAVE_SPEED).clamp(0.0, 100.0);
+        drawn.flowed = (drawn.flowed + time.delta_secs().min(0.1) * speed * WATER_FLOW).rem_euclid(5.0);
+        if speed > 0.0
+            && let Some(mut mat) = materials.get_mut(&handle)
+        {
+            // (After five repeats both ways are whole, so the wrap doesn't show.)
+            let along = Vec2::new(0.8, 0.6) * drawn.flowed;
+            mat.uv_transform = bevy::math::Affine2::from_translation(along);
+        }
+    }
     let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or(0, |v| v.version());
     let revision = terrain.and_then(|t| tree.revision(t).ok()).unwrap_or(0);
     // A place (or a script) can change what colour each material is.
