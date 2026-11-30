@@ -553,6 +553,15 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   loose parts they walk into. When a character dies it falls apart: its
   head, body and limbs topple to the ground as loose pieces, hat and eyes
   still on its head, until it respawns.
+- **Same physics at any frame rate:** physics runs 60 times a second
+  whatever the screen does, so a game plays the same at 30 frames a
+  second as at 144. Frames in between draw moving things part of the way
+  along, so motion stays smooth.
+- **Water:** parts float by how heavy they are for their size (plastic
+  floats seven tenths under, wood higher, metal sinks), water slows what
+  moves through it, and a boat rights itself. Swimmers go where the camera
+  looks, so looking down while swimming forward dives. The water's
+  surface ripples and drifts at the terrain's `WaterWaveSpeed`.
 - **Hinges, ropes and springs** are real joints in the physics engine.
   A hinge arm swings, and shoves loose things it runs into; a Servo
   holds its arm out against gravity at its `TargetAngle`. A rope or spring
@@ -884,8 +893,10 @@ end)
 and one game's scripts can use at most 512 MB of memory between them, so a
 broken script can't freeze or fill up the computer running it.
 
-**Not yet:** Water doesn't flow, and smooth terrain's slopes are walked on
-as one-stud steps. Cylinders that aren't wheels collide as their shape, but characters
+Characters walk up and down smooth terrain's slopes as they are drawn,
+not as one-stud steps.
+
+**Not yet:** Cylinders that aren't wheels collide as their shape, but characters
 treat them as boxes. Characters climb steps up to 0.6 studs.
 
 ## Contributing

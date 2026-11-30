@@ -224,8 +224,76 @@ impl Plugin for EnginePlugin {
             .init_resource::<InputCapture>()
             .configure_sets(Update, (EngineSet::Input, EngineSet::Simulate, EngineSet::Sync).chain())
             .add_systems(Update, step_session.in_set(EngineSet::Simulate))
-            .add_systems(Update, sync_parts.in_set(EngineSet::Sync));
+            .add_systems(Update, (sync_parts, blend_moving).chain().in_set(EngineSet::Sync));
     }
+}
+
+/// Physics runs in fixed ticks, so a frame often falls between two of them:
+/// what the last tick moved is drawn that much of the way from where it was
+/// to where it is, and motion looks smooth at any frame rate. (Parts welded
+/// to it, and a character's whole body, go along with it.)
+fn blend_moving(
+    engine: NonSend<EngineState>,
+    entities: Res<PartEntities>,
+    mut parts: Query<&mut Transform, With<PartLink>>,
+    mut blended: Local<FastSet<InstanceId>>,
+) {
+    let tree = engine.tree.borrow();
+    let mut now: FastSet<InstanceId> = FastSet::default();
+    let pose = |id: InstanceId| {
+        let pos = tree.get_vec3(id, Property::Position)?;
+        let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
+        Some((to_bevy(pos), crate::physics::orientation_quat(orientation)))
+    };
+    if let Some(physics) = engine.session.as_ref().filter(|_| engine.is_playing()).map(|s| s.physics()) {
+        let a = physics.blend_amount();
+        let mut members: FastMap<InstanceId, Vec<InstanceId>> = FastMap::default();
+        for (member, root) in physics.welded_to() {
+            members.entry(root).or_default().push(member);
+        }
+        for (&id, blend) in physics.blends() {
+            // Moved since by something else (a script): drawn where it is.
+            if tree.get_vec3(id, Property::Position) != Some(blend.after.0) {
+                continue;
+            }
+            let (shown, turn) = blend.at(a);
+            let (shown, after) = (to_bevy(shown), to_bevy(blend.after.0));
+            let mut group = vec![id];
+            group.extend(members.get(&id).into_iter().flatten().copied());
+            if tree.name(id) == Ok(playlibre_script::names::character::ROOT_PART)
+                && let Some(model) = tree.parent(id).ok().flatten()
+            {
+                group.extend(
+                    tree.descendants_of_class(model, ClassKind::Part).into_iter().filter(|p| *p != id),
+                );
+            }
+            for part in group {
+                if !now.insert(part) {
+                    continue;
+                }
+                let (Some(entity), Some((pos, rotation))) = (entities.0.get(&part), pose(part)) else {
+                    continue;
+                };
+                let Ok(mut t) = parts.get_mut(*entity) else { continue };
+                let translation = shown + turn * (pos - after);
+                let rotation = turn * rotation;
+                if t.translation != translation || t.rotation != rotation {
+                    t.translation = translation;
+                    t.rotation = rotation;
+                }
+            }
+        }
+    }
+    // What was drawn between ticks last frame and isn't now goes back to
+    // where it really is.
+    for part in blended.iter().filter(|p| !now.contains(*p)) {
+        let (Some(entity), Some((pos, rotation))) = (entities.0.get(part), pose(*part)) else { continue };
+        if let Ok(mut t) = parts.get_mut(*entity) {
+            t.translation = pos;
+            t.rotation = rotation;
+        }
+    }
+    *blended = now;
 }
 
 /// How long the last frame's game step (scripts and physics) took, in seconds.
@@ -746,6 +814,8 @@ pub(crate) struct MaterialTextures {
     sand: Handle<Image>,
     rock: Handle<Image>,
     snow: Handle<Image>,
+    /// Ripples, scrolled along on terrain water so it is seen to flow.
+    pub(crate) water: Handle<Image>,
 }
 
 /// A unit ramp: full height at +Z, sloping down to -Z.
@@ -946,6 +1016,16 @@ fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
         0.6 + blotch * 0.32 + crack
     });
     let snow = make_texture(|u, v| 0.9 + fbm(u, v, 6, 4, 37) * 0.1);
+    // Crossing ripples (whole numbers of waves across, so it tiles), light
+    // where they crest.
+    let water = make_texture(|u, v| {
+        use std::f32::consts::TAU;
+        let wave = |a: f32, b: f32, phase: f32| ((a * u + b * v) * TAU + phase).sin();
+        let warp = fbm(u, v, 3, 3, 41) * 1.5;
+        let h = wave(3.0, 1.0, warp) + wave(-2.0, 4.0, 1.3 + warp) * 0.7 + wave(5.0, -3.0, 2.1) * 0.4;
+        let crest = (h / 2.1 * 0.5 + 0.5).clamp(0.0, 1.0);
+        0.8 + crest * crest * 0.2
+    });
     MaterialTextures {
         wood: images.add(wood),
         brick: images.add(brick),
@@ -953,6 +1033,7 @@ fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
         sand: images.add(sand),
         rock: images.add(rock),
         snow: images.add(snow),
+        water: images.add(water),
     }
 }
 
@@ -1629,6 +1710,7 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             material.perceptual_roughness = 0.6;
         }
         Material::Water => {
+            material.base_color_texture = Some(textures.water.clone());
             material.perceptual_roughness = 0.08;
             material.reflectance = 0.7;
         }
@@ -2321,6 +2403,13 @@ fn play_input(
         steer: stick.x,
         face,
     };
+    // Swimming goes where the camera looks: up or down as well.
+    let tilt = |input: &mut CharacterInput| {
+        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+        let ahead = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
+        input.move_dir.y = (look.y * flat.dot(ahead)).clamp(-1.0, 1.0);
+    };
+    tilt(&mut input.0);
     if capture.keyboard {
         return;
     }
@@ -2346,6 +2435,7 @@ fn play_input(
     };
     if dir != Vec3::ZERO {
         input.0.move_dir = playlibre_instance::Vec3::new(dir.x, 0.0, dir.z);
+        tilt(&mut input.0);
     }
     input.0.jump |= keys.pressed(KeyCode::Space);
     let throttle = axis([KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
@@ -2508,7 +2598,9 @@ fn follow_camera(
         let character = session.and_then(|s| s.character());
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
-        let position = tree.get_vec3(root, Property::Position)? + offset;
+        // (Where the root is drawn, between physics ticks.)
+        let between = session.map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
+        let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);
         let driving = character.and_then(|c| {

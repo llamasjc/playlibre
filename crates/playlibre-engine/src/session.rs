@@ -1268,6 +1268,11 @@ impl PlaySession {
         &self.runtime
     }
 
+    /// The physics state: velocities, and where moving parts are drawn between ticks.
+    pub fn physics(&self) -> &Physics {
+        &self.physics
+    }
+
     /// The physics state (velocities and the like), to give parts a push.
     pub fn physics_mut(&mut self) -> &mut Physics {
         &mut self.physics
@@ -1609,7 +1614,9 @@ impl PlaySession {
     /// server sends (see [`crate::net`]).
     pub fn step(&mut self, dt: f32, mut input: CharacterInput) {
         self.tidy();
-        let (walk, jump) = self.runtime.player_controls(input.move_dir);
+        // (Scripts see which way the player walks, flat.)
+        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+        let (walk, jump) = self.runtime.player_controls(flat);
         if !walk {
             input.move_dir = Vec3::ZERO;
             input.throttle = 0.0;

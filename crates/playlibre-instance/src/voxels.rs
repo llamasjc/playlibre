@@ -136,10 +136,45 @@ impl Voxels {
         self.get(x, y, z) == Some(Material::Water)
     }
 
+    /// The chunks that hold any water.
+    pub fn water_chunks(&self) -> Vec<(i32, i32, i32)> {
+        let water = code_of(Material::Water);
+        self.chunks.iter().filter(|(_, cells)| cells.contains(&water)).map(|(key, _)| *key).collect()
+    }
+
     /// Whether the point `p` is in water.
     pub fn water_at(&self, p: Vec3) -> bool {
         let (x, y, z) = cell_at(p);
         self.is_water(x, y, z)
+    }
+
+    /// The height of the ground at `(x, z)` for something whose feet are at
+    /// `feet`, as terrain is drawn: smooth, sloping between neighbouring
+    /// cells that are a step apart instead of in one-stud stairs. Columns
+    /// more than a step higher or lower are cliffs, not slopes, and are
+    /// left out. `None` when there is no top of the ground near the feet.
+    pub fn ground_height(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
+        if ![x, z, feet].iter().all(|v| v.is_finite() && v.abs() < 1.0e7) {
+            return None;
+        }
+        let base = feet.floor() as i32;
+        // The top of the ground in a column, near the feet.
+        let top = |cx: i32, cz: i32| {
+            (base - 2..=base + 1)
+                .rev()
+                .find(|&y| self.is_solid(cx, y, cz) && !self.is_solid(cx, y + 1, cz))
+                .map(|y| (y + 1) as f32)
+        };
+        let own = top(x.floor() as i32, z.floor() as i32)?;
+        // Heights sit at the middles of the cells; between them the ground
+        // slopes evenly.
+        let (fx, fz) = (x - 0.5, z - 0.5);
+        let (ix, iz) = (fx.floor() as i32, fz.floor() as i32);
+        let (tx, tz) = (fx - ix as f32, fz - iz as f32);
+        let height = |cx: i32, cz: i32| top(cx, cz).filter(|h| (h - own).abs() <= 1.0 + 1e-3).unwrap_or(own);
+        let near = height(ix, iz) * (1.0 - tx) + height(ix + 1, iz) * tx;
+        let far = height(ix, iz + 1) * (1.0 - tx) + height(ix + 1, iz + 1) * tx;
+        Some(near * (1.0 - tz) + far * tz)
     }
 
     fn put(&mut self, x: i32, y: i32, z: i32, code: u8) {

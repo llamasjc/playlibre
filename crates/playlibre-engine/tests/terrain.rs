@@ -219,3 +219,144 @@ fn things_float_and_characters_swim_in_water() {
     assert!(highest > 10.0, "leapt out: {highest}");
     printed(&mut session);
 }
+
+#[test]
+fn terrain_slopes_are_walked_smoothly_not_as_steps() {
+    let mut tree = InstanceTree::new();
+    script(&mut tree, FIELD);
+    let mut session = start_on(tree, true).unwrap();
+    let c = session.character().unwrap();
+    let t = session.runtime().tree().clone();
+    let at = || t.borrow().get_vec3(c.root, Property::Position).unwrap();
+    session.step(DT, CharacterInput::default());
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(4.0, 3.0, 0.0))).unwrap();
+    for _ in 0..60 {
+        session.step(DT, CharacterInput::default());
+    }
+    let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };
+    let (mut last, mut biggest_rise, mut biggest_drop) = (at().y, 0.0f32, 0.0f32);
+    let mut airborne = 0;
+    for _ in 0..90 {
+        session.step(DT, walk);
+        let (x, y) = (at().x, at().y);
+        biggest_rise = biggest_rise.max(y - last);
+        // (Past the top step is a three-stud cliff, which is fallen down.)
+        if x < 19.0 {
+            biggest_drop = biggest_drop.max(last - y);
+        }
+        last = y;
+        if !session.physics().is_grounded(c.root) {
+            airborne += 1;
+        }
+    }
+    // A step of a stud is a slope a stud long: at walking speed (16 studs a
+    // second) that is about a quarter of a stud a frame, never a whole stud.
+    assert!(biggest_rise < 0.45, "went up in jumps: {biggest_rise}");
+    assert!(biggest_drop < 0.1, "never dropped on the way up: {biggest_drop}");
+    assert!(airborne <= 12, "kept its feet on the slope ({airborne} frames off it, the cliff included)");
+    assert!(at().x > 22.0, "got over the steps: {:?}", at());
+    // Back down them from the top: still on the slope all the way.
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(19.0, 7.0, 0.0))).unwrap();
+    for _ in 0..60 {
+        session.step(DT, CharacterInput::default());
+    }
+    let back = CharacterInput { move_dir: Vec3::new(-1.0, 0.0, 0.0), ..Default::default() };
+    let (mut last, mut biggest_drop, mut airborne) = (at().y, 0.0f32, 0);
+    for _ in 0..50 {
+        session.step(DT, back);
+        biggest_drop = biggest_drop.max(last - at().y);
+        last = at().y;
+        if !session.physics().is_grounded(c.root) {
+            airborne += 1;
+        }
+    }
+    assert!(at().x < 9.0, "walked down: {:?}", at());
+    assert!(biggest_drop < 0.45, "came down in drops: {biggest_drop}");
+    assert!(airborne <= 2, "kept its feet on the way down ({airborne} frames off it)");
+    printed(&mut session);
+}
+
+#[test]
+fn parts_float_by_how_heavy_they_are() {
+    let mut tree = InstanceTree::new();
+    // The same basin: rock, with water from y = 1 up to y = 9.
+    script(
+        &mut tree,
+        r#"
+        local t = workspace.Terrain
+        t:FillBlock(CFrame.new(0, 4, 0), Vector3.new(40, 10, 40), Enum.Material.Rock)
+        t:FillBlock(CFrame.new(0, 5, 0), Vector3.new(30, 8, 30), Enum.Material.Water)
+        "#,
+    );
+    let ws = tree.workspace();
+    let block = |tree: &mut InstanceTree, name: &str, x: f32, material: Material| {
+        let p = tree.create(ClassKind::Part, name).unwrap();
+        tree.set(p, Property::Position, PropertyValue::Vec3(Vec3::new(x, 5.0, 8.0))).unwrap();
+        tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(2.0, 2.0, 2.0))).unwrap();
+        tree.set(
+            p,
+            Property::Material,
+            PropertyValue::Enum(playlibre_instance::EnumValue::Material(material)),
+        )
+        .unwrap();
+        tree.set_parent(p, Some(ws)).unwrap();
+        p
+    };
+    let wood = block(&mut tree, "Wood", -6.0, Material::Wood);
+    let plastic = block(&mut tree, "Plastic", 0.0, Material::Plastic);
+    let metal = block(&mut tree, "Metal", 6.0, Material::Metal);
+    let mut session = start_on(tree, false).unwrap();
+    for _ in 0..600 {
+        session.step(DT, CharacterInput::default());
+    }
+    let t = session.runtime().tree().clone();
+    let y = |id| t.borrow().get_vec3(id, Property::Position).unwrap().y;
+    let surface = 9.0;
+    // Plastic (seven tenths as heavy as water) floats with about seven
+    // tenths of its two studs under; wood, lighter, rides higher.
+    let plastic_under = surface - (y(plastic) - 1.0);
+    assert!((plastic_under - 1.4).abs() < 0.35, "plastic {} under", plastic_under);
+    let wood_under = surface - (y(wood) - 1.0);
+    assert!(wood_under < plastic_under, "wood {wood_under} under, plastic {plastic_under}");
+    // Metal sinks to the bottom.
+    assert!(y(metal) < 2.5, "metal sank: {}", y(metal));
+    printed(&mut session);
+}
+
+#[test]
+fn swimmers_dive_where_they_look() {
+    let mut tree = InstanceTree::new();
+    script(
+        &mut tree,
+        r#"
+        local t = workspace.Terrain
+        t:FillBlock(CFrame.new(0, 4, 0), Vector3.new(40, 10, 40), Enum.Material.Rock)
+        t:FillBlock(CFrame.new(0, 5, 0), Vector3.new(30, 8, 30), Enum.Material.Water)
+        "#,
+    );
+    let mut session = start_on(tree, true).unwrap();
+    let c = session.character().unwrap();
+    let t = session.runtime().tree().clone();
+    let at = || t.borrow().get_vec3(c.root, Property::Position).unwrap();
+    session.step(DT, CharacterInput::default());
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(-8.0, 6.0, 0.0))).unwrap();
+    for _ in 0..180 {
+        session.step(DT, CharacterInput::default());
+    }
+    let top = at().y;
+    // Forward, looking down: down and along.
+    let dive = CharacterInput { move_dir: Vec3::new(1.0, -0.7, 0.0), ..Default::default() };
+    for _ in 0..20 {
+        session.step(DT, dive);
+    }
+    let low = at();
+    assert!(low.y < top - 2.0, "dived: {top} -> {low:?}");
+    assert!(low.x > -8.0, "and went forward: {low:?}");
+    // Forward, looking up: back up.
+    let rise = CharacterInput { move_dir: Vec3::new(1.0, 0.7, 0.0), ..Default::default() };
+    for _ in 0..20 {
+        session.step(DT, rise);
+    }
+    assert!(at().y > low.y + 2.0, "came up: {:?}", at());
+    printed(&mut session);
+}

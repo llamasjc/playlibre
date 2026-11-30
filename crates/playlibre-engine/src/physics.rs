@@ -38,9 +38,16 @@ pub fn fallen_parts_height(tree: &InstanceTree) -> f32 {
     tree.get_number(tree.workspace(), Property::FallenPartsDestroyHeight)
         .map_or(FALLEN_PARTS_HEIGHT, |h| h as f32)
 }
-/// The longest slice of time simulated in one go; longer frames are split.
-const MAX_SUBSTEP: f32 = 1.0 / 60.0;
-const MAX_SUBSTEPS: usize = 8;
+/// Physics runs in ticks of this many seconds, whatever the frame rate, so
+/// a game plays the same at 30 frames a second as at 240: frames add their
+/// time up and a tick runs each time a whole one has gone by.
+pub const TICK: f32 = 1.0 / 60.0;
+/// The most ticks one frame runs. A frame slower than this (a hitch, a
+/// window drag) drops the rest instead of falling further behind.
+const MOST_TICKS: u32 = 8;
+/// Leftover time this close to a whole tick counts as one (frames of exactly
+/// a sixtieth don't miss ticks to rounding).
+const TICK_SLACK: f32 = 1e-5;
 /// How far apart two boxes may be and still count as touching.
 const TOUCH_MARGIN: f32 = 0.05;
 const EPS: f32 = 1e-4;
@@ -482,6 +489,33 @@ pub struct Physics {
     moved_read: (u64, usize),
     /// The terrain's version last step.
     terrain_version: u64,
+    /// Time handed to [`Physics::step`] that hasn't been simulated yet
+    /// (less than a tick).
+    behind: f32,
+    /// Where each part the last tick moved was before it and after it, so
+    /// frames between ticks can draw it part of the way along.
+    blends: HashMap<InstanceId, Blend>,
+}
+
+/// Where a part the last tick moved was before that tick and after it
+/// (position, rotation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blend {
+    pub before: (Vec3, Quat),
+    pub after: (Vec3, Quat),
+}
+
+impl Blend {
+    /// Where to draw it `a` of the way from the tick before to the last
+    /// one, as the move from where it is after the last tick: the new
+    /// middle, and the turn about the old middle.
+    pub fn at(&self, a: f32) -> (Vec3, Quat) {
+        let a = a.clamp(0.0, 1.0);
+        let (from, to) = (g(self.before.0), g(self.after.0));
+        let pos = l(from.lerp(to, a));
+        let turn = self.before.1.slerp(self.after.1, a) * self.after.1.inverse();
+        (pos, turn)
+    }
 }
 
 /// How still a loose part has been: where it last was, and for how many
@@ -1266,8 +1300,80 @@ impl Physics {
         specs
     }
 
-    /// Advances the simulation by `dt` seconds.
+    /// Advances the simulation by `dt` seconds, in whole [`TICK`]s: the
+    /// time left over waits for the next call. Touches, ends of touches and
+    /// fallen parts are gathered from every tick run.
     pub fn step(&mut self, tree: &mut InstanceTree, dt: f32) -> StepResult {
+        if dt.is_finite() && dt > 0.0 {
+            self.behind += dt;
+        }
+        let mut result = StepResult::default();
+        let due = (((self.behind + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS);
+        for ticks in 1..=due {
+            self.behind = (self.behind - TICK).max(0.0);
+            // Walking characters slow on the ground once a frame, after the
+            // frame's last tick (they are steered once a frame too).
+            let slowing = if ticks == due { due as f32 * TICK } else { 0.0 };
+            let one = self.tick(tree, TICK, slowing);
+            // A pair that touched and let go again within one frame still
+            // fires both, in that order.
+            for pair in one.touches {
+                if !result.touches.contains(&pair) {
+                    result.touches.push(pair);
+                }
+            }
+            for pair in one.untouches {
+                if !result.untouches.contains(&pair) {
+                    result.untouches.push(pair);
+                }
+            }
+            for id in one.fell {
+                if !result.fell.contains(&id) {
+                    result.fell.push(id);
+                }
+            }
+        }
+        if due == MOST_TICKS {
+            // Too far behind to catch up: let the rest go.
+            self.behind = self.behind.min(TICK - TICK_SLACK * 2.0);
+        }
+        self.held.clear();
+        self.driven.clear();
+        self.motions.clear();
+        result
+    }
+
+    /// How far (0 to 1) the time not yet simulated is into the next tick:
+    /// how much of the way from [`Blend::before`] to [`Blend::after`] to draw.
+    pub fn blend_amount(&self) -> f32 {
+        (self.behind / TICK).clamp(0.0, 1.0)
+    }
+
+    /// What the last tick moved, for drawing between ticks.
+    pub fn blends(&self) -> &HashMap<InstanceId, Blend> {
+        &self.blends
+    }
+
+    /// Parts welded to `root`, which go wherever it goes.
+    pub fn welded_to(&self) -> impl Iterator<Item = (InstanceId, InstanceId)> + '_ {
+        self.welded.iter().map(|(member, (root, _))| (*member, *root))
+    }
+
+    /// How far from where it is a part is drawn this frame (a part between
+    /// ticks is drawn part of the way from its last place): for a camera
+    /// following it.
+    pub fn shown_offset(&self, tree: &InstanceTree, id: InstanceId) -> Vec3 {
+        let Some(b) = self.blends.get(&id) else { return Vec3::ZERO };
+        if tree.get_vec3(id, Property::Position) != Some(b.after.0) {
+            return Vec3::ZERO; // moved since by something else
+        }
+        let (pos, _) = b.at(self.blend_amount());
+        pos - b.after.0
+    }
+
+    /// One tick of `dt` seconds.
+    fn tick(&mut self, tree: &mut InstanceTree, dt: f32, slowing: f32) -> StepResult {
+        self.blends.clear();
         let mut clock = std::time::Instant::now();
         let mut lap = || {
             let now = std::time::Instant::now();
@@ -1293,20 +1399,17 @@ impl Physics {
         for body in bodies.iter().filter(|b| b.hip > 0.0) {
             self.hips.entry(body.id).or_insert(body.hip);
         }
-        self.grounded.clear();
+        let was_grounded = std::mem::take(&mut self.grounded);
         self.wet = bodies.iter().filter(|b| b.water.is_some()).map(|b| b.id).collect();
 
         // Characters first, against the world as it stands.
-        let substeps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, MAX_SUBSTEPS);
-        let h = dt / substeps as f32;
         lap();
         // (Only walking characters use this: loose parts go to the solver.)
         let near = self.broadphase(&bodies, dt, gravity, true);
         let mut broadphase = lap();
-        for step in 1..=substeps {
-            let slowing = if step == substeps { dt } else { 0.0 };
-            self.integrate(&mut bodies, &near, h, slowing, gravity);
-        }
+        let ground =
+            tree.terrain().and_then(|t| Some((t, tree.voxels(t).ok()?))).filter(|(_, v)| !v.is_empty());
+        self.integrate(&mut bodies, &near, dt, slowing, gravity, ground, &was_grounded);
 
         // Then everything loose, shoved by where the characters went.
         let characters = lap();
@@ -1331,7 +1434,12 @@ impl Physics {
                 continue;
             }
             let pos = Vec3::new(body.pos.x, body.pos.y + body.hip * 0.5, body.pos.z);
-            if tree.get_vec3(body.id, Property::Position) != Some(pos) {
+            if let Some(was) = tree.get_vec3(body.id, Property::Position)
+                && was != pos
+            {
+                let turn =
+                    orientation_quat(tree.get_vec3(body.id, Property::Orientation).unwrap_or_default());
+                self.blends.insert(body.id, Blend { before: (was, turn), after: (pos, turn) });
                 let _ = tree.set(body.id, Property::Position, PropertyValue::Vec3(pos));
             }
             if pos.y < fallen_height {
@@ -1342,10 +1450,22 @@ impl Physics {
             if self.rigid.is_grounded(m.id) {
                 self.grounded.insert(m.id);
             }
-            if tree.get_vec3(m.id, Property::Position) != Some(m.pos) {
+            let was = (tree.get_vec3(m.id, Property::Position), tree.get_vec3(m.id, Property::Orientation));
+            if let (Some(pos), Some(orientation)) = was
+                && (pos != m.pos || orientation != m.orientation)
+            {
+                self.blends.insert(
+                    m.id,
+                    Blend {
+                        before: (pos, orientation_quat(orientation)),
+                        after: (m.pos, orientation_quat(m.orientation)),
+                    },
+                );
+            }
+            if was.0 != Some(m.pos) {
                 let _ = tree.set(m.id, Property::Position, PropertyValue::Vec3(m.pos));
             }
-            if tree.get_vec3(m.id, Property::Orientation) != Some(m.orientation) {
+            if was.1 != Some(m.orientation) {
                 let _ = tree.set(m.id, Property::Orientation, PropertyValue::Vec3(m.orientation));
             }
             if m.pos.y < fallen_height {
@@ -1408,9 +1528,6 @@ impl Physics {
         untouches.sort();
         result.untouches = untouches;
         self.contacts = current;
-        self.held.clear();
-        self.driven.clear();
-        self.motions.clear();
         result
     }
 
@@ -1549,7 +1666,41 @@ impl Physics {
         near
     }
 
-    fn integrate(&mut self, bodies: &mut [Body], near: &[Vec<usize>], h: f32, slowing: f32, gravity: f32) {
+    /// Moves the walking bodies (characters) on by `h` seconds. On smooth
+    /// terrain (`ground`: the terrain and its cells) they walk up and down
+    /// the slopes it is drawn with, not the one-stud steps of its cells.
+    #[allow(clippy::too_many_arguments)]
+    fn integrate(
+        &mut self,
+        bodies: &mut [Body],
+        near: &[Vec<usize>],
+        h: f32,
+        slowing: f32,
+        gravity: f32,
+        ground: Option<(InstanceId, &playlibre_instance::voxels::Voxels)>,
+        was_grounded: &HashSet<InstanceId>,
+    ) {
+        // Where smooth ground is under a body, if it's on terrain.
+        let ground_under = |body: &Body| {
+            let (_, voxels) = ground?;
+            voxels.ground_height(body.pos.x, body.pos.z, body.min().y)
+        };
+        // A cell of terrain as a body standing at `under` meets it: a step
+        // up to the next cell is cut down to the slope there.
+        let terrain_box = |other: Body, under: Option<f32>| -> Option<Body> {
+            let (Some((terrain, _)), Some(top)) = (ground, under) else { return Some(other) };
+            if other.id != terrain || other.max().y <= top || other.max().y > top + TERRAIN_STEP {
+                return Some(other);
+            }
+            let bottom = other.min().y;
+            if top <= bottom + EPS {
+                return None;
+            }
+            let mut cut = other;
+            cut.pos.y = (top + bottom) * 0.5;
+            cut.half.y = (top - bottom) * 0.5;
+            Some(cut)
+        };
         for i in 0..bodies.len() {
             if bodies[i].anchored || bodies[i].held || bodies[i].sim {
                 continue;
@@ -1568,6 +1719,8 @@ impl Physics {
                 }
             }
             let mut grounded = false;
+            // Standing on a part (not terrain): no keeping to the terrain under it.
+            let mut on_part = false;
 
             // Move one axis at a time (Y first, so standing on the floor
             // never blocks walking), pushing out of anything solid.
@@ -1583,16 +1736,15 @@ impl Physics {
                 if !bodies[i].can_collide {
                     continue;
                 }
+                let under = ground_under(&bodies[i]);
                 for &j in &near[i] {
-                    if i == j
-                        || !bodies[j].can_collide
-                        || bodies[j].collider != Collider::Aabb
-                        || !overlaps(&bodies[i], &bodies[j], -EPS)
-                        || self.ignores(bodies[i].id, bodies[j].id)
-                    {
+                    if i == j || !bodies[j].can_collide || bodies[j].collider != Collider::Aabb {
                         continue;
                     }
-                    let other = bodies[j];
+                    let Some(other) = terrain_box(bodies[j], under) else { continue };
+                    if !overlaps(&bodies[i], &other, -EPS) || self.ignores(bodies[i].id, other.id) {
+                        continue;
+                    }
                     // Walk up small ledges (like the top of a ramp) instead of stopping.
                     let rise = other.max().y - bodies[i].min().y;
                     if ax != 1 && rise > 0.0 && rise <= other.climb {
@@ -1609,6 +1761,7 @@ impl Physics {
                         set_axis(&mut pos, ax, edge);
                         if ax == 1 {
                             grounded = true;
+                            on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
                         }
                     }
                     bodies[i].pos = pos;
@@ -1643,6 +1796,7 @@ impl Physics {
                             pos.y += (depth / n.y).min(depth * 2.0);
                             vel.y = vel.y.max(0.0);
                             grounded = true;
+                            on_part = true;
                         } else {
                             pos += n * depth;
                             let into = vel.dot(n);
@@ -1651,6 +1805,7 @@ impl Physics {
                             }
                             if n.y > 0.3 {
                                 grounded = true;
+                                on_part = true;
                             }
                         }
                         // Something turning (a hinge arm) carries what it shoves.
@@ -1667,6 +1822,22 @@ impl Physics {
                     if !pushed {
                         break;
                     }
+                }
+            }
+
+            // Walking down a terrain slope: stay on it instead of stepping
+            // off into the air at every cell.
+            if !on_part
+                && v.y <= 0.0
+                && bodies[i].can_collide
+                && (grounded || was_grounded.contains(&id))
+                && let Some(top) = ground_under(&bodies[i])
+            {
+                let drop = bodies[i].min().y - top;
+                if drop > 0.0 && drop <= TERRAIN_STEP {
+                    bodies[i].pos.y -= drop;
+                    v.y = 0.0;
+                    grounded = true;
                 }
             }
 
@@ -1702,6 +1873,56 @@ mod tests {
         tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
         tree.set(id, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
         id
+    }
+
+    #[test]
+    fn falling_is_the_same_at_any_frame_rate() {
+        let fall = |fps: f32| {
+            let mut tree = InstanceTree::new();
+            add_part(&mut tree, "Floor", Vec3::new(0.0, -1.0, 0.0), Vec3::new(40.0, 2.0, 40.0), true);
+            let ball =
+                add_part(&mut tree, "Crate", Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+            let mut physics = Physics::default();
+            physics.set_velocity(ball, Vec3::new(6.0, 0.0, 0.0));
+            let mut path = Vec::new();
+            for frame in 1..=(fps as usize) {
+                physics.step(&mut tree, 1.0 / fps);
+                if frame % (fps as usize / 10) == 0 {
+                    path.push(tree.get_vec3(ball, Property::Position).unwrap());
+                }
+            }
+            path
+        };
+        let (slow, fast) = (fall(30.0), fall(240.0));
+        assert_eq!(slow.len(), fast.len());
+        for (a, b) in slow.iter().zip(&fast) {
+            assert!((a.y - b.y).abs() < 1e-3 && (a.x - b.x).abs() < 1e-3, "{a:?} at 30 fps, {b:?} at 240");
+        }
+    }
+
+    #[test]
+    fn frames_between_ticks_are_drawn_part_of_the_way() {
+        let mut tree = InstanceTree::new();
+        let ball = add_part(&mut tree, "Crate", Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+        let mut physics = Physics::default();
+        physics.step(&mut tree, TICK);
+        let was = tree.get_vec3(ball, Property::Position).unwrap();
+        // Half a tick: nothing simulated, drawn on its way.
+        physics.step(&mut tree, TICK * 0.5);
+        assert_eq!(tree.get_vec3(ball, Property::Position).unwrap(), was);
+        assert!((physics.blend_amount() - 0.5).abs() < 1e-3);
+        let blend = physics.blends()[&ball];
+        assert_eq!(blend.after.0, was);
+        let shown = physics.shown_offset(&tree, ball);
+        assert!(shown.y > 0.0, "drawn a little above where it is, as it falls: {shown:?}");
+        // The other half: one more tick.
+        physics.step(&mut tree, TICK * 0.5);
+        assert!(tree.get_vec3(ball, Property::Position).unwrap().y < was.y);
+        assert!(physics.blend_amount() < 1e-3);
+        // A frame of a whole second runs only a few ticks, not sixty.
+        physics.take_timing();
+        physics.step(&mut tree, 1.0);
+        assert_eq!(physics.take_timing().steps, MOST_TICKS);
     }
 
     #[test]
