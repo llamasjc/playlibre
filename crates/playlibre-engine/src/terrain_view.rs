@@ -54,27 +54,43 @@ impl Field {
     fn new(voxels: &Voxels, chunk: (i32, i32, i32)) -> Self {
         let origin = (chunk.0 * CHUNK - PAD, chunk.1 * CHUNK - PAD, chunk.2 * CHUNK - PAD);
         let n = (SPAN * SPAN * SPAN) as usize;
-        let mut solid = vec![None; n];
+        let mut solid = voxels.cube(origin, SPAN);
+        for m in &mut solid {
+            if *m == Some(Material::Water) {
+                *m = None;
+            }
+        }
+        // How many of the 3 x 3 x 3 cells round each place are ground,
+        // summed one direction at a time (3 + 3 + 3 reads instead of 27).
+        let full: Vec<f32> = solid.iter().map(|m| if m.is_some() { 1.0 } else { 0.0 }).collect();
+        let mut along_x = vec![0.0f32; n];
         for y in 0..SPAN {
             for z in 0..SPAN {
-                for x in 0..SPAN {
-                    let m = voxels.get(origin.0 + x, origin.1 + y, origin.2 + z);
-                    solid[Self::at(x, y, z)] = m.filter(|m| *m != Material::Water);
+                for x in 1..SPAN - 1 {
+                    let i = Self::at(x, y, z);
+                    along_x[i] = full[i - 1] + full[i] + full[i + 1];
                 }
             }
         }
+        let row = SPAN as usize;
+        let mut along_z = vec![0.0f32; n];
+        for y in 0..SPAN {
+            for z in 1..SPAN - 1 {
+                for x in 1..SPAN - 1 {
+                    let i = Self::at(x, y, z);
+                    along_z[i] = along_x[i - row] + along_x[i] + along_x[i + row];
+                }
+            }
+        }
+        let layer = row * row;
         let mut density = vec![0.0; n];
         for y in 1..SPAN - 1 {
             for z in 1..SPAN - 1 {
                 for x in 1..SPAN - 1 {
-                    let mut around = 0.0;
-                    for (dx, dy, dz) in NEIGHBOURS {
-                        if solid[Self::at(x + dx, y + dy, z + dz)].is_some() {
-                            around += 1.0;
-                        }
-                    }
-                    let own = if solid[Self::at(x, y, z)].is_some() { 1.0 } else { 0.0 };
-                    density[Self::at(x, y, z)] = 0.5 * own + 0.5 * around / NEIGHBOURS.len() as f32;
+                    let i = Self::at(x, y, z);
+                    let own = full[i];
+                    let around = along_z[i - layer] + along_z[i] + along_z[i + layer] - own;
+                    density[i] = 0.5 * own + 0.5 * around / NEIGHBOURS.len() as f32;
                 }
             }
         }
@@ -185,7 +201,8 @@ fn terrain_uv(p: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
 pub(crate) fn smooth_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Material, Faces> {
     let field = Field::new(voxels, chunk);
     let mut out: HashMap<Material, Faces> = HashMap::new();
-    let mut points: HashMap<(i32, i32, i32), Point> = HashMap::new();
+    // Each box's surface point, worked out the first time a face needs it.
+    let mut points: Vec<Option<Point>> = vec![None; (SPAN * SPAN * SPAN) as usize];
     let start = (chunk.0 * CHUNK, chunk.1 * CHUNK, chunk.2 * CHUNK);
     for y in 0..CHUNK {
         for z in 0..CHUNK {
@@ -210,7 +227,10 @@ pub(crate) fn smooth_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<M
                     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                     let boxes =
                         [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(du, dv)| step(step(a, u, -du), v, -dv));
-                    let quad = boxes.map(|c| *points.entry(c).or_insert_with(|| field.vertex(c)));
+                    let quad = boxes.map(|c| {
+                        let l = (c.0 - field.origin.0, c.1 - field.origin.1, c.2 - field.origin.2);
+                        *points[Field::at(l.0, l.1, l.2)].get_or_insert_with(|| field.vertex(c))
+                    });
                     let faces = out.entry(material).or_default();
                     let base = faces.positions.len() as u32;
                     for (pos, normal) in quad {
@@ -233,7 +253,9 @@ pub(crate) fn smooth_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<M
     out
 }
 
-/// The faces of one chunk that look out onto air, by material.
+/// The faces of one chunk that look out onto air, by material (cell by
+/// cell: the drawing uses [`water_faces`], checked against this).
+#[cfg(test)]
 pub(crate) fn chunk_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Material, Faces> {
     let mut out: HashMap<Material, Faces> = HashMap::new();
     for ((x, y, z), material) in voxels.cells_in_chunk(chunk) {
@@ -268,6 +290,79 @@ pub(crate) fn chunk_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Ma
         }
     }
     out
+}
+
+/// The faces of one chunk's water that look out onto air: as
+/// [`chunk_faces`] gives for water, read a chunk at a time.
+fn water_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Faces> {
+    let side = CHUNK + 2;
+    let origin = (chunk.0 * CHUNK - 1, chunk.1 * CHUNK - 1, chunk.2 * CHUNK - 1);
+    let cube = voxels.cube(origin, side);
+    let at = |x: i32, y: i32, z: i32| cube[((y * side + z) * side + x) as usize];
+    let mut faces = Faces::default();
+    for y in 1..=CHUNK {
+        for z in 1..=CHUNK {
+            for x in 1..=CHUNK {
+                if at(x, y, z) != Some(Material::Water) {
+                    continue;
+                }
+                let world = (origin.0 + x, origin.1 + y, origin.2 + z);
+                for (normal, corners) in &SIDES {
+                    if at(x + normal[0], y + normal[1], z + normal[2]).is_some() {
+                        continue;
+                    }
+                    let base = faces.positions.len() as u32;
+                    for c in corners {
+                        let p = [world.0 as f32 + c[0], world.1 as f32 + c[1], world.2 as f32 + c[2]];
+                        faces.positions.push(p);
+                        faces.normals.push([normal[0] as f32, normal[1] as f32, normal[2] as f32]);
+                        let uv = if normal[0] != 0 {
+                            [p[2], -p[1]]
+                        } else if normal[1] != 0 {
+                            [p[0], p[2]]
+                        } else {
+                            [p[0], -p[1]]
+                        };
+                        faces.uvs.push([uv[0] / TEXTURE_STUDS, uv[1] / TEXTURE_STUDS]);
+                    }
+                    faces.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+            }
+        }
+    }
+    (!faces.indices.is_empty()).then_some(faces)
+}
+
+/// A chunk and what's drawn for it.
+type ChunkDrawing = ((i32, i32, i32), HashMap<Material, Faces>);
+
+/// Everything drawn for one chunk, by material: smooth ground and water.
+pub(crate) fn chunk_drawing(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Material, Faces> {
+    let mut faces = smooth_faces(voxels, chunk);
+    if let Some(water) = water_faces(voxels, chunk) {
+        faces.insert(Material::Water, water);
+    }
+    faces
+}
+
+/// [`chunk_drawing`] for many chunks, shared out over the processor's
+/// cores: a big map has thousands of chunks, and making them one after
+/// another held up the first frame for over a second.
+pub(crate) fn draw_chunks(voxels: &Voxels, chunks: &[(i32, i32, i32)]) -> Vec<ChunkDrawing> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    if cores <= 1 || chunks.len() < 4 {
+        return chunks.iter().map(|c| (*c, chunk_drawing(voxels, *c))).collect();
+    }
+    let share = chunks.len().div_ceil(cores);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = chunks
+            .chunks(share)
+            .map(|part| {
+                scope.spawn(move || part.iter().map(|c| (*c, chunk_drawing(voxels, *c))).collect::<Vec<_>>())
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    })
 }
 
 /// A chunk's mesh, packed small and kept only on the graphics side (it's
@@ -385,18 +480,17 @@ pub(crate) fn sync_terrain(
             redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
         }
     }
-    for chunk in redraw {
-        if let Some((_, entities)) = drawn.chunks.remove(&chunk) {
+    for chunk in &redraw {
+        if let Some((_, entities)) = drawn.chunks.remove(chunk) {
             for e in entities {
                 commands.entity(e).despawn();
             }
         }
+    }
+    let wanted: Vec<(i32, i32, i32)> = redraw.into_iter().filter(|c| now.contains_key(c)).collect();
+    for (chunk, faces) in draw_chunks(voxels, &wanted) {
         let Some(fingerprint) = now.remove(&chunk) else { continue };
         let mut entities = Vec::new();
-        let mut faces = smooth_faces(voxels, chunk);
-        if let Some(water) = chunk_faces(voxels, chunk).remove(&Material::Water) {
-            faces.insert(Material::Water, water);
-        }
         for (material, faces) in faces {
             let handle = drawn
                 .materials
@@ -427,6 +521,34 @@ pub(crate) fn sync_terrain(
 mod tests {
     use super::*;
     use playlibre_instance::Vec3;
+
+    #[test]
+    fn water_is_drawn_as_cell_by_cell() {
+        let mut v = Voxels::new();
+        v.fill_block(
+            Vec3::new(8.0, 4.0, 8.0),
+            [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            Vec3::new(30.0, 6.0, 30.0),
+            Some(Material::Water),
+        );
+        v.fill_ball(Vec3::new(10.0, 3.0, 12.0), 4.0, Some(Material::Rock));
+        for chunk in v.chunks().collect::<Vec<_>>() {
+            assert_eq!(water_faces(&v, chunk), chunk_faces(&v, chunk).remove(&Material::Water), "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn chunks_drawn_together_match_one_by_one() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(20.0, 10.0, 20.0), 18.0, Some(Material::Grass));
+        v.fill_ball(Vec3::new(40.0, 5.0, 5.0), 9.0, Some(Material::Water));
+        let chunks: Vec<_> = v.chunks().collect();
+        assert!(chunks.len() >= 8);
+        let together = draw_chunks(&v, &chunks);
+        for (chunk, faces) in together {
+            assert_eq!(faces, chunk_drawing(&v, chunk));
+        }
+    }
 
     #[test]
     fn only_faces_onto_air_are_drawn() {
@@ -507,5 +629,59 @@ mod tests {
         assert_eq!(v.chunks().count(), 2);
         let left = chunk_faces(&v, (0, 0, 0));
         assert_eq!(left[&Material::Grass].positions.len(), 5 * 4);
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+    use playlibre_instance::Vec3;
+
+    /// Rolling hills 512 by 512 cells, grass over rock, with a lake.
+    pub(super) fn hills() -> Voxels {
+        let mut v = Voxels::new();
+        let mut cells = Vec::new();
+        for x in 0..512 {
+            for z in 0..512 {
+                let h = (12.0 + 8.0 * ((x as f32) * 0.05).sin() + 6.0 * ((z as f32) * 0.07).cos()) as i32;
+                for y in 0..h {
+                    cells.push(((x, y, z), Some(if y + 2 >= h { Material::Grass } else { Material::Rock })));
+                }
+                for y in h..10 {
+                    cells.push(((x, y, z), Some(Material::Water)));
+                }
+            }
+        }
+        v.set_cells(cells);
+        v.fill_ball(Vec3::new(100.0, 20.0, 100.0), 12.0, Some(Material::Sand));
+        v
+    }
+
+    /// `cargo test --release -p playlibre-engine terrain_meshing_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn terrain_meshing_speed() {
+        let v = hills();
+        let chunks: Vec<_> = v.chunks().collect();
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let mut quads = 0;
+            for c in &chunks {
+                quads += smooth_faces(&v, *c).values().map(|f| f.indices.len() / 6).sum::<usize>();
+                quads += water_faces(&v, *c).map_or(0, |f| f.indices.len() / 6);
+            }
+            best = best.min(began.elapsed().as_secs_f64() * 1000.0);
+            println!("{} chunks, {quads} quads", chunks.len());
+        }
+        println!("one by one: {best:.1} ms");
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            let drawn = draw_chunks(&v, &chunks);
+            best = best.min(began.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(drawn.len(), chunks.len());
+        }
+        println!("on every core: {best:.1} ms");
     }
 }

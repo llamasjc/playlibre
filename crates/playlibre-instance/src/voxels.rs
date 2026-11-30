@@ -410,6 +410,42 @@ impl Voxels {
         }
     }
 
+    /// What fills each cell of the cube `side` cells wide from `origin`,
+    /// row by row (index `(y * side + z) * side + x`). Read a chunk at a
+    /// time, which is many times quicker than asking cell by cell.
+    pub fn cube(&self, origin: (i32, i32, i32), side: i32) -> Vec<Option<Material>> {
+        let side = side.max(0);
+        let n = side as usize;
+        let mut out = vec![None; n * n * n];
+        if n == 0 {
+            return out;
+        }
+        let end = (origin.0 + side - 1, origin.1 + side - 1, origin.2 + side - 1);
+        let (lo, hi) = (split(origin.0).0, split(end.0).0);
+        for cy in split(origin.1).0..=split(end.1).0 {
+            for cz in split(origin.2).0..=split(end.2).0 {
+                for cx in lo..=hi {
+                    let Some(cells) = self.chunks.get(&(cx, cy, cz)) else { continue };
+                    // The part of this chunk inside the cube, in world cells.
+                    let span = |c: i32, o: i32, e: i32| (c * CHUNK).max(o)..=(c * CHUNK + CHUNK - 1).min(e);
+                    for y in span(cy, origin.1, end.1) {
+                        for z in span(cz, origin.2, end.2) {
+                            let row = index(0, (y - cy * CHUNK) as usize, (z - cz * CHUNK) as usize);
+                            let at = (((y - origin.1) * side + (z - origin.2)) * side) as usize;
+                            for x in span(cx, origin.0, end.0) {
+                                let code = cells[row + (x - cx * CHUNK) as usize];
+                                if code != 0 {
+                                    out[at + (x - origin.0) as usize] = material_of(code);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Every filled cell of one chunk, as world cell positions.
     pub fn cells_in_chunk(&self, chunk: (i32, i32, i32)) -> Vec<((i32, i32, i32), Material)> {
         let Some(cells) = self.chunks.get(&chunk) else { return Vec::new() };
@@ -629,6 +665,23 @@ mod tests {
     use super::*;
 
     const AXES: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+
+    #[test]
+    fn a_cube_reads_what_get_reads() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(3.0, -2.0, 17.0), 9.0, Some(Material::Rock));
+        v.set(-5, 0, 20, Some(Material::Water));
+        let origin = (-8, -13, 9);
+        let cube = v.cube(origin, 22);
+        for y in 0..22 {
+            for z in 0..22 {
+                for x in 0..22 {
+                    let want = v.get(origin.0 + x, origin.1 + y, origin.2 + z);
+                    assert_eq!(cube[((y * 22 + z) * 22 + x) as usize], want, "{x} {y} {z}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_patch_replaces_only_its_chunks() {
