@@ -382,6 +382,23 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
     let start_data = saved.as_ref().map(|s| s.start_json());
     playlibre_engine::session::set_next_game_identity(game_identity);
     let mut session = PlaySession::host(Rc::new(RefCell::new(tree)), port, start_data.as_deref(), false)?;
+    // Messages and memory stores reach the game's other servers through the Hub.
+    let mut shared = match (&hub, &game_id) {
+        (HubUse::At(address), Some(id)) => {
+            match crate::shared_on_hub::SharedOnHub::start(HubClient::new(address), identity.clone(), id) {
+                Ok(shared) => {
+                    session.link_bus();
+                    say("Messages and memory stores are shared with the game's other servers.".into());
+                    Some(shared)
+                }
+                Err(e) => {
+                    say(format!("Messages and memory stores stay on this server: {e}"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut passes = match (&hub, &game_id) {
         (HubUse::At(address), Some(id)) => crate::game_passes::HostPasses::new(HubClient::new(address), id)
             .map(|p| p.with_identity(Some(identity.clone()))),
@@ -479,6 +496,9 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
             passes.tick(&mut session, None);
         }
         if let Some(said) = saved.as_mut().and_then(|s| s.tick(&session)) {
+            say(said);
+        }
+        if let Some(said) = shared.as_mut().and_then(|s| s.tick(&mut session)) {
             say(said);
         }
         for line in session.take_log() {

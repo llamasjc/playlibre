@@ -373,6 +373,8 @@ pub(crate) struct Host {
     pub(crate) data_changed: Cell<bool>,
     /// Versions, times, user ids and metadata of saved keys, for this run.
     pub(crate) data_info: RefCell<crate::services::KeyInfos>,
+    /// The game's shared messages and memory stores.
+    pub(crate) bus: RefCell<crate::bus::BusLink>,
     /// A script reached `CollectionService.TagAdded` or `TagRemoved`.
     pub(crate) tag_sets_heard: Cell<bool>,
     /// Instances to destroy, and when.
@@ -2607,6 +2609,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         animations: RefCell::new(Default::default()),
         data_changed: Cell::new(false),
         data_info: RefCell::new(Default::default()),
+        bus: RefCell::new(Default::default()),
         tag_sets_heard: Cell::new(false),
         debris: RefCell::new(Vec::new()),
         interned: RefCell::new(Vec::new()),

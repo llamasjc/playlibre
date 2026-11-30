@@ -1605,53 +1605,12 @@ fn physics_service(lua: &Lua, t: &Table) -> mlua::Result<()> {
     })
 }
 
-/// Messages go to this game's own subscribers (there's one server).
+/// Messages reach every server of the game (see [`crate::bus`]).
 fn messaging(lua: &Lua, t: &Table) -> mlua::Result<()> {
-    let topics = lua.create_table()?;
-    let subscribe_topics = topics.clone();
-    method(lua, t, SUBSCRIBE_ASYNC, move |lua, (topic, f): (String, Function)| {
-        let list: Table = match subscribe_topics.get::<Value>(topic.as_str())? {
-            Value::Table(l) => l,
-            _ => {
-                let l = lua.create_table()?;
-                subscribe_topics.set(topic.as_str(), l.clone())?;
-                l
-            }
-        };
-        list.raw_push(f.clone())?;
-        let connection = lua.create_table()?;
-        let (list2, f2) = (list.clone(), f);
-        connection.set(
-            DISCONNECT,
-            lua.create_function(move |_, _: Value| {
-                let len = list2.raw_len();
-                for i in 1..=len {
-                    if list2.raw_get::<Value>(i)? == Value::Function(f2.clone()) {
-                        list2.raw_remove(i)?;
-                        break;
-                    }
-                }
-                Ok(())
-            })?,
-        )?;
-        Ok(connection)
+    method(lua, t, SUBSCRIBE_ASYNC, |lua, (topic, f): (String, Function)| {
+        crate::bus::subscribe(lua, topic, f)
     })?;
-    method(lua, t, PUBLISH_ASYNC, move |lua, (topic, data): (String, Value)| {
-        let Value::Table(list) = topics.get::<Value>(topic.as_str())? else { return Ok(()) };
-        for f in list.sequence_values::<Function>() {
-            let message = lua.create_table()?;
-            message.set(DATA, data.clone())?;
-            message.set(SENT, now_millis() as f64 / 1000.0)?;
-            crate::bindings::spawn(
-                lua,
-                f?,
-                MultiValue::from_iter([Value::Table(message)]),
-                MESSAGING_SERVICE,
-                None,
-            )?;
-        }
-        Ok(())
-    })
+    method(lua, t, PUBLISH_ASYNC, |lua, (topic, data): (String, Value)| crate::bus::publish(lua, topic, data))
 }
 
 /// What `GetProductInfo` tells about a product nobody can buy here: the

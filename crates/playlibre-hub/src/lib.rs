@@ -72,11 +72,16 @@ pub use data::{
     data_edit_message, data_message,
 };
 mod earnings;
+mod shared;
 pub use earnings::{
     BuyPass, CREATOR_SHARE, CashOut, EarnedDay, Earnings, EarningsSettings, GameEarnings, HOLD_DAYS,
     PAYOUT_AGE, Pass, PassAction, PassChange, Payout, SaleLine, buy_pass_message, cash_out_message,
     earnings_message, finish_payout, pass_message, payouts, set_settings as set_earnings_settings,
     settings as earnings_settings, settle,
+};
+pub use playlibre_bus;
+pub use shared::{
+    MAX_SHARED_MESSAGES, MAX_SHARED_OPS, MAX_TOPICS, SharedTrade, SharedTraded, shared_message,
 };
 mod email;
 mod family;
@@ -1272,6 +1277,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/games/{id}/passes", get(earnings::list_passes).post(earnings::change_pass))
         .route("/games/{id}/data", get(data::view_data).post(data::trade_data).layer(saved.clone()))
         .route("/games/{id}/data/edit", post(data::edit_data).layer(saved.clone()))
+        .route("/games/{id}/shared", post(shared::trade_shared).layer(saved.clone()))
         .route("/games/{id}/media", post(media::change_media).layer(pictures))
         .route("/games/{id}/media/{file}", get(media::get_media))
         .route("/follows", post(follows::change_follow))
@@ -3269,6 +3275,12 @@ impl HubClient {
     /// Trades a game's saved data (see [`DataTrade`]).
     pub fn trade_data(&self, game_id: &str, trade: &DataTrade) -> Result<DataTraded, String> {
         self.post_signed(&format!("/games/{game_id}/data"), trade)
+    }
+
+    /// Sends a server's messages and memory store calls, and gets back
+    /// the answers and what the game's other servers published.
+    pub fn trade_shared(&self, game_id: &str, trade: &SharedTrade) -> Result<SharedTraded, String> {
+        self.post_signed(&format!("/games/{game_id}/shared"), trade)
     }
 
     /// Puts up (or takes down) a game's icon or a screenshot.

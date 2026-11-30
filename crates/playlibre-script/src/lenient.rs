@@ -212,6 +212,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    crate::bus::add_to_layer(lua, &layer)?;
     lua.set_named_registry_value(LAYER_KEY, layer)?;
     lua.set_named_registry_value(GROUPS_KEY, lua.create_table()?)
 }

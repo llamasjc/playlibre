@@ -1095,6 +1095,33 @@ impl PlaySession {
         self.runtime.set_saved_value(store, key, value)
     }
 
+    /// Shares `MessagingService` and `MemoryStoreService` with the game's
+    /// other servers from now on (see [`playlibre_script::ScriptRuntime::link_bus`]).
+    pub fn link_bus(&self) {
+        self.runtime.link_bus()
+    }
+
+    /// Messages scripts published and memory store calls waiting for an answer.
+    pub fn take_bus_requests(&self) -> playlibre_script::BusRequests {
+        self.runtime.take_bus_requests()
+    }
+
+    /// The answer to memory store call `ticket`.
+    pub fn answer_bus(&self, ticket: u64, answer: playlibre_script::playlibre_bus::Answer) {
+        self.runtime.answer_bus(ticket, answer)
+    }
+
+    /// Messages the game's other servers published.
+    pub fn deliver_bus_messages(&mut self, messages: &[playlibre_script::playlibre_bus::Message]) {
+        let errors = self.runtime.deliver_bus_messages(messages);
+        self.collect(errors);
+    }
+
+    /// The topics scripts subscribe to.
+    pub fn bus_topics(&self) -> Vec<String> {
+        self.runtime.bus_topics()
+    }
+
     /// Ends the session: every player leaves (firing the leave event, where
     /// games usually save), so call this before throwing the session away.
     pub fn stop(&mut self) {

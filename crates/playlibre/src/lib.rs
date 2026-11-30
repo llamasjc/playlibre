@@ -51,6 +51,7 @@ mod rich_text;
 mod safe_area;
 mod saved_data;
 mod server;
+mod shared_on_hub;
 mod smoke;
 mod social;
 mod starter_games;
