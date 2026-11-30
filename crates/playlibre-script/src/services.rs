@@ -672,7 +672,9 @@ pub(crate) fn set_saved_value(lua: &Lua, store: &str, key: &str, value: Option<s
 
 /// Replaces all saved data with `json` (as written by [`save_data`]).
 pub(crate) fn load_data(lua: &Lua, json: &str) -> Result<(), String> {
-    let data: DataStores = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    // Saved data from before the rename to PlayLibre is read as today's.
+    let json = playlibre_instance::old_names::convert(json);
+    let data: DataStores = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     *host(lua).data.borrow_mut() = data;
     Ok(())
 }

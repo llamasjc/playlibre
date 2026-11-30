@@ -1,4 +1,4 @@
-package com.libroxel.app;
+package net.playlibre.app;
 
 import android.content.Context;
 import android.os.Build;

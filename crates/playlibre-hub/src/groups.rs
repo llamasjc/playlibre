@@ -17,6 +17,8 @@ const POST_GAP_SECS: i64 = 5;
 pub const MAX_TAG: usize = 5;
 const MAX_PENDING: i64 = 500;
 const VIEW_SLACK_MS: i64 = 10 * 60 * 1000;
+// Names no one can give a group, so none passes for the platform's own
+// (its old name too).
 const RESERVED: [&str; 7] = ["playlibre", "libroxel", "admin", "staff", "official", "moderator", "owner"];
 
 pub const GROUP_COLORS: [(&str, [u8; 3]); 12] = [
@@ -256,7 +258,7 @@ impl GroupChange {
 
 pub fn group_message(c: &GroupChange) -> Vec<u8> {
     format!(
-        "libroxel group\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre group\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         c.player_id,
         c.action.word(),
         c.group_id,
@@ -288,7 +290,7 @@ pub struct GroupBadge {
 }
 
 pub fn group_view_message(viewer: &str, group_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel group view\n{viewer}\n{group_id}\n{time}").into_bytes()
+    format!("playlibre group view\n{viewer}\n{group_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1239,7 +1241,7 @@ pub(crate) async fn group_page(
 }
 
 pub fn group_invites_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel group invites\n{player_id}\n{time}").into_bytes()
+    format!("playlibre group invites\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Deserialize)]

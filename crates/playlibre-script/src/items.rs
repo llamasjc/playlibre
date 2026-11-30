@@ -71,8 +71,7 @@ fn attribute_from_lua(value: &Value) -> mlua::Result<Option<PropertyValue>> {
 /// Marks an attribute whose value is kept with the scripts rather than in
 /// the tree (kinds the tree has no value for). The text after it numbers
 /// the value, by instance and name; copies of the instance share it.
-/// Named before the rename to PlayLibre, as it travels with attributes.
-const RICH: &str = "\u{1}libroxel-attribute:";
+const RICH: &str = "\u{1}playlibre-attribute:";
 const RICH_KEY: &str = "playlibre.rich_attributes";
 
 fn rich_values(lua: &Lua) -> mlua::Result<mlua::Table> {

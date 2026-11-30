@@ -23,7 +23,7 @@ const MAX_CRASH: usize = 16 * 1024;
 const MAX_LABEL: usize = 40;
 
 pub fn admin_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel admin\n{player_id}\n{time}").into_bytes()
+    format!("playlibre admin\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

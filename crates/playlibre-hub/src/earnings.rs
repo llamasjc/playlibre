@@ -141,9 +141,7 @@ fn settle_sales(db: &Connection, now: i64) -> rusqlite::Result<()> {
         .collect::<rusqlite::Result<_>>()?
     };
     for (id, buyer, seller, amount, time) in due {
-        // "libroxel" is the platform's own account id (from before the
-        // rename to PlayLibre), kept in the shop's records.
-        let to_creator = seller != "libroxel" && seller != buyer;
+        let to_creator = seller != crate::wallet::PLATFORM && seller != buyer;
         if to_creator && crate::owner::is_banned(db, &seller) {
             continue;
         }
@@ -351,7 +349,7 @@ pub struct PassChange {
 
 pub fn pass_message(game_id: &str, c: &PassChange) -> Vec<u8> {
     format!(
-        "libroxel pass\n{}\n{game_id}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre pass\n{}\n{game_id}\n{}\n{}\n{}\n{}\n{}\n{}",
         c.player_id,
         c.action.word(),
         c.pass_id,
@@ -373,11 +371,11 @@ pub struct BuyPass {
 }
 
 pub fn buy_pass_message(player_id: &str, pass_id: i64, price: u32, time: i64) -> Vec<u8> {
-    format!("libroxel buy pass\n{player_id}\n{pass_id}\n{price}\n{time}").into_bytes()
+    format!("playlibre buy pass\n{player_id}\n{pass_id}\n{price}\n{time}").into_bytes()
 }
 
 pub fn earnings_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel earnings\n{player_id}\n{time}").into_bytes()
+    format!("playlibre earnings\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,7 +388,7 @@ pub struct CashOut {
 }
 
 pub fn cash_out_message(c: &CashOut) -> Vec<u8> {
-    format!("libroxel cash out\n{}\n{}\n{}\n{}", c.player_id, c.credits, c.details, c.time).into_bytes()
+    format!("playlibre cash out\n{}\n{}\n{}\n{}", c.player_id, c.credits, c.details, c.time).into_bytes()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,7 +927,7 @@ mod tests {
         let db = crate::open_db(None).unwrap();
         wallet::top_up(&db, "maker", 200, "pay_1").unwrap();
         sell(&db, "maker", "maker", 50);
-        sell(&db, "maker", "libroxel", 50);
+        sell(&db, "maker", crate::wallet::PLATFORM, 50);
         settle(&db, now() + HOLD_DAYS * DAY + 1).unwrap();
         assert_eq!((wallet::balance(&db, "maker"), payable(&db, "maker")), (100, 0));
     }

@@ -400,7 +400,7 @@ fn official_games_come_from_the_hub() {
         name: "Chess".into(),
         about: "Chess".into(),
         symbol: String::new(),
-        place: r#"{"format":"libroxel-place","children":[]}"#.into(),
+        place: r#"{"format":"playlibre-place","children":[]}"#.into(),
     };
     playlibre_hub::set_official(&db, std::slice::from_ref(&chess)).unwrap();
     drop(db);

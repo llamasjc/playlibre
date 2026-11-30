@@ -3,6 +3,23 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **No more Libroxel:** nothing in PlayLibre uses the old name any more.
+  - The Android and iOS app is `net.playlibre.app`, a new store listing.
+    Players install it fresh; the old `com.libroxel.app` gets no updates.
+  - Copies of the app from before the rename can no longer sign in, use the
+    Hub or join games: signed messages, download headers and the multiplayer
+    protocol (`playlibre/game/1`) all use the new name.
+  - `libroxel://` links no longer open the app (the old link registration is
+    removed on Windows and Linux), and libroxel.com no longer redirects.
+  - Installers, the Debian package and releases drop every old file, command
+    and registry key. The Hub no longer reads `LIBROXEL_…` settings, and the
+    setup scripts no longer move servers set up under the old names.
+  - Games and saved data made before the rename still open: they are
+    converted to the new names as they load, and a Hub converts the games,
+    places, items and saved badges it keeps once, the first time it starts.
+
 ## 0.1.28 (2026-11-28)
 
 - **Shop:** more hats and outfits, and new prices for the shop and Credit

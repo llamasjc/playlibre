@@ -62,12 +62,6 @@ UninstallDisplayName=PlayLibre
 [Tasks]
 Name: "desktopicon"; Description: "Put PlayLibre on the desktop"; GroupDescription: "Shortcuts:"; Flags: checkedonce
 
-[InstallDelete]
-Type: files; Name: "{app}\libroxel.exe"
-Type: files; Name: "{app}\libroxel.ico"
-Type: files; Name: "{autoprograms}\Libroxel.lnk"
-Type: files; Name: "{autodesktop}\Libroxel.lnk"
-
 [Files]
 Source: "{#Source}\playlibre.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icons\playlibre.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -85,10 +79,6 @@ Root: HKCU; Subkey: "Software\Classes\playlibre"; ValueType: string; ValueName: 
 Root: HKCU; Subkey: "Software\Classes\playlibre"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\playlibre\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\playlibre.ico"
 Root: HKCU; Subkey: "Software\Classes\playlibre\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\playlibre.exe"" ""%1"""
-Root: HKCU; Subkey: "Software\Classes\libroxel"; ValueType: string; ValueName: ""; ValueData: "URL:PlayLibre"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\libroxel"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\libroxel\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\playlibre.ico"
-Root: HKCU; Subkey: "Software\Classes\libroxel\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\playlibre.exe"" ""%1"""
 
 [Run]
 Filename: "{app}\playlibre.exe"; Description: "Open PlayLibre now"; Flags: nowait postinstall skipifsilent

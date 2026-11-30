@@ -9,7 +9,7 @@ apk="$1"
 fail() { echo "::error::$(basename "$apk"): $1"; exit 1; }
 [[ -f "$apk" ]] || fail "not built"
 
-java="$(dirname "$0")/../android/app/src/main/java/com/libroxel/app/MainActivity.java"
+java="$(dirname "$0")/../android/app/src/main/java/net/playlibre/app/MainActivity.java"
 strings=$(unzip -p "$apk" 'classes*.dex' | strings -a)
 for method in $(grep -oP 'public \S+ \K\w+(?=\()' "$java"); do
   grep -qx "$method" <<< "$strings" || fail "R8 removed MainActivity.$method"

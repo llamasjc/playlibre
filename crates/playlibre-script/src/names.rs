@@ -409,7 +409,7 @@ pub mod sound {
     pub const PLAY_ON_REMOVE: &str = "PlayOnRemove";
     /// Marks the copy (and the part holding it) that plays for a sound
     /// that was destroyed, so it goes once it's done.
-    pub const PLAYED_ON_REMOVE: &str = "libroxel.playedOnRemove";
+    pub const PLAYED_ON_REMOVE: &str = "playlibre.playedOnRemove";
     /// How loudness falls off with distance: within the near distance it's
     /// full, past the far one silent, and in between as the mode says.
     pub const ROLL_OFF_MIN_DISTANCE: &str = "RollOffMinDistance";
@@ -1040,13 +1040,10 @@ pub fn enum_item_from_name(kind: EnumKind, name: &str) -> Option<EnumValue> {
 }
 
 /// Names of the instances the engine builds for each player.
-// Extras such as these are kept on instances, so they travel to other
-// copies and into saved games: they keep the `libroxel.` names from before
-// the rename to PlayLibre.
 pub mod character {
     /// What the engine says a character is doing that scripts can't see
     /// from its parts (kept on its humanoid): climbing or swimming.
-    pub const MOVING: &str = "libroxel.moving";
+    pub const MOVING: &str = "playlibre.moving";
     pub const CLIMBING: &str = "Climbing";
     pub const SWIMMING: &str = "Swimming";
     pub const MODEL: &str = "Player";
@@ -1067,8 +1064,8 @@ pub mod character {
     pub const CAMERA_OFFSET: &str = "CameraOffset";
     /// The part a walk started with `MoveTo(point, part)` follows, and the
     /// point in that part's space.
-    pub const WALK_TO_PART: &str = "libroxel.walk_to_part";
-    pub const WALK_OFFSET: &str = "libroxel.walk_offset";
+    pub const WALK_TO_PART: &str = "playlibre.walk_to_part";
+    pub const WALK_OFFSET: &str = "playlibre.walk_offset";
     /// The head and the joint that holds it on.
     pub const HEAD: &str = "Head";
     pub const NECK: &str = "Neck";

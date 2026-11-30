@@ -76,7 +76,7 @@ pub fn manage_message(player_id: &str, game_id: &str, time: i64, change: &Change
         Change::Remove => "remove".into(),
         Change::Details { genre, tags } => format!("details\n{genre}\n{}", tags.join(",")),
     };
-    format!("libroxel manage\n{player_id}\n{game_id}\n{time}\n{what}").into_bytes()
+    format!("playlibre manage\n{player_id}\n{game_id}\n{time}\n{what}").into_bytes()
 }
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {

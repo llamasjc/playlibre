@@ -777,7 +777,6 @@ mod tests {
             assert!(peak > 0.1 && peak <= 1.0, "{name} peaks at {peak}");
         }
         assert!(bytes_for("playlibre://nothing").is_none());
-        assert!(bytes_for("libroxel://coin").is_some(), "games saved before the rename");
         // The hum loops: its ends meet.
         let hum = synth("hum").unwrap();
         assert!((hum[0] - hum[hum.len() - 1]).abs() < 0.1);

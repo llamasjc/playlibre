@@ -417,7 +417,7 @@ fn android_main(app: bevy::android::android_activity::AndroidApp) {
     }
     let home = app.internal_data_path();
     // Logs go where a file manager or a USB cable can reach them
-    // (Android/data/com.libroxel.app/files/logs), not inside the app's
+    // (Android/data/net.playlibre.app/files/logs), not inside the app's
     // private folder, so a player can send them.
     let shared = app.external_data_path();
     let _ = bevy::android::ANDROID_APP.set(app);

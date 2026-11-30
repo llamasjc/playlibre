@@ -91,7 +91,7 @@ pub struct PlayRequest {
 }
 
 pub fn play_message(player_id: &str, ticket: &str) -> Vec<u8> {
-    format!("libroxel play\n{player_id}\n{ticket}").into_bytes()
+    format!("playlibre play\n{player_id}\n{ticket}").into_bytes()
 }
 
 /// What `POST /play` answers.
@@ -439,8 +439,6 @@ impl Fleet {
                 .args(["--stop-when-empty", &o.stop_when_empty.as_secs().to_string()])
                 .arg("--official")
                 .env("PLAYLIBRE_HUB", &o.hub_url)
-                // A game server built before the rename reads this name.
-                .env("LIBROXEL_HUB", &o.hub_url)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)

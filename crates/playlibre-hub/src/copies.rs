@@ -154,7 +154,7 @@ mod tests {
                 "class": "decal", "name": "D", "properties": { "texture": format!("{ASSET_PREFIX}{asset}.png") }
             }));
         }
-        serde_json::json!({ "format": "libroxel-place", "version": 1, "children": children }).to_string()
+        serde_json::json!({ "format": "playlibre-place", "version": 1, "children": children }).to_string()
     }
 
     fn script(n: usize) -> String {

@@ -42,15 +42,12 @@ pub struct Clip {
 /// The start of every built-in animation's id.
 pub const BUILT_IN: &str = "playlibre://";
 
-/// How built-in ids started before the rename to PlayLibre. Games saved back
-/// then still use it, so it means the same as [`BUILT_IN`].
-pub const BUILT_IN_BEFORE: &str = "libroxel://";
-
-/// The name after the start of a built-in id (`playlibre://wave` or the
-/// older `libroxel://wave` both give `wave`), or `None` for any other id.
-/// Shared by built-in animations, pictures and sounds.
+/// The name after the start of a built-in id (`playlibre://wave` gives
+/// `wave`), or `None` for any other id. Shared by built-in animations,
+/// pictures and sounds. (Games saved as Libroxel are converted as they
+/// open: see [`crate::old_names`].)
 pub fn built_in_name(id: &str) -> Option<&str> {
-    id.strip_prefix(BUILT_IN).or_else(|| id.strip_prefix(BUILT_IN_BEFORE))
+    id.strip_prefix(BUILT_IN)
 }
 
 const fn limb(swing: f32, out: f32) -> Limb {
@@ -298,7 +295,6 @@ mod tests {
         assert_eq!(wave.sample(5.0), REST);
         // Looped: it wraps round.
         let dance = clip("playlibre://dance").unwrap();
-        assert!(std::ptr::eq(clip("libroxel://dance").unwrap(), dance), "games saved before the rename");
         assert_eq!(dance.sample(0.6), dance.sample(1.8));
         for c in CLIPS {
             assert!(c.keys.windows(2).all(|w| w[0].0 <= w[1].0), "{}", c.name);

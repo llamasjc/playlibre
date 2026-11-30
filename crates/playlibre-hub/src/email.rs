@@ -59,7 +59,8 @@ impl std::fmt::Debug for Mail {
 impl Mail {
     /// The settings in `PLAYLIBRE_SMTP_*` and `PLAYLIBRE_MAIL_FROM`, if there are any.
     pub fn from_env() -> Result<Mail, String> {
-        let var = |name: &str| crate::setting(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let var =
+            |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let Some(host) = var("PLAYLIBRE_SMTP_HOST") else { return Ok(Mail::Off) };
         let port = match var("PLAYLIBRE_SMTP_PORT") {
             Some(p) => p.parse().map_err(|_| format!("PLAYLIBRE_SMTP_PORT needs a number, not {p}"))?,
@@ -172,7 +173,7 @@ pub struct EmailSet {
 
 /// What a player signs to give their account an email.
 pub fn email_message(player_id: &str, email: &str, time: i64) -> Vec<u8> {
-    format!("libroxel email\n{player_id}\n{}\n{time}", tidy(email)).into_bytes()
+    format!("playlibre email\n{player_id}\n{}\n{time}", tidy(email)).into_bytes()
 }
 
 /// The code from the mail, proving the email is theirs.
@@ -188,7 +189,7 @@ pub struct EmailCode {
 
 /// What a player signs to send in the code from the mail.
 pub fn email_code_message(player_id: &str, code: &str, time: i64) -> Vec<u8> {
-    format!("libroxel email code\n{player_id}\n{}\n{time}", code.trim()).into_bytes()
+    format!("playlibre email code\n{player_id}\n{}\n{time}", code.trim()).into_bytes()
 }
 
 /// What the Hub did with an email.
@@ -229,7 +230,7 @@ pub(crate) fn email_of(db: &Connection, player_id: &str) -> Option<(String, bool
 fn hash(db: &Connection, code: &str) -> String {
     crate::seal::pepper(
         db,
-        &data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(format!("libroxel email code\n{code}"))),
+        &data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(format!("playlibre email code\n{code}"))),
     )
 }
 

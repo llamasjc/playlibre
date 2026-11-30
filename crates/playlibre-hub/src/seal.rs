@@ -10,10 +10,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 const SEALED: &str = "enc1:";
 const PEPPERED: &str = "p1:";
-/// Sealed into the database to tell the right key from a wrong one. Its
-/// value predates the rename to PlayLibre; changing it would lock out
-/// databases sealed with it.
-const CHECK: &str = "libroxel";
+/// Sealed into the database to tell the right key from a wrong one.
+const CHECK: &str = "playlibre";
+/// What databases from before the rename to PlayLibre hold instead; it is
+/// sealed again as [`CHECK`] the first time such a database opens.
+const OLD_CHECK: &str = "libroxel";
 
 /// The key file for the database at `path`.
 pub fn key_path(path: &Path) -> PathBuf {
@@ -86,11 +87,14 @@ pub(crate) fn install(db: &Connection, path: Option<&Path>) -> Result<(), String
     };
     add_functions(db, key).map_err(|e| format!("could not set up the Hub database: {e}"))?;
     if sealed_before {
-        let fine = db
-            .query_row("SELECT unseal(value) FROM seal_check", [], |r| r.get::<_, String>(0))
-            .is_ok_and(|v| v == CHECK);
-        if !fine {
-            return Err("the Hub's key doesn't match its database".into());
+        let check = db.query_row("SELECT unseal(value) FROM seal_check", [], |r| r.get::<_, String>(0)).ok();
+        match check.as_deref() {
+            Some(CHECK) => {}
+            Some(OLD_CHECK) => {
+                db.execute("UPDATE seal_check SET value = seal(?1)", params![CHECK])
+                    .map_err(|e| format!("could not set up the Hub database: {e}"))?;
+            }
+            _ => return Err("the Hub's key doesn't match its database".into()),
         }
     } else {
         db.execute("INSERT INTO seal_check (id, value) VALUES (1, seal(?1))", params![CHECK])
@@ -227,6 +231,23 @@ mod tests {
         assert!(crate::open_db(Some(&path)).is_err());
         std::fs::write(key_path(&path), data_encoding::HEXLOWER.encode(&[7u8; 32])).unwrap();
         assert!(crate::open_db(Some(&path)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn takes_a_database_sealed_before_the_rename() {
+        let dir = std::env::temp_dir().join(format!("playlibre-seal-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(key_path(&path));
+        let db = crate::open_db(Some(&path)).unwrap();
+        db.execute("UPDATE seal_check SET value = seal(?1)", params![OLD_CHECK]).unwrap();
+        drop(db);
+        let db = crate::open_db(Some(&path)).unwrap();
+        let check: String = db.query_row("SELECT unseal(value) FROM seal_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, CHECK);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -105,7 +105,7 @@ pub struct Rate {
 }
 
 pub fn rate_message(player_id: &str, game_id: &str, vote: Vote, favorite: bool, time: i64) -> Vec<u8> {
-    format!("libroxel rate\n{player_id}\n{game_id}\n{}\n{favorite}\n{time}", vote.word()).into_bytes()
+    format!("playlibre rate\n{player_id}\n{game_id}\n{}\n{favorite}\n{time}", vote.word()).into_bytes()
 }
 
 /// A comment as everyone sees it.
@@ -129,7 +129,7 @@ pub struct NewComment {
 }
 
 pub fn comment_message(player_id: &str, game_id: &str, text: &str, time: i64) -> Vec<u8> {
-    format!("libroxel comment\n{player_id}\n{game_id}\n{text}\n{time}").into_bytes()
+    format!("playlibre comment\n{player_id}\n{game_id}\n{text}\n{time}").into_bytes()
 }
 
 /// Taking a comment down: its writer, or the game's author.
@@ -142,7 +142,7 @@ pub struct RemoveComment {
 }
 
 pub fn remove_comment_message(player_id: &str, comment_id: i64, time: i64) -> Vec<u8> {
-    format!("libroxel uncomment\n{player_id}\n{comment_id}\n{time}").into_bytes()
+    format!("playlibre uncomment\n{player_id}\n{comment_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Deserialize)]

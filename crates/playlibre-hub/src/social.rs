@@ -61,7 +61,7 @@ pub struct FriendChange {
 
 /// What a player signs to change a friendship.
 pub fn friend_message(player_id: &str, other_id: &str, action: FriendAction, time: i64) -> Vec<u8> {
-    format!("libroxel friend\n{player_id}\n{other_id}\n{}\n{time}", action.word()).into_bytes()
+    format!("playlibre friend\n{player_id}\n{other_id}\n{}\n{time}", action.word()).into_bytes()
 }
 
 /// Where two players stand after a change.
@@ -77,7 +77,7 @@ pub enum FriendState {
 
 /// What a player signs to read their own friends list.
 pub fn friends_list_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel friends\n{player_id}\n{time}").into_bytes()
+    format!("playlibre friends\n{player_id}\n{time}").into_bytes()
 }
 
 /// Telling the Hub the player is online, and what they are playing.
@@ -102,7 +102,7 @@ pub struct PresenceUpdate {
 pub fn presence_message(update: &PresenceUpdate) -> Vec<u8> {
     let or_none = |s: &Option<String>| s.clone().unwrap_or_default();
     format!(
-        "libroxel presence\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre presence\n{}\n{}\n{}\n{}\n{}\n{}",
         update.player_id,
         update.online,
         or_none(&update.game),
@@ -121,7 +121,7 @@ pub struct WebPresence {
 }
 
 pub fn web_presence_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel web\n{player_id}\n{time}").into_bytes()
+    format!("playlibre web\n{player_id}\n{time}").into_bytes()
 }
 
 /// One friend, as their friends see them.

@@ -12,6 +12,9 @@ pub const MAX_PRICE: u32 = 100_000;
 pub const CREDIT_CROWN: &str = "shop-credit-crown";
 pub const CREDIT_CROWN_PRICE: u32 = 2_500;
 pub const CREDIT_CROWN_STOCK: u32 = 100;
+/// The platform's own account: it sells the shop's items, and its sales
+/// earn no one anything.
+pub(crate) const PLATFORM: &str = "playlibre";
 const MONTH_SECS: i64 = 30 * 24 * 60 * 60;
 const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
@@ -384,15 +387,15 @@ pub fn wallet(db: &Connection, player_id: &str) -> Wallet {
 }
 
 pub fn wallet_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel wallet\n{player_id}\n{time}").into_bytes()
+    format!("playlibre wallet\n{player_id}\n{time}").into_bytes()
 }
 
 pub fn buy_message(player_id: &str, item_id: &str, price: u32, time: i64) -> Vec<u8> {
-    format!("libroxel buy\n{player_id}\n{item_id}\n{price}\n{time}").into_bytes()
+    format!("playlibre buy\n{player_id}\n{item_id}\n{price}\n{time}").into_bytes()
 }
 
 pub fn price_message(player_id: &str, item_id: &str, price: u32, time: i64) -> Vec<u8> {
-    format!("libroxel price\n{player_id}\n{item_id}\n{price}\n{time}").into_bytes()
+    format!("playlibre price\n{player_id}\n{item_id}\n{price}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

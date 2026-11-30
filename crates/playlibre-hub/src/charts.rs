@@ -131,7 +131,7 @@ pub struct ForYou {
 }
 
 pub fn for_you_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel for you\n{player_id}\n{time}").into_bytes()
+    format!("playlibre for you\n{player_id}\n{time}").into_bytes()
 }
 
 pub fn guess_genre(title: &str, about: &str) -> Option<&'static str> {

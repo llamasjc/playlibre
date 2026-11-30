@@ -34,6 +34,8 @@ fn internal(e: rusqlite::Error) -> Failure {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
+// The prefix keeps the project's old name: recovery codes are kept as these
+// hashes, and a new prefix would make every one of them stop working.
 fn hash(db: &Connection, kind: &str, code: &str) -> String {
     crate::seal::pepper(
         db,
@@ -136,7 +138,7 @@ pub struct RecoveryAsk {
 }
 
 pub fn recovery_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel recovery codes\n{player_id}\n{time}").into_bytes()
+    format!("playlibre recovery codes\n{player_id}\n{time}").into_bytes()
 }
 
 /// Recovery codes, each good for one sign-in in place of a code from the app.
@@ -248,7 +250,7 @@ pub struct SessionStart {
 }
 
 pub fn session_message(player_id: &str, device: &str, time: i64) -> Vec<u8> {
-    format!("libroxel session\n{player_id}\n{device}\n{time}").into_bytes()
+    format!("playlibre session\n{player_id}\n{device}\n{time}").into_bytes()
 }
 
 /// A session started: the account (its key may be new) and the session's id.
@@ -386,7 +388,7 @@ pub struct SignOutEverywhere {
 }
 
 pub fn sign_out_message(player_id: &str, password: &PasswordSet, time: i64) -> Vec<u8> {
-    format!("libroxel sign out everywhere\n{player_id}\n{}\n{time}", password.signature).into_bytes()
+    format!("playlibre sign out everywhere\n{player_id}\n{}\n{time}", password.signature).into_bytes()
 }
 
 pub(crate) async fn sign_out_everywhere(

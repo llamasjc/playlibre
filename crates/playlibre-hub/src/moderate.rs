@@ -125,7 +125,7 @@ pub struct ModChange {
 
 pub fn moderate_message(c: &ModChange) -> Vec<u8> {
     format!(
-        "libroxel moderate\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre moderate\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         c.moderator_id,
         c.action.name(),
         c.kind,
@@ -139,7 +139,7 @@ pub fn moderate_message(c: &ModChange) -> Vec<u8> {
 }
 
 pub fn moderation_message(moderator_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel moderation\n{moderator_id}\n{time}").into_bytes()
+    format!("playlibre moderation\n{moderator_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -352,7 +352,7 @@ pub struct AppealAsk {
 }
 
 pub fn appeal_message(player_id: &str, kind: &str, warning_id: i64, text: &str, time: i64) -> Vec<u8> {
-    format!("libroxel appeal\n{player_id}\n{kind}\n{warning_id}\n{text}\n{time}").into_bytes()
+    format!("playlibre appeal\n{player_id}\n{kind}\n{warning_id}\n{text}\n{time}").into_bytes()
 }
 
 pub const MAX_APPEAL: usize = 1000;
@@ -373,7 +373,7 @@ pub struct WarningsSeen {
 }
 
 pub fn warnings_seen_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel warnings seen\n{player_id}\n{time}").into_bytes()
+    format!("playlibre warnings seen\n{player_id}\n{time}").into_bytes()
 }
 
 pub(crate) fn muted_for(db: &Connection, player_id: &str) -> Option<i64> {

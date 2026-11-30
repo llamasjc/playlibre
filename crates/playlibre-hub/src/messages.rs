@@ -43,12 +43,12 @@ pub struct NewMessage {
 
 /// What a sender signs.
 pub fn message_message(from_id: &str, to_id: &str, text: &str, time: i64) -> Vec<u8> {
-    format!("libroxel message\n{from_id}\n{to_id}\n{text}\n{time}").into_bytes()
+    format!("playlibre message\n{from_id}\n{to_id}\n{text}\n{time}").into_bytes()
 }
 
 /// What a player signs to read their messages.
 pub fn read_messages_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel messages\n{player_id}\n{time}").into_bytes()
+    format!("playlibre messages\n{player_id}\n{time}").into_bytes()
 }
 
 /// Blocking or unblocking a player.
@@ -64,7 +64,7 @@ pub struct BlockChange {
 }
 
 pub fn block_message(player_id: &str, other_id: &str, block: bool, time: i64) -> Vec<u8> {
-    format!("libroxel block\n{player_id}\n{other_id}\n{}\n{time}", u8::from(block)).into_bytes()
+    format!("playlibre block\n{player_id}\n{other_id}\n{}\n{time}", u8::from(block)).into_bytes()
 }
 
 /// Marks every message to a player read.
@@ -77,7 +77,7 @@ pub struct ReadAll {
 }
 
 pub fn read_all_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel messages read\n{player_id}\n{time}").into_bytes()
+    format!("playlibre messages read\n{player_id}\n{time}").into_bytes()
 }
 
 /// One message, as the Hub keeps it.
@@ -114,8 +114,9 @@ pub struct Moderation {
 impl Moderation {
     /// From `PLAYLIBRE_MODERATION_KEY` (and `PLAYLIBRE_MODERATION_URL`); `None` when unset.
     pub fn from_env() -> Option<Moderation> {
-        let key = crate::setting("PLAYLIBRE_MODERATION_KEY").filter(|k| !k.trim().is_empty())?;
-        let url = crate::setting("PLAYLIBRE_MODERATION_URL")
+        let key = std::env::var("PLAYLIBRE_MODERATION_KEY").ok().filter(|k| !k.trim().is_empty())?;
+        let url = std::env::var("PLAYLIBRE_MODERATION_URL")
+            .ok()
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| "https://api.openai.com/v1/moderations".to_owned());
         Some(Moderation { url, key: key.trim().to_owned() })

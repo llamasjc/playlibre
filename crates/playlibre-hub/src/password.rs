@@ -63,7 +63,7 @@ pub struct PasswordSet {
 /// What a player signs to set their password.
 pub fn password_message(set: &PasswordSet) -> Vec<u8> {
     format!(
-        "libroxel password\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "playlibre password\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         set.player_id, set.salt, set.memory_kib, set.passes, set.login_id, set.sealed, set.time
     )
     .into_bytes()
@@ -94,7 +94,7 @@ pub struct SignIn {
 
 /// What signing in signs.
 pub fn sign_in_message(name: &str, time: i64) -> Vec<u8> {
-    format!("libroxel sign in\n{}\n{time}", name.to_ascii_lowercase()).into_bytes()
+    format!("playlibre sign in\n{}\n{time}", name.to_ascii_lowercase()).into_bytes()
 }
 
 /// What the Hub answers a good sign-in: the account and its sealed key.
@@ -437,7 +437,9 @@ pub(crate) async fn sign_in_salt(
 }
 
 /// A salt for a name with no password, the same each time it is asked for
-/// (it comes from the Hub's key), and looking like a real one.
+/// (it comes from the Hub's key), and looking like a real one. (Its text
+/// keeps the project's old name: a new one would change every made-up salt
+/// at once, telling them apart from real ones.)
 fn made_up_salt(db: &Connection, name: &str) -> SignInSalt {
     let peppered = crate::seal::pepper(db, &format!("libroxel made-up salt\n{}", name.to_ascii_lowercase()));
     let hex: String = peppered.chars().filter(char::is_ascii_hexdigit).rev().take(32).collect();

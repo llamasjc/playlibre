@@ -127,6 +127,7 @@ pub use media::{
 };
 mod messages;
 mod moderate;
+mod old_names;
 pub use cli::{HUB_HELP, cli};
 pub use messages::{
     BlockChange, Conversation, MAX_MESSAGE, Message, Moderation, NewMessage, ReadAll, block_message,
@@ -214,20 +215,11 @@ pub use email::{
 /// names another address (for trying a Hub out on one computer, such as
 /// the demo Hub or tests).
 pub fn hub_address() -> String {
-    setting("PLAYLIBRE_HUB")
+    std::env::var("PLAYLIBRE_HUB")
+        .ok()
         .map(|a| a.trim().to_owned())
         .filter(|a| !a.is_empty())
         .unwrap_or_else(|| OFFICIAL_HUB.to_owned())
-}
-
-/// A `PLAYLIBRE_…` setting from the environment, or the same setting under
-/// its name from before the rename (`LIBROXEL_…`), so a server or computer
-/// set up back then keeps its settings. `None` when it is unset or not text.
-pub fn setting(name: &str) -> Option<String> {
-    std::env::var(name).ok().or_else(|| {
-        let rest = name.strip_prefix("PLAYLIBRE_")?;
-        std::env::var(format!("LIBROXEL_{rest}")).ok()
-    })
 }
 
 /// How a Hub is run.
@@ -345,7 +337,7 @@ pub struct Heartbeat {
 /// What a host signs to show a listed server is theirs: its id and its
 /// secret, which only they know.
 pub fn host_message(server_id: &str, secret: &str) -> Vec<u8> {
-    format!("libroxel host\n{server_id}\n{secret}").into_bytes()
+    format!("playlibre host\n{server_id}\n{secret}").into_bytes()
 }
 
 /// The start of every join code (as `playlibre_net` makes them).
@@ -453,11 +445,11 @@ pub struct Publish {
 /// What a publisher signs to show a game is theirs: its secret, which only
 /// they know.
 pub fn publish_message(secret: &str) -> Vec<u8> {
-    format!("libroxel publish\n{secret}").into_bytes()
+    format!("playlibre publish\n{secret}").into_bytes()
 }
 
 pub fn publish_into_message(game_id: &str, secret: &str) -> Vec<u8> {
-    format!("libroxel publish into\n{game_id}\n{secret}").into_bytes()
+    format!("playlibre publish into\n{game_id}\n{secret}").into_bytes()
 }
 
 /// Claiming or changing an account.
@@ -491,7 +483,7 @@ pub fn account_message(
     look: &serde_json::Value,
     time: i64,
 ) -> Vec<u8> {
-    format!("libroxel account\n{player_id}\n{name}\n{about}\n{look}\n{time}").into_bytes()
+    format!("playlibre account\n{player_id}\n{name}\n{about}\n{look}\n{time}").into_bytes()
 }
 
 /// Whether `name` can be an account's name: 3 to 20 letters, digits or
@@ -654,12 +646,12 @@ pub fn item_message(
     data: &serde_json::Value,
     time: i64,
 ) -> Vec<u8> {
-    format!("libroxel item\n{creator_id}\n{name}\n{kind}\n{data}\n{time}").into_bytes()
+    format!("playlibre item\n{creator_id}\n{name}\n{kind}\n{data}\n{time}").into_bytes()
 }
 
 /// What a creator signs to take an item out of the catalog.
 pub fn unlist_message(item_id: &str) -> Vec<u8> {
-    format!("libroxel unlist\n{item_id}").into_bytes()
+    format!("playlibre unlist\n{item_id}").into_bytes()
 }
 
 /// The biggest item the catalog takes, in bytes of JSON.
@@ -709,7 +701,7 @@ pub fn report_message(
     evidence: &str,
     time: i64,
 ) -> Vec<u8> {
-    let mut out = format!("libroxel report\n{reporter_id}\n{kind}\n{target}\n{reason}\n{time}");
+    let mut out = format!("playlibre report\n{reporter_id}\n{kind}\n{target}\n{reason}\n{time}");
     if !evidence.is_empty() {
         out.push('\n');
         out.push_str(evidence);
@@ -1118,6 +1110,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
+    old_names::move_over(&db)?;
     closed_games(&db, false).map_err(|e| format!("could not set up the Hub database: {e}"))?;
     Ok(db)
 }
@@ -1493,7 +1486,7 @@ async fn game_info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result
 }
 
 pub fn download_message(game_id: &str, player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel download\n{game_id}\n{player_id}\n{time}").into_bytes()
+    format!("playlibre download\n{game_id}\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone)]
@@ -1513,15 +1506,11 @@ impl DownloadProof {
 
 const DOWNLOAD_SIGNED_FOR: i64 = 300;
 
-// The `x-libroxel-…` download headers, like the `libroxel …` prefix of
-// every signed message, keep the app's name from before the rename to
-// PlayLibre: copies from before it send them, and signatures cover them.
-
 pub(crate) fn download_signer(headers: &HeaderMap, game_id: &str) -> Option<String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let player_id = header("x-libroxel-player")?;
-    let time: i64 = header("x-libroxel-time")?.parse().ok()?;
-    let signature = header("x-libroxel-signature")?;
+    let player_id = header("x-playlibre-player")?;
+    let time: i64 = header("x-playlibre-time")?.parse().ok()?;
+    let signature = header("x-playlibre-signature")?;
     ((now() - time).abs() <= DOWNLOAD_SIGNED_FOR
         && verify(player_id, &download_message(game_id, player_id, time), signature))
     .then(|| player_id.to_owned())
@@ -2777,9 +2766,9 @@ impl HubClient {
         let mut request = self.slow.get(url);
         if let Some(proof) = proof {
             request = request
-                .header("x-libroxel-player", &proof.player_id)
-                .header("x-libroxel-time", proof.time.to_string())
-                .header("x-libroxel-signature", &proof.signature);
+                .header("x-playlibre-player", &proof.player_id)
+                .header("x-playlibre-time", proof.time.to_string())
+                .header("x-playlibre-signature", &proof.signature);
         }
         let mut response = request
             .config()

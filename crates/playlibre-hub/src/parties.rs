@@ -44,11 +44,11 @@ pub struct PartyChange {
 }
 
 pub fn party_message(player_id: &str, action: PartyAction, target: &str, time: i64) -> Vec<u8> {
-    format!("libroxel party\n{player_id}\n{}\n{target}\n{time}", action.word()).into_bytes()
+    format!("playlibre party\n{player_id}\n{}\n{target}\n{time}", action.word()).into_bytes()
 }
 
 pub fn party_view_message(player_id: &str, time: i64) -> Vec<u8> {
-    format!("libroxel party view\n{player_id}\n{time}").into_bytes()
+    format!("playlibre party view\n{player_id}\n{time}").into_bytes()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

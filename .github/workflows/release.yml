@@ -136,7 +136,6 @@ jobs:
           sed -e "s/@VERSION@/$debver/" -e "s/^Architecture: .*/Architecture: $debarch/" packaging/linux/deb/control > "$deb/DEBIAN/control"
           install -m 755 "$bin" "$deb/usr/lib/playlibre/playlibre"
           ln -s ../lib/playlibre/playlibre "$deb/usr/bin/playlibre"
-          ln -s playlibre "$deb/usr/bin/libroxel"
           cp packaging/linux/playlibre.desktop "$deb/usr/share/applications/"
           for size in 16 24 32 48 64 128 256 512; do
             install -D -m 644 "packaging/icons/playlibre-$size.png" "$deb/usr/share/icons/hicolor/${size}x${size}/apps/playlibre.png"
@@ -183,7 +182,7 @@ jobs:
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: libroxel
+          project-slug: playlibre
           signing-policy-slug: release-signing
           github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
@@ -311,11 +310,7 @@ jobs:
             xcrun stapler staple "$app"
           fi
           mkdir dist
-          # Copies from before the rename (Libroxel, up to 0.1.17) update from
-          # this archive and look for Libroxel.app in it: put the same app in
-          # under that name too, as hard links, so it costs no extra space.
-          mkdir old-name && (cd "$dir" && pax -rwl PlayLibre.app ../old-name) && mv old-name/PlayLibre.app "$dir/Libroxel.app"
-          tar -czf "dist/$dir.app.tar.gz" -C "$dir" PlayLibre.app Libroxel.app
+          tar -czf "dist/$dir.app.tar.gz" -C "$dir" PlayLibre.app
           mv "$dir.dmg" dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -339,9 +334,6 @@ jobs:
           cargo build --locked --profile dist -p playlibre-hub --bin playlibre-hub
           mkdir hub
           cp target/dist/playlibre-hub hub/playlibre-hub-linux-x86_64
-          # The name a Hub server set up before the rename looks for when it
-          # updates itself; the new setup-hub.sh then moves it to the new names.
-          cp target/dist/playlibre-hub hub/libroxel-hub-linux-x86_64
           cp packaging/hub/setup-hub.sh packaging/hub/update-hub.sh hub/
       - uses: actions/upload-artifact@v4
         with:
@@ -465,7 +457,7 @@ jobs:
         if: env.PLAY == 'true'
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
-          packageName: com.libroxel.app
+          packageName: net.playlibre.app
           releaseFiles: dist/*.aab
           mappingFile: packaging/android/app/build/outputs/mapping/release/mapping.txt
           debugSymbols: packaging/android/app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip

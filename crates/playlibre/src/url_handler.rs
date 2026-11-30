@@ -36,12 +36,10 @@ impl PendingLaunch {
     }
 }
 
-const SCHEMES: [&str; 2] = ["playlibre:", "libroxel:"];
+const SCHEME: &str = "playlibre:";
 
 fn after_scheme(arg: &str) -> Option<&str> {
-    SCHEMES.iter().find_map(|scheme| {
-        arg.get(..scheme.len()).filter(|s| s.eq_ignore_ascii_case(scheme)).map(|_| &arg[scheme.len()..])
-    })
+    arg.get(..SCHEME.len()).filter(|s| s.eq_ignore_ascii_case(SCHEME)).map(|_| &arg[SCHEME.len()..])
 }
 
 /// Whether a command-line argument is a `playlibre:` link.
@@ -122,7 +120,7 @@ fn register_now() -> Result<(), String> {
         .collect();
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName=PlayLibre\nComment=Opens games from playlibre.net\n\
-         Exec=\"{quoted}\" %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/playlibre;x-scheme-handler/libroxel;\n"
+         Exec=\"{quoted}\" %u\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/playlibre;\n"
     );
     let file = dir.join("playlibre-links.desktop");
     if std::fs::read_to_string(&file).is_ok_and(|old| old == entry) {
@@ -138,10 +136,8 @@ fn register_now() -> Result<(), String> {
             .status()
     };
     let _ = quiet("update-desktop-database", &[&dir.to_string_lossy()]);
-    for scheme in ["x-scheme-handler/playlibre", "x-scheme-handler/libroxel"] {
-        quiet("xdg-mime", &["default", "playlibre-links.desktop", scheme])
-            .map_err(|e| format!("xdg-mime: {e}"))?;
-    }
+    quiet("xdg-mime", &["default", "playlibre-links.desktop", "x-scheme-handler/playlibre"])
+        .map_err(|e| format!("xdg-mime: {e}"))?;
     Ok(())
 }
 
@@ -151,23 +147,26 @@ fn register_now() -> Result<(), String> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let open = format!("\"{}\" \"%1\"", exe.display());
-    for key in [r"HKCU\Software\Classes\playlibre", r"HKCU\Software\Classes\libroxel"] {
-        let command = format!(r"{key}\shell\open\command");
-        for args in [
-            vec!["add", key, "/ve", "/d", "URL:PlayLibre", "/f"],
-            vec!["add", key, "/v", "URL Protocol", "/d", "", "/f"],
-            vec!["add", &command, "/ve", "/d", &open, "/f"],
-        ] {
-            let status = std::process::Command::new("reg")
-                .args(&args)
-                .creation_flags(NO_WINDOW)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("reg {} failed", args[1]));
-            }
+    let reg = |args: &[&str]| {
+        std::process::Command::new("reg")
+            .args(args)
+            .creation_flags(NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    };
+    // Copies from before the rename registered a second, older kind of link.
+    let _ = reg(&["delete", r"HKCU\Software\Classes\libroxel", "/f"]);
+    let key = r"HKCU\Software\Classes\playlibre";
+    let command = format!(r"{key}\shell\open\command");
+    for args in [
+        vec!["add", key, "/ve", "/d", "URL:PlayLibre", "/f"],
+        vec!["add", key, "/v", "URL Protocol", "/d", "", "/f"],
+        vec!["add", &command, "/ve", "/d", &open, "/f"],
+    ] {
+        let status = reg(&args).map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("reg {} failed", args[1]));
         }
     }
     Ok(())
@@ -185,7 +184,7 @@ mod tests {
     #[test]
     fn reads_links_from_the_website() {
         assert_eq!(parse("playlibre://join/abc123"), Some(Launch::Join("abc123".into())));
-        assert_eq!(parse("libroxel://join/abc123/"), Some(Launch::Join("abc123".into())));
+        assert_eq!(parse("playlibre://join/abc123/"), Some(Launch::Join("abc123".into())));
         assert_eq!(
             parse("PLAYLIBRE://Play/starter%3AKart%20race"),
             Some(Launch::Play("starter:Kart race".into()))
@@ -201,6 +200,7 @@ mod tests {
     #[test]
     fn turns_away_anything_else() {
         assert_eq!(parse("https://playlibre.net/join/abc"), None);
+        assert_eq!(parse("libroxel://join/abc123"), None);
         assert_eq!(parse("playlibre://delete/everything"), None);
         assert_eq!(parse("playlibre://join/"), None);
         assert_eq!(parse("playlibre://join"), None);

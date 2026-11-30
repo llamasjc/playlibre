@@ -11,7 +11,7 @@ fn starter(name: &str) -> StarterPlace {
         name: name.into(),
         about: name.into(),
         symbol: String::new(),
-        place: r#"{"format":"libroxel-place","children":[]}"#.into(),
+        place: r#"{"format":"playlibre-place","children":[]}"#.into(),
     }
 }
 
