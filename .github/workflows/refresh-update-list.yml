@@ -1,0 +1,48 @@
+name: Refresh update list
+
+# The apps refuse a `latest.json` past its `expires` time, so an old signed
+# one can't be replayed to hold back updates. Every day this moves the
+# latest release's expiry 14 days on and signs it again with UPDATE_KEY.
+# It only re-signs a manifest that the same key already signed.
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: refresh-update-list
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-sign latest.json
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "$UPDATE_KEY" ]]; then echo "::warning::UPDATE_KEY is not set, so the update list can't be refreshed"; exit 0; fi
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          mkdir work && cd work
+          if ! gh release download "$tag" --pattern latest.json --pattern latest.json.sig; then
+            echo "::warning::$tag has no latest.json to refresh"; exit 0
+          fi
+          umask 077
+          printf '%s\n' "$UPDATE_KEY" > ../key.pem
+          trap 'rm -f ../key.pem' EXIT
+          openssl pkey -in ../key.pem -pubout > key.pub
+          base64 -d latest.json.sig > old.sig
+          openssl pkeyutl -verify -pubin -inkey key.pub -rawin -in latest.json -sigfile old.sig \
+            || { echo "::error::$tag's latest.json isn't signed with UPDATE_KEY; not re-signing it"; exit 1; }
+          jq -c --argjson expires "$(( $(date +%s) + 14 * 86400 ))" '.expires = $expires' latest.json > new.json
+          mv new.json latest.json
+          openssl pkeyutl -sign -rawin -inkey ../key.pem -in latest.json | base64 -w0 > latest.json.sig
+          gh release upload "$tag" --clobber latest.json latest.json.sig
+          cat latest.json

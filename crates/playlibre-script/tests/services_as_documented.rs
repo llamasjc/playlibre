@@ -570,3 +570,52 @@ fn products_prompt_the_host_and_receipts_go_to_process_receipt() {
     play(&rt, 0.3);
     assert_eq!(rt.take_receipt_results(), [(2, false)]);
 }
+
+#[test]
+fn game_invites_go_to_the_app_and_say_whom_the_player_invited() {
+    use playlibre_instance::{Property, PropertyValue};
+    let rt = runtime();
+    {
+        let mut tree = rt.tree().borrow_mut();
+        let players = tree.service(ClassKind::Players).unwrap();
+        let player = tree.create(ClassKind::Player, "Sam").unwrap();
+        tree.set(player, Property::UserId, PropertyValue::Number(7.0)).unwrap();
+        tree.set_parent(player, Some(players)).unwrap();
+    }
+    run(
+        &rt,
+        r#"
+        local SocialService = game:GetService("SocialService")
+        local player = game:GetService("Players"):GetPlayers()[1]
+        SocialService.GameInvitePromptClosed:Connect(function(who, ids)
+            print("closed", who == player, #ids, ids[1], ids[2])
+        end)
+        print("can", SocialService:CanSendGameInviteAsync(player))
+        SocialService:PromptGameInvite(player)
+    "#,
+    );
+    // Nothing can send invites yet: the prompt closes at once.
+    play(&rt, 0.1);
+    assert_eq!(printed(&rt), ["can false", "closed true 0 nil nil"]);
+    assert!(rt.take_invite_prompts().is_empty());
+
+    rt.set_invites_allowed(true);
+    run(
+        &rt,
+        r#"
+        local SocialService = game:GetService("SocialService")
+        local player = game:GetService("Players"):GetPlayers()[1]
+        local options = Instance.new("ExperienceInviteOptions")
+        print("can", SocialService:CanSendGameInviteAsync(player))
+        SocialService:PromptGameInvite(player, options)
+        SocialService:PromptGameInvite(player, options)
+    "#,
+    );
+    play(&rt, 0.1);
+    assert_eq!(printed(&rt), ["can true"]);
+    assert_eq!(rt.take_invite_prompts(), [7]);
+    let errors = rt.invite_prompt_closed(7, &[1_000_000_123, 1_000_000_456]);
+    assert!(errors.is_empty(), "{errors:?}");
+    play(&rt, 0.1);
+    assert_eq!(printed(&rt), ["closed true 2 1000000123 1000000456"]);
+}

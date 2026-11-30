@@ -972,6 +972,7 @@ pub(crate) fn get_service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> 
         POLICY_SERVICE,
         MESSAGING_SERVICE,
         CONTEXT_ACTION_SERVICE,
+        SOCIAL_SERVICE,
     ];
     let Some(&name) = known.iter().find(|k| **k == name) else { return Ok(None) };
     let cache: Table = match lua.named_registry_value::<Value>(SERVICES_KEY)? {
@@ -1025,6 +1026,45 @@ fn whole_id(value: &Value) -> Option<i64> {
         _ => None,
     }
     .filter(|n| *n > 0)
+}
+
+/// Game invites. On the player's computer the app shows a list of their
+/// friends to invite (see [`crate::ScriptRuntime::take_invite_prompts`]), and
+/// `GameInvitePromptClosed` fires with whom they invited once it closes.
+/// Where the app can't send invites (not signed in, or no way for friends
+/// to join), `CanSendGameInviteAsync` says no and the prompt closes at once.
+fn social_service(lua: &Lua, t: &Table) -> mlua::Result<()> {
+    let closed = crate::lenient::new_signal(lua)?;
+    t.set("GameInvitePromptClosed", closed.clone())?;
+    method(lua, t, "CanSendGameInviteAsync", |lua, _: MultiValue| Ok(host(lua).world.borrow().invites.can))?;
+    method(lua, t, "PromptGameInvite", move |lua, (player, _options): (Value, Value)| {
+        let user = match &player {
+            Value::UserData(ud) => mlua::ObjectLike::get::<Option<f64>>(ud, "UserId").ok().flatten(),
+            _ => None,
+        };
+        let Some(user) = user.map(|u| u as i64) else {
+            return Err(mlua::Error::runtime("PromptGameInvite needs a player"));
+        };
+        {
+            let host = host(lua);
+            let mut world = host.world.borrow_mut();
+            let invites = &mut world.invites;
+            if invites.can {
+                if !invites.prompts.contains(&user) {
+                    invites.prompts.push(user);
+                }
+                return Ok(());
+            }
+        }
+        let defer: Function = lua
+            .load("local signal, player = ... task.defer(function() signal:Fire(player, {}) end)")
+            .set_name("=SocialService")
+            .into_function()?;
+        defer.call::<()>((closed.clone(), player))
+    })?;
+    // Voice calls and the phone book need a phone service PlayLibre doesn't have.
+    method(lua, t, "CanSendCallInviteAsync", |_, _: MultiValue| Ok(false))?;
+    Ok(())
 }
 
 fn badge_service(lua: &Lua, t: &Table) -> mlua::Result<()> {
@@ -1396,6 +1436,7 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
         }
         MESSAGING_SERVICE => messaging(lua, &t)?,
         CONTEXT_ACTION_SERVICE => actions(lua, &t)?,
+        SOCIAL_SERVICE => social_service(lua, &t)?,
         _ => {}
     }
     crate::lenient::dress_service(lua, &t, name)?;

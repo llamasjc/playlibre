@@ -230,11 +230,13 @@ fn ago(secs: i64) -> String {
 }
 
 /// The Messages tab: friends down the left, the open conversation on the right.
-pub fn messages_tab(ui: &mut egui::Ui, platform: &mut Platform) {
+/// The Messages tab. Gives a server to join when the player presses Join on
+/// a game invite (see [`crate::game_invites`]); `name` is who they play as.
+pub fn messages_tab(ui: &mut egui::Ui, platform: &mut Platform, name: &str) -> Option<crate::menu::Pick> {
     theme::heading(ui, "Messages");
     let Some(me) = platform.account.as_ref().map(|a| a.player_id.clone()) else {
         ui.label(RichText::new("Make an account on the Avatar tab to message friends.").color(theme::MUTED));
-        return;
+        return None;
     };
     if let Some(error) = &platform.chats.error {
         crate::report::status(ui, error);
@@ -251,6 +253,7 @@ pub fn messages_tab(ui: &mut egui::Ui, platform: &mut Platform) {
     let mut report = None;
     let mut block = None;
     let mut read_all = false;
+    let mut join = None;
     let unread: u32 = list.iter().map(|c| c.unread).sum();
     let blocked = platform.chats.blocked.clone();
     let now = playlibre_hub::hub_now_ms() / 1000;
@@ -373,6 +376,18 @@ pub fn messages_tab(ui: &mut egui::Ui, platform: &mut Platform) {
                                 .show(ui, |ui| {
                                     ui.set_max_width(ui.available_width() * 0.75);
                                     ui.add(egui::Label::new(RichText::new(&m.text).color(colour)).wrap());
+                                    // A game invite: the friend's server as their
+                                    // presence lists it now, else the invite's own link.
+                                    if !mine && let Some(code) = crate::game_invites::join_link(&m.text) {
+                                        let listed = friends
+                                            .iter()
+                                            .find(|f| f.player_id == m.from_id)
+                                            .and_then(|f| f.server.as_ref())
+                                            .map(|s| s.code.clone());
+                                        if ui.button(format!("{}  Join", icon::PLAY)).clicked() {
+                                            join = Some(listed.unwrap_or(code));
+                                        }
+                                    }
                                 });
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(ago(now - m.sent)).small().color(theme::MUTED));
@@ -432,4 +447,5 @@ pub fn messages_tab(ui: &mut egui::Ui, platform: &mut Platform) {
         platform.chats.reporting = None;
         platform.report_chat(id);
     }
+    join.map(|code| crate::menu::Pick::Join { code, name: name.to_owned() })
 }

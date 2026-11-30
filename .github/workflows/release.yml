@@ -601,7 +601,9 @@ jobs:
           if [[ -z "$UPDATE_KEY" ]]; then echo "::warning::UPDATE_KEY is not set, so apps won't update to this release"; exit 0; fi
           cd dist
           entry() { f=$(compgen -G "playlibre-*$1") || { echo null; return; }; jq -n --arg n "$f" --arg s "$(sha256sum "$f" | cut -d' ' -f1)" '{name: $n, sha256: $s}'; }
-          jq -n --arg v "${GITHUB_REF_NAME#v}" \
+          # Copies refuse a manifest past its expiry; refresh-update-list.yml
+          # re-signs it with a later one every day.
+          jq -n --arg v "${GITHUB_REF_NAME#v}" --argjson expires "$(( $(date +%s) + 14 * 86400 ))" \
             --argjson windows "$(entry -windows-x86_64-setup.exe)" \
             --argjson macos "$(entry -macos-universal.app.tar.gz)" \
             --argjson appimage "$(entry -linux-x86_64.AppImage)" \
@@ -610,7 +612,7 @@ jobs:
             --argjson windows_arm "$(entry -windows-aarch64-setup.exe)" \
             --argjson appimage_arm "$(entry -linux-aarch64.AppImage)" \
             --argjson deb_arm "$(entry -linux-aarch64.deb)" \
-            '{version: $v, files: {windows: $windows, macos: $macos, appimage: $appimage, deb: $deb, android: $android,
+            '{version: $v, expires: $expires, files: {windows: $windows, macos: $macos, appimage: $appimage, deb: $deb, android: $android,
               "windows-aarch64": $windows_arm, "appimage-aarch64": $appimage_arm, "deb-aarch64": $deb_arm}}' > latest.json
           printf '%s\n' "$UPDATE_KEY" > ../key.pem
           openssl pkeyutl -sign -rawin -inkey ../key.pem -in latest.json | base64 -w0 > latest.json.sig

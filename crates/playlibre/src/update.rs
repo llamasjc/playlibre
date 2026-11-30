@@ -1,4 +1,9 @@
 //! Updates from GitHub releases, checked against a signed `latest.json`.
+//!
+//! The manifest carries an `expires` time (seconds since 1970) that the
+//! release workflow sets and a daily workflow pushes forward, re-signing it.
+//! A manifest past it is refused, so someone between a player and GitHub
+//! can't keep serving an old signed one to hold back updates.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -214,12 +219,28 @@ fn verify(manifest: &[u8], sig: &[u8]) -> Result<(), String> {
     key.verify_strict(manifest, &sig).map_err(|_| "the update's signature doesn't match".to_owned())
 }
 
+/// Seconds since 1970, by this computer's clock.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Whether a signed manifest is still current at `now`: it must say when it
+/// expires, and that must not have passed.
+fn fresh(json: &serde_json::Value, now: u64) -> Result<(), String> {
+    let expires = json["expires"].as_u64().ok_or("the update list has no expiry time")?;
+    if now > expires {
+        return Err("the update list is out of date (or this computer's clock is wrong)".into());
+    }
+    Ok(())
+}
+
 fn check() -> Result<Option<Staged>, String> {
     let kind = kind().ok_or("not installed")?;
     let manifest = get(&format!("{RELEASES}/latest/download/latest.json"))?;
     let sig = get(&format!("{RELEASES}/latest/download/latest.json.sig"))?;
     verify(&manifest, &sig)?;
     let json: serde_json::Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+    fresh(&json, unix_now())?;
     let version = json["version"].as_str().ok_or("no version")?.to_owned();
     if !newer(&version, VERSION) || std::fs::read_to_string(skipped()).is_ok_and(|v| v.trim() == version) {
         return Ok(None);
@@ -407,6 +428,31 @@ mod tests {
         let sig = b"MR3kmvTWMVPjI1erMhmu0TVppH5B08sOcVocj3DqAK39JwFcVkHps6GsOfSwstktc+8G+H8MqLvG/0TTK3DxBQ==";
         assert!(verify(br#"{"version":"0.0.0"}"#, sig).is_ok());
         assert!(verify(br#"{"version":"9.0.0"}"#, sig).is_err());
+    }
+
+    #[test]
+    fn stale_manifests_are_refused() {
+        let at = |expires: serde_json::Value| serde_json::json!({ "version": "9.0.0", "expires": expires });
+        assert!(fresh(&at(1_000.into()), 999).is_ok());
+        assert!(fresh(&at(1_000.into()), 1_000).is_ok());
+        assert!(fresh(&at(1_000.into()), 1_001).is_err());
+        // A manifest from before expiry times existed can't be replayed.
+        assert!(fresh(&serde_json::json!({ "version": "9.0.0" }), 0).is_err());
+        assert!(fresh(&at("2099-01-01".into()), 0).is_err());
+        assert!(fresh(&at((-5).into()), 0).is_err());
+    }
+
+    /// The release workflow puts an expiry in the manifest it signs, and the
+    /// refresh workflow moves it forward, or every copy would refuse it.
+    #[test]
+    fn the_release_manifest_expires_and_is_refreshed() {
+        let release = include_str!("../../../.github/workflows/release.yml");
+        let start = release.find("> latest.json").expect("the workflow writes latest.json");
+        let manifest = &release[release[..start].rfind("jq -n").expect("built with jq")..start];
+        assert!(manifest.contains("expires: $expires"), "latest.json has no expiry");
+        let refresh = include_str!("../../../.github/workflows/refresh-update-list.yml");
+        assert!(refresh.contains("schedule:") && refresh.contains(".expires = $expires"));
+        assert!(refresh.contains("--clobber latest.json latest.json.sig"));
     }
 
     /// Every kind of copy looks for a name the release workflow writes into

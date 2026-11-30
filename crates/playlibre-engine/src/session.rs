@@ -1400,6 +1400,38 @@ impl PlaySession {
         }
     }
 
+    /// Whether game invites can be sent from this computer now (see
+    /// [`playlibre_script::ScriptRuntime::set_invites_allowed`]).
+    pub fn set_invites_allowed(&mut self, can: bool) {
+        self.runtime.set_invites_allowed(can);
+    }
+
+    /// Whether a script asked to show the game invite prompt to the player
+    /// on this computer. Asks for anyone else close at once with nobody
+    /// invited: only a player's own app can send their invites.
+    pub fn take_invite_prompt(&mut self) -> bool {
+        let me = self.local_player().and_then(|p| self.user_id_of(p));
+        let mut asked = false;
+        for user in self.runtime.take_invite_prompts() {
+            if Some(user) == me {
+                asked = true;
+            } else {
+                let errors = self.runtime.invite_prompt_closed(user, &[]);
+                self.collect(errors);
+            }
+        }
+        asked
+    }
+
+    /// The invite prompt closed: tells scripts whom the player invited, by
+    /// user id.
+    pub fn invite_prompt_closed(&mut self, invited: &[i64]) {
+        if let Some(user) = self.local_player().and_then(|p| self.user_id_of(p)) {
+            let errors = self.runtime.invite_prompt_closed(user, invited);
+            self.collect(errors);
+        }
+    }
+
     /// Hands `player`'s purchase to `ProcessReceipt` (see
     /// [`playlibre_script::ScriptRuntime::process_receipt`]).
     pub fn process_receipt(&mut self, player: InstanceId, receipt: i64, product: i64, price: u32) {

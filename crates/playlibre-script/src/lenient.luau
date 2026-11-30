@@ -2815,16 +2815,11 @@ local SERVICES = {
 			end,
 		},
 	},
+	-- (Game invites are in compat.rs.)
 	SocialService = {
-		signals = { "GameInvitePromptClosed", "CallInviteStateChanged" },
+		signals = { "CallInviteStateChanged", "PhoneBookPromptClosed" },
 		methods = {
-			CanSendGameInviteAsync = function()
-				return false
-			end,
-			PromptGameInvite = function() end,
-			CanSendCallInviteAsync = function()
-				return false
-			end,
+			PromptPhoneBook = function() end,
 		},
 	},
 	VoiceChatService = {

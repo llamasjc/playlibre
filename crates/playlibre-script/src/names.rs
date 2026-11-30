@@ -1795,6 +1795,7 @@ pub mod compat {
     pub const POLICY_SERVICE: &str = "PolicyService";
     pub const MESSAGING_SERVICE: &str = "MessagingService";
     pub const CONTEXT_ACTION_SERVICE: &str = "ContextActionService";
+    pub const SOCIAL_SERVICE: &str = "SocialService";
 
     /// Their members.
     pub const PROMPT_PURCHASE: &str = "PromptPurchase";

@@ -511,6 +511,39 @@ impl ScriptRuntime {
         }
     }
 
+    /// Whether the app can send game invites now: the player is signed in
+    /// and their friends have a way to join. `SocialService:PromptGameInvite`
+    /// goes to the app only while this is on.
+    pub fn set_invites_allowed(&self, can: bool) {
+        bindings::host(&self.lua).world.borrow_mut().invites.can = can;
+    }
+
+    /// Takes the `PromptGameInvite` calls waiting: user ids. Answer each with
+    /// [`invite_prompt_closed`](Self::invite_prompt_closed).
+    pub fn take_invite_prompts(&self) -> Vec<i64> {
+        std::mem::take(&mut bindings::host(&self.lua).world.borrow_mut().invites.prompts)
+    }
+
+    /// An invite prompt closed: fires `GameInvitePromptClosed` with the
+    /// player and the user ids of the friends they invited.
+    pub fn invite_prompt_closed(&self, user_id: i64, invited: &[i64]) -> Vec<ScriptError> {
+        let ids = invited.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let source = format!(
+            "local userId, invited = {user_id}, {{{ids}}}
+             local social = game:GetService(\"SocialService\")
+             for _, player in game:GetService(\"Players\"):GetPlayers() do
+                 if player.UserId == userId then
+                     social.GameInvitePromptClosed:Fire(player, invited)
+                     return
+                 end
+             end"
+        );
+        match self.run("SocialService", &source) {
+            Ok(()) => bindings::take_errors(&self.lua),
+            Err(e) => vec![e],
+        }
+    }
+
     /// Which game, place and server this is (`game.PlaceId` and the like).
     pub fn set_game_identity(&self, identity: GameIdentity) {
         bindings::host(&self.lua).world.borrow_mut().teleports.identity = identity;

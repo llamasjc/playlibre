@@ -524,6 +524,7 @@ async fn ping_once(endpoint: &Endpoint, code: &str) -> PingResult {
 /// Dropping it ends the connection.
 pub struct JoinTunnel {
     local: SocketAddr,
+    code: String,
     status: Arc<Status>,
     _stop: oneshot::Sender<()>,
 }
@@ -532,6 +533,11 @@ impl JoinTunnel {
     /// Starts connecting to the host behind `code`. Connect to
     /// [`local_addr`](Self::local_addr) straight away: what is sent waits
     /// until the host is reached.
+    /// The join code this tunnel joined with.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
     pub fn start(identity: &Identity, network: Network, code: &str) -> Result<Self, String> {
         let host = decode_code(code)?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -562,7 +568,7 @@ impl JoinTunnel {
             shared.connections.store(0, Ordering::Relaxed);
             endpoint.close().await;
         })?;
-        Ok(Self { local, status, _stop: stop })
+        Ok(Self { local, code: code.trim().to_owned(), status, _stop: stop })
     }
 
     /// Where `PlaySession::join` should connect.
