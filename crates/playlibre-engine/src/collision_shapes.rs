@@ -54,7 +54,7 @@ const MAX_PIECES: usize = 96;
 struct Store {
     by_name: HashMap<String, Option<u32>>,
     shapes: Vec<Arc<Shape>>,
-    generation: u64,
+    seen: crate::pictures::Seen,
 }
 
 static STORE: std::sync::LazyLock<Mutex<Store>> = std::sync::LazyLock::new(|| Mutex::new(Store::default()));
@@ -67,10 +67,12 @@ pub fn for_mesh(name: &str) -> Option<u32> {
         return None;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = crate::pictures::generation();
-    if store.generation != generation {
-        store.by_name.clear();
-        store.generation = generation;
+    match store.seen.check() {
+        crate::pictures::Forget::All => store.by_name.clear(),
+        // Files came from the Hub: only the models that couldn't be read
+        // are built again (each build is kept for good).
+        crate::pictures::Forget::Missing => store.by_name.retain(|_, s| s.is_some()),
+        crate::pictures::Forget::Nothing => {}
     }
     if let Some(found) = store.by_name.get(name) {
         return *found;

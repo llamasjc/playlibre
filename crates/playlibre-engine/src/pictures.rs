@@ -220,8 +220,57 @@ pub fn set_hub_assets(dir: PathBuf, fetch: fn(String)) {
         Some(HubAssets { dir, fetch, asked: Default::default(), key });
 }
 
+/// Files came from the Hub: names that couldn't be read may be readable
+/// now. Only those are looked for again (see [`Seen`]); what was read
+/// already stays as it is, so nothing being drawn is swapped for a copy.
 pub fn hub_asset_arrived() {
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    ARRIVALS.fetch_add(1, Ordering::Relaxed);
+}
+
+static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever files came from the Hub.
+pub fn arrivals() -> u64 {
+    ARRIVALS.load(Ordering::Relaxed)
+}
+
+/// What a cache of files read by name should let go of now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forget {
+    Nothing,
+    /// Files came from the Hub: the names that couldn't be read.
+    Missing,
+    /// Other folders (another game): everything.
+    All,
+}
+
+/// Where a cache of files read by name last looked (see [`Seen::check`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    generation: u64,
+    arrivals: u64,
+}
+
+impl Seen {
+    /// Before the first look (for a `const` start).
+    pub const NEVER: Seen = Seen { generation: 0, arrivals: 0 };
+
+    /// What changed since the last look. Letting go of everything when a
+    /// file arrived made every model, picture and sound already showing
+    /// load again as a new copy, and the whole world blinked out while
+    /// the graphics card took the copies in.
+    pub fn check(&mut self) -> Forget {
+        let now = Seen { generation: generation(), arrivals: arrivals() };
+        let forget = if now.generation != self.generation {
+            Forget::All
+        } else if now.arrivals != self.arrivals {
+            Forget::Missing
+        } else {
+            Forget::Nothing
+        };
+        *self = now;
+        forget
+    }
 }
 
 /// Where a kept Hub file is.
@@ -367,7 +416,8 @@ pub fn set_folders(folders: Vec<PathBuf>) {
     }
 }
 
-/// Changes whenever the folders do, so caches know to forget pictures.
+/// Changes whenever the folders do, so caches know to forget pictures
+/// (see [`Seen`] for files arriving from the Hub).
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }

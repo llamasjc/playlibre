@@ -36,7 +36,7 @@ struct Picture {
 
 #[derive(Default)]
 struct Files {
-    generation: u64,
+    seen: pictures::Seen,
     models: HashMap<String, Option<Rc<Model>>>,
     pictures: HashMap<String, Option<Rc<Picture>>>,
 }
@@ -48,9 +48,16 @@ thread_local! {
 
 fn files<T>(f: impl FnOnce(&mut Files) -> T) -> T {
     FILES.with_borrow_mut(|files| {
-        let generation = pictures::generation();
-        if files.generation != generation {
-            *files = Files { generation, ..Files::default() };
+        match files.seen.check() {
+            pictures::Forget::All => {
+                files.models.clear();
+                files.pictures.clear();
+            }
+            pictures::Forget::Missing => {
+                files.models.retain(|_, m| m.is_some());
+                files.pictures.retain(|_, p| p.is_some());
+            }
+            pictures::Forget::Nothing => {}
         }
         f(files)
     })
@@ -130,7 +137,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
 
     let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (w, h, pictures::generation()).hash(&mut hasher);
+    (w, h, pictures::generation(), pictures::arrivals()).hash(&mut hasher);
     for v in [cam_cf.pos, tree.get_vec3(camera, Property::Orientation).unwrap_or_default(), light_dir] {
         [v.x, v.y, v.z].map(f32::to_bits).hash(&mut hasher);
     }

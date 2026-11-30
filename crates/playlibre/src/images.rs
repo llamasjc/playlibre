@@ -12,7 +12,7 @@ use playlibre_engine::pictures;
 thread_local! {
     static LOADED: RefCell<HashMap<String, Option<(egui::TextureHandle, egui::Vec2)>>> =
         RefCell::new(HashMap::new());
-    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static SEEN: Cell<pictures::Seen> = const { Cell::new(pictures::Seen::NEVER) };
 }
 
 /// Where plain picture names are looked for, first to last.
@@ -31,11 +31,15 @@ pub fn texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui
     }
     LOADED.with(|loaded| {
         let mut loaded = loaded.borrow_mut();
-        let generation = pictures::generation();
-        if GENERATION.with(|g| g.replace(generation)) != generation {
+        let mut seen = SEEN.get();
+        match seen.check() {
             // A different game: names may mean other files now.
-            loaded.clear();
+            pictures::Forget::All => loaded.clear(),
+            // Files came from the Hub: pictures shown already stay.
+            pictures::Forget::Missing => loaded.retain(|_, p| p.is_some()),
+            pictures::Forget::Nothing => {}
         }
+        SEEN.set(seen);
         let slot = loaded.entry(name.to_owned()).or_insert_with(|| {
             let (size, pixels) = pictures::decode_png(&pictures::bytes_for(name)?)?;
             let picture = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);

@@ -580,7 +580,7 @@ struct Playing {
     voices: HashMap<InstanceId, Voice>,
     /// Loaded sounds by name (`None` when the file couldn't be found).
     loaded: HashMap<String, Option<Handle<AudioSource>>>,
-    generation: u64,
+    seen: crate::pictures::Seen,
 }
 
 /// How one sound should be playing right now.
@@ -662,9 +662,10 @@ fn play_sounds(
         }
         return;
     }
-    if playing.generation != crate::pictures::generation() {
-        playing.generation = crate::pictures::generation();
-        playing.loaded.clear();
+    match playing.seen.check() {
+        crate::pictures::Forget::All => playing.loaded.clear(),
+        crate::pictures::Forget::Missing => playing.loaded.retain(|_, s| s.is_some()),
+        crate::pictures::Forget::Nothing => {}
     }
     // Play and Stop start a sound over.
     for id in session.take_sound_restarts() {
