@@ -7124,6 +7124,7 @@ name = "playlibre-engine"
 version = "0.1.28"
 dependencies = [
  "bevy",
+ "blake2",
  "chacha20poly1305",
  "data-encoding",
  "flate2",
@@ -7180,6 +7181,7 @@ dependencies = [
 name = "playlibre-net"
 version = "0.1.28"
 dependencies = [
+ "bytes",
  "data-encoding",
  "iroh",
  "playlibre-engine",

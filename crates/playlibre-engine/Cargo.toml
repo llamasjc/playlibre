@@ -19,12 +19,15 @@ serde = "1"
 # Compresses long network messages (pure Rust).
 flate2 = "1"
 data-encoding = "2"
-# Encrypts every connection (the Noise protocol, pure Rust).
-snow = "0.10"
+# Encrypts every connection (the Noise protocol, pure Rust). The raw split
+# gives the datagram lane keys of its own (see `lane`).
+snow = { version = "0.10", features = ["risky-raw-split"] }
 # Random edit passwords.
 getrandom = "0.3"
 # Seals the files kept from the Hub on disk.
 chacha20poly1305 = "0.10"
+# Names the keys of the datagram lane (see `lane`).
+blake2 = "0.10"
 
 [lints]
 workspace = true

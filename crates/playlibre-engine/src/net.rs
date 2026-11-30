@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, VecDeque};
 // and a joined computer every instance it is sent.
 use bevy::platform::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ use playlibre_instance::{
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
 use crate::character::{Character, CharacterInput};
+use crate::lane::{self, Lane};
 use crate::rep::{self, Field, InOp, Kind};
 use crate::session::{Avatar, Blast, PlaySession};
 
@@ -225,6 +226,9 @@ pub(crate) struct Conn {
     keeps_alive: bool,
     /// Whether `rep` messages are read straight into operations.
     typed: bool,
+    /// The datagram lane beside this connection, once the keys are agreed
+    /// (see [`crate::lane`]).
+    pub(crate) lane: Option<Lane>,
 }
 
 /// A message that has arrived.
@@ -334,6 +338,7 @@ impl Conn {
             said: Instant::now(),
             keeps_alive: false,
             typed: false,
+            lane: None,
         };
         if side == Side::Joining {
             conn.unsent.extend_from_slice(MAGIC);
@@ -473,6 +478,8 @@ impl Conn {
         }
         if handshake.is_handshake_finished() {
             self.safety = Some(safety_code(handshake.get_handshake_hash()));
+            let split = handshake.dangerously_get_raw_split();
+            self.lane = Some(Lane::new(self.side, split, handshake.get_handshake_hash()));
             let Noise::Handshake(handshake) = std::mem::replace(&mut self.noise, Noise::Failed) else {
                 unreachable!()
             };
@@ -825,6 +832,9 @@ pub(crate) enum Link {
 /// A hosted game: who has joined, and what they have been sent.
 pub(crate) struct Hosting {
     listener: TcpListener,
+    /// The datagram lane's socket, on the same port as `listener` (see
+    /// [`crate::lane`]); `None` when that port's UDP side was taken.
+    udp: Option<UdpSocket>,
     peers: Vec<Peer>,
     /// `Workspace.StreamingEnabled` when hosting began (it can't change
     /// while the game runs): each player is sent only what's near them.
@@ -908,6 +918,17 @@ struct Peer {
     /// `PersistentPerPlayer` models `AddPersistentPlayer` added them to.
     persistent: HashSet<InstanceId>,
     logs: bool,
+    /// Where their datagrams come from, once one has, and the ones that
+    /// came this step.
+    fast_from: Option<SocketAddr>,
+    fast_in: Vec<Json>,
+    /// The number of the newest move of theirs acted on: an older one
+    /// that turns up late (datagrams may) is ignored. And how many warps
+    /// of theirs have been: a move made after a warp that hasn't arrived
+    /// yet (it comes the sure way, so a datagram can overtake it) waits
+    /// for nothing and is dropped.
+    last_move: u64,
+    warps: u64,
 }
 
 enum Out {
@@ -933,10 +954,47 @@ impl Peer {
             actions: Allowance::new(GUEST_ACTIONS_PER_SECOND, GUEST_ACTION_BURST, now),
             chat: Allowance::new(crate::chat::PER_SECOND, crate::chat::BURST, now),
             warned: false,
-            stream: Replicator::default(),
+            stream: Replicator { split_motion: true, ..Replicator::default() },
             stream_requests: Vec::new(),
             persistent: HashSet::new(),
             logs: false,
+            fast_from: None,
+            fast_in: Vec::new(),
+            last_move: 0,
+            warps: 0,
+        }
+    }
+
+    /// Whether datagrams to them are getting through: theirs reach us.
+    fn lane_ready(&self, udp: Option<&UdpSocket>, now: Instant) -> bool {
+        udp.is_some() && self.fast_from.is_some() && self.conn.lane.as_ref().is_some_and(|l| l.up(now))
+    }
+
+    /// Sends `message` on their datagram lane; `false` when it has to go
+    /// over the connection instead (the lane isn't working, or it's too
+    /// long for a datagram).
+    fn send_fast(&mut self, udp: Option<&UdpSocket>, message: &[u8], now: Instant) -> bool {
+        if !self.lane_ready(udp, now) {
+            return false;
+        }
+        let (Some(udp), Some(to), Some(lane)) = (udp, self.fast_from, self.conn.lane.as_mut()) else {
+            return false;
+        };
+        let Some(datagram) = lane.seal(message, now) else { return false };
+        // A datagram the system has no room for is lost, as any may be.
+        let _ = udp.send_to(&datagram, to);
+        true
+    }
+
+    /// Says hello on the lane now and then, so they know it works.
+    fn hello_fast(&mut self, udp: Option<&UdpSocket>, now: Instant) {
+        let (Some(udp), Some(to), Some(lane)) = (udp, self.fast_from, self.conn.lane.as_mut()) else {
+            return;
+        };
+        if lane.due_hello(now)
+            && let Some(datagram) = lane.seal(br#"{"t":"hi"}"#, now)
+        {
+            let _ = udp.send_to(&datagram, to);
         }
     }
 
@@ -1054,6 +1112,17 @@ pub(crate) struct Joined {
     turned_away: bool,
     /// How long the host may say nothing before the connection counts as lost.
     silence: Duration,
+    /// The datagram lane's socket, aimed at the host (see [`crate::lane`]).
+    udp: Option<UdpSocket>,
+    /// The host's step number for each instance's newest move taken in,
+    /// and the step the `rep` lines being read now were written at: a
+    /// move that turns up after a newer one is ignored.
+    motion_at: HashMap<InstanceId, u64>,
+    stream_step: u64,
+    /// How many moves of our character have been sent, and how many of
+    /// them were warps.
+    moves: u64,
+    warps: u64,
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -1147,6 +1216,9 @@ impl JoinClock {
     }
 }
 
+/// How many datagrams are taken in a step at most.
+const MOST_DATAGRAMS_IN: usize = 4096;
+
 /// How quickly a part glides to where the host put it, a second.
 const GLIDE_RATE: f32 = 18.0;
 /// A part put further than this away jumps there.
@@ -1176,6 +1248,7 @@ pub(crate) enum ClientSays {
 /// What was last sent about one instance.
 #[derive(Debug, Clone)]
 pub(crate) struct Sent {
+    class: ClassKind,
     revision: u64,
     parent: Option<InstanceId>,
     name: String,
@@ -1196,6 +1269,7 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
         .filter_map(|p| Some((*p, tree.peek(id, *p)?.clone())))
         .collect();
     Some(Sent {
+        class,
         revision: tree.revision(id).ok()?,
         parent: tree.parent(id).ok()?,
         name: tree.name(id).ok()?.to_owned(),
@@ -1420,6 +1494,147 @@ pub(crate) struct Replicator {
     looked: bool,
     size: usize,
     writer: OpWriter,
+    /// Whether moves (`Position` and `Orientation` alone) are kept out of
+    /// the operations, for [`take_motion`](Self::take_motion) to send on the
+    /// datagram lane.
+    pub(crate) split_motion: bool,
+    motion: Vec<Motion>,
+    /// Instances whose moves went out apart, and the step they last did:
+    /// once one stops, where it stopped goes out with the operations too,
+    /// in case its last move was lost.
+    moving: HashMap<InstanceId, u64>,
+    /// How many times [`take_motion`](Self::take_motion) was called.
+    steps: u64,
+}
+
+/// One instance's move, sent apart from the other changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Motion {
+    id: InstanceId,
+    class: ClassKind,
+    position: Vec3,
+    orientation: Vec3,
+}
+
+/// How many steps after its last move an instance's resting place goes
+/// out with the operations, for a guest whose last datagram was lost.
+const SETTLE_STEPS: u64 = 6;
+
+/// The most a whole step's moves may take as datagrams, per player; past
+/// it they go with the operations (a world where everything moves at once
+/// is better sent compressed).
+const MOTION_DATAGRAMS: usize = 256;
+
+/// A move as an ordinary operation, for players the lane doesn't reach.
+fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
+    w.start("u", m.id);
+    w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), false);
+    w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), false);
+    w.finish()
+}
+
+/// A step's moves as `mo` messages, each small enough for one datagram:
+/// `{"t":"mo","s":step,"m":[[id,x,y,z,rx,ry,rz],...]}`.
+fn motion_datagrams(step: u64, motion: &[Motion]) -> Vec<Vec<u8>> {
+    use std::fmt::Write as _;
+    let head = format!("{{\"t\":\"mo\",\"s\":{step},\"m\":[");
+    let mut out = Vec::new();
+    let mut current = head.clone();
+    let mut count = 0;
+    let mut entry = String::new();
+    for m in motion {
+        let values =
+            [m.position.x, m.position.y, m.position.z, m.orientation.x, m.orientation.y, m.orientation.z];
+        if !values.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        entry.clear();
+        let _ = write!(entry, "[{}", m.id.to_bits());
+        for v in values {
+            let _ = write!(entry, ",{v}");
+        }
+        entry.push(']');
+        if count > 0 && current.len() + entry.len() + 3 > lane::ROOM {
+            current.push_str("]}");
+            out.push(std::mem::replace(&mut current, head.clone()).into_bytes());
+            count = 0;
+        }
+        if count > 0 {
+            current.push(',');
+        }
+        current.push_str(&entry);
+        count += 1;
+    }
+    if count > 0 {
+        current.push_str("]}");
+        out.push(current.into_bytes());
+    }
+    out
+}
+
+/// One step's changes for the players, written out once: the operations,
+/// and the moves both as datagrams and, for players the lane doesn't
+/// reach, as operations.
+struct StepChanges {
+    step: u64,
+    ops: Vec<Op>,
+    motion: Vec<Motion>,
+    settled: Vec<Op>,
+    datagrams: Vec<Vec<u8>>,
+    /// The `rep` line without the moves, and with them.
+    fast: Option<Option<std::sync::Arc<[u8]>>>,
+    full: Option<Option<std::sync::Arc<[u8]>>>,
+}
+
+impl StepChanges {
+    fn new(replicator: &mut Replicator, ops: Vec<Op>) -> Self {
+        let (motion, settled) = replicator.take_motion();
+        let step = replicator.step();
+        let datagrams = motion_datagrams(step, &motion);
+        Self { step, ops, motion, settled, datagrams, fast: None, full: None }
+    }
+
+    fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
+        let (ops, settled) = (&self.ops, &self.settled);
+        self.fast
+            .get_or_insert_with(|| {
+                let all: Vec<Op> = ops.iter().chain(settled).cloned().collect();
+                (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
+            })
+            .clone()
+    }
+
+    fn full_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
+        let (ops, motion, settled) = (&self.ops, &self.motion, &self.settled);
+        self.full
+            .get_or_insert_with(|| {
+                let mut writer = OpWriter::default();
+                let mut all: Vec<Op> = ops.clone();
+                all.extend(motion.iter().filter_map(|m| motion_op(&mut writer, m)));
+                all.extend(settled.iter().cloned());
+                (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
+            })
+            .clone()
+    }
+
+    /// Sends the step to `peer`: the moves on its datagram lane when that
+    /// works, with the operations otherwise. Each `rep` line follows an
+    /// `at` with the step's number, so the joined computer can tell a
+    /// move in it from a newer one that came by datagram.
+    fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant) {
+        let fast =
+            self.motion.is_empty() || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
+        let line = if fast { self.fast_line() } else { self.full_line() };
+        if let Some(line) = line {
+            peer.send(json!({ "t": "at", "s": self.step }));
+            peer.send_encoded(line);
+        }
+        if fast {
+            for datagram in &self.datagrams {
+                peer.send_fast(udp, datagram, now);
+            }
+        }
+    }
 }
 
 /// How many steps apart a streamed player's whole share is looked at again.
@@ -1462,6 +1677,44 @@ impl Replicator {
         self.touched = (epoch, tree.touched_len());
         (self.structure, self.size) = shape;
         ops
+    }
+
+    /// The moves [`delta`](Self::delta) kept apart this step, and the
+    /// operations that put instances that stopped moving where they
+    /// stopped. Call once a step, after `delta`.
+    pub(crate) fn take_motion(&mut self) -> (Vec<Motion>, Vec<Op>) {
+        self.steps += 1;
+        let motion = std::mem::take(&mut self.motion);
+        for m in &motion {
+            self.moving.insert(m.id, self.steps);
+        }
+        let steps = self.steps;
+        let still: Vec<InstanceId> =
+            self.moving.iter().filter(|(_, at)| steps - **at >= SETTLE_STEPS).map(|(id, _)| *id).collect();
+        let mut settled = Vec::new();
+        for id in still {
+            self.moving.remove(&id);
+            let Some(sent) = self.sent.get(&id) else { continue };
+            let find = |property| {
+                sent.props.iter().find_map(|(p, v)| match v {
+                    PropertyValue::Vec3(v) if *p == property => Some(*v),
+                    _ => None,
+                })
+            };
+            let (Some(position), Some(orientation)) = (find(Property::Position), find(Property::Orientation))
+            else {
+                continue;
+            };
+            let class = sent.class;
+            settled.extend(motion_op(&mut self.writer, &Motion { id, class, position, orientation }));
+        }
+        (motion, settled)
+    }
+
+    /// How many steps' moves have been taken: the number moves and
+    /// operations are stamped with, so a joined computer keeps the newest.
+    pub(crate) fn step(&self) -> u64 {
+        self.steps
     }
 
     /// [`delta`](Self::delta) as JSON values.
@@ -1706,12 +1959,34 @@ impl Replicator {
             }
             old.parent = parent;
         }
+        let mut moved = false;
         for (property, value) in &mut old.props {
             if let Some(now) = tree.peek(id, *property)
                 && now != value
             {
-                w.prop(class, *property, now, edits);
+                if self.split_motion && matches!(property, Property::Position | Property::Orientation) {
+                    moved = true;
+                } else {
+                    w.prop(class, *property, now, edits);
+                }
                 value.clone_from(now);
+            }
+        }
+        if moved {
+            let position = tree.get_vec3(id, Property::Position);
+            let orientation = tree.get_vec3(id, Property::Orientation);
+            match (position, orientation) {
+                (Some(position), Some(orientation)) => {
+                    self.motion.push(Motion { id, class, position, orientation });
+                }
+                // Not something that moves as a whole: as usual, then.
+                _ => {
+                    for property in [Property::Position, Property::Orientation] {
+                        if let Some(now) = tree.peek(id, property) {
+                            w.prop(class, property, now, edits);
+                        }
+                    }
+                }
             }
         }
         let attributes = tree.attributes(id).ok()?;
@@ -1949,6 +2224,7 @@ impl Joined {
                 Kind::Delete(host) => {
                     if let Some(id) = self.ids.remove(host) {
                         self.back.remove(&id);
+                        self.motion_at.remove(&id);
                         let _ = tree.destroy(id);
                     }
                     continue;
@@ -1962,7 +2238,13 @@ impl Joined {
             // While we move our character, its parts are where we say.
             let ours = self.owning
                 && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
-            if ours {
+            // A newer move already came by datagram: this one is out of date.
+            let moves = op.moves();
+            let stale = moves && self.motion_at.get(&id).is_some_and(|at| *at > self.stream_step);
+            if moves && !stale {
+                self.motion_at.insert(id, self.stream_step);
+            }
+            if ours || stale {
                 Self::fields(tree, id, op, true, &mut links);
             } else {
                 let at = op.moves().then(|| {
@@ -1973,13 +2255,7 @@ impl Joined {
                 if let Some((from, turn)) = at {
                     let to = op.vec3(Property::Position).unwrap_or(from);
                     let to_turn = op.vec3(Property::Orientation).unwrap_or(turn);
-                    if (to - from).length() < GLIDE_JUMP {
-                        self.glide.insert(id, (to, to_turn));
-                    } else {
-                        let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to));
-                        let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to_turn));
-                        self.glide.remove(&id);
-                    }
+                    self.glide_to(tree, id, from, to, to_turn);
                 }
             }
             if let Some(parent) = parent {
@@ -2061,6 +2337,93 @@ impl Joined {
                 let _ = tree.add_tag(id, tag);
             }
         }
+    }
+
+    /// Starts `id` gliding from `from` to where the host put it, or puts
+    /// it straight there when that's far.
+    fn glide_to(&mut self, tree: &mut InstanceTree, id: InstanceId, from: Vec3, to: Vec3, to_turn: Vec3) {
+        if (to - from).length() < GLIDE_JUMP {
+            self.glide.insert(id, (to, to_turn));
+        } else {
+            let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to));
+            let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to_turn));
+            self.glide.remove(&id);
+        }
+    }
+
+    /// The moves in an `mo` datagram: each newer than the last one taken
+    /// in for its instance glides it there.
+    fn take_moves(&mut self, tree: &mut InstanceTree, message: &Json) {
+        let Some(step) = message.get("s").and_then(Json::as_u64) else { return };
+        let Some(moves) = message.get("m").and_then(Json::as_array) else { return };
+        for entry in moves {
+            let Some(entry) = entry.as_array().filter(|e| e.len() == 7) else { continue };
+            let Some(id) = entry[0].as_u64().and_then(|b| self.local(b)) else { continue };
+            let mut v = [0f32; 6];
+            if !entry[1..].iter().zip(&mut v).all(|(json, v)| {
+                *v = json.as_f64().unwrap_or(f64::NAN) as f32;
+                v.is_finite()
+            }) {
+                continue;
+            }
+            if self.motion_at.get(&id).is_some_and(|at| *at >= step) {
+                continue;
+            }
+            let ours = self.owning
+                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+            if ours {
+                continue;
+            }
+            let (Some(from), Some(_)) =
+                (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
+            else {
+                continue;
+            };
+            self.motion_at.insert(id, step);
+            self.glide_to(tree, id, from, Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+        }
+    }
+
+    /// Sends `message` on the datagram lane; `false` when it has to go
+    /// over the connection instead.
+    fn send_fast(&mut self, message: &Json, now: Instant) -> bool {
+        let (Some(udp), Some(lane)) = (&self.udp, self.conn.lane.as_mut()) else { return false };
+        if !lane.up(now) {
+            return false;
+        }
+        let Ok(body) = serde_json::to_vec(message) else { return false };
+        let Some(datagram) = lane.seal(&body, now) else { return false };
+        // A datagram the system has no room for is lost, as any may be.
+        let _ = udp.send(&datagram);
+        true
+    }
+
+    /// What came on the datagram lane since last time.
+    fn receive_fast(&mut self, now: Instant) -> Vec<Json> {
+        let mut messages = Vec::new();
+        let (Some(udp), Some(lane)) = (&self.udp, self.conn.lane.as_mut()) else { return messages };
+        let mut buf = [0u8; 2048];
+        for _ in 0..MOST_DATAGRAMS_IN {
+            match udp.recv(&mut buf) {
+                Ok(n) => {
+                    if let Some((body, _)) = lane.open(&buf[..n], now)
+                        && let Ok(message) = serde_json::from_slice::<Json>(&body)
+                    {
+                        messages.push(message);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // Such as word that a datagram found nobody listening.
+                Err(_) => {}
+            }
+        }
+        // Say hello now and then, so the host knows the lane works.
+        if lane.due_hello(now)
+            && let Some(datagram) = lane.seal(br#"{"t":"hi"}"#, now)
+        {
+            let _ = udp.send(&datagram);
+        }
+        messages
     }
 
     /// Moves parts on toward where the host last put them.
@@ -2280,6 +2643,13 @@ impl PlaySession {
         let listener = TcpListener::bind(("0.0.0.0", port))
             .map_err(|e| format!("could not host on port {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        // The datagram lane, on the same port number. Without it everything
+        // goes over the connections, as it did before there was one.
+        let udp = listener
+            .local_addr()
+            .and_then(|a| UdpSocket::bind(("0.0.0.0", a.port())))
+            .and_then(|u| u.set_nonblocking(true).map(|()| u))
+            .ok();
         let mut session = Self::start_inner(tree, play_here, saved_data, NetRole::Server)?;
         let streaming = {
             let t = session.runtime.tree().borrow();
@@ -2309,6 +2679,7 @@ impl PlaySession {
         };
         session.link = Link::Host(Box::new(Hosting {
             listener,
+            udp,
             peers: Vec::new(),
             streaming,
             replicator: None,
@@ -2338,6 +2709,12 @@ impl PlaySession {
         let stream = TcpStream::connect_timeout(&target, Duration::from_secs(5))
             .map_err(|e| format!("could not reach the host: {e}"))?;
         let reached = began.elapsed().as_secs_f64();
+        // The datagram lane, aimed at the same address and port.
+        let any: SocketAddr = if target.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+        let udp = UdpSocket::bind(any)
+            .and_then(|u| u.connect(target).map(|()| u))
+            .and_then(|u| u.set_nonblocking(true).map(|()| u))
+            .ok();
         let mut conn = Conn::new(stream, Side::Joining).map_err(|e| e.to_string())?;
         conn.typed = true;
         let join = crate::session::take_next_join_data();
@@ -2378,6 +2755,11 @@ impl PlaySession {
             ended: false,
             turned_away: false,
             silence: SILENCE_LIMIT,
+            udp,
+            motion_at: HashMap::new(),
+            stream_step: 0,
+            moves: 0,
+            warps: 0,
         }));
         session.info("🔗 Joining the game (its address stays hidden here)".to_owned());
         session.info(format!("⏱ Join: reached the host after {reached:.2} s"));
@@ -2388,6 +2770,23 @@ impl PlaySession {
             std::env::consts::OS,
         ));
         Ok(session)
+    }
+
+    /// Whether the datagram lane works (see [`crate::lane`]): for a joined
+    /// computer, to the host; for a host, to every joined computer. While
+    /// it doesn't, moves and unreliable events go over the connection.
+    pub fn fast_lane(&self) -> bool {
+        let now = Instant::now();
+        match &self.link {
+            Link::Client(joined) => {
+                joined.udp.is_some() && joined.conn.lane.as_ref().is_some_and(|l| l.up(now))
+            }
+            Link::Host(host) => {
+                let mut players = host.peers.iter().filter(|p| p.player.is_some()).peekable();
+                players.peek().is_some() && players.all(|p| p.lane_ready(host.udp.as_ref(), now))
+            }
+            Link::Alone => false,
+        }
     }
 
     /// Tells the host how this computer's player looks, when joined.
@@ -2418,6 +2817,7 @@ impl PlaySession {
         let alive = |id: &InstanceId| tree.is_destroyed(*id) == Ok(false);
         joined.started.retain(alive);
         joined.glide.retain(|id, _| alive(id));
+        joined.motion_at.retain(|id, _| alive(id));
     }
 
     /// Whether this joined game lost its connection in a way worth trying
@@ -2695,6 +3095,43 @@ impl PlaySession {
                 host.peers.push(Peer::new(conn, Some(from), now));
             }
         }
+        // What came on the datagram lane: each datagram names its
+        // connection, and only opens with that connection's keys.
+        if let Some(udp) = &host.udp {
+            let mut buf = [0u8; 2048];
+            for _ in 0..MOST_DATAGRAMS_IN {
+                let (n, from) = match udp.recv_from(&mut buf) {
+                    Ok(got) => got,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    // Such as word that a datagram found nobody listening.
+                    Err(_) => continue,
+                };
+                // With a tunnel only, datagrams come through it too.
+                if host.who.is_some() && !host.network_joins && !from.ip().is_loopback() {
+                    continue;
+                }
+                let Some(id) = lane::id_of(&buf[..n]) else { continue };
+                let Some(peer) =
+                    host.peers.iter_mut().find(|p| p.conn.lane.as_ref().is_some_and(|l| l.id() == id))
+                else {
+                    continue;
+                };
+                let Some((body, newest)) = peer.conn.lane.as_mut().and_then(|l| l.open(&buf[..n], now))
+                else {
+                    continue;
+                };
+                // Their newest datagram says where to answer (a phone that
+                // moved to another network keeps its lane).
+                if newest {
+                    peer.fast_from = Some(from);
+                }
+                if peer.fast_in.len() < MOST_DATAGRAMS_IN
+                    && let Ok(message) = serde_json::from_slice::<Json>(&body)
+                {
+                    peer.fast_in.push(message);
+                }
+            }
+        }
         let mut quiet = Vec::new();
         for peer in &mut host.peers {
             if peer.player.is_none() && now.saturating_duration_since(peer.since) > HELLO_TIMEOUT {
@@ -2718,8 +3155,16 @@ impl PlaySession {
             message.get(key).and_then(Json::as_u64).map(InstanceId::from_bits).filter(|id| live(*id))
         };
         for peer in &mut host.peers {
-            for message in peer.conn.receive() {
+            let mut arrived: Vec<(Json, bool)> =
+                peer.conn.receive().into_iter().map(|m| (m, false)).collect();
+            arrived.extend(std::mem::take(&mut peer.fast_in).into_iter().map(|m| (m, true)));
+            for (message, by_datagram) in arrived {
                 let kind = message.get("t").and_then(Json::as_str).unwrap_or("");
+                // Only moves and unreliable events come by datagram (and
+                // hellos, which only say the lane works).
+                if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire")) {
+                    continue;
+                }
                 let action = matches!(kind, "fire" | "invoke" | "click" | "prompt" | "tool" | "activate");
                 if !peer.messages.spend(1.0, now) || (action && !peer.actions.spend(1.0, now)) {
                     // Too much at once: the rest is dropped, and the host told
@@ -2814,14 +3259,39 @@ impl PlaySession {
                         self.set_look(player, look);
                     }
                     "move" => {
+                        // Moves are numbered; one older than a move already
+                        // taken (a datagram that came late) is out of date.
+                        let warp = message.get("warp").and_then(Json::as_bool) == Some(true);
+                        let warps = message.get("w").and_then(Json::as_u64).unwrap_or(peer.warps);
+                        if !warp && warps > peer.warps {
+                            continue;
+                        }
+                        if let Some(n) = message.get("n").and_then(Json::as_u64) {
+                            if n <= peer.last_move {
+                                continue;
+                            }
+                            peer.last_move = n;
+                        }
+                        if warp {
+                            peer.warps = peer.warps.max(warps);
+                        }
                         if let Some(back) = self.remote_move(index, &message, now) {
                             host.teleports.push(back);
                         }
                     }
                     "fire" => {
                         if let Some(remote) = id_in(&message, "r") {
+                            let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
+                            if by_datagram && !unreliable {
+                                continue;
+                            }
                             let stream = host.streaming.then_some(&peer.stream);
                             let args = guest_args(&tree.borrow(), &message, stream);
+                            if unreliable
+                                && playlibre_script::wire_size(&args) > playlibre_script::UNRELIABLE_LIMIT
+                            {
+                                continue;
+                            }
                             let errors = self.runtime.deliver_server_event(remote, player, &args);
                             self.collect(errors);
                         }
@@ -2960,11 +3430,13 @@ impl PlaySession {
         if let Some(me) = self.avatars.iter().find(|a| !a.remote).map(|a| a.player) {
             said.extend(out.into_iter().map(|d| (me, d)));
         }
+        let now = Instant::now();
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
-            if peer.conn.due_keep_alive(Instant::now()) {
+            if peer.conn.due_keep_alive(now) {
                 peer.send(json!({ "t": "ka" }));
             }
+            peer.hello_fast(host.udp.as_ref(), now);
             for (from, d) in &said {
                 if *from != player
                     && !peer.fresh
@@ -3027,13 +3499,28 @@ impl PlaySession {
                 Err(TryRecvError::Disconnected) => host.priming = None,
             }
         }
-        let delta = host.replicator.as_mut().map(|r| r.delta(&tree.borrow())).unwrap_or_default();
+        if let Some(replicator) = &mut host.replicator {
+            replicator.split_motion = true;
+        }
+        let mut changes = host.replicator.as_mut().map(|r| {
+            let ops = r.delta(&tree.borrow());
+            StepChanges::new(r, ops)
+        });
         // Everyone joining this step shares one copy of the world.
         let joining = host.peers.iter().filter(|p| p.fresh && p.player.is_some()).count();
         let mut worlds =
             if joining > 0 { worlds_for(tree.borrow().clone(), joining, primed.take()) } else { Vec::new() };
-        // Written out and compressed once, then sent to every player as is.
-        let delta = (!delta.is_empty()).then(|| encode_line(rep_line(&delta, "")));
+        // Unreliable events go on the datagram lane where it works.
+        let unreliable: Vec<bool> = {
+            let t = tree.borrow();
+            messages
+                .iter()
+                .map(|m| match m {
+                    NetMessage::ClientEvent { remote, .. } => playlibre_script::is_unreliable(&t, *remote),
+                    _ => false,
+                })
+                .collect()
+        };
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             for (who, seq, pos, yaw) in &teleports {
@@ -3061,15 +3548,21 @@ impl PlaySession {
                 }
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
-            } else if let Some(delta) = &delta {
-                peer.send_encoded(delta.clone());
+            } else if let Some(changes) = &mut changes {
+                changes.send(peer, host.udp.as_ref(), now);
             }
-            for message in &messages {
+            for (message, unreliable) in messages.iter().zip(&unreliable) {
                 match message {
                     NetMessage::ClientEvent { remote, player: to, args }
                         if to.is_none_or(|p| p == player) =>
                     {
-                        peer.send(json!({ "t": "event", "r": bits(*remote), "a": args }));
+                        let event = json!({ "t": "event", "r": bits(*remote), "a": args });
+                        let fast = *unreliable
+                            && serde_json::to_vec(&event)
+                                .is_ok_and(|body| peer.send_fast(host.udp.as_ref(), &body, now));
+                        if !fast {
+                            peer.send(event);
+                        }
                     }
                     NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
                         peer.send(json!({ "t": "result", "call": call, "ok": ok, "a": values }));
@@ -3173,15 +3666,23 @@ impl PlaySession {
                 }
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
-            } else if !ops.is_empty() {
-                peer.send_encoded(encode_line(rep_line(&ops, "")));
+                // Moves seen while sending the world are in it already.
+                peer.stream.take_motion();
+            } else {
+                StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now);
             }
             for message in &messages {
                 match message {
                     NetMessage::ClientEvent { remote, player: to, args }
                         if to.is_none_or(|p| p == player) =>
                     {
-                        peer.send(json!({ "t": "event", "r": bits(*remote), "a": args }));
+                        let event = json!({ "t": "event", "r": bits(*remote), "a": args });
+                        let fast = playlibre_script::is_unreliable(&t, *remote)
+                            && serde_json::to_vec(&event)
+                                .is_ok_and(|body| peer.send_fast(host.udp.as_ref(), &body, now));
+                        if !fast {
+                            peer.send(event);
+                        }
                     }
                     NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
                         peer.send(json!({ "t": "result", "call": call, "ok": ok, "a": values }));
@@ -3233,6 +3734,12 @@ impl PlaySession {
                 if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
             match kind {
                 "ka" => joined.conn.keeps_alive = true,
+                // The host's step the next `rep` line was written at.
+                "at" => {
+                    if let Some(step) = message.get("s").and_then(Json::as_u64) {
+                        joined.stream_step = step;
+                    }
+                }
                 "ended" => {
                     self.warn("The host ended the game".to_owned());
                     joined.reported = true;
@@ -3513,6 +4020,26 @@ impl PlaySession {
         t.slowest_apply = t.slowest_apply.max(slowest_apply);
         t.most_waiting = t.most_waiting.max(waiting);
 
+        // What came on the datagram lane: moves of the host's parts, and
+        // unreliable events.
+        for message in joined.receive_fast(Instant::now()) {
+            match message.get("t").and_then(Json::as_str).unwrap_or("") {
+                "mo" => joined.take_moves(&mut tree.borrow_mut(), &message),
+                "event" => {
+                    let remote = message.get("r").and_then(|r| joined.local_of(r));
+                    if let Some(remote) =
+                        remote.filter(|r| playlibre_script::is_unreliable(&tree.borrow(), *r))
+                    {
+                        let mut args = message.get("a").cloned().unwrap_or(Json::Array(Vec::new()));
+                        joined.to_local(&mut args);
+                        let errors = self.runtime.deliver_client_event(remote, &args);
+                        self.collect(errors);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let input = CharacterInput { face: None, ..input };
         if joined.sent_input != Some(input) {
             joined.sent_input = Some(input);
@@ -3523,7 +4050,11 @@ impl PlaySession {
                 NetMessage::ServerEvent { remote, mut args } => {
                     let Some(r) = joined.back.get(&remote).copied() else { continue };
                     joined.to_host(&mut args);
-                    joined.conn.send(&json!({ "t": "fire", "r": r, "a": args }));
+                    let fire = json!({ "t": "fire", "r": r, "a": args });
+                    let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
+                    if !(unreliable && joined.send_fast(&fire, Instant::now())) {
+                        joined.conn.send(&fire);
+                    }
                 }
                 NetMessage::Invoke { call, remote, mut args } => {
                     let Some(r) = joined.back.get(&remote).copied() else {
@@ -3734,15 +4265,25 @@ impl PlaySession {
         };
         let yaw = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
         let v = self.physics.velocity(c.root);
-        joined.conn.send(&json!({
+        joined.moves += 1;
+        joined.warps += u64::from(warped);
+        let message = json!({
             "t": "move",
             "m": model,
             "seq": joined.teleports,
+            "n": joined.moves,
+            "w": joined.warps,
             "pos": [pos.x, pos.y, pos.z],
             "yaw": yaw,
             "vel": [v.x, v.y, v.z],
             "warp": warped,
-        }));
+        });
+        // Each move is out of date by the next frame, so it goes as a
+        // datagram: a lost one isn't sent again, and holds nothing up. A
+        // warp (a script moving us) has to arrive, so it goes the sure way.
+        if warped || !joined.send_fast(&message, Instant::now()) {
+            joined.conn.send(&message);
+        }
     }
 
     /// Keeps our player, character and tools in step with what the host sent.
@@ -3912,6 +4453,83 @@ mod tests {
         tree.set_parent(part, Some(ws)).unwrap();
         let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
         assert_eq!(ops, vec![json!({ "u": part.to_bits(), "p": ws.to_bits() })]);
+    }
+
+    #[test]
+    fn moves_go_apart_and_a_part_that_stops_is_settled_with_the_operations() {
+        let mut tree = busy_tree();
+        let mut replicator = Replicator { split_motion: true, ..Replicator::default() };
+        replicator.delta(&tree);
+        replicator.take_motion();
+        let ws = tree.workspace();
+        let model = tree.children(ws).unwrap()[0];
+        let part = tree.children(model).unwrap()[2];
+        let to = Vec3::new(4.0, 5.0, 6.0);
+        tree.set(part, Property::Position, PropertyValue::Vec3(to)).unwrap();
+        tree.set(part, Property::Transparency, PropertyValue::Number(1.0)).unwrap();
+        // The move goes apart; what else changed goes as usual.
+        let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
+        assert_eq!(ops, vec![json!({ "u": part.to_bits(), "v": { "transparency": 1.0 } })]);
+        let (motion, settled) = replicator.take_motion();
+        assert!(settled.is_empty());
+        assert_eq!(motion.len(), 1);
+        assert_eq!((motion[0].id, motion[0].position), (part, to));
+        // Once it has kept still for a few steps, where it stopped goes with
+        // the operations too, once, in case its last datagram was lost.
+        let mut settles = Vec::new();
+        for _ in 0..SETTLE_STEPS + 3 {
+            assert!(replicator.delta(&tree).is_empty());
+            let (motion, settled) = replicator.take_motion();
+            assert!(motion.is_empty());
+            settles.extend(settled.iter().map(Op::json));
+        }
+        assert_eq!(settles.len(), 1, "{settles:?}");
+        assert_eq!(settles[0]["u"], json!(part.to_bits()));
+        let read = rep::from_json(json!([settles[0].clone()]));
+        assert_eq!(read[0].vec3(Property::Position), Some(to), "{settles:?}");
+        // Without the lane, a move is an ordinary operation, as before.
+        let mut plain = Replicator::default();
+        plain.delta(&tree);
+        tree.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(1.0, 1.0, 1.0))).unwrap();
+        let ops: Vec<Json> = plain.delta(&tree).iter().map(Op::json).collect();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0]["v"].get("position").is_some(), "{ops:?}");
+        assert!(plain.take_motion().0.is_empty());
+    }
+
+    #[test]
+    fn a_steps_moves_fill_datagrams_that_each_fit() {
+        let motion: Vec<Motion> = (0..200u32)
+            .map(|i| Motion {
+                id: InstanceId::from_bits(1_000_000 + u64::from(i)),
+                class: ClassKind::Part,
+                position: Vec3::new(i as f32 * 0.37, -12.125, 1e6),
+                orientation: Vec3::new(0.0, 90.5, -179.99),
+            })
+            .chain([Motion {
+                id: InstanceId::from_bits(7),
+                class: ClassKind::Part,
+                position: Vec3::new(f32::NAN, 0.0, 0.0),
+                orientation: Vec3::ZERO,
+            }])
+            .collect();
+        let datagrams = motion_datagrams(42, &motion);
+        assert!(datagrams.len() > 1);
+        let mut seen = 0;
+        for d in &datagrams {
+            assert!(d.len() <= lane::ROOM, "{}", d.len());
+            let message: Json = serde_json::from_slice(d).unwrap();
+            assert_eq!(message["t"], "mo");
+            assert_eq!(message["s"], 42);
+            for entry in message["m"].as_array().unwrap() {
+                assert_eq!(entry[0].as_u64().unwrap(), 1_000_000 + seen);
+                assert_eq!(entry[1].as_f64().unwrap() as f32, seen as f32 * 0.37);
+                assert_eq!(entry[6].as_f64().unwrap() as f32, -179.99);
+                seen += 1;
+            }
+        }
+        // All but the one that isn't a number anywhere.
+        assert_eq!(seen, 200);
     }
 
     /// A host's end of a connection on this machine, taking messages up to

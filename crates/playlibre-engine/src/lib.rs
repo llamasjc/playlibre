@@ -14,6 +14,7 @@ pub mod collision_shapes;
 pub mod devices;
 pub mod effects;
 pub mod hinge;
+mod lane;
 pub mod mesh_files;
 pub mod movers;
 pub mod net;

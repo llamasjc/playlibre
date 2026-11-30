@@ -57,7 +57,10 @@ pub type BusRequests = (Vec<playlibre_bus::Message>, Vec<(u64, playlibre_bus::Op
 /// Whether the 3D view should be drawn: a script can turn it off
 /// (`RunService:Set3dRenderingEnabled(false)`, as loading screens do).
 pub static RENDERING_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub use net::{NetMessage, NetRole, decode as decode_net_value, encode as encode_net_value, map_instances};
+pub use net::{
+    NetMessage, NetRole, UNRELIABLE_LIMIT, UNRELIABLE_REMOTE_EVENT, decode as decode_net_value,
+    encode as encode_net_value, is_unreliable, map_instances, wire_size,
+};
 pub use world::{
     BadgeInfo, GameIdentity, JoinData, PassInfo, ProductInfo, ReceiptInfo, Teleport, VelocityRequest,
 };

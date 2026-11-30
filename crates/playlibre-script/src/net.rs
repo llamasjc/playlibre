@@ -31,6 +31,44 @@ pub enum NetRole {
     Client,
 }
 
+/// The class scripts see for a `RemoteEvent` made as an unreliable one.
+pub const UNRELIABLE_REMOTE_EVENT: &str = "UnreliableRemoteEvent";
+
+/// The most bytes an unreliable event's arguments may take on the wire, as
+/// the public API docs give it. Bigger ones are dropped, with a warning.
+pub const UNRELIABLE_LIMIT: usize = 1000;
+
+/// Whether `remote` is an `UnreliableRemoteEvent`: its events may be lost
+/// or arrive out of order, so they go on the datagram lane.
+pub fn is_unreliable(tree: &playlibre_instance::InstanceTree, remote: InstanceId) -> bool {
+    tree.extras(remote).ok().and_then(|e| e.get(crate::names::STAND_IN)).is_some_and(
+        |name| matches!(name, playlibre_instance::PropertyValue::String(n) if n == UNRELIABLE_REMOTE_EVENT),
+    )
+}
+
+/// How many bytes `args` take on the wire.
+pub fn wire_size(args: &Json) -> usize {
+    serde_json::to_vec(args).map_or(usize::MAX, |b| b.len())
+}
+
+/// Whether an event fired on `remote` with `args` is dropped for being
+/// over [`UNRELIABLE_LIMIT`]; says so in the Output when it is.
+pub(crate) fn dropped_for_size(lua: &Lua, remote: InstanceId, args: &MultiValue) -> mlua::Result<bool> {
+    if !is_unreliable(&host(lua).tree.borrow(), remote) {
+        return Ok(false);
+    }
+    let size = wire_size(&encode_args(args)?);
+    if size <= UNRELIABLE_LIMIT {
+        return Ok(false);
+    }
+    let text = format!(
+        "Unreliable event dropped: its payload is {size} bytes, {} over the {UNRELIABLE_LIMIT}-byte limit",
+        size - UNRELIABLE_LIMIT
+    );
+    host(lua).output.borrow_mut().push(crate::OutputLine { level: crate::OutputLevel::Warn, text });
+    Ok(true)
+}
+
 /// Something a script sent to the other side.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetMessage {
