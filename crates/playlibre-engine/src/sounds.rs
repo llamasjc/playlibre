@@ -10,15 +10,18 @@
 //! `win`, `lose`). All but `wood/move` and `wood/capture` are made here,
 //! as sound waves; older names some games used are kept (see [`renamed`]).
 //!
-//! A sound inside a part sounds quieter the further the camera is from it:
-//! full volume within 10 studs, then falling off until it can't be heard at
-//! [`HEARING_DISTANCE`]. Sounds anywhere else play at their own volume.
+//! A sound inside a part or an attachment comes from that spot: it sounds
+//! quieter the further the camera is from it, as its `RollOffMode`,
+//! `RollOffMinDistance` and `RollOffMaxDistance` say (see [`roll_off`]),
+//! and louder in the ear on its side. Sounds anywhere else play at their
+//! own volume, the same in both ears.
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use bevy::audio::{
-    AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackMode, PlaybackSettings, Volume,
+    AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackMode, PlaybackSettings, SpatialAudioSink,
+    SpatialListener, SpatialScale, Volume,
 };
 use bevy::prelude::*;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
@@ -99,11 +102,13 @@ pub fn renamed(name: &str) -> Option<String> {
 /// Samples per second of the built-in sounds.
 const RATE: u32 = 22_050;
 
-/// Within this many studs a sound in a part plays at its full volume.
+/// Within this many studs a sound in a part plays at its full volume,
+/// unless it says otherwise (`RollOffMinDistance`).
 const NEAR: f32 = 10.0;
 
-/// Past this many studs a sound in a part can't be heard.
-pub const HEARING_DISTANCE: f32 = 200.0;
+/// Past this many studs a sound in a part can't be heard, unless it says
+/// otherwise (`RollOffMaxDistance`).
+pub const HEARING_DISTANCE: f32 = 10_000.0;
 
 /// Built-in sounds that are recordings rather than made here.
 const FILES: &[(&str, &[u8])] = &[
@@ -124,35 +129,36 @@ pub fn bytes_for(name: &str) -> Option<Vec<u8>> {
     crate::pictures::bytes_for_kind(name, &["ogg", "wav", "mp3"])
 }
 
-/// How loud a sound in a part is, from 0 to 1, `distance` studs away.
+/// How loud a sound in a part is, from 0 to 1, `distance` studs away,
+/// when it doesn't say how it falls off: as the public API docs' defaults
+/// (inverse, full within 10 studs, silent past 10,000).
 pub fn falloff(distance: f32) -> f32 {
-    if distance <= NEAR {
-        1.0
-    } else if distance >= HEARING_DISTANCE {
-        0.0
-    } else {
-        // Inverse distance, eased to nothing at the edge of hearing.
-        let edge = 1.0 - (distance - NEAR) / (HEARING_DISTANCE - NEAR);
-        (NEAR / distance) * edge.sqrt()
-    }
+    roll_off(distance, NEAR, HEARING_DISTANCE, playlibre_script::names::sound::ROLL_OFF_INVERSE, 1.0)
 }
 
 /// How loud a sound is `distance` studs away when it says how it falls
-/// off: full within `near`, silent past `far`, and in between going down
-/// as one over the distance, in a straight line, as that line squared, or
-/// as one over the distance tapering to nothing at `far`.
-pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32) -> f32 {
+/// off: full within `near`, silent past `far`, and in between:
+///
+/// - Inverse: `near / distance`; with a `scale` (SoundService's
+///   `RolloffScale`) other than 1, `near / (near + scale * (distance - near))`,
+///   so 2 falls off twice as fast and 0 not at all.
+/// - Linear: a straight line from full at `near` to nothing at `far`.
+/// - LinearSquare: that line squared.
+/// - InverseTapered: whichever of Inverse and LinearSquare is quieter, so it
+///   falls off as one over the distance close by and tapers to nothing at `far`.
+pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32, scale: f32) -> f32 {
     use playlibre_script::names::sound as names;
-    let near = near.max(0.01);
+    let near = near.max(0.0);
     let far = far.max(near);
+    if !distance.is_finite() || distance >= far {
+        return 0.0;
+    }
     if distance <= near {
         return 1.0;
     }
-    if distance >= far {
-        return 0.0;
-    }
-    let inverse = near / distance;
-    let line = 1.0 - (distance - near) / (far - near);
+    let inverse =
+        if near <= 0.0 { 0.0 } else { (near / (near + scale.max(0.0) * (distance - near))).min(1.0) };
+    let line = (far - distance) / (far - near);
     match mode {
         names::ROLL_OFF_LINEAR => line,
         names::ROLL_OFF_LINEAR_SQUARE => line * line,
@@ -161,23 +167,46 @@ pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32) -> f32 {
     }
 }
 
-/// How loud the sound `id` (in a part) is `distance` studs away: as it
-/// says, if it says how it falls off, else playlibre's own falloff.
-fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32) -> f32 {
+/// How loud the sound `id` (in a part or attachment) is `distance` studs
+/// away, as its roll-off properties say (the docs' defaults where unset).
+fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32, scale: f32) -> f32 {
     use playlibre_script::names::sound as names;
     let number = |key: &str| match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n as f32),
+        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
         _ => None,
     };
-    let (near, far, mode) = (
-        number(names::ROLL_OFF_MIN_DISTANCE),
-        number(names::ROLL_OFF_MAX_DISTANCE),
-        number(names::ROLL_OFF_MODE),
-    );
-    if near.is_none() && far.is_none() && mode.is_none() {
-        return falloff(distance);
+    roll_off(
+        distance,
+        number(names::ROLL_OFF_MIN_DISTANCE).unwrap_or(NEAR),
+        number(names::ROLL_OFF_MAX_DISTANCE).unwrap_or(HEARING_DISTANCE),
+        number(names::ROLL_OFF_MODE).map_or(names::ROLL_OFF_INVERSE, |m| m as u32),
+        scale,
+    )
+}
+
+/// SoundService's `RolloffScale` from the game file (its things are kept
+/// in ReplicatedStorage), or 1.
+fn rolloff_scale(tree: &InstanceTree) -> f32 {
+    tree.service(ClassKind::ReplicatedStorage)
+        .and_then(|rs| match tree.get_extra(rs, ROLLOFF_SCALE) {
+            Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
+            _ => None,
+        })
+        .unwrap_or(1.0)
+}
+
+/// SoundService's property for how fast inverse roll-off falls.
+const ROLLOFF_SCALE: &str = "RolloffScale";
+
+/// Where a sound comes from, if it comes from somewhere: the part it's in,
+/// or the attachment it's in.
+fn sound_position(tree: &InstanceTree, id: InstanceId) -> Option<playlibre_instance::Vec3> {
+    let parent = tree.parent(id).ok().flatten()?;
+    match tree.class(parent).ok()? {
+        ClassKind::Attachment => crate::movers::attachment_world(tree, parent).map(|(at, _)| at),
+        c if c.is_physical() => tree.get_vec3(parent, Property::Position),
+        _ => None,
     }
-    roll_off(distance, near.unwrap_or(NEAR), far.unwrap_or(10_000.0), mode.map_or(0, |m| m as u32))
 }
 
 /// A small, repeatable noise source.
@@ -475,6 +504,7 @@ pub struct SoundPlugin;
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Playing>()
+            .add_systems(Startup, add_ears)
             .add_systems(Update, (follow_lifecycle, play_sounds.after(crate::view::EngineSet::Sync)).chain());
     }
 }
@@ -507,6 +537,42 @@ struct Voice {
     entity: Entity,
     name: String,
     looped: bool,
+    /// Comes from somewhere, so plays louder in the ear on its side.
+    placed: bool,
+}
+
+/// How far apart the ears are. Placed sounds are put in the direction they
+/// come from, half this far from the middle of the head, so both ears are
+/// within one unit of them and the audio library's own fall-off (which only
+/// starts past one unit) never adds to [`roll_off`].
+const EAR_GAP: f32 = 1.0;
+
+/// A sound straight ahead is played at 3/4 volume in each ear (and one to
+/// the side at full volume in the near ear, half in the far one); this
+/// brings straight ahead back to the sound's own volume.
+const PLACED_GAIN: f32 = 4.0 / 3.0;
+
+/// The ears placed sounds are heard with: still at the middle of the
+/// world, facing ahead; each sound is put around them as it is around the
+/// camera (see [`EAR_GAP`]).
+#[derive(Component)]
+struct Ears;
+
+fn add_ears(mut commands: Commands) {
+    commands.spawn((Ears, SpatialListener::new(EAR_GAP), Transform::IDENTITY));
+}
+
+/// Where a sound at `at` (in the renderer's space) is put around [`Ears`]:
+/// its direction from the camera, as the camera faces, half the ear gap
+/// out. Within a stud of the camera it's put closer in, so it moves
+/// smoothly to the middle rather than jumping from ear to ear.
+fn around_ears(camera: Option<&GlobalTransform>, at: Vec3) -> Vec3 {
+    let Some(camera) = camera else { return Vec3::ZERO };
+    let local = camera.affine().inverse().transform_point3(at);
+    if !local.is_finite() {
+        return Vec3::ZERO;
+    }
+    local / local.length().max(1.0) * (EAR_GAP / 2.0)
 }
 
 #[derive(Resource, Default)]
@@ -525,23 +591,24 @@ pub struct SoundState {
     /// Volume after distance, 0 to 10.
     pub volume: f32,
     pub speed: f32,
+    /// Where it comes from (in the renderer's space), for a sound in a part
+    /// or attachment; `None` plays the same in both ears.
+    pub position: Option<Vec3>,
 }
 
 /// The sounds that can be heard: those in the workspace or under players.
 pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(InstanceId, SoundState)> {
     let mut roots = vec![tree.workspace()];
     roots.extend(tree.service(ClassKind::Players));
+    let scale = rolloff_scale(tree);
     let mut out = Vec::new();
     for root in roots {
         for id in tree.descendants_of_class(root, ClassKind::Sound) {
             let name = tree.get_string(id, Property::SoundId).unwrap_or_default();
             let mut volume = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32;
-            let parent = tree.parent(id).ok().flatten();
-            let at = parent
-                .filter(|p| tree.class(*p).is_ok_and(|c| c.is_physical()))
-                .and_then(|p| tree.get_vec3(p, Property::Position));
-            if let (Some(at), Some(listener)) = (at, listener) {
-                volume *= sound_falloff(tree, id, to_bevy(at).distance(listener));
+            let position = sound_position(tree, id).map(to_bevy);
+            if let (Some(at), Some(listener)) = (position, listener) {
+                volume *= sound_falloff(tree, id, at.distance(listener), scale);
             }
             out.push((
                 id,
@@ -552,6 +619,7 @@ pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(Insta
                     volume,
                     speed: tree.get_number(id, Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0)
                         as f32,
+                    position,
                 },
             ));
         }
@@ -563,7 +631,10 @@ fn play_sounds(
     mut engine: NonSendMut<EngineState>,
     mut playing: ResMut<Playing>,
     sources: Option<ResMut<Assets<AudioSource>>>,
-    mut sinks: Query<&mut AudioSink>,
+    mut sinks: Query<
+        (Option<&mut AudioSink>, Option<&mut SpatialAudioSink>, Option<&mut Transform>),
+        Without<Camera3d>,
+    >,
     camera: Query<&GlobalTransform, With<Camera3d>>,
     mut commands: Commands,
 ) {
@@ -580,8 +651,13 @@ fn play_sounds(
     // In the background: everything pauses, and carries on where it was after.
     if silent() {
         for voice in playing.voices.values() {
-            if let Ok(sink) = sinks.get_mut(voice.entity) {
-                sink.pause();
+            if let Ok((plain, placed, _)) = sinks.get_mut(voice.entity) {
+                if let Some(sink) = plain {
+                    sink.pause();
+                }
+                if let Some(sink) = placed {
+                    sink.pause();
+                }
             }
         }
         return;
@@ -596,7 +672,8 @@ fn play_sounds(
             commands.entity(voice.entity).despawn();
         }
     }
-    let listener = camera.iter().next().map(|t| t.translation());
+    let camera = camera.iter().next();
+    let listener = camera.map(|t| t.translation());
     let sounds = audible_sounds(&engine.tree.borrow(), listener);
 
     let live: std::collections::HashSet<InstanceId> = sounds.iter().map(|(id, _)| *id).collect();
@@ -610,17 +687,29 @@ fn play_sounds(
 
     let mut ended = Vec::new();
     for (id, sound) in sounds {
-        // A different file or looping now: start again from scratch.
+        let placed = sound.position.is_some();
+        // A different file or looping now, or moved into or out of a part:
+        // start again from scratch.
         if let Some(voice) = playing.voices.get(&id)
-            && (voice.name != sound.name || voice.looped != sound.looped)
+            && (voice.name != sound.name || voice.looped != sound.looped || voice.placed != placed)
         {
             commands.entity(voice.entity).despawn();
             playing.voices.remove(&id);
         }
+        let around = sound.position.map_or(Vec3::ZERO, |at| around_ears(camera, at));
+        let volume = if placed { sound.volume * PLACED_GAIN } else { sound.volume };
         match playing.voices.get(&id) {
             Some(voice) => {
-                let Ok(mut sink) = sinks.get_mut(voice.entity) else { continue };
-                sink.set_volume(Volume::Linear(sound.volume));
+                let Ok((plain, spatial, transform)) = sinks.get_mut(voice.entity) else { continue };
+                let sink: &mut dyn AudioSinkPlayback = match (plain, spatial) {
+                    (Some(sink), _) => sink.into_inner(),
+                    (None, Some(sink)) => sink.into_inner(),
+                    (None, None) => continue,
+                };
+                if let Some(mut transform) = transform {
+                    transform.set_if_neq(Transform::from_translation(around));
+                }
+                sink.set_volume(Volume::Linear(volume));
                 sink.set_speed(sound.speed);
                 if sink.empty() {
                     if sound.playing && !sound.looped {
@@ -649,12 +738,18 @@ fn play_sounds(
                 let Some(handle) = handle else { continue };
                 let settings = PlaybackSettings {
                     mode: if sound.looped { PlaybackMode::Loop } else { PlaybackMode::Once },
-                    volume: Volume::Linear(sound.volume),
+                    volume: Volume::Linear(volume),
                     speed: sound.speed,
+                    spatial: placed,
+                    spatial_scale: Some(SpatialScale::new(1.0)),
                     ..default()
                 };
-                let entity = commands.spawn((AudioPlayer(handle), settings)).id();
-                playing.voices.insert(id, Voice { entity, name: sound.name, looped: sound.looped });
+                let mut player = commands.spawn((AudioPlayer(handle), settings));
+                if placed {
+                    player.insert(Transform::from_translation(around));
+                }
+                let entity = player.id();
+                playing.voices.insert(id, Voice { entity, name: sound.name, looped: sound.looped, placed });
             }
             None => {}
         }
@@ -734,17 +829,76 @@ mod tests {
 
     #[test]
     fn far_sounds_are_quieter() {
+        // The docs' defaults: inverse, full within 10, silent past 10,000.
         assert_eq!(falloff(0.0), 1.0);
         assert_eq!(falloff(NEAR), 1.0);
-        assert!(falloff(40.0) < 0.3 && falloff(40.0) > 0.05);
-        assert!(falloff(150.0) < falloff(40.0));
+        assert!((falloff(40.0) - 0.25).abs() < 1e-6);
+        assert!((falloff(1000.0) - 0.01).abs() < 1e-6);
+        assert!(falloff(9_999.0) > 0.0);
         assert_eq!(falloff(HEARING_DISTANCE), 0.0);
+        assert_eq!(falloff(f32::NAN), 0.0);
+
         use playlibre_script::names::sound as names;
-        assert_eq!(roll_off(5.0, 10.0, 100.0, names::ROLL_OFF_INVERSE), 1.0);
-        assert!((roll_off(20.0, 10.0, 100.0, names::ROLL_OFF_INVERSE) - 0.5).abs() < 1e-6);
-        assert!((roll_off(55.0, 10.0, 100.0, names::ROLL_OFF_LINEAR) - 0.5).abs() < 1e-6);
-        assert!((roll_off(55.0, 10.0, 100.0, names::ROLL_OFF_LINEAR_SQUARE) - 0.25).abs() < 1e-6);
-        assert!(roll_off(95.0, 10.0, 100.0, names::ROLL_OFF_INVERSE_TAPERED) < 0.01);
-        assert_eq!(roll_off(100.0, 10.0, 100.0, names::ROLL_OFF_INVERSE), 0.0);
+        let (inverse, linear, square, tapered) = (
+            names::ROLL_OFF_INVERSE,
+            names::ROLL_OFF_LINEAR,
+            names::ROLL_OFF_LINEAR_SQUARE,
+            names::ROLL_OFF_INVERSE_TAPERED,
+        );
+        for mode in [inverse, linear, square, tapered] {
+            assert_eq!(roll_off(5.0, 10.0, 100.0, mode, 1.0), 1.0, "mode {mode}");
+            assert_eq!(roll_off(10.0, 10.0, 100.0, mode, 1.0), 1.0, "mode {mode}");
+            assert_eq!(roll_off(100.0, 10.0, 100.0, mode, 1.0), 0.0, "mode {mode}");
+            assert_eq!(roll_off(500.0, 10.0, 100.0, mode, 1.0), 0.0, "mode {mode}");
+            // Never louder further away.
+            let mut last = 1.0;
+            for d in 0..=110 {
+                let v = roll_off(d as f32, 10.0, 100.0, mode, 1.0);
+                assert!(v <= last && (0.0..=1.0).contains(&v), "mode {mode} at {d}: {v}");
+                last = v;
+            }
+        }
+        assert!((roll_off(20.0, 10.0, 100.0, inverse, 1.0) - 0.5).abs() < 1e-6);
+        assert!((roll_off(55.0, 10.0, 100.0, linear, 1.0) - 0.5).abs() < 1e-6);
+        assert!((roll_off(55.0, 10.0, 100.0, square, 1.0) - 0.25).abs() < 1e-6);
+        // Tapered: inverse close by, the squared line near the far end.
+        assert!((roll_off(20.0, 10.0, 100.0, tapered, 1.0) - 0.5).abs() < 1e-6);
+        assert!((roll_off(90.0, 10.0, 100.0, tapered, 1.0) - (1.0f32 / 9.0).powi(2)).abs() < 1e-6);
+        // RolloffScale: inverse falls twice as fast at 2, not at all at 0;
+        // the line modes don't care.
+        assert!((roll_off(20.0, 10.0, 100.0, inverse, 2.0) - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(roll_off(90.0, 10.0, 100.0, inverse, 0.0), 1.0);
+        assert!((roll_off(55.0, 10.0, 100.0, linear, 2.0) - 0.5).abs() < 1e-6);
+        // A zero near distance: nothing but right on top of it.
+        assert_eq!(roll_off(0.0, 0.0, 100.0, inverse, 1.0), 1.0);
+        assert_eq!(roll_off(1.0, 0.0, 100.0, inverse, 1.0), 0.0);
+        assert!((roll_off(50.0, 0.0, 100.0, linear, 1.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn placed_sounds_sit_on_their_side() {
+        // A camera at 0,0,10 looking down -z (the renderer's ahead).
+        let camera = GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 10.0));
+        let right = around_ears(Some(&camera), Vec3::new(50.0, 0.0, 10.0));
+        assert!((right - Vec3::new(EAR_GAP / 2.0, 0.0, 0.0)).length() < 1e-5, "{right}");
+        let ahead = around_ears(Some(&camera), Vec3::new(0.0, 0.0, -30.0));
+        assert!(ahead.x.abs() < 1e-5 && ahead.z < 0.0, "{ahead}");
+        // Turned to face +x, the same sound is straight ahead.
+        let turned = GlobalTransform::from(
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::new(1.0, 0.0, 10.0), Vec3::Y),
+        );
+        let now = around_ears(Some(&turned), Vec3::new(50.0, 0.0, 10.0));
+        assert!(now.x.abs() < 1e-5, "{now}");
+        // Close in, it moves toward the middle; no camera, the middle.
+        let close = around_ears(Some(&camera), Vec3::new(0.25, 0.0, 10.0));
+        assert!((close.x - 0.25 * EAR_GAP / 2.0).abs() < 1e-5, "{close}");
+        assert_eq!(around_ears(None, Vec3::new(5.0, 0.0, 0.0)), Vec3::ZERO);
+        // Both ears are always within one unit of it, so the audio library
+        // never makes it quieter on top of the roll-off.
+        for p in [right, ahead, now, close] {
+            for ear in [-EAR_GAP / 2.0, EAR_GAP / 2.0] {
+                assert!(p.distance(Vec3::new(ear, 0.0, 0.0)) <= 1.0 + 1e-5);
+            }
+        }
     }
 }
