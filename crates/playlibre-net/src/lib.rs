@@ -13,6 +13,11 @@
 //!
 //! - [`Pinger`] measures how far away hosts are, for server lists.
 //!
+//! The game also sends datagrams beside its connection, to the same port:
+//! things a lost packet shouldn't hold up, such as where parts are this
+//! step. A tunnel carries those as QUIC datagrams, which are just as
+//! unreliable and unordered, so they never wait behind the connection.
+//!
 //! Every connection is encrypted end to end, relayed or not.
 
 use std::fmt;
@@ -22,10 +27,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use data_encoding::BASE32_NOPAD;
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{Connection, SendDatagramError, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 
 /// The protocol name both sides agree on. Bump the number when the game's
@@ -43,6 +49,10 @@ pub const PING_ALPN: &[u8] = b"playlibre/ping/1";
 /// How long a host waits to reach a relay before handing out a code that
 /// only holds its direct addresses.
 const ONLINE_WAIT: Duration = Duration::from_secs(8);
+
+/// The longest datagram of the game's carried (it sends at most 1,100
+/// bytes); anything longer is not the game's.
+const MAX_GAME_DATAGRAM: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -296,10 +306,77 @@ where
     Ok(stop)
 }
 
+/// Carries the game's datagrams between `udp` and the connection's QUIC
+/// datagrams until the connection ends. `game` is where the game's side
+/// of them is: the host's game, or, joining, the first local address that
+/// sends one (the game, which then connects its datagrams to us).
+///
+/// A datagram too long for the path as QUIC sees it right now (a smaller
+/// path than usual) goes on a stream of its own instead of being lost
+/// every time; one that is merely lost on the way is lost, as the game
+/// expects.
+async fn carry_datagrams(udp: UdpSocket, connection: Connection, mut game: Option<SocketAddr>) {
+    let udp = Arc::new(udp);
+    let learn = game.is_none();
+    let mut buf = vec![0u8; MAX_GAME_DATAGRAM];
+    loop {
+        tokio::select! {
+            got = udp.recv_from(&mut buf) => {
+                // Errors here are word that one of ours found nobody
+                // listening; the socket goes on.
+                let Ok((n, from)) = got else { continue };
+                if !from.ip().is_loopback() || (!learn && Some(from) != game) {
+                    continue;
+                }
+                game = Some(from);
+                let datagram = Bytes::copy_from_slice(&buf[..n]);
+                match connection.send_datagram(datagram.clone()) {
+                    Ok(()) => {}
+                    Err(SendDatagramError::TooLarge) => {
+                        let connection = connection.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut send) = connection.open_uni().await {
+                                let _ = send.write_all(&datagram).await;
+                                let _ = send.finish();
+                            }
+                        });
+                    }
+                    Err(SendDatagramError::ConnectionLost(_)) => return,
+                    // The other side takes no datagrams (an older copy):
+                    // the game finds out by hearing nothing back.
+                    Err(_) => {}
+                }
+            }
+            got = connection.read_datagram() => {
+                let Ok(datagram) = got else { return };
+                if let Some(to) = game {
+                    let _ = udp.send_to(&datagram, to).await;
+                }
+            }
+            got = connection.accept_uni() => {
+                let Ok(mut recv) = got else { return };
+                let (udp, to) = (udp.clone(), game);
+                tokio::spawn(async move {
+                    if let (Ok(datagram), Some(to)) = (recv.read_to_end(MAX_GAME_DATAGRAM).await, to) {
+                        let _ = udp.send_to(&datagram, to).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Copies bytes both ways between a TCP connection and an iroh stream until
 /// both sides have finished, passing each end-of-stream along so the game on
-/// either side sees the other leave.
-async fn pipe(tcp: TcpStream, connection: Connection, opened: bool) {
+/// either side sees the other leave. The game's datagrams travel beside
+/// them on `udp` while it lasts (see [`carry_datagrams`]).
+async fn pipe(
+    tcp: TcpStream,
+    connection: Connection,
+    opened: bool,
+    udp: Option<(UdpSocket, Option<SocketAddr>)>,
+) {
+    let datagrams = udp.map(|(udp, game)| tokio::spawn(carry_datagrams(udp, connection.clone(), game)));
     use tokio::io::AsyncWriteExt;
     let streams = if opened { connection.open_bi().await } else { connection.accept_bi().await };
     let Ok((mut send, mut recv)) = streams else { return };
@@ -314,6 +391,9 @@ async fn pipe(tcp: TcpStream, connection: Connection, opened: bool) {
         let _ = tcp_write.shutdown().await;
     };
     tokio::join!(up, down);
+    if let Some(datagrams) = datagrams {
+        datagrams.abort();
+    }
     if opened {
         // Everything the host sent has arrived, so the joiner can hang up.
         connection.close(0u32.into(), b"bye");
@@ -382,8 +462,14 @@ impl HostTunnel {
                     if let Some(from) = from {
                         shared.guests.lock().unwrap().insert(from, connection.remote_id().to_string());
                     }
+                    // The player's datagrams reach the game from a socket of
+                    // their own, so the game tells players apart by it.
+                    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .ok()
+                        .map(|udp| (udp, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, game_port)))));
                     shared.connections.fetch_add(1, Ordering::Relaxed);
-                    pipe(tcp, connection, false).await;
+                    pipe(tcp, connection, false, udp).await;
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
                     if let Some(from) = from {
                         shared.guests.lock().unwrap().remove(&from);
@@ -538,10 +624,19 @@ impl JoinTunnel {
 
     pub fn start(identity: &Identity, network: Network, code: &str) -> Result<Self, String> {
         let host = decode_code(code)?;
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|e| format!("could not start networking: {e}"))?;
+        // The game sends its datagrams to the port it connects to, so the
+        // tunnel takes both on one port number.
+        let (listener, udp) = (0..16)
+            .find_map(|_| {
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = listener.local_addr().ok()?.port();
+                let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                Some((listener, udp))
+            })
+            .ok_or("could not start networking: no free local port")?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        udp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let status = Arc::new(Status::default());
         let identity = identity.clone();
         let shared = status.clone();
@@ -562,7 +657,8 @@ impl JoinTunnel {
                 Err(e) => return shared.fail(format!("could not reach the host: {e}")),
             };
             shared.connections.store(1, Ordering::Relaxed);
-            pipe(tcp, connection, true).await;
+            let udp = UdpSocket::from_std(udp).ok().map(|udp| (udp, None));
+            pipe(tcp, connection, true, udp).await;
             shared.connections.store(0, Ordering::Relaxed);
             endpoint.close().await;
         })?;

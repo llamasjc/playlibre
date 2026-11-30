@@ -2,7 +2,7 @@
 //! computer, with no relay or lookup servers.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 use playlibre_net::{HostTunnel, Identity, JoinTunnel, Network};
@@ -68,4 +68,52 @@ fn the_host_learns_who_really_joined() {
     let (_, from_direct) = game.accept().unwrap();
     assert_eq!(who(from_direct), None);
     drop(direct);
+}
+
+#[test]
+fn the_games_datagrams_go_through_too() {
+    // Stands in for the hosted game: a connection, and datagrams on the
+    // same port, each echoed back in capitals.
+    let game = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = game.local_addr().unwrap().port();
+    let game_udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let echo = std::thread::spawn(move || {
+        let (_stream, _) = game.accept().unwrap();
+        game_udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            let (n, from) = game_udp.recv_from(&mut buf).unwrap();
+            game_udp.send_to(&buf[..n].to_ascii_uppercase(), from).unwrap();
+        }
+    });
+
+    let host = HostTunnel::start(&Identity::generate(), Network::LocalOnly, port).unwrap();
+    let start = Instant::now();
+    let code = loop {
+        if let Some(code) = host.code() {
+            break code;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no join code");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let join = JoinTunnel::start(&Identity::generate(), Network::LocalOnly, &code).unwrap();
+    let _player = TcpStream::connect(join.local_addr()).unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.connect(join.local_addr()).unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut buf = [0u8; 4096];
+    // A short one, and one longer than the smallest QUIC paths carry.
+    for message in [b"a short datagram".to_vec(), vec![b'z'; 1400]] {
+        let start = Instant::now();
+        let back = loop {
+            // Datagrams may be lost; the game would send again, so do we.
+            udp.send(&message).unwrap();
+            if let Ok(n) = udp.recv(&mut buf) {
+                break buf[..n].to_vec();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no echo: {:?}", join.error());
+        };
+        assert_eq!(back, message.to_ascii_uppercase());
+    }
+    echo.join().unwrap();
 }

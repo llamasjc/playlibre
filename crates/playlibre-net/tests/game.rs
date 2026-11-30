@@ -76,6 +76,16 @@ fn a_friend_joins_with_a_code_and_walks_around() {
         g.runtime().tree().borrow().get_vec3(c.root, Property::Position).unwrap().x > from.x + 5.0
     });
 
+    // Moves and unreliable events travel beside the connection, as QUIC
+    // datagrams through the tunnel.
+    let start = Instant::now();
+    while !(host.fast_lane() && guest.fast_lane()) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the datagram lane never came up");
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
     // Leaving through the tunnel takes the player out of the host's game.
     drop(guest);
     drop(link);

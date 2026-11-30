@@ -1130,6 +1130,9 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
     m.add_method(methods::FIRE_SERVER, |lua, this, args: MultiValue| {
         require_class(lua, this.0, ClassKind::RemoteEvent, methods::FIRE_SERVER)?;
+        if crate::net::dropped_for_size(lua, this.0, &args)? {
+            return Ok(());
+        }
         if crate::net::role(lua) == crate::net::NetRole::Client {
             let args = crate::net::encode_args(&args)?;
             crate::net::send(lua, crate::net::NetMessage::ServerEvent { remote: this.0, args });
@@ -1149,6 +1152,9 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             return Err(runtime_err("FireClient can only be used by the server"));
         }
         let args: MultiValue = args.into_iter().collect();
+        if crate::net::dropped_for_size(lua, this.0, &args)? {
+            return Ok(());
+        }
         // Local scripts here belong to the local player; other players are elsewhere.
         if Some(player) == local_player(lua) {
             fire_args(lua, SignalKind::ClientEvent(this.0), None, args);
@@ -1160,6 +1166,9 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
     m.add_method(methods::FIRE_ALL_CLIENTS, |lua, this, args: MultiValue| {
         require_class(lua, this.0, ClassKind::RemoteEvent, methods::FIRE_ALL_CLIENTS)?;
+        if crate::net::dropped_for_size(lua, this.0, &args)? {
+            return Ok(());
+        }
         use crate::net::{NetMessage, NetRole, role};
         match role(lua) {
             NetRole::Client => return Err(runtime_err("FireAllClients can only be used by the server")),
