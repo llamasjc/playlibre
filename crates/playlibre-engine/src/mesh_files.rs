@@ -364,17 +364,21 @@ pub(crate) struct MeshFiles {
     /// Each detailed model's rough copy, by the model's mesh, and back.
     far_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
-    generation: u64,
+    seen: crate::pictures::Seen,
 }
 
 impl MeshFiles {
     pub(crate) fn get(&mut self, name: &str, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
-        let generation = crate::pictures::generation();
-        if generation != self.generation {
-            self.loaded.clear();
-            self.far_of.clear();
-            self.near_of.clear();
-            self.generation = generation;
+        match self.seen.check() {
+            crate::pictures::Forget::All => {
+                self.loaded.clear();
+                self.far_of.clear();
+                self.near_of.clear();
+            }
+            // Models already read keep their meshes (parts showing them
+            // would blink while new copies went to the graphics card).
+            crate::pictures::Forget::Missing => self.loaded.retain(|_, m| m.is_some()),
+            crate::pictures::Forget::Nothing => {}
         }
         if let Some(known) = self.loaded.get(name) {
             return known.clone();

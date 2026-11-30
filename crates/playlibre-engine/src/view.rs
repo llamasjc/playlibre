@@ -1059,6 +1059,9 @@ pub struct CameraRig {
     pub shown: f32,
     /// Follow mode: the character it last followed, to swing round behind a new one.
     pub following: Option<InstanceId>,
+    /// Follow mode: how long the way behind the character has been clear
+    /// (see [`crate::camera::steady`]).
+    pub clear_for: f32,
     /// Fly mode: studs per second.
     pub fly_speed: f32,
 }
@@ -1074,6 +1077,7 @@ impl Default for CameraRig {
             zoom: d,
             shown: d,
             following: None,
+            clear_for: 0.0,
             fly_speed: 30.0,
         }
     }
@@ -1899,12 +1903,13 @@ fn use_mesh_files(
     mut files: ResMut<crate::mesh_files::MeshFiles>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut parts: Query<(Ref<PartMeshFile>, Ref<PartGeometry>, &mut Mesh3d)>,
-    mut generation: Local<u64>,
+    mut seen: Local<crate::pictures::Seen>,
 ) {
     // A model is read once (or found missing) and stays so until the
-    // game's files change: only parts whose file or shape changed since
-    // then need looking at.
-    let all = std::mem::replace(&mut *generation, crate::pictures::generation()) != *generation;
+    // game's files change or more come from the Hub: only parts whose
+    // file or shape changed since then need looking at. (Parts whose
+    // model was read already get the same mesh back.)
+    let all = seen.check() != crate::pictures::Forget::Nothing;
     for (file, geometry, mut mesh) in &mut parts {
         if !all && !file.is_changed() && !geometry.is_changed() {
             continue;
@@ -2016,7 +2021,7 @@ struct MeshTextures {
     materials: std::collections::HashMap<(LookKey, String), Handle<StandardMaterial>>,
     /// Parts showing their colour until their picture arrives.
     waiting: std::collections::HashSet<Entity>,
-    generation: u64,
+    seen: crate::pictures::Seen,
 }
 
 /// A part that may wrap a picture over its model.
@@ -2036,15 +2041,19 @@ fn use_mesh_textures(
     mut shared: ResMut<SharedMaterials>,
     mut parts: Query<TexturedPart>,
 ) {
-    let generation = crate::pictures::generation();
     // Other folders: the same names may be other pictures now, so waiting
-    // parts look again.
-    let mut arrived = cache.generation != generation;
-    if arrived {
-        cache.loaded.clear();
-        cache.loading.clear();
-        cache.materials.clear();
-        cache.generation = generation;
+    // parts look again. Files from the Hub: the pictures that couldn't be
+    // read are looked for again; the ones showing stay.
+    let forget = cache.seen.check();
+    let mut arrived = forget != crate::pictures::Forget::Nothing;
+    match forget {
+        crate::pictures::Forget::All => {
+            cache.loaded.clear();
+            cache.loading.clear();
+            cache.materials.clear();
+        }
+        crate::pictures::Forget::Missing => cache.loaded.retain(|_, p| p.is_some()),
+        crate::pictures::Forget::Nothing => {}
     }
     let cache = &mut *cache;
     cache.loading.retain(|name, task| {
@@ -2526,8 +2535,8 @@ fn place_follow(
         rig.distance,
         followed.model,
     );
-    // Walls cut in at once; when the way clears the camera eases back out.
-    rig.shown = if free < rig.shown { free } else { camera::ease(rig.shown, free, dt) };
+    // Walls cut in at once; once the way has stayed clear the camera eases back out.
+    (rig.shown, rig.clear_for) = camera::steady(rig.shown, free, rig.clear_for, dt);
     transform.translation = focus + back * rig.shown;
 }
 
@@ -3062,7 +3071,7 @@ struct DecalLook {
 /// material for every decal that looks the same, so they draw together.
 #[derive(Default)]
 struct DecalPictures {
-    generation: u64,
+    seen: crate::pictures::Seen,
     loaded: HashMap<(String, bool), Option<Handle<Image>>>,
     materials: HashMap<DecalKey, Handle<StandardMaterial>>,
 }
@@ -3117,13 +3126,13 @@ fn sync_decals(
     let tree_ptr = std::rc::Rc::as_ptr(&engine.tree) as usize;
     let (epoch, _) = tree.touched_since(0);
     let fade = (own.fade.to_bits(), own.model);
-    let generation = crate::pictures::generation();
+    let forget = pictures.seen.check();
     let full = sync.tree != tree_ptr
         || sync.epoch != epoch
         || tree.touched_len() < sync.read
         || sync.structure != tree.workspace_structure()
         || sync.fade != fade
-        || pictures.generation != generation;
+        || forget != crate::pictures::Forget::Nothing;
     let touched: FastSet<InstanceId> =
         if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
     sync.read = tree.touched_len();
@@ -3197,10 +3206,13 @@ fn sync_decals(
     }
     drop(tree);
 
-    if pictures.generation != generation {
-        pictures.generation = generation;
-        pictures.loaded.clear();
-        pictures.materials.clear();
+    match forget {
+        crate::pictures::Forget::All => {
+            pictures.loaded.clear();
+            pictures.materials.clear();
+        }
+        crate::pictures::Forget::Missing => pictures.loaded.retain(|_, p| p.is_some()),
+        crate::pictures::Forget::Nothing => {}
     }
     let pictures = &mut *pictures;
     let mut material_for = |look: &DecalLook| -> Option<Handle<StandardMaterial>> {

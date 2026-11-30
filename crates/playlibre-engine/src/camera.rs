@@ -50,10 +50,41 @@ pub fn ease(distance: f32, wanted: f32, dt: f32) -> f32 {
     distance + (wanted - distance) * (1.0 - (-14.0 * dt).exp())
 }
 
+/// How long the way behind the character must stay clear before a camera
+/// a wall pulled in eases back out (seconds).
+pub const CLEAR_HOLD: f32 = 0.25;
+
+/// How far from the head the camera is drawn this frame, and how long the
+/// way has been clear, from where it was drawn (`shown`), how far it could
+/// be (`free`, from [`unblocked`]) and how long the way had been clear.
+/// Walls pull it in at once; it eases back out only once the way has
+/// stayed clear a moment. Among machines and crates the way opens and
+/// shuts every few frames as the character walks, and a camera that
+/// followed each gap jumped in and out (into the blocks and back), so the
+/// whole view flickered.
+pub fn steady(shown: f32, free: f32, clear_for: f32, dt: f32) -> (f32, f32) {
+    if free < shown - 0.01 {
+        return (free, 0.0);
+    }
+    let clear_for = clear_for + dt;
+    if clear_for < CLEAR_HOLD {
+        return (shown, clear_for);
+    }
+    (ease(shown, free, dt), clear_for)
+}
+
+/// Half the width of the bundle of rays [`unblocked`] looks along, where
+/// the camera sits (studs): wide enough that it can't slip through the gap
+/// between two blocks side by side.
+const PROBE: f32 = 0.4;
+
 /// How far from `focus`, along the unit vector `back`, the camera can sit
 /// without a wall between it and the character: `distance`, or closer if
 /// something solid is in the way. The character's own model, see-through
-/// parts and parts that don't collide never get in the way.
+/// parts and parts that don't collide never get in the way. It looks along
+/// a narrow bundle of rays from the head to around where the camera sits
+/// (the middle and four around it, as the corners of the picture), the
+/// nearest hit counting.
 pub fn unblocked(
     tree: &InstanceTree,
     focus: Vec3,
@@ -74,9 +105,22 @@ pub fn unblocked(
         tree.get_bool(part, Property::CanCollide) != Some(false)
             && tree.get_number(part, Property::Transparency).unwrap_or(0.0) < 0.95
     };
-    match geometry::raycast(tree, focus, back * distance, keep) {
+    // Across and up, square to the way back.
+    let across = back.cross(Vec3::new(0.0, 1.0, 0.0)).normalize_or_zero();
+    let across = if across.length() > 0.5 { across } else { Vec3::new(1.0, 0.0, 0.0) };
+    let up = across.cross(back).normalize_or_zero();
+    let end = back * distance;
+    let mut nearest: Option<f32> = None;
+    for (a, u) in [(0.0, 0.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let ray = end + across * (a * PROBE) + up * (u * PROBE);
+        let Some(hit) = geometry::raycast(tree, focus, ray, keep) else { continue };
+        // How far back along `back` the hit is.
+        let along = hit.distance / ray.length().max(1e-6) * distance;
+        nearest = Some(nearest.map_or(along, |n: f32| n.min(along)));
+    }
+    match nearest {
         // Sit a little in front of the wall, so its face doesn't fill the view.
-        Some(hit) => (hit.distance - 0.4).max(FIRST_PERSON.min(distance)),
+        Some(hit) => (hit - 0.4).max(FIRST_PERSON.min(distance)),
         None => distance,
     }
 }
@@ -141,5 +185,44 @@ mod tests {
         assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, Some(model)), 12.0);
         // Nothing to do in first person.
         assert_eq!(unblocked(&tree, Vec3::ZERO, back, 0.5, None), 0.5);
+    }
+
+    #[test]
+    fn the_camera_does_not_slip_through_a_gap_between_blocks() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        // Two blocks side by side behind the character, a hair apart.
+        for x in [-1.0, 1.0] {
+            let block = tree.create(ClassKind::Part, "Block").unwrap();
+            tree.set_parent(block, Some(ws)).unwrap();
+            tree.set(block, Property::Position, PropertyValue::Vec3(Vec3::new(x, 0.0, 4.0))).unwrap();
+            tree.set(block, Property::Size, PropertyValue::Vec3(Vec3::new(1.9, 1.9, 1.9))).unwrap();
+        }
+        let back = Vec3::new(0.0, 0.0, 1.0);
+        let d = unblocked(&tree, Vec3::ZERO, back, 12.0, None);
+        assert!(d < 3.1, "slipped through to {d}");
+    }
+
+    #[test]
+    fn the_camera_waits_for_the_way_to_stay_clear_before_easing_out() {
+        let dt = 1.0 / 60.0;
+        // A wall pulls it in at once.
+        let (shown, clear) = steady(12.0, 2.0, 1.0, dt);
+        assert_eq!((shown, clear), (2.0, 0.0));
+        // The way opens for a frame or two between blocks: it stays put.
+        let (shown, clear) = steady(shown, 12.0, clear, dt);
+        let (shown, clear) = steady(shown, 12.0, clear, dt);
+        assert_eq!(shown, 2.0);
+        let (shown, mut clear) = steady(shown, 2.0, clear, dt);
+        assert_eq!(shown, 2.0);
+        // Clear for good: after a moment it eases back out.
+        let mut d = shown;
+        for _ in 0..60 {
+            (d, clear) = steady(d, 12.0, clear, dt);
+        }
+        assert!(d > 10.0, "{d}");
+        // Zooming out in the open isn't held back.
+        let (out, _) = steady(12.0, 14.0, clear, dt);
+        assert!(out > 12.0);
     }
 }

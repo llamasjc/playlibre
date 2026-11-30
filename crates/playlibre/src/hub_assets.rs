@@ -168,10 +168,10 @@ mod tests {
 
         let cache = root.join("cache");
         start_at(&hub.url(), cache.clone());
-        let before = pictures::generation();
+        let before = pictures::arrivals();
         assert!(pictures::bytes_for(&name).is_none());
         let waited = std::time::Instant::now();
-        while pictures::generation() == before && waited.elapsed() < std::time::Duration::from_secs(10) {
+        while pictures::arrivals() == before && waited.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(pictures::bytes_for(&name).as_deref(), Some(picture));
