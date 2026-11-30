@@ -2225,122 +2225,187 @@ local function filter(text)
 	return ok and result or text
 end
 
-local memory = { sorted = {}, queues = {}, hashes = {} }
+-- Memory stores are shared by every server of the game (playlibre-bus):
+-- each call goes to the game's share and the script waits for the answer.
+local MAX_EXPIRATION = 3888000
+local function memory_call(op)
+	local done, answer = L.bus_call(op)
+	if not done then
+		local ticket, waited = answer, 0
+		while true do
+			answer = L.bus_poll(ticket)
+			if answer then
+				break
+			end
+			if waited > 30 then
+				error("the memory store didn't answer in time", 3)
+			end
+			waited += task.wait()
+		end
+	end
+	if answer.answer == "failed" then
+		error(answer.why, 3)
+	end
+	return answer
+end
+local function expiration_of(seconds)
+	if seconds == nil then
+		return MAX_EXPIRATION
+	end
+	return tonumber(seconds) or error("the expiration must be a number of seconds", 3)
+end
+local function bound_of(b)
+	if b == nil then
+		return nil
+	end
+	if type(b) ~= "table" then
+		return { key = tostring(b) }
+	end
+	return { key = b.key, sort = b.sortKey }
+end
+local function memory_update(kind, name, key, fn, expiration, sorted)
+	for _ = 1, 20 do
+		local cur = memory_call({ op = "get", kind = kind, map = name, key = key })
+		local value, sort = fn(cur.value, cur.sort)
+		if value == nil then
+			return nil
+		end
+		local set = memory_call({
+			op = "set", kind = kind, map = name, key = key, value = value, sort = if sorted then sort else nil,
+			expiration = expiration_of(expiration), if_version = cur.version,
+		})
+		if set.answer ~= "conflict" then
+			if sorted then
+				return value, sort
+			end
+			return value
+		end
+	end
+	error("UpdateAsync gave up: the item kept changing", 3)
+end
+local function memory_pages(fetch)
+	local pages = { IsFinished = false }
+	local rows, next = fetch(nil)
+	pages.IsFinished = next == nil
+	function pages.GetCurrentPage()
+		return rows
+	end
+	function pages.AdvanceToNextPageAsync()
+		if next == nil then
+			rows, pages.IsFinished = {}, true
+			return
+		end
+		rows, next = fetch(next)
+		pages.IsFinished = next == nil
+	end
+	return pages
+end
+local function memory_rows(items, sorted)
+	local out = {}
+	for _, row in ipairs(items) do
+		table.insert(out, { key = row.key, value = row.value, sortKey = if sorted then row.sort else nil })
+	end
+	return out
+end
+local memory = { sorted = {}, hashes = {}, queues = {} }
 local function memory_map(maps, name)
+	name = tostring(name)
 	local map = maps[name]
 	if map then
 		return map
 	end
-	local data = {}
+	local sorted = maps == memory.sorted
+	local kind = if sorted then "sorted" else "hash"
 	map = {}
-	local function alive(key)
-		local e = data[key]
-		if e and e.expires and time() > e.expires then
-			data[key] = nil
-			return nil
-		end
-		return e
-	end
 	function map.GetAsync(_, key)
-		local e = alive(key)
-		if e then
-			return e.value, e.sort
+		local item = memory_call({ op = "get", kind = kind, map = name, key = tostring(key) })
+		if sorted then
+			return item.value, item.sort
 		end
+		return item.value
 	end
-	function map.SetAsync(_, key, value, expiration, sort)
-		data[key] = { value = value, sort = sort, expires = expiration and time() + expiration }
-		return true
+	function map.SetAsync(_, key, value, expiration, sortKey)
+		local set = memory_call({
+			op = "set", kind = kind, map = name, key = tostring(key), value = value,
+			sort = if sorted then sortKey else nil, expiration = expiration_of(expiration),
+		})
+		return set.existed
 	end
 	function map.UpdateAsync(_, key, fn, expiration)
-		local e = alive(key)
-		local value, sort = fn(e and e.value, e and e.sort)
-		if value ~= nil then
-			data[key] = { value = value, sort = sort, expires = expiration and time() + expiration }
-		end
-		return value
+		return memory_update(kind, name, tostring(key), fn, expiration, sorted)
 	end
 	function map.RemoveAsync(_, key)
-		data[key] = nil
+		memory_call({ op = "remove", kind = kind, map = name, key = tostring(key) })
 	end
-	function map.GetRangeAsync(_, direction, count, lower, upper)
-		local rows = {}
-		for key in pairs(data) do
-			local e = alive(key)
-			if e then
-				table.insert(rows, { key = key, value = e.value, sortKey = e.sort })
-			end
+	function map.GetSizeAsync()
+		return memory_call({ op = "size", kind = kind, map = name }).size
+	end
+	if sorted then
+		function map.GetRangeAsync(_, direction, count, lower, upper)
+			local answer = memory_call({
+				op = "range", map = name, ascending = direction ~= Enum.SortDirection.Descending,
+				count = count or 200, lower = bound_of(lower), upper = bound_of(upper),
+			})
+			return memory_rows(answer.items, true)
 		end
-		table.sort(rows, function(a, b)
-			return a.key < b.key
+	end
+	function map.ListItemsAsync(_, count)
+		count = count or 200
+		if sorted then
+			return memory_pages(function(after)
+				local answer = memory_call({
+					op = "range", map = name, ascending = true, count = count,
+					lower = if after then { key = after.key, sort = after.sort } else nil,
+				})
+				local items = answer.items
+				local last = items[#items]
+				return memory_rows(items, true), if #items == count and last then last else nil
+			end)
+		end
+		return memory_pages(function(after)
+			local answer = memory_call({ op = "list", map = name, count = count, after = after })
+			return memory_rows(answer.items, false), answer.next
 		end)
-		if direction == Enum.SortDirection.Descending then
-			local r = {}
-			for i = #rows, 1, -1 do
-				table.insert(r, rows[i])
-			end
-			rows = r
-		end
-		local out = {}
-		for _, row in ipairs(rows) do
-			local k = row.key
-			if (not lower or k > (lower.key or lower)) and (not upper or k < (upper.key or upper)) then
-				table.insert(out, row)
-				if #out >= (count or 200) then
-					break
-				end
-			end
-		end
-		return out
-	end
-	function map.ListItemsAsync(self)
-		local rows = self:GetRangeAsync(Enum.SortDirection.Ascending, 200)
-		local pages = { IsFinished = true }
-		function pages.GetCurrentPage()
-			return rows
-		end
-		function pages.AdvanceToNextPageAsync() end
-		return pages
 	end
 	maps[name] = map
 	return map
 end
-local function memory_queue(name)
-	local q = memory.queues[name]
-	if q then
-		return q
+local function memory_queue(name, invisibility)
+	name = tostring(name)
+	invisibility = tonumber(invisibility) or 30
+	local q = {}
+	function q.AddAsync(_, value, expiration, priority)
+		memory_call({
+			op = "queue_add", queue = name, value = value, expiration = expiration_of(expiration),
+			priority = tonumber(priority) or 0,
+		})
 	end
-	local items, next_id, taken = {}, 1, {}
-	q = {}
-	function q.AddAsync(_, value, _, priority)
-		table.insert(items, { value = value, priority = priority or 0, order = next_id })
-		next_id += 1
-		table.sort(items, function(a, b)
-			if a.priority == b.priority then
-				return a.order < b.order
-			end
-			return a.priority > b.priority
-		end)
-	end
-	function q.ReadAsync(_, count, all_or_nothing)
+	function q.ReadAsync(_, count, all_or_nothing, wait_timeout)
 		count = count or 1
-		if all_or_nothing and #items < count then
-			return {}, ""
+		wait_timeout = tonumber(wait_timeout) or -1
+		local waited = 0
+		while true do
+			local read = memory_call({
+				op = "queue_read", queue = name, count = count, all_or_nothing = all_or_nothing == true,
+				invisible_for = invisibility,
+			})
+			if #read.values > 0 then
+				return read.values, read.id
+			end
+			if wait_timeout >= 0 and waited >= wait_timeout then
+				return {}, ""
+			end
+			waited += task.wait(0.5)
 		end
-		local out, read = {}, {}
-		for _ = 1, math.min(count, #items) do
-			local item = table.remove(items, 1)
-			table.insert(out, item.value)
-			table.insert(read, item)
-		end
-		local id = tostring(next_id)
-		next_id += 1
-		taken[id] = read
-		return out, id
 	end
 	function q.RemoveAsync(_, id)
-		taken[id] = nil
+		if id ~= nil and id ~= "" then
+			memory_call({ op = "queue_remove", queue = name, id = tostring(id) })
+		end
 	end
-	memory.queues[name] = q
+	function q.GetSizeAsync(_, exclude_invisible)
+		return memory_call({ op = "queue_size", queue = name, exclude_invisible = exclude_invisible == true }).size
+	end
 	return q
 end
 
@@ -2810,8 +2875,8 @@ local SERVICES = {
 			GetHashMap = function(_, name)
 				return memory_map(memory.hashes, name)
 			end,
-			GetQueue = function(_, name)
-				return memory_queue(name)
+			GetQueue = function(_, name, invisibility)
+				return memory_queue(name, invisibility)
 			end,
 		},
 	},

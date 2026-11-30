@@ -21,6 +21,7 @@
 
 mod animation;
 mod bindings;
+mod bus;
 mod calls;
 mod compat;
 pub mod drawn;
@@ -47,6 +48,11 @@ use mlua::Lua;
 use playlibre_instance::{InstanceId, InstanceTree, KeyCode, Vec3};
 
 pub use mlua;
+pub use playlibre_bus;
+
+/// What scripts sent to the game's other servers: published messages, and
+/// memory store calls by ticket (see [`ScriptRuntime::take_bus_requests`]).
+pub type BusRequests = (Vec<playlibre_bus::Message>, Vec<(u64, playlibre_bus::Op)>);
 
 /// Whether the 3D view should be drawn: a script can turn it off
 /// (`RunService:Set3dRenderingEnabled(false)`, as loading screens do).
@@ -1121,6 +1127,45 @@ impl ScriptRuntime {
         args: &playlibre_instance::serde_json::Value,
     ) -> Vec<ScriptError> {
         net::serve_invoke(&self.lua, call, remote, player, args)
+    }
+
+    /// From now on this server shares messages and memory stores with the
+    /// game's other servers through the host: it takes what scripts send
+    /// with [`take_bus_requests`](Self::take_bus_requests), answers with
+    /// [`answer_bus`](Self::answer_bus) and hands in other servers'
+    /// messages with [`deliver_bus_messages`](Self::deliver_bus_messages).
+    /// Until then the game keeps its own.
+    pub fn link_bus(&self) {
+        bindings::host(&self.lua).bus.borrow_mut().link();
+    }
+
+    /// The messages scripts published and the memory store calls waiting
+    /// for an answer (by ticket), since the last call.
+    pub fn take_bus_requests(&self) -> BusRequests {
+        bindings::host(&self.lua).bus.borrow_mut().take()
+    }
+
+    /// The answer to memory store call `ticket`.
+    pub fn answer_bus(&self, ticket: u64, answer: playlibre_bus::Answer) {
+        bindings::host(&self.lua).bus.borrow_mut().answer(ticket, answer);
+    }
+
+    /// Messages the game's other servers published.
+    pub fn deliver_bus_messages(&self, messages: &[playlibre_bus::Message]) -> Vec<ScriptError> {
+        for m in messages {
+            if let Err(e) = bus::deliver(&self.lua, m) {
+                bindings::host(&self.lua)
+                    .errors
+                    .borrow_mut()
+                    .push(ScriptError { script: "MessagingService".into(), message: e.to_string() });
+            }
+        }
+        bindings::take_errors(&self.lua)
+    }
+
+    /// The topics scripts subscribe to (`MessagingService:SubscribeAsync`).
+    pub fn bus_topics(&self) -> Vec<String> {
+        bus::subscribed(&self.lua)
     }
 
     /// On a player's computer: the server answered call `call`.

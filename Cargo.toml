@@ -23,6 +23,7 @@ playlibre-net = { path = "crates/playlibre-net", version = "0.1.28" }
 playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.28" }
 playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.28" }
 playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.28" }
+playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.28" }
 rbx_mesh = { version = "0.8.2", default-features = false, features = ["mesh", "mesh-v1", "union-graphics", "csgphs-v8-ruzstd"] }
 thiserror = "2"
 serde_json = "1"

@@ -13,6 +13,7 @@ playlibre-instance.workspace = true
 mlua.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+playlibre-bus.workspace = true
 foldhash.workspace = true
 data-encoding = "2"
 rbx_reflection = "7.0"
