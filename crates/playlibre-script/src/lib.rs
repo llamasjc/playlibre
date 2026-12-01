@@ -165,6 +165,20 @@ pub enum UserInput {
     Key(KeyCode),
     MouseButton1,
     MouseButton2,
+    /// The middle button (pressing the wheel).
+    MouseButton3,
+}
+
+/// The mouse moving or its wheel turning, which the input service reports
+/// through `InputChanged` rather than as a press.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputChange {
+    /// The mouse moved this many pixels (right and down are positive).
+    /// It is still counted while the cursor is locked in place.
+    Movement { dx: f32, dy: f32 },
+    /// The wheel turned this many notches: positive away from the player
+    /// (forward, scrolling up), negative towards them.
+    Wheel(f32),
 }
 
 /// What the player plays with, for scripts' input service.
@@ -755,6 +769,22 @@ impl ScriptRuntime {
         self.each(|lua| bindings::press_button(lua, button, down))
     }
 
+    /// Fires a GUI button's `MouseButton2Down` (or `MouseButton2Up`).
+    pub fn press_button2(&self, button: InstanceId, down: bool) -> Vec<ScriptError> {
+        bindings::press_button2(&self.lua, button, down)
+    }
+
+    /// Fires a GUI button's `MouseButton2Click`.
+    pub fn click_button2(&self, button: InstanceId) -> Vec<ScriptError> {
+        bindings::click_button2(&self.lua, button)
+    }
+
+    /// Fires a GUI object's `InputChanged` for the mouse moving or its wheel
+    /// turning, and `MouseMoved` or `MouseWheelForward`/`MouseWheelBackward`.
+    pub fn gui_input_changed(&self, object: InstanceId, change: InputChange) -> Vec<ScriptError> {
+        bindings::gui_input_changed(&self.lua, object, change)
+    }
+
     /// Fires a GUI object's `InputBegan` (or `InputEnded`) for a mouse button.
     pub fn gui_input(&self, object: InstanceId, input: UserInput, began: bool) -> Vec<ScriptError> {
         self.each(|lua| bindings::gui_input(lua, object, input, began))
@@ -806,6 +836,20 @@ impl ScriptRuntime {
     /// A key or mouse button came back up.
     pub fn input_ended(&self, input: UserInput, processed: bool) -> Vec<ScriptError> {
         self.each(|lua| services::input(lua, input, false, processed))
+    }
+
+    /// The mouse moved or its wheel turned: fires the input service's
+    /// `InputChanged`, actions bound to it, and the mouse's `Move` or
+    /// `WheelForward`/`WheelBackward`. `processed` is true when the game's
+    /// own UI is under the mouse.
+    pub fn input_changed(&self, change: InputChange, processed: bool) -> Vec<ScriptError> {
+        services::input_changed(&self.lua, change, processed)
+    }
+
+    /// How far the mouse moved this frame, for `GetMouseDelta`. The host
+    /// sets it every frame, to zero when the mouse stayed still.
+    pub fn set_mouse_delta(&self, dx: f32, dy: f32) {
+        bindings::host(&self.lua).mouse_delta.set((dx, dy));
     }
 
     /// Fires a proximity prompt's `Triggered` event with the player who used it.

@@ -158,6 +158,12 @@ pub enum UserInputType {
     Keyboard,
     MouseButton1,
     MouseButton2,
+    /// The middle mouse button (pressing the wheel).
+    MouseButton3,
+    /// The mouse wheel turning.
+    MouseWheel,
+    /// The mouse moving.
+    MouseMovement,
     /// A finger on a touch screen.
     Touch,
     /// The first game controller.
@@ -630,6 +636,9 @@ impl EnumKind {
                 E::UserInputType(UserInputType::Keyboard),
                 E::UserInputType(UserInputType::MouseButton1),
                 E::UserInputType(UserInputType::MouseButton2),
+                E::UserInputType(UserInputType::MouseButton3),
+                E::UserInputType(UserInputType::MouseWheel),
+                E::UserInputType(UserInputType::MouseMovement),
                 E::UserInputType(UserInputType::Touch),
                 E::UserInputType(UserInputType::Gamepad1),
             ],
@@ -884,6 +893,9 @@ impl EnumValue {
                 UserInputType::Keyboard => "keyboard",
                 UserInputType::MouseButton1 => "mouse_button1",
                 UserInputType::MouseButton2 => "mouse_button2",
+                UserInputType::MouseButton3 => "mouse_button3",
+                UserInputType::MouseWheel => "mouse_wheel",
+                UserInputType::MouseMovement => "mouse_movement",
                 UserInputType::Touch => "touch",
                 UserInputType::Gamepad1 => "gamepad1",
             },

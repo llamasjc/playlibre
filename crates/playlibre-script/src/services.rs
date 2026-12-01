@@ -16,7 +16,7 @@ use crate::bindings::{
     push_instance, require_class, take_errors,
 };
 use crate::names::{self, data_store, debris, methods, raycast, services, user_input};
-use crate::{ScriptError, UserInput};
+use crate::{InputChange, ScriptError, UserInput};
 
 /// Saved data: store name, then key, then value.
 pub(crate) type DataStores = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
@@ -83,9 +83,34 @@ impl UserData for UserInputService {
             let input = match as_enum(EnumKind::UserInputType, &button) {
                 Some(EnumValue::UserInputType(UserInputType::MouseButton1)) => UserInput::MouseButton1,
                 Some(EnumValue::UserInputType(UserInputType::MouseButton2)) => UserInput::MouseButton2,
+                Some(EnumValue::UserInputType(UserInputType::MouseButton3)) => UserInput::MouseButton3,
                 _ => return Ok(false),
             };
             Ok(host(lua).inputs_down.borrow().contains(&input))
+        });
+        // What is held down right now, as input objects.
+        for (name, keys) in
+            [(user_input::GET_KEYS_PRESSED, true), (user_input::GET_MOUSE_BUTTONS_PRESSED, false)]
+        {
+            methods.add_method(name, move |lua, _, ()| {
+                let mut held: Vec<UserInput> = host(lua)
+                    .inputs_down
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .filter(|i| matches!(i, UserInput::Key(_)) == keys)
+                    .collect();
+                held.sort_by_key(|i| format!("{i:?}"));
+                let list = lua.create_table()?;
+                for input in held {
+                    list.push(lua.create_userdata(InputObject(input, true))?)?;
+                }
+                Ok(list)
+            });
+        }
+        methods.add_method(user_input::GET_MOUSE_DELTA, |lua, _, ()| {
+            let (dx, dy) = host(lua).mouse_delta.get();
+            Ok(crate::types::LuaVector2(playlibre_instance::Vec2::new(dx, dy)))
         });
         methods.add_method(user_input::GET_LAST_INPUT_TYPE, |lua, _, ()| {
             let last = host(lua).world.borrow().devices.last;
@@ -126,6 +151,7 @@ impl UserData for InputObject {
                 UserInput::Key(_) => UserInputType::Keyboard,
                 UserInput::MouseButton1 => UserInputType::MouseButton1,
                 UserInput::MouseButton2 => UserInputType::MouseButton2,
+                UserInput::MouseButton3 => UserInputType::MouseButton3,
             };
             enum_item(lua, EnumValue::UserInputType(kind))
         });
@@ -141,6 +167,103 @@ impl UserData for InputObject {
         fields.add_field_method_get(user_input::DELTA, |_, _| Ok(LuaVector3(playlibre_instance::Vec3::ZERO)));
         fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
     }
+}
+
+/// What `InputChanged` passes to scripts when the mouse moves or its wheel
+/// turns. Its position's Z is the wheel's direction (1 forward, -1 back), as
+/// documented, and its delta how far the mouse moved.
+pub(crate) struct ChangedInput(pub InputChange);
+
+impl ChangedInput {
+    pub(crate) fn kind(&self) -> UserInputType {
+        match self.0 {
+            InputChange::Movement { .. } => UserInputType::MouseMovement,
+            InputChange::Wheel(_) => UserInputType::MouseWheel,
+        }
+    }
+}
+
+impl UserData for ChangedInput {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get(user_input::KEY_CODE, |lua, _| {
+            enum_item(lua, EnumValue::KeyCode(KeyCode::Unknown))
+        });
+        fields.add_field_method_get(names::compat::USER_INPUT_STATE, |lua, _| {
+            enum_item(lua, EnumValue::UserInputState(playlibre_instance::UserInputState::Change))
+        });
+        fields.add_field_method_get(user_input::USER_INPUT_TYPE, |lua, this| {
+            enum_item(lua, EnumValue::UserInputType(this.kind()))
+        });
+        fields.add_field_method_get(user_input::POSITION, |lua, this| {
+            let (x, y) = host(lua).mouse.get().map_or((0.0, 0.0), |m| (m.x, m.y));
+            let z = match this.0 {
+                InputChange::Wheel(notches) => notches.signum(),
+                InputChange::Movement { .. } => 0.0,
+            };
+            Ok(LuaVector3(playlibre_instance::Vec3::new(x, y, z)))
+        });
+        fields.add_field_method_get(user_input::DELTA, |_, this| {
+            let (dx, dy) = match this.0 {
+                InputChange::Movement { dx, dy } => (dx, dy),
+                InputChange::Wheel(_) => (0.0, 0.0),
+            };
+            Ok(LuaVector3(playlibre_instance::Vec3::new(dx, dy, 0.0)))
+        });
+        fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
+    }
+}
+
+/// The mouse moved or its wheel turned: the input service's
+/// `InputChanged`, actions bound to `MouseMovement` or `MouseWheel` (with
+/// the state `Change`), and the mouse's `Move`, `WheelForward` and
+/// `WheelBackward`.
+pub(crate) fn input_changed(lua: &Lua, change: InputChange, processed: bool) -> Vec<ScriptError> {
+    if let InputChange::Movement { dx, dy } = change {
+        host(lua).mouse_delta.set((dx, dy));
+    }
+    let report = |script: &str, result: mlua::Result<()>| {
+        if let Err(err) = result {
+            host(lua)
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: script.to_owned(), message: err.to_string() });
+        }
+    };
+    let object = lua.create_userdata(ChangedInput(change)).map(Value::UserData);
+    report(
+        services::USER_INPUT_SERVICE,
+        object.clone().and_then(|o| {
+            crate::lenient::fire_service_event(
+                lua,
+                services::USER_INPUT_SERVICE,
+                names::events::INPUT_CHANGED,
+                (o, processed),
+            )
+        }),
+    );
+    if !processed {
+        let kind = match change {
+            InputChange::Movement { .. } => UserInputType::MouseMovement,
+            InputChange::Wheel(_) => UserInputType::MouseWheel,
+        };
+        report(
+            names::compat::CONTEXT_ACTION_SERVICE,
+            object.and_then(|o| crate::compat::action_changed(lua, kind, &o)),
+        );
+    }
+    let mouse_event = match change {
+        InputChange::Movement { .. } => Some("Move"),
+        InputChange::Wheel(n) if n > 0.0 && !processed => Some("WheelForward"),
+        InputChange::Wheel(n) if n < 0.0 && !processed => Some("WheelBackward"),
+        InputChange::Wheel(_) => None,
+    };
+    if let Some(key) = mouse_event {
+        report(
+            names::mouse::TYPE_NAME,
+            crate::lenient::fire_service_event(lua, names::mouse::TYPE_NAME, key, ()),
+        );
+    }
+    take_errors(lua)
 }
 
 /// A key or button went down (`began`) or came up. `processed` is true when
@@ -171,6 +294,16 @@ pub(crate) fn input(lua: &Lua, input: UserInput, began: bool, processed: bool) -
     }
     if input == UserInput::MouseButton1 && !processed {
         crate::items::mouse_button(lua, began);
+    }
+    // The mouse has no event for the middle button, as documented.
+    if input == UserInput::MouseButton2 && !processed {
+        let key = if began { "Button2Down" } else { "Button2Up" };
+        if let Err(err) = crate::lenient::fire_service_event(lua, names::mouse::TYPE_NAME, key, ()) {
+            host(lua)
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: names::mouse::TYPE_NAME.to_owned(), message: err.to_string() });
+        }
     }
     if let UserInput::Key(key) = input
         && !processed

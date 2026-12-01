@@ -1812,3 +1812,124 @@ fn a_models_pivot_stays_when_its_parts_are_gone() {
     );
     assert_eq!(printed(&rt), vec!["5, 1, 7 5, 1, 7", "1, 2, 3", "9, 9, 9"]);
 }
+
+#[test]
+fn the_middle_button_side_of_the_mouse_and_its_wheel_reach_scripts() {
+    use playlibre_script::{InputChange, UserInput};
+    let rt = runtime();
+    add_player(&rt, "Sam");
+    run(
+        &rt,
+        r#"
+        local UserInputService = game:GetService("UserInputService")
+        local ContextActionService = game:GetService("ContextActionService")
+        local mouse = game:GetService("Players").LocalPlayer:GetMouse()
+        UserInputService.InputBegan:Connect(function(input, processed)
+            print("began", input.UserInputType.Name, processed,
+                UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton3),
+                #UserInputService:GetMouseButtonsPressed())
+        end)
+        UserInputService.InputEnded:Connect(function(input)
+            print("ended", input.UserInputType.Name,
+                UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton3))
+        end)
+        UserInputService.InputChanged:Connect(function(input, processed)
+            if input.UserInputType == Enum.UserInputType.MouseWheel then
+                print("wheel", input.Position.Z, processed)
+            elseif input.UserInputType == Enum.UserInputType.MouseMovement then
+                print("moved", input.Delta.X, input.Delta.Y, UserInputService:GetMouseDelta().X)
+            end
+        end)
+        ContextActionService:BindAction("Ping", function(_, state, input)
+            print("ping", state.Name, input.UserInputType.Name)
+        end, false, Enum.UserInputType.MouseButton3)
+        ContextActionService:BindAction("Zoom", function(_, state, input)
+            print("zoom", state.Name, input.Position.Z)
+            return Enum.ContextActionResult.Pass
+        end, false, Enum.UserInputType.MouseWheel)
+        mouse.Button2Down:Connect(function() print("mouse right down") end)
+        mouse.Button2Up:Connect(function() print("mouse right up") end)
+        mouse.WheelForward:Connect(function() print("mouse wheel forward") end)
+        mouse.WheelBackward:Connect(function() print("mouse wheel back") end)
+        mouse.Move:Connect(function() print("mouse move") end)
+        print(Enum.UserInputType.MouseButton3.Value, Enum.UserInputType.MouseWheel.Value)
+    "#,
+    );
+    assert!(rt.input_began(UserInput::MouseButton3, false).is_empty());
+    assert!(rt.input_ended(UserInput::MouseButton3, false).is_empty());
+    // A key must not set off an action bound to the middle button.
+    assert!(rt.input_began(UserInput::Key(playlibre_instance::KeyCode::F), false).is_empty());
+    assert!(rt.input_began(UserInput::MouseButton2, false).is_empty());
+    assert!(rt.input_ended(UserInput::MouseButton2, false).is_empty());
+    assert!(rt.input_changed(InputChange::Wheel(1.0), false).is_empty());
+    assert!(rt.input_changed(InputChange::Wheel(-2.0), true).is_empty());
+    assert!(rt.input_changed(InputChange::Movement { dx: 3.0, dy: -1.0 }, false).is_empty());
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "2 3",
+            "began MouseButton3 false true 1",
+            "ping Begin MouseButton3",
+            "ended MouseButton3 false",
+            "ping End MouseButton3",
+            "began Keyboard false false 0",
+            "began MouseButton2 false false 1",
+            "mouse right down",
+            "ended MouseButton2 false",
+            "mouse right up",
+            "wheel 1 false",
+            "zoom Change 1",
+            "mouse wheel forward",
+            "wheel -1 true",
+            "moved 3 -1 3",
+            "mouse move",
+        ]
+    );
+}
+
+#[test]
+fn gui_buttons_hear_the_right_button_and_the_wheel() {
+    use playlibre_script::InputChange;
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = workspace
+        local button = Instance.new("TextButton")
+        button.Name = "Menu"
+        button.Parent = gui
+        button.MouseButton2Down:Connect(function() print("right down") end)
+        button.MouseButton2Up:Connect(function() print("right up") end)
+        button.MouseButton2Click:Connect(function() print("right click") end)
+        button.MouseWheelForward:Connect(function() print("wheel forward") end)
+        button.MouseWheelBackward:Connect(function() print("wheel back") end)
+        button.InputChanged:Connect(function(input) print("changed", input.UserInputType.Name) end)
+        "#,
+    );
+    let id = {
+        let tree = rt.tree().borrow();
+        tree.descendants(tree.workspace())
+            .unwrap()
+            .into_iter()
+            .find(|id| tree.name(*id).ok() == Some("Menu"))
+            .unwrap()
+    };
+    assert!(rt.press_button2(id, true).is_empty());
+    assert!(rt.press_button2(id, false).is_empty());
+    assert!(rt.click_button2(id).is_empty());
+    assert!(rt.gui_input_changed(id, InputChange::Wheel(1.0)).is_empty());
+    assert!(rt.gui_input_changed(id, InputChange::Wheel(-1.0)).is_empty());
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "right down",
+            "right up",
+            "right click",
+            "changed MouseWheel",
+            "wheel forward",
+            "changed MouseWheel",
+            "wheel back"
+        ]
+    );
+}
