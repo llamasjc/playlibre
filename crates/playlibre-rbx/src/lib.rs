@@ -267,6 +267,12 @@ fn forget_property(
     removed
 }
 
+/// Where union shapes rebuilt from their parts are kept between runs, so
+/// opening a big game again doesn't work them out again (none: not kept).
+pub fn set_union_cache(dir: Option<std::path::PathBuf>) {
+    unions::set_shape_cache(dir);
+}
+
 /// Whether a file name looks like one this crate opens.
 pub fn is_place_file(path: &Path) -> bool {
     path.extension()
@@ -366,6 +372,9 @@ struct Importer<'a> {
     animations_read: std::collections::HashSet<String>,
     /// Where files for asset numbers are kept, beside the opened file.
     assets: Option<std::path::PathBuf>,
+    /// Union shapes rebuilt from the parts they were made of, worked out
+    /// for the whole file at once (see [`unions::Rebuilt`]).
+    rebuilt: unions::Rebuilt,
 }
 
 impl<'a> Importer<'a> {
@@ -380,6 +389,7 @@ impl<'a> Importer<'a> {
             groups: collision::groups(dom),
             animations_read: Default::default(),
             assets: None,
+            rebuilt: unions::Rebuilt::all_in(dom),
         }
     }
 
@@ -474,12 +484,15 @@ impl<'a> Importer<'a> {
                     mesh = meshes::union_graphics(&m);
                     physics = p.or(physics);
                 }
-                let shape = mesh
-                    .or_else(|| unions::from_parts(inst))
-                    .or_else(|| physics.as_deref().and_then(meshes::union_physics));
-                match shape {
-                    Some(shape) => {
-                        let text = shape.to_obj();
+                let text = match mesh {
+                    Some(mesh) => Some(mesh.to_obj()),
+                    None => self
+                        .rebuilt
+                        .obj(inst)
+                        .or_else(|| physics.as_deref().and_then(meshes::union_physics).map(|s| s.to_obj())),
+                };
+                match text {
+                    Some(text) => {
                         let name = meshes::file_name("union", &text);
                         if let Some(collision) = physics.as_deref().and_then(meshes::union_collision) {
                             let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));

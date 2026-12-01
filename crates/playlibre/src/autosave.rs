@@ -88,8 +88,46 @@ pub fn read(dir: &Path) -> Option<Recovered> {
     })
 }
 
+/// Held while a copy is written on its own thread, so deleting the copy
+/// waits for a write in progress instead of racing it.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Goes up whenever the copy is deleted: a write that started before that
+/// is out of date and is dropped.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Why the last write on its own thread failed, not yet reported.
+static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Writes the copy as [`write`] does, but on its own thread. Turning a big
+/// game into text took the editor's frame for nearly half a second (a
+/// 37,000-instance game), a stall every minute while there were changes;
+/// now the frame only pays for a copy of the tree.
+pub fn write_in_background(dir: &Path, tree: InstanceTree, file: Option<&Path>) {
+    use std::sync::atomic::Ordering;
+    let generation = GENERATION.load(Ordering::SeqCst);
+    let (dir, file) = (dir.to_path_buf(), file.map(Path::to_path_buf));
+    let spawned = std::thread::Builder::new().name("autosave".into()).spawn(move || {
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Err(error) = write(&dir, &tree, file.as_deref()) {
+            *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        }
+    });
+    if let Err(error) = spawned {
+        *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+    }
+}
+
+/// Why the last copy written on its own thread failed, once.
+pub fn take_failure() -> Option<String> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Deletes the copy in `dir`.
 pub fn clear(dir: &Path) {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     for name in [GAME, ABOUT] {
         let _ = std::fs::remove_file(dir.join(name));
     }
@@ -190,6 +228,27 @@ mod tests {
         assert_eq!(tree.get_vec3(tower, Property::Position), Some(Vec3::new(1.0, 2.0, 3.0)));
         clear(&dir);
         assert_eq!(read(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_written_on_its_own_thread_lands_unless_deleted_first() {
+        let dir = scratch("thread");
+        write_in_background(&dir, world(), None);
+        let began = std::time::Instant::now();
+        while read(&dir).is_none() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(read(&dir).is_some(), "the copy is written");
+        assert_eq!(take_failure(), None);
+        // Saving deletes the copy: it waits for a write under way, and one
+        // that hadn't started yet is dropped instead of coming back.
+        let _holding = WRITING.lock().unwrap();
+        write_in_background(&dir, world(), None);
+        drop(_holding);
+        clear(&dir);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(read(&dir), None, "no copy comes back after the game is saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

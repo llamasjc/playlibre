@@ -468,6 +468,9 @@ pub fn run() {
         command::install();
     }
     i18n::start();
+    // Unions rebuilt from their parts when a game is opened are kept with
+    // the models, so opening it again is quick.
+    playlibre_rbx::set_union_cache(Some(mesh_import::meshes_dir().join("union-shapes")));
     let mut editor = Editor {
         platform: browse::Platform::start(),
         crash: report::take_crash(),
