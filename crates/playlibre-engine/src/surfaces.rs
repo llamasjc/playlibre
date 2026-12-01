@@ -122,7 +122,7 @@ fn pixels(name: &str) -> Option<(Vec<u8>, u32, u32)> {
 
 fn read_color(name: String) -> Option<ColorPicture> {
     let (data, w, h) = pixels(&name)?;
-    let see_through = data.chunks_exact(4).any(|p| p[3] < 250);
+    let see_through = data.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
     let image = crate::pictures::view_from_pixels(data, w, h, repeating(), false)?;
     Some(ColorPicture { image, see_through })
 }
@@ -146,7 +146,7 @@ fn bake(key: BakeKey) -> Option<Image> {
 
 fn bake_pixels(data: &mut [u8], alpha: SurfaceAlpha, tint: [u8; 3], under: [u8; 3]) {
     let f = |b: u8| f32::from(b) / 255.0;
-    for p in data.chunks_exact_mut(4) {
+    for p in data.as_chunks_mut::<4>().0 {
         let a = f(p[3]);
         for c in 0..3 {
             let picture = f(p[c]);
