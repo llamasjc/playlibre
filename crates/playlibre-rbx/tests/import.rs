@@ -440,6 +440,128 @@ fn unions_saved_as_their_parts_are_rebuilt() {
     assert!(tops.contains(&1.0), "the hole's floor is at y = 1");
 }
 
+/// A union saved as its parts: a 4-stud block with a 2-stud block cut
+/// from its top, as the bytes of a binary model file.
+fn cup_parts() -> Vec<u8> {
+    let binary = |dom: &WeakDom| {
+        let mut out = Vec::new();
+        rbx_binary::to_writer(&mut out, dom, dom.root().children()).unwrap();
+        out
+    };
+    let block = |size: Vector3, y: f32| {
+        InstanceBuilder::new("Part")
+            .with_property("Size", size)
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()))
+    };
+    let hole = binary(&WeakDom::new(
+        InstanceBuilder::new("DataModel").with_child(block(Vector3::new(2.0, 2.0, 2.0), 0.0)),
+    ));
+    binary(&WeakDom::new(
+        InstanceBuilder::new("DataModel").with_child(block(Vector3::new(4.0, 4.0, 4.0), 0.0)).with_child(
+            InstanceBuilder::new("NegateOperation")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity()))
+                .with_property("ChildData", Variant::BinaryString(hole.into())),
+        ),
+    ))
+}
+
+/// The heights of a made model's corners.
+fn heights(text: &[u8]) -> Vec<f32> {
+    String::from_utf8_lossy(text)
+        .lines()
+        .filter_map(|l| l.strip_prefix("v "))
+        .map(|l| l.split(' ').nth(1).unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Published unions keep only an asset number (as a `Content` address)
+/// and, often, a single box for their collision shape: they used to come
+/// out as plain blocks. Once their assets are saved beside the file (as
+/// `playlibre shapes` does), they come out in their real shape, nested
+/// unions included, and the file is no longer reported as missing them.
+#[test]
+fn online_only_unions_are_listed_then_built_from_their_saved_assets() {
+    let save = |dom: &WeakDom, path: PathBuf| {
+        let mut out = Vec::new();
+        rbx_binary::to_writer(&mut out, dom, dom.root().children()).unwrap();
+        std::fs::write(path, out).unwrap();
+    };
+    let online = |name: &str, id: &str| {
+        InstanceBuilder::new("UnionOperation")
+            .with_name(name)
+            .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+            .with_property("InitialSize", Vector3::new(4.0, 4.0, 4.0))
+            .with_property(
+                "Content",
+                rbx_dom_weak::types::Content::from(format!("https://assets.example//asset/?id={id}")),
+            )
+    };
+    // An arrow-like union made of another union, which is itself online.
+    let nested_dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(online("Inner", "222")));
+    let nested = {
+        let mut out = Vec::new();
+        rbx_binary::to_writer(&mut out, &nested_dom, nested_dom.root().children()).unwrap();
+        out
+    };
+    let dir = std::env::temp_dir().join(format!("online-unions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = dir.join("factory.rbxl");
+    save(
+        &WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Workspace").with_child(online("Belt", "111")).with_child(
+                    online("Outer", "333")
+                        .with_property("ChildData", Variant::BinaryString(nested.clone().into())),
+                ),
+            ),
+        ),
+        place.clone(),
+    );
+
+    // Nothing saved: both shapes are listed (the outer union's own parts
+    // can't be rebuilt without the inner one's), and they come out rough.
+    let mut wanted = playlibre_rbx::online_union_shapes(&place).unwrap();
+    wanted.sort();
+    assert_eq!(wanted, ["111", "222"]);
+    let (tree, report) = playlibre_rbx::open(&place).unwrap();
+    assert_eq!(report.online_unions, 2, "{report:?}");
+    assert!(report.summary().iter().any(|l| l.contains("playlibre shapes")));
+    assert_eq!(tree.get_string(find(&tree, "Belt"), Property::MeshId).unwrap(), "rbxassetid://111");
+
+    // The assets as served: the shape's parts in a model file.
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let asset = |parts: Vec<u8>| {
+        WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("PartOperationAsset")
+                    .with_property("ChildData", Variant::BinaryString(parts.into())),
+            ),
+        )
+    };
+    assert!(playlibre_rbx::is_union_asset(&{
+        let dom = asset(cup_parts());
+        let mut out = Vec::new();
+        rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+        out
+    }));
+    assert!(!playlibre_rbx::is_union_asset(b"<html>not an asset</html>"));
+    save(&asset(cup_parts()), dir.join("assets/111"));
+    save(&asset(cup_parts()), dir.join("assets/222"));
+
+    assert!(playlibre_rbx::online_union_shapes(&place).unwrap().is_empty());
+    let (tree, report) = playlibre_rbx::open(&place).unwrap();
+    assert_eq!(report.online_unions, 0, "{report:?}");
+    for name in ["Belt", "Outer"] {
+        let mesh = tree.get_string(find(&tree, name), Property::MeshId).unwrap();
+        let (_, text) = report.files.iter().find(|(n, _)| *n == mesh).expect("its model is made");
+        let tops = heights(text);
+        assert!(tops.contains(&1.0), "{name}: the hole's floor is at y = 1: {tops:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A place saved with streaming on keeps its settings, and scripts written
 /// for it run: the same names, enums and values as in Studio.
 #[test]
