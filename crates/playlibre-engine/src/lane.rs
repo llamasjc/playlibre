@@ -115,9 +115,9 @@ impl Lane {
         out.push(MARK);
         out.extend_from_slice(&self.id);
         out.extend_from_slice(&number.to_le_bytes());
-        let mut body = message.to_vec();
-        let tag = self.seal.encrypt_in_place_detached(&nonce(number), &out, &mut body).ok()?;
-        out.extend_from_slice(&body);
+        out.extend_from_slice(message);
+        let (header, body) = out.split_at_mut(HEADER);
+        let tag = self.seal.encrypt_in_place_detached(&nonce(number), header, body).ok()?;
         out.extend_from_slice(&tag);
         self.said = Some(now);
         Some(out)

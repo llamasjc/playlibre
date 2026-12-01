@@ -1602,41 +1602,56 @@ fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.finish()
 }
 
+/// How every `mo` message starts, so a joined computer can read one
+/// without building a JSON tree first.
+const MOTION_HEAD: &[u8] = br#"{"t":"mo","#;
+
+/// An `mo` message as [`motion_datagrams`] writes it: the host's step,
+/// and each move as `[id, x, y, z, rx, ry, rz]`.
+#[derive(serde::Deserialize)]
+struct MotionMessage {
+    s: u64,
+    m: Vec<(u64, f32, f32, f32, f32, f32, f32)>,
+}
+
 /// A step's moves as `mo` messages, each small enough for one datagram:
 /// `{"t":"mo","s":step,"m":[[id,x,y,z,rx,ry,rz],...]}`.
 fn motion_datagrams(step: u64, motion: &[Motion]) -> Vec<Vec<u8>> {
-    use std::fmt::Write as _;
-    let head = format!("{{\"t\":\"mo\",\"s\":{step},\"m\":[");
+    let head = format!("{{\"t\":\"mo\",\"s\":{step},\"m\":[").into_bytes();
     let mut out = Vec::new();
     let mut current = head.clone();
     let mut count = 0;
-    let mut entry = String::new();
+    let mut entry = Vec::new();
     for m in motion {
         let values =
             [m.position.x, m.position.y, m.position.z, m.orientation.x, m.orientation.y, m.orientation.z];
         if !values.iter().all(|v| v.is_finite()) {
             continue;
         }
+        // serde_json writes numbers several times faster than `format!`,
+        // and every moving part's six go out each step.
         entry.clear();
-        let _ = write!(entry, "[{}", m.id.to_bits());
+        entry.push(b'[');
+        let _ = serde_json::to_writer(&mut entry, &m.id.to_bits());
         for v in values {
-            let _ = write!(entry, ",{v}");
+            entry.push(b',');
+            let _ = serde_json::to_writer(&mut entry, &v);
         }
-        entry.push(']');
+        entry.push(b']');
         if count > 0 && current.len() + entry.len() + 3 > lane::ROOM {
-            current.push_str("]}");
-            out.push(std::mem::replace(&mut current, head.clone()).into_bytes());
+            current.extend_from_slice(b"]}");
+            out.push(std::mem::replace(&mut current, head.clone()));
             count = 0;
         }
         if count > 0 {
-            current.push(',');
+            current.push(b',');
         }
-        current.push_str(&entry);
+        current.extend_from_slice(&entry);
         count += 1;
     }
     if count > 0 {
-        current.push_str("]}");
-        out.push(current.into_bytes());
+        current.extend_from_slice(b"]}");
+        out.push(current);
     }
     out
 }
@@ -2427,30 +2442,46 @@ impl Joined {
         let Some(moves) = message.get("m").and_then(Json::as_array) else { return };
         for entry in moves {
             let Some(entry) = entry.as_array().filter(|e| e.len() == 7) else { continue };
-            let Some(id) = entry[0].as_u64().and_then(|b| self.local(b)) else { continue };
+            let Some(bits) = entry[0].as_u64() else { continue };
             let mut v = [0f32; 6];
-            if !entry[1..].iter().zip(&mut v).all(|(json, v)| {
+            for (json, v) in entry[1..].iter().zip(&mut v) {
                 *v = json.as_f64().unwrap_or(f64::NAN) as f32;
-                v.is_finite()
-            }) {
-                continue;
             }
-            if self.motion_at.get(&id).is_some_and(|at| *at >= step) {
-                continue;
-            }
-            let ours = self.owning
-                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
-            if ours {
-                continue;
-            }
-            let (Some(from), Some(_)) =
-                (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
-            else {
-                continue;
-            };
-            self.motion_at.insert(id, step);
-            self.glide_to(tree, id, from, Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+            self.take_move(tree, step, bits, v);
         }
+    }
+
+    /// An `mo` datagram read straight into its moves, without building a
+    /// JSON tree on the way: a step's moves fill hundreds of datagrams, so
+    /// this is most of what a joined computer reads each step. `false`
+    /// when it isn't in the shape [`motion_datagrams`] writes.
+    fn take_moves_raw(&mut self, tree: &mut InstanceTree, body: &[u8]) -> bool {
+        let Ok(moves) = serde_json::from_slice::<MotionMessage>(body) else { return false };
+        for (bits, x, y, z, rx, ry, rz) in moves.m {
+            self.take_move(tree, moves.s, bits, [x, y, z, rx, ry, rz]);
+        }
+        true
+    }
+
+    /// One move from an `mo` datagram: the host's instance `bits` was at
+    /// position `v[..3]` and orientation `v[3..]` on `step`.
+    fn take_move(&mut self, tree: &mut InstanceTree, step: u64, bits: u64, v: [f32; 6]) {
+        let Some(id) = self.local(bits) else { return };
+        if !v.iter().all(|v| v.is_finite()) || self.motion_at.get(&id).is_some_and(|at| *at >= step) {
+            return;
+        }
+        let ours = self.owning
+            && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+        if ours {
+            return;
+        }
+        let (Some(from), Some(_)) =
+            (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
+        else {
+            return;
+        };
+        self.motion_at.insert(id, step);
+        self.glide_to(tree, id, from, Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
     }
 
     /// Sends `message` on the datagram lane; `false` when it has to go
@@ -2468,17 +2499,15 @@ impl Joined {
     }
 
     /// What came on the datagram lane since last time.
-    fn receive_fast(&mut self, now: Instant) -> Vec<Json> {
+    fn receive_fast(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut messages = Vec::new();
         let (Some(udp), Some(lane)) = (&self.udp, self.conn.lane.as_mut()) else { return messages };
         let mut buf = [0u8; 2048];
         for _ in 0..MOST_DATAGRAMS_IN {
             match udp.recv(&mut buf) {
                 Ok(n) => {
-                    if let Some((body, _)) = lane.open(&buf[..n], now)
-                        && let Ok(message) = serde_json::from_slice::<Json>(&body)
-                    {
-                        messages.push(message);
+                    if let Some((body, _)) = lane.open(&buf[..n], now) {
+                        messages.push(body);
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -4137,7 +4166,11 @@ impl PlaySession {
 
         // What came on the datagram lane: moves of the host's parts, and
         // unreliable events.
-        for message in joined.receive_fast(Instant::now()) {
+        for body in joined.receive_fast(Instant::now()) {
+            if body.starts_with(MOTION_HEAD) && joined.take_moves_raw(&mut tree.borrow_mut(), &body) {
+                continue;
+            }
+            let Ok(message) = serde_json::from_slice::<Json>(&body) else { continue };
             match message.get("t").and_then(Json::as_str).unwrap_or("") {
                 "mo" => joined.take_moves(&mut tree.borrow_mut(), &message),
                 "event" => {
@@ -4644,6 +4677,16 @@ mod tests {
             let message: Json = serde_json::from_slice(d).unwrap();
             assert_eq!(message["t"], "mo");
             assert_eq!(message["s"], 42);
+            // The quick reading a joined computer does gives the same moves.
+            assert!(d.starts_with(MOTION_HEAD));
+            let quick: MotionMessage = serde_json::from_slice(d).unwrap();
+            assert_eq!(quick.s, 42);
+            assert_eq!(quick.m.len(), message["m"].as_array().unwrap().len());
+            for (i, (id, x, _, _, _, _, rz)) in quick.m.iter().enumerate() {
+                assert_eq!(*id, 1_000_000 + seen + i as u64);
+                assert_eq!(*x, (seen + i as u64) as f32 * 0.37);
+                assert_eq!(*rz, -179.99);
+            }
             for entry in message["m"].as_array().unwrap() {
                 assert_eq!(entry[0].as_u64().unwrap(), 1_000_000 + seen);
                 assert_eq!(entry[1].as_f64().unwrap() as f32, seen as f32 * 0.37);
