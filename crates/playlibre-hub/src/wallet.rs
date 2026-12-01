@@ -60,13 +60,74 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up wallets: {e}"))?;
     let _ = db.execute("ALTER TABLE items ADD COLUMN price INTEGER NOT NULL DEFAULT 0", []);
     for (id, name, kind, price, data) in crate::shop::items() {
+        let before: Option<String> = db
+            .query_row(
+                "SELECT data FROM items WHERE item_id = ?1 AND creator_id = 'playlibre'",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("could not set up the shop: {e}"))?;
         db.execute(
             "INSERT INTO items (item_id, creator_id, name, kind, data, wears, created, price)
              VALUES (?1, 'playlibre', ?2, ?3, ?4, 0, 0, ?5)
-             ON CONFLICT(item_id) DO UPDATE SET price = excluded.price WHERE items.creator_id = 'playlibre'",
+             ON CONFLICT(item_id) DO UPDATE SET price = excluded.price, name = excluded.name,
+                 data = excluded.data
+             WHERE items.creator_id = 'playlibre'",
             params![id, name, kind, data.to_string(), price],
         )
         .map_err(|e| format!("could not set up the shop: {e}"))?;
+        // A shop hat that was made better: whoever wears the old one gets
+        // the new one (a look keeps its own copy of the hat it wears).
+        if kind == "hat"
+            && let Some(old) = before.and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+            && old != data
+        {
+            renew_worn(db, &old, &data).map_err(|e| format!("could not set up the shop: {e}"))?;
+        }
+    }
+    for id in crate::shop::RETIRED {
+        db.execute("DELETE FROM items WHERE item_id = ?1 AND creator_id = 'playlibre'", params![id])
+            .map_err(|e| format!("could not set up the shop: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Puts `new` in place of the hat `old` in every look wearing it. A hat
+/// worn from the app has been read and written again, so its numbers
+/// may be a little off from the catalog's: they only need to be close.
+fn renew_worn(db: &Connection, old: &serde_json::Value, new: &serde_json::Value) -> rusqlite::Result<()> {
+    fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => (x - y).abs() < 1e-3,
+                _ => false,
+            },
+            (Value::Array(x), Value::Array(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y))
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+    let Some(name) = old.get("name").and_then(|n| n.as_str()) else { return Ok(()) };
+    let wearing: Vec<(String, String)> = {
+        let mut query = db.prepare("SELECT player_id, look FROM accounts WHERE look LIKE ?1")?;
+        let pattern = format!("%{}%", name.replace(['%', '_'], ""));
+        query.query_map(params![pattern], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    for (player_id, look) in wearing {
+        let Ok(mut look) = serde_json::from_str::<serde_json::Value>(&look) else { continue };
+        if look.get("item").is_some_and(|item| close(item, old)) {
+            look["item"] = new.clone();
+            db.execute(
+                "UPDATE accounts SET look = ?2 WHERE player_id = ?1",
+                params![player_id, look.to_string()],
+            )?;
+        }
     }
     Ok(())
 }
