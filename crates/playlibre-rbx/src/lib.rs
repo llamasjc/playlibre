@@ -933,6 +933,20 @@ impl<'a> Importer<'a> {
             }
             return true;
         }
+        // The material service's per-material variant names (`PlasticName`):
+        // not for scripts, but they choose how parts look.
+        if class == ClassKind::MaterialService
+            && let Some(material) = name.strip_suffix(playlibre_instance::surface::OVERRIDE_SUFFIX)
+            && playlibre_instance::surface::material_from_api_name(material).is_some()
+        {
+            if let Variant::String(variant) = value
+                && !variant.is_empty()
+                && tree.set_extra(id, name, Some(PropertyValue::String(variant.clone()))).is_ok()
+            {
+                self.report.properties += 1;
+            }
+            return true;
+        }
         match (name, value) {
             // Read before anything is made (see `collision`).
             ("CollisionGroups" | "CollisionGroupData", _) if class == ClassKind::Workspace => true,

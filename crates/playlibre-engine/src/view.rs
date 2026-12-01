@@ -85,6 +85,12 @@ pub struct PartMeshFile(pub String);
 #[derive(Component, Debug, Clone, PartialEq, Eq, Default)]
 pub struct PartMeshTexture(pub String);
 
+/// The pictures a part's surface is drawn with instead of its material's
+/// look: from a surface appearance inside it or the material variant it
+/// uses (see [`playlibre_instance::surface`]). None for most parts.
+#[derive(Component, Debug, Clone, PartialEq, Default)]
+pub struct PartSurface(pub Option<std::sync::Arc<playlibre_instance::surface::SurfaceLook>>);
+
 /// The transform that draws a part of `shape` and `size` at `pos` with `orientation`.
 ///
 /// Meshes are unit-sized; balls use their smallest side and cylinders (which
@@ -229,6 +235,73 @@ struct PartSync {
     /// that log's epoch.
     moved_read: usize,
     moved_epoch: u64,
+    /// The game's material variants, gathered again when they change.
+    variants: playlibre_instance::surface::Variants,
+    /// Each surface appearance a drawn part uses, to the part, and back.
+    appearance_part: FastMap<InstanceId, InstanceId>,
+    part_appearance: FastMap<InstanceId, InstanceId>,
+}
+
+impl PartSync {
+    /// Parts whose surface may have changed though they didn't: a surface
+    /// appearance put in, changed or taken out, or a material variant (or
+    /// the material service) changed, which may change any part. Reads the
+    /// logs from where the view last read them.
+    fn surface_changes(&mut self, tree: &InstanceTree, tree_ptr: usize, out: &mut Vec<InstanceId>) -> bool {
+        use playlibre_instance::surface::{MATERIAL_VARIANT, SURFACE_APPEARANCE, is_kept_class};
+        let (epoch, touched) = tree.touched_since(self.read);
+        let (moved_epoch, moved) = tree.moved_since(self.moved_read);
+        if self.tree != tree_ptr || epoch != self.epoch || moved_epoch != self.moved_epoch {
+            return true;
+        }
+        let service = tree.service(playlibre_instance::ClassKind::MaterialService);
+        let mut all = false;
+        for &id in touched.iter().chain(moved) {
+            if let Some(part) = self.appearance_part.get(&id) {
+                out.push(*part);
+            }
+            let Ok(class) = tree.class(id) else {
+                all |= self.variants.ids().any(|v| v == id);
+                continue;
+            };
+            if class.is_a(ClassKind::Part) {
+                continue;
+            }
+            if is_kept_class(tree, id, SURFACE_APPEARANCE) {
+                if let Ok(Some(parent)) = tree.parent(id) {
+                    out.push(parent);
+                }
+                continue;
+            }
+            if !all
+                && (Some(id) == service
+                    || is_kept_class(tree, id, MATERIAL_VARIANT)
+                    || service.is_some_and(|s| tree.is_descendant_of(id, s).unwrap_or(false))
+                    || self.variants.ids().any(|v| v == id))
+            {
+                all = true;
+            }
+        }
+        // A folder of variants moved out of the service.
+        if !all && !moved.is_empty() && !self.variants.is_empty() {
+            all = self
+                .variants
+                .ids()
+                .any(|v| !service.is_some_and(|s| tree.is_descendant_of(v, s).unwrap_or(false)));
+        }
+        all
+    }
+
+    /// Notes which surface appearance (if any) a part now draws with.
+    fn note_surface(&mut self, part: InstanceId, surface: &PartSurface) {
+        if let Some(old) = self.part_appearance.remove(&part) {
+            self.appearance_part.remove(&old);
+        }
+        if let Some(look) = surface.0.as_ref().filter(|l| !l.from_variant) {
+            self.part_appearance.insert(part, look.source);
+            self.appearance_part.insert(look.source, part);
+        }
+    }
 }
 
 /// Each part's entity, and the revision of the part it last showed.
@@ -385,6 +458,7 @@ type PartPieces = (
     &'static mut PartGeometry,
     &'static mut PartMeshFile,
     &'static mut PartMeshTexture,
+    &'static mut PartSurface,
 );
 
 /// Mirrors workspace parts onto entities.
@@ -462,6 +536,21 @@ fn sync_parts(
         scan && !full && !periodic && moved_epoch == sync.moved_epoch && came_or_went.len() < 20_000;
 
     let mut work: Vec<InstanceId> = Vec::new();
+    // Surfaces that changed without their part changing.
+    let mut resurfaced = Vec::new();
+    let every_surface = sync.surface_changes(&tree, tree_ptr, &mut resurfaced);
+    if every_surface {
+        sync.variants = playlibre_instance::surface::Variants::gather(&tree);
+        work.extend(entities.0.keys().copied());
+    } else {
+        work.extend(resurfaced.into_iter().filter(|id| entities.0.contains_key(id)));
+    }
+    if sync.frames.is_multiple_of(120) {
+        let PartEntities(spawned, _) = &*entities;
+        sync.part_appearance.retain(|part, _| spawned.contains_key(part));
+        let PartSync { part_appearance, appearance_part, .. } = &mut *sync;
+        appearance_part.retain(|_, part| part_appearance.contains_key(part));
+    }
     if full {
         // Everything spawned is compared with its revision below.
     } else {
@@ -672,11 +761,16 @@ fn sync_parts(
             PartAppearance { color, transparency, material, texture_repeat, reflectance, shadow };
         let name = tree.name(id).unwrap_or_default();
         let geometry = PartGeometry(shape);
+        let surface = PartSurface(
+            playlibre_instance::surface::surface_of(&tree, id, &sync.variants).map(std::sync::Arc::new),
+        );
+        sync.note_surface(id, &surface);
 
         match spawned.get(&id).and_then(|e| parts.get_mut(*e).ok()) {
-            Some((mut t, mut a, mut n, mut g, mut m, mut mt)) => {
+            Some((mut t, mut a, mut n, mut g, mut m, mut mt, mut sf)) => {
                 m.set_if_neq(mesh_file);
                 mt.set_if_neq(mesh_texture);
+                sf.set_if_neq(surface);
                 t.set_if_neq(transform);
                 a.set_if_neq(appearance);
                 // (Compared first: a part that moves every frame keeps its name.)
@@ -696,6 +790,7 @@ fn sync_parts(
                         geometry,
                         mesh_file,
                         mesh_texture,
+                        surface,
                     ))
                     .id();
                 spawned.insert(id, entity);
@@ -722,6 +817,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
             .init_resource::<SharedMaterials>()
+            .init_resource::<crate::surfaces::SurfacePictures>()
             .init_resource::<crate::clusters::Clusters>()
             .add_systems(
                 PostUpdate,
@@ -732,6 +828,7 @@ impl Plugin for RenderPlugin {
                     use_mesh_files,
                     model_detail,
                     shape_detail,
+                    crate::surfaces::use_surfaces,
                     use_mesh_textures,
                     crate::clusters::cluster_parts,
                 )
@@ -2035,7 +2132,7 @@ pub(crate) struct SharedMaterials(std::collections::HashMap<LookKey, Handle<Stan
 pub(crate) struct LookKey([u16; 4], u16, Material, u16, u16);
 
 impl LookKey {
-    fn of(a: &PartAppearance) -> Self {
+    pub(crate) fn of(a: &PartAppearance) -> Self {
         let c = a.color.to_srgba();
         let q = |x: f32| (x.clamp(0.0, 1.0) * 1000.0).round() as u16;
         let colour = [q(c.red), q(c.green), q(c.blue), q(c.alpha)];
@@ -2089,6 +2186,7 @@ type ChangedLook<'a> = (
     &'a mut Visibility,
     Has<bevy::light::NotShadowCaster>,
     &'a PartMeshTexture,
+    Has<crate::surfaces::SurfaceShown>,
 );
 
 fn update_materials(
@@ -2098,9 +2196,10 @@ fn update_materials(
     mut shared: ResMut<SharedMaterials>,
     mut changed: Query<ChangedLook, Changed<PartAppearance>>,
 ) {
-    for (entity, appearance, mut handle, mut visibility, shadowless, texture) in &mut changed {
-        // A part with its own picture has its own material (see use_mesh_textures).
-        if texture.0.is_empty() {
+    for (entity, appearance, mut handle, mut visibility, shadowless, texture, surfaced) in &mut changed {
+        // A part with its own picture has its own material (see
+        // use_mesh_textures), as has one with a surface (see use_surfaces).
+        if texture.0.is_empty() && !surfaced {
             let wanted = shared.get(appearance, &textures, &mut materials);
             if handle.0 != wanted {
                 handle.0 = wanted;
@@ -2221,12 +2320,21 @@ fn model_detail(
 /// with its rough copy.
 const FAR_SHAPE: f32 = 25.0;
 
+/// A part whose shape may be drawn with fewer sides far away.
+type DetailedShape = (
+    &'static PartGeometry,
+    &'static PartMeshFile,
+    &'static Transform,
+    &'static Visibility,
+    &'static mut Mesh3d,
+);
+
 /// Draws balls and cylinders far from the camera with fewer sides, a few
 /// times a second. Parts merged into a cluster are left as they are.
 fn shape_detail(
     part_meshes: Res<PartMeshes>,
     cameras: Query<&GlobalTransform, (With<Camera3d>, Without<PartLink>)>,
-    mut parts: Query<(&PartGeometry, &PartMeshFile, &Transform, &Visibility, &mut Mesh3d), With<PartLink>>,
+    mut parts: Query<DetailedShape, (With<PartLink>, Without<crate::surfaces::SurfaceShown>)>,
     mut frame: Local<u32>,
 ) {
     *frame = frame.wrapping_add(1);
@@ -2289,7 +2397,7 @@ fn use_mesh_textures(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
-    mut parts: Query<TexturedPart>,
+    mut parts: Query<TexturedPart, Without<crate::surfaces::SurfaceShown>>,
 ) {
     // Other folders: the same names may be other pictures now, so waiting
     // parts look again. Files from the Hub: the pictures that couldn't be
