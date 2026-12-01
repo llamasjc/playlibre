@@ -1,0 +1,250 @@
+//! Parallel Luau: scripts under Actors run in their own VMs, and what they
+//! desynchronize runs on several cores at once.
+
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
+use playlibre_script::{ScriptRuntime, names};
+
+fn printed(rt: &ScriptRuntime) -> Vec<String> {
+    let mut out: Vec<String> = rt.take_output().into_iter().map(|l| l.text).collect();
+    out.sort();
+    out
+}
+
+fn add_script(tree: &mut InstanceTree, parent: InstanceId, name: &str, source: &str) {
+    let script = tree.create(ClassKind::Script, name).unwrap();
+    tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+    tree.set_parent(script, Some(parent)).unwrap();
+}
+
+fn add_actor(tree: &mut InstanceTree, name: &str, source: &str) -> InstanceId {
+    let actor = tree.create(ClassKind::Model, name).unwrap();
+    tree.set_extra(actor, names::STAND_IN, Some(PropertyValue::String("Actor".into()))).unwrap();
+    let workspace = tree.workspace();
+    tree.set_parent(actor, Some(workspace)).unwrap();
+    add_script(tree, actor, "Work", source);
+    actor
+}
+
+fn start(tree: InstanceTree) -> ScriptRuntime {
+    let rt = ScriptRuntime::new_with_tree(tree).unwrap();
+    let errors = rt.run_tree_scripts();
+    assert!(errors.is_empty(), "{errors:?}");
+    rt
+}
+
+fn play(rt: &ScriptRuntime, frames: usize) {
+    for _ in 0..frames {
+        let errors = rt.step(1.0 / 30.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        let changes = rt.tree().borrow_mut().drain_changes();
+        let errors = rt.fire_changes(&changes);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[test]
+fn desynchronized_code_reads_the_game_and_writes_after_synchronizing() {
+    let mut tree = InstanceTree::new();
+    add_actor(
+        &mut tree,
+        "Counter",
+        r#"
+        local part = Instance.new("Part")
+        part.Name = "Target"
+        part.Position = Vector3.new(1, 2, 3)
+        part.Parent = script.Parent
+        task.desynchronize()
+        -- Reads (and raycasts) are fine in parallel.
+        local y = part.Position.Y
+        local hit = workspace:Raycast(Vector3.new(1, 50, 3), Vector3.new(0, -100, 0))
+        local ok, err = pcall(function() part.Name = "Nope" end)
+        task.synchronize()
+        part.Name = "Seen " .. y .. " " .. tostring(hit ~= nil)
+        print(part.Name)
+        "#,
+    );
+    let rt = start(tree);
+    play(&rt, 2);
+    assert_eq!(printed(&rt), ["Seen 2 true"]);
+}
+
+#[test]
+fn changing_the_game_in_parallel_is_an_error() {
+    let mut tree = InstanceTree::new();
+    add_actor(
+        &mut tree,
+        "Writer",
+        r#"
+        task.desynchronize()
+        workspace.Gravity = 10
+        "#,
+    );
+    let rt = start(tree);
+    let errors = rt.step(1.0 / 30.0);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("not safe to call in parallel"), "{errors:?}");
+    assert_ne!(rt.tree().borrow().get_number(rt.tree().borrow().workspace(), Property::Gravity), Some(10.0));
+}
+
+#[test]
+fn connect_parallel_and_messages_reach_the_actor() {
+    let mut tree = InstanceTree::new();
+    add_actor(
+        &mut tree,
+        "Worker",
+        r#"
+        local actor = script:GetActor()
+        actor:BindToMessageParallel("square", function(n)
+            local result = n * n
+            task.synchronize()
+            print("square", result)
+        end)
+        actor:BindToMessage("hello", function(who) print("hello", who.Name) end)
+        local beats = 0
+        local conn
+        conn = game:GetService("RunService").Heartbeat:ConnectParallel(function()
+            beats += 1
+            if beats == 2 then
+                task.synchronize()
+                print("beats", beats)
+                conn:Disconnect()
+            end
+        end)
+        "#,
+    );
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Boss",
+        r#"
+        task.wait()
+        local actor = workspace.Worker
+        actor:SendMessage("square", 12)
+        actor:SendMessage("hello", workspace)
+        "#,
+    );
+    let rt = start(tree);
+    play(&rt, 4);
+    assert_eq!(printed(&rt), ["beats 2", "hello Workspace", "square 144"]);
+}
+
+#[test]
+fn shared_tables_and_bindable_events_reach_every_vm() {
+    let mut tree = InstanceTree::new();
+    let workspace = tree.workspace();
+    let done = tree.create(ClassKind::BindableEvent, "Done").unwrap();
+    tree.set_parent(done, Some(workspace)).unwrap();
+    add_script(
+        &mut tree,
+        workspace,
+        "Total",
+        r#"
+        local totals = SharedTable.new({ count = 0 })
+        game:GetService("SharedTableRegistry"):SetSharedTable("totals", totals)
+        local heard = 0
+        workspace.Done.Event:Connect(function(from, info)
+            heard += 1
+            if heard == 6 then
+                print("count", totals.count, info.size, SharedTable.size(totals))
+            end
+        end)
+        "#,
+    );
+    for i in 0..6 {
+        add_actor(
+            &mut tree,
+            &format!("Adder{i}"),
+            r#"
+            local totals = game:GetService("SharedTableRegistry"):GetSharedTable("totals")
+            task.desynchronize()
+            for _ = 1, 1000 do
+                SharedTable.increment(totals, "count", 1)
+            end
+            task.synchronize()
+            workspace.Done:Fire(script.Parent.Name, { size = 3 })
+            "#,
+        );
+    }
+    let rt = ScriptRuntime::new_with_tree(tree).unwrap();
+    // The total is set up (it starts first) before the Actors add to it.
+    let errors = rt.run_scripts(rt.tree().borrow().service(ClassKind::Workspace).unwrap());
+    assert!(errors.is_empty(), "{errors:?}");
+    play(&rt, 3);
+    assert_eq!(printed(&rt), ["count 6000 3 1"]);
+}
+
+/// Several Actors' parallel code really runs at the same time: each waits
+/// (spinning, for at most a few seconds) until another one is running too.
+#[test]
+fn actors_run_on_several_cores_at_once() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let mut tree = InstanceTree::new();
+    for i in 0..4 {
+        add_actor(
+            &mut tree,
+            &format!("Spinner{i}"),
+            r#"
+            local state = game:GetService("SharedTableRegistry"):GetSharedTable("state")
+            task.desynchronize()
+            SharedTable.increment(state, "running", 1)
+            local start = os.clock()
+            local most = 0
+            while os.clock() - start < 3 do
+                most = math.max(most, state.running)
+                if most >= 2 then break end
+            end
+            SharedTable.update(state, "most", function(old) return math.max(old or 0, most) end)
+            SharedTable.increment(state, "running", -1)
+            task.synchronize()
+            print("most", state.most >= 2)
+            "#,
+        );
+    }
+    let rt = start(tree);
+    play(&rt, 2);
+    assert_eq!(printed(&rt), ["most true", "most true", "most true", "most true"]);
+}
+
+/// How much faster four Actors' work is than the same work in one script.
+/// Run with `cargo test --release -p playlibre-script --test parallel -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing, for people to read"]
+fn parallel_speed_up() {
+    const WORK: &str = r#"
+        local n = 0
+        for i = 1, 30000000 do n += math.sqrt(i) % 3 end
+        return n
+    "#;
+    let serial = {
+        let mut tree = InstanceTree::new();
+        let workspace = tree.workspace();
+        add_script(
+            &mut tree,
+            workspace,
+            "All",
+            &format!("task.wait() local function work() {WORK} end for _ = 1, 4 do work() end"),
+        );
+        let rt = start(tree);
+        let started = std::time::Instant::now();
+        play(&rt, 1);
+        started.elapsed()
+    };
+    let parallel = {
+        let mut tree = InstanceTree::new();
+        for i in 0..4 {
+            add_actor(
+                &mut tree,
+                &format!("A{i}"),
+                &format!("task.wait() task.desynchronize() local function work() {WORK} end work()"),
+            );
+        }
+        let rt = start(tree);
+        let started = std::time::Instant::now();
+        play(&rt, 1);
+        started.elapsed()
+    };
+    println!("one script: {serial:?}, four actors: {parallel:?}");
+}

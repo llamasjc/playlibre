@@ -320,6 +320,25 @@ fn instance_key(id: InstanceId) -> String {
     id.to_bits().to_string()
 }
 
+/// A message for `actor` reached this VM: runs the handlers bound here.
+pub(crate) fn actor_receive(
+    lua: &Lua,
+    actor: InstanceId,
+    topic: &str,
+    args: &serde_json::Value,
+) -> mlua::Result<()> {
+    let receive: Function = layer(lua)?.get("actor_receive")?;
+    let mut all = crate::net::decode_args(lua, args)?;
+    all.push_front(Value::String(lua.create_string(topic)?));
+    all.push_front(Value::String(lua.create_string(instance_key(actor))?));
+    receive.call::<()>(all)
+}
+
+/// `f`, made to desynchronize before each call (`ConnectParallel`).
+pub(crate) fn in_parallel(lua: &Lua, f: Function) -> mlua::Result<Function> {
+    layer(lua)?.get::<Function>("in_parallel")?.call(f)
+}
+
 fn lookup(lua: &Lua, key_id: String, obj: Value, key: &str, groups: Table) -> mlua::Result<Option<Value>> {
     let index: Function = layer(lua)?.get("index")?;
     let (found, value): (bool, Value) = index.call((key_id, obj, key, groups))?;

@@ -1,0 +1,292 @@
+//! Parallel Luau: the guards that keep scripts running on worker threads
+//! away from what only the main thread may touch.
+//!
+//! Scripts under an Actor run in a VM of their own (a lane, see
+//! [`crate::lanes`]). Each frame, after the serial step, the code those
+//! scripts desynchronized runs on worker threads, one lane per thread,
+//! while the main thread waits. During that phase a worker may read the
+//! game (the tree is frozen: nothing changes it) and use what belongs to
+//! its own VM, and nothing else. Everything a lane shares with the other
+//! VMs goes through [`Shared`], [`SharedCell`] or [`TreeHandle`], which
+//! refuse a worker: the script gets the reference platform's error
+//! ("not safe to call in parallel") instead of a data race.
+//!
+//! The unsafe code here is the frozen view (a pointer to the tree the main
+//! thread holds borrowed for the phase) and moving a lane's VM to a worker.
+
+#![allow(unsafe_code)]
+
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::rc::Rc;
+
+use playlibre_instance::InstanceTree;
+use playlibre_instance::geometry::PartIndex;
+
+/// What a worker thread reads while its lane runs in parallel.
+#[derive(Clone, Copy)]
+struct Frozen {
+    tree: *const InstanceTree,
+    index: *const PartIndex,
+}
+
+thread_local! {
+    static PHASE: Cell<Option<Frozen>> = const { Cell::new(None) };
+}
+
+/// Whether this thread is running a lane's parallel code right now.
+pub(crate) fn active() -> bool {
+    PHASE.with(|p| p.get().is_some())
+}
+
+/// The error a script gets for touching, in parallel, what only serial code may.
+#[derive(Debug, Clone)]
+pub(crate) struct NotParallelSafe(pub(crate) String);
+
+/// Stops the running parallel code: `what` isn't safe to use in parallel.
+///
+/// Raised as an unwind without the panic hook (it is no crash), before
+/// anything shared was touched; [`catch`] turns it back into a script
+/// error where the worker resumed the thread.
+pub(crate) fn forbid(what: &str) -> ! {
+    std::panic::resume_unwind(Box::new(NotParallelSafe(format!(
+        "{what} is not safe to call in parallel; call task.synchronize() first"
+    ))))
+}
+
+#[inline]
+fn check(what: &str) {
+    if active() {
+        forbid(what);
+    }
+}
+
+/// Runs `f`, turning a [`forbid`] inside it into its message. Any other
+/// panic carries on.
+pub(crate) fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => Ok(r),
+        Err(payload) => match payload.downcast::<NotParallelSafe>() {
+            Ok(e) => Err(e.0),
+            Err(other) => std::panic::resume_unwind(other),
+        },
+    }
+}
+
+/// Marks this thread as running parallel code that reads `tree` and
+/// `index`, for as long as `f` runs.
+///
+/// # Safety
+///
+/// Nothing may change `tree` or `index` until this returns, and both must
+/// outlive it. The caller holds them borrowed (shared) on the main thread
+/// for the whole phase.
+pub(crate) unsafe fn enter<R>(tree: &InstanceTree, index: &PartIndex, f: impl FnOnce() -> R) -> R {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            PHASE.with(|p| p.set(None));
+        }
+    }
+    PHASE.with(|p| p.set(Some(Frozen { tree, index })));
+    let _leave = Leave;
+    f()
+}
+
+fn frozen() -> Option<Frozen> {
+    PHASE.with(|p| p.get())
+}
+
+/// State the main VM shares with its lanes. Only the main thread may
+/// touch it (in parallel code, any use is refused).
+pub(crate) struct Shared<T> {
+    inner: Rc<RefCell<T>>,
+    what: &'static str,
+}
+
+impl<T> Shared<T> {
+    pub(crate) fn new(value: T, what: &'static str) -> Self {
+        Self { inner: Rc::new(RefCell::new(value)), what }
+    }
+
+    /// Another handle on the same state, for a lane.
+    pub(crate) fn share(&self) -> Self {
+        check(self.what);
+        Self { inner: self.inner.clone(), what: self.what }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn borrow(&self) -> Ref<'_, T> {
+        check(self.what);
+        self.inner.borrow()
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, T> {
+        check(self.what);
+        self.inner.borrow_mut()
+    }
+}
+
+/// [`Shared`] for a small `Copy` value.
+pub(crate) struct SharedCell<T: Copy> {
+    inner: Rc<Cell<T>>,
+    what: &'static str,
+}
+
+impl<T: Copy> SharedCell<T> {
+    pub(crate) fn new(value: T, what: &'static str) -> Self {
+        Self { inner: Rc::new(Cell::new(value)), what }
+    }
+
+    pub(crate) fn share(&self) -> Self {
+        check(self.what);
+        Self { inner: self.inner.clone(), what: self.what }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> T {
+        check(self.what);
+        self.inner.get()
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, value: T) {
+        check(self.what);
+        self.inner.set(value)
+    }
+
+    #[inline]
+    pub(crate) fn replace(&self, value: T) -> T {
+        check(self.what);
+        self.inner.replace(value)
+    }
+}
+
+/// The game's tree as scripts reach it: the shared tree on the main
+/// thread, read-only (and frozen) in parallel code.
+pub(crate) struct TreeHandle {
+    shared: crate::SharedTree,
+}
+
+/// A read of the tree (see [`TreeHandle::borrow`]).
+pub(crate) enum TreeRef<'a> {
+    Live(Ref<'a, InstanceTree>),
+    Frozen(&'a InstanceTree),
+}
+
+impl std::ops::Deref for TreeRef<'_> {
+    type Target = InstanceTree;
+
+    #[inline]
+    fn deref(&self) -> &InstanceTree {
+        match self {
+            TreeRef::Live(t) => t,
+            TreeRef::Frozen(t) => t,
+        }
+    }
+}
+
+impl TreeHandle {
+    pub(crate) fn new(shared: crate::SharedTree) -> Self {
+        Self { shared }
+    }
+
+    /// Another handle on the same tree, for a lane.
+    pub(crate) fn share(&self) -> Self {
+        check("starting scripts");
+        Self { shared: self.shared.clone() }
+    }
+
+    /// The shared tree itself (main thread only).
+    pub(crate) fn rc(&self) -> &crate::SharedTree {
+        check("this");
+        &self.shared
+    }
+
+    /// Reads the tree.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn borrow(&self) -> TreeRef<'_> {
+        match frozen() {
+            // SAFETY: `enter`'s caller keeps the tree borrowed, unchanged,
+            // for as long as this thread runs parallel code.
+            Some(f) => TreeRef::Frozen(unsafe { &*f.tree }),
+            None => TreeRef::Live(self.shared.borrow()),
+        }
+    }
+
+    /// Reads the tree, unless it is being changed.
+    pub(crate) fn try_borrow(&self) -> Result<TreeRef<'_>, std::cell::BorrowError> {
+        match frozen() {
+            // SAFETY: as in `borrow`.
+            Some(f) => Ok(TreeRef::Frozen(unsafe { &*f.tree })),
+            None => self.shared.try_borrow().map(TreeRef::Live),
+        }
+    }
+
+    /// Changes the tree. Refused in parallel code.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, InstanceTree> {
+        check("changing the game");
+        self.shared.borrow_mut()
+    }
+
+    pub(crate) fn try_borrow_mut(&self) -> Result<RefMut<'_, InstanceTree>, std::cell::BorrowMutError> {
+        check("changing the game");
+        self.shared.try_borrow_mut()
+    }
+}
+
+/// The part index raycasts and part queries use: the shared one on the
+/// main thread (caught up with the tree first), the frozen one in parallel.
+pub(crate) enum IndexRef<'a> {
+    Live(RefMut<'a, PartIndex>),
+    Frozen(&'a PartIndex),
+}
+
+impl std::ops::Deref for IndexRef<'_> {
+    type Target = PartIndex;
+
+    fn deref(&self) -> &PartIndex {
+        match self {
+            IndexRef::Live(i) => i,
+            IndexRef::Frozen(i) => i,
+        }
+    }
+}
+
+/// The index from [`Shared`] `index`, caught up with `tree`.
+pub(crate) fn part_index<'a>(index: &'a Shared<PartIndex>, tree: &InstanceTree) -> IndexRef<'a> {
+    match frozen() {
+        // SAFETY: as in `TreeHandle::borrow`: the main thread caught it up
+        // and keeps it unchanged for the whole phase.
+        Some(f) => IndexRef::Frozen(unsafe { &*f.index }),
+        None => {
+            let mut index = index.borrow_mut();
+            index.refresh(tree);
+            IndexRef::Live(index)
+        }
+    }
+}
+
+impl Shared<PartIndex> {
+    /// The index, for a phase's workers to read (see [`enter`]).
+    pub(crate) fn raw(&self) -> RefMut<'_, PartIndex> {
+        self.borrow_mut()
+    }
+}
+
+/// Values that can be sent across threads by moving them whole: a lane's
+/// VM goes to a worker for the parallel phase and comes back after.
+pub(crate) struct SendBox<T>(pub(crate) T);
+
+// SAFETY: a lane's VM (and everything inside it, including its handles on
+// shared state) is only ever used by one thread at a time: the main thread
+// hands it to exactly one worker for the phase and waits for that worker
+// to hand it back. While it is away, the main thread touches neither the
+// lane nor the state it shares (the [`Shared`] guards refuse the worker),
+// so no reference count or borrow flag is ever touched from two threads.
+unsafe impl<T> Send for SendBox<T> {}

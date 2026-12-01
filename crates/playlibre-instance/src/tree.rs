@@ -250,20 +250,46 @@ pub struct InstanceTree {
     destroys: u64,
     /// The workspace's descendants of each class, kept while nothing in it
     /// is reparented: many systems ask for them every frame.
-    class_cache: std::cell::RefCell<ClassCache>,
+    class_cache: Cache<ClassCache>,
     /// The same for the whole game.
-    root_cache: std::cell::RefCell<ClassCache>,
+    root_cache: Cache<ClassCache>,
     /// The game's instances by class, kept up to date as they come and go.
     classes: ClassIndex,
     /// Where the workspace's parts are, for raycasts.
-    part_index: std::cell::RefCell<crate::geometry::PartIndex>,
+    part_index: Cache<crate::geometry::PartIndex>,
     /// How many instances of each class (by number) exist, destroyed but not
     /// yet purged ones included: a class with none needs no looking for.
     kind_counts: Vec<u32>,
     /// For parents with many children that someone looked a child up in by
     /// name: the first child of each name. Dropped for a parent whenever its
     /// children or their names change, and rebuilt when next asked.
-    child_names: std::cell::RefCell<foldhash::HashMap<InstanceId, foldhash::HashMap<String, InstanceId>>>,
+    child_names: Cache<foldhash::HashMap<InstanceId, foldhash::HashMap<String, InstanceId>>>,
+}
+
+/// A cache the tree fills in as it is read. Behind a lock, so that a tree
+/// can be read from several threads at once (scripts of different Actors
+/// read the game in parallel).
+#[derive(Default)]
+struct Cache<T>(std::sync::Mutex<T>);
+
+impl<T> Cache<T> {
+    fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
+        // A panic while it was held leaves a cache, not the tree, half
+        // done; every user checks it is up to date before trusting it.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T: Clone> Clone for Cache<T> {
+    fn clone(&self) -> Self {
+        Cache(std::sync::Mutex::new(self.borrow_mut().clone()))
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Cache<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.borrow_mut().fmt(f)
+    }
 }
 
 /// Parents with fewer children than this are searched in order instead.
@@ -385,6 +411,12 @@ impl ClassIndex {
         fits.iter().filter_map(|n| stamps.get(usize::from(*n))).max().copied().unwrap_or(0)
     }
 }
+
+// Scripts read one tree from several threads at once.
+const _: () = {
+    const fn sync<T: Sync + Send>() {}
+    sync::<InstanceTree>();
+};
 
 impl Default for InstanceTree {
     fn default() -> Self {

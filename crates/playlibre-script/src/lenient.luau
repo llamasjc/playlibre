@@ -58,7 +58,14 @@ function Signal:Connect(fn)
 	conn.disconnect = conn.Disconnect
 	return conn
 end
-Signal.ConnectParallel = Signal.Connect
+-- Each call desynchronizes first: under an Actor the handler runs in the
+-- parallel phase (elsewhere desynchronizing does nothing).
+function Signal:ConnectParallel(fn)
+	return self:Connect(function(...)
+		task.desynchronize()
+		return fn(...)
+	end)
+end
 Signal.connect = Signal.Connect
 
 function Signal:Once(fn)
@@ -1649,33 +1656,56 @@ add(methods, "ReplicatedStorage", {
 	end,
 })
 plain_signals("ReplicatedStorage", { "FinishedReplicating" })
--- Actors: messages go to the handlers bound for the topic, each in its own thread.
+-- Actors: messages go to the handlers bound for the topic, each in its own
+-- thread. SendMessage goes through Rust: the handlers are usually in the
+-- Actor's own VM (see lanes.rs), which gets the message at the next serial
+-- point, its values copied.
+local function bind_to_message(topic, fn)
+	local s = CURRENT
+	s.topics = s.topics or {}
+	s.topics[topic] = s.topics[topic] or {}
+	local list = s.topics[topic]
+	table.insert(list, fn)
+	local conn = { Connected = true }
+	conn.Disconnect = function()
+		conn.Connected = false
+		local i = table.find(list, fn)
+		if i then
+			table.remove(list, i)
+		end
+	end
+	return conn
+end
 add(methods, "Actor", {
 	BindToMessage = function(_, topic, fn)
-		local s = CURRENT
-		s.topics = s.topics or {}
-		s.topics[topic] = s.topics[topic] or {}
-		local list = s.topics[topic]
-		table.insert(list, fn)
-		local conn = { Connected = true }
-		conn.Disconnect = function()
-			conn.Connected = false
-			local i = table.find(list, fn)
-			if i then
-				table.remove(list, i)
-			end
-		end
-		return conn
+		return bind_to_message(topic, fn)
 	end,
-	SendMessage = function(_, topic, ...)
-		local list = CURRENT.topics and CURRENT.topics[topic]
-		-- On the reference platform handlers run on the Actor's own core: never held back for the frame.
-		for _, fn in ipairs(list and table.clone(list) or {}) do
-			task.__parallel_defer(fn, ...)
-		end
+	BindToMessageParallel = function(_, topic, fn)
+		return bind_to_message(topic, function(...)
+			task.desynchronize()
+			return fn(...)
+		end)
+	end,
+	SendMessage = function(self, topic, ...)
+		task.__actor_send(self, topic, ...)
 	end,
 })
-methods.Actor.BindToMessageParallel = methods.Actor.BindToMessage
+-- A message for an Actor reached this VM: its handlers here run.
+function L.actor_receive(key_id, topic, ...)
+	local s = store[key_id]
+	local list = s and s.topics and s.topics[topic]
+	-- On the reference platform handlers run on the Actor's own core: never held back for the frame.
+	for _, fn in ipairs(list and table.clone(list) or {}) do
+		task.__parallel_defer(fn, ...)
+	end
+end
+-- Makes a handler desynchronize first (`ConnectParallel`).
+function L.in_parallel(fn)
+	return function(...)
+		task.desynchronize()
+		return fn(...)
+	end
+end
 -- The Actor a script runs under, if any.
 local function get_actor(self)
 	local at = self.Parent
@@ -2686,25 +2716,20 @@ local function editable_mesh()
 	}, "editablemesh:" .. tostring(math.random()))
 end
 
-local shared_tables = {}
 
 local SERVICES = {
-	-- With one thread, one table per name is shared by every script.
+	-- Shared by every VM (see shared_table.rs).
 	SharedTableRegistry = {
 		methods = {
 			GetSharedTable = function(_, name)
-				local t = shared_tables[name]
-				if not t then
-					t = g.SharedTable.new()
-					shared_tables[name] = t
-				end
-				return t
+				return task.__shared_get(name)
 			end,
 			SetSharedTable = function(_, name, t)
-				shared_tables[name] = t
+				task.__shared_set(name, t)
 			end,
 		},
 	},
+
 	MaterialService = {
 		props = { Use2022Materials = true },
 		methods = {
@@ -4817,10 +4842,7 @@ end
 
 function L.globals()
 	State = Enum.HumanoidStateType
-	-- Parallel Luau: playlibre runs every script on one thread, so these
-	-- have nothing to switch.
-	g.task.synchronize = function() end
-	g.task.desynchronize = function() end
+	-- (task.synchronize and task.desynchronize are in bindings.rs.)
 	-- Profiler labels and memory categories: nothing to record them in.
 	local dbg = g.debug
 	dbg.profilebegin = function() end
@@ -4893,34 +4915,7 @@ function L.globals()
 			return content("Object", nil, obj)
 		end,
 	})
-	-- Tables shared between Actors: with one thread, a plain table is enough.
-	g.SharedTable = table.freeze({
-		new = function(t)
-			return t and table.clone(t) or {}
-		end,
-		clone = function(t, deep)
-			return table.clone(t)
-		end,
-		cloneAndFreeze = function(t)
-			return table.freeze(table.clone(t))
-		end,
-		isFrozen = table.isfrozen,
-		size = function(t)
-			local n = 0
-			for _ in pairs(t) do
-				n += 1
-			end
-			return n
-		end,
-		update = function(t, key, f)
-			t[key] = f(t[key])
-		end,
-		increment = function(t, key, by)
-			local old = t[key] or 0
-			t[key] = old + by
-			return old
-		end,
-	})
+	-- (SharedTable is in shared_table.rs.)
 	local shared_table = {}
 	g.shared = shared_table
 	g._G = shared_table
