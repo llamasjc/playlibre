@@ -804,6 +804,19 @@ impl ScriptRuntime {
         self.each(|lua| bindings::fire_with_instance(lua, bindings::SignalKind::PlayerAdded, player))
     }
 
+    /// `player` said `text` in the chat box: fires their `Chatted` event
+    /// and any TextChatCommand whose alias the line starts with, so admin
+    /// scripts and slash commands hear what players type.
+    pub fn player_chatted(&self, player: InstanceId, text: &str) -> Vec<ScriptError> {
+        if let Err(err) = lenient::player_chatted(&self.lua, player, text) {
+            bindings::host(&self.lua)
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: "Chat".to_owned(), message: err.to_string() });
+        }
+        bindings::take_errors(&self.lua)
+    }
+
     /// Fires the players service's leave event for `player`.
     /// Shuts the game down: runs what scripts gave `game:BindToClose`
     /// until it finishes (call after every player has left).

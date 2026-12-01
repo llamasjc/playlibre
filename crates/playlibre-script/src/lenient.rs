@@ -570,6 +570,12 @@ pub(crate) fn touch_event(
     layer(lua)?.get::<Function>("touch_event")?.call((id, phase, x, y, processed, time))
 }
 
+/// `player` typed `text` in the chat box (see `L.player_chatted`).
+pub(crate) fn player_chatted(lua: &Lua, player: InstanceId, text: &str) -> mlua::Result<()> {
+    let player = crate::bindings::push_instance(lua, player)?;
+    layer(lua)?.get::<Function>("player_chatted")?.call((player, text))
+}
+
 pub(crate) fn touch_tick(lua: &Lua, time: f64) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("touch_tick")?.call(time)
 }

@@ -53,7 +53,13 @@ pub fn name_colour(name: &str) -> egui::Color32 {
 
 impl TextChat {
     pub fn available(&self, session: Option<&PlaySession>) -> bool {
-        session.is_some_and(PlaySession::online) && self.level().is_some_and(|l| l != Chat::Off)
+        session.is_some_and(|s| self.level_in(s).is_some_and(|l| l != Chat::Off))
+    }
+
+    /// The chat level for this game. Alone, nobody else reads the chat box,
+    /// so it is always open for the game's own commands (such as `/load`).
+    fn level_in(&self, session: &PlaySession) -> Option<Chat> {
+        if session.online() { self.level() } else { Some(Chat::Standard) }
     }
 
     pub fn is_open(&self) -> bool {
@@ -153,9 +159,9 @@ impl TextChat {
         session: Option<&mut PlaySession>,
         under: Option<f32>,
     ) -> Option<String> {
-        let session = session.filter(|s| s.online())?;
-        let level = self.level().filter(|l| *l != Chat::Off)?;
-        let muted_by_hub = self.muted_by_hub();
+        let session = session?;
+        let level = self.level_in(session).filter(|l| *l != Chat::Off)?;
+        let muted_by_hub = session.online() && self.muted_by_hub();
         if !self.open && ui.input(|i| i.key_pressed(Key::Slash)) && !ui.ctx().egui_wants_keyboard_input() {
             self.open = true;
             self.focus = true;
@@ -228,7 +234,7 @@ impl TextChat {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         let typed = std::mem::take(&mut self.draft);
                         let typed = if level == Chat::Strict { strict_filter(&typed) } else { typed };
-                        if let (Some(said), Some(me)) = (session.say(&typed), self.me) {
+                        if let (Some(said), Some(me)) = (session.say(&typed), session.local_player()) {
                             let name = session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
                             self.lines.push_back(Line { from: me, name, text: said, at: now });
                         }

@@ -619,3 +619,49 @@ fn game_invites_go_to_the_app_and_say_whom_the_player_invited() {
     play(&rt, 0.1);
     assert_eq!(printed(&rt), ["closed true 2 1000000123 1000000456"]);
 }
+
+#[test]
+fn chat_box_lines_reach_admin_scripts_and_commands() {
+    let rt = runtime();
+    add_player(&rt, "llamas");
+    run(
+        &rt,
+        r#"
+        local Players = game:GetService("Players")
+        local TextChatService = game:GetService("TextChatService")
+        local admins = { "llamas" }
+        local function hook(player)
+            player.Chatted:Connect(function(msg)
+                if table.find(admins, player.Name) and msg:lower() == "/load" then
+                    print("loaded by", player.Name)
+                end
+            end)
+        end
+        Players.PlayerAdded:Connect(hook)
+        for _, p in Players:GetPlayers() do hook(p) end
+
+        local command = Instance.new("TextChatCommand")
+        command.PrimaryAlias = "/kick"
+        command.Parent = TextChatService:FindFirstChild("TextChatCommands")
+        command.Triggered:Connect(function(source, text)
+            print("command", source.Name, source.UserId == Players.llamas.UserId, text)
+        end)
+        local general = TextChatService.TextChannels.RBXGeneral
+        general.MessageReceived:Connect(function(m) print("got", m.Text) end)
+        print(pcall(function() return #TextChatService:GetDescendants() end))
+    "#,
+    );
+    let player = {
+        let tree = rt.tree().borrow();
+        let players = tree.service(ClassKind::Players).unwrap();
+        tree.find_first_child(players, "llamas").unwrap().unwrap()
+    };
+    assert!(rt.player_chatted(player, "/load").is_empty());
+    assert!(rt.player_chatted(player, "/kick bob").is_empty());
+    assert!(rt.player_chatted(player, "hello").is_empty());
+    play(&rt, 0.1);
+    assert_eq!(
+        printed(&rt),
+        ["true 0", "loaded by llamas", "got /load", "command llamas true /kick bob", "got hello"]
+    );
+}
