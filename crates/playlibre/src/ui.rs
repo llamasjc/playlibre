@@ -232,6 +232,27 @@ fn level_color(level: LogLevel) -> Color32 {
     }
 }
 
+/// The join code friends can use to come into the game this player is in,
+/// for game invites: this computer's own while it hosts, else the one it
+/// joined with.
+fn invite_code(editor: &Editor) -> Option<String> {
+    match &editor.tunnel {
+        Some(Tunnel::Host(tunnel)) => tunnel.code(),
+        Some(Tunnel::Join(tunnel)) => Some(tunnel.code().to_owned()),
+        None => editor.platform.social.joined.as_ref().map(|s| s.code.clone()),
+    }
+}
+
+/// The name of the game this player is in, for game invites.
+fn invite_game(editor: &Editor) -> String {
+    let social = &editor.platform.social;
+    match (&social.joined, &social.next_game) {
+        (Some(server), _) => server.game.clone(),
+        (None, Some(next)) => next.title.clone(),
+        (None, None) => String::new(),
+    }
+}
+
 fn log(engine: &mut EngineState, level: LogLevel, text: impl Into<String>) {
     let time = engine
         .session
@@ -5882,26 +5903,5 @@ mod tests {
         sort_rows(&mut rows, team_order, first);
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(names, ["Di", "Cy", "Ana", "bo"]);
-    }
-}
-
-/// The join code friends can use to come into the game this player is in,
-/// for game invites: this computer's own while it hosts, else the one it
-/// joined with.
-fn invite_code(editor: &Editor) -> Option<String> {
-    match &editor.tunnel {
-        Some(Tunnel::Host(tunnel)) => tunnel.code(),
-        Some(Tunnel::Join(tunnel)) => Some(tunnel.code().to_owned()),
-        None => editor.platform.social.joined.as_ref().map(|s| s.code.clone()),
-    }
-}
-
-/// The name of the game this player is in, for game invites.
-fn invite_game(editor: &Editor) -> String {
-    let social = &editor.platform.social;
-    match (&social.joined, &social.next_game) {
-        (Some(server), _) => server.game.clone(),
-        (None, Some(next)) => next.title.clone(),
-        (None, None) => String::new(),
     }
 }
