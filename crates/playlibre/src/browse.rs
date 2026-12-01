@@ -901,6 +901,8 @@ impl Platform {
 
     /// The Marketplace tab: hats and clothes to buy or get.
     pub fn market_ui(&mut self, ui: &mut egui::Ui) {
+        /// A card's width: 150 inside, the margins and its edge.
+        const MARKET_CARD: f32 = 150.0 + 2.0 * 10.0 + 2.0;
         use crate::i18n::t;
         if let Some(found) = self.shop_found.lock().unwrap().take() {
             match found {
@@ -960,6 +962,14 @@ impl Platform {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             for item in &list {
+                // A card is a frame, which the row doesn't wrap by itself:
+                // start the next row when this card wouldn't fit (a tall,
+                // narrow window would otherwise push cards off its edge).
+                if ui.cursor().min.x > ui.max_rect().left() + 1.0
+                    && ui.cursor().min.x + MARKET_CARD > ui.max_rect().right()
+                {
+                    ui.end_row();
+                }
                 let has = self.has_item(item);
                 crate::theme::panel().inner_margin(10.0).show(ui, |ui| {
                     ui.set_width(150.0);

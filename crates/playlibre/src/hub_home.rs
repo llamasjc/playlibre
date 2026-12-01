@@ -509,16 +509,23 @@ fn server_row(ui: &mut egui::Ui, platform: &mut Platform, server: &ServerInfo, k
         .inner_margin(egui::Margin::symmetric(12, 10));
     frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width() - 12.0);
-        ui.horizontal(|ui| {
+        // Too narrow (a window taller than it is wide) for the name and the
+        // players, ping and Join on one line: they go on a second line.
+        let narrow = ui.available_width() < 52.0 + 6.0 + 160.0 + 330.0;
+        ui.horizontal_wrapped(|ui| {
             // A small picture of the game, as server lists show a server's icon.
             let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
             let painter = ui.painter_at(icon_rect);
             paint_blocks(&painter, icon_rect, key);
             ui.add_space(6.0);
             ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 330.0).max(160.0));
+                if narrow {
+                    ui.set_width(ui.available_width().max(100.0));
+                } else {
+                    ui.set_width((ui.available_width() - 330.0).max(160.0));
+                }
                 ui.label(RichText::new(&server.name).font(theme::display(16.0)).color(theme::TEXT));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let kind_colour = match server.kind {
                         playlibre_hub::HostKind::Community => theme::GREEN,
                         playlibre_hub::HostKind::Player => theme::LINK,
@@ -561,6 +568,9 @@ fn server_row(ui: &mut egui::Ui, platform: &mut Platform, server: &ServerInfo, k
                     }
                 });
             });
+            if narrow {
+                ui.end_row();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let open = !full(server);
                 let button = ui
@@ -1009,9 +1019,26 @@ fn game_page(
     }
     ui.add_space(10.0);
     let playing = entry.playing();
-    ui.horizontal_top(|ui| {
+    // A tall or narrow window has no room for the picture and the
+    // details side by side: the details go under the picture, which then
+    // fills the width (at most its usual size).
+    let stacked = ui.available_width() < 440.0 + 26.0 + 320.0;
+    let picture = if stacked {
+        let w = ui.available_width().min(440.0).max(1.0);
+        egui::vec2(w, w * 248.0 / 440.0)
+    } else {
+        egui::vec2(440.0, 248.0)
+    };
+    let header = |ui: &mut egui::Ui, inner: &mut dyn FnMut(&mut egui::Ui)| {
+        if stacked {
+            ui.vertical(inner);
+        } else {
+            ui.horizontal_top(inner);
+        }
+    };
+    header(ui, &mut |ui| {
         // The picture.
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(440.0, 248.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(picture, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         crate::game_icons::paint(&painter, rect, &entry.key, entry.media());
         painter.rect_stroke(
@@ -1020,12 +1047,19 @@ fn game_page(
             egui::Stroke::new(1.0, theme::LINE),
             egui::StrokeKind::Inside,
         );
-        ui.add_space(26.0);
+        ui.add_space(if stacked { 12.0 } else { 26.0 });
         ui.vertical(|ui| {
-            ui.label(RichText::new(&entry.title).font(theme::display_bold(34.0)).color(theme::TEXT));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&entry.title)
+                        .font(theme::display_bold(if stacked { 28.0 } else { 34.0 }))
+                        .color(theme::TEXT),
+                )
+                .wrap(),
+            );
             ui.label(RichText::new(tf("By {author}", &[("author", &entry.by)])).color(theme::LINK));
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let stat = |ui: &mut egui::Ui, value: String, label: &str| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(value).font(theme::display(20.0)).color(theme::TEXT));
@@ -1099,7 +1133,7 @@ fn game_page(
     }
     ui.add_space(22.0);
     // The servers.
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(t("Servers")).font(theme::display(22.0)).color(theme::TEXT));
         ui.add_space(16.0);
         ui.label(RichText::new(t("Sort by")).color(SOFT));

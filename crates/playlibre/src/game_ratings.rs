@@ -158,7 +158,7 @@ impl GameRatings {
         self.update(platform, key);
         let r = self.ratings.clone().unwrap_or_default();
         let signed_in = platform.account.is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(signed_in, |ui| {
                 let hint = if signed_in { "" } else { "Sign in to rate games" };
                 let like =

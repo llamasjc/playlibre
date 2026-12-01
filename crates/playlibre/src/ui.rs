@@ -453,19 +453,31 @@ pub fn editor_ui(
             ribbon(ui, editor, engine.session.as_ref(), &tree_rc.borrow(), &mut actions);
         });
         let side_panels = !playing || editor.panels_in_play;
+        // In a tall, narrow window the side panels at their usual sizes
+        // would leave the 3D view a sliver: they give way, so it keeps at
+        // least about half the width. The sizes chosen for wider windows
+        // are kept for when the window is wide again.
+        let (toolbox_max, side_max) = side_panel_limits(root.max_rect().width());
         if editor.show_toolbox && side_panels {
             let shown = egui::Panel::left("toolbox")
                 .resizable(true)
-                .default_size(editor.prefs.toolbox_size)
+                .default_size(editor.prefs.toolbox_size.min(toolbox_max))
+                .max_size(toolbox_max)
                 .show(&mut root, |ui| {
                     toolbox(ui, editor, playing, &mut actions);
                 });
-            editor.prefs.toolbox_size = shown.response.rect.width().round();
+            let width = shown.response.rect.width().round();
+            if width < toolbox_max - 1.0 {
+                editor.prefs.toolbox_size = width;
+            }
         }
         if (editor.show_explorer || editor.show_properties) && side_panels {
             let side_size = editor.prefs.side_size;
-            let shown =
-                egui::Panel::right("side").resizable(true).default_size(side_size).show(&mut root, |ui| {
+            let shown = egui::Panel::right("side")
+                .resizable(true)
+                .default_size(side_size.min(side_max))
+                .max_size(side_max)
+                .show(&mut root, |ui| {
                     if editor.show_explorer {
                         let explorer = |ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>| {
                             theme::panel_title(ui, icon::TREE_STRUCTURE, "Explorer");
@@ -523,7 +535,10 @@ pub fn editor_ui(
                         );
                     }
                 });
-            editor.prefs.side_size = shown.response.rect.width().round();
+            let width = shown.response.rect.width().round();
+            if width < side_max - 1.0 {
+                editor.prefs.side_size = width;
+            }
         }
         if editor.show_output {
             let shown = egui::Panel::bottom("output")
@@ -1526,6 +1541,15 @@ fn top_bar(
             });
         });
     });
+}
+
+/// The widest the toolbox and the explorer/properties side may be in a
+/// window this wide, so the 3D view between them keeps about half of it.
+/// A wide window leaves them as wide as anyone drags them.
+fn side_panel_limits(width: f32) -> (f32, f32) {
+    let toolbox = (width * 0.22).max(110.0);
+    let side = (width * 0.30).max(160.0);
+    if width >= 1200.0 { (toolbox.max(width * 0.4), side.max(width * 0.45)) } else { (toolbox, side) }
 }
 
 fn game_menu(
