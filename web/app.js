@@ -4881,7 +4881,8 @@ document.addEventListener('click', (e) => {
   const a = e.target.closest('a[href]');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
   const path = a.getAttribute('href');
-  if (!path.startsWith('/') || path.startsWith('/downloads/')) return;
+  // Pages of their own (the browser player) and downloads load the usual way.
+  if (!path.startsWith('/') || /^\/(downloads|play|player)\//.test(path)) return;
   e.preventDefault();
   goTo(a.pathname + a.search);
 });
