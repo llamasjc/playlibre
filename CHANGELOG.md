@@ -3,6 +3,17 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.32 (2026-12-01)
+
+- **Chat commands:** lines typed in the chat box reach the game's scripts:
+  `Player.Chatted` fires (slash commands included) and `TextChatCommand`s
+  run, so admin commands such as `/load` work. The chat box also opens in
+  solo play.
+- **Play in browser:** the button on a game's page opens the browser
+  player, and websites set up by an older updater now get the player too.
+- **Releases:** pushing a new version to `main` publishes it, with no tag
+  to push by hand.
+
 ## 0.1.31 (2026-12-01)
 
 - **Scripts:** scripts under an Actor run on several cores at once.
