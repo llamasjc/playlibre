@@ -3886,6 +3886,42 @@ local function find_command(text)
 	return nil
 end
 
+-- A player's TextSource, the same one each time: who a command came from.
+local function player_source(player)
+	chat.players = chat.players or setmetatable({}, { __mode = "k" })
+	local source = chat.players[player]
+	if not source then
+		source = new_text_source(player.Name, player.UserId)
+		chat.players[player] = source
+	end
+	return source
+end
+
+-- `player` typed `text` in the game's chat box. Fires what admin scripts
+-- and chat commands listen to: the player's `Chatted` (always, slash
+-- commands included, as the emote and admin scripts expect) and a
+-- matching TextChatCommand's `Triggered`. On the player's own computer the
+-- line also arrives on RBXGeneral, as a message sent with SendAsync would.
+function L.player_chatted(player, text)
+	text = tostring(text)
+	local command = find_command(text)
+	if command then
+		pcall(function()
+			command.Triggered:Fire(player_source(player), text)
+		end)
+	end
+	pcall(function()
+		player.Chatted:Fire(text)
+	end)
+	if not command and player == game:GetService("Players").LocalPlayer then
+		local general = text_channels():FindFirstChild("RBXGeneral")
+		if general then
+			local message = new_message(general, text, text_source(general))
+			deliver(general, message)
+		end
+	end
+end
+
 L.chat_text_channels = text_channels
 L.chat_text_chat_commands = text_chat_commands
 L.chat_children = chat_children

@@ -935,6 +935,66 @@ fn players_chat_with_bad_words_hidden() {
     assert_eq!(guest_heard, vec![(host_name, "hi Bea".to_owned())]);
 }
 
+const ADMIN_SCRIPT: &str = r#"
+    local Players = game:GetService("Players")
+    local admins = { "Bea", "Player1" }
+    local function hook(player)
+        player.Chatted:Connect(function(msg)
+            if table.find(admins, player.Name) and msg:lower():match("^/load") then
+                local p = Instance.new("Part")
+                p.Name = "LoadedBy" .. player.Name
+                p.Parent = workspace
+            end
+        end)
+    end
+    Players.PlayerAdded:Connect(hook)
+    for _, p in Players:GetPlayers() do hook(p) end
+"#;
+
+fn game_with_admin_script() -> InstanceTree {
+    let mut world = game();
+    let sss = world.service(ClassKind::ServerScriptService).unwrap();
+    code(&mut world, ClassKind::Script, sss, "Admin", ADMIN_SCRIPT);
+    world
+}
+
+#[test]
+fn a_joined_players_chat_reaches_the_servers_admin_script() {
+    let tree = Rc::new(RefCell::new(game_with_admin_script()));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| g.character().is_some());
+    assert_eq!(guest.say("/load").as_deref(), Some("/load"));
+    let loaded = |s: &PlaySession| {
+        let tree = s.runtime().tree().borrow();
+        tree.find_first_child(tree.workspace(), "LoadedByBea").unwrap().is_some()
+    };
+    for _ in 0..300 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        if loaded(&host) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the server's admin script never heard /load");
+}
+
+#[test]
+fn chat_commands_work_in_solo_play() {
+    let tree = Rc::new(RefCell::new(game_with_admin_script()));
+    let mut solo = PlaySession::start(tree, true).unwrap();
+    solo.step(DT, CharacterInput::default());
+    let me = solo.runtime().tree().borrow().name(solo.players()[0]).unwrap().to_owned();
+    assert_eq!(solo.say("/load").as_deref(), Some("/load"));
+    solo.step(DT, CharacterInput::default());
+    let tree = solo.runtime().tree().borrow();
+    assert!(tree.find_first_child(tree.workspace(), &format!("LoadedBy{me}")).unwrap().is_some());
+}
+
 #[test]
 fn a_host_that_cannot_agree_keys_is_a_different_version() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

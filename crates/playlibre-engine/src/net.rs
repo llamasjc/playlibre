@@ -3165,9 +3165,19 @@ impl PlaySession {
         std::mem::take(&mut self.voice.heard)
     }
 
+    /// Says `text` in the chat box. The game's scripts on this computer
+    /// hear it (the local player's `Chatted`, slash commands), so admin
+    /// commands work in solo play too; online, it also goes to the others
+    /// (and from a client, to the server's scripts).
     pub fn say(&mut self, text: &str) -> Option<String> {
-        let text = crate::chat::clean(text).filter(|_| self.online())?;
-        self.chat.say(text.clone());
+        let text = crate::chat::clean(text)?;
+        if let Some(me) = self.local_player() {
+            let errors = self.runtime.player_chatted(me, &text);
+            self.collect(errors);
+        }
+        if self.online() {
+            self.chat.say(text.clone());
+        }
         Some(text)
     }
 
@@ -3477,6 +3487,9 @@ impl PlaySession {
                             if self.avatars.iter().any(|a| !a.remote) {
                                 self.chat.hear(player, text.clone());
                             }
+                            // The server's scripts hear players' chat: admin commands live there.
+                            let errors = self.runtime.player_chatted(player, &text);
+                            self.collect(errors);
                             self.chat.relay.push((player, text));
                         }
                     }
