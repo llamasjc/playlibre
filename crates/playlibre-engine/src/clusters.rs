@@ -108,6 +108,7 @@ type Changes = Or<(
     Changed<PartAppearance>,
     Changed<PartMeshFile>,
     Changed<PartMeshTexture>,
+    Changed<crate::view::PartSurface>,
 )>;
 
 type PartView<'a> = (
@@ -129,6 +130,7 @@ pub(crate) fn cluster_parts(
     mut materials: ResMut<Assets<StandardMaterial>>,
     textures: Res<MaterialTextures>,
     part_meshes: Option<Res<crate::view::PartMeshes>>,
+    surfaced: Query<(), With<crate::surfaces::SurfaceShown>>,
     mut removed: RemovedComponents<PartLink>,
     mut parts: Query<PartView, With<PartLink>>,
     moved: Query<Entity, (With<PartLink>, Changes)>,
@@ -196,6 +198,7 @@ pub(crate) fn cluster_parts(
             || *visibility == Visibility::Hidden
             || !file.0.is_empty()
             || !texture.0.is_empty()
+            || surfaced.contains(entity)
         {
             continue;
         }

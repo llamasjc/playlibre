@@ -1311,6 +1311,7 @@ pub fn class_name(class: ClassKind) -> &'static str {
         ClassKind::StarterCharacterScripts => "StarterCharacterScripts",
         ClassKind::PlayerScripts => "PlayerScripts",
         ClassKind::ForceField => "ForceField",
+        ClassKind::MaterialService => "MaterialService",
         ClassKind::Other => "Instance",
     }
 }

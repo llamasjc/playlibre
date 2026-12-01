@@ -225,6 +225,20 @@ impl Model {
         crate::view::pack_mesh(&mut mesh);
         mesh
     }
+
+    /// Like [`to_mesh`](Self::to_mesh), with the tangents a bump picture
+    /// (a normal map) needs. None when they can't be worked out.
+    pub fn to_mesh_with_tangents(&self) -> Option<Mesh> {
+        let (positions, normals, uvs, indices) = weld(&self.positions, &self.normals, &self.uvs);
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+            .with_inserted_indices(indices);
+        mesh.generate_tangents().ok()?;
+        crate::view::pack_mesh(&mut mesh);
+        Some(mesh)
+    }
 }
 
 type Welded = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Indices);
@@ -384,6 +398,11 @@ pub(crate) struct MeshFiles {
     near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     pending: Option<Handle<Mesh>>,
     seen: crate::pictures::Seen,
+    /// Copies with tangents, for models with bump pictures, by name, and
+    /// the ones being made.
+    with_tangents: HashMap<String, Option<Handle<Mesh>>>,
+    tangents_loading: HashMap<String, bevy::tasks::Task<Option<Mesh>>>,
+    tangent_arrivals: u64,
 }
 
 /// Reads a model and makes its meshes (on a worker thread).
@@ -405,13 +424,31 @@ impl MeshFiles {
                 self.loading.clear();
                 self.far_of.clear();
                 self.near_of.clear();
+                self.with_tangents.clear();
+                self.tangents_loading.clear();
             }
             // Models already read keep their meshes (parts showing them
             // would blink while new copies went to the graphics card).
-            crate::pictures::Forget::Missing => self.loaded.retain(|_, m| m.is_some()),
+            crate::pictures::Forget::Missing => {
+                self.loaded.retain(|_, m| m.is_some());
+                self.with_tangents.retain(|_, m| m.is_some());
+            }
             crate::pictures::Forget::Nothing => {}
         }
         let mut arrived = false;
+        let with_tangents = &mut self.with_tangents;
+        let before = with_tangents.len();
+        self.tangents_loading.retain(|name, task| {
+            if !task.is_finished() {
+                return true;
+            }
+            let made = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten();
+            with_tangents.insert(name.clone(), made.map(|m| meshes.add(m)));
+            false
+        });
+        if with_tangents.len() != before {
+            self.tangent_arrivals += 1;
+        }
         let (loaded, far_of, near_of) = (&mut self.loaded, &mut self.far_of, &mut self.near_of);
         self.loading.retain(|name, task| {
             if !task.is_finished() {
@@ -473,6 +510,28 @@ impl MeshFiles {
         }
         self.poll(meshes);
         self.loaded.get(name).cloned().flatten()
+    }
+
+    /// The model `name` with tangents (for a bump picture), starting to
+    /// make it if it's new. It has no rough copy: it is always drawn in
+    /// full. Made away from the frame, like the model itself.
+    pub(crate) fn find_with_tangents(&mut self, name: &str) -> Found {
+        if let Some(known) = self.with_tangents.get(name) {
+            return Found::Ready(known.clone());
+        }
+        if !self.tangents_loading.contains_key(name) {
+            let owned = name.to_owned();
+            let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+            let task = pool.spawn(async move { load(&owned).and_then(|m| m.to_mesh_with_tangents()) });
+            self.tangents_loading.insert(name.to_owned(), task);
+        }
+        Found::Loading
+    }
+
+    /// Changes each time models with tangents arrive, so parts waiting for
+    /// one look again.
+    pub(crate) fn tangent_arrivals(&self) -> u64 {
+        self.tangent_arrivals
     }
 
     /// Whether no model has a rough copy (nothing to switch).

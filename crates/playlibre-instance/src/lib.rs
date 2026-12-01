@@ -23,6 +23,7 @@ pub mod pathfind;
 pub mod physical;
 pub mod place;
 mod property;
+pub mod surface;
 mod tree;
 pub mod voxels;
 
@@ -312,6 +313,10 @@ pub enum ClassKind {
     PlayerScripts,
     /// Inside a character: a shield that stops damage while it's there.
     ForceField,
+    /// A service holding the game's material variants: looks that stand in
+    /// for a material on parts that name them (or on every part of that
+    /// material, when the service says so).
+    MaterialService,
     /// An API-style class playlibre has no behaviour for, such as a
     /// Dialog or an AnimationController. Its real class name is kept in
     /// [`Property::OtherClass`], and scripts see it as that class.
@@ -442,6 +447,7 @@ impl ClassKind {
         ClassKind::StarterCharacterScripts,
         ClassKind::PlayerScripts,
         ClassKind::ForceField,
+        ClassKind::MaterialService,
         ClassKind::Other,
     ];
 
@@ -458,6 +464,7 @@ impl ClassKind {
         ClassKind::Teams,
         ClassKind::ServerStorage,
         ClassKind::StarterPlayer,
+        ClassKind::MaterialService,
     ];
 
     /// Whether this class is one of the [`SERVICES`](Self::SERVICES).
@@ -1615,6 +1622,7 @@ impl ClassKind {
             ClassKind::StarterCharacterScripts => "starter_character_scripts",
             ClassKind::PlayerScripts => "player_scripts",
             ClassKind::ForceField => "force_field",
+            ClassKind::MaterialService => "material_service",
             ClassKind::Other => "other",
         }
     }

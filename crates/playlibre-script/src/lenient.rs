@@ -230,6 +230,49 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(Value::UserData(crate::bindings::push_instance(lua, part)?))
         })?,
     )?;
+    // The material service's variants and per-material overrides (see
+    // `playlibre_instance::surface`, which the renderer uses too).
+    layer.set(
+        "material_variant",
+        lua.create_function(|lua, (_service, material, name): (Value, String, String)| {
+            let Some(material) = playlibre_instance::surface::material_from_api_name(&material) else {
+                return Ok(Value::Nil);
+            };
+            let found = {
+                let host = crate::bindings::host(lua);
+                let tree = host.tree.borrow();
+                playlibre_instance::surface::Variants::gather(&tree).find(material, &name)
+            };
+            match found {
+                Some(id) => Ok(Value::UserData(crate::bindings::push_instance(lua, id)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    layer.set(
+        "material_override",
+        lua.create_function(|lua, (service, material): (Value, String)| {
+            let Some(id) = crate::bindings::as_instance(&service) else { return Ok(String::new()) };
+            let key = format!("{material}{}", playlibre_instance::surface::OVERRIDE_SUFFIX);
+            Ok(match crate::bindings::host(lua).tree.borrow().get_extra(id, &key) {
+                Ok(Some(PropertyValue::String(s))) => s,
+                _ => String::new(),
+            })
+        })?,
+    )?;
+    layer.set(
+        "set_material_override",
+        lua.create_function(|lua, (service, material, name): (Value, String, String)| {
+            let Some(id) = crate::bindings::as_instance(&service) else { return Ok(()) };
+            if playlibre_instance::surface::material_from_api_name(&material).is_none() {
+                return Err(mlua::Error::runtime(format!("{material} is not a valid Material")));
+            }
+            let key = format!("{material}{}", playlibre_instance::surface::OVERRIDE_SUFFIX);
+            let value = (!name.is_empty()).then_some(PropertyValue::String(name));
+            let _ = crate::bindings::host(lua).tree.borrow_mut().set_extra(id, &key, value);
+            Ok(())
+        })?,
+    )?;
     // A name for a new drawn picture, unique across every script runtime.
     layer.set("editable_key", lua.create_function(|_, ()| Ok(crate::drawn::new_key()))?)?;
     // A script's drawn picture changed: hand its pixels to the renderer.

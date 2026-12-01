@@ -596,26 +596,39 @@ pub const MAX_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios"))
 /// copy in memory.
 pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     let image = decode(bytes, ImageSampler::Default)?;
-    let (mut width, mut height) = (image.width(), image.height());
-    let mut level = image.data?;
-    if level.len() != (width * height * 4) as usize {
+    let (width, height) = (image.width(), image.height());
+    view_from_pixels(image.data?, width, height, sampler, false)
+}
+
+/// RGBA pixels as a picture for the 3D view, as [`decode_for_view`]
+/// makes them. `data` pictures (bumps, roughness: numbers, not colours)
+/// are averaged as they are, not as light, and aren't marked sRGB.
+pub fn view_from_pixels(
+    mut level: Vec<u8>,
+    mut width: u32,
+    mut height: u32,
+    sampler: ImageSampler,
+    data_picture: bool,
+) -> Option<Image> {
+    if level.len() != (width * height * 4) as usize || width == 0 || height == 0 {
         return None;
     }
+    let shrink = if data_picture { halve_plain } else { halve };
     while width.max(height) > MAX_SIDE {
-        (level, width, height) = halve(&level, width, height);
+        (level, width, height) = shrink(&level, width, height);
     }
     let mut data = level.clone();
     let mut levels = 1;
     let (mut w, mut h) = (width, height);
     while w > 1 || h > 1 {
-        (level, w, h) = halve(&level, w, h);
+        (level, w, h) = shrink(&level, w, h);
         data.extend_from_slice(&level);
         levels += 1;
     }
     let mut image = Image::new_uninit(
         bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
-        TextureFormat::Rgba8UnormSrgb,
+        if data_picture { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb },
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = levels;
@@ -684,6 +697,29 @@ fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
                 out.push(if sum[3] > 0.0 { from_light(c / sum[3]) } else { 0 });
             }
             out.push((a * 255.0).round() as u8);
+        }
+    }
+    (out, w, h)
+}
+
+/// Like [`halve`], for pictures of numbers: each byte averaged as it is.
+fn halve_plain(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            let mut n = 0;
+            for py in (y * 2)..(y * 2 + 2).min(height) {
+                for px in (x * 2)..(x * 2 + 2).min(width) {
+                    let i = ((py * width + px) * 4) as usize;
+                    for (c, total) in sum.iter_mut().enumerate() {
+                        *total += u32::from(pixels[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+            out.extend(sum.map(|t| (t / n.max(1)) as u8));
         }
     }
     (out, w, h)

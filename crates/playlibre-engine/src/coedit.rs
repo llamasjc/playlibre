@@ -44,7 +44,8 @@ pub const EDIT_PORT: u16 = 7421;
 /// 2: long messages are compressed, as in a played game.
 /// 3: everything is encrypted, as in a played game.
 /// 4: guests give the share's password and wait to be let in.
-pub const EDIT_PROTOCOL: u64 = 4;
+/// 5: the material service is edited together too.
+pub const EDIT_PROTOCOL: u64 = 5;
 
 /// What separates an edit password from the address or code before it:
 /// `192.168.1.20#abcde-fghij`.

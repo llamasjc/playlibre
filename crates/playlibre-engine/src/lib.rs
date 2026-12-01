@@ -26,6 +26,7 @@ mod rigid;
 pub mod seat;
 pub mod session;
 pub mod sounds;
+mod surfaces;
 mod terrain_view;
 pub mod view;
 pub mod view_effects;

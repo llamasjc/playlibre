@@ -53,7 +53,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 ///    aren't sent (both sides start from them), and numbers are written
 ///    short. Changing any class's starting value needs a new version; the
 ///    `starting_values_belong_to_the_protocol` test says when.
-pub const PROTOCOL: u64 = 6;
+/// 7: the material service (and the material variants in it) is shared.
+pub const PROTOCOL: u64 = 7;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How much unsent data a connection may build up before it is dropped,
@@ -108,13 +109,14 @@ const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
 
 /// The services whose contents every computer sees.
-const SHARED: [ClassKind; 6] = [
+const SHARED: [ClassKind; 7] = [
     ClassKind::Workspace,
     ClassKind::Players,
     ClassKind::ReplicatedStorage,
     ClassKind::StarterGui,
     ClassKind::Lighting,
     ClassKind::Teams,
+    ClassKind::MaterialService,
 ];
 
 /// Classes that stay on the computer they are on: each has its own camera
@@ -4729,7 +4731,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (6, 10437543385395768300),
+            (7, 11814724894969732238),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

@@ -2730,14 +2730,6 @@ local SERVICES = {
 		},
 	},
 
-	MaterialService = {
-		props = { Use2022Materials = true },
-		methods = {
-			GetMaterialVariant = returns(nil),
-			GetBaseMaterialOverride = returns(""),
-			SetBaseMaterialOverride = NOOP,
-		},
-	},
 	GamepadService = {
 		props = { GamepadCursorEnabled = false },
 		signals = { "GamepadThumbstick1Changed" },
@@ -3423,6 +3415,27 @@ end
 local function cell(v)
 	return math.floor(v / 4)
 end
+-- Material variants live in the material service as real instances; the
+-- engine finds a part's the same way these do.
+local function material_name(m)
+	if typeof(m) == "EnumItem" then
+		return m.Name
+	end
+	return tostring(m)
+end
+add(props, "MaterialService", { Use2022Materials = true })
+add(methods, "MaterialService", {
+	GetMaterialVariant = function(self, material, name)
+		return L.material_variant(self, material_name(material), tostring(name))
+	end,
+	GetBaseMaterialOverride = function(self, material)
+		return L.material_override(self, material_name(material))
+	end,
+	SetBaseMaterialOverride = function(self, material, name)
+		L.set_material_override(self, material_name(material), tostring(name or ""))
+	end,
+})
+
 add(methods, "Terrain", {
 	WorldToCell = function(_, p)
 		return Vector3.new(cell(p.X), cell(p.Y), cell(p.Z))
