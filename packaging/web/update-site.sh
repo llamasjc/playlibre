@@ -48,12 +48,6 @@ case "$hub_on" in
         ref="refs/tags/$now"
         ;;
 esac
-if [ "$now" = "$before" ] && [ "${1:-}" != --now ]; then
-    exit 0
-fi
-git -C "$checkout" fetch -q --depth 1 origin "$ref" || { log "could not fetch $now from github.com/$REPO"; exit 1; }
-git -C "$checkout" reset -q --hard FETCH_HEAD
-[ -f "$checkout/web/index.html" ] || { log "$now has no web/index.html; leaving the site as it is"; exit 1; }
 # The browser player (Play in browser) is built by the release, not kept
 # in the repository: fetch the one from this release, or the latest when the
 # Hub runs main, and check it against the release's checksums.
@@ -65,6 +59,18 @@ case "$hub_on" in
             | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')" || true
         ;;
 esac
+# Nothing new, unless the site has no browser player yet and its release
+# now has one (a site put online by an older updater never fetched it).
+if [ "$now" = "$before" ] && [ "${1:-}" != --now ]; then
+    [ -f /var/www/playlibre/player/playlibre_web_bg.wasm ] && exit 0
+    [ -n "$player_tag" ] || exit 0
+    curl -fsIL --retry 3 -o /dev/null \
+        "https://github.com/$REPO/releases/download/$player_tag/playlibre-web-player.tar.gz" || exit 0
+    log "the site has no browser player yet; fetching it"
+fi
+git -C "$checkout" fetch -q --depth 1 origin "$ref" || { log "could not fetch $now from github.com/$REPO"; exit 1; }
+git -C "$checkout" reset -q --hard FETCH_HEAD
+[ -f "$checkout/web/index.html" ] || { log "$now has no web/index.html; leaving the site as it is"; exit 1; }
 rm -rf "$checkout/web/player"
 if [ -n "$player_tag" ]; then
     got="$(mktemp -d)"
