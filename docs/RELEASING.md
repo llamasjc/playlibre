@@ -1,7 +1,8 @@
 # Releasing PlayLibre
 
 `.github/workflows/release.yml` builds the PlayLibre app for every platform
-and attaches the builds to a GitHub Release whenever a version tag is pushed.
+and attaches the builds to a GitHub Release whenever a version tag is pushed,
+or `main` gets a new version in `Cargo.toml`.
 
 | File | Platform | What's inside |
 | --- | --- | --- |
@@ -20,13 +21,18 @@ into it, so nothing else needs to sit next to it.
 
 ## Publishing a release
 
-1. In `Cargo.toml`, change the version to the one you're about to tag: under
+1. In `Cargo.toml`, change the version to the new one: under
    `[workspace.package]` and on each `playlibre-…` line under
    `[workspace.dependencies]` (search for the old number). Run `cargo check`
    so `Cargo.lock` follows, add a section to `CHANGELOG.md`, commit, and
-   push to `main`. The released app takes its version from the tag either
-   way; this keeps builds from source and logs saying the right number.
-2. Tag the commit and push the tag:
+   push to `main`.
+2. That's all. **Auto release** (`.github/workflows/auto-release.yml`) sees
+   a version in `Cargo.toml` with no `v…` tag yet, tags the commit and starts
+   the Release run on that tag. It only does that for a version newer than
+   every release so far, and does nothing when the tag is already there.
+
+   Pushing a tag by hand still works the same way, for example to release a
+   commit without changing `Cargo.toml`:
 
    ```sh
    git tag v0.1.0
