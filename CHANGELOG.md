@@ -3,8 +3,27 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
-## Unreleased
+## 0.1.29 (2026-11-30)
 
+- **Multiplayer:** moves and `UnreliableRemoteEvent` travel as datagrams
+  beside the game connection, so one lost packet no longer holds up all the
+  movement behind it. Payloads over 1000 bytes are dropped with a warning.
+  Where datagrams can't get through, everything goes the old way.
+- **Servers:** `MessagingService` and `MemoryStoreService` are shared by all
+  of a game's servers through the Hub, so global leaderboards, cross-server
+  matchmaking and admin broadcasts work.
+- **Invites:** `SocialService:PromptGameInvite` opens a friends list, and an
+  invited friend gets a message with a Join button.
+- **Sounds:** sounds in parts and attachments fall off with distance and pan
+  left and right as the public API docs say.
+- **Physics:** physics runs at a fixed rate whatever the frame rate. Parts
+  float by weight in water, swimmers can dive, and characters walk smoothly
+  up and down terrain slopes.
+- **Games:** big maps' terrain is built 23 times faster on every core. The
+  camera no longer flickers among machines, and models no longer reload
+  each time a file arrives from the Hub.
+- **Updates:** the update list expires, so an old one can't be replayed to
+  hold back updates.
 - **No more Libroxel:** nothing in PlayLibre uses the old name any more.
   - The Android and iOS app is `net.playlibre.app`, a new store listing.
     Players install it fresh; the old `com.libroxel.app` gets no updates.
