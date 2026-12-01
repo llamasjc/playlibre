@@ -1,0 +1,59 @@
+name: Auto release
+
+# A push to main that raises the version in Cargo.toml releases it: this
+# tags the commit v<version> and starts the Release workflow on that tag,
+# exactly as pushing the tag by hand would. Pushing a tag by hand still
+# works too; then this finds the tag already there and does nothing.
+#
+# Tags made with the workflow's own token don't start other workflows,
+# so the Release run is started directly instead.
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml"]
+  workflow_dispatch:
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag and release a new version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Tag if the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml | head -n1)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Can't read the workspace version from Cargo.toml (got '$version')"
+            exit 1
+          fi
+          tag="v$version"
+          tags=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||')
+          if grep -qxF "$tag" <<< "$tags"; then
+            echo "$tag is already tagged, nothing to release"
+            exit 0
+          fi
+          # Only a version newer than every release goes out, so a mistaken
+          # edit back to an old number never publishes it again.
+          newest=$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" || true; echo "$tag"; } | sort -V | tail -n1)
+          if [[ "$newest" != "$tag" && "$version" != *-* ]]; then
+            echo "::warning::$tag is older than $newest, so it is not released"
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          echo "Tagged $GITHUB_SHA as $tag"
+          gh workflow run release.yml --ref "$tag"
+          echo "Started the Release workflow for $tag"
