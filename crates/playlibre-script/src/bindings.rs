@@ -3976,6 +3976,16 @@ pub(crate) fn gui_input(
     take_errors(lua)
 }
 
+/// Fires `player.CharacterAppearanceLoaded(model)`.
+pub(crate) fn appearance_loaded(lua: &Lua, player: InstanceId, model: InstanceId) -> Vec<ScriptError> {
+    let key = names::character::APPEARANCE_LOADED_EVENT;
+    let args = push_instance(lua, model).map(|m| std::iter::once(Value::UserData(m)).collect());
+    if let Err(err) = args.and_then(|a| crate::lenient::fire_event(lua, player, key, a)) {
+        host(lua).errors.borrow_mut().push(ScriptError { script: key.to_owned(), message: err.to_string() });
+    }
+    take_errors(lua)
+}
+
 /// Fires a text button's click events.
 pub(crate) fn click_button(lua: &Lua, button: InstanceId) -> Vec<ScriptError> {
     fire(lua, SignalKind::ButtonClicked(button), || Ok(MultiValue::new()));

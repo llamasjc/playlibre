@@ -273,6 +273,17 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Player:HasAppearanceLoaded(): false only while the engine says the
+    // character still waits for its look.
+    layer.set(
+        "appearance_loaded",
+        lua.create_function(|lua, player: Value| {
+            let Some(id) = crate::bindings::as_instance(&player) else { return Ok(true) };
+            let waits =
+                crate::bindings::host(lua).tree.borrow().get_extra(id, names::character::APPEARANCE_LOADED);
+            Ok(!matches!(waits, Ok(Some(PropertyValue::Bool(false)))))
+        })?,
+    )?;
     // A name for a new drawn picture, unique across every script runtime.
     layer.set("editable_key", lua.create_function(|_, ()| Ok(crate::drawn::new_key()))?)?;
     // A script's drawn picture changed: hand its pixels to the renderer.

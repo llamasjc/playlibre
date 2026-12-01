@@ -1078,6 +1078,11 @@ pub mod character {
     /// point in that part's space.
     pub const WALK_TO_PART: &str = "playlibre.walk_to_part";
     pub const WALK_OFFSET: &str = "playlibre.walk_offset";
+    /// Kept on a player, false while their character waits for the look
+    /// they chose (`HasAppearanceLoaded`); missing means it has it.
+    pub const APPEARANCE_LOADED: &str = "playlibre.appearance_loaded";
+    /// The player's event once their character wears that look.
+    pub const APPEARANCE_LOADED_EVENT: &str = "CharacterAppearanceLoaded";
     /// The head and the joint that holds it on.
     pub const HEAD: &str = "Head";
     pub const NECK: &str = "Neck";

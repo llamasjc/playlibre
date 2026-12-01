@@ -358,6 +358,95 @@ fn a_look_that_arrives_mid_game_dresses_the_character_already_playing() {
     });
 }
 
+/// A game that copies each player's character (a ship, a statue) waits
+/// for the look they chose, as `HasAppearanceLoaded` and
+/// `CharacterAppearanceLoaded` say: a look that comes after the character
+/// is still on the copy.
+#[test]
+fn a_character_waits_for_its_players_look_before_saying_it_has_it() {
+    use playlibre_engine::character::{Hat, Look};
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Statue",
+        r#"
+        game.Players.PlayerAdded:Connect(function(player)
+            player.CharacterAdded:Connect(function(character)
+                print("appearance at spawn " .. tostring(player:HasAppearanceLoaded()))
+                if not player:HasAppearanceLoaded() then
+                    player.CharacterAppearanceLoaded:Wait()
+                end
+                print("appearance now " .. tostring(player:HasAppearanceLoaded()))
+                print("statue wears crown " .. tostring(character:FindFirstChild("Crown") ~= nil))
+            end)
+        end)
+        "#,
+    );
+    let tree = Rc::new(RefCell::new(tree));
+    let mut host = PlaySession::host(tree, 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Di")
+            .unwrap();
+    let mut said = Vec::new();
+    let spawned = |h: &PlaySession| find(h, |t| t.workspace(), "Di").is_some();
+    until(&mut host, &mut guest, CharacterInput::default(), |h, _| spawned(h));
+    said.extend(printed(&mut host));
+    // The look comes a moment after the character (the Hub answered late).
+    guest.set_local_look(Look { hat: Hat::Crown, ..Look::for_player(0) });
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    said.extend(printed(&mut host));
+    for line in ["appearance at spawn false", "appearance now true", "statue wears crown true"] {
+        assert!(said.iter().any(|l| l == line), "{line:?} not in {said:?}");
+    }
+}
+
+/// Nobody's look comes (a guest with no account): the character stops
+/// waiting after a few seconds, in the usual look.
+#[test]
+fn a_character_whose_look_never_comes_stops_waiting() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Statue",
+        r#"
+        game.Players.PlayerAdded:Connect(function(player)
+            player.CharacterAppearanceLoaded:Connect(function(character)
+                print("loaded " .. character.Name .. " " .. tostring(player:HasAppearanceLoaded()))
+            end)
+        end)
+        "#,
+    );
+    let tree = Rc::new(RefCell::new(tree));
+    let mut host = PlaySession::host(tree, 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Ed")
+            .unwrap();
+    let mut said = Vec::new();
+    let mut steps = 0;
+    while !said.iter().any(|l| l == "loaded Ed true") {
+        steps += 1;
+        assert!(steps < 600, "never stopped waiting: {said:?}");
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        said.extend(printed(&mut host));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Not before the wait was up.
+    assert!(steps as f32 * DT > 3.0, "stopped waiting after only {steps} steps");
+}
+
 #[test]
 fn the_host_removes_a_player_who_then_cannot_come_back() {
     let tree = Rc::new(RefCell::new(game()));
