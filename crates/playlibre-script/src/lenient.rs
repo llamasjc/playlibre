@@ -89,6 +89,24 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(list)
         })?,
     )?;
+    // Goes up whenever anything in the game is changed, moved or made, or
+    // the screen size changes, so worked-out GUI sizes can be kept until then.
+    layer.set(
+        "edits",
+        lua.create_function(|lua, ()| {
+            let host = crate::bindings::host(lua);
+            let tree = host.tree.borrow();
+            let (epoch, _) = tree.touched_since(usize::MAX);
+            let viewport = host.world.borrow().viewport;
+            Ok((
+                tree.touched_len() as f64,
+                epoch as f64,
+                tree.game_structure() as f64,
+                viewport.x,
+                viewport.y,
+            ))
+        })?,
+    )?;
     // A touch gesture on the GUI objects under a point: fires their event
     // `key` (TouchTap, TouchLongPress) with the rest of the arguments.
     layer.set(

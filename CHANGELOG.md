@@ -3,6 +3,18 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **Games:** the whole view no longer flashes darker for a frame each time
+  the time of day moves on. A new sky shine now waits until it's ready
+  before it replaces the old one.
+- **Speed:** games that add and remove things every frame, such as items on
+  belts, no longer make the engine look through the whole world every frame
+  to find lights, effects, movers and highlights.
+- **Speed:** a GUI object's `AbsoluteSize` and `AbsolutePosition` are worked
+  out once and kept until something changes. Games that read many of them
+  each frame spent milliseconds a frame on it.
+
 ## 0.1.29 (2026-11-30)
 
 - **Multiplayer:** moves and `UnreliableRemoteEvent` travel as datagrams

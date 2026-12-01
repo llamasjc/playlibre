@@ -380,8 +380,43 @@ end
 
 -- The reference platform's top bar: screen GUIs start below it unless they ignore the inset.
 local GUI_INSET = 58
+-- Worked-out GUI sizes and places, kept until something changes: a game
+-- that asks for many sizes each frame (each one walking up its parents and
+-- crossing into the engine for every property, again for each parent) spent
+-- milliseconds a frame on it.
+local rects_at = { 0, 0, 0, 0, 0, 0 }
+-- Values this layer keeps itself (not on the instance) change without the
+-- engine seeing it: counted here.
+local layer_writes = 0
+local sizes = setmetatable({}, { __mode = "k" })
+local places = setmetatable({}, { __mode = "k" })
+local screens = setmetatable({}, { __mode = "k" })
+local function rects_fresh()
+	-- Kept while nothing at all changed in the game (nor the screen size).
+	local a, b, c, d, e = L.edits()
+	local at = rects_at
+	if a ~= at[1] or b ~= at[2] or c ~= at[3] or d ~= at[4] or e ~= at[5] or layer_writes ~= at[6] then
+		at[1], at[2], at[3], at[4], at[5], at[6] = a, b, c, d, e, layer_writes
+		table.clear(sizes)
+		table.clear(places)
+		table.clear(screens)
+	end
+end
 -- Where a screen GUI's area starts (measured from below the top bar) and how big it is.
+local screen_rect_now
 local function screen_rect(layer)
+	rects_fresh()
+	local kept = layer and screens[layer]
+	if kept then
+		return kept[1], kept[2]
+	end
+	local origin, area = screen_rect_now(layer)
+	if layer then
+		screens[layer] = { origin, area }
+	end
+	return origin, area
+end
+function screen_rect_now(layer)
 	local vp = viewport()
 	local ignore = false
 	if layer then
@@ -430,7 +465,18 @@ local function ui_scale(obj)
 end
 
 -- A GUI object's size in pixels, worked out from its UDim2 and its parent's.
+local abs_size_now
 local function abs_size(obj)
+	rects_fresh()
+	local kept = sizes[obj]
+	if kept then
+		return kept
+	end
+	local size = abs_size_now(obj)
+	sizes[obj] = size
+	return size
+end
+function abs_size_now(obj)
 	local ok, size = pcall(function()
 		return obj.Size
 	end)
@@ -449,7 +495,18 @@ local function abs_size(obj)
 	return Vector2.new(size.X.Scale * within.X + size.X.Offset * k, size.Y.Scale * within.Y + size.Y.Offset * k)
 end
 
+local abs_position_now
 local function abs_position(obj)
+	rects_fresh()
+	local kept = places[obj]
+	if kept then
+		return kept
+	end
+	local place = abs_position_now(obj)
+	places[obj] = place
+	return place
+end
+function abs_position_now(obj)
 	local parent = obj.Parent
 	local origin, within
 	if parent and parent:IsA("GuiObject") then
@@ -4562,6 +4619,7 @@ end
 -- `allowed`: the class database knows `key`, so it may be stored even
 -- when the layer has nothing for it.
 function L.new_index(key_id, obj, key, value, groups, allowed)
+	layer_writes += 1
 	local s = slot(key_id)
 	for _, group in ipairs(groups) do
 		local set = setters[group] and setters[group][key]
