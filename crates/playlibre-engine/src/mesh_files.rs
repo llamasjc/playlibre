@@ -357,21 +357,52 @@ impl Model {
     }
 }
 
+/// A model made ready for the graphics card away from the frame: its mesh
+/// and its rough copy, if it has one.
+type Made = Option<(Mesh, Option<Mesh>)>;
+
+/// What [`MeshFiles::find`] knows of a model.
+pub(crate) enum Found {
+    /// Read (None when it couldn't be).
+    Ready(Option<Handle<Mesh>>),
+    /// Still being read: show [`MeshFiles::pending`] for now.
+    Loading,
+}
+
 /// Models already read, by name (None when a name couldn't be read).
+///
+/// A model is read, unpacked and simplified away from the frame, as
+/// pictures are: a big game has hundreds of models, and reading each on the
+/// frame that first showed it held the game up for seconds when a crowd of
+/// new ones came into view at once (zooming in on a busy factory).
 #[derive(Resource, Default)]
 pub(crate) struct MeshFiles {
     loaded: HashMap<String, Option<Handle<Mesh>>>,
+    loading: HashMap<String, bevy::tasks::Task<Made>>,
     /// Each detailed model's rough copy, by the model's mesh, and back.
     far_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
+    pending: Option<Handle<Mesh>>,
     seen: crate::pictures::Seen,
 }
 
+/// Reads a model and makes its meshes (on a worker thread).
+fn make(name: &str) -> Made {
+    let model = load(name)?;
+    let far = model.simplified().map(|far| far.to_mesh());
+    Some((model.to_mesh(), far))
+}
+
 impl MeshFiles {
-    pub(crate) fn get(&mut self, name: &str, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
-        match self.seen.check() {
+    /// Takes in the models finished since last time (and forgets what the
+    /// game's files changed); true when any arrived, so parts waiting for
+    /// one look again.
+    pub(crate) fn poll(&mut self, meshes: &mut Assets<Mesh>) -> bool {
+        let forget = self.seen.check();
+        match forget {
             crate::pictures::Forget::All => {
                 self.loaded.clear();
+                self.loading.clear();
                 self.far_of.clear();
                 self.near_of.clear();
             }
@@ -380,20 +411,68 @@ impl MeshFiles {
             crate::pictures::Forget::Missing => self.loaded.retain(|_, m| m.is_some()),
             crate::pictures::Forget::Nothing => {}
         }
-        if let Some(known) = self.loaded.get(name) {
-            return known.clone();
-        }
-        let made = load(name).map(|model| {
-            let near = meshes.add(model.to_mesh());
-            let far = model.simplified().map(|far| meshes.add(far.to_mesh()));
-            if let Some(far) = far {
-                self.near_of.insert(far.id(), near.clone());
-                self.far_of.insert(near.id(), far);
+        let mut arrived = false;
+        let (loaded, far_of, near_of) = (&mut self.loaded, &mut self.far_of, &mut self.near_of);
+        self.loading.retain(|name, task| {
+            if !task.is_finished() {
+                return true;
             }
-            near
+            let made = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten().map(|(near, far)| {
+                let near = meshes.add(near);
+                if let Some(far) = far.map(|far| meshes.add(far)) {
+                    near_of.insert(far.id(), near.clone());
+                    far_of.insert(near.id(), far);
+                }
+                near
+            });
+            loaded.insert(name.clone(), made);
+            arrived = true;
+            false
         });
-        self.loaded.insert(name.to_owned(), made.clone());
-        made
+        arrived
+    }
+
+    /// The model `name` names, starting to read it if it's new.
+    pub(crate) fn find(&mut self, name: &str) -> Found {
+        if let Some(known) = self.loaded.get(name) {
+            return Found::Ready(known.clone());
+        }
+        if !self.loading.contains_key(name) {
+            let owned = name.to_owned();
+            let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+            self.loading.insert(name.to_owned(), pool.spawn(async move { make(&owned) }));
+        }
+        Found::Loading
+    }
+
+    /// What a part shows while its model is read: nothing.
+    pub(crate) fn pending(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        self.pending
+            .get_or_insert_with(|| {
+                // One triangle with no area: draws nothing, and the
+                // graphics side has a mesh to hold.
+                meshes.add(
+                    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
+                        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; 3])
+                        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3])
+                        .with_inserted_indices(Indices::U32(vec![0, 1, 2])),
+                )
+            })
+            .clone()
+    }
+
+    /// Reads `name` now, on this thread (for tests).
+    #[cfg(test)]
+    pub(crate) fn get_now(&mut self, name: &str, meshes: &mut Assets<Mesh>) -> Option<Handle<Mesh>> {
+        if let Found::Ready(found) = self.find(name) {
+            return found;
+        }
+        while !self.loading.get(name).is_some_and(|t| t.is_finished()) {
+            std::thread::yield_now();
+        }
+        self.poll(meshes);
+        self.loaded.get(name).cloned().flatten()
     }
 
     /// Whether no model has a rough copy (nothing to switch).
@@ -479,6 +558,23 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn models_are_read_away_from_the_frame() {
+        let mut files = MeshFiles::default();
+        let mut meshes = Assets::<Mesh>::default();
+        // Not ready on the frame that asks; a name that can't be read comes
+        // back as None once looked at, and isn't looked for again.
+        assert!(matches!(files.find("no-such-model.obj"), Found::Loading));
+        assert!(matches!(files.find("no-such-model.obj"), Found::Loading));
+        assert_eq!(files.get_now("no-such-model.obj", &mut meshes), None);
+        assert!(matches!(files.find("no-such-model.obj"), Found::Ready(None)));
+        assert!(files.loading.is_empty());
+        // The stand-in draws nothing and is made once.
+        let pending = files.pending(&mut meshes);
+        assert_eq!(files.pending(&mut meshes), pending);
+        assert_eq!(meshes.len(), 1);
     }
 
     #[test]

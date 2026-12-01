@@ -26,7 +26,13 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     ("task.spawn", "", "task.spawn(function() end)"),
     ("Instance.new+Destroy", "", "local p = Instance.new(\"Part\") p.Parent = folder p:Destroy()"),
+    ("BulkMoveTo (50 parts)", MOVERS, "workspace:BulkMoveTo(movers, spots)"),
+    ("PivotTo (5-part model)", "local m = _G.model local cf = CFrame.new(1, 2, 3)", "m:PivotTo(cf)"),
+    ("model:Clone (5 parts)", "local m = _G.model", "m:Clone():Destroy()"),
 ];
+
+/// Fifty parts and a spot for each, as a conveyor's items are moved.
+const MOVERS: &str = "local movers, spots = {}, {}\nfor i = 1, 50 do movers[i] = Instance.new(\"Part\", workspace) spots[i] = CFrame.new(i, 2, 0) * CFrame.Angles(0, i, 0) end";
 
 fn main() {
     let reps: u32 = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(20000);
@@ -39,6 +45,16 @@ fn main() {
         _G.part = Instance.new("Part", workspace)
         _G.folder = Instance.new("Folder", workspace)
         for i = 1, 200 do Instance.new("Folder", _G.folder).Name = "Child" .. i end
+        _G.model = Instance.new("Model", workspace)
+        for i = 1, 5 do
+            local p = Instance.new("Part", _G.model)
+            p.CFrame = CFrame.new(i, 0, 0)
+            if i > 1 then
+                local w = Instance.new("WeldConstraint", p)
+                w.Part0, w.Part1 = _G.model:GetChildren()[1], p
+            end
+        end
+        _G.model.PrimaryPart = _G.model:GetChildren()[1]
     "#,
     )
     .expect("setup runs");
