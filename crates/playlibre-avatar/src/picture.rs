@@ -34,6 +34,8 @@ struct Tri {
     n: [Vec3; 3],
     color: Color3,
     neon: bool,
+    /// How much of what's behind it is covered: 1 for solid parts.
+    alpha: f32,
     piece: u16,
 }
 
@@ -57,6 +59,8 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
         .filter(|p| shot == Shot::Body || (p.on_head && p.pos == crate::HEAD_AT))
         .flat_map(corners)
         .collect();
+    // Everything worn on the head, so a head picture shows all of a hat.
+    let worn: Vec<Vec3> = parts.iter().filter(|p| p.on_head).flat_map(corners).collect();
     let target = match shot {
         Shot::Head => crate::HEAD_AT,
         Shot::Body => Vec3::new(0.0, 0.6, 0.0),
@@ -75,17 +79,20 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
         }
         (x0, x1, y0, y1)
     };
-    let (x0, x1, y0, mut y1) = bounds(&framed);
-    if shot == Shot::Head {
-        let worn: Vec<Vec3> = parts.iter().filter(|p| p.on_head).flat_map(corners).collect();
-        let top = bounds(&worn).3;
-        y1 = top.min(y1 + (y1 - y0) * 0.6).max(y1);
-    }
+    let (x0, x1, y0, y1) = bounds(&framed);
     let aspect = width as f32 / height as f32;
     let (cx, cy, span) = match shot {
         Shot::Head => {
+            // The head and shoulders, as big as before when the hat fits
+            // around them; a hat that reaches further (tall, wide, off to
+            // one side) makes the picture take in all of it, with a margin.
             let span = (x1 - x0).max(y1 - y0) * 1.45;
-            (0.5 * (x0 + x1), 0.5 * (y0 + y1) - span * 0.1, span)
+            let (cx, cy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1) - span * 0.1);
+            let (a0, a1, b0, b1) = bounds(&worn);
+            const MARGIN: f32 = 0.06;
+            let span = span.max((a1 - a0).max(b1 - b0) / (1.0 - 2.0 * MARGIN));
+            let inner = span * (0.5 - MARGIN);
+            (cx.max(a1 - inner).min(a0 + inner), cy.max(b1 - inner).min(b0 + inner), span)
         }
         Shot::Body => {
             let span = ((x1 - x0) / aspect).max(y1 - y0) * 1.08;
@@ -103,7 +110,13 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
     let mut owner = vec![u16::MAX; w * h];
     let light = Vec3::new(0.3, 0.7, -0.65).normalize_or_zero();
     let towards_eye = back;
-    for tri in &tris {
+    // See-through parts go after the solid ones, furthest first, so what
+    // is behind them shows through.
+    let (solid, mut clear): (Vec<&Tri>, Vec<&Tri>) = tris.iter().partition(|t| t.alpha >= 1.0);
+    let far = |t: &Tri| -(t.p[0] + t.p[1] + t.p[2]).dot(back);
+    clear.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    let mut cover = vec![0f32; w * h];
+    for tri in &solid {
         let s = tri.p.map(to_screen);
         let area = (s[1].0 - s[0].0) * (s[2].1 - s[0].1) - (s[2].0 - s[0].0) * (s[1].1 - s[0].1);
         if area.abs() < 1e-6 {
@@ -134,6 +147,7 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
                 }
                 depth[i] = z;
                 owner[i] = tri.piece;
+                cover[i] = 1.0;
                 let n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
                 colour[i] = shade(tri, n, light, towards_eye);
             }
@@ -158,27 +172,66 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
             }
         }
     }
+    for tri in &clear {
+        let s = tri.p.map(to_screen);
+        let area = (s[1].0 - s[0].0) * (s[2].1 - s[0].1) - (s[2].0 - s[0].0) * (s[1].1 - s[0].1);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let face = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]);
+        if face.dot(eye - tri.p[0]) <= 0.0 {
+            continue;
+        }
+        let min_x = s.iter().map(|v| v.0).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+        let max_x = (s.iter().map(|v| v.0).fold(f32::MIN, f32::max).ceil() as usize).min(w);
+        let min_y = s.iter().map(|v| v.1).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+        let max_y = (s.iter().map(|v| v.1).fold(f32::MIN, f32::max).ceil() as usize).min(h);
+        for py in min_y..max_y {
+            for px in min_x..max_x {
+                let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                let e = |a: (f32, f32, f32), b: (f32, f32, f32)| {
+                    (b.0 - a.0) * (y - a.1) - (x - a.0) * (b.1 - a.1)
+                };
+                let (w0, w1, w2) = (e(s[1], s[2]) / area, e(s[2], s[0]) / area, e(s[0], s[1]) / area);
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = w0 * s[0].2 + w1 * s[1].2 + w2 * s[2].2;
+                let i = py * w + px;
+                if z >= depth[i] {
+                    continue;
+                }
+                let n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
+                let lit = shade(tri, n, light, towards_eye);
+                let (a, under) = (tri.alpha, cover[i]);
+                let total = a + under * (1.0 - a);
+                for k in 0..3 {
+                    colour[i][k] = (lit[k] * a + colour[i][k] * under * (1.0 - a)) / total;
+                }
+                cover[i] = total;
+            }
+        }
+    }
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height as usize {
         for x in 0..width as usize {
-            let (mut sum, mut covered) = ([0f32; 3], 0usize);
+            let (mut sum, mut covered) = ([0f32; 3], 0f32);
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
                     let i = (y * SAMPLES + sy) * w + x * SAMPLES + sx;
-                    if owner[i] != u16::MAX {
-                        covered += 1;
-                        for k in 0..3 {
-                            sum[k] += colour[i][k];
-                        }
+                    covered += cover[i];
+                    for k in 0..3 {
+                        sum[k] += colour[i][k] * cover[i];
                     }
                 }
             }
-            if covered == 0 {
+            if covered <= 0.0 {
                 rgba.extend([0, 0, 0, 0]);
                 continue;
             }
-            let c = sum.map(|v| to_srgb(v / covered as f32));
-            rgba.extend([c[0], c[1], c[2], (covered * 255 / (SAMPLES * SAMPLES)) as u8]);
+            let c = sum.map(|v| to_srgb(v / covered));
+            let alpha = (covered / (SAMPLES * SAMPLES) as f32 * 255.0).round().min(255.0) as u8;
+            rgba.extend([c[0], c[1], c[2], alpha]);
         }
     }
     Picture { width, height, rgba }
@@ -248,6 +301,7 @@ fn mesh(p: &Piece, piece: u16, out: &mut Vec<Tri>) {
             n: [normal(a.1), normal(b.1), normal(c.1)],
             color: p.color,
             neon: p.neon,
+            alpha: 1.0 - p.transparency.clamp(0.0, 0.95),
             piece,
         };
         let face = (t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]);
@@ -388,6 +442,55 @@ mod tests {
             assert!(solid > (w * h / 5) as usize, "{shot:?} {solid}");
             assert!(p.png().starts_with(b"\x89PNG"));
         }
+    }
+
+    fn hat(parts: Vec<crate::HatPart>) -> Look {
+        let mut look = Look::for_player(0);
+        look.item = Some(std::sync::Arc::new(crate::CustomHat { name: "Hat".into(), parts }));
+        look
+    }
+
+    fn part(size: Vec3, at: Vec3, color: Color3) -> crate::HatPart {
+        crate::HatPart {
+            size,
+            offset: at,
+            turn: Vec3::ZERO,
+            shape: PartShape::Block,
+            color,
+            neon: false,
+            transparency: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_head_picture_shows_all_of_a_tall_or_wide_hat() {
+        let red = Color3::from_rgb8(255, 0, 0);
+        for (size, at) in [
+            (Vec3::new(1.0, 5.0, 1.0), Vec3::new(0.0, 3.2, 0.0)),
+            (Vec3::new(6.0, 0.3, 6.0), Vec3::new(0.0, 0.9, 0.0)),
+            (Vec3::new(1.0, 1.0, 1.0), Vec3::new(3.0, 0.0, 0.0)),
+        ] {
+            let p = render(&hat(vec![part(size, at, red)]), Shot::Head, 96, 96);
+            let red = |c: &[u8]| c[3] > 0 && c[0] > 100 && c[1] < 60 && c[2] < 60;
+            let at = |x: usize, y: usize| red(&p.rgba[(y * 96 + x) * 4..(y * 96 + x) * 4 + 4]);
+            // The hat stops short of every side: none of it is cut off.
+            let edge = (0..96).any(|i| at(i, 0) || at(0, i) || at(95, i) || at(i, 95));
+            assert!(!edge, "{size:?} reaches the edge");
+            let reds = p.rgba.chunks(4).filter(|c| red(c)).count();
+            assert!(reds > 30, "{size:?} {reds}");
+        }
+    }
+
+    #[test]
+    fn see_through_hat_parts_show_what_is_behind() {
+        let mut glass = part(Vec3::new(2.6, 2.6, 2.6), Vec3::ZERO, Color3::from_rgb8(0, 0, 255));
+        glass.shape = PartShape::Ball;
+        let solid = render(&hat(vec![glass.clone()]), Shot::Head, 64, 64);
+        glass.transparency = 0.6;
+        let clear = render(&hat(vec![glass]), Shot::Head, 64, 64);
+        // The face shows through a see-through bubble, not a solid one.
+        let skin = |p: &Picture| p.rgba.chunks(4).filter(|c| c[3] == 255 && c[0] > c[2]).count();
+        assert!(skin(&clear) > skin(&solid) + 80, "{} {}", skin(&clear), skin(&solid));
     }
 
     #[test]

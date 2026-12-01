@@ -28,7 +28,7 @@ rbx_mesh = { version = "0.8.2", default-features = false, features = ["mesh", "m
 thiserror = "2"
 # The clock, in a browser too (the same as std::time everywhere else).
 web-time = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The JIT (`luau-jit`) is switched on per target in playlibre-script.
 mlua = { version = "0.12", features = ["luau", "vendored"] }
 bevy = { version = "0.20", default-features = false, features = ["3d", "audio", "wav", "mp3", "jpeg"] }

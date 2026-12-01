@@ -497,3 +497,42 @@ fn avatar_pictures_are_drawn_again_when_the_look_changes() {
     assert_eq!(preview, after);
     assert!(ureq::get(format!("{}/accounts/nobody/pictures/head.png", running.url())).call().is_err());
 }
+
+#[test]
+fn a_detailed_catalog_hat_can_be_worn_and_drawn() {
+    let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let hub = HubClient::new(&running.url());
+    let key = [6u8; 32];
+    let id = player_id_of(&key);
+    let now = time();
+    claim(&hub, &key, "Detail", now).unwrap();
+    // 32 parts with long numbers: more than 8 KB, as big as the catalog takes.
+    let parts: Vec<_> = (0..32)
+        .map(|i| {
+            let f = 1.0 / 3.0 + i as f64 * 0.012_345_678_9;
+            serde_json::json!({ "size": [f, f, f], "at": [f, 1.0 + f, -f], "turn": [f, f * 10.0, f], "shape": "Ball",
+                "color": [200, 40, i * 7], "neon": false, "transparency": 0.25 })
+        })
+        .collect();
+    let look = serde_json::json!({ "item": { "name": "Detailed", "parts": parts } });
+    let size = look.to_string().len();
+    assert!(size > 8 * 1024 && size <= playlibre_hub::MAX_ITEM, "{size}");
+    let message = account_message(&id, "Detail", "", &look, now + 1);
+    hub.update_account(&AccountUpdate {
+        work: None,
+        email: None,
+        player_id: id.clone(),
+        name: "Detail".into(),
+        about: String::new(),
+        look: look.clone(),
+        time: now + 1,
+        signature: sign(&key, &message),
+    })
+    .unwrap();
+    let mut r = ureq::get(format!("{}/avatar/head.png", running.url()))
+        .query("name", "Detail")
+        .query("look", look.to_string())
+        .call()
+        .unwrap();
+    assert!(r.body_mut().read_to_vec().unwrap().starts_with(b"\x89PNG"));
+}

@@ -664,6 +664,10 @@ pub fn unlist_message(item_id: &str) -> Vec<u8> {
 /// The biggest item the catalog takes, in bytes of JSON.
 pub const MAX_ITEM: usize = 16 * 1024;
 
+/// The biggest look an account keeps, in bytes of JSON: room for the
+/// biggest hat the catalog takes, and clothes and colours beside it.
+pub const MAX_LOOK: usize = MAX_ITEM + 4 * 1024;
+
 /// Something to wear, as the catalog lists it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Item {
@@ -1722,7 +1726,7 @@ fn save_account(
     }
     let about = account.about.clone();
     let look = account.look.to_string();
-    if look.len() > 8 * 1024 {
+    if look.len() > MAX_LOOK {
         return bad("that look is too big");
     }
     let message =
