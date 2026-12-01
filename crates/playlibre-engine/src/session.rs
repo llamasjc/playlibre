@@ -1000,6 +1000,28 @@ impl PlaySession {
             chain.reverse();
             chain
         };
+        self.set_hovered(now);
+    }
+
+    /// The pointer is over these screen GUI objects, in the order drawn
+    /// (the topmost last). As on the reference platform, every object the
+    /// pointer is inside gets `MouseEnter`, not just the topmost and what
+    /// holds it: a frame under a drag picture that follows the pointer
+    /// still knows it is pointed at, so it can take the drop.
+    pub fn gui_hover_all(&mut self, under: Vec<InstanceId>) {
+        let now = {
+            let shared = self.runtime.tree().clone();
+            let tree = shared.borrow();
+            let mut seen = std::collections::HashSet::new();
+            under
+                .into_iter()
+                .filter(|id| tree.class(*id).is_ok_and(|c| c.is_gui_object()) && seen.insert(*id))
+                .collect()
+        };
+        self.set_hovered(now);
+    }
+
+    fn set_hovered(&mut self, now: Vec<InstanceId>) {
         let before = std::mem::replace(&mut self.hovered, now.clone());
         for id in before.iter().rev().filter(|id| !now.contains(id)) {
             let errors = self.runtime.mouse_over(*id, false);

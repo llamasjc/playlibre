@@ -31,6 +31,9 @@ pub struct TextBoxes {
     /// order drawn (the last is on top), so a finger on one isn't taken
     /// for the touch controls and a second finger's tap finds its button.
     pub inputs: Vec<(InstanceId, ClassKind, Rect)>,
+    /// Every screen GUI object the pointer is over (where it shows), in
+    /// the order drawn, for MouseEnter and MouseLeave.
+    pub under: Vec<InstanceId>,
 }
 
 impl TextBoxes {
@@ -324,10 +327,7 @@ fn arrange_unsorted(
     let Some(list) = child_of_class(tree, parent, ClassKind::UIListLayout) else {
         return items.into_iter().map(|(c, class)| (c, class, layout(tree, c, rect, k))).collect();
     };
-    let horizontal = tree.get_enum(list, Property::FillDirection)
-        == Some(playlibre_instance::EnumValue::FillDirection(playlibre_instance::FillDirection::Horizontal));
-    let along = if horizontal { rect.width() } else { rect.height() };
-    let gap = res1(udim(tree, list, Property::Padding), along, k);
+    let flow = Flow::of(tree, list, rect.size(), k);
     by_layout_order(tree, &mut items);
     let parent_size = Vec2::new(rect.width(), rect.height());
     let sized: Vec<(InstanceId, ClassKind, egui::Vec2)> = items
@@ -337,30 +337,125 @@ fn arrange_unsorted(
             (c, class, egui::vec2(size.x.max(0.0), size.y.max(0.0)))
         })
         .collect();
-    // Alignment, as the reference platform numbers it: Center = 0, Left/Top = 1, Right/Bottom = 2.
-    let h_align = extra_enum(tree, list, "HorizontalAlignment").unwrap_or(1);
-    let v_align = extra_enum(tree, list, "VerticalAlignment").unwrap_or(1);
-    let place = |align: i64, free: f32| match align {
-        0 => free / 2.0,
-        2 => free,
-        _ => 0.0,
-    };
-    let total: f32 = sized.iter().map(|(_, _, s)| if horizontal { s.x } else { s.y }).sum::<f32>()
-        + gap * sized.len().saturating_sub(1) as f32;
-    let mut cursor =
-        if horizontal { place(h_align, rect.width() - total) } else { place(v_align, rect.height() - total) };
+    let sizes: Vec<egui::Vec2> = sized.iter().map(|(_, _, s)| *s).collect();
+    let spots = flow.place(&sizes, rect.size());
     sized
         .into_iter()
-        .map(|(c, class, size)| {
-            let min = if horizontal {
-                Pos2::new(rect.min.x + cursor, rect.min.y + place(v_align, rect.height() - size.y))
-            } else {
-                Pos2::new(rect.min.x + place(h_align, rect.width() - size.x), rect.min.y + cursor)
-            };
-            cursor += if horizontal { size.x } else { size.y } + gap;
-            (c, class, Rect::from_min_size(min, size))
-        })
+        .zip(spots)
+        .map(|((c, class, size), at)| (c, class, Rect::from_min_size(rect.min + at, size)))
         .collect()
+}
+
+/// How a list layout lines things up: which way it fills, the gap between
+/// them, how it aligns them and whether it wraps onto more lines.
+struct Flow {
+    horizontal: bool,
+    gap: f32,
+    /// Alignment along the fill direction and across it, as the reference
+    /// platform numbers them: Center = 0, Left/Top = 1, Right/Bottom = 2.
+    along: i64,
+    across: i64,
+    wraps: bool,
+}
+
+impl Flow {
+    fn of(tree: &InstanceTree, list: InstanceId, room: egui::Vec2, k: f32) -> Flow {
+        let horizontal = tree.get_enum(list, Property::FillDirection)
+            == Some(playlibre_instance::EnumValue::FillDirection(
+                playlibre_instance::FillDirection::Horizontal,
+            ));
+        let span = if horizontal { room.x } else { room.y };
+        // Padding in scale needs a size to be a share of; a box still being
+        // measured (no size yet) has none.
+        let gap = res1(udim(tree, list, Property::Padding), if span.is_finite() { span } else { 0.0 }, k);
+        let h_align = extra_enum(tree, list, "HorizontalAlignment").unwrap_or(1);
+        let v_align = extra_enum(tree, list, "VerticalAlignment").unwrap_or(1);
+        let (along, across) = if horizontal { (h_align, v_align) } else { (v_align, h_align) };
+        Flow { horizontal, gap, along, across, wraps: extra_bool(tree, list, "Wraps", false) }
+    }
+
+    fn along(&self, s: egui::Vec2) -> f32 {
+        if self.horizontal { s.x } else { s.y }
+    }
+
+    fn across(&self, s: egui::Vec2) -> f32 {
+        if self.horizontal { s.y } else { s.x }
+    }
+
+    /// The items split into lines: all on one, or (when it wraps) as many
+    /// as fit in `room` along the fill direction on each.
+    fn lines(&self, sizes: &[egui::Vec2], room: f32) -> Vec<std::ops::Range<usize>> {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let mut used = 0.0;
+        for (i, s) in sizes.iter().enumerate() {
+            let next = if i == start { self.along(*s) } else { used + self.gap + self.along(*s) };
+            if self.wraps && i > start && next > room + 0.01 {
+                lines.push(start..i);
+                start = i;
+                used = self.along(*s);
+            } else {
+                used = next;
+            }
+        }
+        if start < sizes.len() || lines.is_empty() {
+            lines.push(start..sizes.len());
+        }
+        lines
+    }
+
+    /// How long a line is along the fill direction, gaps included.
+    fn length(&self, sizes: &[egui::Vec2]) -> f32 {
+        sizes.iter().map(|s| self.along(*s)).sum::<f32>() + self.gap * sizes.len().saturating_sub(1) as f32
+    }
+
+    /// How much room the items take (AbsoluteContentSize), laid out in
+    /// `room` along the fill direction. Alignment plays no part in it.
+    fn content(&self, sizes: &[egui::Vec2], room: f32) -> egui::Vec2 {
+        let lines = self.lines(sizes, room);
+        let along = lines.iter().map(|l| self.length(&sizes[l.clone()])).fold(0.0, f32::max);
+        let across = lines
+            .iter()
+            .map(|l| sizes[l.clone()].iter().map(|s| self.across(*s)).fold(0.0, f32::max))
+            .sum::<f32>()
+            + self.gap * lines.len().saturating_sub(1) as f32;
+        if self.horizontal { egui::vec2(along, across) } else { egui::vec2(across, along) }
+    }
+
+    /// Where each item goes, from the top left of a box of `area`.
+    fn place(&self, sizes: &[egui::Vec2], area: egui::Vec2) -> Vec<egui::Vec2> {
+        let place = |align: i64, free: f32| match align {
+            0 => free / 2.0,
+            2 => free,
+            _ => 0.0,
+        };
+        let room = self.along(area);
+        let lines = self.lines(sizes, room);
+        // One line lines its items up across the whole box; several are
+        // stacked as a block, each item aligned within its own line.
+        let crosses: Vec<f32> = if lines.len() == 1 {
+            vec![self.across(area)]
+        } else {
+            lines
+                .iter()
+                .map(|l| sizes[l.clone()].iter().map(|s| self.across(*s)).fold(0.0, f32::max))
+                .collect()
+        };
+        let block = crosses.iter().sum::<f32>() + self.gap * crosses.len().saturating_sub(1) as f32;
+        let mut cross_at = if lines.len() == 1 { 0.0 } else { place(self.across, self.across(area) - block) };
+        let mut out = Vec::with_capacity(sizes.len());
+        for (line, cross) in lines.iter().zip(&crosses) {
+            let row = &sizes[line.clone()];
+            let mut cursor = place(self.along, room - self.length(row));
+            for s in row {
+                let off = cross_at + place(self.across, cross - self.across(*s));
+                out.push(if self.horizontal { egui::vec2(cursor, off) } else { egui::vec2(off, cursor) });
+                cursor += self.along(*s) + self.gap;
+            }
+            cross_at += cross + self.gap;
+        }
+        out
+    }
 }
 
 /// A GUI object's size after its UI scale, size constraint and aspect
@@ -447,9 +542,23 @@ fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
         None => (0.0, 0.0),
     };
     let mut extent = Vec2::new(0.0, 0.0);
-    for (_, _, r) in arrange_unsorted(tree, id, origin, k) {
-        extent.x = extent.x.max(r.max.x + pad_right);
-        extent.y = extent.y.max(r.max.y + pad_bottom);
+    match child_of_class(tree, id, ClassKind::UIListLayout)
+        .filter(|_| child_of_class(tree, id, ClassKind::UIGridLayout).is_none())
+    {
+        // A list's own size is what it holds, wherever its alignment puts
+        // it: centred items in a box still being measured would otherwise
+        // stick out on the left and count for only half.
+        Some(list) => {
+            let content = list_content(tree, id, list, size, (grow_x, grow_y), inner, k);
+            extent.x = inner.min.x + content.x + pad_right;
+            extent.y = inner.min.y + content.y + pad_bottom;
+        }
+        None => {
+            for (_, _, r) in arrange_unsorted(tree, id, origin, k) {
+                extent.x = extent.x.max(r.max.x + pad_right);
+                extent.y = extent.y.max(r.max.y + pad_bottom);
+            }
+        }
     }
     if let Ok(class) = tree.class(id)
         && is_text(class)
@@ -468,6 +577,48 @@ fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
         if grow_x { size.x.max(extent.x) } else { size.x },
         if grow_y { size.y.max(extent.y) } else { size.y },
     )
+}
+
+/// The room a list in `id` takes. Along an axis the box grows on, a
+/// wrapping list wraps at the widest the box may get (its size
+/// constraint), not at the size it is still growing from.
+fn list_content(
+    tree: &InstanceTree,
+    id: InstanceId,
+    list: InstanceId,
+    size: Vec2,
+    (grow_x, grow_y): (bool, bool),
+    inner: Rect,
+    k: f32,
+) -> egui::Vec2 {
+    let limit =
+        child_of_class(tree, id, ClassKind::UISizeConstraint).map(|c| vec2(tree, c, Property::MaxSize));
+    let pads = egui::vec2(size.x.max(0.0) - inner.width(), size.y.max(0.0) - inner.height());
+    let room_on = |grows: bool, now: f32, most: Option<f32>, pad: f32| {
+        if grows { most.map_or(f32::INFINITY, |m| (m * k - pad).max(0.0)) } else { now }
+    };
+    let room = egui::vec2(
+        room_on(grow_x, inner.width(), limit.map(|l| l.x), pads.x),
+        room_on(grow_y, inner.height(), limit.map(|l| l.y), pads.y),
+    );
+    let flow = Flow::of(tree, list, room, k);
+    let mut items: Vec<(InstanceId, ClassKind)> = tree
+        .children(id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|&c| Some((c, tree.class(c).ok()?)))
+        .filter(|(c, class)| class.is_gui_object() && tree.get_bool(*c, Property::Visible) != Some(false))
+        .collect();
+    by_layout_order(tree, &mut items);
+    let parent = Vec2::new(inner.width(), inner.height());
+    let sizes: Vec<egui::Vec2> = items
+        .iter()
+        .map(|(c, _)| {
+            let s = constrained(tree, *c, size_in(tree, *c, parent, k), k);
+            egui::vec2(s.x.max(0.0), s.y.max(0.0))
+        })
+        .collect();
+    flow.content(&sizes, flow.along(room))
 }
 
 /// Where a GUI object sits inside its parent's rectangle.
@@ -514,6 +665,7 @@ pub fn draw(
     };
     screens.sort_by(|a, b| order(*a).total_cmp(&order(*b)));
     boxes.rects.clear();
+    boxes.under.clear();
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
     COVER.set((area, false));
@@ -873,6 +1025,7 @@ fn draw_children(
             boxes.inputs.push((child, class, r.intersect(painter.clip_rect())));
         }
         if hovered {
+            boxes.under.push(child);
             *hit = Some((child, class));
             if takes_input {
                 boxes.input = Some((child, class));
@@ -1618,6 +1771,62 @@ mod tests {
         let at = |id| inside.iter().find(|(c, _, _)| *c == id).unwrap().2;
         assert_eq!(at(rows[0]).min, Pos2::new(350.0, 225.0));
         assert_eq!(at(rows[2]).min, Pos2::new(350.0, 325.0));
+    }
+
+    #[test]
+    fn a_centred_list_measures_its_whole_width_and_wraps_at_its_limit() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        // An unlock banner: a box that grows to fit a centred column, under it
+        // a row of icons that wraps at 300 wide.
+        let banner = gui(&mut tree, ClassKind::Frame, screen, "Banner");
+        set(&mut tree, banner, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 0.0, 0.0, 0.0)));
+        tree.set_extra(banner, "AutomaticSize", Some(PropertyValue::Number(3.0))).unwrap();
+        let column = gui(&mut tree, ClassKind::UIListLayout, banner, "Column");
+        tree.set_extra(column, "HorizontalAlignment", Some(PropertyValue::Number(0.0))).unwrap();
+        let row = gui(&mut tree, ClassKind::Frame, banner, "Row");
+        set(&mut tree, row, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 0.0, 0.0, 0.0)));
+        tree.set_extra(row, "AutomaticSize", Some(PropertyValue::Number(3.0))).unwrap();
+        let line = gui(&mut tree, ClassKind::UIListLayout, row, "Line");
+        set(
+            &mut tree,
+            line,
+            Property::FillDirection,
+            PropertyValue::Enum(playlibre_instance::EnumValue::FillDirection(
+                playlibre_instance::FillDirection::Horizontal,
+            )),
+        );
+        set(&mut tree, line, Property::Padding, PropertyValue::UDim(UDim::new(0.0, 10.0)));
+        let cells: Vec<_> = (0..5)
+            .map(|i| {
+                let c = gui(&mut tree, ClassKind::Frame, row, &format!("Cell{i}"));
+                set(&mut tree, c, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 80.0, 0.0, 70.0)));
+                c
+            })
+            .collect();
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let rect_of = |tree: &InstanceTree, parent, area, id| {
+            arrange(tree, parent, area).iter().find(|(c, _, _)| *c == id).unwrap().2
+        };
+        // No wrapping: one line of five, and the centred banner is all of it.
+        let whole = rect_of(&tree, screen, area, banner);
+        assert_eq!(whole.size(), egui::vec2(5.0 * 80.0 + 4.0 * 10.0, 70.0));
+        let r = rect_of(&tree, banner, whole, row);
+        assert_eq!(r.min, whole.min, "the row starts at the banner's edge, not left of it");
+
+        // Wrapping at 300: three fit on a line (260), then two.
+        tree.set_extra(line, "Wraps", Some(PropertyValue::Bool(true))).unwrap();
+        let most = gui(&mut tree, ClassKind::UISizeConstraint, row, "Most");
+        set(&mut tree, most, Property::MaxSize, PropertyValue::Vec2(Vec2::new(300.0, 1.0e6)));
+        let whole = rect_of(&tree, screen, area, banner);
+        assert_eq!(whole.size(), egui::vec2(260.0, 150.0));
+        let r = rect_of(&tree, banner, whole, row);
+        let placed = arrange(&tree, row, r);
+        let at = |id| placed.iter().find(|(c, _, _)| *c == id).unwrap().2.min - r.min;
+        assert_eq!(at(cells[2]), egui::vec2(180.0, 0.0));
+        assert_eq!(at(cells[3]), egui::vec2(0.0, 80.0));
+        assert_eq!(at(cells[4]), egui::vec2(90.0, 80.0));
     }
 
     #[test]

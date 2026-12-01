@@ -69,6 +69,8 @@ enum Action {
     PressButton(InstanceId, bool),
     /// The pointer is over this GUI object (or none), for MouseEnter and MouseLeave.
     GuiHover(Option<InstanceId>),
+    /// The pointer is over these screen GUI objects (the topmost last).
+    GuiHoverAll(Vec<InstanceId>),
     /// The mouse wheel moved over a scrolling frame by this much; it can scroll this far.
     Scroll(InstanceId, egui::Vec2, egui::Vec2),
     /// While playing: the player clicked a part in the world.
@@ -838,7 +840,14 @@ pub fn editor_ui(
         }
     }
     if playing {
-        actions.push(Action::GuiHover(gui_hit.map(|(id, _)| id).filter(|_| over_view)));
+        // The game's own screen GUI is drawn over 3D labels, so when the
+        // pointer is on any of it, that is what it is over.
+        let under = if over_view { std::mem::take(&mut boxes.under) } else { Vec::new() };
+        if under.is_empty() {
+            actions.push(Action::GuiHover(gui_hit.map(|(id, _)| id).filter(|_| over_view)));
+        } else {
+            actions.push(Action::GuiHoverAll(under));
+        }
     }
     capture.keyboard = ctx.egui_wants_keyboard_input();
     if editor.paused {
@@ -4852,6 +4861,11 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::GuiHover(id) => {
             if let Some(session) = engine.session.as_mut() {
                 session.gui_hover(id);
+            }
+        }
+        Action::GuiHoverAll(under) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.gui_hover_all(under);
             }
         }
         Action::Scroll(frame, delta, max) => {
