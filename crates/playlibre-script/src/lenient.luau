@@ -452,9 +452,11 @@ local function ui_scale(obj)
 	local k = 1
 	local at = obj
 	while at ~= nil do
-		local s = at:FindFirstChildOfClass("UIScale")
-		if s then
-			k *= math.max(s.Scale, 0)
+		-- Several UI scales in one object multiply (see gui.rs own_scale).
+		for _, s in ipairs(at:GetChildren()) do
+			if s:IsA("UIScale") then
+				k *= math.max(s.Scale, 0)
+			end
 		end
 		if at:IsA("LayerCollector") then
 			break

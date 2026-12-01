@@ -213,11 +213,17 @@ fn res2(u: UDim2, parent: Vec2, k: f32) -> Vec2 {
     Vec2::new(u.x_scale * parent.x + u.x_offset * k, u.y_scale * parent.y + u.y_offset * k)
 }
 
-/// How much a GUI object's own UI scale (a UIScale inside it) enlarges it
-/// and everything in it.
+/// How much a GUI object's own UI scales (the UIScales inside it) enlarge
+/// it and everything in it. Several multiply: a game can add one to fit a
+/// panel on screen beside another that animates it popping open, and the
+/// fit must not be lost behind the first one found.
 fn own_scale(tree: &InstanceTree, id: InstanceId) -> f32 {
-    child_of_class(tree, id, ClassKind::UIScale)
-        .map_or(1.0, |s| tree.get_number(s, Property::Scale).unwrap_or(1.0).max(0.0) as f32)
+    tree.children(id)
+        .unwrap_or_default()
+        .iter()
+        .filter(|&&c| tree.class(c) == Ok(ClassKind::UIScale))
+        .map(|&s| tree.get_number(s, Property::Scale).unwrap_or(1.0).max(0.0) as f32)
+        .product()
 }
 
 /// A GUI object's size in its parent: its Size, with its SizeConstraint
@@ -1771,6 +1777,23 @@ mod tests {
         let at = |id| inside.iter().find(|(c, _, _)| *c == id).unwrap().2;
         assert_eq!(at(rows[0]).min, Pos2::new(350.0, 225.0));
         assert_eq!(at(rows[2]).min, Pos2::new(350.0, 325.0));
+    }
+
+    #[test]
+    fn several_ui_scales_in_one_object_all_count() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let panel = gui(&mut tree, ClassKind::Frame, screen, "Panel");
+        set(&mut tree, panel, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 400.0, 0.0, 300.0)));
+        // A pop-open animation's scale (at rest) and, added later, a fit-to-screen one.
+        let pop = gui(&mut tree, ClassKind::UIScale, panel, "PolishScale");
+        set(&mut tree, pop, Property::Scale, PropertyValue::Number(1.0));
+        let fit = gui(&mut tree, ClassKind::UIScale, panel, "FitScale");
+        set(&mut tree, fit, Property::Scale, PropertyValue::Number(0.5));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let placed = arrange(&tree, screen, area);
+        assert_eq!(placed[0].2.size(), egui::vec2(200.0, 150.0));
     }
 
     #[test]
