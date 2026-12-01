@@ -3802,9 +3802,20 @@ fn keep_unsaved_copy(engine: &mut EngineState, editor: &mut Editor, now: f64) {
         let tree = engine.tree.borrow();
         let source = editor.edit_snapshot.as_ref().unwrap_or(&tree);
         let file = editor.file.clone();
-        editor.autosave.tick(&dir, now, editor.dirty && !guest, held, |dir| {
-            crate::autosave::write(dir, source, file.as_deref())
-        })
+        editor
+            .autosave
+            .tick(&dir, now, editor.dirty && !guest, held, |dir| {
+                // Going into the background, a phone may close the app at
+                // any moment: that copy is written before going on.
+                if playlibre_engine::sounds::silent() {
+                    return crate::autosave::write(dir, source, file.as_deref());
+                }
+                crate::autosave::write_in_background(dir, source.clone(), file.as_deref());
+                Ok(())
+            })
+            .or_else(|| {
+                crate::autosave::take_failure().map(|e| format!("Could not keep a copy of unsaved work: {e}"))
+            })
     };
     if let Some(error) = failed {
         log(engine, LogLevel::Warn, error);

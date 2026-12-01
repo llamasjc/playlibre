@@ -183,22 +183,28 @@ fn split(
     back: &mut Vec<Polygon>,
 ) {
     let mut kind = 0u8;
-    let types: Vec<u8> = poly
-        .vertices
-        .iter()
-        .map(|v| {
-            let t = plane.normal.dot(v.pos) - plane.w;
-            let k = if t < -EPSILON {
-                BACK
-            } else if t > EPSILON {
-                FRONT
-            } else {
-                COPLANAR
-            };
-            kind |= k;
-            k
-        })
-        .collect();
+    // Which side each corner is on. Most polygons have a handful of
+    // corners, and this runs millions of times for a big union, so they
+    // are kept on the stack rather than in a new list each time.
+    let mut few = [COPLANAR; 32];
+    let mut many = Vec::new();
+    let types: &mut [u8] = if poly.vertices.len() <= few.len() {
+        &mut few[..poly.vertices.len()]
+    } else {
+        many.resize(poly.vertices.len(), COPLANAR);
+        &mut many
+    };
+    for (k, v) in types.iter_mut().zip(&poly.vertices) {
+        let t = plane.normal.dot(v.pos) - plane.w;
+        *k = if t < -EPSILON {
+            BACK
+        } else if t > EPSILON {
+            FRONT
+        } else {
+            COPLANAR
+        };
+        kind |= *k;
+    }
     match kind {
         COPLANAR => {
             if plane.normal.dot(poly.plane.normal) > 0.0 {
