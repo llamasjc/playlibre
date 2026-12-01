@@ -780,6 +780,23 @@ fn the_pointer_entering_and_leaving_gui_objects_fires_events() {
     session.gui_hover(None);
     let printed: Vec<_> = session.take_log().into_iter().map(|l| l.text).collect();
     assert_eq!(printed, ["enter Panel", "enter Play", "leave Play", "leave Panel"]);
+
+    // A picture following the pointer (a drag icon in a GUI drawn on top)
+    // doesn't take the pointer away from the slot under it.
+    let icon = {
+        let t = session.runtime().tree().clone();
+        let mut t = t.borrow_mut();
+        let layer = t.create(ClassKind::ScreenGui, "DragLayer").unwrap();
+        t.set_parent(layer, Some(gui)).unwrap();
+        let icon = t.create(ClassKind::Frame, "DragIcon").unwrap();
+        t.set_parent(icon, Some(layer)).unwrap();
+        icon
+    };
+    session.gui_hover_all(vec![panel, button, icon]);
+    session.gui_hover_all(vec![panel, button, icon]);
+    session.gui_hover_all(vec![icon]);
+    let printed: Vec<_> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert_eq!(printed, ["enter Panel", "enter Play", "leave Play", "leave Panel"]);
 }
 
 #[test]
