@@ -10,7 +10,8 @@ fn main() {
         props.sort_by_key(|(k, _)| k.as_str());
         for (k, v) in props {
             let text = format!("{v:?}");
-            println!("{}  .{k} = {}", "  ".repeat(depth), &text[..text.len().min(120)]);
+            let cut = text.char_indices().nth(120).map_or(text.len(), |(i, _)| i);
+            println!("{}  .{k} = {}", "  ".repeat(depth), &text[..cut]);
         }
         for c in inst.children().iter().rev() {
             stack.push((*c, depth + 1));

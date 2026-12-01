@@ -39,15 +39,23 @@ usage:
       --place <n>              host that place of the game (game.PlaceId)
       --access-code <code>     a server of its own: a private or reserved one
       --private-owner <id>     the player whose private server it is
+  playlibre shapes <place.rbxl> save the shapes of the place's unions that the
+                               file keeps only online into the assets folder
+                               beside it (open the place again after)
+      --key <file>             a file holding an Open Cloud API key that can
+                               read the game's assets
+      --cookie <file>          or a file holding the editor's sign-in cookie
+      --list                   only list the asset numbers that are missing
   playlibre help                show this
 ";
 
-/// Handles `server` and `help`. Returns `false` when the arguments
+/// Handles `server`, `shapes` and `help`. Returns `false` when the arguments
 /// are for the editor.
 pub fn dispatch(args: &[String]) -> bool {
     let result = match args.first().map(String::as_str) {
         Some("server") => server(&args[1..]),
         Some("starters") => starters(),
+        Some("shapes") => crate::union_shapes::run(&args[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())
@@ -62,14 +70,14 @@ pub fn dispatch(args: &[String]) -> bool {
 }
 
 /// Pulls `--flag value` pairs and bare flags out of `args`.
-struct Flags {
-    rest: Vec<String>,
+pub(crate) struct Flags {
+    pub(crate) rest: Vec<String>,
     pairs: Vec<(String, String)>,
     bare: Vec<String>,
 }
 
 impl Flags {
-    fn parse(args: &[String], with_value: &[&str]) -> Result<Self, String> {
+    pub(crate) fn parse(args: &[String], with_value: &[&str]) -> Result<Self, String> {
         let mut flags = Flags { rest: Vec::new(), pairs: Vec::new(), bare: Vec::new() };
         let mut i = 0;
         while i < args.len() {
@@ -89,11 +97,11 @@ impl Flags {
         Ok(flags)
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.pairs.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         self.bare.iter().any(|b| b == name)
     }
 

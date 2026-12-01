@@ -2,6 +2,8 @@
 //! shape, the parts it was made from, or its collision pieces.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rbx_dom_weak::types::Variant;
 use rbx_dom_weak::{Instance, WeakDom};
@@ -62,15 +64,97 @@ pub fn physics_bytes(inst: &Instance) -> Option<&[u8]> {
     bytes(inst, &["PhysicsData", "PhysicalConfigData"])
 }
 
+/// The parts the union was made from, as a file of their own.
+fn child_bytes(inst: &Instance) -> Option<&[u8]> {
+    bytes(inst, &["ChildData2", "ChildData"])
+}
+
 /// The shape rebuilt from the parts the union was made from, in its own
 /// space at its current size.
-pub fn from_parts(inst: &Instance) -> Option<Triangles> {
+pub fn from_parts(inst: &Instance, find: Find) -> Option<Triangles> {
+    from_parts_in(inst, child_bytes(inst)?, find)
+}
+
+/// The shape rebuilt from `data`, a file of the parts `inst` was made
+/// from (its own, or its saved asset's), in its own space at its size.
+pub fn from_parts_in(inst: &Instance, data: &[u8], find: Find) -> Option<Triangles> {
     let size = vec3(inst, "Size")?;
-    let pieces = from_child_data(bytes(inst, &["ChildData2", "ChildData"])?, 0)?;
+    let pieces = from_child_data(data, 0, find)?;
     let scale = stretched(inst, size);
     let polys: Vec<Polygon> =
         pieces.into_iter().flat_map(|p| csg::transform(p, scale, &Frame::IDENTITY)).collect();
     to_triangles(&polys)
+}
+
+/// Finds the file saved for an asset number (see [`read_saved`]).
+pub type Find<'a> = &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync);
+
+/// Finds nothing: for files opened with nothing saved beside them.
+#[cfg(test)]
+fn find_nothing(_: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// The file saved for asset number `id` in `dir`: `id`, `id.rbxm` or `id.rbxmx`.
+pub fn read_saved(dir: &Path, id: &str) -> Option<Vec<u8>> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    ["", ".rbxm", ".rbxmx"].iter().find_map(|e| std::fs::read(dir.join(format!("{id}{e}"))).ok())
+}
+
+/// The asset number a published union keeps its shape under.
+pub fn online_number(inst: &Instance) -> Option<String> {
+    ["AssetId", "Content"].iter().find_map(|n| {
+        let url = match inst.properties.get(&(*n).into()) {
+            Some(Variant::ContentId(c)) => c.as_str().to_owned(),
+            Some(Variant::Content(c)) => c.as_uri()?.to_owned(),
+            Some(Variant::String(s)) => s.clone(),
+            _ => return None,
+        };
+        crate::asset_number(&url)
+    })
+}
+
+/// What a union's asset holds: as served, a model file with one instance
+/// carrying the union's drawn shape, collision pieces and parts (or just
+/// the drawn shape on its own).
+#[derive(Debug, Default, Clone)]
+pub struct Asset {
+    pub mesh: Option<Vec<u8>>,
+    pub physics: Option<Vec<u8>>,
+    pub children: Option<Vec<u8>>,
+}
+
+/// Reads a union's asset file.
+pub fn read_asset(data: &[u8]) -> Option<Asset> {
+    if data.starts_with(b"CSG") {
+        return Some(Asset { mesh: Some(data.to_vec()), ..Asset::default() });
+    }
+    let dom = crate::read_dom(data).ok()?;
+    dom.descendants().find_map(|i| {
+        let asset = Asset {
+            mesh: bytes(i, &["MeshData", "MeshData2"]).map(<[u8]>::to_vec),
+            physics: physics_bytes(i).map(<[u8]>::to_vec),
+            children: child_bytes(i).map(<[u8]>::to_vec),
+        };
+        (asset.mesh.is_some() || asset.children.is_some()).then_some(asset)
+    })
+}
+
+/// The asset saved for a published union, if there is one.
+pub fn saved_asset(inst: &Instance, find: Find) -> Option<Asset> {
+    read_asset(&find(&online_number(inst)?)?)
+}
+
+/// A published union's shape from its saved asset: its drawn shape, or
+/// else the parts it was made from.
+pub fn from_asset(inst: &Instance, asset: &Asset, find: Find) -> Option<Triangles> {
+    asset
+        .mesh
+        .as_deref()
+        .and_then(meshes::union_graphics)
+        .or_else(|| from_parts_in(inst, asset.children.as_deref()?, find))
 }
 
 /// Every union in a file whose shape has to be rebuilt from its parts,
@@ -89,7 +173,7 @@ pub struct Rebuilt {
 }
 
 impl Rebuilt {
-    pub fn all_in(dom: &WeakDom) -> Self {
+    pub fn all_in(dom: &WeakDom, find: Find) -> Self {
         let mut wanted: HashMap<u64, &Instance> = HashMap::new();
         for inst in dom.descendants() {
             if is_union(inst)
@@ -118,8 +202,18 @@ impl Rebuilt {
                         match file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| decode(&b)) {
                             Some(shape) => shape,
                             None => {
-                                let shape = from_parts(inst);
-                                if let Some(file) = &file {
+                                // A shape made with a saved asset (a union inside
+                                // it that keeps its shape online) isn't kept: it
+                                // changes once that asset is saved.
+                                let asked = AtomicBool::new(false);
+                                let tracked = |id: &str| {
+                                    asked.store(true, Ordering::Relaxed);
+                                    find(id)
+                                };
+                                let shape = from_parts(inst, &tracked);
+                                if let Some(file) = &file
+                                    && !asked.load(Ordering::Relaxed)
+                                {
                                     keep(file, &encode(shape.as_ref()));
                                 }
                                 shape
@@ -144,21 +238,21 @@ impl Rebuilt {
     }
 
     /// [`Rebuilt::shape`] as .obj text.
-    pub fn obj(&mut self, inst: &Instance) -> Option<String> {
-        let Some(key) = key(inst) else { return from_parts(inst).map(|s| s.to_obj()) };
+    pub fn obj(&mut self, inst: &Instance, find: Find) -> Option<String> {
+        let key = key(inst)?;
         if let Some(text) = self.texts.get(&key) {
             return text.clone();
         }
-        let text = self.shape(inst).map(|s| s.to_obj());
+        let text = self.shape(inst, find).map(|s| s.to_obj());
         self.texts.insert(key, text.clone());
         text
     }
 
     /// `inst`'s shape rebuilt from its parts, as [`from_parts`].
-    pub fn shape(&self, inst: &Instance) -> Option<Triangles> {
+    pub fn shape(&self, inst: &Instance, find: Find) -> Option<Triangles> {
         match key(inst).and_then(|k| self.shapes.get(&k)) {
             Some(shape) => shape.clone(),
-            None => from_parts(inst),
+            None => from_parts(inst, find),
         }
     }
 }
@@ -189,7 +283,7 @@ fn keep(file: &std::path::Path, bytes: &[u8]) {
 
 /// Bumped whenever rebuilding changes, so shapes kept by an older version
 /// are made again rather than used.
-const SHAPE_VERSION: u64 = 1;
+const SHAPE_VERSION: u64 = 2;
 
 /// What a union's rebuilt shape depends on: its parts and its sizes. The
 /// same in every run and version of the app, as it names cached shapes.
@@ -280,19 +374,26 @@ fn is_union(inst: &Instance) -> bool {
     matches!(inst.class.as_str(), "UnionOperation" | "NegateOperation" | "PartOperation")
 }
 
-/// `inst`'s shape in its own space at its current size.
-fn solid(inst: &Instance, depth: u32) -> Option<Solid> {
+/// `inst`'s shape in its own space at its current size: its drawn shape,
+/// its parts, its saved asset, or its collision pieces.
+fn solid(inst: &Instance, depth: u32, find: Find) -> Option<Solid> {
     if depth > DEEPEST {
         return None;
     }
     let size = vec3(inst, "Size")?;
     let scale = stretched(inst, size);
+    let asset = std::cell::OnceCell::new();
+    let asset = || asset.get_or_init(|| saved_asset(inst, find).unwrap_or_default());
+    let one = V3::new(1.0, 1.0, 1.0);
     let made = graphics(inst)
-        .map(|t| vec![triangles(&t, V3::new(1.0, 1.0, 1.0))])
-        .or_else(|| bytes(inst, &["ChildData2", "ChildData"]).and_then(|b| from_child_data(b, depth)))
+        .map(|t| vec![triangles(&t, one)])
+        .or_else(|| child_bytes(inst).and_then(|b| from_child_data(b, depth, find)))
+        .or_else(|| meshes::union_graphics(asset().mesh.as_deref()?).map(|t| vec![triangles(&t, one)]))
+        .or_else(|| from_child_data(asset().children.as_deref()?, depth, find))
         .or_else(|| {
-            let pieces = meshes::union_pieces(physics_bytes(inst)?)?;
-            Some(pieces.iter().map(|t| triangles(t, V3::new(1.0, 1.0, 1.0))).collect())
+            let physics = asset().physics.as_deref().or_else(|| physics_bytes(inst))?;
+            let pieces = meshes::union_pieces(physics)?;
+            Some(pieces.iter().map(|t| triangles(t, one)).collect())
         });
     match made {
         Some(pieces) => {
@@ -303,17 +404,17 @@ fn solid(inst: &Instance, depth: u32) -> Option<Solid> {
     }
 }
 
-fn from_child_data(data: &[u8], depth: u32) -> Option<Solid> {
+fn from_child_data(data: &[u8], depth: u32, find: Find) -> Option<Solid> {
     let dom = crate::read_dom(data).ok()?;
     let children: Vec<&Instance> = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).collect();
     let negative = |i: &Instance| i.class.as_str() == "NegateOperation";
     let keep: Solid =
-        children.iter().filter(|i| !negative(i)).filter_map(|i| piece(i, depth)).flatten().collect();
+        children.iter().filter(|i| !negative(i)).filter_map(|i| piece(i, depth, find)).flatten().collect();
     if keep.is_empty() {
         return None;
     }
     let cut: Solid =
-        children.iter().filter(|i| negative(i)).filter_map(|i| piece(i, depth)).flatten().collect();
+        children.iter().filter(|i| negative(i)).filter_map(|i| piece(i, depth, find)).flatten().collect();
     let mut out = Vec::new();
     let mut count = 0;
     for p in keep {
@@ -330,11 +431,11 @@ fn from_child_data(data: &[u8], depth: u32) -> Option<Solid> {
 }
 
 /// One of a union's parts, placed in the union's space.
-fn piece(inst: &Instance, depth: u32) -> Option<Solid> {
+fn piece(inst: &Instance, depth: u32, find: Find) -> Option<Solid> {
     let class = inst.class.as_str();
     let at = frame(inst);
-    if matches!(class, "UnionOperation" | "NegateOperation" | "PartOperation") {
-        let local = solid(inst, depth + 1)?;
+    if is_union(inst) {
+        let local = solid(inst, depth + 1, find)?;
         return Some(local.into_iter().map(|p| csg::transform(p, V3::new(1.0, 1.0, 1.0), &at)).collect());
     }
     let size = vec3(inst, "Size")?;
@@ -386,6 +487,55 @@ fn to_triangles(polys: &[Polygon]) -> Option<Triangles> {
         }
     }
     (!t.is_empty()).then_some(t)
+}
+
+/// The asset numbers of the union shapes `dom` keeps only online (unions
+/// with neither a drawn shape nor parts that rebuild them in the file,
+/// nested ones included) that `find` has no file for yet, each once.
+pub fn online_shapes(dom: &WeakDom, find: Find) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    online_in(dom, find, 0, &mut seen, &mut out);
+    out
+}
+
+/// Adds to `out` what [`online_shapes`] lists for `dom`. True when some
+/// union in it can't be rebuilt even once those are saved, so whatever
+/// it is part of needs its own saved shape.
+fn online_in(
+    dom: &WeakDom,
+    find: Find,
+    depth: u32,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) -> bool {
+    if depth > DEEPEST {
+        return true;
+    }
+    let inside = |data: &[u8], seen: &mut _, out: &mut _| match crate::read_dom(data) {
+        Ok(parts) => !online_in(&parts, find, depth + 1, seen, out),
+        Err(_) => false,
+    };
+    let mut stuck = false;
+    for inst in dom.descendants().filter(|i| is_union(i)) {
+        if graphics(inst).is_some() || child_bytes(inst).is_some_and(|d| inside(d, seen, out)) {
+            continue;
+        }
+        let Some(id) = online_number(inst) else {
+            stuck |= inst.class.as_str() != "NegateOperation";
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        match find(&id).and_then(|b| read_asset(&b)) {
+            Some(Asset { mesh: Some(_), .. }) => {}
+            Some(Asset { children: Some(data), .. }) => stuck |= !inside(&data, seen, out),
+            Some(_) => stuck = true,
+            None => out.push(id),
+        }
+    }
+    stuck
 }
 
 #[cfg(test)]
@@ -458,16 +608,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("union-shapes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         set_shape_cache(Some(dir.clone()));
-        let first = Rebuilt::all_in(&dom);
+        let first = Rebuilt::all_in(&dom, &find_nothing);
         for inst in &unions {
-            assert_eq!(first.shape(inst), from_parts(inst), "{}", inst.name);
+            assert_eq!(first.shape(inst, &find_nothing), from_parts(inst, &find_nothing), "{}", inst.name);
         }
-        assert!(first.shape(unions[0]).is_some());
+        assert!(first.shape(unions[0], &find_nothing).is_some());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "one file for each different union");
         // Opened again, the shapes come from the files.
-        let again = Rebuilt::all_in(&dom);
+        let again = Rebuilt::all_in(&dom, &find_nothing);
         for inst in &unions {
-            assert_eq!(again.shape(inst), first.shape(inst));
+            assert_eq!(again.shape(inst, &find_nothing), first.shape(inst, &find_nothing));
         }
         set_shape_cache(None);
         let _ = std::fs::remove_dir_all(&dir);

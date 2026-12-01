@@ -63,6 +63,7 @@ mod text_chat;
 mod theme;
 mod touch;
 mod ui;
+mod union_shapes;
 mod update;
 mod url_handler;
 mod viewport;
@@ -448,7 +449,7 @@ pub fn run() {
     #[cfg(target_os = "ios")]
     use_documents();
     let args: Vec<String> = if MOBILE { Vec::new() } else { std::env::args().skip(1).collect() };
-    if matches!(args.first().map(String::as_str), Some("server" | "help" | "--help" | "-h")) {
+    if matches!(args.first().map(String::as_str), Some("server" | "shapes" | "help" | "--help" | "-h")) {
         attach_terminal();
     }
     if server::dispatch(&args) {

@@ -81,6 +81,10 @@ pub struct Report {
     /// Model files made from shapes stored inside the file (unions), by
     /// file name, for the caller to save where models are looked for.
     pub files: Vec<(String, Vec<u8>)>,
+    /// Unions drawn roughly (from their collision pieces, or as a block)
+    /// because the file keeps their real shape online and no saved copy
+    /// was found beside it (see [`online_union_shapes`]).
+    pub online_unions: usize,
     /// Anything else worth telling the creator.
     pub notes: Vec<String>,
 }
@@ -102,6 +106,13 @@ impl Report {
         }
         if self.terrain_cells > 0 {
             lines.push(format!("Terrain: {} one-stud cells.", self.terrain_cells));
+        }
+        if self.online_unions > 0 {
+            lines.push(format!(
+                "{} unions keep their real shape online, so they are drawn roughly. Run \
+                 `playlibre shapes <this file>` to save their shapes beside it, then open it again.",
+                self.online_unions
+            ));
         }
         lines.extend(self.notes.iter().cloned());
         if !self.stand_ins.is_empty() {
@@ -287,11 +298,33 @@ pub fn open(path: &Path) -> Result<(InstanceTree, Report), ImportError> {
     let dom = read_dom_noting(&bytes, &mut notes)?;
     let mut tree = InstanceTree::new();
     let mut importer = Importer::new(&dom);
-    importer.assets = path.parent().map(|p| p.join("assets"));
+    importer.assets = assets_dir(path);
     importer.report.notes = notes;
     let report = importer.place(&mut tree);
     tree.drain_changes();
     Ok((tree, report))
+}
+
+/// The folder files for asset numbers are looked for in, beside `place`.
+pub fn assets_dir(place: &Path) -> Option<std::path::PathBuf> {
+    place.parent().map(|p| p.join("assets"))
+}
+
+/// The asset numbers of the union shapes the file at `place` keeps only
+/// online and that aren't saved in its [`assets_dir`] yet. Saving them
+/// there (as `<number>`, the asset's bytes as served) gives the unions
+/// their real shapes the next time the file is opened.
+pub fn online_union_shapes(place: &Path) -> Result<Vec<String>, ImportError> {
+    let bytes = std::fs::read(place).map_err(ImportError::Read)?;
+    let dom = read_dom(&bytes)?;
+    let dir = assets_dir(place);
+    let find = move |id: &str| unions::read_saved(dir.as_deref()?, id);
+    Ok(unions::online_shapes(&dom, &find))
+}
+
+/// Whether `bytes` are a union's asset that [`online_union_shapes`] asks for.
+pub fn is_union_asset(bytes: &[u8]) -> bool {
+    unions::read_asset(bytes).is_some()
 }
 
 /// Puts a place's services' contents into `tree`'s services (or, for a
@@ -373,8 +406,9 @@ struct Importer<'a> {
     /// Where files for asset numbers are kept, beside the opened file.
     assets: Option<std::path::PathBuf>,
     /// Union shapes rebuilt from the parts they were made of, worked out
-    /// for the whole file at once (see [`unions::Rebuilt`]).
-    rebuilt: unions::Rebuilt,
+    /// for the whole file at once when the first union is met (see
+    /// [`unions::Rebuilt`]), once [`Importer::assets`] is known.
+    rebuilt: Option<unions::Rebuilt>,
 }
 
 impl<'a> Importer<'a> {
@@ -389,7 +423,7 @@ impl<'a> Importer<'a> {
             groups: collision::groups(dom),
             animations_read: Default::default(),
             assets: None,
-            rebuilt: unions::Rebuilt::all_in(dom),
+            rebuilt: None,
         }
     }
 
@@ -468,29 +502,31 @@ impl<'a> Importer<'a> {
     fn shape_from_file(&mut self, tree: &mut InstanceTree, inst: &Instance, id: InstanceId) {
         let made = match inst.class.as_str() {
             "UnionOperation" | "NegateOperation" | "PartOperation" => {
-                let mut mesh = unions::graphics(inst);
+                let dir = self.assets.clone();
+                let find = move |id: &str| unions::read_saved(dir.as_deref()?, id);
+                let dom = self.dom;
+                let rebuilt = self.rebuilt.get_or_insert_with(|| unions::Rebuilt::all_in(dom, &find));
                 let mut physics = unions::physics_bytes(inst).map(<[u8]>::to_vec);
-                let online =
-                    match inst.properties.get(&"AssetId".into()).or(inst.properties.get(&"Content".into())) {
-                        Some(Variant::ContentId(c)) => Some(c.as_str().to_owned()),
-                        Some(Variant::Content(c)) => c.as_uri().map(str::to_owned),
-                        _ => None,
-                    }
-                    .filter(|u| !u.trim().is_empty());
-                if mesh.is_none()
-                    && let Some(id) = online.as_deref().and_then(asset_number)
-                    && let Some((m, p)) = self.union_asset(&id)
-                {
-                    mesh = meshes::union_graphics(&m);
-                    physics = p.or(physics);
-                }
-                let text = match mesh {
+                // Its drawn shape, its parts, then its saved asset (a
+                // published union keeps only its asset number).
+                let mut text = match unions::graphics(inst) {
                     Some(mesh) => Some(mesh.to_obj()),
-                    None => self
-                        .rebuilt
-                        .obj(inst)
-                        .or_else(|| physics.as_deref().and_then(meshes::union_physics).map(|s| s.to_obj())),
+                    None => rebuilt.obj(inst, &find),
                 };
+                if text.is_none()
+                    && let Some(asset) = unions::saved_asset(inst, &find)
+                {
+                    physics = asset.physics.clone().or(physics);
+                    text = unions::from_asset(inst, &asset, &find).map(|t| t.to_obj());
+                }
+                // Last, its collision pieces: near its shape, but rough.
+                let rough = text.is_none();
+                let text =
+                    text.or_else(|| physics.as_deref().and_then(meshes::union_physics).map(|s| s.to_obj()));
+                let online = unions::online_number(inst);
+                if rough && online.is_some() {
+                    self.report.online_unions += 1;
+                }
                 match text {
                     Some(text) => {
                         let name = meshes::file_name("union", &text);
@@ -504,8 +540,9 @@ impl<'a> Importer<'a> {
                     }
                     None => {
                         match online {
-                            Some(url) => {
-                                if tree.set(id, Property::MeshId, PropertyValue::String(url)).is_ok() {
+                            Some(number) => {
+                                let url = PropertyValue::String(format!("rbxassetid://{number}"));
+                                if tree.set(id, Property::MeshId, url).is_ok() {
                                     self.report.properties += 1;
                                 }
                             }
@@ -606,24 +643,6 @@ impl<'a> Importer<'a> {
 
     fn has_asset(&self, id: &str, endings: &[&str]) -> bool {
         self.assets.as_ref().is_some_and(|dir| endings.iter().any(|e| dir.join(format!("{id}{e}")).is_file()))
-    }
-
-    /// A union's shape saved from its asset number, as a file in `assets`
-    /// beside the opened file: its `MeshData` and `PhysicsData`.
-    fn union_asset(&self, id: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-        let dir = self.assets.as_ref()?;
-        let bytes =
-            ["", ".rbxm", ".rbxmx"].iter().find_map(|e| std::fs::read(dir.join(format!("{id}{e}"))).ok())?;
-        if bytes.starts_with(b"CSG") {
-            return Some((bytes, None));
-        }
-        let dom = read_dom(&bytes).ok()?;
-        dom.descendants().find_map(|i| {
-            let get = |n: &str| {
-                i.properties.get(&n.into()).and_then(bytes_of).filter(|b| !b.is_empty()).map(<[u8]>::to_vec)
-            };
-            Some((get("MeshData")?, get("PhysicsData")))
-        })
     }
 
     /// An old-style mesh inside a part: changes the part's shape, or gives
@@ -1217,14 +1236,6 @@ fn asset_number(url: &str) -> Option<String> {
     };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     (!digits.is_empty()).then_some(digits)
-}
-
-fn bytes_of(value: &Variant) -> Option<&[u8]> {
-    match value {
-        Variant::BinaryString(b) => Some(b.as_ref()),
-        Variant::SharedString(s) => Some(s.data()),
-        _ => None,
-    }
 }
 
 /// Terrain materials whose colour a place can change.
