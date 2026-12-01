@@ -1441,6 +1441,16 @@ impl GraphicsQuality {
         self.smoothing() && self.level >= 8
     }
 
+    /// Whether the graphics card skips whatever is hidden behind nearer
+    /// things (machines behind walls, rooms behind doors). It first draws
+    /// what showed last frame, then checks everything else's box against
+    /// that picture's depth, so nothing that should show is ever left out.
+    /// Not on phones and tablets: the extra depth pass costs them more than
+    /// it saves.
+    pub fn occlusion_culling(&self) -> bool {
+        !self.phone && !self.software
+    }
+
     pub fn bloom(&self) -> bool {
         self.level >= if self.phone { 8 } else { 6 }
     }
@@ -1522,6 +1532,17 @@ fn auto_quality(
         }
         samples.set_if_neq(msaa);
         commands.entity(entity).insert((quality.shadow_filter(), fxaa.clone()));
+        if quality.occlusion_culling() {
+            commands.entity(entity).insert((
+                bevy::core_pipeline::prepass::DepthPrepass,
+                bevy::render::occlusion_culling::OcclusionCulling,
+            ));
+        } else {
+            commands.entity(entity).remove::<(
+                bevy::core_pipeline::prepass::DepthPrepass,
+                bevy::render::occlusion_culling::OcclusionCulling,
+            )>();
+        }
     }
     let (cascades, size) = quality.shadow_detail();
     if shadow_map.size != size {

@@ -5,6 +5,8 @@
 //! `VC_PLACE=<folder or place file>` plays that place instead of the built-in
 //! factory, `VC_FRAMES`, `VC_LEVEL` and `VC_SIZE=1920x1080` set how many frames, the
 //! graphics level and the picture size, `VC_SHOT=view.png` saves the last frame.
+//! `VC_WALL=-30` stands a big wall across the view at that Z (most of the
+//! factory behind it), to see what hidden things cost.
 
 use std::time::{Duration, Instant};
 
@@ -164,6 +166,25 @@ fn a_big_place_plays_smoothly() {
         }
         None => factory(),
     };
+    let mut tree = tree;
+    if std::env::var_os("VC_WALL").is_some() {
+        let ws = tree.workspace();
+        let wall = tree.create(ClassKind::Part, "Wall").unwrap();
+        tree.set(wall, Property::Size, PropertyValue::Vec3(playlibre_instance::Vec3::new(600.0, 80.0, 2.0)))
+            .unwrap();
+        tree.set(
+            wall,
+            Property::Position,
+            PropertyValue::Vec3(playlibre_instance::Vec3::new(
+                0.0,
+                40.0,
+                std::env::var("VC_WALL").unwrap().parse().unwrap(),
+            )),
+        )
+        .unwrap();
+        tree.set(wall, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+        tree.set_parent(wall, Some(ws)).unwrap();
+    }
     let size = std::env::var("VC_SIZE")
         .ok()
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?))))
