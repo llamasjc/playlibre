@@ -153,7 +153,12 @@ fn lane_for(main: &Lua, actor: InstanceId) -> mlua::Result<Lua> {
     if let Some(&n) = lanes.actor_lane.borrow().get(&actor) {
         return Ok(lanes.pool.borrow()[n - 1].clone());
     }
-    let most = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, MOST_LANES);
+    // A web browser's player has no threads: every actor shares one lane.
+    let most = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, MOST_LANES)
+    };
     let count = lanes.pool.borrow().len();
     let n = if count < most {
         let lua = crate::new_vm(crate::bindings::Shares::of(host(main)))?;
