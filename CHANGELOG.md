@@ -3,17 +3,46 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
-## Unreleased
+## 0.1.31 (2026-12-01)
 
-- **Games:** the whole view no longer flashes darker for a frame each time
-  the time of day moves on. A new sky shine now waits until it's ready
-  before it replaces the old one.
-- **Speed:** games that add and remove things every frame, such as items on
-  belts, no longer make the engine look through the whole world every frame
-  to find lights, effects, movers and highlights.
-- **Speed:** a GUI object's `AbsoluteSize` and `AbsolutePosition` are worked
-  out once and kept until something changes. Games that read many of them
-  each frame spent milliseconds a frame on it.
+- **Scripts:** scripts under an Actor run on several cores at once.
+  `task.desynchronize`, `ConnectParallel`, `Actor:SendMessage` and
+  `SharedTable` work as the public API docs describe.
+- **Games:** 3D models load in the background, so zooming in on a busy
+  game no longer freezes it. A GUI object's UI scales all count, so panels
+  that shrink to fit side by side do. Moves sent as datagrams are read and
+  written faster.
+- **Speed:** on computers the 3D view skips drawing what is hidden behind
+  nearer things, so machines behind walls cost nothing to draw.
+- **Input:** the middle mouse button, the mouse wheel and mouse movement
+  reach scripts (`MouseButton3`, `MouseWheel`, `MouseMovement`,
+  `GetMouseDelta`, `InputChanged` and the mouse's button and wheel events).
+- **Materials:** `SurfaceAppearance` and `MaterialVariant` draw their
+  colour, normal, metalness and roughness pictures, and `MaterialService`
+  is a real service with `GetMaterialVariant` and base material overrides.
+- **App:** in tall windows a game's page, server rows, the marketplace and
+  the editor fit the width instead of running off the edge.
+- Players need 0.1.31 to join servers running 0.1.31.
+
+## 0.1.30 (2026-12-01)
+
+- **Play in the browser:** a game's page on the website has "Play in
+  browser", which runs the game in the browser with no install. Guests can
+  play but not chat.
+- **Night:** a real night sky with a moon, stars and cool moonlight from
+  above. Shadows keep their colour instead of turning black, and dusk glows
+  orange on the sun's side.
+- **Games:** server-timed animations play on time on every player's
+  computer, head meshes are drawn head-sized, and tools welded into a
+  player's hand stay there. Dragged items drop into chests, and lists sized
+  to fit what they hold measure all of it, so unlock banners show whole.
+  The whole view no longer flashes darker for a frame each time the time of
+  day moves on.
+- **Speed:** big games open about twice as fast in the editor (and faster
+  again the second time), and the minute-long autosave no longer stalls a
+  frame. Games that add and remove things every frame no longer make the
+  engine walk the whole world each frame, and GUI sizes are kept until
+  something changes.
 
 ## 0.1.29 (2026-11-30)
 
