@@ -138,6 +138,11 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
 /// a stand-in was made as, so scripts see that class.
 pub const STAND_IN: &str = "ClassName";
 
+/// Extras on a `SpecialMesh`, for the engine to draw it by: the name of its
+/// `MeshType` and its `Scale`.
+pub const MESH_TYPE: &str = "MeshType";
+pub const MESH_SCALE: &str = "MeshScale";
+
 /// The kept properties that hold a model's `WorldPivot`.
 pub const PIVOT_POSITION: &str = "WorldPivotPosition";
 pub const PIVOT_ORIENTATION: &str = "WorldPivotOrientation";

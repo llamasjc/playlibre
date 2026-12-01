@@ -176,6 +176,19 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // A SpecialMesh's type and scale, for the engine to draw its part by.
+    layer.set(
+        "set_mesh_look",
+        lua.create_function(|lua, (obj, kind, x, y, z): (Value, String, f32, f32, f32)| {
+            if let Some(id) = crate::bindings::as_instance(&obj) {
+                let host = crate::bindings::host(lua);
+                let mut tree = host.tree.borrow_mut();
+                let _ = tree.set_extra(id, names::MESH_TYPE, Some(PropertyValue::String(kind)));
+                let _ = tree.set_extra(id, names::MESH_SCALE, Some(PropertyValue::Vec3(Vec3::new(x, y, z))));
+            }
+            Ok(())
+        })?,
+    )?;
     layer.set(
         "set_3d_rendering",
         lua.create_function(|_, on: bool| {

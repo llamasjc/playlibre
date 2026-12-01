@@ -92,6 +92,44 @@ pub(crate) struct NetState {
     next_call: u64,
     /// Answers to this client's calls that have arrived.
     results: HashMap<u64, (bool, Json)>,
+    /// The server's clock readings heard lately, as how far it is ahead of
+    /// this computer's clock (seconds), with when each came.
+    clock_heard: Vec<(std::time::Instant, f64)>,
+}
+
+/// How long a reading of the server's clock counts for.
+const CLOCK_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Seconds since 1970 by this computer's clock.
+pub(crate) fn local_time() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+impl NetState {
+    /// Notes that the server's clock read `server` (seconds since 1970)
+    /// when it sent the message that just came.
+    pub(crate) fn hear_clock(&mut self, server: f64) {
+        let now = std::time::Instant::now();
+        self.clock_heard.retain(|(at, _)| now.duration_since(*at) < CLOCK_WINDOW);
+        self.clock_heard.push((now, server - local_time()));
+    }
+
+    /// Forgets the readings (a new server).
+    pub(crate) fn forget_clock(&mut self) {
+        self.clock_heard.clear();
+    }
+
+    /// How far the server's clock is ahead of this computer's, in seconds.
+    /// Each reading is late by however long its message took to arrive, so
+    /// the largest recent one is the closest.
+    pub(crate) fn clock_ahead(&self) -> f64 {
+        self.clock_heard.iter().map(|(_, d)| *d).reduce(f64::max).unwrap_or(0.0)
+    }
+
+    /// `workspace:GetServerTimeNow()`: the server's clock, read from here.
+    pub(crate) fn server_time(&self) -> f64 {
+        local_time() + if self.role == NetRole::Client { self.clock_ahead() } else { 0.0 }
+    }
 }
 
 pub(crate) fn role(lua: &Lua) -> NetRole {

@@ -1101,3 +1101,97 @@ fn parts_a_joined_players_scripts_make_fall_and_get_pushed() {
     let at = guest.runtime().tree().borrow().get_vec3(paper, Property::Position).unwrap();
     assert!(at.x > 5.0 && at.y < 99.0, "{at:?}");
 }
+
+/// A joined player's script welds a tool it made into the hand of their
+/// character (which the host sends): the handle goes to the hand, and the
+/// tool's head, weld-constrained to the handle, comes along with it, as a
+/// pickaxe swung at a rock should.
+#[test]
+fn a_tool_a_joined_players_script_welds_into_the_hand_shows_there() {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(100.0, 1.0, 100.0));
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let source = r#"
+        local char = game:GetService("Players").LocalPlayer.CharacterAdded:Wait()
+        local hand = char:WaitForChild("Right Arm")
+        local tool = Instance.new("Model")
+        tool.Name = "HeldPickaxe"
+        local handle = Instance.new("Part")
+        handle.Name = "Handle"
+        handle.Size = Vector3.new(0.2, 2.6, 0.2)
+        handle.CFrame = CFrame.new(0, 50, 0)
+        handle.Parent = tool
+        local head = Instance.new("Part")
+        head.Name = "PickHead"
+        head.Size = Vector3.new(0.4, 0.4, 1.4)
+        head.CFrame = CFrame.new(0, 51.3, 0)
+        head.Parent = tool
+        for _, p in { handle, head } do
+            p.CanCollide = false
+            p.Massless = true
+        end
+        local hold = Instance.new("WeldConstraint")
+        hold.Part0, hold.Part1 = handle, head
+        hold.Parent = head
+        local w = Instance.new("Weld")
+        w.Part0, w.Part1 = hand, handle
+        w.C0 = CFrame.new(0, -hand.Size.Y / 2 + 0.1, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+        w.Parent = handle
+        tool.Parent = char
+    "#;
+    code(&mut tree, ClassKind::LocalScript, starter, "Pickaxe", source);
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        g.character().is_some_and(|c| find(g, |_| c.model, "HeldPickaxe").is_some())
+    });
+    for _ in 0..30 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+    }
+    let character = guest.character().unwrap();
+    let tree = guest.runtime().tree().borrow();
+    let tool = tree.find_first_child(character.model, "HeldPickaxe").unwrap().unwrap();
+    let at = |id| tree.get_vec3(id, Property::Position).unwrap();
+    let arm = at(tree.find_first_child(character.model, "Right Arm").unwrap().unwrap());
+    let handle = at(tree.find_first_child(tool, "Handle").unwrap().unwrap());
+    let head = at(tree.find_first_child(tool, "PickHead").unwrap().unwrap());
+    assert!((handle - arm).length() < 2.0, "the handle is at {handle:?}, the hand at {arm:?}");
+    assert!((head - handle).length() < 1.4, "the head is at {head:?}, the handle at {handle:?}");
+}
+
+/// The host tells joined computers what its clock reads, so a moment the
+/// server times (a swing that starts at `t0`) reads the same on both.
+#[test]
+fn a_joined_computer_reads_the_hosts_clock() {
+    let mut tree = InstanceTree::new();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        starter,
+        "Clock",
+        "task.wait(1.5) print('ahead', workspace:GetServerTimeNow() - tick())",
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let mut said = Vec::new();
+    for _ in 0..1200 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        said.extend(printed(&mut guest).into_iter().filter(|l| l.starts_with("ahead")));
+        if !said.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let ahead: f64 = said.first().expect("the script printed").trim_start_matches("ahead ").parse().unwrap();
+    // One computer here, so one clock: the readings only lag by the trip.
+    assert!(ahead.abs() < 0.25, "{ahead}");
+}
