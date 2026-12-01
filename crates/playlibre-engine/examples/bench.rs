@@ -48,6 +48,11 @@ fn main() {
     session.step(1.0 / 60.0, CharacterInput::default());
     let first_ms = began.elapsed().as_secs_f64() * 1000.0;
     session.physics_mut().take_timing();
+    // BENCH_SETTLE frames first, so loose parts can come to rest.
+    for _ in 0..std::env::var("BENCH_SETTLE").ok().and_then(|n| n.parse().ok()).unwrap_or(0) {
+        session.step(1.0 / 60.0, CharacterInput::default());
+    }
+    session.physics_mut().take_timing();
     let frames = 120;
     let start = std::time::Instant::now();
     for _ in 0..frames {
@@ -58,11 +63,14 @@ fn main() {
     let each = |s: f64| s * 1000.0 / t.steps.max(1) as f64;
     println!(
         "{count} parts, {spinners} spinners: {ms:.2} ms per frame (start {start_ms:.1} ms, first frame {first_ms:.1} ms; physics: \
-         gather {:.2}, broadphase {:.2}, characters {:.2}, loose {:.2}, touches {:.2})",
+         gather {:.2}, broadphase {:.2}, characters {:.2}, loose {:.2}, touches {:.2}; {} steps, bodies {}, moving {})",
         each(t.gather),
         each(t.broadphase),
         each(t.characters),
         each(t.loose),
         each(t.touches),
+        t.steps,
+        t.bodies / u64::from(t.steps.max(1)),
+        t.movers / u64::from(t.steps.max(1)),
     );
 }

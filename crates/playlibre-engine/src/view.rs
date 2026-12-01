@@ -2114,25 +2114,42 @@ fn use_mesh_files(
     part_meshes: Res<PartMeshes>,
     mut files: ResMut<crate::mesh_files::MeshFiles>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut parts: Query<(Ref<PartMeshFile>, Ref<PartGeometry>, &mut Mesh3d)>,
+    mut parts: Query<(Entity, Ref<PartMeshFile>, Ref<PartGeometry>, &mut Mesh3d)>,
     mut seen: Local<crate::pictures::Seen>,
+    mut waiting: Local<std::collections::HashSet<Entity>>,
 ) {
     // A model is read once (or found missing) and stays so until the
     // game's files change or more come from the Hub: only parts whose
-    // file or shape changed since then need looking at. (Parts whose
-    // model was read already get the same mesh back.)
+    // file or shape changed since then, or whose model just arrived, need
+    // looking at. (Parts whose model was read already get the same mesh
+    // back.)
+    let arrived = files.poll(&mut meshes);
+    if arrived {
+        waiting.retain(|e| parts.contains(*e));
+    }
     let all = seen.check() != crate::pictures::Forget::Nothing;
-    for (file, geometry, mut mesh) in &mut parts {
-        if !all && !file.is_changed() && !geometry.is_changed() {
+    for (entity, file, geometry, mut mesh) in &mut parts {
+        let due = all || file.is_changed() || geometry.is_changed() || (arrived && waiting.contains(&entity));
+        if !due {
             continue;
         }
         let wanted = if file.0.is_empty() {
+            waiting.remove(&entity);
             if !file.is_changed() {
                 continue;
             }
             part_meshes.get(geometry.0)
         } else {
-            files.get(&file.0, &mut meshes).unwrap_or_else(|| part_meshes.get(geometry.0))
+            match files.find(&file.0) {
+                crate::mesh_files::Found::Ready(found) => {
+                    waiting.remove(&entity);
+                    found.unwrap_or_else(|| part_meshes.get(geometry.0))
+                }
+                crate::mesh_files::Found::Loading => {
+                    waiting.insert(entity);
+                    files.pending(&mut meshes)
+                }
+            }
         };
         if mesh.0 != wanted {
             mesh.0 = wanted;
