@@ -305,3 +305,48 @@ fn a_hat_made_from_parts_sits_on_the_head_and_survives_being_sent() {
     far.parts[1].offset = Vec3::new(0.0, 30.0, 0.0);
     assert!(far.check().is_err());
 }
+
+#[test]
+fn a_hat_leaves_out_hidden_parts_keeps_see_through_ones_and_turns_away_model_files() {
+    use playlibre_engine::character::{Character, CustomHat};
+    use playlibre_instance::{PropertyValue, Vec3};
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    let accessory = tree.create(ClassKind::Accessory, "Bubble").unwrap();
+    tree.set_parent(accessory, Some(ws)).unwrap();
+    // An invisible handle, as accessories from files have, a see-through
+    // bubble and a solid knob.
+    for (name, at, size, clear) in [
+        ("Handle", Vec3::new(0.0, 10.0, 0.0), Vec3::new(5.0, 5.0, 5.0), 1.0),
+        ("Bubble", Vec3::new(0.0, 11.0, 0.0), Vec3::new(2.0, 2.0, 2.0), 0.5),
+        ("Knob", Vec3::new(0.0, 12.2, 0.0), Vec3::new(0.4, 0.4, 0.4), 0.0),
+    ] {
+        let part = tree.create(ClassKind::Part, name).unwrap();
+        tree.set_parent(part, Some(accessory)).unwrap();
+        tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+        tree.set(part, Property::Size, PropertyValue::Vec3(size)).unwrap();
+        tree.set(part, Property::Transparency, PropertyValue::Number(clear)).unwrap();
+        let white = playlibre_instance::Color3::from_rgb8(240, 240, 255);
+        tree.set(part, Property::Color, PropertyValue::Color3(white)).unwrap();
+    }
+    let hat = CustomHat::from_parts(&tree, accessory).unwrap();
+    assert_eq!(hat.parts.len(), 2);
+    // The bubble (not the hidden handle) rests on the head.
+    assert!((hat.parts[0].offset - Vec3::new(0.0, 1.7, 0.0)).length() < 1e-4, "{:?}", hat.parts[0].offset);
+    assert_eq!(hat.parts[0].transparency, 0.5);
+    assert_eq!(hat.parts[1].transparency, 0.0);
+    let look = Look { item: Some(std::sync::Arc::new(hat)), ..Look::for_player(0) };
+    let back = Look::from_json(&look.to_json(), Look::for_player(0));
+    assert_eq!(back, look);
+    let character = Character::spawn_wearing(&mut tree, "Ada", None, look);
+    let worn = tree.find_first_child_of_class(character.model, ClassKind::Accessory).unwrap().unwrap();
+    let bubble = tree.find_first_child(worn, "Part1").unwrap().unwrap();
+    assert_eq!(tree.get_number(bubble, Property::Transparency), Some(0.5));
+
+    // A part drawn with a model file would be a plain box on the head.
+    let mesh = tree.create(ClassKind::Part, "Feather").unwrap();
+    tree.set_parent(mesh, Some(accessory)).unwrap();
+    tree.set(mesh, Property::MeshId, PropertyValue::String("feather.obj".into())).unwrap();
+    let why = CustomHat::from_parts(&tree, accessory).unwrap_err();
+    assert!(why.contains("Feather"), "{why}");
+}

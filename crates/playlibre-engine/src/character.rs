@@ -126,6 +126,9 @@ pub fn wear_custom_hat(tree: &mut InstanceTree, model: InstanceId, hat: &CustomH
         if part.neon {
             set(tree, id, Property::Material, PropertyValue::Enum(EnumValue::Material(Material::Neon)));
         }
+        if part.transparency > 0.0 {
+            set(tree, id, Property::Transparency, PropertyValue::Number(part.transparency as f64));
+        }
         let _ = tree.set_attribute(id, names::HEAD_OFFSET, Some(PropertyValue::Vec3(part.offset)));
         if part.turn != Vec3::ZERO {
             let _ = tree.set_attribute(id, names::HEAD_ORIENTATION, Some(PropertyValue::Vec3(part.turn)));

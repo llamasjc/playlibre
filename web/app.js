@@ -797,7 +797,10 @@ function readClothing(item) {
   return { name: typeof item.name === 'string' ? [...item.name].slice(0, 40).join('') : 'Clothes', color: c, sleeves: item.sleeves === true };
 }
 
-const lookTag = (look) => (look ? `?v=${fnv(JSON.stringify(look)).toString(36)}` : '');
+/** Changes when the Hub draws pictures differently (`DRAWING` in pictures.rs), so browsers fetch them again. */
+const PICTURES = 2;
+
+const lookTag = (look) => (look ? `?v=${PICTURES}-${fnv(JSON.stringify(look)).toString(36)}` : '');
 
 /** A round picture of someone's avatar's head and shoulders. */
 function portrait(id, size, look) {
@@ -814,7 +817,7 @@ function bodyPicture(id, look) {
 function figure(l, name) {
   const look = encodeURIComponent(JSON.stringify(lookJson(l)));
   return [
-    el('img', { src: `${HUB}/avatar/body.png?name=${encodeURIComponent(name)}&look=${look}`, alt: '', width: 220, height: 293 }),
+    el('img', { src: `${HUB}/avatar/body.png?name=${encodeURIComponent(name)}&v=${PICTURES}&look=${look}`, alt: '', width: 220, height: 293 }),
     el('div', { class: 'figure-name' }, l.item ? l.item.name : l.hat),
   ];
 }
@@ -2815,7 +2818,7 @@ const SLOTS = { shirt: 'shirt_item', pants: 'pants_item' };
 /** A picture of `look`, drawn by the Hub. */
 function lookPicture(look, shot, size) {
   const json = encodeURIComponent(JSON.stringify(lookJson(look)));
-  return el('img', { class: 'item-pic', src: `${HUB}/avatar/${shot}.png?name=item&look=${json}`, alt: '', loading: 'lazy', width: size, height: size });
+  return el('img', { class: 'item-pic', src: `${HUB}/avatar/${shot}.png?name=item&v=${PICTURES}&look=${json}`, alt: '', loading: 'lazy', width: size, height: size });
 }
 
 /** An item on the usual look. */

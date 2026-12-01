@@ -25,6 +25,9 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
 }
 
 pub(crate) const HEAD: (u32, u32) = (256, 256);
+/// Changes whenever pictures are drawn differently, so ones kept from
+/// before are drawn again.
+const DRAWING: &str = "2";
 pub(crate) const BODY: (u32, u32) = (300, 400);
 
 fn draw(look: &serde_json::Value, name: &str, shot: Shot) -> Vec<u8> {
@@ -86,10 +89,11 @@ pub(crate) async fn picture(
         return StatusCode::NOT_FOUND.into_response();
     };
     let cache = "public, no-cache";
-    if drawn.as_deref() == Some(look.as_str())
+    let kept = format!("{DRAWING}\n{look}");
+    if drawn.as_deref() == Some(kept.as_str())
         && let (Some(head), Some(body)) = (head, body)
     {
-        return png(if shot == Shot::Head { head } else { body }, &tag(&look), &headers, cache);
+        return png(if shot == Shot::Head { head } else { body }, &tag(&kept), &headers, cache);
     }
     let json: serde_json::Value = serde_json::from_str(&look).unwrap_or(serde_json::Value::Null);
     let (j, n) = (json.clone(), name.clone());
@@ -101,9 +105,9 @@ pub(crate) async fn picture(
     let _ = db.lock().unwrap().execute(
         "INSERT INTO avatar_pictures (player_id, look, head, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(player_id) DO UPDATE SET look = ?2, head = ?3, body = ?4",
-        params![player_id, look, head, body],
+        params![player_id, kept, head, body],
     );
-    png(if shot == Shot::Head { head } else { body }, &tag(&look), &headers, cache)
+    png(if shot == Shot::Head { head } else { body }, &tag(&kept), &headers, cache)
 }
 
 #[derive(serde::Deserialize)]
@@ -123,14 +127,14 @@ pub(crate) async fn preview(
     let Some(shot) = file.strip_suffix(".png").and_then(Shot::named) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if q.look.len() > 8 * 1024 || q.name.len() > 64 {
+    if q.look.len() > crate::MAX_LOOK || q.name.len() > 64 {
         return (StatusCode::BAD_REQUEST, "that look is too big").into_response();
     }
     if !limits.take(Limit::Picture, &caller.0) {
         return too_many("pictures").into_response();
     }
     let json: serde_json::Value = serde_json::from_str(&q.look).unwrap_or(serde_json::Value::Null);
-    let key = tag(&format!("{}\n{}", q.name, q.look));
+    let key = tag(&format!("{DRAWING}\n{}\n{}", q.name, q.look));
     let Ok(bytes) = tokio::task::spawn_blocking(move || draw(&json, &q.name, shot)).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

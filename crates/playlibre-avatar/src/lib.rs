@@ -191,6 +191,8 @@ pub struct HatPart {
     pub shape: PartShape,
     pub color: Color3,
     pub neon: bool,
+    /// How see-through it is, from 0 (solid) up to (not including) 1.
+    pub transparency: f32,
 }
 
 /// A hat someone made in the editor and shared in the catalog.
@@ -209,7 +211,10 @@ impl CustomHat {
     /// Makes a hat from the parts under `model` (a model, a folder or an
     /// accessory), or from `model` itself if it's a part. It sits on the
     /// head so that the bottom of the parts' box rests on top of the head,
-    /// centred over it.
+    /// centred over it. Parts nobody can see (an accessory's invisible
+    /// handle, say) are left out. A part drawn with a model file (a mesh,
+    /// a union, a corner wedge) can't be part of a hat yet: a hat keeps
+    /// only plain shapes, so it would show as a box.
     pub fn from_parts(tree: &InstanceTree, model: InstanceId) -> Result<CustomHat, String> {
         let mut parts = Vec::new();
         let mut found = Vec::new();
@@ -222,8 +227,18 @@ impl CustomHat {
                 .into_iter()
                 .filter(|d| tree.class(*d).is_ok_and(|c| c.is_physical())),
         );
+        found.retain(|id| tree.get_number(*id, Property::Transparency).unwrap_or(0.0) < 0.999);
         if found.is_empty() {
-            return Err("there are no parts in it".into());
+            return Err("there are no parts in it that can be seen".into());
+        }
+        if let Some(id) = found
+            .iter()
+            .find(|id| tree.get_string(**id, Property::MeshId).is_some_and(|m| !m.trim().is_empty()))
+        {
+            let name = tree.name(*id).unwrap_or("A part");
+            return Err(format!(
+                "{name} is drawn with a model file, and a hat is made only of blocks, balls, cylinders and wedges"
+            ));
         }
         if found.len() > Self::MAX_PARTS {
             return Err(format!("a hat has at most {} parts", Self::MAX_PARTS));
@@ -254,13 +269,21 @@ impl CustomHat {
                 tree.get(id, Property::Material),
                 Ok(PropertyValue::Enum(EnumValue::Material(Material::Neon)))
             );
-            pieces.push((pos, size, turn, shape, color, neon));
+            let transparency = tree.get_number(id, Property::Transparency).unwrap_or(0.0) as f32;
+            pieces.push((pos, size, turn, shape, color, neon, transparency.clamp(0.0, 0.95)));
         }
         // The bottom of the hat sits on the top of the head.
         let seat = Vec3::new((low.x + high.x) * 0.5, low.y, (low.z + high.z) * 0.5);
         let head_top = Vec3::new(0.0, HEAD_SIZE.y * 0.5, 0.0);
-        for (pos, size, turn, shape, color, neon) in pieces {
-            parts.push(HatPart { size, offset: pos - seat + head_top, turn, shape, color, neon });
+        // To a thousandth of a stud (or degree): finer than anyone sees,
+        // and it keeps a hat of many parts small enough to wear and draw.
+        let fine = |v: Vec3| {
+            let r = |n: f32| (n * 1000.0).round() / 1000.0;
+            Vec3::new(r(v.x), r(v.y), r(v.z))
+        };
+        for (pos, size, turn, shape, color, neon, transparency) in pieces {
+            let (size, offset, turn) = (fine(size), fine(pos - seat + head_top), fine(turn));
+            parts.push(HatPart { size, offset, turn, shape, color, neon, transparency });
         }
         let name = tree.name(model).unwrap_or("Hat").to_owned();
         let hat = CustomHat { name, parts };
@@ -295,14 +318,18 @@ impl CustomHat {
             .parts
             .iter()
             .map(|p| {
-                json!({
+                let mut part = json!({
                     "size": v(p.size),
                     "at": v(p.offset),
                     "turn": v(p.turn),
                     "shape": format!("{:?}", p.shape),
                     "color": [byte(p.color.r), byte(p.color.g), byte(p.color.b)],
                     "neon": p.neon,
-                })
+                });
+                if p.transparency > 0.0 {
+                    part["transparency"] = json!((p.transparency * 100.0).round() / 100.0);
+                }
+                part
             })
             .collect();
         json!({ "name": self.name, "parts": parts })
@@ -339,6 +366,11 @@ impl CustomHat {
                 shape,
                 color,
                 neon: part.get("neon").and_then(|n| n.as_bool()).unwrap_or(false),
+                transparency: part
+                    .get("transparency")
+                    .and_then(|t| t.as_f64())
+                    .filter(|t| t.is_finite())
+                    .map_or(0.0, |t| t.clamp(0.0, 0.95) as f32),
             });
         }
         hat.check().ok()?;
@@ -507,6 +539,8 @@ pub struct Piece {
     pub shape: PartShape,
     pub color: Color3,
     pub neon: bool,
+    /// How see-through it is (0 is solid).
+    pub transparency: f32,
     pub on_head: bool,
 }
 
@@ -520,6 +554,7 @@ pub fn pieces(look: &Look) -> Vec<Piece> {
         shape: PartShape::Block,
         color,
         neon: false,
+        transparency: 0.0,
         on_head,
     };
     let Worn { skin, torso: shirt, arms, legs: pants } = look.worn();
@@ -536,23 +571,26 @@ pub fn pieces(look: &Look) -> Vec<Piece> {
         block(flip(EYE_AT), EYE_SIZE, eye, true),
         block(EYE_AT, EYE_SIZE, eye, true),
     ];
-    let worn = |at: Vec3, turn: Vec3, size: Vec3, shape, color, neon| Piece {
+    let worn = |at: Vec3, turn: Vec3, size: Vec3, shape, color, neon, transparency| Piece {
         pos: HEAD_AT + at,
         rot: Rotation::from_orientation(turn),
         size,
         shape,
         color,
         neon,
+        transparency,
         on_head: true,
     };
     match &look.item {
-        Some(item) => {
-            out.extend(item.parts.iter().map(|p| worn(p.offset, p.turn, p.size, p.shape, p.color, p.neon)))
-        }
+        Some(item) => out.extend(
+            item.parts
+                .iter()
+                .map(|p| worn(p.offset, p.turn, p.size, p.shape, p.color, p.neon, p.transparency)),
+        ),
         None => out.extend(look.hat.parts().iter().map(|p| {
             let c = if p.tinted { look.hat_color } else { color(avatar().dark) };
             let v = |[x, y, z]: [f32; 3]| Vec3::new(x, y, z);
-            worn(v(p.at), Vec3::new(0.0, 0.0, p.turn), v(p.size), p.shape, c, p.glow)
+            worn(v(p.at), Vec3::new(0.0, 0.0, p.turn), v(p.size), p.shape, c, p.glow, 0.0)
         })),
     }
     out
