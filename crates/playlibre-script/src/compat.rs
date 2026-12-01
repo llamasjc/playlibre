@@ -1947,6 +1947,9 @@ fn wanted_input(input: UserInput) -> (EnumValue, bool) {
         UserInput::MouseButton2 => {
             (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton2), false)
         }
+        UserInput::MouseButton3 => {
+            (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton3), false)
+        }
     }
 }
 
@@ -1977,8 +1980,23 @@ fn cancel_action(lua: &Lua, name: &str) -> mlua::Result<()> {
 /// and each handler sinks the input unless it returns
 /// `Enum.ContextActionResult.Pass`.
 pub(crate) fn action_input(lua: &Lua, input: UserInput, began: bool, object: &Value) -> mlua::Result<()> {
-    let Value::Table(bound) = lua.named_registry_value::<Value>(ACTIONS_KEY)? else { return Ok(()) };
     let (wanted, is_key) = wanted_input(input);
+    run_actions(lua, wanted, is_key, input_state(lua, began)?, object)
+}
+
+/// Runs the actions bound to the mouse moving or its wheel turning, with
+/// the state `Change`, as [`action_input`] does for presses.
+pub(crate) fn action_changed(
+    lua: &Lua,
+    kind: playlibre_instance::UserInputType,
+    object: &Value,
+) -> mlua::Result<()> {
+    let state = crate::bindings::enum_item(lua, EnumValue::UserInputState(UserInputState::Change))?;
+    run_actions(lua, EnumValue::UserInputType(kind), false, state, object)
+}
+
+fn run_actions(lua: &Lua, wanted: EnumValue, is_key: bool, state: Value, object: &Value) -> mlua::Result<()> {
+    let Value::Table(bound) = lua.named_registry_value::<Value>(ACTIONS_KEY)? else { return Ok(()) };
     let mut calls = Vec::new();
     for pair in bound.pairs::<String, Table>() {
         let (name, entry) = pair?;
@@ -1990,11 +2008,8 @@ pub(crate) fn action_input(lua: &Lua, input: UserInput, began: bool, object: &Va
     }
     calls.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
     for (_, _, name, f) in calls {
-        let args = MultiValue::from_iter([
-            Value::String(lua.create_string(&name)?),
-            input_state(lua, began)?,
-            object.clone(),
-        ]);
+        let args =
+            MultiValue::from_iter([Value::String(lua.create_string(&name)?), state.clone(), object.clone()]);
         let returned = crate::bindings::spawn_returning(lua, f, args, CONTEXT_ACTION_SERVICE)?;
         let passed = returned.and_then(|r| r.into_iter().next()).is_some_and(|v| is_pass(&v));
         if !passed {

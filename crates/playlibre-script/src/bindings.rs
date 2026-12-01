@@ -387,6 +387,8 @@ pub(crate) struct Host {
     interned: RefCell<Vec<String>>,
     /// Where the player's mouse points, set by the host each frame.
     pub(crate) mouse: SharedCell<Option<crate::MouseRay>>,
+    /// How far the mouse moved this frame, set by the host.
+    pub(crate) mouse_delta: SharedCell<(f32, f32)>,
     /// Velocities, the focused text box and the view size, shared with the engine.
     pub(crate) world: Shared<crate::world::WorldState>,
     /// Which side of a networked game this is, and what it is sending.
@@ -2624,6 +2626,7 @@ pub(crate) struct Shares {
     data_info: Shared<crate::services::KeyInfos>,
     bus: Shared<crate::bus::BusLink>,
     mouse: SharedCell<Option<crate::MouseRay>>,
+    mouse_delta: SharedCell<(f32, f32)>,
     world: Shared<crate::world::WorldState>,
     net: Shared<crate::net::NetState>,
     animations: Shared<crate::animation::Tracks>,
@@ -2647,6 +2650,7 @@ impl Shares {
             data_info: Shared::new(Default::default(), "DataStoreService"),
             bus: Shared::new(Default::default(), "MessagingService"),
             mouse: SharedCell::new(None, "the mouse"),
+            mouse_delta: SharedCell::new((0.0, 0.0), "the mouse"),
             world: Shared::new(Default::default(), "that member"),
             net: Shared::new(Default::default(), "remote events"),
             animations: Shared::new(Default::default(), "animations"),
@@ -2670,6 +2674,7 @@ impl Shares {
             data_info: host.data_info.share(),
             bus: host.bus.share(),
             mouse: host.mouse.share(),
+            mouse_delta: host.mouse_delta.share(),
             world: host.world.share(),
             net: host.net.share(),
             animations: host.animations.share(),
@@ -2744,6 +2749,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         debris: RefCell::new(Vec::new()),
         interned: RefCell::new(Vec::new()),
         mouse: shares.mouse,
+        mouse_delta: shares.mouse_delta,
         world: shares.world,
         net: shares.net,
         groups: shares.groups,
@@ -3910,6 +3916,46 @@ pub(crate) fn mouse_over(lua: &Lua, object: InstanceId, entered: bool) -> Vec<Sc
 pub(crate) fn press_button(lua: &Lua, button: InstanceId, down: bool) -> Vec<ScriptError> {
     let key = if down { "MouseButton1Down" } else { "MouseButton1Up" };
     let _ = crate::lenient::fire_mouse(lua, button, key);
+    take_errors(lua)
+}
+
+/// The right mouse button went down (or up) on a GUI button.
+pub(crate) fn press_button2(lua: &Lua, button: InstanceId, down: bool) -> Vec<ScriptError> {
+    let key = if down { "MouseButton2Down" } else { "MouseButton2Up" };
+    let _ = crate::lenient::fire_mouse(lua, button, key);
+    take_errors(lua)
+}
+
+/// The right mouse button went down and up on the same GUI button.
+pub(crate) fn click_button2(lua: &Lua, button: InstanceId) -> Vec<ScriptError> {
+    let _ = crate::lenient::fire_event(lua, button, "MouseButton2Click", MultiValue::new());
+    take_errors(lua)
+}
+
+/// Fires a GUI object's `InputChanged` for the mouse moving or its wheel
+/// turning, then `MouseMoved` or `MouseWheelForward`/`MouseWheelBackward`
+/// with where the mouse is.
+pub(crate) fn gui_input_changed(
+    lua: &Lua,
+    object: InstanceId,
+    change: crate::InputChange,
+) -> Vec<ScriptError> {
+    let args = lua
+        .create_userdata(crate::services::ChangedInput(change))
+        .map(|o| std::iter::once(Value::UserData(o)).collect());
+    if let Err(err) = args.and_then(|a| crate::lenient::fire_event(lua, object, "InputChanged", a)) {
+        host(lua)
+            .errors
+            .borrow_mut()
+            .push(ScriptError { script: "InputChanged".to_owned(), message: err.to_string() });
+    }
+    let key = match change {
+        crate::InputChange::Movement { .. } => "MouseMoved",
+        crate::InputChange::Wheel(notches) if notches > 0.0 => "MouseWheelForward",
+        crate::InputChange::Wheel(notches) if notches < 0.0 => "MouseWheelBackward",
+        crate::InputChange::Wheel(_) => return take_errors(lua),
+    };
+    let _ = crate::lenient::fire_mouse(lua, object, key);
     take_errors(lua)
 }
 

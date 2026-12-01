@@ -978,6 +978,18 @@ impl PlaySession {
         self.collect(errors);
     }
 
+    /// The right mouse button went down (or up) on a GUI button.
+    pub fn press_button2(&mut self, button: InstanceId, down: bool) {
+        let errors = self.runtime.press_button2(button, down);
+        self.collect(errors);
+    }
+
+    /// The player right-clicked a GUI button.
+    pub fn click_button2(&mut self, button: InstanceId) {
+        let errors = self.runtime.click_button2(button);
+        self.collect(errors);
+    }
+
     /// The player clicked a GUI button.
     pub fn click_button(&mut self, button: InstanceId) {
         let errors = self.runtime.click_button(button);
@@ -1050,6 +1062,24 @@ impl PlaySession {
                 break;
             }
         }
+    }
+
+    /// The mouse moved or its wheel turned. The GUI objects under the
+    /// mouse hear it first (`InputChanged`, `MouseMoved`, `MouseWheelForward`
+    /// and `MouseWheelBackward`), then the input service, with `processed`
+    /// set when the game's UI is under the mouse.
+    pub fn input_changed(&mut self, change: playlibre_script::InputChange, processed: bool) {
+        for id in self.hovered.clone().into_iter().rev() {
+            let errors = self.runtime.gui_input_changed(id, change);
+            self.collect(errors);
+        }
+        let errors = self.runtime.input_changed(change, processed);
+        self.collect(errors);
+    }
+
+    /// How far the mouse moved this frame, for scripts' `GetMouseDelta`.
+    pub fn set_mouse_delta(&mut self, dx: f32, dy: f32) {
+        self.runtime.set_mouse_delta(dx, dy);
     }
 
     /// The player clicked a part. Fires its click detector if it has one and

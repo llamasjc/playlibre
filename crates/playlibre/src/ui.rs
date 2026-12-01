@@ -79,6 +79,15 @@ enum Action {
     TriggerPrompt(InstanceId),
     /// While playing: a mouse button went down (true) or up over the view.
     Mouse(playlibre_script::UserInput, bool, bool),
+    /// While playing: the right mouse button went down (true) or up on a GUI button.
+    PressButton2(InstanceId, bool),
+    /// While playing: the right mouse button went down and up on the same GUI button.
+    ClickButton2(InstanceId),
+    /// While playing: the mouse moved or its wheel turned over the view
+    /// (and whether the game's UI is under it).
+    MouseChanged(playlibre_script::InputChange, bool),
+    /// While playing: how far the mouse moved this frame.
+    MouseDelta(f32, f32),
     /// Forget the current game's saved data.
     ClearData,
     /// While playing: hold or put away the tool in a hotbar slot.
@@ -277,6 +286,10 @@ pub fn editor_ui(
     render_scale: Res<crate::render_scale::RenderScale>,
     adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
     mut quality: Option<ResMut<playlibre_engine::view::GraphicsQuality>>,
+    (motion, wheel): (
+        Res<bevy::input::mouse::AccumulatedMouseMotion>,
+        Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    ),
 ) -> Result {
     let ui_began = std::time::Instant::now();
     let ctx = contexts.ctx_mut()?.clone();
@@ -932,8 +945,27 @@ pub fn editor_ui(
             actions.push(Action::PressButton(id, false));
             actions.push(Action::ClickButton(id));
         }
+        // The right button has its own down, up and click on buttons.
+        let (pressed, released) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+                i.pointer.button_released(egui::PointerButton::Secondary),
+            )
+        });
+        if pressed && let Some(id) = button_under {
+            editor.pressed_button2 = Some(id);
+            actions.push(Action::PressButton2(id, true));
+        }
+        if released
+            && let Some(id) = editor.pressed_button2.take()
+            && button_under == Some(id)
+        {
+            actions.push(Action::PressButton2(id, false));
+            actions.push(Action::ClickButton2(id));
+        }
     } else {
         editor.pressed_button = None;
+        editor.pressed_button2 = None;
     }
     // Only the first finger down is the mouse pointer; a second finger (say,
     // while the thumb walks) taps the game's buttons the same way.
@@ -975,6 +1007,7 @@ pub fn editor_ui(
             for (button, input) in [
                 (egui::PointerButton::Primary, playlibre_script::UserInput::MouseButton1),
                 (egui::PointerButton::Secondary, playlibre_script::UserInput::MouseButton2),
+                (egui::PointerButton::Middle, playlibre_script::UserInput::MouseButton3),
             ] {
                 if i.pointer.button_pressed(button) {
                     actions.push(Action::Mouse(input, true, on_ui));
@@ -984,6 +1017,24 @@ pub fn editor_ui(
                 }
             }
         });
+        // The wheel, in notches, and the mouse moving (counted even while
+        // the cursor is locked, so first-person games can look round).
+        let notches = match wheel.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => wheel.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => wheel.delta.y / 40.0,
+        };
+        if notches != 0.0 {
+            let processed = on_ui || boxes.scroll.is_some();
+            actions.push(Action::MouseChanged(playlibre_script::InputChange::Wheel(notches), processed));
+        }
+        if motion.delta != Vec2::ZERO {
+            let (dx, dy) = (motion.delta.x, motion.delta.y);
+            actions.push(Action::MouseChanged(playlibre_script::InputChange::Movement { dx, dy }, on_ui));
+        }
+    }
+    if playing {
+        let delta = if over_view { motion.delta } else { Vec2::ZERO };
+        actions.push(Action::MouseDelta(delta.x, delta.y));
     }
 
     // The terrain brush works while the mouse is held down.
@@ -4942,6 +4993,26 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 if next != at {
                     let _ = tree.set(frame, Property::CanvasPosition, PropertyValue::Vec2(next));
                 }
+            }
+        }
+        Action::PressButton2(id, down) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.press_button2(id, down);
+            }
+        }
+        Action::ClickButton2(id) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.click_button2(id);
+            }
+        }
+        Action::MouseChanged(change, processed) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.input_changed(change, processed);
+            }
+        }
+        Action::MouseDelta(dx, dy) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.set_mouse_delta(dx, dy);
             }
         }
         Action::PressButton(id, down) => {

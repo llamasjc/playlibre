@@ -2718,6 +2718,8 @@ fn forward_keys(
         *last = UserInputType::MouseButton1;
     } else if mouse.just_pressed(MouseButton::Right) {
         *last = UserInputType::MouseButton2;
+    } else if mouse.just_pressed(MouseButton::Middle) {
+        *last = UserInputType::MouseButton3;
     }
     // Phones and tablets have neither a keyboard nor a mouse (unless one is
     // plugged in, which scripts then see once it's used).
@@ -2727,7 +2729,15 @@ fn forward_keys(
         gamepad: !gamepads.is_empty(),
         last: *last,
         keyboard: !phone || *last == UserInputType::Keyboard,
-        mouse: !phone || matches!(*last, UserInputType::MouseButton1 | UserInputType::MouseButton2),
+        mouse: !phone
+            || matches!(
+                *last,
+                UserInputType::MouseButton1
+                    | UserInputType::MouseButton2
+                    | UserInputType::MouseButton3
+                    | UserInputType::MouseWheel
+                    | UserInputType::MouseMovement
+            ),
         vibration: cfg!(target_os = "android"),
     });
     if !capture.keyboard {

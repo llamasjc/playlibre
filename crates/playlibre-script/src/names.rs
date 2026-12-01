@@ -252,6 +252,7 @@ pub mod events {
     pub const INPUT_BEGAN: &str = "InputBegan";
     /// On the input service: fires with an input object when a key or button comes up.
     pub const INPUT_ENDED: &str = "InputEnded";
+    pub const INPUT_CHANGED: &str = "InputChanged";
     /// On any instance: fires with an attribute's name after it changes.
     pub const ATTRIBUTE_CHANGED: &str = "AttributeChanged";
     /// On a tool: fires with the player's mouse when the character starts holding it.
@@ -487,6 +488,9 @@ pub const TOOL_HANDLE: &str = "Handle";
 pub mod user_input {
     pub const IS_KEY_DOWN: &str = "IsKeyDown";
     pub const IS_MOUSE_BUTTON_PRESSED: &str = "IsMouseButtonPressed";
+    pub const GET_KEYS_PRESSED: &str = "GetKeysPressed";
+    pub const GET_MOUSE_BUTTONS_PRESSED: &str = "GetMouseButtonsPressed";
+    pub const GET_MOUSE_DELTA: &str = "GetMouseDelta";
     pub const INPUT_OBJECT_TYPE_NAME: &str = "InputObject";
     pub const KEY_CODE: &str = "KeyCode";
     pub const USER_INPUT_TYPE: &str = "UserInputType";
@@ -966,6 +970,9 @@ pub fn enum_item_name(value: EnumValue) -> &'static str {
             UserInputType::Keyboard => "Keyboard",
             UserInputType::MouseButton1 => "MouseButton1",
             UserInputType::MouseButton2 => "MouseButton2",
+            UserInputType::MouseButton3 => "MouseButton3",
+            UserInputType::MouseWheel => "MouseWheel",
+            UserInputType::MouseMovement => "MouseMovement",
             UserInputType::Touch => "Touch",
             UserInputType::Gamepad1 => "Gamepad1",
         },
