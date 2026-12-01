@@ -245,7 +245,7 @@ fn decode(bytes: &[u8]) -> Option<Option<Triangles>> {
     if kind == 0 {
         return rest.is_empty().then_some(None);
     }
-    let words: Vec<[u8; 4]> = rest.chunks_exact(4).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+    let words: Vec<[u8; 4]> = rest.as_chunks::<4>().0.to_vec();
     if words.len() * 4 != rest.len() || words.len() < 4 {
         return None;
     }
@@ -269,9 +269,9 @@ fn decode(bytes: &[u8]) -> Option<Option<Triangles>> {
         return None;
     }
     Some(Some(Triangles {
-        positions: positions.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
-        normals: normals.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
-        uvs: uvs.chunks_exact(2).map(|v| [v[0], v[1]]).collect(),
+        positions: positions.as_chunks::<3>().0.to_vec(),
+        normals: normals.as_chunks::<3>().0.to_vec(),
+        uvs: uvs.as_chunks::<2>().0.to_vec(),
         corners,
     }))
 }

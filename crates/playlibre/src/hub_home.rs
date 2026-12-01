@@ -1024,7 +1024,7 @@ fn game_page(
     // fills the width (at most its usual size).
     let stacked = ui.available_width() < 440.0 + 26.0 + 320.0;
     let picture = if stacked {
-        let w = ui.available_width().min(440.0).max(1.0);
+        let w = ui.available_width().clamp(1.0, 440.0);
         egui::vec2(w, w * 248.0 / 440.0)
     } else {
         egui::vec2(440.0, 248.0)
