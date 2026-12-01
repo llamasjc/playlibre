@@ -1068,6 +1068,18 @@ pub(crate) fn local_player(lua: &Lua) -> Option<InstanceId> {
     tree.children(players).ok()?.iter().copied().find(|c| tree.class(*c) == Ok(ClassKind::Player))
 }
 
+/// [`fire_args`] for an event a script fired: its handlers in the other
+/// VMs (Actors', see [`crate::lanes`]) get it too, at the next serial point.
+pub(crate) fn fire_args_everywhere(
+    lua: &Lua,
+    signal: SignalKind,
+    first: Option<InstanceId>,
+    args: MultiValue,
+) {
+    crate::lanes::post_signal(lua, signal, first, &args);
+    fire_args(lua, signal, first, args);
+}
+
 pub(crate) fn fire_args(lua: &Lua, signal: SignalKind, first: Option<InstanceId>, args: MultiValue) {
     fire(lua, signal, || {
         let mut all = MultiValue::new();
@@ -1137,7 +1149,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             return Ok(());
         }
         let player = local_player(lua).ok_or_else(|| runtime_err("FireServer needs a player in the game"))?;
-        fire_args(lua, SignalKind::ServerEvent(this.0), Some(player), args);
+        fire_args_everywhere(lua, SignalKind::ServerEvent(this.0), Some(player), args);
         Ok(())
     });
     m.add_method(methods::FIRE_CLIENT, |lua, this, (player, args): (Value, Variadic<Value>)| {
@@ -1155,7 +1167,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         }
         // Local scripts here belong to the local player; other players are elsewhere.
         if Some(player) == local_player(lua) {
-            fire_args(lua, SignalKind::ClientEvent(this.0), None, args);
+            fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args);
         } else if role(lua) == NetRole::Server {
             let args = crate::net::encode_args(&args)?;
             crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: Some(player), args });
@@ -1174,10 +1186,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                 let json = crate::net::encode_args(&args)?;
                 crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: None, args: json });
                 if local_player(lua).is_some() {
-                    fire_args(lua, SignalKind::ClientEvent(this.0), None, args);
+                    fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args);
                 }
             }
-            NetRole::Solo => fire_args(lua, SignalKind::ClientEvent(this.0), None, args),
+            NetRole::Solo => fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args),
         }
         Ok(())
     });
@@ -1193,7 +1205,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             all.push_front(Value::UserData(obj));
             return f.call::<()>(all);
         }
-        fire_args(lua, SignalKind::BindableEvent(id), None, args);
+        fire_args_everywhere(lua, SignalKind::BindableEvent(id), None, args);
         Ok(())
     });
 }

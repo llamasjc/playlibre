@@ -89,7 +89,13 @@ fn rank(priority: u32) -> i64 {
     if priority == CORE { -1 } else { i64::from(priority) }
 }
 
-type Held = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, u32>>>;
+// Behind a lock: a track's object may be collected by its VM while that
+// VM runs in parallel (see crate::lanes).
+type Held = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, u32>>>;
+
+fn held_lock(held: &Held) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, u32>> {
+    held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn with_track<R>(lua: &Lua, id: u64, f: impl FnOnce(&mut Track, f64) -> R) -> mlua::Result<R> {
     let host = host(lua);
@@ -108,16 +114,15 @@ struct LuaTrack(u64, Held);
 
 impl LuaTrack {
     fn new(id: u64, held: &Held) -> Self {
-        *held.borrow_mut().entry(id).or_default() += 1;
+        *held_lock(held).entry(id).or_default() += 1;
         Self(id, held.clone())
     }
 }
 
 impl Drop for LuaTrack {
     fn drop(&mut self) {
-        if let Ok(mut held) = self.1.try_borrow_mut()
-            && let Some(n) = held.get_mut(&self.0)
-        {
+        let mut held = held_lock(&self.1);
+        if let Some(n) = held.get_mut(&self.0) {
             *n -= 1;
             if *n == 0 {
                 held.remove(&self.0);
@@ -498,7 +503,7 @@ pub(crate) fn step(lua: &Lua) {
         let tree = host.tree.borrow();
         let mut tracks = host.animations.borrow_mut();
         let held = tracks.held.clone();
-        let held = held.borrow();
+        let held = held_lock(&held);
         tracks.tracks.retain(|t| {
             let keep = tree.is_destroyed(t.humanoid) == Ok(false)
                 && (t.playing || t.stopping || held.contains_key(&t.id));

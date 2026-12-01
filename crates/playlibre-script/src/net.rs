@@ -369,7 +369,7 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
     })
 }
 
-fn decode_args(lua: &Lua, json: &Json) -> mlua::Result<MultiValue> {
+pub(crate) fn decode_args(lua: &Lua, json: &Json) -> mlua::Result<MultiValue> {
     let mut out = MultiValue::new();
     for item in json.as_array().map(Vec::as_slice).unwrap_or_default() {
         out.push_back(decode(lua, item)?);

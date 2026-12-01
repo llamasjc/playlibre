@@ -18,6 +18,7 @@ use mlua::{
 };
 
 use crate::names::{self, constructors, globals};
+use crate::parallel::{Shared, SharedCell};
 use crate::{OutputLevel, OutputLine, ScriptError, SharedTree};
 
 const INSTANCE_CACHE: &str = "playlibre.instance_cache";
@@ -283,6 +284,8 @@ struct Waiting {
     /// An Actor's message handler: on the reference platform it runs on another core, so
     /// it is never held back for the frame's sake.
     parallel: bool,
+    /// It waited in parallel code, so it goes on in the next parallel phase.
+    in_parallel: bool,
 }
 
 /// Watches the running script's deadline from another thread, and raises a
@@ -348,7 +351,7 @@ pub(crate) struct Host {
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
     values_heard: RefCell<std::collections::HashMap<InstanceId, u32>>,
-    pub(crate) tree: SharedTree,
+    pub(crate) tree: crate::parallel::TreeHandle,
     connections: RefCell<Connections>,
     next_connection: Cell<u64>,
     pub(crate) output: RefCell<Vec<OutputLine>>,
@@ -366,16 +369,16 @@ pub(crate) struct Host {
     tween_drops: Rc<RefCell<Vec<u64>>>,
     next_tween: Cell<u64>,
     /// Keys and mouse buttons held down right now.
-    pub(crate) inputs_down: RefCell<std::collections::HashSet<crate::UserInput>>,
-    pub(crate) watched: Cell<(Option<InstanceId>, bool)>,
-    pub(crate) camera_set: Cell<bool>,
+    pub(crate) inputs_down: Shared<std::collections::HashSet<crate::UserInput>>,
+    pub(crate) watched: SharedCell<(Option<InstanceId>, bool)>,
+    pub(crate) camera_set: SharedCell<bool>,
     /// Saved data: store name, then key, then value.
-    pub(crate) data: RefCell<crate::services::DataStores>,
-    pub(crate) data_changed: Cell<bool>,
+    pub(crate) data: Shared<crate::services::DataStores>,
+    pub(crate) data_changed: SharedCell<bool>,
     /// Versions, times, user ids and metadata of saved keys, for this run.
-    pub(crate) data_info: RefCell<crate::services::KeyInfos>,
+    pub(crate) data_info: Shared<crate::services::KeyInfos>,
     /// The game's shared messages and memory stores.
-    pub(crate) bus: RefCell<crate::bus::BusLink>,
+    pub(crate) bus: Shared<crate::bus::BusLink>,
     /// A script reached `CollectionService.TagAdded` or `TagRemoved`.
     pub(crate) tag_sets_heard: Cell<bool>,
     /// Instances to destroy, and when.
@@ -383,20 +386,20 @@ pub(crate) struct Host {
     /// Attribute and tag names that signals refer to by number.
     interned: RefCell<Vec<String>>,
     /// Where the player's mouse points, set by the host each frame.
-    pub(crate) mouse: Cell<Option<crate::MouseRay>>,
+    pub(crate) mouse: SharedCell<Option<crate::MouseRay>>,
     /// Velocities, the focused text box and the view size, shared with the engine.
-    pub(crate) world: RefCell<crate::world::WorldState>,
+    pub(crate) world: Shared<crate::world::WorldState>,
     /// Which side of a networked game this is, and what it is sending.
-    pub(crate) net: RefCell<crate::net::NetState>,
+    pub(crate) net: Shared<crate::net::NetState>,
     /// Animations loaded on humanoids.
-    pub(crate) animations: RefCell<crate::animation::Tracks>,
+    pub(crate) animations: Shared<crate::animation::Tracks>,
     /// Collision groups scripts registered, and the pairs that pass
     /// through each other (each pair in name order).
-    pub(crate) groups: RefCell<crate::compat::CollisionGroups>,
+    pub(crate) groups: Shared<crate::compat::CollisionGroups>,
     /// Scripts that have been started, so none starts twice.
-    running_scripts: RefCell<std::collections::HashSet<InstanceId>>,
+    pub(crate) running_scripts: Shared<std::collections::HashSet<InstanceId>>,
     /// Scripts enabled while the game runs, started on the next step.
-    to_start: RefCell<Vec<InstanceId>>,
+    to_start: Shared<Vec<InstanceId>>,
     /// How long each script has run, and how many times it was resumed.
     pub(crate) script_time: RefCell<foldhash::HashMap<Rc<str>, (f64, u64)>>,
     /// Finished threads kept to run the next handler in.
@@ -423,17 +426,18 @@ pub(crate) struct Host {
     /// The tree's destroy count when destroyed scripts were last looked for.
     destroys_seen: Cell<Option<u64>>,
     /// Where the workspace's parts are, for raycasts and part queries.
-    pub(crate) part_index: RefCell<playlibre_instance::geometry::PartIndex>,
+    pub(crate) part_index: Shared<playlibre_instance::geometry::PartIndex>,
+    /// Parallel Luau (see [`crate::lanes`]): what this VM shares with the
+    /// others, its own queues, and (in the main VM) the lanes.
+    pub(crate) lanes: crate::lanes::HostLanes,
 }
 
 /// The part index, caught up with the tree.
 pub(crate) fn part_index<'a>(
     host: &'a Host,
     tree: &playlibre_instance::InstanceTree,
-) -> std::cell::RefMut<'a, playlibre_instance::geometry::PartIndex> {
-    let mut index = host.part_index.borrow_mut();
-    index.refresh(tree);
-    index
+) -> crate::parallel::IndexRef<'a> {
+    crate::parallel::part_index(&host.part_index, tree)
 }
 
 /// The number for `name`, giving it one if it has none yet.
@@ -503,6 +507,18 @@ fn describe_tree_error(err: TreeError) -> String {
 /// until something resumes it, such as `task.spawn(thread)`.
 static WAIT_MARK: u8 = 0;
 
+/// What `task.desynchronize()` and `task.synchronize()` yield after the wait mark.
+static DESYNC_MARK: u8 = 0;
+static SYNC_MARK: u8 = 0;
+
+fn mark_value(mark: &'static u8) -> Value {
+    Value::LightUserData(mlua::LightUserData(std::ptr::from_ref(mark) as *mut std::ffi::c_void))
+}
+
+fn is_mark(value: Option<&Value>, mark: &'static u8) -> bool {
+    matches!(value, Some(Value::LightUserData(p)) if std::ptr::eq(p.0 as *const u8, mark))
+}
+
 pub(crate) fn wait_mark() -> Value {
     Value::LightUserData(mlua::LightUserData(std::ptr::addr_of!(WAIT_MARK) as *mut std::ffi::c_void))
 }
@@ -540,7 +556,13 @@ fn resume_returning(
     let due = began + RUN_LIMIT;
     let previous_deadline = host.deadline.replace(Some(due));
     host.watchdog.set_deadline(Some(due));
-    let result = thread.resume::<MultiValue>(args);
+    let result = if crate::parallel::active() {
+        // Something not safe in parallel stops the thread with an error.
+        crate::parallel::catch(|| thread.resume::<MultiValue>(args))
+            .unwrap_or_else(|message| Err(mlua::Error::runtime(message)))
+    } else {
+        thread.resume::<MultiValue>(args)
+    };
     let took = began.elapsed().as_secs_f64();
     host.deadline.set(previous_deadline);
     host.watchdog.set_deadline(previous_deadline);
@@ -571,6 +593,24 @@ fn resume_returning(
                 if !is_wait_mark(yielded.front()) {
                     return Ok(None);
                 }
+                // Parallel Luau: on in the next parallel phase, or serially
+                // right after this one.
+                let queue = if is_mark(yielded.get(1), &DESYNC_MARK) {
+                    Some(&host.lanes.parallel)
+                } else if is_mark(yielded.get(1), &SYNC_MARK) {
+                    Some(&host.lanes.serial)
+                } else {
+                    None
+                };
+                if let Some(queue) = queue {
+                    queue.borrow_mut().push(crate::lanes::Job {
+                        thread,
+                        args: MultiValue::new(),
+                        script: script.clone(),
+                        owner,
+                    });
+                    return Ok(None);
+                }
                 let seconds = yielded.get(1).and_then(|v| match v {
                     Value::Number(n) => Some(*n),
                     Value::Integer(n) => Some(*n as f64),
@@ -585,6 +625,7 @@ fn resume_returning(
                     script: script.clone(),
                     owner,
                     parallel: false,
+                    in_parallel: crate::parallel::active(),
                 });
                 return Ok(None);
             }
@@ -665,6 +706,16 @@ fn spawn_named(
         }
     }
     Ok(())
+}
+
+/// Resumes a thread (or starts a handler) the parallel queues held.
+pub(crate) fn resume_job(lua: &Lua, job: crate::lanes::Job) {
+    if !owner_alive(&host(lua).tree.borrow(), job.owner) {
+        return;
+    }
+    if let Some(err) = resume(lua, job.thread, job.args, &job.script, job.owner) {
+        host(lua).errors.borrow_mut().push(err);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2354,7 +2405,10 @@ impl UserData for Signal {
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         for name in [names::signal::CONNECT, names::signal::CONNECT_PARALLEL, names::signal::OLD_CONNECT] {
-            methods.add_method(name, |lua, this, handler: Function| {
+            let parallel = name == names::signal::CONNECT_PARALLEL;
+            methods.add_method(name, move |lua, this, handler: Function| {
+                // Each call desynchronizes first (see `task.desynchronize`).
+                let handler = if parallel { crate::lenient::in_parallel(lua, handler)? } else { handler };
                 let handler = lua.create_registry_value(handler)?;
                 let host = host(lua);
                 let id = host.next_connection.get();
@@ -2485,8 +2539,13 @@ fn prelude() -> String {
     format!(
         r#"
         local yield = coroutine.yield
-        local lib, load_module, side, mark = ...
+        local lib, load_module, side, mark, desync_mark, sync_mark, can_desync, in_parallel = ...
         lib["{wait}"] = function(seconds) return yield(mark, seconds or 0) end
+        -- Parallel Luau: under an Actor, the rest of the thread runs in the
+        -- next parallel phase (desynchronize), or serially right after it
+        -- (synchronize). Elsewhere there is nothing to switch.
+        lib.desynchronize = function() if can_desync() then yield(mark, desync_mark) end end
+        lib.synchronize = function() if in_parallel() then yield(mark, sync_mark) end end
         local wait = lib["{wait}"]
         local wait_for_child = function(self, name, timeout)
             local waited = 0
@@ -2550,9 +2609,79 @@ fn prelude() -> String {
     )
 }
 
-pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
+/// What a VM shares with the main VM: everything game-wide. A lane's VM
+/// gets the main VM's (see [`Shares::of`]); the main VM gets new ones.
+pub(crate) struct Shares {
+    tree: crate::parallel::TreeHandle,
+    running_scripts: Shared<std::collections::HashSet<InstanceId>>,
+    to_start: Shared<Vec<InstanceId>>,
+    part_index: Shared<playlibre_instance::geometry::PartIndex>,
+    inputs_down: Shared<std::collections::HashSet<crate::UserInput>>,
+    watched: SharedCell<(Option<InstanceId>, bool)>,
+    camera_set: SharedCell<bool>,
+    data: Shared<crate::services::DataStores>,
+    data_changed: SharedCell<bool>,
+    data_info: Shared<crate::services::KeyInfos>,
+    bus: Shared<crate::bus::BusLink>,
+    mouse: SharedCell<Option<crate::MouseRay>>,
+    world: Shared<crate::world::WorldState>,
+    net: Shared<crate::net::NetState>,
+    animations: Shared<crate::animation::Tracks>,
+    groups: Shared<crate::compat::CollisionGroups>,
+    lanes: crate::lanes::HostLanes,
+}
+
+impl Shares {
+    /// Game-wide state of a new game, for its main VM.
+    pub(crate) fn new(tree: SharedTree) -> Self {
+        Shares {
+            tree: crate::parallel::TreeHandle::new(tree),
+            running_scripts: Shared::new(Default::default(), "starting scripts"),
+            to_start: Shared::new(Default::default(), "starting scripts"),
+            part_index: Shared::new(playlibre_instance::geometry::PartIndex::new(), "the part index"),
+            inputs_down: Shared::new(Default::default(), "UserInputService"),
+            watched: SharedCell::new((None, false), "the camera"),
+            camera_set: SharedCell::new(false, "the camera"),
+            data: Shared::new(Default::default(), "DataStoreService"),
+            data_changed: SharedCell::new(false, "DataStoreService"),
+            data_info: Shared::new(Default::default(), "DataStoreService"),
+            bus: Shared::new(Default::default(), "MessagingService"),
+            mouse: SharedCell::new(None, "the mouse"),
+            world: Shared::new(Default::default(), "that member"),
+            net: Shared::new(Default::default(), "remote events"),
+            animations: Shared::new(Default::default(), "animations"),
+            groups: Shared::new(Default::default(), "collision groups"),
+            lanes: crate::lanes::HostLanes::main(),
+        }
+    }
+
+    /// The main VM's game-wide state, for a lane's VM.
+    pub(crate) fn of(host: &Host) -> Self {
+        Shares {
+            tree: host.tree.share(),
+            running_scripts: host.running_scripts.share(),
+            to_start: host.to_start.share(),
+            part_index: host.part_index.share(),
+            inputs_down: host.inputs_down.share(),
+            watched: host.watched.share(),
+            camera_set: host.camera_set.share(),
+            data: host.data.share(),
+            data_changed: host.data_changed.share(),
+            data_info: host.data_info.share(),
+            bus: host.bus.share(),
+            mouse: host.mouse.share(),
+            world: host.world.share(),
+            net: host.net.share(),
+            animations: host.animations.share(),
+            groups: host.groups.share(),
+            lanes: host.lanes.for_lane(),
+        }
+    }
+}
+
+pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     let (root, workspace) = {
-        let tree = tree.borrow();
+        let tree = shares.tree.borrow();
         (tree.root(), tree.workspace())
     };
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -2578,7 +2707,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
     lua.set_fixed_app_data(Host {
         watchdog,
         deadline,
-        tree,
+        tree: shares.tree,
         connections: RefCell::new(Connections::default()),
         next_connection: Cell::new(1),
         output: RefCell::new(Vec::new()),
@@ -2587,8 +2716,8 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         current_owner: Cell::new(None),
         clock: Cell::new(0.0),
         waiting: RefCell::new(Vec::new()),
-        running_scripts: RefCell::new(std::collections::HashSet::new()),
-        to_start: RefCell::new(Vec::new()),
+        running_scripts: shares.running_scripts,
+        to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
         compiled: RefCell::new(std::collections::HashMap::new()),
@@ -2598,29 +2727,30 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
         last_step: Cell::new(None),
         steady: Cell::new(false),
         destroys_seen: Cell::new(None),
-        part_index: RefCell::new(playlibre_instance::geometry::PartIndex::new()),
+        part_index: shares.part_index,
         tweens: RefCell::new(Vec::new()),
         memory_limit: Cell::new(crate::device_memory_limit()),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
         next_tween: Cell::new(1),
-        inputs_down: RefCell::new(Default::default()),
-        watched: Cell::new((None, false)),
-        camera_set: Cell::new(false),
-        data: RefCell::new(Default::default()),
-        animations: RefCell::new(Default::default()),
-        data_changed: Cell::new(false),
-        data_info: RefCell::new(Default::default()),
-        bus: RefCell::new(Default::default()),
+        inputs_down: shares.inputs_down,
+        watched: shares.watched,
+        camera_set: shares.camera_set,
+        data: shares.data,
+        animations: shares.animations,
+        data_changed: shares.data_changed,
+        data_info: shares.data_info,
+        bus: shares.bus,
         tag_sets_heard: Cell::new(false),
         debris: RefCell::new(Vec::new()),
         interned: RefCell::new(Vec::new()),
-        mouse: Cell::new(None),
-        world: RefCell::new(Default::default()),
-        net: RefCell::new(Default::default()),
-        groups: RefCell::new(Default::default()),
+        mouse: shares.mouse,
+        world: shares.world,
+        net: shares.net,
+        groups: shares.groups,
         instance_cache: RefCell::new(None),
         fill_instances: RefCell::new(None),
         values_heard: RefCell::new(Default::default()),
+        lanes: shares.lanes,
     })
     .map_err(|_| mlua::Error::runtime("the host state is already installed"))?;
 
@@ -2771,9 +2901,30 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
                 script,
                 owner: host.current_owner.get(),
                 parallel: false,
+                in_parallel: crate::parallel::active(),
             });
             Ok(thread)
         })?,
+    )?;
+    // Actor messages and the SharedTable registry go through Rust: they
+    // reach every VM (see crate::lanes).
+    task_lib.set(
+        "__actor_send",
+        lua.create_function(|lua, (actor, topic, args): (Value, String, Variadic<Value>)| {
+            crate::lanes::send_message(lua, actor, topic, args.into_iter().collect())
+        })?,
+    )?;
+    task_lib.set(
+        "__shared_get",
+        lua.create_function(|lua, name: String| crate::shared_table::registry_get(lua, name))?,
+    )?;
+    task_lib.set(
+        "__shared_set",
+        lua.create_function(
+            |lua, (name, st): (String, Option<mlua::UserDataRef<crate::shared_table::SharedTable>>)| {
+                crate::shared_table::registry_set(lua, name, st)
+            },
+        )?,
     )?;
     // What an Actor's SendMessage starts (see `Waiting::parallel`).
     task_lib.set(
@@ -2791,6 +2942,7 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
                 script,
                 owner: host.current_owner.get(),
                 parallel: true,
+                in_parallel: crate::parallel::active(),
             });
             Ok(thread)
         })?,
@@ -2844,6 +2996,10 @@ pub(crate) fn install(lua: &Lua, tree: SharedTree) -> mlua::Result<()> {
                 })
             })?,
             wait_mark(),
+            mark_value(&DESYNC_MARK),
+            mark_value(&SYNC_MARK),
+            lua.create_function(|lua, ()| Ok(host(lua).lanes.is_lane() && !crate::parallel::active()))?,
+            lua.create_function(|_, ()| Ok(crate::parallel::active()))?,
         ))?;
     lua.set_named_registry_value(SIGNAL_WAIT_FN, signal_wait)?;
     crate::types::install(lua)?;
@@ -2961,6 +3117,12 @@ pub(crate) fn run_chunk(
     script_instance: Option<InstanceId>,
 ) -> Result<(), ScriptError> {
     let fail = |err: mlua::Error| ScriptError { script: script_name.to_owned(), message: err.to_string() };
+    // A script under an Actor runs in that Actor's lane.
+    if let Some(id) = script_instance
+        && let Some(lane) = crate::lanes::lane_of_script(lua, id).map_err(fail)?
+    {
+        return run_chunk(&lane, script_name, source, script_instance);
+    }
     let env = script_env(lua, script_instance).map_err(fail)?;
     let func = load_script(lua, script_name, source, env).map_err(fail)?;
     let thread = lua.create_thread(func).map_err(fail)?;
@@ -3077,6 +3239,7 @@ pub(crate) fn script_toggled(lua: &Lua, id: InstanceId) {
     if disabled {
         if host.running_scripts.borrow_mut().remove(&id) {
             stop_script(lua, id);
+            crate::lanes::stop_everywhere(lua, id);
         }
         host.to_start.borrow_mut().retain(|s| *s != id);
     } else if !host.running_scripts.borrow().contains(&id) {
@@ -3088,7 +3251,7 @@ pub(crate) fn script_toggled(lua: &Lua, id: InstanceId) {
 }
 
 /// Disconnects a script's connections and drops its waiting threads.
-fn stop_script(lua: &Lua, id: InstanceId) {
+pub(crate) fn stop_script(lua: &Lua, id: InstanceId) {
     let gone: Vec<Connection> = {
         let host = host(lua);
         let gone = host.connections.borrow_mut().take_where(|c| c.owner == Some(id));
@@ -3139,6 +3302,10 @@ fn runs_where_it_is(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> 
 /// parented into the workspace or a player's scripts), so they start on
 /// the next step, as they would on the reference platform.
 fn queue_moved_scripts(lua: &Lua, changes: &[Change]) {
+    // The main VM starts every script (those under Actors in their lanes).
+    if host(lua).lanes.is_lane() {
+        return;
+    }
     let moved: Vec<InstanceId> = changes
         .iter()
         .filter_map(|c| match c {
@@ -3210,6 +3377,9 @@ fn script_homes(
 
 /// Starts the scripts enabled since the last step.
 fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
+    if host(lua).lanes.is_lane() {
+        return Vec::new();
+    }
     let queued = std::mem::take(&mut *host(lua).to_start.borrow_mut());
     let mut errors = Vec::new();
     for id in queued {
@@ -3365,13 +3535,33 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         let heavy = expected > HEAVY_RESUME;
         let over = ran_heavy && budget_start.elapsed() + expected > share;
         let late = now - w.resume_at > MAX_LATE;
-        if heavy && !w.parallel && !late && !host(lua).steady.get() && (over || !debt.is_zero()) {
+        if heavy
+            && !w.parallel
+            && !w.in_parallel
+            && !late
+            && !host(lua).steady.get()
+            && (over || !debt.is_zero())
+        {
             host(lua).waiting.borrow_mut().push(w);
             continue;
         }
         ran_heavy |= heavy;
         // A destroyed script's threads stop where they are.
         if !owner_alive(&host(lua).tree.borrow(), w.owner) {
+            continue;
+        }
+        // A thread that waited in parallel code goes on in the parallel phase.
+        if w.in_parallel {
+            let args: MultiValue = match w.args {
+                Some(args) => args.into_iter().collect(),
+                None => std::iter::once(Value::Number(now - w.since)).collect(),
+            };
+            host(lua).lanes.parallel.borrow_mut().push(crate::lanes::Job {
+                thread: w.thread,
+                args,
+                script: w.script,
+                owner: w.owner,
+            });
             continue;
         }
         let resumed = Instant::now();

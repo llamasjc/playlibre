@@ -29,12 +29,15 @@ mod effects;
 pub mod filter;
 mod items;
 mod keyframes;
+mod lanes;
 mod lenient;
 pub mod names;
 mod net;
+mod parallel;
 mod pathfinding;
 mod reflection;
 mod services;
+mod shared_table;
 pub mod shield;
 mod sound;
 mod terrain;
@@ -89,6 +92,10 @@ pub(crate) fn measure_text(text: &str, size: f32, width: f32) -> (f32, f32) {
         return (0.0, size);
     }
     if let Some(measure) = TEXT_MEASURE.get() {
+        // The app's measure is only for its main thread.
+        if parallel::active() {
+            parallel::forbid("measuring text");
+        }
         return measure(text, size, width);
     }
     let char_width = size * 0.5;
@@ -283,7 +290,40 @@ pub struct WaitingThread {
     pub seconds: f64,
 }
 
-/// A sandboxed Luau VM bound to an instance tree.
+/// Makes a VM: the main one with new game-wide state, or an Actor lane's
+/// with the main VM's.
+pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
+    let lua = Lua::new();
+    // As the reference platform runs live games: optimised, with inlining, and turned
+    // into machine code where the computer allows it.
+    // Like the reference platform: these globals are instances whose members change, so
+    // reads through them (`workspace.CurrentCamera`) are never cached.
+    lua.set_compiler(
+        mlua::chunk::Compiler::new().set_optimization_level(2).set_debug_level(1).set_mutable_globals([
+            "game",
+            "Game",
+            "workspace",
+            "Workspace",
+            "script",
+            "shared",
+            "plugin",
+            "_G",
+        ]),
+    );
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
+    lua.enable_jit(!cfg!(target_os = "ios"));
+    bindings::install(&lua, shares)?;
+    shared_table::install(&lua)?;
+    // Freeze the standard library and our globals; each script gets its
+    // own global environment on top.
+    lua.sandbox(true)?;
+    lenient::after_sandbox(&lua)?;
+    lua.set_memory_limit(device_memory_limit())?;
+    Ok(lua)
+}
+
+/// A sandboxed Luau VM bound to an instance tree (and, for scripts under
+/// Actors, more VMs that run in parallel: see [`lanes`]).
 pub struct ScriptRuntime {
     lua: Lua,
     tree: SharedTree,
@@ -292,32 +332,34 @@ pub struct ScriptRuntime {
 impl ScriptRuntime {
     /// Creates a runtime bound to `tree`.
     pub fn new(tree: SharedTree) -> mlua::Result<Self> {
-        let lua = Lua::new();
-        // As the reference platform runs live games: optimised, with inlining, and turned
-        // into machine code where the computer allows it.
-        // Like the reference platform: these globals are instances whose members change, so
-        // reads through them (`workspace.CurrentCamera`) are never cached.
-        lua.set_compiler(
-            mlua::chunk::Compiler::new().set_optimization_level(2).set_debug_level(1).set_mutable_globals([
-                "game",
-                "Game",
-                "workspace",
-                "Workspace",
-                "script",
-                "shared",
-                "plugin",
-                "_G",
-            ]),
-        );
-        #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
-        lua.enable_jit(!cfg!(target_os = "ios"));
-        bindings::install(&lua, tree.clone())?;
-        // Freeze the standard library and our globals; each script gets its
-        // own global environment on top.
-        lua.sandbox(true)?;
-        lenient::after_sandbox(&lua)?;
-        lua.set_memory_limit(device_memory_limit())?;
+        let lua = new_vm(bindings::Shares::new(tree.clone()))?;
         Ok(Self { lua, tree })
+    }
+
+    /// Runs an engine snippet (one that fires a service's event) in every
+    /// VM, so handlers in Actors' scripts hear it too.
+    fn run_everywhere(&self, name: &str, source: &str) -> Vec<ScriptError> {
+        self.each(|lua| match bindings::run_chunk(lua, name, source, None) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![e],
+        })
+    }
+
+    /// The main VM and every Actor lane's (see [`lanes`]).
+    fn vms(&self) -> Vec<Lua> {
+        lanes::all_vms(&self.lua)
+    }
+
+    /// Runs `f` in every VM, with the errors each raised.
+    fn each(&self, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+        self.vms()
+            .iter()
+            .flat_map(|lua| {
+                let mut errors = f(lua);
+                errors.extend(bindings::take_errors(lua));
+                errors
+            })
+            .collect()
     }
 
     /// Creates a runtime that owns a fresh tree.
@@ -334,7 +376,7 @@ impl ScriptRuntime {
     /// alive in a script, or something is connected to its events), so
     /// they must not be freed yet.
     pub fn held(&self, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
-        bindings::held(&self.lua, ids)
+        self.vms().iter().flat_map(|lua| bindings::held(lua, ids)).collect()
     }
 
     /// Runs source code as a new script. Signal handlers it connects stay
@@ -386,7 +428,7 @@ impl ScriptRuntime {
     /// then fires the per-frame signal. Returns every script error raised
     /// since the last call; one failing script never stops the others.
     pub fn step(&self, dt: f64) -> Vec<ScriptError> {
-        bindings::step(&self.lua, dt)
+        lanes::step(&self.lua, dt)
     }
 
     /// How the animations playing on `humanoid` turn its character's limbs
@@ -408,12 +450,12 @@ impl ScriptRuntime {
 
     /// Fires `part`'s touch event with `other` as the argument.
     pub fn fire_touched(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_touched(&self.lua, part, other)
+        self.each(|lua| bindings::fire_touched(lua, part, other))
     }
 
     /// Fires `part.TouchEnded(other)`.
     pub fn fire_touch_ended(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_touch_ended(&self.lua, part, other)
+        self.each(|lua| bindings::fire_touch_ended(lua, part, other))
     }
 
     /// Takes the `Seat:Sit(humanoid)` calls since the last call, as (seat, humanoid).
@@ -439,12 +481,12 @@ impl ScriptRuntime {
 
     /// A sound played to its end: sets `Playing` to false and fires `Ended`.
     pub fn sound_ended(&self, sound: InstanceId) -> Vec<ScriptError> {
-        sound::sound_ended(&self.lua, sound)
+        self.each(|lua| sound::sound_ended(lua, sound))
     }
 
     /// Fires `humanoid.Seated(seat ~= nil, seat)`.
     pub fn seated(&self, humanoid: InstanceId, seat: Option<InstanceId>) -> Vec<ScriptError> {
-        world::seated(&self.lua, humanoid, seat)
+        self.each(|lua| world::seated(lua, humanoid, seat))
     }
 
     /// Takes the `AddPersistentPlayer` (true) and `RemovePersistentPlayer`
@@ -514,10 +556,7 @@ impl ScriptRuntime {
                  end
              end"
         );
-        match self.run("MarketplaceService", &source) {
-            Ok(()) => bindings::take_errors(&self.lua),
-            Err(e) => vec![e],
-        }
+        self.run_everywhere("MarketplaceService", &source)
     }
 
     /// Whether the app can send game invites now: the player is signed in
@@ -547,10 +586,7 @@ impl ScriptRuntime {
                  end
              end"
         );
-        match self.run("SocialService", &source) {
-            Ok(()) => bindings::take_errors(&self.lua),
-            Err(e) => vec![e],
-        }
+        self.run_everywhere("SocialService", &source)
     }
 
     /// Which game, place and server this is (`game.PlaceId` and the like).
@@ -616,10 +652,7 @@ impl ScriptRuntime {
         let source = format!(
             "game:GetService(\"MarketplaceService\").PromptProductPurchaseFinished:Fire({user_id}, {product_id}, {bought})"
         );
-        match self.run("MarketplaceService", &source) {
-            Ok(()) => bindings::take_errors(&self.lua),
-            Err(e) => vec![e],
-        }
+        self.run_everywhere("MarketplaceService", &source)
     }
 
     /// Hands a purchase to `MarketplaceService.ProcessReceipt`, unless it is
@@ -696,7 +729,7 @@ impl ScriptRuntime {
 
     /// Fires `player.CharacterRemoving(character)`.
     pub fn character_removing(&self, player: InstanceId, character: InstanceId) -> Vec<ScriptError> {
-        world::character_removing(&self.lua, player, character)
+        self.each(|lua| world::character_removing(lua, player, character))
     }
 
     /// Starts every enabled `LocalScript` under `ancestor` (such as a
@@ -708,79 +741,81 @@ impl ScriptRuntime {
     /// Fires change events (`Changed`, `GetPropertyChangedSignal`,
     /// `ChildAdded`) for changes the host has drained from the tree.
     pub fn fire_changes(&self, changes: &[playlibre_instance::Change]) -> Vec<ScriptError> {
-        bindings::fire_changes(&self.lua, changes)
+        self.each(|lua| bindings::fire_changes(lua, changes))
     }
 
     /// Fires a text button's click events, as if the player clicked it.
     /// Fires a GUI object's `MouseEnter` (or `MouseLeave` when `entered` is false).
     pub fn mouse_over(&self, object: InstanceId, entered: bool) -> Vec<ScriptError> {
-        bindings::mouse_over(&self.lua, object, entered)
+        self.each(|lua| bindings::mouse_over(lua, object, entered))
     }
 
     /// Fires a GUI button's `MouseButton1Down` (or `MouseButton1Up`).
     pub fn press_button(&self, button: InstanceId, down: bool) -> Vec<ScriptError> {
-        bindings::press_button(&self.lua, button, down)
+        self.each(|lua| bindings::press_button(lua, button, down))
     }
 
     /// Fires a GUI object's `InputBegan` (or `InputEnded`) for a mouse button.
     pub fn gui_input(&self, object: InstanceId, input: UserInput, began: bool) -> Vec<ScriptError> {
-        bindings::gui_input(&self.lua, object, input, began)
+        self.each(|lua| bindings::gui_input(lua, object, input, began))
     }
 
     pub fn click_button(&self, button: InstanceId) -> Vec<ScriptError> {
-        bindings::click_button(&self.lua, button)
+        self.each(|lua| bindings::click_button(lua, button))
     }
 
     /// Fires a click detector's click event with the player who clicked.
     pub fn click_detector(&self, detector: InstanceId, player: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_with_instance(&self.lua, bindings::SignalKind::MouseClick(detector), player)
+        self.each(|lua| bindings::fire_with_instance(lua, bindings::SignalKind::MouseClick(detector), player))
     }
 
     /// Fires the players service's join event for `player`.
     pub fn player_added(&self, player: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_with_instance(&self.lua, bindings::SignalKind::PlayerAdded, player)
+        self.each(|lua| bindings::fire_with_instance(lua, bindings::SignalKind::PlayerAdded, player))
     }
 
     /// Fires the players service's leave event for `player`.
     /// Shuts the game down: runs what scripts gave `game:BindToClose`
     /// until it finishes (call after every player has left).
     pub fn close(&self) -> Vec<ScriptError> {
-        bindings::close(&self.lua)
+        self.each(bindings::close)
     }
 
     pub fn player_removing(&self, player: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_with_instance(&self.lua, bindings::SignalKind::PlayerRemoving, player)
+        self.each(|lua| bindings::fire_with_instance(lua, bindings::SignalKind::PlayerRemoving, player))
     }
 
     /// Fires `player`'s character event with its new `model`.
     pub fn character_added(&self, player: InstanceId, model: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_with_instance(&self.lua, bindings::SignalKind::CharacterAdded(player), model)
+        self.each(|lua| {
+            bindings::fire_with_instance(lua, bindings::SignalKind::CharacterAdded(player), model)
+        })
     }
 
     /// Fires `humanoid`'s death event.
     pub fn humanoid_died(&self, humanoid: InstanceId) -> Vec<ScriptError> {
-        bindings::fire_plain(&self.lua, bindings::SignalKind::Died(humanoid))
+        self.each(|lua| bindings::fire_plain(lua, bindings::SignalKind::Died(humanoid)))
     }
 
     /// A key or mouse button went down. `processed` is true when the
     /// game's own UI used it (for example, a click on a GUI button).
     pub fn input_began(&self, input: UserInput, processed: bool) -> Vec<ScriptError> {
-        services::input(&self.lua, input, true, processed)
+        self.each(|lua| services::input(lua, input, true, processed))
     }
 
     /// A key or mouse button came back up.
     pub fn input_ended(&self, input: UserInput, processed: bool) -> Vec<ScriptError> {
-        services::input(&self.lua, input, false, processed)
+        self.each(|lua| services::input(lua, input, false, processed))
     }
 
     /// Fires a proximity prompt's `Triggered` event with the player who used it.
     pub fn prompt_triggered(&self, prompt: InstanceId, player: InstanceId) -> Vec<ScriptError> {
-        services::prompt(&self.lua, prompt, player, false)
+        self.each(|lua| services::prompt(lua, prompt, player, false))
     }
 
     /// Fires a proximity prompt's `TriggerEnded` event when the player lets go.
     pub fn prompt_trigger_ended(&self, prompt: InstanceId, player: InstanceId) -> Vec<ScriptError> {
-        services::prompt(&self.lua, prompt, player, true)
+        self.each(|lua| services::prompt(lua, prompt, player, true))
     }
 
     /// Replaces the saved data that data stores read from, with JSON from [`save_data`](Self::save_data).
@@ -820,8 +855,10 @@ impl ScriptRuntime {
 
     /// Tells scripts what the player plays with (touch, a controller).
     pub fn set_devices(&self, devices: Devices) -> Vec<ScriptError> {
-        world::set_devices(&self.lua, devices);
-        bindings::take_errors(&self.lua)
+        self.each(|lua| {
+            world::set_devices(lua, devices);
+            Vec::new()
+        })
     }
 
     /// A finger touched, moved on or left the screen at `x`, `y` (pixels
@@ -842,9 +879,11 @@ impl ScriptRuntime {
             TouchPhase::Moved => "moved",
             TouchPhase::Ended => "ended",
         };
-        let result = lenient::touch_event(&self.lua, id, phase, x, y, processed, time);
-        services::report(&self.lua, result);
-        bindings::take_errors(&self.lua)
+        self.each(|lua| {
+            let result = lenient::touch_event(lua, id, phase, x, y, processed, time);
+            services::report(lua, result);
+            Vec::new()
+        })
     }
 
     /// Lets time pass for fingers held still (a long press), at `time` seconds.
@@ -981,7 +1020,7 @@ impl ScriptRuntime {
 
     /// Fires an explosion's `Hit` event for one part it reached.
     pub fn explosion_hit(&self, explosion: InstanceId, part: InstanceId, distance: f32) -> Vec<ScriptError> {
-        world::explosion_hit(&self.lua, explosion, part, distance)
+        self.each(|lua| world::explosion_hit(lua, explosion, part, distance))
     }
 
     /// Takes the walks scripts asked humanoids for since the last call:
@@ -992,7 +1031,7 @@ impl ScriptRuntime {
 
     /// Fires a humanoid's `MoveToFinished` with whether it got there.
     pub fn move_finished(&self, humanoid: InstanceId, reached: bool) -> Vec<ScriptError> {
-        world::move_finished(&self.lua, humanoid, reached)
+        self.each(|lua| world::move_finished(lua, humanoid, reached))
     }
 
     /// The text box the player is typing into, if any.
@@ -1003,7 +1042,7 @@ impl ScriptRuntime {
     /// The player clicked into a text box (`Some`), or left the focused one
     /// (`None`, with whether they pressed Enter).
     pub fn focus_text_box(&self, text_box: Option<InstanceId>, enter: bool) -> Vec<ScriptError> {
-        world::text_box_focus(&self.lua, text_box, enter)
+        self.each(|lua| world::text_box_focus(lua, text_box, enter))
     }
 
     /// Seconds of game time so far (the sum of every `step`).
@@ -1013,7 +1052,7 @@ impl ScriptRuntime {
 
     /// Number of threads paused in a wait or delay.
     pub fn waiting_count(&self) -> usize {
-        bindings::waiting_count(&self.lua)
+        self.vms().iter().map(bindings::waiting_count).sum()
     }
 
     /// Every script thread that is waiting (on `task.wait`, `WaitForChild`,
@@ -1022,26 +1061,33 @@ impl ScriptRuntime {
     /// Each script's total running time in seconds and how many times it
     /// ran, slowest first, for a Script Performance view.
     pub fn script_times(&self) -> Vec<(String, f64, u64)> {
-        let host = bindings::host(&self.lua);
-        let mut out: Vec<(String, f64, u64)> =
-            host.script_time.borrow().iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect();
+        let mut out: Vec<(String, f64, u64)> = self
+            .vms()
+            .iter()
+            .flat_map(|lua| {
+                let host = bindings::host(lua);
+                let times: Vec<_> =
+                    host.script_time.borrow().iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect();
+                times
+            })
+            .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }
 
     /// What each waiting script thread is waiting in, longest first.
     pub fn waiting_report(&self) -> Vec<WaitingThread> {
-        bindings::waiting_report(&self.lua)
+        self.vms().iter().flat_map(bindings::waiting_report).collect()
     }
 
     /// Takes everything scripts have printed since the last call.
     pub fn take_output(&self) -> Vec<OutputLine> {
-        bindings::take_output(&self.lua)
+        self.vms().iter().flat_map(bindings::take_output).collect()
     }
 
     /// The number of live signal connections.
     pub fn connection_count(&self) -> usize {
-        bindings::connection_count(&self.lua)
+        self.vms().iter().map(bindings::connection_count).sum()
     }
 
     /// Says which side of a networked game this runtime is. Remote events
@@ -1055,8 +1101,10 @@ impl ScriptRuntime {
 
     /// Changes how much memory the game's scripts may use together.
     pub fn set_memory_limit(&self, bytes: usize) {
-        bindings::host(&self.lua).memory_limit.set(bytes);
-        let _ = self.lua.set_memory_limit(bytes);
+        for lua in self.vms() {
+            bindings::host(&lua).memory_limit.set(bytes);
+            let _ = lua.set_memory_limit(bytes);
+        }
     }
 
     /// How much memory the game's scripts may use together.
@@ -1067,7 +1115,7 @@ impl ScriptRuntime {
     /// How much memory the game's scripts use together right now, in bytes
     /// (for soak tests that check a game doesn't leak).
     pub fn used_memory(&self) -> usize {
-        self.lua.used_memory()
+        self.vms().iter().map(Lua::used_memory).sum()
     }
 
     /// Collects all of the scripts' garbage now, rather than bit by bit
@@ -1075,14 +1123,18 @@ impl ScriptRuntime {
     /// script holds go too, so those instances can be freed.
     pub fn collect_garbage(&self) {
         // A second pass takes what the first one's finalizers let go.
-        let _ = self.lua.gc_collect();
-        let _ = self.lua.gc_collect();
+        for lua in self.vms() {
+            let _ = lua.gc_collect();
+            let _ = lua.gc_collect();
+        }
     }
 
     /// Runs every waiting thread each step, however long it takes, so a
     /// game plays out the same on a slow computer (for tests).
     pub fn set_steady(&self, on: bool) {
-        bindings::host(&self.lua).steady.set(on);
+        for lua in self.vms() {
+            bindings::host(&lua).steady.set(on);
+        }
     }
 
     /// Notes the server's clock reading (seconds since 1970) carried by a
@@ -1125,7 +1177,7 @@ impl ScriptRuntime {
         player: InstanceId,
         args: &playlibre_instance::serde_json::Value,
     ) -> Vec<ScriptError> {
-        net::server_event(&self.lua, remote, player, args)
+        self.each(|lua| net::server_event(lua, remote, player, args))
     }
 
     /// On a player's computer: the server fired `remote` at it.
@@ -1134,7 +1186,7 @@ impl ScriptRuntime {
         remote: InstanceId,
         args: &playlibre_instance::serde_json::Value,
     ) -> Vec<ScriptError> {
-        net::client_event(&self.lua, remote, args)
+        self.each(|lua| net::client_event(lua, remote, args))
     }
 
     /// On the server: `player` called `remote:InvokeServer`. The answer
@@ -1172,15 +1224,15 @@ impl ScriptRuntime {
 
     /// Messages the game's other servers published.
     pub fn deliver_bus_messages(&self, messages: &[playlibre_bus::Message]) -> Vec<ScriptError> {
-        for m in messages {
-            if let Err(e) = bus::deliver(&self.lua, m) {
-                bindings::host(&self.lua)
-                    .errors
-                    .borrow_mut()
-                    .push(ScriptError { script: "MessagingService".into(), message: e.to_string() });
+        self.each(|lua| {
+            let mut errors = Vec::new();
+            for m in messages {
+                if let Err(e) = bus::deliver(lua, m) {
+                    errors.push(ScriptError { script: "MessagingService".into(), message: e.to_string() });
+                }
             }
-        }
-        bindings::take_errors(&self.lua)
+            errors
+        })
     }
 
     /// The topics scripts subscribe to (`MessagingService:SubscribeAsync`).
@@ -1196,7 +1248,9 @@ impl ScriptRuntime {
     /// Fires `tool`'s `Activated` (or `Deactivated`), as when a player on
     /// another computer clicks while holding it.
     pub fn activate_tool(&self, tool: InstanceId, down: bool) -> Vec<ScriptError> {
-        items::activate(&self.lua, tool, down);
-        bindings::take_errors(&self.lua)
+        self.each(|lua| {
+            items::activate(lua, tool, down);
+            Vec::new()
+        })
     }
 }
