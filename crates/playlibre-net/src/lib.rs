@@ -521,6 +521,117 @@ async fn answer_pings(connection: Connection) {
 }
 
 // ---------------------------------------------------------------------------
+// Players in a web browser
+// ---------------------------------------------------------------------------
+
+/// What a server's identity signs to make its [`WebDoor`]'s password. The
+/// Hub that started the server has its key too, so it works the same
+/// password out without it being stored or sent anywhere else.
+pub const WEB_DOOR_MESSAGE: &[u8] = b"playlibre web door";
+
+/// The longest first line a [`WebDoor`] reads.
+const DOOR_LINE: usize = 512;
+
+/// Lets players in a web browser into a game hosted on this computer.
+///
+/// A browser can't use the join-code tunnel (it has no UDP), so it opens a
+/// WebSocket to the Hub instead, and the Hub, which started this server,
+/// passes the bytes on to this door: a TCP port on this computer only. Each
+/// connection starts with one line, `<password> <player id>` (`-` for a
+/// player who isn't signed in), the password being this server's
+/// signature of [`WEB_DOOR_MESSAGE`]; the Hub has already checked the
+/// player's own signature. After that it is a connection to the game like
+/// any other, and [`HostTunnel::guest_lookup`] knows who it is.
+///
+/// Dropping it closes the door; players already in carry on.
+pub struct WebDoor {
+    _stop: oneshot::Sender<()>,
+}
+
+impl HostTunnel {
+    /// Opens a [`WebDoor`] on `web_port` (on this computer only) into the
+    /// game on local `game_port`, for the server with `identity`.
+    pub fn open_web_door(
+        &self,
+        identity: &Identity,
+        game_port: u16,
+        web_port: u16,
+    ) -> Result<WebDoor, String> {
+        let password = identity.sign(WEB_DOOR_MESSAGE);
+        let guests = self.status.clone();
+        let status = Arc::new(Status::default());
+        let shared = status.clone();
+        let stop = spawn("playlibre-web-door", status, async move {
+            let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, web_port)).await {
+                Ok(listener) => listener,
+                Err(e) => return shared.fail(format!("could not open the web door on port {web_port}: {e}")),
+            };
+            while let Ok((visitor, _)) = listener.accept().await {
+                let (guests, password) = (guests.clone(), password.clone());
+                tokio::spawn(async move {
+                    if let Some((visitor, player)) = door_line(visitor, &password).await {
+                        let _ = let_in(visitor, player, game_port, &guests).await;
+                    }
+                });
+            }
+        })?;
+        Ok(WebDoor { _stop: stop })
+    }
+}
+
+/// Reads a web door connection's first line: the player it is for (`None`
+/// for one who isn't signed in), or `None` overall when the password is
+/// wrong or the line never comes. Bytes after the line stay unread.
+async fn door_line(mut visitor: TcpStream, password: &str) -> Option<(TcpStream, Option<String>)> {
+    use tokio::io::AsyncReadExt;
+    let mut line = Vec::new();
+    let read = async {
+        let mut byte = [0u8; 1];
+        while line.len() < DOOR_LINE {
+            if visitor.read(&mut byte).await.ok()? == 0 {
+                return None;
+            }
+            if byte[0] == b'\n' {
+                return Some(());
+            }
+            line.push(byte[0]);
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(10), read).await.ok()??;
+    let line = String::from_utf8(line).ok()?;
+    let (given, player) = line.trim().split_once(' ')?;
+    // Compared in full whatever the first difference, so timing says nothing.
+    let same = given.len() == password.len()
+        && given.bytes().zip(password.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if !same {
+        return None;
+    }
+    let player = (player != "-" && player.parse::<iroh::EndpointId>().is_ok()).then(|| player.to_owned());
+    Some((visitor, player))
+}
+
+/// Connects a web door's visitor to the game, noting who they are first.
+async fn let_in(
+    mut visitor: TcpStream,
+    player: Option<String>,
+    game_port: u16,
+    guests: &Status,
+) -> std::io::Result<()> {
+    let mut game = TcpStream::connect((Ipv4Addr::LOCALHOST, game_port)).await?;
+    let _ = game.set_nodelay(true);
+    let from = game.local_addr()?;
+    if let Some(player) = player {
+        guests.guests.lock().unwrap().insert(from, player);
+    }
+    guests.connections.fetch_add(1, Ordering::Relaxed);
+    let _ = tokio::io::copy_bidirectional(&mut visitor, &mut game).await;
+    guests.connections.fetch_sub(1, Ordering::Relaxed);
+    guests.guests.lock().unwrap().remove(&from);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Pinging
 // ---------------------------------------------------------------------------
 

@@ -65,6 +65,38 @@ On macOS the link opens PlayLibre but doesn't yet go straight into the game:
 macOS hands the link over in a way the app doesn't read yet, so press Play
 again in the app. If the app is already open, a link opens a second copy.
 
+## Play in browser
+
+A game's page also has **Play in browser**, for people who don't want to
+install anything. It opens `/play/?game=<game id>` (`web/play/`), which asks
+the Hub for a server with `POST /play` as the app does, then loads the
+player from `/player/`: the app's own engine (`crates/playlibre-web`) built
+for WebAssembly and drawn with WebGL 2. It works in recent desktop Chrome,
+Edge, Firefox and Safari.
+
+A browser has no UDP, so it can't use join codes. Instead it opens a
+WebSocket to the Hub, `GET /play/web/<server id>`, and the Hub passes the
+bytes on to that server's web door: a TCP port on the Hub's own computer
+(the same number as the server's UDP port), opened with `--web-port`. The
+game's encryption runs end to end inside, as through a tunnel. Someone
+signed in on the site signs the request and plays as themselves; anyone
+else plays as a guest who can't chat. So browser play reaches only the
+Hub's own game servers, not games players host themselves.
+
+The player isn't kept in the repository. Each release builds it
+(`packaging/web/build-player.sh`) and attaches
+`playlibre-web-player.tar.gz`; the site's updater unpacks the one from its
+release into `/player/`. Until a release has one, the button says browser
+play isn't set up yet. To build it by hand:
+
+```sh
+bash packaging/web/build-player.sh web/player   # then serve web/ as below
+```
+
+The first run downloads the WASI SDK and builds C++ exception support from
+LLVM's sources (Luau is C++, and a browser has no C library); later runs
+reuse them from `target/web-tools`.
+
 ## Putting it online
 
 It runs on the same server as the official Hub (see `OFFICIAL_HUB.md`),

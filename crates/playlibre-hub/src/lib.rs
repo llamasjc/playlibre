@@ -102,6 +102,7 @@ pub use places::{
     MAX_PLACES, MAX_PRIVATE_SERVERS, PlaceChange, PlaceInfo, PrivateAction, PrivateServer,
     PrivateServerChange, place_download_id, place_message, private_server_message, private_servers_message,
 };
+pub use web_play::web_play_message;
 mod groups;
 pub use groups::{
     GROUP_COLORS, GroupAction, GroupBadge, GroupChange, GroupChanged, GroupFundEntry, GroupFunds, GroupInfo,
@@ -172,6 +173,7 @@ mod shop;
 mod social;
 mod stats;
 mod wallet;
+mod web_play;
 use limits::{Caller, Limit, Limits, too_many};
 pub use owner::{
     AccountRow, accounts, add_owner, ban, ban_until, hat_makers, owners, remove_owner, rename, set_hat_maker,
@@ -1212,6 +1214,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/servers/heartbeat", post(heartbeat))
         .route("/servers/{id}", delete(remove_server))
         .route("/play", post(play))
+        .route("/play/web/{server_id}", get(web_play::web_play))
         .route("/games", get(list_games).post(publish).layer(big))
         .route("/games/{id}", get(game_info).delete(unpublish))
         .route("/games/{id}/ratings", get(ratings::get_ratings).post(ratings::rate))

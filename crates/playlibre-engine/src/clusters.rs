@@ -134,7 +134,7 @@ pub(crate) fn cluster_parts(
     moved: Query<Entity, (With<PartLink>, Changes)>,
     clusters: Query<&Cluster>,
 ) {
-    let _timed = crate::view::TimedSync(std::time::Instant::now());
+    let _timed = crate::view::TimedSync(web_time::Instant::now());
     let state = &mut *state;
     state.frame = state.frame.wrapping_add(1);
     let frame = state.frame;

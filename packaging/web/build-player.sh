@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Builds PlayLibre for web browsers (crates/playlibre-web): the files the
+# website's /play/ page loads to play a game without the app.
+#
+#   bash packaging/web/build-player.sh [out-dir]     (default: target/web-player)
+#
+# It needs Rust (the toolchain in rust-toolchain or 1.97+), git and curl, on
+# Linux x86_64. Luau, the scripting language, is C++, and a browser has no C
+# library, so the first run also downloads the WASI SDK (a clang and C
+# library for WebAssembly) and builds the C++ exception support it lacks
+# from LLVM's sources; both are kept in target/web-tools for next time.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+out="${1:-$root/target/web-player}"
+tools="$root/target/web-tools"
+WASI_SDK_VERSION=30
+LLVM_TAG=llvmorg-21.1.8
+mkdir -p "$tools" "$out"
+out="$(cd "$out" && pwd)"
+
+sdk="$tools/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux"
+if [ ! -x "$sdk/bin/clang" ]; then
+    echo "== Downloading WASI SDK $WASI_SDK_VERSION"
+    curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK_VERSION/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux.tar.gz" \
+        | tar xz -C "$tools"
+fi
+sysroot="$sdk/share/wasi-sysroot"
+libs="$sysroot/lib/wasm32-wasip1"
+
+# C++ exceptions for WebAssembly: the WASI SDK's libc++abi is built without
+# them, but Luau's parser reports mistakes in scripts by throwing.
+eh="$tools/eh-$LLVM_TAG"
+if [ ! -f "$eh/libcxxabi_eh.a" ]; then
+    echo "== Building C++ exception support ($LLVM_TAG)"
+    src="$tools/llvm-$LLVM_TAG"
+    if [ ! -d "$src/libcxxabi" ]; then
+        rm -rf "$src"
+        git clone -q --depth 1 --filter=blob:none --sparse --branch "$LLVM_TAG" https://github.com/llvm/llvm-project.git "$src"
+        git -C "$src" sparse-checkout set libcxxabi libunwind libcxx/include libcxx/src
+    fi
+    rm -rf "$eh" && mkdir -p "$eh/obj"
+    flags=(--target=wasm32-wasip1 "--sysroot=$sysroot" -O2 -DNDEBUG -fwasm-exceptions -mllvm -wasm-enable-sjlj
+        -D_LIBCPP_BUILDING_LIBRARY -D_LIBCXXABI_BUILDING_LIBRARY -DLIBCXXABI_NON_DEMANGLING_TERMINATE
+        -D_LIBCXXABI_HAS_NO_THREADS -D_LIBCPP_HAS_NO_THREADS
+        -I "$src/libcxxabi/include" -I "$src/libcxx/src" -I "$src/libcxx/src/include" -I "$src/libunwind/include")
+    for f in cxa_aux_runtime cxa_default_handlers cxa_demangle cxa_exception_storage cxa_guard cxa_handlers \
+        cxa_vector cxa_virtual stdlib_exception stdlib_stdexcept stdlib_typeinfo stdlib_new_delete \
+        abort_message fallback_malloc private_typeinfo cxa_exception cxa_personality; do
+        "$sdk/bin/clang++" "${flags[@]}" -std=c++23 -c "$src/libcxxabi/src/$f.cpp" -o "$eh/obj/$f.o"
+    done
+    "$sdk/bin/clang" "${flags[@]}" -std=c11 -D_LIBUNWIND_HIDE_SYMBOLS -D_LIBUNWIND_HAS_NO_THREADS \
+        -c "$src/libunwind/src/Unwind-wasm.c" -o "$eh/obj/Unwind-wasm.o"
+    "$sdk/bin/llvm-ar" rcs "$eh/libcxxabi_eh.a" "$eh"/obj/*.o
+    # Luau's build asks for libstdc++; the WASI SDK's is called libc++.
+    ln -sf "$libs/libc++.a" "$eh/libstdc++.a"
+fi
+
+# The same wasm-bindgen as Cargo.lock, or the page and the module disagree.
+bindgen_version="$(grep -A1 '^name = "wasm-bindgen"$' "$root/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p')"
+if ! wasm-bindgen --version 2>/dev/null | grep -q " $bindgen_version\$"; then
+    echo "== Installing wasm-bindgen $bindgen_version"
+    cargo install --locked --quiet wasm-bindgen-cli --version "$bindgen_version"
+fi
+rustup target add wasm32-unknown-unknown >/dev/null
+
+echo "== Building the browser player"
+export CC_wasm32_unknown_unknown="$sdk/bin/clang"
+export CXX_wasm32_unknown_unknown="$sdk/bin/clang++"
+export AR_wasm32_unknown_unknown="$sdk/bin/llvm-ar"
+# Luau runs its errors on longjmp, made of WebAssembly exceptions, like its parser's.
+export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS"
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
+cd "$root"
+cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown
+wasm-bindgen --target web --no-typescript --out-dir "$out" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
+echo "== Done: $(du -sh "$out" | cut -f1) in $out"
+ls -l "$out"

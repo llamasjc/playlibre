@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Play in browser · PlayLibre</title>
+  <meta name="description" content="Play a PlayLibre game in your web browser, without installing anything.">
+  <meta name="robots" content="noindex">
+  <!-- The Hub this page plays on; set by setup-site.sh, like the site's own. -->
+  <meta name="playlibre-hub" content="https://hub.playlibre.net">
+  <meta name="theme-color" content="#6eb4f0">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/play/play.css">
+  <script type="module" src="/play/play.js"></script>
+</head>
+<body class="playing">
+  <canvas id="game" tabindex="0"></canvas>
+  <div id="start" class="start">
+    <div class="card">
+      <h1 id="title">Play in browser</h1>
+      <p id="note" class="soft">Loading…</p>
+      <label id="name-row" hidden>Your name in the game
+        <input id="name" maxlength="20" autocomplete="nickname">
+      </label>
+      <button id="go" class="btn go big" disabled>Play</button>
+      <p class="small"><a id="back" href="/">Back to PlayLibre</a> · For the full experience, <a href="/download">download the app</a>.</p>
+    </div>
+  </div>
+  <noscript><p>Playing in the browser needs JavaScript.</p></noscript>
+</body>
+</html>

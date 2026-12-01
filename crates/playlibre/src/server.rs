@@ -30,6 +30,9 @@ usage:
       --game-id <id>           put it on that game's server list (a published
                                game's id, or starter:<name>)
       --key <file>             the server's identity (default: next to the game)
+      --web-port <n>           let players in web browsers in through the Hub,
+                               which passes them on to this port (this
+                               computer only; the Hub sets it for its servers)
       --udp-port <n>           take players on this UDP port (open it in the
                                firewall so they connect directly)
       --stop-when-empty <s>    stop once nobody has been in it for s seconds
@@ -133,6 +136,7 @@ fn server(args: &[String]) -> Result<(), String> {
             "--game",
             "--key",
             "--udp-port",
+            "--web-port",
             "--stop-when-empty",
             "--place",
             "--access-code",
@@ -189,6 +193,11 @@ fn server(args: &[String]) -> Result<(), String> {
             .map(|p| p.parse())
             .transpose()
             .map_err(|_| "--udp-port needs a number")?,
+        web_port: flags
+            .get("--web-port")
+            .map(|p| p.parse())
+            .transpose()
+            .map_err(|_| "--web-port needs a number")?,
         stop_when_empty: (stop_when_empty > 0).then(|| Duration::from_secs(stop_when_empty)),
         identity: game_identity,
     };
@@ -334,6 +343,9 @@ pub struct ServerSettings {
     pub game_id: Option<String>,
     /// The UDP port players reach it on; `None` picks any free one.
     pub udp_port: Option<u16>,
+    /// The port on this computer the Hub passes players in web browsers
+    /// to (see `playlibre_net::WebDoor`); `None` for no web players.
+    pub web_port: Option<u16>,
     /// Stop once nobody has been in it for this long.
     pub stop_when_empty: Option<Duration>,
     /// Which game, place and server it is, for `game.PlaceId` and the like.
@@ -353,6 +365,7 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         max_players,
         game_id,
         udp_port,
+        web_port,
         stop_when_empty,
         identity: game_identity,
     } = settings;
@@ -409,6 +422,17 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
     let tunnel = HostTunnel::start_on(&identity, Network::Internet, port, udp_port)?;
     // Players who come through it are known by their keys.
     session.set_guest_lookup(Box::new(tunnel.guest_lookup()));
+    // Players in web browsers come through the Hub, to a door of their own.
+    let _web_door = match web_port {
+        Some(web_port) => {
+            let door = tunnel.open_web_door(&identity, port, web_port)?;
+            say(format!(
+                "Players in web browsers come in through the Hub (port {web_port} on this computer)."
+            ));
+            Some(door)
+        }
+        None => None,
+    };
     let address = match &hub {
         HubUse::At(address) => address.clone(),
         HubUse::None => playlibre_hub::hub_address(),

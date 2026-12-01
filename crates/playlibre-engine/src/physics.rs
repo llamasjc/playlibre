@@ -1374,9 +1374,9 @@ impl Physics {
     /// One tick of `dt` seconds.
     fn tick(&mut self, tree: &mut InstanceTree, dt: f32, slowing: f32) -> StepResult {
         self.blends.clear();
-        let mut clock = std::time::Instant::now();
+        let mut clock = web_time::Instant::now();
         let mut lap = || {
-            let now = std::time::Instant::now();
+            let now = web_time::Instant::now();
             let took = (now - clock).as_secs_f64();
             clock = now;
             took

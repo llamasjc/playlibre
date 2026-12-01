@@ -1268,6 +1268,8 @@ function game() {
         el('div', { class: 'stats' }, stats.map(([v, l]) => el('div', {}, el('b', {}, v), el('span', { class: 'caps' }, l)))),
         el('div', { class: 'actions' },
           play,
+          // The Hub's own servers take players in a browser too, no app needed.
+          hostable && el('a', { class: 'btn big', href: `/play/?game=${encodeURIComponent(entry.key)}`, title: 'Play without installing anything' }, icon(ICON.globe), 'Play in browser'),
           entry.game && followButton('game', entry.key, entry.title)),
         el('div', { class: 'hint' }, hint))),
   ];

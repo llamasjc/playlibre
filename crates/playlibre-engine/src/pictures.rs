@@ -210,14 +210,20 @@ struct HubAssets {
     asked: std::collections::HashSet<String>,
     /// Seals the files kept from the Hub (see [`keep_hub_asset`]).
     key: Option<[u8; 32]>,
+    /// Files from the Hub kept in memory instead, where there is no disk to
+    /// keep them on (a web page).
+    memory: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
 }
+
+/// Whether Hub files are kept in memory rather than on disk.
+const IN_MEMORY: bool = cfg!(target_arch = "wasm32");
 
 static HUB_ASSETS: Mutex<Option<HubAssets>> = Mutex::new(None);
 
 pub fn set_hub_assets(dir: PathBuf, fetch: fn(String)) {
-    let key = cache_key(&dir);
+    let key = if IN_MEMORY { None } else { cache_key(&dir) };
     *HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(HubAssets { dir, fetch, asked: Default::default(), key });
+        Some(HubAssets { dir, fetch, asked: Default::default(), key, memory: Default::default() });
 }
 
 /// Files came from the Hub: names that couldn't be read may be readable
@@ -318,8 +324,12 @@ fn open(key: &[u8; 32], hash: &str, sealed: &[u8]) -> Option<Vec<u8>> {
 /// [`set_hub_assets`] named. `hash` must already have been checked.
 pub fn keep_hub_asset(hash: &str, bytes: &[u8]) {
     let (dir, key) = {
-        let assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(assets) = assets.as_ref() else { return };
+        let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(assets) = assets.as_mut() else { return };
+        if IN_MEMORY {
+            assets.memory.insert(hash.to_owned(), bytes.into());
+            return;
+        }
         (assets.dir.clone(), assets.key)
     };
     keep_sealed(&dir, key.as_ref(), hash, bytes);
@@ -343,6 +353,9 @@ fn hub_asset(rest: &str) -> Option<Vec<u8>> {
     let hash = hash.to_ascii_lowercase();
     let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
     let assets = assets.as_mut()?;
+    if let Some(bytes) = assets.memory.get(&hash) {
+        return Some(bytes.to_vec());
+    }
     if let Some(key) = &assets.key {
         if let Some(bytes) =
             read_file(&assets.dir.join(format!("{hash}.{SEALED}"))).and_then(|s| open(key, &hash, &s))

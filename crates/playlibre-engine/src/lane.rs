@@ -22,7 +22,8 @@
 //! the other side, and whenever none has for a while (a firewall, an older
 //! copy of PlayLibre), everything goes over the connection as before.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};

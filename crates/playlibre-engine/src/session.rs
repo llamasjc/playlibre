@@ -1823,7 +1823,7 @@ impl PlaySession {
     }
 
     fn simulate(&mut self, dt: f32, input: CharacterInput) {
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         // Everything that changed since last frame, for Changed events.
         let changes = self.runtime.tree().borrow_mut().drain_changes();
         let errors = self.runtime.fire_changes(&changes);
@@ -1950,7 +1950,7 @@ impl PlaySession {
             for avatar in &self.avatars {
                 avatar.seating.hold(&tree, &mut self.physics, avatar.character);
             }
-            let physics_began = std::time::Instant::now();
+            let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();
             for avatar in &self.avatars {

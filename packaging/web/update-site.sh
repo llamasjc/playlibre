@@ -54,6 +54,32 @@ fi
 git -C "$checkout" fetch -q --depth 1 origin "$ref" || { log "could not fetch $now from github.com/$REPO"; exit 1; }
 git -C "$checkout" reset -q --hard FETCH_HEAD
 [ -f "$checkout/web/index.html" ] || { log "$now has no web/index.html; leaving the site as it is"; exit 1; }
+# The browser player (Play in browser) is built by the release, not kept
+# in the repository: fetch the one from this release, or the latest when the
+# Hub runs main, and check it against the release's checksums.
+player_tag="$now"
+case "$hub_on" in
+    main-*)
+        player_tag="$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases/latest" \
+            | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')" || true
+        ;;
+esac
+rm -rf "$checkout/web/player"
+if [ -n "$player_tag" ]; then
+    got="$(mktemp -d)"
+    base="https://github.com/$REPO/releases/download/$player_tag"
+    if curl -fsSL --retry 3 -o "$got/playlibre-web-player.tar.gz" "$base/playlibre-web-player.tar.gz" \
+        && curl -fsSL --retry 3 -o "$got/SHA256SUMS.txt" "$base/SHA256SUMS.txt" \
+        && (cd "$got" && grep ' playlibre-web-player.tar.gz$' SHA256SUMS.txt | sha256sum -c --quiet -); then
+        mkdir -p "$checkout/web/player"
+        tar xzf "$got/playlibre-web-player.tar.gz" -C "$checkout/web/player"
+        log "browser player from $player_tag"
+    else
+        log "no browser player in $player_tag; Play in browser stays off"
+    fi
+    rm -rf "$got"
+fi
 log "putting $now online"
 bash "$checkout/packaging/web/setup-site.sh" --from "$checkout/web" --no-check
 echo "$now" > "$done_file"

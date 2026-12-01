@@ -666,8 +666,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 // No seed: something different each time.
                 None => {
                     let clock = host(lua).clock.get().to_bits();
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let now = web_time::SystemTime::now()
+                        .duration_since(web_time::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(0);
                     clock ^ now

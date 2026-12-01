@@ -421,8 +421,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         globals::TICK,
         lua.create_function(|_, ()| {
-            Ok(std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            Ok(web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0))
         })?,

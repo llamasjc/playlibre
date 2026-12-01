@@ -193,7 +193,7 @@ pub fn take_sync_seconds() -> f64 {
     SYNC_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
 }
 
-pub(crate) struct TimedSync(pub(crate) std::time::Instant);
+pub(crate) struct TimedSync(pub(crate) web_time::Instant);
 
 impl Drop for TimedSync {
     fn drop(&mut self) {
@@ -350,7 +350,7 @@ fn step_session(
     };
     // Clamp long frames (a window drag, a breakpoint) so physics stays sane.
     let dt = time.delta_secs().min(0.1);
-    let began = std::time::Instant::now();
+    let began = web_time::Instant::now();
     let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.step(dt, input.0)));
     took.0 = began.elapsed().as_secs_f32();
     if let Err(why) = stepped {
@@ -402,7 +402,7 @@ fn sync_parts(
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
-    let _timed = TimedSync(std::time::Instant::now());
+    let _timed = TimedSync(web_time::Instant::now());
     let mut tree = engine.tree.borrow_mut();
     // While playing, the session reads the change journal (for Changed events).
     if !engine.is_playing() {

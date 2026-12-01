@@ -84,6 +84,17 @@ fn pages() -> Vec<String> {
     names
 }
 
+/// A page of its own in the web folder rather than one of app.js's routes,
+/// such as /play/ (playing in the browser).
+fn static_page(page: &str) -> bool {
+    !page.is_empty()
+        && std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web")
+            .join(page)
+            .join("index.html")
+            .is_file()
+}
+
 fn first_segment(link: &str) -> &str {
     link.trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or("")
 }
@@ -133,7 +144,7 @@ fn every_link_to_the_site_is_a_page() {
     for (from, link) in links {
         let page = first_segment(&link);
         assert!(
-            page.starts_with("${") || pages.iter().any(|p| p == page),
+            page.starts_with("${") || pages.iter().any(|p| p == page) || static_page(page),
             "{from} links to {link}, which isn't a page"
         );
     }
