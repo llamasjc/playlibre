@@ -627,14 +627,15 @@ pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(Insta
     out
 }
 
+/// A voice's sinks: plain, spatial, and where a spatial one sits.
+type VoiceSinks<'a> =
+    (Option<&'a mut AudioSink>, Option<&'a mut SpatialAudioSink>, Option<&'a mut Transform>);
+
 fn play_sounds(
     mut engine: NonSendMut<EngineState>,
     mut playing: ResMut<Playing>,
     sources: Option<ResMut<Assets<AudioSource>>>,
-    mut sinks: Query<
-        (Option<&mut AudioSink>, Option<&mut SpatialAudioSink>, Option<&mut Transform>),
-        Without<Camera3d>,
-    >,
+    mut sinks: Query<VoiceSinks, Without<Camera3d>>,
     camera: Query<&GlobalTransform, With<Camera3d>>,
     mut commands: Commands,
 ) {
