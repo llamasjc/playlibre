@@ -1539,38 +1539,96 @@ fn auto_quality(
     }
 }
 
-/// How the sky and sun look at a time of day (hours, 0 to 24) and brightness.
-pub fn sky_at(clock: f32, brightness: f32) -> (Vec3, f32, Color, Color) {
-    use std::f32::consts::PI;
-    // Sunrise at 6, noon overhead, sunset at 18.
-    let angle = (clock - 6.0) / 12.0 * PI;
-    let height = angle.sin();
-    let dir = Vec3::new(angle.cos(), height.max(0.05), 0.35).normalize();
-    let day = (height * 3.0 + 0.4).clamp(0.0, 1.0);
-    let dusk = (1.0 - (height.abs() * 4.0)).clamp(0.0, 1.0);
-    let night = Vec3::new(0.02, 0.03, 0.09);
-    let noon = Vec3::new(0.42, 0.66, 0.96);
-    let glow = Vec3::new(0.95, 0.55, 0.35);
-    let sky = night.lerp(noon, day).lerp(glow, dusk * 0.5 * day.max(0.3));
+/// How the sky and the light look at one time of day.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DayLight {
+    /// Where the main light shines from: the sun by day, the moon by night.
+    pub light_dir: Vec3,
+    pub illuminance: f32,
+    pub light_colour: Color,
+    /// The sky straight up and at the horizon.
+    pub zenith: Color,
+    pub horizon: Color,
+    /// The sunrise or sunset glow on the horizon towards the sun (0 to 1).
+    pub glow: f32,
+    /// 1 in full daylight, 0 in full night.
+    pub daylight: f32,
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Which way the sun is at a time of day (hours, 0 to 24): up at 6,
+/// overhead at noon, down at 18. The moon is always opposite.
+pub fn sun_direction(clock: f32) -> Vec3 {
+    let angle = (clock - 6.0) / 12.0 * std::f32::consts::PI;
+    Vec3::new(angle.cos(), angle.sin(), 0.35).normalize()
+}
+
+/// The night sky straight up: a deep navy, never pure black.
+const NIGHT_ZENITH: Vec3 = Vec3::new(0.05, 0.07, 0.17);
+/// The night horizon: a little lighter and bluer, as if lit by far towns.
+const NIGHT_HORIZON: Vec3 = Vec3::new(0.13, 0.17, 0.3);
+/// Moonlight: a cool, slightly blue white.
+const MOONLIGHT: Vec3 = Vec3::new(0.62, 0.72, 1.0);
+/// How bright the full moon lights the world, against the sun's 10,000.
+const MOON_LUX: f32 = 450.0;
+
+/// How the sky and the light look at a time of day (hours, 0 to 24) and
+/// brightness (Lighting.Brightness).
+pub fn sky_at(clock: f32, brightness: f32) -> DayLight {
+    let sun = sun_direction(clock);
+    let height = sun.y;
+    // How far into the day: the sky brightens from a little before sunrise
+    // and is fully bright once the sun is a quarter of the way up.
+    let daylight = smoothstep(-0.12, 0.3, height);
+    // Sunrise and sunset glow, strongest with the sun on the horizon.
+    let dusk = (1.0 - (height + 0.02).abs() * 5.0).clamp(0.0, 1.0);
+    let noon_zenith = Vec3::new(0.36, 0.6, 0.95);
+    let noon_horizon = Vec3::new(0.68, 0.82, 0.96);
+    let dusk_zenith = Vec3::new(0.16, 0.2, 0.42);
+    let dusk_horizon = Vec3::new(0.55, 0.45, 0.5);
+    let zenith = NIGHT_ZENITH.lerp(noon_zenith, daylight).lerp(dusk_zenith, dusk * 0.5);
+    let horizon = NIGHT_HORIZON.lerp(noon_horizon, daylight).lerp(dusk_horizon, dusk * 0.4);
     let scale = (brightness / 2.0).clamp(0.0, 3.0);
-    let illuminance = (300.0 + 9_700.0 * day) * scale;
-    let moon = Vec3::new(0.6, 0.7, 1.0);
+    // The sun fades out as it sets and the moon fades in as it rises, so
+    // the light swaps from one to the other while both are dark.
+    let sun_up = smoothstep(-0.02, 0.25, height);
+    let moon_up = smoothstep(-0.02, 0.25, -height);
     let white = Vec3::new(1.0, 0.95, 0.86);
     let sunset = Vec3::new(1.0, 0.55, 0.3);
-    let sun = moon.lerp(white, day).lerp(sunset, dusk * day);
-    (dir, illuminance, Color::srgb(sky.x, sky.y, sky.z), Color::srgb(sun.x, sun.y, sun.z))
+    // Whichever is brighter lights the world; they swap while both are faint.
+    let (light_dir, illuminance, colour) = if 10_000.0 * sun_up >= MOON_LUX * moon_up {
+        (sun, 10_000.0 * sun_up, white.lerp(sunset, dusk))
+    } else {
+        (-sun, MOON_LUX * moon_up, MOONLIGHT)
+    };
+    let rgb = |v: Vec3| Color::srgb(v.x, v.y, v.z);
+    DayLight {
+        light_dir,
+        illuminance: illuminance * scale,
+        light_colour: rgb(colour),
+        zenith: rgb(zenith),
+        horizon: rgb(horizon),
+        glow: dusk,
+        daylight,
+    }
 }
 
 const SUN_STEP: f32 = 0.0087;
 
 fn sky_reflection(
     images: &mut Assets<Image>,
-    sky: Color,
+    look: &DayLight,
     intensity: f32,
 ) -> bevy::light::EnvironmentMapLight {
-    let top = sky.to_linear();
-    let mid = top.mix(&LinearRgba::WHITE, 0.45);
-    let ground = LinearRgba::rgb(0.18, 0.17, 0.16);
+    let top = look.zenith.to_linear();
+    let mid = look.horizon.to_linear();
+    // The ground darkens with the sky, so shiny parts don't reflect a
+    // bright floor at night.
+    let ground = LinearRgba::rgb(0.18, 0.17, 0.16) * (0.15 + 0.85 * look.daylight);
     let gradient = bevy::light::EnvironmentMapLight::hemispherical_gradient(images, top, mid, ground);
     let dark = bevy::light::EnvironmentMapLight::solid_color(images, Color::BLACK);
     bevy::light::EnvironmentMapLight { diffuse_map: dark.diffuse_map, ..gradient }.with_intensity(intensity)
@@ -1598,20 +1656,15 @@ fn update_lighting(
         (
             read(Property::ClockTime).unwrap_or(14.0),
             read(Property::Brightness).unwrap_or(2.0),
-            // Outdoors, the reference platform lights with OutdoorAmbient (Ambient is for indoors);
-            // the brighter of the two lights the world here.
-            {
-                let ambient =
-                    colour(Property::Ambient).unwrap_or(playlibre_instance::Color3::new(0.5, 0.5, 0.5));
+            // Ambient lights everywhere at any hour; OutdoorAmbient lights the
+            // outdoors and dims at night (see `night_ambient`).
+            (
+                colour(Property::Ambient).unwrap_or(playlibre_instance::Color3::new(0.5, 0.5, 0.5)),
                 match lighting.map(|l| tree.get_extra(l, "OutdoorAmbient")) {
-                    Some(Ok(Some(playlibre_instance::PropertyValue::Color3(o))))
-                        if o.r.max(o.g).max(o.b) > ambient.r.max(ambient.g).max(ambient.b) =>
-                    {
-                        o
-                    }
-                    _ => ambient,
-                }
-            },
+                    Some(Ok(Some(playlibre_instance::PropertyValue::Color3(o)))) => Some(o),
+                    _ => None,
+                },
+            ),
             match lighting.map(|l| tree.get_extra(l, "ExposureCompensation")) {
                 Some(Ok(Some(playlibre_instance::PropertyValue::Number(e)))) => e.clamp(-3.0, 3.0) as f32,
                 _ => 0.0,
@@ -1624,20 +1677,31 @@ fn update_lighting(
             atmosphere.map(|a| atmosphere_fog(&tree, a)),
         )
     };
-    let (dir, illuminance, sky, sun_colour) = sky_at(clock, brightness);
+    let look = sky_at(clock, brightness);
+    let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
     // Exposure brightens (or darkens) everything, a stop at a time.
     let exposure = 2f32.powf(exposure);
-    let illuminance = illuminance * exposure;
-    // The ambient colour lights every face the same at any time of day, as in
-    // the reference platform: a game that keeps it bright at night has bright nights. 0.5 grey
+    let illuminance = look.illuminance * exposure;
+    let tint = night_ambient(tint.0, tint.1, look.daylight);
+    // The ambient colour lights every face the same, as in the reference
+    // platform: a game that keeps Ambient bright has bright nights. 0.5 grey
     // is the normal amount; coloured ambient tints the shadows.
     let strongest = tint.r.max(tint.g).max(tint.b);
     let ambient_brightness = 400.0 * strongest * 2.0 * exposure;
-    let sky_tint = sky.to_srgba();
+    // By day the sky's blue tints the shadows a little; by night moonlight does.
+    let sky_tint = look.zenith.to_srgba();
     let sky_top = sky_tint.red.max(sky_tint.green).max(sky_tint.blue).max(0.01);
+    let shade = |s: f32, m: f32| {
+        let day = 0.65 + 0.35 * s / sky_top;
+        let night = 0.55 + 0.45 * m;
+        day + (night - day) * (1.0 - look.daylight)
+    };
     let ambient_color = if strongest > 0.0 {
-        let mix = |c: f32, s: f32| c / strongest * (0.65 + 0.35 * s / sky_top);
-        Color::srgb(mix(tint.r, sky_tint.red), mix(tint.g, sky_tint.green), mix(tint.b, sky_tint.blue))
+        Color::srgb(
+            tint.r / strongest * shade(sky_tint.red, MOONLIGHT.x),
+            tint.g / strongest * shade(sky_tint.green, MOONLIGHT.y),
+            tint.b / strongest * shade(sky_tint.blue, MOONLIGHT.z),
+        )
     } else {
         Color::WHITE
     };
@@ -1649,7 +1713,19 @@ fn update_lighting(
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
     let (fog_colour, falloff) = match haze {
-        Some((colour, density)) => (colour, bevy::pbr::FogFalloff::Exponential { density }),
+        // The haze is lit by the sky: grey-white by day, a dark moonlit
+        // blue at night (a bright haze at night washes the world out).
+        Some((colour, density)) => {
+            let lit = 0.1 + 0.9 * look.daylight;
+            let night = 1.0 - look.daylight;
+            let tone = |c: f32, m: f32| c * lit * (1.0 + (m - 1.0) * night);
+            let colour = playlibre_instance::Color3::new(
+                tone(colour.r, MOONLIGHT.x),
+                tone(colour.g, MOONLIGHT.y),
+                tone(colour.b, MOONLIGHT.z),
+            );
+            (colour, bevy::pbr::FogFalloff::Exponential { density })
+        }
         None => (fog_colour, bevy::pbr::FogFalloff::Linear { start: fog_start, end: fog_end }),
     };
     let fog_colour = Color::srgb(fog_colour.r, fog_colour.g, fog_colour.b);
@@ -1695,13 +1771,36 @@ fn update_lighting(
     let stale =
         reflected.as_ref().is_none_or(|(c, i, e)| *c != sky || (*i - shine).abs() > 0.5 || *e != rigs);
     if stale && !rigs.is_empty() {
-        let light = sky_reflection(&mut images, sky, shine);
+        let light = sky_reflection(&mut images, &look, shine);
         for &rig in &rigs {
             commands.entity(rig).insert(light.clone());
         }
         *reflected = Some((sky, shine, rigs));
     }
 }
+
+/// The ambient light at an hour: the brighter of Ambient (the same all day)
+/// and OutdoorAmbient, which falls to under half at night, so a game left
+/// on the default outdoor light gets dark, moonlit nights while one that
+/// raises Ambient keeps them bright.
+pub fn night_ambient(
+    ambient: playlibre_instance::Color3,
+    outdoor: Option<playlibre_instance::Color3>,
+    daylight: f32,
+) -> playlibre_instance::Color3 {
+    let top = |c: playlibre_instance::Color3| c.r.max(c.g).max(c.b);
+    let k = NIGHT_OUTDOOR + (1.0 - NIGHT_OUTDOOR) * daylight;
+    let dim = |c: playlibre_instance::Color3| playlibre_instance::Color3::new(c.r * k, c.g * k, c.b * k);
+    match outdoor {
+        Some(outdoor) if top(dim(outdoor)) > top(ambient) => dim(outdoor),
+        Some(_) => ambient,
+        // A place with only Ambient: it stands in for the outdoors too.
+        None => dim(ambient),
+    }
+}
+
+/// How much of the outdoor ambient is left at midnight.
+const NIGHT_OUTDOOR: f32 = 0.6;
 
 /// An atmosphere's haze: its colour and how fast it thickens (per stud).
 pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre_instance::Color3, f32) {

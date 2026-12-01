@@ -58,7 +58,11 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
 pub fn base_grading() -> ColorGrading {
     let mut out = ColorGrading::default();
     out.global.post_saturation = 1.3;
-    for section in [&mut out.shadows, &mut out.midtones, &mut out.highlights] {
+    // Contrast pivots on mid grey in linear light, so any contrast in the
+    // shadows pushes everything darker than a quarter grey to pure black:
+    // night scenes and shaded sides lost all their colour. Only the
+    // midtones and highlights get the extra punch.
+    for section in [&mut out.midtones, &mut out.highlights] {
         section.contrast = 1.1;
     }
     out
@@ -301,7 +305,7 @@ fn sync_beams(
 /// culling has to be told to keep them (see [`NoFrustumCulling`]).
 const SKY_DISTANCE: f32 = 60_000.0;
 
-/// What a sky in Lighting draws at the current time of day.
+/// What the sky draws at the current time of day.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkyLook {
     /// Which way the sun is, and its width in degrees (None when hidden or set).
@@ -310,26 +314,38 @@ pub struct SkyLook {
     pub moon: Option<(Vec3, f32)>,
     /// How many stars, and how bright they are (0 by day, 1 at night).
     pub stars: (u32, f32),
+    /// The sky's colour straight up and at the horizon, and how strong the
+    /// sunrise or sunset glow is on the sun's side.
+    pub zenith: Color,
+    pub horizon: Color,
+    pub glow: f32,
+    /// Which way the sun is, even when it isn't drawn.
+    pub sun_dir: Vec3,
 }
 
-/// The sky the tree asks for: the first Sky in Lighting, if any.
+/// The sky the tree asks for: the first Sky in Lighting, or the default
+/// sky (sun, moon and 3,000 stars) when there is none, as the reference
+/// platform draws.
 pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
-    use std::f32::consts::PI;
     let lighting = tree.service(ClassKind::Lighting)?;
-    let sky = tree.find_first_child_of_class(lighting, ClassKind::Sky).ok().flatten()?;
-    let n = |p, d: f64| tree.get_number(sky, p).unwrap_or(d) as f32;
+    let sky = tree.find_first_child_of_class(lighting, ClassKind::Sky).ok().flatten();
+    let n = |p, d: f64| sky.and_then(|s| tree.get_number(s, p)).unwrap_or(d) as f32;
     let clock = tree.get_number(lighting, Property::ClockTime).unwrap_or(14.0) as f32;
-    // The same path as the light in `view::sky_at`: up at 6, overhead at
-    // noon, down at 18. The moon is opposite.
-    let angle = (clock - 6.0) / 12.0 * PI;
-    let sun_dir = Vec3::new(angle.cos(), angle.sin(), 0.35).normalize();
-    let shown = tree.get_bool(sky, Property::CelestialBodiesShown) != Some(false);
+    let brightness = tree.get_number(lighting, Property::Brightness).unwrap_or(2.0) as f32;
+    // The same path as the light in `view::sky_at`; the moon is opposite.
+    let sun_dir = crate::view::sun_direction(clock);
+    let shown = sky.and_then(|s| tree.get_bool(s, Property::CelestialBodiesShown)) != Some(false);
     let up = |dir: Vec3, size: f32| (shown && dir.y > -0.1 && size > 0.0).then_some((dir, size.min(60.0)));
-    let night = (1.0 - (angle.sin() * 4.0 + 0.6)).clamp(0.0, 1.0);
+    let night = (1.0 - (sun_dir.y * 4.0 + 0.6)).clamp(0.0, 1.0);
+    let colours = crate::view::sky_at(clock, brightness);
     Some(SkyLook {
         sun: up(sun_dir, n(Property::SunAngularSize, 21.0)),
         moon: up(-sun_dir, n(Property::MoonAngularSize, 11.0)),
         stars: (n(Property::StarCount, 3000.0).clamp(0.0, 10_000.0) as u32, night),
+        zenith: colours.zenith,
+        horizon: colours.horizon,
+        glow: colours.glow,
+        sun_dir,
     })
 }
 
@@ -359,10 +375,29 @@ pub fn star_directions(count: u32) -> Vec<Vec3> {
         .collect()
 }
 
+/// How bright and what colour star `i` shows: most are faint, a few
+/// shine, and some lean blue or warm, as real stars do. Stars low in the
+/// sky fade into the horizon's haze.
+pub fn star_colour(i: u32, dir: Vec3) -> [f32; 4] {
+    let shine = star_noise(i, 4);
+    let brightness = 0.12 + 0.88 * shine * shine * shine;
+    let hue = star_noise(i, 5);
+    let (r, g, b) = if hue < 0.2 {
+        (0.75, 0.85, 1.0)
+    } else if hue > 0.9 {
+        (1.0, 0.88, 0.7)
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    let haze = ((dir.y + 0.05) / 0.3).clamp(0.0, 1.0);
+    [r, g, b, brightness * haze]
+}
+
 fn star_mesh(count: u32) -> Mesh {
     use bevy::asset::RenderAssetUsages;
     use bevy::mesh::{Indices, PrimitiveTopology};
     let mut positions = Vec::new();
+    let mut colours = Vec::new();
     let mut indices = Vec::new();
     for (i, dir) in star_directions(count).into_iter().enumerate() {
         let centre = dir * SKY_DISTANCE;
@@ -370,16 +405,186 @@ fn star_mesh(count: u32) -> Mesh {
         let other = dir.cross(side);
         // Mostly tiny points (about a pixel), with a few brighter, bigger ones.
         let big = star_noise(i as u32, 3);
-        let size = SKY_DISTANCE * (0.0009 + big * big * big * 0.0016);
+        let size = SKY_DISTANCE * (0.0006 + big * big * big * big * 0.0012);
+        let colour = star_colour(i as u32, dir);
         let base = positions.len() as u32;
         for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             positions.push((centre + (side * a + other * b) * size).to_array());
+            colours.push(colour);
         }
         indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
         .with_inserted_indices(Indices::U32(indices))
+}
+
+/// The sunrise and sunset glow on the horizon.
+const GLOW: LinearRgba = LinearRgba { red: 1.0, green: 0.33, blue: 0.1, alpha: 1.0 };
+
+/// The sky's colour looking along `dir`: the horizon colour in a band
+/// round the edge, thinning into the zenith colour overhead, and a little
+/// darker below the horizon. At sunrise and sunset the band glows orange
+/// on the sun's side.
+pub fn dome_colour(look: &DomeLook, dir: Vec3) -> LinearRgba {
+    let towards = Vec2::new(dir.x, dir.z)
+        .normalize_or_zero()
+        .dot(Vec2::new(look.sun.x, look.sun.z).normalize_or_zero());
+    let glow = look.glow * ((towards + 1.0) / 2.0).powi(3);
+    let horizon = look.horizon.mix(&GLOW, glow * 0.8);
+    if dir.y >= 0.0 {
+        // Thin glow, wider haze: the band is a few degrees deep.
+        let t = 1.0 - (1.0 - dir.y).powi(5 + (glow * 6.0) as i32);
+        horizon.mix(&look.zenith, t)
+    } else {
+        horizon.mix(&(horizon * 0.55), (-dir.y * 3.0).min(1.0))
+    }
+}
+
+/// What the dome is coloured from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DomeLook {
+    pub zenith: LinearRgba,
+    pub horizon: LinearRgba,
+    pub glow: f32,
+    pub sun: Vec3,
+}
+
+impl DomeLook {
+    fn of(look: &SkyLook) -> Self {
+        Self {
+            zenith: look.zenith.to_linear(),
+            horizon: look.horizon.to_linear(),
+            glow: look.glow,
+            sun: look.sun_dir,
+        }
+    }
+
+    /// Whether the dome needs repainting to look like `other`.
+    fn moved(&self, other: &Self) -> bool {
+        let d = |a: LinearRgba, b: LinearRgba| {
+            (a.red - b.red).abs().max((a.green - b.green).abs()).max((a.blue - b.blue).abs())
+        };
+        d(self.zenith, other.zenith) > 1.0 / 1024.0
+            || d(self.horizon, other.horizon) > 1.0 / 1024.0
+            || (self.glow - other.glow).abs() > 0.01
+            || (self.glow > 0.0 && self.sun.angle_between(other.sun) > 0.02)
+    }
+}
+
+/// How many rings and slices the sky dome has.
+const DOME_RINGS: u32 = 24;
+const DOME_SLICES: u32 = 32;
+
+/// The ring heights of the dome: crowded near the horizon, where its
+/// colour changes fastest.
+fn dome_heights() -> Vec<f32> {
+    (0..=DOME_RINGS)
+        .map(|r| {
+            let t = r as f32 / DOME_RINGS as f32 * 2.0 - 1.0;
+            t * t.abs()
+        })
+        .collect()
+}
+
+fn dome_directions() -> Vec<Vec3> {
+    let mut out = Vec::new();
+    for y in dome_heights() {
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        for s in 0..=DOME_SLICES {
+            let a = s as f32 / DOME_SLICES as f32 * std::f32::consts::TAU;
+            out.push(Vec3::new(r * a.cos(), y, r * a.sin()));
+        }
+    }
+    out
+}
+
+fn dome_colours(look: &DomeLook) -> Vec<[f32; 4]> {
+    dome_directions().into_iter().map(|d| dome_colour(look, d).to_f32_array()).collect()
+}
+
+fn dome_mesh(look: &DomeLook) -> Mesh {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::{Indices, PrimitiveTopology};
+    let positions: Vec<[f32; 3]> = dome_directions().into_iter().map(|d| d.to_array()).collect();
+    let mut indices = Vec::new();
+    let row = DOME_SLICES + 1;
+    for r in 0..DOME_RINGS {
+        for s in 0..DOME_SLICES {
+            let (a, b) = (r * row + s, (r + 1) * row + s);
+            indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, dome_colours(look))
+        .with_inserted_indices(Indices::U32(indices))
+}
+
+/// A picture of the moon, drawn here: a pale disc with darker seas and a
+/// few craters, soft at the edge.
+pub fn moon_image(size: u32) -> Image {
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    // Seas and craters: (x, y, radius, darkness), in disc units.
+    let seas =
+        [(-0.25, -0.2, 0.32, 0.16), (0.2, -0.3, 0.22, 0.13), (0.1, 0.15, 0.3, 0.1), (-0.3, 0.3, 0.18, 0.08)];
+    let craters =
+        [(0.35, 0.45, 0.07), (-0.5, -0.05, 0.06), (0.05, -0.6, 0.05), (0.5, -0.1, 0.05), (-0.1, 0.55, 0.04)];
+    for py in 0..size {
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let y = (py as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let d = (x * x + y * y).sqrt() / 0.92;
+            let edge = 1.5 / size as f32 * 2.0;
+            let alpha = ((1.0 - d) / edge).clamp(0.0, 1.0);
+            let mut shade = 0.95 - 0.08 * d * d;
+            for (sx, sy, r, dark) in seas {
+                let k = 1.0 - (((x - sx).powi(2) + (y - sy).powi(2)).sqrt() / r);
+                shade -= dark * k.clamp(0.0, 1.0).sqrt();
+            }
+            for (cx, cy, r) in craters {
+                let k = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() / r;
+                if k < 1.0 {
+                    // A dark floor with a bright rim.
+                    shade += if k > 0.75 { 0.06 } else { -0.07 };
+                }
+            }
+            let grain = star_noise(py * size + px, 9) * 0.04;
+            let v = ((shade - grain).clamp(0.0, 1.0) * 255.0) as u8;
+            let b = ((shade - grain + 0.03).clamp(0.0, 1.0) * 255.0) as u8;
+            data.extend([v, v, b, (alpha * 255.0) as u8]);
+        }
+    }
+    picture(size, data)
+}
+
+/// A soft round glow, brightest in the middle, for the halo round the sun
+/// and the moon.
+pub fn glow_image(size: u32) -> Image {
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let y = (py as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let d = (x * x + y * y).sqrt().min(1.0);
+            let a = (1.0 - d).powf(2.2);
+            data.extend([255, 255, 255, (a * 255.0) as u8]);
+        }
+    }
+    picture(size, data)
+}
+
+fn picture(size: u32, data: Vec<u8>) -> Image {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
 }
 
 fn glow_material(colour: Color, alpha: f32) -> StandardMaterial {
@@ -394,17 +599,29 @@ fn glow_material(colour: Color, alpha: f32) -> StandardMaterial {
     }
 }
 
+fn picture_material(colour: Color, picture: Handle<Image>) -> StandardMaterial {
+    StandardMaterial { base_color_texture: Some(picture), ..glow_material(colour, colour.alpha()) }
+}
+
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum SkyPiece {
+    Dome,
     Sun,
+    SunGlow,
     Moon,
+    MoonGlow,
     Stars,
+}
+
+impl SkyPiece {
+    const BODIES: [SkyPiece; 4] = [SkyPiece::Sun, SkyPiece::SunGlow, SkyPiece::Moon, SkyPiece::MoonGlow];
 }
 
 #[derive(Default)]
 struct SkyState {
     stars: Option<(u32, Handle<Mesh>)>,
     brightness: f32,
+    dome: Option<(Handle<Mesh>, DomeLook)>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -414,6 +631,7 @@ fn sync_sky(
     part_meshes: Option<Res<PartMeshes>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     rigs: Query<&Transform, (With<CameraRig>, Without<SkyPiece>)>,
     mut pieces: Query<(
         Entity,
@@ -431,6 +649,7 @@ fn sync_sky(
             commands.entity(entity).despawn();
         }
         state.stars = None;
+        state.dome = None;
         return;
     };
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
@@ -453,17 +672,55 @@ fn sync_sky(
         state.stars = Some((star_count, mesh));
         state.brightness = -1.0;
     }
-    let mut have = [false, false];
+    // The sky itself: a dome round the camera, behind the stars.
+    let dome = DomeLook::of(&look);
+    match &state.dome {
+        None => {
+            let mesh = meshes.add(dome_mesh(&dome));
+            commands.spawn((
+                SkyPiece::Dome,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    unlit: true,
+                    fog_enabled: false,
+                    cull_mode: None,
+                    ..default()
+                })),
+                Transform::from_translation(eye).with_scale(Vec3::splat(SKY_DISTANCE * 1.2)),
+                bevy::light::NotShadowCaster,
+                bevy::light::NotShadowReceiver,
+                NoFrustumCulling,
+            ));
+            state.dome = Some((mesh, dome));
+        }
+        Some((mesh, shown)) => {
+            if shown.moved(&dome) {
+                if let Some(mut m) = meshes.get_mut(mesh) {
+                    m.insert_attribute(Mesh::ATTRIBUTE_COLOR, dome_colours(&dome));
+                }
+                let mesh = mesh.clone();
+                state.dome = Some((mesh, dome));
+            }
+        }
+    }
+    let mut have = [false; 4];
     for (_, piece, mut transform, mut visibility, handle) in &mut pieces {
-        let (body, slot) = match piece {
-            SkyPiece::Sun => (look.sun, 0),
-            SkyPiece::Moon => (look.moon, 1),
+        let (body, slot, scale) = match piece {
+            SkyPiece::Dome => {
+                transform.translation = eye;
+                continue;
+            }
+            SkyPiece::Sun => (look.sun, 0, 1.0),
+            SkyPiece::SunGlow => (look.sun, 1, 4.0),
+            SkyPiece::Moon => (look.moon, 2, 1.0),
+            SkyPiece::MoonGlow => (look.moon, 3, 3.5),
             SkyPiece::Stars => {
                 transform.translation = eye;
                 if (state.brightness - look.stars.1).abs() > 0.01 {
                     state.brightness = look.stars.1;
                     if let Some(mut m) = materials.get_mut(&handle.0) {
-                        m.base_color = Color::WHITE.with_alpha(look.stars.1 * 0.9);
+                        m.base_color = Color::WHITE.with_alpha(look.stars.1 * 0.95);
                     }
                 }
                 visibility.set_if_neq(if look.stars.1 > 0.01 {
@@ -477,9 +734,12 @@ fn sync_sky(
         have[slot] = true;
         match body {
             Some((dir, degrees)) => {
-                let width = 2.0 * SKY_DISTANCE * (degrees.to_radians() / 2.0).tan() * 0.4;
+                let width = 2.0 * SKY_DISTANCE * (degrees.to_radians() / 2.0).tan() * 0.4 * scale;
+                let centre = eye + dir * SKY_DISTANCE * if scale > 1.0 { 1.05 } else { 1.0 };
+                // Face the camera (the sun is a ball, so it needn't).
+                let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
                 *transform =
-                    Transform::from_translation(eye + dir * SKY_DISTANCE).with_scale(Vec3::splat(width));
+                    Transform::from_translation(centre).looking_to(-dir, up).with_scale(Vec3::splat(width));
                 visibility.set_if_neq(Visibility::Inherited);
             }
             None => {
@@ -487,20 +747,36 @@ fn sync_sky(
             }
         }
     }
-    for (slot, piece, colour) in
-        [(0, SkyPiece::Sun, Color::srgb(1.0, 0.95, 0.75)), (1, SkyPiece::Moon, Color::srgb(0.85, 0.88, 0.95))]
-    {
-        if !have[slot] {
-            commands.spawn((
-                piece,
-                Mesh3d(part_meshes.ball.clone()),
-                MeshMaterial3d(materials.add(glow_material(colour, 1.0))),
-                Transform::from_translation(eye + Vec3::Y * SKY_DISTANCE),
-                Visibility::Hidden,
-                bevy::light::NotShadowCaster,
-                NoFrustumCulling,
-            ));
+    if have.iter().all(|h| *h) {
+        return;
+    }
+    let glow = images.add(glow_image(64));
+    for (slot, piece) in SkyPiece::BODIES.into_iter().enumerate() {
+        if have[slot] {
+            continue;
         }
+        let (mesh, material) = match piece {
+            SkyPiece::Sun => (part_meshes.ball.clone(), glow_material(Color::srgb(1.0, 0.95, 0.75), 1.0)),
+            SkyPiece::SunGlow => {
+                (part_meshes.quad.clone(), picture_material(Color::srgba(1.0, 0.85, 0.6, 0.45), glow.clone()))
+            }
+            SkyPiece::Moon => (
+                part_meshes.quad.clone(),
+                picture_material(Color::srgb(0.95, 0.96, 1.0), images.add(moon_image(128))),
+            ),
+            _ => {
+                (part_meshes.quad.clone(), picture_material(Color::srgba(0.7, 0.8, 1.0, 0.22), glow.clone()))
+            }
+        };
+        commands.spawn((
+            piece,
+            Mesh3d(mesh),
+            MeshMaterial3d(materials.add(material)),
+            Transform::from_translation(eye + Vec3::Y * SKY_DISTANCE),
+            Visibility::Hidden,
+            bevy::light::NotShadowCaster,
+            NoFrustumCulling,
+        ));
     }
 }
 

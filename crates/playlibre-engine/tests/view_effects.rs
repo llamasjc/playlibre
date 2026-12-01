@@ -83,8 +83,10 @@ fn selection_boxes_outline_parts_and_models_and_beams_join_attachments() {
 fn a_sky_shows_the_sun_by_day_and_stars_at_night() {
     use playlibre_engine::view_effects::{sky_look, star_directions};
     let mut tree = InstanceTree::new();
-    assert_eq!(sky_look(&tree), None, "no sky, nothing extra drawn");
     let lighting = tree.service(ClassKind::Lighting).unwrap();
+    tree.set(lighting, Property::ClockTime, PropertyValue::Number(0.0)).unwrap();
+    let default = sky_look(&tree).expect("with no Sky, the default sky is drawn");
+    assert!(default.moon.is_some() && default.stars == (3000, 1.0));
     let sky = add(&mut tree, ClassKind::Sky, lighting);
     tree.set(lighting, Property::ClockTime, PropertyValue::Number(12.0)).unwrap();
     let noon = sky_look(&tree).unwrap();
@@ -124,4 +126,55 @@ fn a_trail_remembers_where_it_was_and_forgets_it_in_time() {
         trail.record(i as f32 * 0.1, V::new(9.0, 0.0, 0.0), V::new(9.0, 1.0, 0.0), 0.5);
     }
     assert_eq!(trail.strip(1.9, 0.5).len(), 1);
+}
+
+#[test]
+fn night_is_dark_blue_and_moonlit_not_grey() {
+    use playlibre_engine::view::{night_ambient, sky_at};
+    let noon = sky_at(12.0, 2.0);
+    let midnight = sky_at(0.0, 2.0);
+    assert_eq!(noon.daylight, 1.0);
+    assert_eq!(midnight.daylight, 0.0);
+    // The moon lights from above at midnight, not skimming the horizon,
+    // and far more dimly than the sun.
+    assert!(midnight.light_dir.y > 0.9, "{:?}", midnight.light_dir);
+    assert!(midnight.illuminance > 0.0 && midnight.illuminance < noon.illuminance / 10.0);
+    let sky = midnight.zenith.to_srgba();
+    assert!(sky.blue > sky.red * 2.0 && sky.blue < 0.3, "a deep navy sky: {sky:?}");
+    let horizon = midnight.horizon.to_srgba();
+    assert!(horizon.blue > sky.blue, "the horizon is lighter than straight up");
+    // The light never jumps: it fades out before swapping sun for moon.
+    let mut last = sky_at(17.0, 2.0).illuminance;
+    for i in 1..=200 {
+        let now = sky_at(17.0 + i as f32 * 0.01, 2.0).illuminance;
+        assert!((now - last).abs() < 300.0, "jump at {}: {last} -> {now}", 17.0 + i as f32 * 0.01);
+        last = now;
+    }
+    // OutdoorAmbient dims at night; Ambient doesn't.
+    let grey = Color3::new(0.5, 0.5, 0.5);
+    let dark = Color3::new(0.1, 0.1, 0.1);
+    assert_eq!(night_ambient(dark, Some(grey), 1.0), grey);
+    assert!(night_ambient(dark, Some(grey), 0.0).r < 0.4);
+    assert_eq!(night_ambient(grey, Some(dark), 0.0), grey);
+}
+
+#[test]
+fn shadows_keep_their_colour() {
+    // Contrast in the shadows turned everything darker than a quarter grey black.
+    assert_eq!(base_grading().shadows.contrast, 1.0);
+    assert!(base_grading().midtones.contrast > 1.0);
+}
+
+#[test]
+fn the_moon_is_round_and_stars_differ() {
+    use playlibre_engine::view_effects::{moon_image, star_colour};
+    let moon = moon_image(64);
+    let data = moon.data.as_ref().unwrap();
+    let alpha = |x: usize, y: usize| data[(y * 64 + x) * 4 + 3];
+    assert_eq!(alpha(0, 0), 0, "corners are clear");
+    assert_eq!(alpha(32, 32), 255, "the middle is solid");
+    let up = bevy::math::Vec3::Y;
+    let shines: Vec<f32> = (0..100).map(|i| star_colour(i, up)[3]).collect();
+    assert!(shines.iter().any(|s| *s < 0.3) && shines.iter().any(|s| *s > 0.7));
+    assert!(star_colour(1, bevy::math::Vec3::new(1.0, -0.05, 0.0))[3] == 0.0, "stars fade at the horizon");
 }
