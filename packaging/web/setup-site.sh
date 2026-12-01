@@ -97,6 +97,11 @@ cp -r "$site"/. "$new"/
 sed -i -e "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playlibre-hub\" content=\"$HUB\">#" \
     -e "s#<meta name=\"playlibre-repo\" content=\"[^\"]*\">#<meta name=\"playlibre-repo\" content=\"$REPO\">#" \
     "$new/index.html"
+# The play-in-browser page reads the Hub the same way.
+if [ -f "$new/play/index.html" ]; then
+    sed -i "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playlibre-hub\" content=\"$HUB\">#" "$new/play/index.html"
+fi
+[ -f "$new/player/playlibre_web_bg.wasm" ] || echo "   (no browser player in this copy: Play in browser says it isn't set up yet)"
 sed -i "s#https://playlibre.net#https://$DOMAIN#g" "$new/index.html" "$new/robots.txt" "$new/sitemap.xml"
 chmod -R a+rX "$new"
 # Swap the files in, keeping the downloads; files gone from the site go.
@@ -121,14 +126,17 @@ if ! grep -q 'import /etc/caddy/sites/\*' /etc/caddy/Caddyfile 2>/dev/null; then
 fi
 github=""
 [ -n "$REPO" ] && github=" https://api.github.com"
+# Players in a browser reach game servers over a WebSocket on the Hub.
+hub_socket="wss://${HUB#https://}"
 cat > /etc/caddy/sites/site.caddy.new <<CADDY
 $DOMAIN {
     encode zstd gzip
     root * /var/www/playlibre
     header {
         # Only this site's own files run, and they only talk to the Hub (and GitHub, for downloads).
+        # The browser player is WebAssembly, hence 'wasm-unsafe-eval'.
         # Avatar pictures are drawn by the Hub, so pictures may come from it too.
-        Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: $HUB; font-src 'self'; connect-src 'self' $HUB$github; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: $HUB; font-src 'self'; connect-src 'self' $HUB $hub_socket$github; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
         X-Content-Type-Options nosniff
         Referrer-Policy strict-origin-when-cross-origin
         Strict-Transport-Security "max-age=31536000"

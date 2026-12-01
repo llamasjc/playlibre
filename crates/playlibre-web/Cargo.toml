@@ -1,0 +1,30 @@
+[package]
+name = "playlibre-web"
+description = "PlayLibre in a web browser: joins a game on the Hub's servers without installing the app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+playlibre-instance.workspace = true
+playlibre-engine.workspace = true
+playlibre-script.workspace = true
+bevy = { workspace = true, features = ["webgl2"] }
+bevy_egui = { version = "0.43", default-features = false, features = ["render", "default_fonts"] }
+egui-phosphor = { version = "0.14", default-features = false, features = ["bold"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Performance", "Window", "Location", "WebSocket", "BinaryType", "MessageEvent", "Response", "console"] }
+sha2 = "0.10"
+data-encoding = "2"
+
+[lints]
+workspace = true

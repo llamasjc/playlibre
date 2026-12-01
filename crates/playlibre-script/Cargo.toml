@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+web-time.workspace = true
 playlibre-instance.workspace = true
 mlua.workspace = true
 thiserror.workspace = true
@@ -27,7 +28,11 @@ full_moon = { version = "3.0", features = ["luau"] }
 # Luau's JIT only makes code for 64-bit processors. On 32-bit ARM it would do
 # nothing, and its code needs `__clear_cache`, which 32-bit Android doesn't
 # have, so the app can't even load there.
-[target.'cfg(not(target_arch = "arm"))'.dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[target.'cfg(not(any(target_arch = "arm", target_arch = "wasm32")))'.dependencies]
 mlua = { workspace = true, features = ["luau-jit"] }
 
 [lints]

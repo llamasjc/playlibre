@@ -28,7 +28,8 @@ use bevy::platform::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
@@ -185,6 +186,56 @@ const FRAME_PLAIN: usize = NOISE_MAX - 16;
 /// How long the key exchange may take before giving up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A byte stream that never blocks, other than a TCP socket: reads and
+/// writes that can't go ahead yet fail with [`ErrorKind::WouldBlock`], as a
+/// non-blocking socket's do, and a read of 0 bytes means it closed. A web
+/// browser's WebSocket is one (see the `playlibre-web` crate); joining over
+/// one is [`PlaySession::join_over`].
+pub trait Pipe: Read + Write {}
+
+impl<T: Read + Write> Pipe for T {}
+
+/// What a [`Conn`] carries its bytes over.
+enum Wire {
+    Tcp(TcpStream),
+    Pipe(Box<dyn Pipe>),
+}
+
+impl Wire {
+    /// Whether the other end is on this computer (as an internet tunnel is).
+    fn is_local(&self) -> bool {
+        match self {
+            Wire::Tcp(stream) => stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()),
+            Wire::Pipe(_) => false,
+        }
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Tcp(stream) => stream.read(buf),
+            Wire::Pipe(pipe) => pipe.read(buf),
+        }
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Tcp(stream) => stream.write(buf),
+            Wire::Pipe(pipe) => pipe.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Wire::Tcp(stream) => stream.flush(),
+            Wire::Pipe(pipe) => pipe.flush(),
+        }
+    }
+}
+
 enum Noise {
     /// Exchanging keys; whatever is sent meanwhile waits.
     Handshake(Box<snow::HandshakeState>),
@@ -197,7 +248,7 @@ enum Noise {
 /// two-byte length and a Noise message, the first two of them the key
 /// exchange.
 pub(crate) struct Conn {
-    stream: TcpStream,
+    stream: Wire,
     side: Side,
     noise: Noise,
     since: Instant,
@@ -254,6 +305,8 @@ fn safety_code(handshake_hash: &[u8]) -> String {
 /// Messages longer than this are read on the [`Parser`]'s thread: reading
 /// them was most of a joining computer's frame.
 const PARSE_OFF_THREAD: usize = 16 * 1024;
+/// Whether there are other threads to read them on: a web page has one.
+const PARSE_THREAD: bool = !cfg!(target_arch = "wasm32");
 /// How many messages may wait there at once (the rest wait their turn).
 const PARSE_AHEAD: usize = 8;
 
@@ -315,6 +368,15 @@ impl Conn {
     pub(crate) fn with_limit(stream: TcpStream, side: Side, max_message: usize) -> std::io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        Self::on(Wire::Tcp(stream), side, max_message)
+    }
+
+    /// A connection over a [`Pipe`] that isn't a TCP socket.
+    pub(crate) fn over(pipe: Box<dyn Pipe>, side: Side) -> std::io::Result<Self> {
+        Self::on(Wire::Pipe(pipe), side, MAX_BACKLOG)
+    }
+
+    fn on(stream: Wire, side: Side, max_message: usize) -> std::io::Result<Self> {
         let params = NOISE.parse().expect("a valid Noise pattern");
         let builder = snow::Builder::new(params);
         let handshake = match side {
@@ -383,7 +445,7 @@ impl Conn {
 
     /// Whether the other end is on this computer (as an internet tunnel is).
     fn is_local(&self) -> bool {
-        self.stream.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+        self.stream.is_local()
     }
 
     /// Queues `message` to go out. A long one goes compressed, as
@@ -670,7 +732,9 @@ impl Conn {
             }
             // Long lines, and every line while some wait there (so they
             // stay in order), go to the parser's thread.
-            if line.len() > PARSE_OFF_THREAD || self.parser.as_ref().is_some_and(|p| p.pending > 0) {
+            if PARSE_THREAD
+                && (line.len() > PARSE_OFF_THREAD || self.parser.as_ref().is_some_and(|p| p.pending > 0))
+            {
                 let typed = self.typed;
                 let parser = self.parser.get_or_insert_with(|| Parser::start(limit, typed));
                 if parser.jobs.send(Job::Parse(line.to_vec())).is_ok() {
@@ -2721,7 +2785,30 @@ impl PlaySession {
             .and_then(|u| u.connect(target).map(|()| u))
             .and_then(|u| u.set_nonblocking(true).map(|()| u))
             .ok();
-        let mut conn = Conn::new(stream, Side::Joining).map_err(|e| e.to_string())?;
+        let conn = Conn::new(stream, Side::Joining).map_err(|e| e.to_string())?;
+        Self::join_on(tree, conn, udp, address, name, began, reached)
+    }
+
+    /// [`join`](Self::join)s a game over `pipe`, a connection already made
+    /// some other way than TCP, such as a web browser's WebSocket to the
+    /// Hub. `label` names the game in the log; [`reconnect`](Self::reconnect)
+    /// doesn't work for these (make a new pipe and join again). There is no
+    /// datagram lane: moves go over the pipe.
+    pub fn join_over(tree: SharedTree, pipe: Box<dyn Pipe>, label: &str, name: &str) -> Result<Self, String> {
+        let began = Instant::now();
+        let conn = Conn::over(pipe, Side::Joining).map_err(|e| e.to_string())?;
+        Self::join_on(tree, conn, None, label.to_owned(), name, began, 0.0)
+    }
+
+    fn join_on(
+        tree: SharedTree,
+        mut conn: Conn,
+        udp: Option<UdpSocket>,
+        address: String,
+        name: &str,
+        began: Instant,
+        reached: f64,
+    ) -> Result<Self, String> {
         conn.typed = true;
         let join = crate::session::take_next_join_data();
         let mut hello = json!({ "t": "hello", "name": name, "version": PROTOCOL, "ka": true });
@@ -3738,7 +3825,7 @@ impl PlaySession {
         } else {
             APPLY_BUDGET
         };
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         while began.elapsed() < budget
             && let Some(incoming) = joined.inbox.pop_front()
         {

@@ -797,7 +797,7 @@ mod tests {
         for size in
             [Vec3::new(f32::INFINITY, 1.0, 1.0), Vec3::new(1e9, 1e9, 1e9), Vec3::new(f32::NAN, 4.0, 4.0)]
         {
-            let began = std::time::Instant::now();
+            let began = web_time::Instant::now();
             v.fill_block(Vec3::new(0.0, 0.0, 0.0), AXES, size, Some(Material::Grass));
             v.fill_wedge(Vec3::new(0.0, 0.0, 0.0), AXES, size, Some(Material::Grass));
             assert!(began.elapsed().as_secs() < 2, "{size:?}");
@@ -812,7 +812,7 @@ mod tests {
     fn a_ray_past_the_terrain_stops_at_once() {
         let mut v = Voxels::new();
         v.set(0, 0, 0, Some(Material::Grass));
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         assert!(v.raycast(Vec3::new(0.5, 5.0, 0.5), Vec3::new(1.0, 0.0, 0.0), f32::INFINITY).is_none());
         assert!(v.raycast(Vec3::new(0.5, 5.0, 0.5), Vec3::new(0.0, 1.0, 0.0), 1e30).is_none());
         assert!(v.raycast(Vec3::new(f32::NAN, 5.0, 0.5), Vec3::new(0.0, -1.0, 0.0), 10.0).is_none());

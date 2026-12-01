@@ -9,7 +9,7 @@
 //! [`crate::ScriptRuntime::deliver_bus_messages`].
 
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use playlibre_bus::{Answer, GameBus, Message, Op};

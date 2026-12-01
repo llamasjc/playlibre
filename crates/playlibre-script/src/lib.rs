@@ -309,7 +309,7 @@ impl ScriptRuntime {
                 "_G",
             ]),
         );
-        #[cfg(not(target_arch = "arm"))]
+        #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
         lua.enable_jit(!cfg!(target_os = "ios"));
         bindings::install(&lua, tree.clone())?;
         // Freeze the standard library and our globals; each script gets its

@@ -31,10 +31,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     // The layer is most of the runtime's Luau and most of it runs rarely:
     // turning all of it into machine code took about two thirds of the time
     // a game took to start. It runs interpreted; game scripts still get the JIT.
-    #[cfg(not(target_arch = "arm"))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(false);
     let layer = lua.load(include_str!("lenient.luau")).set_name("=playlibre.lenient").into_function();
-    #[cfg(not(target_arch = "arm"))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
     layer.get::<Function>("add_enums")?.call::<()>((enum_lib.clone(), crate::reflection::enums(lua)?))?;

@@ -31,6 +31,10 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+/// What a game server signs for its web door's password; the same bytes as
+/// `playlibre_net::WEB_DOOR_MESSAGE`.
+const WEB_DOOR_MESSAGE: &[u8] = b"playlibre web door";
+
 /// How a Hub runs game servers of its own.
 #[derive(Debug, Clone)]
 pub struct FleetOptions {
@@ -435,6 +439,9 @@ impl Fleet {
                 .arg(&key_file)
                 .args(["--port", "0"])
                 .args(["--udp-port", &port.to_string()])
+                // Players in web browsers: the TCP port with the same
+                // number, on this computer only (see `crate::web_play`).
+                .args(["--web-port", &port.to_string()])
                 .args(["--max-players", &o.players_per_server.to_string()])
                 .args(["--stop-when-empty", &o.stop_when_empty.as_secs().to_string()])
                 .arg("--official")
@@ -464,6 +471,23 @@ impl Fleet {
                 Err(PlayError::Failed)
             }
         }
+    }
+
+    /// Where one of the Hub's servers takes players in web browsers: its
+    /// web door's port on this computer, and the password, which is the
+    /// server's signature of `playlibre_net::WEB_DOOR_MESSAGE` (the Hub
+    /// made the server's key, so it can work it out).
+    pub(crate) fn web_door(&self, db: &Connection, server_id: &str) -> Option<(u16, String)> {
+        let port: i64 = db
+            .query_row("SELECT udp_port FROM fleet WHERE server_id = ?1", params![server_id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        if !server_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let key = std::fs::read(self.options.dir.join(format!("{server_id}.key"))).ok()?;
+        let key: [u8; 32] = key.as_slice().try_into().ok()?;
+        Some((u16::try_from(port).ok()?, crate::sign(&key, WEB_DOOR_MESSAGE)))
     }
 
     /// Notices servers that stopped, stops ones that never came up, and

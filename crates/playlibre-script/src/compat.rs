@@ -126,8 +126,8 @@ fn brick_lib(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
     let random = lua.create_function(|_, ()| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos() as usize);
         Ok(LuaBrickColor(nanos / 7 % BRICK_COLORS.len()))
     })?;
@@ -416,7 +416,7 @@ fn format_date(date: LuaDateTime, format: &str) -> String {
 }
 
 fn now_millis() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 fn date_lib(lua: &Lua) -> mlua::Result<Table> {

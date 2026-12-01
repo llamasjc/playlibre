@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+web-time.workspace = true
 rbx_mesh.workspace = true
 playlibre-instance.workspace = true
 playlibre-avatar.workspace = true

@@ -1,0 +1,160 @@
+// Playing a game in the browser, without the app: asks the Hub for a server
+// with POST /play, as the app does, then starts the player (the app's engine
+// built for WebAssembly, in /player/) on a WebSocket the Hub passes on to
+// that server. Signed in on this site, the player plays as themselves;
+// otherwise as a guest who can't chat.
+
+import * as crypto from '/vendor/crypto.js';
+
+const HUB = (() => {
+  const official = document.querySelector('meta[name="playlibre-hub"]')?.content || 'https://hub.playlibre.net';
+  try {
+    return (localStorage.getItem('playlibre.hub') || official).replace(/\/+$/, '');
+  } catch {
+    return official;
+  }
+})();
+
+const $ = (id) => document.getElementById(id);
+const utf8 = (text) => new TextEncoder().encode(text);
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const unhex = (text) => Uint8Array.from(text.match(/../g) || [], (h) => parseInt(h, 16));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function savedSession() {
+  for (const store of [sessionStorage, localStorage]) {
+    try {
+      const saved = JSON.parse(store.getItem('playlibre.session') || 'null');
+      if (saved?.playerId && saved?.secret) return saved;
+    } catch {
+      /* storage blocked: a guest */
+    }
+  }
+  return null;
+}
+
+function say(text, error) {
+  $('note').textContent = text;
+  $('note').className = error ? 'error' : 'soft';
+}
+
+async function hub(path, options = {}) {
+  const response = await fetch(HUB + path, {
+    method: options.body ? 'POST' : 'GET',
+    headers: options.body ? { 'Content-Type': 'application/json' } : {},
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    cache: 'no-store',
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(text.trim() || `The Hub said ${response.status}`);
+  return text ? JSON.parse(text) : null;
+}
+
+/** Seconds on the Hub's clock, which signatures are checked against. */
+async function hubSeconds() {
+  try {
+    return Math.floor(Number(await hub('/time')) / 1000) || Math.floor(Date.now() / 1000);
+  } catch {
+    return Math.floor(Date.now() / 1000);
+  }
+}
+
+function browserCanPlay() {
+  const canvas = document.createElement('canvas');
+  return typeof WebAssembly === 'object' && !!canvas.getContext('webgl2') && 'WebSocket' in window;
+}
+
+async function findServer(gameId, me) {
+  const ticket = hex(window.crypto.getRandomValues(new Uint8Array(16)));
+  const body = { game_id: gameId, ticket };
+  if (me) {
+    body.player_id = me.playerId;
+    body.signature = hex(crypto.sign(unhex(me.secret), utf8(`libroxel play\n${me.playerId}\n${ticket}`)));
+  }
+  for (let tries = 0; tries < 60; tries++) {
+    const answer = await hub('/play', { body });
+    if (answer?.server_id && !answer.wait) return answer.server_id;
+    say('Starting a server for this game…');
+    await sleep(1500);
+  }
+  throw new Error('The server took too long to start. Try again in a minute.');
+}
+
+async function socketUrl(serverId, me) {
+  const url = new URL(`${HUB.replace(/^http/, 'ws')}/play/web/${encodeURIComponent(serverId)}`);
+  if (me) {
+    const time = await hubSeconds();
+    const text = `playlibre web play\n${me.playerId}\n${serverId}\n${time}`;
+    url.searchParams.set('player', me.playerId);
+    url.searchParams.set('time', String(time));
+    url.searchParams.set('signature', hex(crypto.sign(unhex(me.secret), utf8(text))));
+  }
+  return url.toString();
+}
+
+async function mayChat(me) {
+  if (!me) return false;
+  try {
+    const rule = await hub(`/accounts/${encodeURIComponent(me.playerId)}/chat`);
+    // Strict chat needs the app's filter; it stays in the app for now.
+    return rule?.chat === 'standard' && !(rule.muted_secs > 0);
+  } catch {
+    return false;
+  }
+}
+
+async function main() {
+  const gameId = new URLSearchParams(location.search).get('game') || '';
+  if (!gameId) {
+    say('No game was chosen. Pick one on PlayLibre and press Play in browser.', true);
+    return;
+  }
+  if (!browserCanPlay()) {
+    say('This browser can’t run PlayLibre games (it needs WebGL 2 and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.', true);
+    return;
+  }
+  const me = savedSession();
+  let title = gameId.startsWith('starter:') ? gameId.slice(8) : 'this game';
+  if (!gameId.startsWith('starter:')) {
+    try {
+      const info = await hub(`/games/${encodeURIComponent(gameId)}`);
+      if (info?.title) title = info.title;
+      if (info?.number) $('back').href = `/games/${info.number}`;
+    } catch {
+      /* the server list says if it's gone */
+    }
+  }
+  $('title').textContent = title;
+  document.title = `${title} · Play in browser · PlayLibre`;
+  if (me) {
+    say(`Playing as ${me.name || 'you'}.`);
+  } else {
+    say('Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
+    $('name-row').hidden = false;
+    $('name').value = `Guest${Math.floor(1000 + Math.random() * 9000)}`;
+  }
+  $('go').disabled = false;
+  $('go').addEventListener('click', async () => {
+    $('go').disabled = true;
+    try {
+      say('Finding a server…');
+      const serverId = await findServer(gameId, me);
+      say('Loading the game…');
+      const [player, url, chat] = await Promise.all([import('/player/playlibre_web.js'), socketUrl(serverId, me), mayChat(me)]);
+      await player.default();
+      const name = me ? me.name || 'Player' : ($('name').value.trim() || 'Guest').slice(0, 20);
+      $('start').hidden = true;
+      $('game').focus();
+      player.play(HUB, url, name, title, chat);
+    } catch (e) {
+      $('start').hidden = false;
+      $('go').disabled = false;
+      const why = String(e?.message || e);
+      say(why.includes('/player/') || why.includes('Failed to fetch dynamically')
+        ? 'Playing in the browser isn’t set up on this site yet. Download the app to play.'
+        : why, true);
+    }
+  });
+}
+
+main();

@@ -241,8 +241,8 @@ pub(crate) struct KeyInfo {
 pub(crate) type KeyInfos = std::collections::HashMap<(String, String), KeyInfo>;
 
 fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
 }
@@ -252,10 +252,8 @@ fn next_version() -> String {
     thread_local! {
         static LAST: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     }
-    let micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros())
-        .unwrap_or(0);
+    let micros =
+        web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
     let n = LAST.with(|last| {
         let n = micros.max(last.get() + 1);
         last.set(n);

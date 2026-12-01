@@ -691,7 +691,7 @@ mod speed {
         let chunks: Vec<_> = v.chunks().collect();
         let mut best = f64::MAX;
         for _ in 0..3 {
-            let began = std::time::Instant::now();
+            let began = web_time::Instant::now();
             let mut quads = 0;
             for c in &chunks {
                 quads += smooth_faces(&v, *c).values().map(|f| f.indices.len() / 6).sum::<usize>();
@@ -703,7 +703,7 @@ mod speed {
         println!("one by one: {best:.1} ms");
         let mut best = f64::MAX;
         for _ in 0..3 {
-            let began = std::time::Instant::now();
+            let began = web_time::Instant::now();
             let drawn = draw_chunks(&v, &chunks);
             best = best.min(began.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(drawn.len(), chunks.len());

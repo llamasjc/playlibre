@@ -26,6 +26,8 @@ playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.29" }
 playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.29" }
 rbx_mesh = { version = "0.8.2", default-features = false, features = ["mesh", "mesh-v1", "union-graphics", "csgphs-v8-ruzstd"] }
 thiserror = "2"
+# The clock, in a browser too (the same as std::time everywhere else).
+web-time = "1"
 serde_json = "1"
 # The JIT (`luau-jit`) is switched on per target in playlibre-script.
 mlua = { version = "0.12", features = ["luau", "vendored"] }
@@ -70,6 +72,13 @@ strip = true
 # release so it builds the same code, but without link-time optimization and
 # in many pieces, so it is quick and small enough for any runner. The
 # nightly workflow builds the real release settings.
+# The browser player (crates/playlibre-web): `packaging/web/build-player.sh`.
+# Smaller downloads matter there, so no debug info.
+[profile.web]
+inherits = "release"
+strip = true
+codegen-units = 4
+
 [profile.ci]
 inherits = "release"
 lto = false

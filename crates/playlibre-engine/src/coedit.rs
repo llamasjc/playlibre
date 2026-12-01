@@ -29,7 +29,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use playlibre_instance::serde_json::{Map, Value as Json, json};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};

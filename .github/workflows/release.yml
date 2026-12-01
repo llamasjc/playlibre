@@ -564,10 +564,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  web-player:
+    # Play in browser on the website: the engine built for WebAssembly.
+    name: Build (browser player)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dist-web-player
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v4
+        with:
+          path: target/web-tools
+          key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
+      - name: Build
+        run: |
+          bash packaging/web/build-player.sh web-player
+          tar czf playlibre-web-player.tar.gz -C web-player .
+          mkdir player && mv playlibre-web-player.tar.gz player/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-web-player
+          path: player/*
+          if-no-files-found: error
+
   publish:
     name: Publish
     if: github.ref_type == 'tag'
-    needs: [build, mac, hub, android, ios]
+    needs: [build, mac, hub, android, ios, web-player]
     runs-on: ubuntu-latest
     permissions:
       contents: write

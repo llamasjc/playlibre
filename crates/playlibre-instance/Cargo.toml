@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+web-time.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 ryu = "1"
