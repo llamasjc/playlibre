@@ -835,6 +835,12 @@ impl ScriptRuntime {
         })
     }
 
+    /// Fires `player`'s event for their character `model` now wearing the
+    /// look they chose.
+    pub fn character_appearance_loaded(&self, player: InstanceId, model: InstanceId) -> Vec<ScriptError> {
+        bindings::appearance_loaded(&self.lua, player, model)
+    }
+
     /// Fires `humanoid`'s death event.
     pub fn humanoid_died(&self, humanoid: InstanceId) -> Vec<ScriptError> {
         self.each(|lua| bindings::fire_plain(lua, bindings::SignalKind::Died(humanoid)))

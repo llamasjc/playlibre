@@ -449,6 +449,9 @@ pub struct Physics {
     contacts: HashSet<(InstanceId, InstanceId)>,
     /// Parts moved by something else (a weld) that stand still in a step.
     carried: HashSet<InstanceId>,
+    /// Eyes and hats the engine puts on a posed body's head each step (see
+    /// [`set_on_heads`](Self::set_on_heads)): carried too, whatever the welds say.
+    on_heads: HashSet<InstanceId>,
     /// Each standing humanoid's hip height, measured when first seen (so
     /// swinging legs don't make it bob).
     hips: HashMap<InstanceId, f32>,
@@ -688,13 +691,28 @@ impl Physics {
         carried: impl IntoIterator<Item = InstanceId>,
         together: impl IntoIterator<Item = (InstanceId, InstanceId)>,
     ) {
-        let carried: HashSet<InstanceId> = carried.into_iter().collect();
+        let mut carried: HashSet<InstanceId> = carried.into_iter().collect();
+        carried.extend(self.on_heads.iter().copied());
         for id in &carried {
             self.velocities.remove(id);
             self.spins.remove(id);
         }
         self.carried = carried;
         self.ignored = together.into_iter().map(|(a, b)| ordered(a, b)).collect();
+    }
+
+    /// Sets the eyes and hats that sit on bodies' heads (a script's copy of
+    /// a character, unanchored and held up by its joints): they have no
+    /// joints of their own, so they are carried with the head instead of
+    /// falling, and keep no speed.
+    pub fn set_on_heads(&mut self, parts: impl IntoIterator<Item = InstanceId>) {
+        let parts: HashSet<InstanceId> = parts.into_iter().collect();
+        for id in &parts {
+            self.velocities.remove(id);
+            self.spins.remove(id);
+            self.carried.insert(*id);
+        }
+        self.on_heads = parts;
     }
 
     /// Says which parts are welded to which roots, and where on the root

@@ -19,6 +19,12 @@ pub const RESPAWN_DELAY: f32 = 5.0;
 /// place's scripts get to run first, and one that turns
 /// `CharacterAutoLoads` off in that time spawns the character itself.
 pub const FIRST_SPAWN_DELAY: f32 = 0.5;
+
+/// Seconds a character waits for the look its player chose before
+/// `CharacterAppearanceLoaded` fires anyway (with the usual look). A joined
+/// player's look comes over the network a moment after them, and an
+/// account's look once the Hub answers.
+pub const APPEARANCE_WAIT: f32 = 4.0;
 /// The name of the local player, unless [`set_local_player_name`] gave
 /// another (the app uses the player's account name).
 pub const LOCAL_PLAYER_NAME: &str = "Player1";
@@ -208,6 +214,9 @@ pub(crate) struct Avatar {
     pub(crate) teleports: u64,
     /// How they chose to look; without one they get the usual look.
     pub(crate) look: Option<crate::character::Look>,
+    /// While the character waits for that look: seconds before it stops
+    /// waiting (see [`APPEARANCE_WAIT`]).
+    pub(crate) appearance_wait: Option<f32>,
     /// For a player on another computer: how much further it may say its
     /// character went.
     pub(crate) travel: Option<crate::net::Allowance>,
@@ -238,6 +247,7 @@ impl Avatar {
             shield: None,
             teleports: 0,
             look: None,
+            appearance_wait: None,
             travel: None,
         }
     }
@@ -608,7 +618,31 @@ impl PlaySession {
         avatar.death_seen = false;
         avatar.respawn_in = None;
         avatar.first_spawn_in = None;
+        let dressed = avatar.look.is_some();
+        // Scripts asking `HasAppearanceLoaded` see whether the character
+        // wears its player's look yet: one that copies the character for
+        // the player's look waits for `CharacterAppearanceLoaded`.
+        let _ = tree.borrow_mut().set_extra(
+            player,
+            names::character::APPEARANCE_LOADED,
+            (!dressed).then_some(PropertyValue::Bool(false)),
+        );
+        avatar.appearance_wait = (!dressed).then_some(APPEARANCE_WAIT);
         let errors = self.runtime.character_added(player, character.model);
+        self.collect(errors);
+        if dressed {
+            self.appearance_loaded(index);
+        }
+    }
+
+    /// The character of avatar `index` wears its look (or stopped waiting
+    /// for it): tells the scripts.
+    fn appearance_loaded(&mut self, index: usize) {
+        let avatar = &mut self.avatars[index];
+        avatar.appearance_wait = None;
+        let (player, Some(character)) = (avatar.player, avatar.character) else { return };
+        let _ = self.runtime.tree().borrow_mut().set_extra(player, names::character::APPEARANCE_LOADED, None);
+        let errors = self.runtime.character_appearance_loaded(player, character.model);
         self.collect(errors);
     }
 
@@ -633,6 +667,9 @@ impl PlaySession {
         self.avatars[index].look = Some(look.clone());
         if let Some(character) = self.avatars[index].character {
             character.restyle(&mut self.runtime.tree().borrow_mut(), look);
+            if self.avatars[index].appearance_wait.is_some() {
+                self.appearance_loaded(index);
+            }
         }
     }
 
@@ -1973,7 +2010,8 @@ impl PlaySession {
                 self.avatars.iter().filter_map(|a| a.character.map(|c| c.model)).collect();
             let poses = self.npcs.before_physics(&mut tree, &mut self.physics, &player_models, dt);
             crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
-            crate::weld::pose_joints(&mut tree, dt);
+            let on_heads = crate::weld::pose_joints(&mut tree, dt);
+            self.physics.set_on_heads(on_heads);
             self.welds.before_physics(&tree, &mut self.physics);
             let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, dt);
             self.hinges.before_physics(&tree, &mut self.physics, dt, ties);
@@ -2159,6 +2197,12 @@ impl PlaySession {
                 if self.avatars[index].character.is_none() && self.auto_loads(&tree) {
                     self.spawn_character(index);
                 }
+            }
+        }
+        if let Some(left) = self.avatars[index].appearance_wait.as_mut() {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.appearance_loaded(index);
             }
         }
         let avatar = &mut self.avatars[index];

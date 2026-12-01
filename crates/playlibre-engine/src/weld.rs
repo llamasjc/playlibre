@@ -77,19 +77,22 @@ pub fn keep_in_place(tree: &mut InstanceTree, joint: InstanceId) {
 /// Turns each motor towards its DesiredAngle and puts the parts that welds
 /// and motors hold at the place their C0 and C1 give, working out from
 /// each assembly's root (which physics moves) so the root itself stays put.
-pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
-    pose_joints_of(tree, dt, &|_| true);
+/// Returns the eyes and hats it then put back on those bodies' heads.
+pub fn pose_joints(tree: &mut InstanceTree, dt: f32) -> Vec<InstanceId> {
+    pose_joints_of(tree, dt, &|_| true).1
 }
 
 /// [`pose_joints`] for the parts `ours` says this computer moves. Returns
 /// the parts of ours that joints hold to a part of someone else's: those
-/// go where the joint puts them, not where physics would.
+/// go where the joint puts them, not where physics would. Then, as
+/// [`pose_joints`] does, the eyes and hats put on heads.
 pub fn pose_joints_of(
     tree: &mut InstanceTree,
     dt: f32,
     ours: &dyn Fn(InstanceId) -> bool,
-) -> Vec<InstanceId> {
+) -> (Vec<InstanceId>, Vec<InstanceId>) {
     let mut held = Vec::new();
+    let mut on_heads = Vec::new();
     let ws = tree.workspace();
     let motors = tree.descendants_of_class(ws, ClassKind::Motor6D);
     for motor in motors.into_iter().filter(|m| ours(*m)) {
@@ -131,7 +134,7 @@ pub fn pose_joints_of(
         }
     }
     if links.is_empty() {
-        return held;
+        return (held, on_heads);
     }
     // Parts a `WeldConstraint` holds together, both ways: one a weld or
     // motor moves takes the others along, as they sit now (a pickaxe welded
@@ -221,9 +224,9 @@ pub fn pose_joints_of(
         }
     }
     for model in bodies.into_iter().filter(|m| ours(*m)) {
-        crate::character::stick_to_head(tree, model);
+        on_heads.extend(crate::character::stick_to_head(tree, model));
     }
-    held
+    (held, on_heads)
 }
 
 /// The groups of parts that enabled welds in the workspace join, each with

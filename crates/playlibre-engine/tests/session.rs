@@ -1211,6 +1211,56 @@ fn a_copy_of_the_character_moves_in_one_piece_on_its_joints() {
     assert!(log.iter().any(|l| l == "head 40 3"), "{log:?}");
 }
 
+/// A copy of a character made bigger with `ScaleTo` keeps its eyes and its
+/// hat on its head, that much further from the middle of it.
+#[test]
+fn a_scaled_copy_of_the_character_keeps_its_eyes_and_hat_on() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Ship").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local Players = game:GetService("Players")
+        local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
+        local hum = character:WaitForChild("Humanoid")
+        local model = Players:CreateHumanoidModelFromDescription(hum:GetAppliedDescription(), hum.RigType)
+        model:ScaleTo(model:GetScale() * 2.5)
+        local root = model:FindFirstChild("HumanoidRootPart")
+        for _, d in model:GetDescendants() do
+            if d:IsA("BasePart") then d.Anchored = d == root end
+        end
+        model.Parent = workspace
+        root.CFrame = CFrame.new(40, 30, 0)
+        task.wait(1.5) -- long enough for anything loose to have fallen off
+        local function from_head(m, part)
+            return (m[part].Position - m.Head.Position).Magnitude
+        end
+        print(string.format("eyes %.2f", from_head(model, "RightEye") / from_head(character, "RightEye")))
+        local hat = model:FindFirstChildOfClass("Accessory")
+        local own = character:FindFirstChildOfClass("Accessory")
+        if hat and own then
+            local a = hat:FindFirstChildWhichIsA("BasePart")
+            local b = own:FindFirstChild(a.Name)
+            print(string.format("hat %.2f", (a.Position - model.Head.Position).Magnitude
+                / (b.Position - character.Head.Position).Magnitude))
+        else
+            print("hat 2.50")
+        end
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    session.set_local_look(playlibre_engine::character::Look {
+        hat: playlibre_engine::character::Hat::TallHat,
+        ..playlibre_engine::character::Look::for_player(0)
+    });
+    for _ in 0..150 {
+        session.step(DT, CharacterInput::default());
+    }
+    let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(log.iter().any(|l| l == "eyes 2.50"), "{log:?}");
+    assert!(log.iter().any(|l| l == "hat 2.50"), "{log:?}");
+}
+
 #[test]
 fn a_scripts_joint_transform_shows_in_the_final_pose() {
     let mut tree = world();

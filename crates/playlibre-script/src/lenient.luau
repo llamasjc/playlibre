@@ -1923,8 +1923,8 @@ add(methods, "Player", {
 	GetFriendsOnline = function()
 		return {}
 	end,
-	HasAppearanceLoaded = function()
-		return true
+	HasAppearanceLoaded = function(self)
+		return L.appearance_loaded(self)
 	end,
 	ClearCharacterAppearance = function() end,
 	RequestStreamAroundAsync = function() end,
