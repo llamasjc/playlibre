@@ -253,15 +253,13 @@ pub struct InstanceTree {
     class_cache: std::cell::RefCell<ClassCache>,
     /// The same for the whole game.
     root_cache: std::cell::RefCell<ClassCache>,
+    /// The game's instances by class, kept up to date as they come and go.
+    classes: ClassIndex,
     /// Where the workspace's parts are, for raycasts.
     part_index: std::cell::RefCell<crate::geometry::PartIndex>,
     /// How many instances of each class (by number) exist, destroyed but not
     /// yet purged ones included: a class with none needs no looking for.
     kind_counts: Vec<u32>,
-    /// For each class (by number), the workspace structure count when one
-    /// of its instances last came into or left the workspace: a class
-    /// lookup made since then still holds.
-    class_stamps: Vec<u64>,
     /// For parents with many children that someone looked a child up in by
     /// name: the first child of each name. Dropped for a parent whenever its
     /// children or their names change, and rebuilt when next asked.
@@ -274,15 +272,118 @@ const CHILD_NAME_INDEX_MIN: usize = 32;
 #[derive(Debug, Clone, Default)]
 struct ClassCache {
     structure: Option<u64>,
+    /// Everything under the workspace, in tree order.
     all: Vec<InstanceId>,
-    /// For each class number, where in `all` its instances are (in order).
-    buckets: Vec<Vec<u32>>,
-    by_class: foldhash::HashMap<ClassKind, Vec<InstanceId>>,
     /// The class numbers each looked-up class takes in.
     fits: foldhash::HashMap<ClassKind, Vec<u16>>,
-    /// Workspace lookups with the class stamp they were made at (they hold
-    /// across walks while no instance of theirs came or went).
+    /// Lookups with the class stamp they were made at (they hold while no
+    /// instance of theirs came or went).
     kept: foldhash::HashMap<ClassKind, (u64, Vec<InstanceId>)>,
+}
+
+/// The game's instances by class, kept as they come and go, so a class
+/// lookup in the workspace or the whole game needs no walk. A game that adds
+/// and removes things every frame (items on belts) made each lookup walk
+/// tens of thousands of instances every frame before.
+#[derive(Debug, Clone, Default)]
+struct ClassIndex {
+    /// For each class number, its instances in the workspace and the order
+    /// they came in (one moved within comes in again, at the end).
+    world: Vec<foldhash::HashMap<InstanceId, u32>>,
+    /// The same for the rest of the game, outside the workspace.
+    rest: Vec<foldhash::HashMap<InstanceId, u32>>,
+    /// For each class number, the clock when one of its instances last came
+    /// into, left or moved in the workspace: a lookup since then still holds.
+    world_stamps: Vec<u64>,
+    /// The same for the whole game.
+    game_stamps: Vec<u64>,
+    clock: u64,
+    next: u32,
+}
+
+/// Where an instance is, for [`ClassIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    World,
+    Rest,
+    Nowhere,
+}
+
+impl ClassIndex {
+    fn slot(&mut self, number: usize) {
+        if self.world.len() <= number {
+            self.world.resize_with(number + 1, Default::default);
+            self.rest.resize_with(number + 1, Default::default);
+            self.world_stamps.resize(number + 1, 0);
+            self.game_stamps.resize(number + 1, 0);
+        }
+    }
+
+    /// `moved` (a subtree, in tree order, with class numbers) went from one place to another.
+    fn update(&mut self, moved: &[(InstanceId, usize)], from: Place, to: Place) {
+        self.clock += 1;
+        for &(id, number) in moved {
+            self.slot(number);
+            match from {
+                Place::World => drop(self.world[number].remove(&id)),
+                Place::Rest => drop(self.rest[number].remove(&id)),
+                Place::Nowhere => {}
+            }
+            if to != Place::Nowhere && self.next == u32::MAX {
+                self.renumber();
+            }
+            match to {
+                Place::World => drop(self.world[number].insert(id, self.next)),
+                Place::Rest => drop(self.rest[number].insert(id, self.next)),
+                Place::Nowhere => {}
+            }
+            self.next += 1;
+            if from == Place::World || to == Place::World {
+                self.world_stamps[number] = self.clock;
+            }
+            self.game_stamps[number] = self.clock;
+        }
+    }
+
+    /// Numbers the instances 0, 1, 2... again, in the same order, when the
+    /// numbers run out (after billions of comings and goings).
+    fn renumber(&mut self) {
+        let mut all: Vec<(u32, bool, usize, InstanceId)> = Vec::new();
+        for (world, maps) in [(true, &self.world), (false, &self.rest)] {
+            for (number, members) in maps.iter().enumerate() {
+                all.extend(members.iter().map(|(id, at)| (*at, world, number, *id)));
+            }
+        }
+        all.sort_unstable_by_key(|(at, ..)| *at);
+        self.next = 0;
+        for (_, world, number, id) in all {
+            let maps = if world { &mut self.world } else { &mut self.rest };
+            maps[number].insert(id, self.next);
+            self.next += 1;
+        }
+    }
+
+    /// The instances of the class numbers `fits` in the workspace (or the
+    /// whole game), in the order they came in.
+    fn gather(&self, fits: &[u16], game: bool) -> Vec<InstanceId> {
+        let maps: &[&Vec<foldhash::HashMap<InstanceId, u32>>] =
+            if game { &[&self.world, &self.rest] } else { &[&self.world] };
+        let mut found: Vec<(u32, InstanceId)> = Vec::new();
+        for map in maps {
+            for n in fits {
+                if let Some(members) = map.get(usize::from(*n)) {
+                    found.extend(members.iter().map(|(id, at)| (*at, *id)));
+                }
+            }
+        }
+        found.sort_unstable_by_key(|(at, _)| *at);
+        found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn stamp(&self, fits: &[u16], game: bool) -> u64 {
+        let stamps = if game { &self.game_stamps } else { &self.world_stamps };
+        fits.iter().filter_map(|n| stamps.get(usize::from(*n))).max().copied().unwrap_or(0)
+    }
 }
 
 impl Default for InstanceTree {
@@ -313,9 +414,9 @@ impl InstanceTree {
             destroys: 0,
             class_cache: Default::default(),
             root_cache: Default::default(),
+            classes: Default::default(),
             part_index: Default::default(),
             kind_counts: Vec::new(),
-            class_stamps: Vec::new(),
             child_names: Default::default(),
         };
         tree.root = tree.alloc(InstanceData::new(ClassKind::DataModel, "Game".into()));
@@ -340,6 +441,15 @@ impl InstanceTree {
             tree.services.push(id);
         }
         tree.workspace = tree.services[0];
+        // Until now the workspace stood in for the root: the services are
+        // in the game, not in the workspace.
+        tree.classes = ClassIndex::default();
+        let services: Vec<(InstanceId, usize)> = ClassKind::SERVICES
+            .iter()
+            .zip(&tree.services)
+            .map(|(class, id)| (*id, *class as usize))
+            .collect();
+        tree.classes.update(&services, Place::Nowhere, Place::Rest);
         // The starter player's two script folders come with it.
         let starter = tree.service(ClassKind::StarterPlayer).expect("the starter player is a service");
         for (class, name) in [
@@ -552,22 +662,30 @@ impl InstanceTree {
                 p == self.workspace || self.is_descendant_of(p, self.workspace).unwrap_or(false)
             })
         };
-        let world_changed = in_world(old_parent) || in_world(new_parent);
-        self.data_mut(id)?.parent = new_parent;
-        if world_changed {
-            self.structure += 1;
-            let stamp = self.structure;
-            let mut moved = self.descendants(id).unwrap_or_default();
-            moved.push(id);
-            for each in moved {
-                if let Ok(data) = self.data(each) {
-                    let number = data.class as usize;
-                    if self.class_stamps.len() <= number {
-                        self.class_stamps.resize(number + 1, 0);
-                    }
-                    self.class_stamps[number] = stamp;
-                }
+        let place = |p: Option<InstanceId>| {
+            if in_world(p) {
+                Place::World
+            } else if p
+                .is_some_and(|p| p == self.root || self.is_descendant_of(p, self.root).unwrap_or(false))
+            {
+                Place::Rest
+            } else {
+                Place::Nowhere
             }
+        };
+        let (from, to) = (place(old_parent), place(new_parent));
+        self.data_mut(id)?.parent = new_parent;
+        if from == Place::World || to == Place::World {
+            self.structure += 1;
+        }
+        if from != Place::Nowhere || to != Place::Nowhere {
+            let mut moved = vec![id];
+            moved.extend(self.descendants(id).unwrap_or_default());
+            let moved: Vec<(InstanceId, usize)> = moved
+                .into_iter()
+                .filter_map(|each| self.data(each).ok().map(|d| (each, d.class as usize)))
+                .collect();
+            self.classes.update(&moved, from, to);
         }
         self.structure_all += 1;
         self.changes.push(Change::Reparented { id, old_parent, new_parent });
@@ -1102,7 +1220,6 @@ impl InstanceTree {
         Ok(new_id)
     }
 
-    /// All live instances that are, or inherit from, `class` under `ancestor`.
     /// Everything under the workspace, in tree order (cached while nothing
     /// is reparented or destroyed).
     pub fn workspace_descendants(&self) -> Vec<InstanceId> {
@@ -1117,85 +1234,52 @@ impl InstanceTree {
 
     fn refresh_cache(&self, cache: &mut ClassCache, ancestor: InstanceId, structure: u64) {
         if cache.structure != Some(structure) {
-            // One walk notes both, reusing the lists' room.
             cache.all.clear();
-            for bucket in &mut cache.buckets {
-                bucket.clear();
-            }
             let mut stack: Vec<InstanceId> =
                 self.data(ancestor).map(|d| d.children.iter().rev().copied().collect()).unwrap_or_default();
             while let Some(next) = stack.pop() {
                 if let Ok(data) = self.data(next) {
-                    let number = data.class as usize;
-                    if cache.buckets.len() <= number {
-                        cache.buckets.resize_with(number + 1, Vec::new);
-                    }
-                    cache.buckets[number].push(cache.all.len() as u32);
                     cache.all.push(next);
                     stack.extend(data.children.iter().rev().copied());
                 }
             }
-            cache.by_class.clear();
             cache.structure = Some(structure);
         }
     }
 
+    /// All live instances that are, or inherit from, `class` under `ancestor`,
+    /// in tree order. Under the workspace or the whole game they come from an
+    /// index instead of a walk, in the order they came in, which is tree
+    /// order unless something was moved within.
     pub fn descendants_of_class(&self, ancestor: InstanceId, class: ClassKind) -> Vec<InstanceId> {
-        let cached = if ancestor == self.workspace {
-            Some((&self.class_cache, self.structure))
+        let indexed = if ancestor == self.workspace {
+            Some((&self.class_cache, false))
         } else if ancestor == self.root {
-            Some((&self.root_cache, self.structure_all))
+            Some((&self.root_cache, true))
         } else {
             None
         };
-        if let Some((cell, structure)) = cached {
-            // None of the class anywhere: nothing to walk the game for.
+        if let Some((cell, game)) = indexed {
+            let index = &self.classes;
+            // None of the class anywhere: nothing to look through.
             let exists = |c: &ClassKind| self.kind_counts.get(*c as usize).is_some_and(|n| *n > 0);
             if !ClassKind::ALL.iter().any(|c| exists(c) && c.is_a(class)) {
                 return Vec::new();
             }
             let mut cache = cell.borrow_mut();
-            let fits = cache
-                .fits
-                .entry(class)
-                .or_insert_with(|| {
-                    ClassKind::ALL.iter().filter(|c| c.is_a(class)).map(|c| *c as u16).collect()
-                })
-                .clone();
-            let workspace = ancestor == self.workspace;
-            let stamp = fits.iter().filter_map(|n| self.class_stamps.get(usize::from(*n))).max().copied();
-            let stamp = stamp.unwrap_or(0);
-            if workspace
-                && let Some((at, found)) = cache.kept.get(&class)
+            let ClassCache { fits, kept, .. } = &mut *cache;
+            let fits = fits.entry(class).or_insert_with(|| {
+                ClassKind::ALL.iter().filter(|c| c.is_a(class)).map(|c| *c as u16).collect()
+            });
+            let stamp = index.stamp(fits, game);
+            if let Some((at, found)) = kept.get(&class)
                 && *at == stamp
             {
                 return found.clone();
             }
-            self.refresh_cache(&mut cache, ancestor, structure);
-            let ClassCache { all, buckets, by_class, kept, .. } = &mut *cache;
-            let gather = || {
-                // The instances of each class that counts, kept in tree order.
-                let found: Vec<&Vec<u32>> = fits
-                    .iter()
-                    .filter_map(|n| buckets.get(usize::from(*n)))
-                    .filter(|b| !b.is_empty())
-                    .collect();
-                match found.len() {
-                    0 => Vec::new(),
-                    1 => found[0].iter().map(|at| all[*at as usize]).collect(),
-                    _ => {
-                        let mut at: Vec<u32> = found.iter().flat_map(|b| b.iter().copied()).collect();
-                        at.sort_unstable();
-                        at.into_iter().map(|at| all[at as usize]).collect()
-                    }
-                }
-            };
-            if workspace {
-                let found = gather();
-                kept.insert(class, (stamp, found.clone()));
-                return found;
-            }
-            return by_class.entry(class).or_insert_with(gather).clone();
+            let found = index.gather(fits, game);
+            kept.insert(class, (stamp, found.clone()));
+            return found;
         }
         self.descendants(ancestor)
             .unwrap_or_default()
@@ -1424,6 +1508,56 @@ mod tests {
         assert_eq!(count(&tree, ClassKind::WeldConstraint), 1);
         tree.destroy(weld).unwrap();
         assert_eq!(count(&tree, ClassKind::WeldConstraint), 0);
+    }
+
+    #[test]
+    fn class_lookups_follow_moves_between_the_workspace_and_storage() {
+        let mut tree = InstanceTree::new();
+        let (ws, root) = (tree.workspace(), tree.root());
+        let storage = tree.service(ClassKind::ReplicatedStorage).unwrap();
+        let model = tree.create(ClassKind::Model, "M").unwrap();
+        let a = tree.create(ClassKind::Part, "A").unwrap();
+        let b = tree.create(ClassKind::Part, "B").unwrap();
+        tree.set_parent(a, Some(model)).unwrap();
+        tree.set_parent(b, Some(model)).unwrap();
+        // Nowhere yet: in neither.
+        assert!(tree.descendants_of_class(root, ClassKind::Part).is_empty());
+        tree.set_parent(model, Some(storage)).unwrap();
+        assert!(tree.descendants_of_class(ws, ClassKind::Part).is_empty());
+        assert_eq!(tree.descendants_of_class(root, ClassKind::Part), vec![a, b]);
+        // (The workspace is a model too.)
+        assert_eq!(tree.descendants_of_class(root, ClassKind::Model), vec![ws, model]);
+        tree.set_parent(model, Some(ws)).unwrap();
+        assert_eq!(tree.descendants_of_class(ws, ClassKind::Part), vec![a, b]);
+        assert_eq!(tree.descendants_of_class(root, ClassKind::Part), vec![a, b]);
+        // Moved within the workspace: still there once.
+        let folder = tree.create(ClassKind::Folder, "F").unwrap();
+        tree.set_parent(folder, Some(ws)).unwrap();
+        tree.set_parent(a, Some(folder)).unwrap();
+        assert_eq!(tree.descendants_of_class(ws, ClassKind::Part), vec![b, a]);
+        tree.destroy(b).unwrap();
+        assert_eq!(tree.descendants_of_class(ws, ClassKind::Part), vec![a]);
+        assert_eq!(tree.descendants_of_class(root, ClassKind::Part), vec![a]);
+        tree.set_parent(folder, None).unwrap();
+        assert!(tree.descendants_of_class(ws, ClassKind::Part).is_empty());
+        assert!(tree.descendants_of_class(root, ClassKind::Part).is_empty());
+        // The services are in the game, not in the workspace.
+        assert_eq!(tree.descendants_of_class(root, ClassKind::Workspace), vec![ws]);
+        assert!(tree.descendants_of_class(ws, ClassKind::Workspace).is_empty());
+    }
+
+    #[test]
+    fn the_class_index_numbers_again_when_it_runs_out() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let parts: Vec<InstanceId> =
+            (0..3).map(|i| tree.create(ClassKind::Part, format!("P{i}")).unwrap()).collect();
+        tree.set_parent(parts[0], Some(ws)).unwrap();
+        tree.classes.next = u32::MAX - 1;
+        tree.set_parent(parts[1], Some(ws)).unwrap();
+        tree.set_parent(parts[2], Some(ws)).unwrap();
+        assert_eq!(tree.descendants_of_class(ws, ClassKind::Part), parts);
+        assert!(tree.classes.next < 100);
     }
 
     #[test]

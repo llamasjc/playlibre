@@ -36,7 +36,7 @@ pub(crate) struct WorldState {
     /// The text box the player is typing into.
     focused: Option<InstanceId>,
     /// The 3D view's size in pixels.
-    viewport: Vec2,
+    pub(crate) viewport: Vec2,
     /// Where each screen GUI object was last drawn: corner and size.
     gui_rects: HashMap<InstanceId, [f32; 4]>,
     /// The same, in the order they were drawn.

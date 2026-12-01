@@ -1641,10 +1641,10 @@ fn update_lighting(
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
-    cameras: Query<Entity, With<CameraRig>>,
+    mut cameras: Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
     mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
-    mut reflected: Local<Option<(Color, f32, Vec<Entity>)>>,
+    mut reflected: Local<Reflection>,
 ) {
     let (clock, brightness, tint, exposure, fog, haze) = {
         let tree = engine.tree.borrow();
@@ -1767,15 +1767,78 @@ fn update_lighting(
         ambient.brightness = ambient_brightness;
     }
     let shine = ambient_brightness * 1.5;
-    let rigs: Vec<Entity> = cameras.iter().collect();
-    let stale =
-        reflected.as_ref().is_none_or(|(c, i, e)| *c != sky || (*i - shine).abs() > 0.5 || *e != rigs);
-    if stale && !rigs.is_empty() {
-        let light = sky_reflection(&mut images, &look, shine);
-        for &rig in &rigs {
-            commands.entity(rig).insert(light.clone());
+    reflected.update(&mut images, &mut commands, &mut cameras, &look, shine);
+}
+
+/// The sky's shine on surfaces: an environment map remade when the sky's
+/// colours change. A new map's pictures reach the graphics card a frame
+/// after it is made, and a camera whose map isn't there yet draws with
+/// none, so swapping straight away made the whole world flash darker for
+/// a frame each time the day moved on (every few frames in a game with a
+/// fast day). The new map waits a few frames beside the old one instead.
+#[derive(Default)]
+pub(crate) struct Reflection {
+    /// The sky colours (straight up, at the horizon) and daylight of the
+    /// newest map (shown or waiting).
+    sky: Option<(Color, Color, f32)>,
+    /// A map made but not shown yet, and frames left until it is.
+    waiting: Option<(bevy::light::EnvironmentMapLight, u8)>,
+}
+
+impl Reflection {
+    /// Frames a new map waits before it is shown.
+    const SETTLE: u8 = 3;
+
+    /// Whether two skies look the same (colours within one step of 255).
+    fn alike(a: (Color, Color, f32), b: (Color, Color, f32)) -> bool {
+        let close = |a: Color, b: Color| {
+            let (a, b) = (a.to_srgba(), b.to_srgba());
+            [a.red - b.red, a.green - b.green, a.blue - b.blue].iter().all(|d| d.abs() < 1.0 / 255.0)
+        };
+        close(a.0, b.0) && close(a.1, b.1) && (a.2 - b.2).abs() < 1.0 / 255.0
+    }
+
+    fn update(
+        &mut self,
+        images: &mut Assets<Image>,
+        commands: &mut Commands,
+        cameras: &mut Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
+        look: &DayLight,
+        shine: f32,
+    ) {
+        let sky = (look.zenith, look.horizon, look.daylight);
+        if !self.sky.is_some_and(|old| Self::alike(old, sky)) {
+            self.sky = Some(sky);
+            self.waiting = Some((sky_reflection(images, look, shine), Self::SETTLE));
         }
-        *reflected = Some((sky, shine, rigs));
+        let Some((light, left)) = &mut self.waiting else {
+            // Only the strength changed: no new pictures needed.
+            for (_, map) in cameras.iter_mut() {
+                if let Some(mut map) = map
+                    && (map.intensity - shine).abs() > 0.5
+                {
+                    map.intensity = shine;
+                }
+            }
+            return;
+        };
+        light.intensity = shine;
+        *left = left.saturating_sub(1);
+        let due = *left == 0;
+        for (rig, map) in cameras.iter_mut() {
+            // A camera with no map yet takes the new one at once: there is
+            // nothing to keep showing meanwhile.
+            if due || map.is_none() {
+                commands.entity(rig).insert(light.clone());
+            } else if let Some(mut map) = map
+                && (map.intensity - shine).abs() > 0.5
+            {
+                map.intensity = shine;
+            }
+        }
+        if due {
+            self.waiting = None;
+        }
     }
 }
 
@@ -3523,6 +3586,60 @@ mod tests {
         assert_eq!(size("Big"), playlibre_avatar::HEAD_SIZE);
         assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
         assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
+    }
+
+    /// A new sky shine is only shown once its pictures have had a few frames
+    /// to reach the graphics card; until then the old one stays.
+    #[test]
+    fn the_sky_shine_waits_before_it_swaps() {
+        #[derive(Resource)]
+        struct Sky(Color, f32);
+        fn shine(
+            sky: Res<Sky>,
+            mut images: ResMut<Assets<Image>>,
+            mut commands: Commands,
+            mut cameras: Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
+            mut reflected: Local<Reflection>,
+        ) {
+            let look = DayLight { zenith: sky.0, horizon: sky.0, ..sky_at(12.0, 2.0) };
+            reflected.update(&mut images, &mut commands, &mut cameras, &look, sky.1);
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(Sky(Color::srgb(0.4, 0.6, 0.9), 100.0))
+            .add_systems(Update, shine);
+        let camera = app.world_mut().spawn(CameraRig::default()).id();
+        let map = |app: &App| {
+            app.world()
+                .get::<bevy::light::EnvironmentMapLight>(camera)
+                .map(|m| (m.specular_map.id(), m.intensity))
+        };
+        app.update();
+        let first = map(&app).expect("a camera with none takes one at once");
+        // Only the strength changes: the same pictures, stronger.
+        app.world_mut().resource_mut::<Sky>().1 = 150.0;
+        app.update();
+        assert_eq!(map(&app), Some((first.0, 150.0)));
+        // A sky too close to tell apart makes nothing new.
+        app.world_mut().resource_mut::<Sky>().0 = Color::srgb(0.4005, 0.6, 0.9);
+        app.update();
+        assert_eq!(map(&app).unwrap().0, first.0);
+        // A new colour: the old pictures stay for a few frames, then swap.
+        app.world_mut().resource_mut::<Sky>().0 = Color::srgb(0.5, 0.6, 0.9);
+        for _ in 1..Reflection::SETTLE {
+            app.update();
+            assert_eq!(map(&app).unwrap().0, first.0);
+        }
+        app.update();
+        let swapped = map(&app).unwrap();
+        assert_ne!(swapped.0, first.0);
+        assert_eq!(swapped.1, 150.0);
+        // And it stays put while the sky does.
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(map(&app).unwrap().0, swapped.0);
     }
 
     #[test]
