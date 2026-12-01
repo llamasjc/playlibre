@@ -1657,6 +1657,32 @@ add(props, "SpecialMesh", {
 	MeshType = "MeshType.Head", MeshId = "", TextureId = "", Offset = Vector3.zero, Scale = Vector3.one,
 	VertexColor = Vector3.one,
 })
+-- The engine draws a head mesh's part as a character's head, sized by the
+-- mesh's Scale: it is told both whenever either changes.
+local function mesh_look(self, s)
+	local kind, scale = s.values.MeshType, s.values.Scale
+	local name = typeof(kind) == "EnumItem" and kind.Name or "Head"
+	if typeof(scale) ~= "Vector3" then
+		scale = Vector3.one
+	end
+	L.set_mesh_look(self, name, scale.X, scale.Y, scale.Z)
+end
+add(setters, "SpecialMesh", {
+	MeshType = function(self, v, s)
+		if type(v) == "string" then
+			local ok, item = pcall(function()
+				return Enum.MeshType[v]
+			end)
+			v = ok and item or v
+		end
+		s.values.MeshType = v
+		mesh_look(self, s)
+	end,
+	Scale = function(self, v, s)
+		s.values.Scale = v
+		mesh_look(self, s)
+	end,
+})
 add(props, "Shirt", { ShirtTemplate = "", Color3 = Color3.new(1, 1, 1) })
 add(props, "Pants", { PantsTemplate = "", Color3 = Color3.new(1, 1, 1) })
 add(props, "CFrameValue", { Value = CFrame.new() })

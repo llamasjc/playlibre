@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use playlibre_instance::{
-    ClassKind, EnumValue, InstanceId, InstanceTree, Material, NormalId, PartShape, Property,
+    ClassKind, EnumValue, InstanceId, InstanceTree, Material, NormalId, PartShape, Property, PropertyValue,
 };
 use playlibre_script::{MouseLock, SharedTree};
 
@@ -107,6 +107,43 @@ pub fn part_transform(
     Transform::from_translation(to_bevy(pos))
         .with_rotation(crate::physics::orientation_quat(orientation))
         .with_scale(scale)
+}
+
+/// The `Scale` a classic head mesh is given in a standard body (the one a
+/// player's head is drawn at).
+const HEAD_MESH_SCALE: f32 = 1.25;
+
+/// The size `part` is drawn at. A part holding a head mesh (a `SpecialMesh`
+/// whose MeshType is Head: the head of a character a game builds itself,
+/// whose part is 2 by 1 by 1) is drawn as big as a player character's head,
+/// times the mesh's Scale over the standard one, whatever the part's size.
+pub(crate) fn drawn_size(
+    tree: &InstanceTree,
+    part: InstanceId,
+    size: playlibre_instance::Vec3,
+) -> playlibre_instance::Vec3 {
+    use playlibre_script::names::{MESH_SCALE, MESH_TYPE};
+    let Ok(children) = tree.children(part) else { return size };
+    for &child in children {
+        if tree.class(child) != Ok(ClassKind::SpecialMesh) {
+            continue;
+        }
+        if !matches!(tree.get_extra(child, MESH_TYPE), Ok(Some(PropertyValue::String(kind))) if kind == "Head")
+        {
+            continue;
+        }
+        let scale = match tree.get_extra(child, MESH_SCALE) {
+            Ok(Some(PropertyValue::Vec3(s))) => s,
+            _ => playlibre_instance::Vec3::new(HEAD_MESH_SCALE, HEAD_MESH_SCALE, HEAD_MESH_SCALE),
+        };
+        let head = playlibre_avatar::HEAD_SIZE;
+        return playlibre_instance::Vec3::new(
+            head.x * scale.x / HEAD_MESH_SCALE,
+            head.y * scale.y / HEAD_MESH_SCALE,
+            head.z * scale.z / HEAD_MESH_SCALE,
+        );
+    }
+    size
 }
 
 /// Reads a part's shape, defaulting to a block.
@@ -437,6 +474,14 @@ fn sync_parts(
                 && seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))
             {
                 work.push(*id);
+            } else if !spawned.contains_key(id)
+                && tree.class(*id) == Ok(ClassKind::SpecialMesh)
+                && let Ok(Some(part)) = tree.parent(*id)
+                && spawned.contains_key(&part)
+                && once.insert(part)
+            {
+                // A mesh that changes how its part is drawn (see `drawn_size`).
+                work.push(part);
             }
         }
     }
@@ -612,9 +657,14 @@ fn sync_parts(
         let mesh_texture =
             PartMeshTexture(tree.get_string(id, Property::MeshTexture).unwrap_or_default().trim().to_owned());
         // A model is stretched over the part's whole box.
-        let shape = if mesh_file.0.is_empty() { part_shape(&tree, id) } else { PartShape::Block };
+        let mut shape = if mesh_file.0.is_empty() { part_shape(&tree, id) } else { PartShape::Block };
+        let drawn = drawn_size(&tree, id, size);
+        if drawn != size {
+            // A head mesh: drawn as a character's head is.
+            shape = PartShape::Block;
+        }
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-        let transform = part_transform(pos, size, orientation, shape);
+        let transform = part_transform(pos, drawn, orientation, shape);
         let texture_repeat = (size.x.max(size.y).max(size.z) / 8.0).max(0.25);
         let reflectance = tree.get_number(id, Property::Reflectance).unwrap_or(0.0) as f32;
         let shadow = tree.get_bool(id, Property::CastShadow) != Some(false);
@@ -3180,6 +3230,7 @@ fn sync_decals(
                 _ => NormalId::Front,
             };
             let orientation = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
+            let size = drawn_size(&tree, part, size);
             let (transform, extent) = decal_transform(pos, size, orientation, face);
             let tiles = (tree.class(id) == Ok(ClassKind::Texture)).then(|| {
                 let per = |p| (tree.get_number(id, p).unwrap_or(2.0) as f32).max(0.01);
@@ -3334,6 +3385,46 @@ fn draw_blasts(
 mod tests {
     use super::*;
     use playlibre_instance::Vec3 as V;
+
+    /// A character a game builds itself has a 2 by 1 by 1 head with a head
+    /// mesh in it, scaled 1.25: it's drawn as big as a player's head, not
+    /// as a block twice as wide. A smaller one (a scaled model) is smaller.
+    #[test]
+    fn head_meshes_draw_like_player_heads() {
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run(
+            "npc",
+            r#"
+            local function head(name, scale)
+                local p = Instance.new("Part")
+                p.Name = name
+                p.Size = Vector3.new(2, 1, 1)
+                local m = Instance.new("SpecialMesh")
+                m.MeshType = Enum.MeshType.Head
+                m.Scale = Vector3.new(scale, scale, scale)
+                m.Parent = p
+                p.Parent = workspace
+            end
+            head("Big", 1.25)
+            head("Small", 1)
+            local ball = Instance.new("Part")
+            ball.Name = "Ball"
+            ball.Size = Vector3.new(2, 1, 1)
+            local m = Instance.new("SpecialMesh")
+            m.MeshType = Enum.MeshType.Sphere
+            m.Parent = ball
+            ball.Parent = workspace
+            "#,
+        )
+        .unwrap();
+        let tree = rt.tree().borrow();
+        let ws = tree.workspace();
+        let part = |n| tree.find_first_child(ws, n).unwrap().unwrap();
+        let size = |n| drawn_size(&tree, part(n), tree.get_vec3(part(n), Property::Size).unwrap());
+        assert_eq!(size("Big"), playlibre_avatar::HEAD_SIZE);
+        assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
+        assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
+    }
 
     #[test]
     fn the_camera_follows_its_subject() {

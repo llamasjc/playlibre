@@ -1085,6 +1085,23 @@ impl ScriptRuntime {
         bindings::host(&self.lua).steady.set(on);
     }
 
+    /// Notes the server's clock reading (seconds since 1970) carried by a
+    /// message that just came from it, so `workspace:GetServerTimeNow()` on
+    /// this client follows the server's clock rather than this computer's.
+    pub fn hear_server_clock(&self, server: f64) {
+        bindings::host(&self.lua).net.borrow_mut().hear_clock(server);
+    }
+
+    /// Forgets the server clock readings heard (joining another server).
+    pub fn forget_server_clock(&self) {
+        bindings::host(&self.lua).net.borrow_mut().forget_clock();
+    }
+
+    /// What `workspace:GetServerTimeNow()` reads now.
+    pub fn server_time_now(&self) -> f64 {
+        bindings::host(&self.lua).net.borrow().server_time()
+    }
+
     pub fn net_role(&self) -> NetRole {
         net::role(&self.lua)
     }

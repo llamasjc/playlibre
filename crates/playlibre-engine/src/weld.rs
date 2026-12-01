@@ -81,7 +81,15 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) {
     pose_joints_of(tree, dt, &|_| true);
 }
 
-pub fn pose_joints_of(tree: &mut InstanceTree, dt: f32, ours: &dyn Fn(InstanceId) -> bool) {
+/// [`pose_joints`] for the parts `ours` says this computer moves. Returns
+/// the parts of ours that joints hold to a part of someone else's: those
+/// go where the joint puts them, not where physics would.
+pub fn pose_joints_of(
+    tree: &mut InstanceTree,
+    dt: f32,
+    ours: &dyn Fn(InstanceId) -> bool,
+) -> Vec<InstanceId> {
+    let mut held = Vec::new();
     let ws = tree.workspace();
     let motors = tree.descendants_of_class(ws, ClassKind::Motor6D);
     for motor in motors.into_iter().filter(|m| ours(*m)) {
@@ -123,12 +131,35 @@ pub fn pose_joints_of(tree: &mut InstanceTree, dt: f32, ours: &dyn Fn(InstanceId
         }
     }
     if links.is_empty() {
-        return;
+        return held;
+    }
+    // Parts a `WeldConstraint` holds together, both ways: one a weld or
+    // motor moves takes the others along, as they sit now (a pickaxe welded
+    // into a hand by its handle brings its head with it).
+    let mut rigid: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+    for joint in tree.descendants_of_class(ws, ClassKind::WeldConstraint) {
+        if tree.get_bool(joint, Property::Enabled) != Some(true) {
+            continue;
+        }
+        let (Some(a), Some(b)) = (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
+        else {
+            continue;
+        };
+        if a != b {
+            rigid.entry(a).or_default().push(b);
+            rigid.entry(b).or_default().push(a);
+        }
     }
     for parts in assemblies(tree) {
         let root = root_of(tree, &parts);
-        if !ours(root) {
+        // Only our own parts are placed: a joined computer places what its
+        // scripts made (a tool welded into a player's hand), never what the
+        // host sends, but works out from the host's parts all the same.
+        if !parts.iter().any(|p| ours(*p)) {
             continue;
+        }
+        if !ours(root) {
+            held.extend(parts.iter().copied().filter(|p| ours(*p)));
         }
         let mut done: HashSet<InstanceId> = HashSet::from([root]);
         let mut queue = std::collections::VecDeque::from([root]);
@@ -160,17 +191,39 @@ pub fn pose_joints_of(tree: &mut InstanceTree, dt: f32, ours: &dyn Fn(InstanceId
                     here * c1 * turn.inverse() * c0.inverse()
                 };
                 let placed = (there.pos, there.rot.to_orientation());
-                if pose(tree, other) != Some(placed) {
+                let was = pose(tree, other);
+                if ours(other) && was != Some(placed) {
                     let _ = tree.set(other, Property::Position, PropertyValue::Vec3(placed.0));
                     let _ = tree.set(other, Property::Orientation, PropertyValue::Vec3(placed.1));
                 }
                 queue.push_back(other);
+                // What `other` is weld-constrained to moves the same way.
+                let moved = was.filter(|_| ours(other)).map(|w| there * cframe(w).inverse());
+                let mut stack = vec![other];
+                while let Some(from) = stack.pop() {
+                    for &part in rigid.get(&from).map(Vec::as_slice).unwrap_or(&[]) {
+                        if !done.insert(part) {
+                            continue;
+                        }
+                        if let (Some(moved), Some(now), true) = (moved, pose(tree, part), ours(part)) {
+                            let cf = moved * cframe(now);
+                            let to = (cf.pos, cf.rot.to_orientation());
+                            if to != now {
+                                let _ = tree.set(part, Property::Position, PropertyValue::Vec3(to.0));
+                                let _ = tree.set(part, Property::Orientation, PropertyValue::Vec3(to.1));
+                            }
+                        }
+                        stack.push(part);
+                        queue.push_back(part);
+                    }
+                }
             }
         }
     }
     for model in bodies.into_iter().filter(|m| ours(*m)) {
         crate::character::stick_to_head(tree, model);
     }
+    held
 }
 
 /// The groups of parts that enabled welds in the workspace join, each with

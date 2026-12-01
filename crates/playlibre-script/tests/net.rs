@@ -127,3 +127,25 @@ fn instances_can_be_renumbered_for_the_other_side() {
     map_instances(&mut args, &mut |id| (id == part).then_some(other));
     assert_eq!(args, playlibre_instance::serde_json::json!([{ "$i": 999 }, [{ "$i": 999 }]]));
 }
+
+/// A player's clock can be well off the server's. `GetServerTimeNow` on
+/// their computer follows the server's clock (the readings it sends), so a
+/// swing the server timed to start at `t0` starts then on every screen.
+#[test]
+fn server_time_follows_the_servers_clock_on_a_client() {
+    let (server, client, _, _) = pair();
+    let server_now = server.server_time_now();
+    // Readings late by 0.3 s and 0.05 s (how long each took to arrive):
+    // the fresher of the two counts. The server's clock runs 90 s ahead.
+    client.hear_server_clock(server_now + 90.0 - 0.3);
+    client.hear_server_clock(server_now + 90.0 - 0.05);
+    run(&client, "print(workspace:GetServerTimeNow() - os.time())");
+    let ahead: f64 = printed(&client)[0].parse().unwrap();
+    assert!((ahead - 90.0).abs() < 1.2, "client read the server clock {ahead} s ahead, not 90");
+    run(&server, "print(math.abs(workspace:GetServerTimeNow() - os.time()) < 1.1)");
+    assert_eq!(printed(&server), vec!["true"]);
+    // A new server: readings from the old one no longer count.
+    client.forget_server_clock();
+    run(&client, "print(math.abs(workspace:GetServerTimeNow() - os.time()) < 1.1)");
+    assert_eq!(printed(&client), vec!["true"]);
+}

@@ -95,6 +95,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// when it has nothing else to say), so the other can tell a quiet game
 /// from a connection that went away without hanging up.
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
+/// How often the host tells joined computers what its clock reads, for
+/// `workspace:GetServerTimeNow()` there.
+const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
@@ -859,6 +862,8 @@ pub(crate) struct Hosting {
     silence: Duration,
     log_access: Option<LogAccess>,
     recent_log: VecDeque<Json>,
+    /// When joined computers were last told the host's clock.
+    clock_told: Option<Instant>,
 }
 
 impl Drop for Hosting {
@@ -2691,6 +2696,7 @@ impl PlaySession {
             silence: SILENCE_LIMIT,
             log_access: None,
             recent_log: VecDeque::new(),
+            clock_told: None,
         }));
         Ok(session)
     }
@@ -3431,10 +3437,18 @@ impl PlaySession {
             said.extend(out.into_iter().map(|d| (me, d)));
         }
         let now = Instant::now();
+        let tell_clock = host.clock_told.is_none_or(|t| now.saturating_duration_since(t) >= CLOCK_EVERY);
+        if tell_clock {
+            host.clock_told = Some(now);
+        }
+        let clock = self.runtime.server_time_now();
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             if peer.conn.due_keep_alive(now) {
                 peer.send(json!({ "t": "ka" }));
+            }
+            if tell_clock && !peer.fresh {
+                peer.send(json!({ "t": "time", "s": clock }));
             }
             peer.hello_fast(host.udp.as_ref(), now);
             for (from, d) in &said {
@@ -3541,7 +3555,9 @@ impl PlaySession {
                     .filter_map(|c| t.service(*c))
                     .map(|s| t.descendants(s).map_or(0, |d| d.len()))
                     .sum();
-                peer.send(json!({ "t": "welcome", "services": services, "total": total, "ka": true }));
+                peer.send(
+                    json!({ "t": "welcome", "services": services, "total": total, "ka": true, "s": clock }),
+                );
                 drop(t);
                 if let Some(world) = worlds.pop() {
                     peer.send_world(world);
@@ -3660,7 +3676,7 @@ impl PlaySession {
                     .iter()
                     .filter_map(|c| Some((c.file_name().to_owned(), bits(t.service(*c)?))))
                     .collect();
-                peer.send(json!({ "t": "welcome", "services": services, "total": ops.len(), "ka": true }));
+                peer.send(json!({ "t": "welcome", "services": services, "total": ops.len(), "ka": true, "s": self.runtime.server_time_now() }));
                 for line in world_lines(&ops) {
                     peer.queue.push_back(Out::Encoded(line));
                 }
@@ -3734,6 +3750,12 @@ impl PlaySession {
                 if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
             match kind {
                 "ka" => joined.conn.keeps_alive = true,
+                // What the host's clock read when it sent this.
+                "time" => {
+                    if let Some(s) = message.get("s").and_then(Json::as_f64) {
+                        self.runtime.hear_server_clock(s);
+                    }
+                }
                 // The host's step the next `rep` line was written at.
                 "at" => {
                     if let Some(step) = message.get("s").and_then(Json::as_u64) {
@@ -3748,6 +3770,10 @@ impl PlaySession {
                 }
                 "welcome" => {
                     joined.conn.keeps_alive |= message.get("ka").and_then(Json::as_bool) == Some(true);
+                    self.runtime.forget_server_clock();
+                    if let Some(s) = message.get("s").and_then(Json::as_f64) {
+                        self.runtime.hear_server_clock(s);
+                    }
                     joined.total = message.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
                     joined.got = 0;
                     if !joined.clock.welcomed {
@@ -3952,20 +3978,22 @@ impl PlaySession {
         let at = Instant::now();
         self.settle_changes();
         change_events += at.elapsed().as_secs_f64();
-        crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
+        let held =
+            crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         let mut physics = 0.0;
         let own = self.avatars.iter().position(|a| !a.remote);
         if let Some(index) = own {
             self.advance_hold(index, dt);
             let at = Instant::now();
-            self.move_own_character(&mut joined, index, input, dt);
+            self.move_own_character(&mut joined, index, input, dt, &held);
             physics = at.elapsed().as_secs_f64();
             self.refresh_hotbar(index);
         }
         if own.is_none() || !joined.owning {
             let at = Instant::now();
             let mut t = tree.borrow_mut();
-            let others = self.replicated_loose(&mut joined, &t);
+            let mut others = self.replicated_loose(&mut joined, &t);
+            others.extend(held.iter().copied());
             self.physics.set_assemblies(others, []);
             self.push_local_parts(&joined, &t, None, dt);
             self.physics.step(&mut t, dt);
@@ -4210,7 +4238,14 @@ impl PlaySession {
         crate::movers::apply(t, &self.welds, &mut self.physics, dt);
     }
 
-    fn move_own_character(&mut self, joined: &mut Joined, index: usize, input: CharacterInput, dt: f32) {
+    fn move_own_character(
+        &mut self,
+        joined: &mut Joined,
+        index: usize,
+        input: CharacterInput,
+        dt: f32,
+        held: &[InstanceId],
+    ) {
         let tree = self.runtime.tree().clone();
         let Some(c) = self.avatars[index].character else {
             joined.owning = false;
@@ -4230,6 +4265,7 @@ impl PlaySession {
                 }
                 let mut others = self.replicated_loose(joined, &t);
                 others.remove(&c.root);
+                others.extend(held.iter().copied());
                 // Other players' characters are where the host last put
                 // them. Bumping into them here as well as on the host made
                 // two players on one spot push each other up into the sky,
