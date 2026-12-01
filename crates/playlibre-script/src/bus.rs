@@ -66,7 +66,7 @@ impl BusLink {
 }
 
 fn unix_seconds() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 fn topics(lua: &Lua) -> mlua::Result<Table> {

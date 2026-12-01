@@ -69,7 +69,7 @@ async function findServer(gameId, me) {
   const body = { game_id: gameId, ticket };
   if (me) {
     body.player_id = me.playerId;
-    body.signature = hex(crypto.sign(unhex(me.secret), utf8(`libroxel play\n${me.playerId}\n${ticket}`)));
+    body.signature = hex(crypto.sign(unhex(me.secret), utf8(`playlibre play\n${me.playerId}\n${ticket}`)));
   }
   for (let tries = 0; tries < 60; tries++) {
     const answer = await hub('/play', { body });

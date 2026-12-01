@@ -94,7 +94,7 @@ pub(crate) struct NetState {
     results: HashMap<u64, (bool, Json)>,
     /// The server's clock readings heard lately, as how far it is ahead of
     /// this computer's clock (seconds), with when each came.
-    clock_heard: Vec<(std::time::Instant, f64)>,
+    clock_heard: Vec<(web_time::Instant, f64)>,
 }
 
 /// How long a reading of the server's clock counts for.
@@ -102,14 +102,14 @@ const CLOCK_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Seconds since 1970 by this computer's clock.
 pub(crate) fn local_time() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 impl NetState {
     /// Notes that the server's clock read `server` (seconds since 1970)
     /// when it sent the message that just came.
     pub(crate) fn hear_clock(&mut self, server: f64) {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         self.clock_heard.retain(|(at, _)| now.duration_since(*at) < CLOCK_WINDOW);
         self.clock_heard.push((now, server - local_time()));
     }
