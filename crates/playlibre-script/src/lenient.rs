@@ -150,7 +150,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             let host = crate::bindings::host(lua);
             let tree = host.tree.borrow();
             let (epoch, _) = tree.touched_since(usize::MAX);
-            let viewport = host.world.borrow().viewport;
+            let viewport = crate::world::viewport(lua);
             Ok((
                 tree.touched_len() as f64,
                 epoch as f64,

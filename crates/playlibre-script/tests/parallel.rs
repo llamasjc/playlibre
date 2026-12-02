@@ -248,3 +248,28 @@ fn parallel_speed_up() {
     };
     println!("one script: {serial:?}, four actors: {parallel:?}");
 }
+
+#[test]
+fn the_camera_view_and_server_clock_read_in_parallel() {
+    let mut tree = InstanceTree::new();
+    add_actor(
+        &mut tree,
+        "Viewer",
+        r#"
+        local cam = workspace.CurrentCamera
+        local conn
+        conn = game:GetService("RunService").RenderStepped:ConnectParallel(function()
+            local size = cam.ViewportSize
+            local ray = cam:ViewportPointToRay(size.X / 2, size.Y / 2)
+            local t = workspace:GetServerTimeNow()
+            task.synchronize()
+            print(size.X, size.Y, ray ~= nil, t > 0)
+            conn:Disconnect()
+        end)
+        "#,
+    );
+    let rt = start(tree);
+    rt.set_viewport(800.0, 600.0);
+    play(&rt, 2);
+    assert_eq!(printed(&rt), ["800 600 true true"]);
+}

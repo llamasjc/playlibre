@@ -325,7 +325,7 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
             )?
         }
         extras::VIEWPORT_SIZE if class == ClassKind::Camera => {
-            let size = host(lua).world.borrow().viewport;
+            let size = viewport(lua);
             Value::UserData(lua.create_userdata(LuaVector2(size))?)
         }
         _ => return Ok(None),
@@ -425,7 +425,7 @@ pub(crate) fn after_set(lua: &Lua, id: InstanceId, class: ClassKind, property: P
 fn project(lua: &Lua, camera: InstanceId, point: Vec3) -> mlua::Result<(Vec3, bool)> {
     let cf = part_cframe(lua, camera)?;
     let fov = host(lua).tree.borrow().get_number(camera, Property::FieldOfView).unwrap_or(70.0) as f32;
-    let size = host(lua).world.borrow().viewport;
+    let size = viewport(lua);
     let local = cf.inverse().point_to_world(point);
     let depth = -local.z;
     if depth <= 1e-4 {
@@ -831,6 +831,11 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
 /// Where a screen GUI object was last drawn, if it was.
 pub(crate) fn gui_rect(lua: &Lua, id: InstanceId) -> Option<[f32; 4]> {
     host(lua).world.borrow().gui_rects.get(&id).copied()
+}
+
+/// The 3D view's size in pixels.
+pub(crate) fn viewport(lua: &Lua) -> Vec2 {
+    crate::parallel::readings().map(|r| r.viewport).unwrap_or_else(|| host(lua).world.borrow().viewport)
 }
 
 pub(crate) fn set_viewport(lua: &Lua, size: Vec2) {

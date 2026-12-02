@@ -19,14 +19,24 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use playlibre_instance::InstanceTree;
 use playlibre_instance::geometry::PartIndex;
+use playlibre_instance::{InstanceTree, Vec2};
 
 /// What a worker thread reads while its lane runs in parallel.
 #[derive(Clone, Copy)]
 struct Frozen {
     tree: *const InstanceTree,
     index: *const PartIndex,
+    readings: Readings,
+}
+
+/// Engine state parallel code may read, taken as the phase starts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Readings {
+    /// The 3D view's size in pixels.
+    pub(crate) viewport: Vec2,
+    /// What `workspace:GetServerTimeNow()` adds to this computer's clock.
+    pub(crate) server_ahead: f64,
 }
 
 thread_local! {
@@ -72,28 +82,38 @@ pub(crate) fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     }
 }
 
-/// Marks this thread as running parallel code that reads `tree` and
-/// `index`, for as long as `f` runs.
+/// Marks this thread as running parallel code that reads `tree`, `index`
+/// and `readings`, for as long as `f` runs.
 ///
 /// # Safety
 ///
 /// Nothing may change `tree` or `index` until this returns, and both must
 /// outlive it. The caller holds them borrowed (shared) on the main thread
 /// for the whole phase.
-pub(crate) unsafe fn enter<R>(tree: &InstanceTree, index: &PartIndex, f: impl FnOnce() -> R) -> R {
+pub(crate) unsafe fn enter<R>(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    readings: Readings,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
             PHASE.with(|p| p.set(None));
         }
     }
-    PHASE.with(|p| p.set(Some(Frozen { tree, index })));
+    PHASE.with(|p| p.set(Some(Frozen { tree, index, readings })));
     let _leave = Leave;
     f()
 }
 
 fn frozen() -> Option<Frozen> {
     PHASE.with(|p| p.get())
+}
+
+/// What parallel code reads instead of the shared state, in a phase.
+pub(crate) fn readings() -> Option<Readings> {
+    frozen().map(|f| f.readings)
 }
 
 /// State the main VM shares with its lanes. Only the main thread may

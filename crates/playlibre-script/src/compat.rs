@@ -905,7 +905,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         // A client reads the server's clock (each player's own clock can be
         // seconds off), so a swing the server timed plays at the same moment
         // on every screen.
-        Ok(host(lua).net.borrow().server_time())
+        match crate::parallel::readings() {
+            Some(r) => Ok(crate::net::local_time() + r.server_ahead),
+            None => Ok(host(lua).net.borrow().server_time()),
+        }
     });
 
     m.add_method(GET_MINUTES_AFTER_MIDNIGHT, |lua, this, ()| {
