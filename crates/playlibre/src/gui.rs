@@ -195,6 +195,25 @@ pub fn canvas_size(tree: &InstanceTree, id: InstanceId, frame: Rect, k: f32) -> 
 /// Screen GUIs start below it unless they ignore the inset.
 pub const GUI_INSET: f32 = playlibre_script::GUI_INSET;
 
+/// How many of the app's points one pixel of the game's GUI takes. On
+/// Windows, Linux and in browsers, games lay out their GUI in the screen's
+/// real pixels, as on the reference platform: a bigger or sharper screen
+/// gives the game more pixels (ViewportSize grows), and pixel sizes stay
+/// pixel sizes instead of being blown up by the computer's display scaling.
+/// Macs, phones and tablets count in points there too, so nothing changes.
+pub fn gui_px(ctx: &egui::Context) -> f32 {
+    points_per_gui_pixel(ctx.pixels_per_point())
+}
+
+/// [`gui_px`] for a screen of `pixels_per_point`.
+pub fn points_per_gui_pixel(pixels_per_point: f32) -> f32 {
+    if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android")) {
+        1.0
+    } else {
+        1.0 / pixels_per_point.clamp(0.25, 8.0)
+    }
+}
+
 /// Whether a screen GUI covers the top bar too (IgnoreGuiInset, or
 /// ScreenInsets set to None or DeviceSafeInsets).
 pub fn ignores_inset(tree: &InstanceTree, screen: InstanceId) -> bool {
@@ -675,19 +694,23 @@ pub fn draw(
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
     COVER.set((area, false));
+    // Offsets, text sizes and the top bar are in the game's pixels.
+    let px = gui_px(ui.ctx());
     for screen in screens {
-        let k = own_scale(tree, screen);
+        let k = own_scale(tree, screen) * px;
         let mut screen_area = area;
         if !ignores_inset(tree, screen) {
-            screen_area.min.y = (area.min.y + GUI_INSET).min(area.max.y);
+            screen_area.min.y = (area.min.y + GUI_INSET * px).min(area.max.y);
         }
         draw_children(&painter, tree, screen, screen_area, k, pointer, selected, &mut hit, boxes);
     }
     playlibre_engine::view::VIEW_COVERED.store(COVER.get().1, std::sync::atomic::Ordering::Relaxed);
     // The reference platform measures AbsolutePosition from just below the top bar.
-    let origin = area.min.to_vec2() + egui::vec2(0.0, GUI_INSET);
+    // Scripts get them in the game's pixels.
+    let origin = area.min.to_vec2() + egui::vec2(0.0, GUI_INSET * px);
     for (_, r) in &mut boxes.rects {
-        *r = r.translate(-origin);
+        let at = r.translate(-origin);
+        *r = Rect::from_min_size((at.min.to_vec2() / px).to_pos2(), at.size() / px);
     }
     hit
 }
@@ -1351,9 +1374,12 @@ pub fn billboards(
             continue;
         };
         let per_stud = (beside - centre).length();
+        let px = gui_px(ui.ctx());
         let size = udim2(tree, board, Property::GuiSize);
-        let size =
-            egui::vec2(size.x_scale * per_stud + size.x_offset, size.y_scale * per_stud + size.y_offset);
+        let size = egui::vec2(
+            size.x_scale * per_stud + size.x_offset * px,
+            size.y_scale * per_stud + size.y_offset * px,
+        );
         let shift = match tree.get_extra(board, "SizeOffset") {
             Ok(Some(PropertyValue::Vec2(v))) => egui::vec2(v.x * size.x, -v.y * size.y),
             _ => egui::Vec2::ZERO,
@@ -1372,7 +1398,7 @@ pub fn billboards(
             tree,
             board,
             rect,
-            own_scale(tree, board),
+            own_scale(tree, board) * px,
             pointer,
             selected,
             &mut hit,
@@ -1777,6 +1803,30 @@ mod tests {
         let at = |id| inside.iter().find(|(c, _, _)| *c == id).unwrap().2;
         assert_eq!(at(rows[0]).min, Pos2::new(350.0, 225.0));
         assert_eq!(at(rows[2]).min, Pos2::new(350.0, 325.0));
+    }
+
+    #[test]
+    fn game_gui_is_in_real_screen_pixels_on_computers() {
+        // A computer at 150% display scaling: one point is 1.5 pixels, so a
+        // 100 pixel frame takes 66.7 points, and the game sees the screen as
+        // 1.5 times as many pixels as the app has points.
+        let px = points_per_gui_pixel(1.5);
+        if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android")) {
+            assert_eq!(px, 1.0);
+        } else {
+            assert!((px - 1.0 / 1.5).abs() < 1e-6);
+        }
+        assert_eq!(points_per_gui_pixel(1.0), 1.0);
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
+        set(&mut tree, frame, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.5, 0.0, 0.0, 150.0)));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let r = arrange_scaled(&tree, screen, area, 1.0 / 1.5)[0].2;
+        // Scale is a share of the screen whatever its pixels; offsets are pixels.
+        assert_eq!(r.width(), 640.0);
+        assert!((r.height() - 100.0).abs() < 1e-3);
     }
 
     #[test]
