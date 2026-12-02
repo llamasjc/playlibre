@@ -3,7 +3,7 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
-## Unreleased
+## 0.1.33 (2026-12-02)
 
 - **Multiplayer:** characters and parts the server moves now glide smoothly
   on players' screens instead of hopping. Each move carries the server's
@@ -17,6 +17,21 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   away, so it no longer overshoots. Busy worlds send their moves compressed
   instead of as dozens of datagrams a frame, which overfilled the
   connection and got other datagrams, such as unreliable events, dropped.
+- **Play in browser:** the browser player gets past joining a game, and
+  signed-in players are let in.
+- **Shop:** hats show whole in pictures, big and detailed hats can be
+  worn, and hats no longer fail to save with "the signature does not
+  match". The Mini UFO, Star crown, Nerd glasses and other hats with
+  broken parts are fixed, and the Mushroom cap leaves the catalog (whoever
+  has it keeps it). Hat fixes reach the live shop and everyone wearing
+  them.
+- **Characters:** `CharacterAppearanceLoaded` fires and
+  `HasAppearanceLoaded` waits for the player's look, so games that copy
+  the character get its hat and colours. Eyes and hats stay on characters
+  made bigger with `ScaleTo`.
+- **Unions:** published unions take their real shapes from their saved
+  assets instead of showing as blocks, and `playlibre shapes <place>` lists
+  or fetches the missing ones.
 
 ## 0.1.32 (2026-12-01)
 
