@@ -3,6 +3,21 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **Multiplayer:** characters and parts the server moves now glide smoothly
+  on players' screens instead of hopping. Each move carries the server's
+  time and is drawn a moment later, between the two moves around it, so late
+  or lost moves no longer show; a part carries on at most 0.1 s past its
+  last move. Parts a script moves only now and then (twice a second, say)
+  are drawn a little further behind so they still move smoothly, and a part
+  a local script moves is left to that script until the server moves it
+  again.
+- **Multiplayer:** when a part stops, where it stopped is sent straight
+  away, so it no longer overshoots. Busy worlds send their moves compressed
+  instead of as dozens of datagrams a frame, which overfilled the
+  connection and got other datagrams, such as unreliable events, dropped.
+
 ## 0.1.32 (2026-12-01)
 
 - **Chat commands:** lines typed in the chat box reach the game's scripts:

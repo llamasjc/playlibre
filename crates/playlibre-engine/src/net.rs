@@ -1156,10 +1156,13 @@ pub(crate) struct Joined {
     own_model: Option<InstanceId>,
     /// The latest of the host's teleports of our character we have taken.
     teleports: u64,
-    /// Where the host last put each part that moves, for it to glide
-    /// there: the host's updates come unevenly, and set straight away they
-    /// stutter.
-    glide: HashMap<InstanceId, (Vec3, Vec3)>,
+    /// The host's recent moves of each part that moves, drawn a little
+    /// behind the host between the two around the moment drawn (see
+    /// [`crate::smooth`]): the host's updates come unevenly, and set
+    /// straight away (or chased) they stutter and jump.
+    glide: HashMap<InstanceId, crate::smooth::Track>,
+    /// The host's clock as seen from here, and the moment drawn.
+    timeline: crate::smooth::Timeline,
     inbox: VecDeque<Incoming>,
     waiting: Vec<(InstanceId, Property, u64)>,
     total: usize,
@@ -1190,6 +1193,9 @@ pub(crate) struct Joined {
     /// move that turns up after a newer one is ignored.
     motion_at: HashMap<InstanceId, u64>,
     stream_step: u64,
+    /// The host's clock when the `rep` lines being read now were written
+    /// (hosts before 0.1.30 don't say).
+    stream_clock: Option<f64>,
     /// How many moves of our character have been sent, and how many of
     /// them were warps.
     moves: u64,
@@ -1290,8 +1296,6 @@ impl JoinClock {
 /// How many datagrams are taken in a step at most.
 const MOST_DATAGRAMS_IN: usize = 4096;
 
-/// How quickly a part glides to where the host put it, a second.
-const GLIDE_RATE: f32 = 18.0;
 /// A part put further than this away jumps there.
 const GLIDE_JUMP: f32 = 40.0;
 
@@ -1570,10 +1574,12 @@ pub(crate) struct Replicator {
     /// datagram lane.
     pub(crate) split_motion: bool,
     motion: Vec<Motion>,
-    /// Instances whose moves went out apart, and the step they last did:
-    /// once one stops, where it stopped goes out with the operations too,
-    /// in case its last move was lost.
-    moving: HashMap<InstanceId, u64>,
+    /// Instances whose moves went out apart: the step and host clock
+    /// reading they last moved at, and whether where they stopped went out
+    /// as a move yet. Once one stops, where it stopped goes out as a move
+    /// (so a joined computer stops it there rather than carrying it on),
+    /// and a little later with the operations too, in case that was lost.
+    moving: HashMap<InstanceId, Moving>,
     /// How many times [`take_motion`](Self::take_motion) was called.
     steps: u64,
 }
@@ -1585,22 +1591,63 @@ pub(crate) struct Motion {
     class: ClassKind,
     position: Vec3,
     orientation: Vec3,
+    /// Which of the two changed, for a move sent as an operation (the
+    /// datagrams always carry both).
+    shifted: bool,
+    turned: bool,
 }
 
-/// How many steps after its last move an instance's resting place goes
-/// out with the operations, for a guest whose last datagram was lost.
+/// An instance whose moves go out apart: when it last moved, and whether
+/// word that it stopped went out.
+#[derive(Debug, Clone, Copy)]
+struct Moving {
+    step: u64,
+    clock: f64,
+    stopped: bool,
+}
+
+/// How many steps, and at least how long (host seconds), an instance
+/// must keep still before where it stopped goes out as a move. Both: a
+/// host drawing faster than physics ticks has steps with nothing moved
+/// in the middle of a walk.
+const STOP_STEPS: u64 = 2;
+const STOP_TIME: f64 = 0.04;
+
+/// How many steps, and at least how long, after its last move an
+/// instance's resting place goes out with the operations, for a guest
+/// whose last datagram was lost.
 const SETTLE_STEPS: u64 = 6;
+const SETTLE_TIME: f64 = 0.1;
 
 /// The most a whole step's moves may take as datagrams, per player; past
 /// it they go with the operations (a world where everything moves at once
-/// is better sent compressed).
-const MOTION_DATAGRAMS: usize = 256;
+/// is better sent compressed). Datagrams that pass what the connection
+/// carries are dropped on the way, so a busy world's moves arrived in
+/// bursts and parts jumped: 8 is about 8 KB a step.
+const MOTION_DATAGRAMS: usize = 8;
+
+/// The host's clock, in seconds since this program started: what moves
+/// are stamped with, so a joined computer can draw them at the pace they
+/// were made (see [`crate::smooth`]).
+fn host_clock() -> f64 {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// `clock` as written in messages: to a tenth of a millisecond.
+fn clock_json(clock: f64) -> f64 {
+    (clock * 10_000.0).round() / 10_000.0
+}
 
 /// A move as an ordinary operation, for players the lane doesn't reach.
 fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.start("u", m.id);
-    w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), false);
-    w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), false);
+    if m.shifted {
+        w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), false);
+    }
+    if m.turned {
+        w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), false);
+    }
     w.finish()
 }
 
@@ -1613,13 +1660,19 @@ const MOTION_HEAD: &[u8] = br#"{"t":"mo","#;
 #[derive(serde::Deserialize)]
 struct MotionMessage {
     s: u64,
+    #[serde(default)]
+    c: Option<f64>,
     m: Vec<(u64, f32, f32, f32, f32, f32, f32)>,
 }
 
 /// A step's moves as `mo` messages, each small enough for one datagram:
-/// `{"t":"mo","s":step,"m":[[id,x,y,z,rx,ry,rz],...]}`.
-fn motion_datagrams(step: u64, motion: &[Motion]) -> Vec<Vec<u8>> {
-    let head = format!("{{\"t\":\"mo\",\"s\":{step},\"m\":[").into_bytes();
+/// `{"t":"mo","s":step,"c":clock,"m":[[id,x,y,z,rx,ry,rz],...]}`.
+/// Positions go to a thousandth of a stud and turns to a hundredth of a
+/// degree, which is finer than shows and keeps the messages short.
+fn motion_datagrams(step: u64, clock: f64, motion: &[Motion]) -> Vec<Vec<u8>> {
+    let mut head = format!("{{\"t\":\"mo\",\"s\":{step},\"c\":").into_bytes();
+    let _ = serde_json::to_writer(&mut head, &clock_json(clock));
+    head.extend_from_slice(b",\"m\":[");
     let mut out = Vec::new();
     let mut current = head.clone();
     let mut count = 0;
@@ -1635,9 +1688,10 @@ fn motion_datagrams(step: u64, motion: &[Motion]) -> Vec<Vec<u8>> {
         entry.clear();
         entry.push(b'[');
         let _ = serde_json::to_writer(&mut entry, &m.id.to_bits());
-        for v in values {
+        for (i, v) in values.into_iter().enumerate() {
             entry.push(b',');
-            let _ = serde_json::to_writer(&mut entry, &v);
+            let scale = if i < 3 { 1000.0 } else { 100.0 };
+            let _ = serde_json::to_writer(&mut entry, &((v * scale).round() / scale));
         }
         entry.push(b']');
         if count > 0 && current.len() + entry.len() + 3 > lane::ROOM {
@@ -1663,6 +1717,7 @@ fn motion_datagrams(step: u64, motion: &[Motion]) -> Vec<Vec<u8>> {
 /// reach, as operations.
 struct StepChanges {
     step: u64,
+    clock: f64,
     ops: Vec<Op>,
     motion: Vec<Motion>,
     settled: Vec<Op>,
@@ -1674,10 +1729,11 @@ struct StepChanges {
 
 impl StepChanges {
     fn new(replicator: &mut Replicator, ops: Vec<Op>) -> Self {
-        let (motion, settled) = replicator.take_motion();
+        let clock = host_clock();
+        let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
-        let datagrams = motion_datagrams(step, &motion);
-        Self { step, ops, motion, settled, datagrams, fast: None, full: None }
+        let datagrams = motion_datagrams(step, clock, &motion);
+        Self { step, clock, ops, motion, settled, datagrams, fast: None, full: None }
     }
 
     fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
@@ -1705,14 +1761,15 @@ impl StepChanges {
 
     /// Sends the step to `peer`: the moves on its datagram lane when that
     /// works, with the operations otherwise. Each `rep` line follows an
-    /// `at` with the step's number, so the joined computer can tell a
-    /// move in it from a newer one that came by datagram.
+    /// `at` with the step's number and the host's clock, so the joined
+    /// computer can tell a move in it from a newer one that came by
+    /// datagram, and when it was made.
     fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant) {
         let fast =
             self.motion.is_empty() || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
         let line = if fast { self.fast_line() } else { self.full_line() };
         if let Some(line) = line {
-            peer.send(json!({ "t": "at", "s": self.step }));
+            peer.send(json!({ "t": "at", "s": self.step, "c": clock_json(self.clock) }));
             peer.send_encoded(line);
         }
         if fast {
@@ -1768,18 +1825,30 @@ impl Replicator {
     /// The moves [`delta`](Self::delta) kept apart this step, and the
     /// operations that put instances that stopped moving where they
     /// stopped. Call once a step, after `delta`.
-    pub(crate) fn take_motion(&mut self) -> (Vec<Motion>, Vec<Op>) {
+    pub(crate) fn take_motion(&mut self, clock: f64) -> (Vec<Motion>, Vec<Op>) {
         self.steps += 1;
-        let motion = std::mem::take(&mut self.motion);
-        for m in &motion {
-            self.moving.insert(m.id, self.steps);
-        }
+        let mut motion = std::mem::take(&mut self.motion);
         let steps = self.steps;
-        let still: Vec<InstanceId> =
-            self.moving.iter().filter(|(_, at)| steps - **at >= SETTLE_STEPS).map(|(id, _)| *id).collect();
+        for m in &motion {
+            self.moving.insert(m.id, Moving { step: steps, clock, stopped: false });
+        }
+        let mut stopped = Vec::new();
+        let mut still = Vec::new();
+        for (id, m) in &mut self.moving {
+            if steps - m.step >= SETTLE_STEPS && clock - m.clock >= SETTLE_TIME {
+                still.push(*id);
+            } else if !m.stopped && steps - m.step >= STOP_STEPS && clock - m.clock >= STOP_TIME {
+                m.stopped = true;
+                stopped.push(*id);
+            }
+        }
         let mut settled = Vec::new();
-        for id in still {
-            self.moving.remove(&id);
+        for (id, last) in
+            stopped.into_iter().map(|id| (id, false)).chain(still.into_iter().map(|id| (id, true)))
+        {
+            if last {
+                self.moving.remove(&id);
+            }
             let Some(sent) = self.sent.get(&id) else { continue };
             let find = |property| {
                 sent.props.iter().find_map(|(p, v)| match v {
@@ -1791,8 +1860,12 @@ impl Replicator {
             else {
                 continue;
             };
-            let class = sent.class;
-            settled.extend(motion_op(&mut self.writer, &Motion { id, class, position, orientation }));
+            let stop = Motion { id, class: sent.class, position, orientation, shifted: true, turned: true };
+            if last {
+                settled.extend(motion_op(&mut self.writer, &stop));
+            } else {
+                motion.push(stop);
+            }
         }
         (motion, settled)
     }
@@ -2045,25 +2118,26 @@ impl Replicator {
             }
             old.parent = parent;
         }
-        let mut moved = false;
+        let (mut shifted, mut turned) = (false, false);
         for (property, value) in &mut old.props {
             if let Some(now) = tree.peek(id, *property)
                 && now != value
             {
                 if self.split_motion && matches!(property, Property::Position | Property::Orientation) {
-                    moved = true;
+                    shifted |= *property == Property::Position;
+                    turned |= *property == Property::Orientation;
                 } else {
                     w.prop(class, *property, now, edits);
                 }
                 value.clone_from(now);
             }
         }
-        if moved {
+        if shifted || turned {
             let position = tree.get_vec3(id, Property::Position);
             let orientation = tree.get_vec3(id, Property::Orientation);
             match (position, orientation) {
                 (Some(position), Some(orientation)) => {
-                    self.motion.push(Motion { id, class, position, orientation });
+                    self.motion.push(Motion { id, class, position, orientation, shifted, turned });
                 }
                 // Not something that moves as a whole: as usual, then.
                 _ => {
@@ -2339,9 +2413,17 @@ impl Joined {
                 let at = at.flatten();
                 Self::fields(tree, id, op, at.is_some(), &mut links);
                 if let Some((from, turn)) = at {
-                    let to = op.vec3(Property::Position).unwrap_or(from);
-                    let to_turn = op.vec3(Property::Orientation).unwrap_or(turn);
-                    self.glide_to(tree, id, from, to, to_turn);
+                    // What the operation leaves out stays where the host
+                    // last said (not where it's drawn on the way there).
+                    let (was, was_turned) = self
+                        .glide
+                        .get(&id)
+                        .and_then(|t| t.newest())
+                        .map_or((from, turn), |n| (n.position, n.orientation));
+                    let to = op.vec3(Property::Position).unwrap_or(was);
+                    let to_turn = op.vec3(Property::Orientation).unwrap_or(was_turned);
+                    let stamp = self.stamp(self.stream_clock);
+                    self.glide_to(tree, id, (from, turn), (to, to_turn), stamp);
                 }
             }
             if let Some(parent) = parent {
@@ -2425,15 +2507,44 @@ impl Joined {
         }
     }
 
-    /// Starts `id` gliding from `from` to where the host put it, or puts
-    /// it straight there when that's far.
-    fn glide_to(&mut self, tree: &mut InstanceTree, id: InstanceId, from: Vec3, to: Vec3, to_turn: Vec3) {
-        if (to - from).length() < GLIDE_JUMP {
-            self.glide.insert(id, (to, to_turn));
-        } else {
-            let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to));
-            let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to_turn));
-            self.glide.remove(&id);
+    /// The host moment a move stamped `clock` was made at; a move from a
+    /// host that doesn't stamp them counts as made when it came.
+    fn stamp(&mut self, clock: Option<f64>) -> f64 {
+        match clock.filter(|c| c.is_finite()) {
+            Some(clock) => clock,
+            None => {
+                let now = host_clock();
+                self.timeline.heard(now, now);
+                now
+            }
+        }
+    }
+
+    /// Adds the host's move of `id` to `to` (made at host moment `stamp`)
+    /// to the ones it is drawn between; `id` is drawn at `from` now. A
+    /// part put further than [`GLIDE_JUMP`] away jumps there.
+    fn glide_to(
+        &mut self,
+        tree: &mut InstanceTree,
+        id: InstanceId,
+        from: (Vec3, Vec3),
+        to: (Vec3, Vec3),
+        stamp: f64,
+    ) {
+        use crate::smooth::{Snap, Track};
+        let snap = Snap { at: stamp, position: to.0, orientation: to.1 };
+        let near = |p: Vec3| (to.0 - p).length() < GLIDE_JUMP;
+        match self.glide.get_mut(&id) {
+            Some(track) if track.newest().is_none_or(|n| near(n.position)) => track.push(snap),
+            _ if near(from.0) => {
+                let track = Track::starting(self.timeline.shown(), from.0, from.1, snap);
+                self.glide.insert(id, track);
+            }
+            _ => {
+                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to.0));
+                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to.1));
+                self.glide.insert(id, Track::at(snap));
+            }
         }
     }
 
@@ -2442,6 +2553,7 @@ impl Joined {
     fn take_moves(&mut self, tree: &mut InstanceTree, message: &Json) {
         let Some(step) = message.get("s").and_then(Json::as_u64) else { return };
         let Some(moves) = message.get("m").and_then(Json::as_array) else { return };
+        let stamp = self.heard_move(message.get("c").and_then(Json::as_f64));
         for entry in moves {
             let Some(entry) = entry.as_array().filter(|e| e.len() == 7) else { continue };
             let Some(bits) = entry[0].as_u64() else { continue };
@@ -2449,7 +2561,19 @@ impl Joined {
             for (json, v) in entry[1..].iter().zip(&mut v) {
                 *v = json.as_f64().unwrap_or(f64::NAN) as f32;
             }
-            self.take_move(tree, step, bits, v);
+            self.take_move(tree, step, stamp, bits, v);
+        }
+    }
+
+    /// Notes when an `mo` message stamped `clock` came; returns the host
+    /// moment its moves were made at.
+    fn heard_move(&mut self, clock: Option<f64>) -> f64 {
+        match clock.filter(|c| c.is_finite()) {
+            Some(clock) => {
+                self.timeline.heard(clock, host_clock());
+                clock
+            }
+            None => self.stamp(None),
         }
     }
 
@@ -2459,15 +2583,17 @@ impl Joined {
     /// when it isn't in the shape [`motion_datagrams`] writes.
     fn take_moves_raw(&mut self, tree: &mut InstanceTree, body: &[u8]) -> bool {
         let Ok(moves) = serde_json::from_slice::<MotionMessage>(body) else { return false };
+        let stamp = self.heard_move(moves.c);
         for (bits, x, y, z, rx, ry, rz) in moves.m {
-            self.take_move(tree, moves.s, bits, [x, y, z, rx, ry, rz]);
+            self.take_move(tree, moves.s, stamp, bits, [x, y, z, rx, ry, rz]);
         }
         true
     }
 
     /// One move from an `mo` datagram: the host's instance `bits` was at
-    /// position `v[..3]` and orientation `v[3..]` on `step`.
-    fn take_move(&mut self, tree: &mut InstanceTree, step: u64, bits: u64, v: [f32; 6]) {
+    /// position `v[..3]` and orientation `v[3..]` on `step`, at host
+    /// moment `stamp`.
+    fn take_move(&mut self, tree: &mut InstanceTree, step: u64, stamp: f64, bits: u64, v: [f32; 6]) {
         let Some(id) = self.local(bits) else { return };
         if !v.iter().all(|v| v.is_finite()) || self.motion_at.get(&id).is_some_and(|at| *at >= step) {
             return;
@@ -2477,13 +2603,14 @@ impl Joined {
         if ours {
             return;
         }
-        let (Some(from), Some(_)) =
+        let (Some(from), Some(turn)) =
             (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
         else {
             return;
         };
         self.motion_at.insert(id, step);
-        self.glide_to(tree, id, from, Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+        let to = (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+        self.glide_to(tree, id, (from, turn), to, stamp);
     }
 
     /// Sends `message` on the datagram lane; `false` when it has to go
@@ -2526,11 +2653,14 @@ impl Joined {
         messages
     }
 
-    /// Moves parts on toward where the host last put them.
-    fn glide(&mut self, tree: &mut InstanceTree, dt: f32) {
+    /// Puts each part the host moves where it was a moment ago on the
+    /// host (see [`crate::smooth`]).
+    fn glide(&mut self, tree: &mut InstanceTree) {
         if self.glide.is_empty() {
             return;
         }
+        let Some(moment) = self.timeline.advance(host_clock()) else { return };
+        let delay = self.timeline.delay();
         let mut models = HashSet::new();
         for id in self.glide.keys() {
             let mut up = tree.parent(*id).ok().flatten();
@@ -2539,24 +2669,28 @@ impl Joined {
             }
             models.extend(up);
         }
-        let step = 1.0 - (-GLIDE_RATE * dt).exp();
-        self.glide.retain(|id, (to, to_turn)| {
+        self.glide.retain(|id, track| {
             let (Some(at), Some(turn)) =
                 (tree.get_vec3(*id, Property::Position), tree.get_vec3(*id, Property::Orientation))
             else {
                 return false;
             };
-            let there = (*to - at).length() < 1e-3 && (*to_turn - turn).length() < 1e-2;
-            let (pos, orientation) = if there {
-                (*to, *to_turn)
-            } else {
-                let from = playlibre_instance::Rotation::from_orientation(turn);
-                let goal = playlibre_instance::Rotation::from_orientation(*to_turn);
-                (at.lerp(*to, step), from.slerp(goal, step).to_orientation())
-            };
-            let _ = tree.set(*id, Property::Position, PropertyValue::Vec3(pos));
-            let _ = tree.set(*id, Property::Orientation, PropertyValue::Vec3(orientation));
-            !there
+            // A script here moved it since: it's the script's until the
+            // host moves it again.
+            if track.drawn.is_some_and(|drawn| drawn != (at, turn)) {
+                return false;
+            }
+            let Some((pos, orientation, forget)) = track.sample(moment, delay) else { return false };
+            if pos != at {
+                let _ = tree.set(*id, Property::Position, PropertyValue::Vec3(pos));
+            }
+            if orientation != turn {
+                let _ = tree.set(*id, Property::Orientation, PropertyValue::Vec3(orientation));
+            }
+            // As the tree keeps it (it may round).
+            track.drawn =
+                tree.get_vec3(*id, Property::Position).zip(tree.get_vec3(*id, Property::Orientation));
+            !forget
         });
         for model in models {
             crate::character::stick_to_head(tree, model);
@@ -2865,6 +2999,7 @@ impl PlaySession {
             own_model: None,
             teleports: 0,
             glide: HashMap::new(),
+            timeline: crate::smooth::Timeline::default(),
             inbox: VecDeque::new(),
             waiting: Vec::new(),
             total: 0,
@@ -2882,6 +3017,7 @@ impl PlaySession {
             udp,
             motion_at: HashMap::new(),
             stream_step: 0,
+            stream_clock: None,
             moves: 0,
             warps: 0,
         }));
@@ -3814,7 +3950,7 @@ impl PlaySession {
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
                 // Moves seen while sending the world are in it already.
-                peer.stream.take_motion();
+                peer.stream.take_motion(host_clock());
             } else {
                 StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now);
             }
@@ -3891,6 +4027,10 @@ impl PlaySession {
                 "at" => {
                     if let Some(step) = message.get("s").and_then(Json::as_u64) {
                         joined.stream_step = step;
+                    }
+                    joined.stream_clock = message.get("c").and_then(Json::as_f64);
+                    if let Some(clock) = joined.stream_clock {
+                        joined.timeline.heard(clock, host_clock());
                     }
                 }
                 "ended" => {
@@ -4095,7 +4235,7 @@ impl PlaySession {
         }
 
         self.adopt_player(&mut joined);
-        joined.glide(&mut tree.borrow_mut(), dt);
+        joined.glide(&mut tree.borrow_mut());
 
         let at = Instant::now();
         let changes = tree.borrow_mut().drain_changes();
@@ -4631,8 +4771,13 @@ mod tests {
     fn moves_go_apart_and_a_part_that_stops_is_settled_with_the_operations() {
         let mut tree = busy_tree();
         let mut replicator = Replicator { split_motion: true, ..Replicator::default() };
+        let mut clock = 10.0;
+        let mut tick = || {
+            clock += 1.0 / 60.0;
+            clock
+        };
         replicator.delta(&tree);
-        replicator.take_motion();
+        replicator.take_motion(tick());
         let ws = tree.workspace();
         let model = tree.children(ws).unwrap()[0];
         let part = tree.children(model).unwrap()[2];
@@ -4642,19 +4787,23 @@ mod tests {
         // The move goes apart; what else changed goes as usual.
         let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
         assert_eq!(ops, vec![json!({ "u": part.to_bits(), "v": { "transparency": 1.0 } })]);
-        let (motion, settled) = replicator.take_motion();
+        let (motion, settled) = replicator.take_motion(tick());
         assert!(settled.is_empty());
         assert_eq!(motion.len(), 1);
         assert_eq!((motion[0].id, motion[0].position), (part, to));
-        // Once it has kept still for a few steps, where it stopped goes with
-        // the operations too, once, in case its last datagram was lost.
+        // Once it has kept still a moment, where it stopped goes out as a
+        // move, once (so a joined computer stops it there); a little later
+        // it goes with the operations too, once, in case that was lost.
         let mut settles = Vec::new();
+        let mut stops = Vec::new();
         for _ in 0..SETTLE_STEPS + 3 {
             assert!(replicator.delta(&tree).is_empty());
-            let (motion, settled) = replicator.take_motion();
-            assert!(motion.is_empty());
+            let (motion, settled) = replicator.take_motion(tick());
+            stops.extend(motion);
             settles.extend(settled.iter().map(Op::json));
         }
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!((stops[0].id, stops[0].position), (part, to));
         assert_eq!(settles.len(), 1, "{settles:?}");
         assert_eq!(settles[0]["u"], json!(part.to_bits()));
         let read = rep::from_json(json!([settles[0].clone()]));
@@ -4666,7 +4815,32 @@ mod tests {
         let ops: Vec<Json> = plain.delta(&tree).iter().map(Op::json).collect();
         assert_eq!(ops.len(), 1);
         assert!(ops[0]["v"].get("position").is_some(), "{ops:?}");
-        assert!(plain.take_motion().0.is_empty());
+        assert!(plain.take_motion(tick()).0.is_empty());
+    }
+
+    #[test]
+    fn a_fast_host_between_physics_ticks_doesnt_stop_a_walk() {
+        // A host drawing at 240 frames a second moves a walker only every
+        // fourth step: the steps between are not a stop.
+        let mut tree = busy_tree();
+        let mut replicator = Replicator { split_motion: true, ..Replicator::default() };
+        replicator.delta(&tree);
+        let ws = tree.workspace();
+        let model = tree.children(ws).unwrap()[0];
+        let part = tree.children(model).unwrap()[2];
+        let mut stops = 0;
+        let mut settles = 0;
+        for step in 0..120 {
+            if step % 4 == 0 {
+                let to = Vec3::new(step as f32 * 0.1, 5.0, 6.0);
+                tree.set(part, Property::Position, PropertyValue::Vec3(to)).unwrap();
+            }
+            replicator.delta(&tree);
+            let (motion, settled) = replicator.take_motion(step as f64 / 240.0);
+            stops += motion.iter().filter(|m| m.position.x != step as f32 * 0.1).count();
+            settles += settled.len();
+        }
+        assert_eq!((stops, settles), (0, 0));
     }
 
     #[test]
@@ -4677,15 +4851,19 @@ mod tests {
                 class: ClassKind::Part,
                 position: Vec3::new(i as f32 * 0.37, -12.125, 1e6),
                 orientation: Vec3::new(0.0, 90.5, -179.99),
+                shifted: true,
+                turned: true,
             })
             .chain([Motion {
                 id: InstanceId::from_bits(7),
                 class: ClassKind::Part,
                 position: Vec3::new(f32::NAN, 0.0, 0.0),
                 orientation: Vec3::ZERO,
+                shifted: true,
+                turned: true,
             }])
             .collect();
-        let datagrams = motion_datagrams(42, &motion);
+        let datagrams = motion_datagrams(42, 3.25, &motion);
         assert!(datagrams.len() > 1);
         let mut seen = 0;
         for d in &datagrams {
@@ -4697,16 +4875,17 @@ mod tests {
             assert!(d.starts_with(MOTION_HEAD));
             let quick: MotionMessage = serde_json::from_slice(d).unwrap();
             assert_eq!(quick.s, 42);
+            assert_eq!(message["c"], 3.25);
             assert_eq!(quick.m.len(), message["m"].as_array().unwrap().len());
             for (i, (id, x, _, _, _, _, rz)) in quick.m.iter().enumerate() {
                 assert_eq!(*id, 1_000_000 + seen + i as u64);
-                assert_eq!(*x, (seen + i as u64) as f32 * 0.37);
-                assert_eq!(*rz, -179.99);
+                assert!((*x - (seen + i as u64) as f32 * 0.37).abs() < 6e-4);
+                assert!((*rz + 179.99).abs() < 6e-3);
             }
             for entry in message["m"].as_array().unwrap() {
                 assert_eq!(entry[0].as_u64().unwrap(), 1_000_000 + seen);
-                assert_eq!(entry[1].as_f64().unwrap() as f32, seen as f32 * 0.37);
-                assert_eq!(entry[6].as_f64().unwrap() as f32, -179.99);
+                assert!((entry[1].as_f64().unwrap() as f32 - seen as f32 * 0.37).abs() < 6e-4);
+                assert!((entry[6].as_f64().unwrap() as f32 + 179.99).abs() < 6e-3);
                 seen += 1;
             }
         }
