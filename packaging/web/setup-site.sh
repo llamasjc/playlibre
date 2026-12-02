@@ -146,7 +146,7 @@ $DOMAIN {
     header Cache-Control "no-cache"
     @downloads path /downloads/*
     header @downloads Content-Disposition attachment
-    try_files {path} /index.html
+    try_files {path} {path}index.html /index.html
     file_server
 }
 
