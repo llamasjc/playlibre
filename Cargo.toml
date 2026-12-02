@@ -6,7 +6,7 @@ exclude = ["vendor"]
 default-members = ["crates/playlibre"]
 
 [workspace.package]
-version = "0.1.33"
+version = "0.1.34"
 edition = "2024"
 rust-version = "1.97"
 license = "AGPL-3.0-only"
@@ -16,14 +16,14 @@ authors = ["PlayLibre contributors"]
 [workspace.dependencies]
 # A fast hash for maps looked up thousands of times a frame.
 foldhash = "0.2"
-playlibre-instance = { path = "crates/playlibre-instance", version = "0.1.33" }
-playlibre-script = { path = "crates/playlibre-script", version = "0.1.33" }
-playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.33" }
-playlibre-net = { path = "crates/playlibre-net", version = "0.1.33" }
-playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.33" }
-playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.33" }
-playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.33" }
-playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.33" }
+playlibre-instance = { path = "crates/playlibre-instance", version = "0.1.34" }
+playlibre-script = { path = "crates/playlibre-script", version = "0.1.34" }
+playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.34" }
+playlibre-net = { path = "crates/playlibre-net", version = "0.1.34" }
+playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.34" }
+playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.34" }
+playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.34" }
+playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.34" }
 rbx_mesh = { version = "0.8.2", default-features = false, features = ["mesh", "mesh-v1", "union-graphics", "csgphs-v8-ruzstd"] }
 thiserror = "2"
 # The clock, in a browser too (the same as std::time everywhere else).

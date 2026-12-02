@@ -3,6 +3,15 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.34 (2026-12-02)
+
+- **Games:** with display scaling on Windows and Linux (150%, 175% and so
+  on), games' GUI is laid out in the screen's real pixels, so HUDs are no
+  longer blown up and panels fit the screen.
+- **Speed:** each highlight is drawn as one merged piece, so games with
+  big highlighted areas (the factory game's domes) draw much faster.
+- **Play in browser:** the release builds the browser player reliably.
+
 ## 0.1.33 (2026-12-02)
 
 - **Multiplayer:** characters and parts the server moves now glide smoothly
