@@ -128,7 +128,12 @@ impl NetState {
 
     /// `workspace:GetServerTimeNow()`: the server's clock, read from here.
     pub(crate) fn server_time(&self) -> f64 {
-        local_time() + if self.role == NetRole::Client { self.clock_ahead() } else { 0.0 }
+        local_time() + self.server_ahead()
+    }
+
+    /// How far [`Self::server_time`] is ahead of this computer's clock.
+    pub(crate) fn server_ahead(&self) -> f64 {
+        if self.role == NetRole::Client { self.clock_ahead() } else { 0.0 }
     }
 }
 

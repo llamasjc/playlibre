@@ -291,6 +291,10 @@ fn run_phase(main: &Lua) {
     for (i, (lua, busy)) in lanes.into_iter().zip(busy).enumerate() {
         if busy { work.push((i, lua)) } else { idle.push((i, lua)) }
     }
+    let readings = crate::parallel::Readings {
+        viewport: host.world.borrow().viewport,
+        server_ahead: host.net.borrow().server_ahead(),
+    };
     let tree_rc = host.tree.rc().clone();
     let tree = tree_rc.borrow();
     let mut index = host.part_index.raw();
@@ -308,7 +312,7 @@ fn run_phase(main: &Lua) {
                         let lane = lane;
                         // SAFETY: the main thread keeps `tree` and `index`
                         // borrowed, unchanged, until every worker is joined.
-                        unsafe { crate::parallel::enter(tree, index, || run_jobs(&lane.0.1)) };
+                        unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lane.0.1)) };
                         lane
                     })
                     .expect("a thread for parallel scripts")
@@ -318,7 +322,7 @@ fn run_phase(main: &Lua) {
         let mut done = Vec::new();
         if let Some((i, lua)) = last {
             // SAFETY: as above; this thread changes nothing until the phase ends.
-            unsafe { crate::parallel::enter(tree, index, || run_jobs(&lua)) };
+            unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lua)) };
             done.push((i, lua));
         }
         for w in workers {
