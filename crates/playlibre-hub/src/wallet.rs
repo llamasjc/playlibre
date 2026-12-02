@@ -86,6 +86,8 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             renew_worn(db, &old, &data).map_err(|e| format!("could not set up the shop: {e}"))?;
         }
     }
+    db.execute("DELETE FROM items WHERE creator_id = 'playlibre' AND kind IN ('shirt', 'pants')", [])
+        .map_err(|e| format!("could not set up the shop: {e}"))?;
     for id in crate::shop::RETIRED {
         db.execute("DELETE FROM items WHERE item_id = ?1 AND creator_id = 'playlibre'", params![id])
             .map_err(|e| format!("could not set up the shop: {e}"))?;

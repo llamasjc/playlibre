@@ -11,7 +11,6 @@ const STEEL: Rgb = [160, 165, 175];
 const RED: Rgb = [200, 45, 45];
 const NAVY: Rgb = [30, 40, 80];
 const BROWN: Rgb = [120, 80, 45];
-const JEANS: Rgb = [60, 85, 140];
 const PINK: Rgb = [240, 160, 200];
 
 fn part(size: V, at: V, turn: V, shape: &str, color: Rgb, neon: bool) -> Value {
@@ -606,79 +605,14 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
     ]
 }
 
-fn clothes() -> Vec<(String, &'static str, u32, Rgb, bool)> {
-    let mut list: Vec<_> = [
-        ("Red tee", "shirt", 0, RED, false),
-        ("Blue tee", "shirt", 0, [50, 100, 200], false),
-        ("Green tee", "shirt", 0, [60, 160, 80], false),
-        ("White tee", "shirt", 0, WHITE, false),
-        ("Black tee", "shirt", 0, BLACK, false),
-        ("Jeans", "pants", 0, JEANS, false),
-        ("Black trousers", "pants", 0, BLACK, false),
-        ("Khaki trousers", "pants", 0, [190, 170, 120], false),
-        ("Gray sweatpants", "pants", 25, [130, 130, 135], false),
-        ("Gray hoodie", "shirt", 75, [130, 130, 135], true),
-        ("Denim jacket", "shirt", 100, [70, 100, 150], true),
-        ("Leather jacket", "shirt", 150, BLACK, true),
-        ("Astronaut shirt", "shirt", 125, [235, 235, 240], true),
-        ("Astronaut trousers", "pants", 75, [235, 235, 240], false),
-        ("Ninja shirt", "shirt", 75, BLACK, true),
-        ("Ninja trousers", "pants", 50, BLACK, false),
-        ("Firefighter coat", "shirt", 125, [180, 150, 90], true),
-        ("Firefighter trousers", "pants", 75, [180, 150, 90], false),
-        ("Chef jacket", "shirt", 75, WHITE, true),
-        ("Chef trousers", "pants", 50, [60, 60, 60], false),
-        ("Knight armor", "shirt", 200, STEEL, true),
-        ("Knight leggings", "pants", 125, STEEL, false),
-        ("Pirate shirt", "shirt", 100, [150, 30, 40], true),
-        ("Pirate trousers", "pants", 50, BROWN, false),
-        ("Wizard robe", "shirt", 150, [90, 50, 160], true),
-        ("Wizard trousers", "pants", 75, [90, 50, 160], false),
-        ("Builder vest", "shirt", 50, [245, 130, 30], false),
-        ("Doctor scrubs", "shirt", 75, [60, 170, 170], false),
-        ("Doctor trousers", "pants", 50, [60, 170, 170], false),
-        ("Cowboy shirt", "shirt", 75, [150, 100, 60], true),
-        ("Police shirt", "shirt", 100, NAVY, true),
-        ("Police trousers", "pants", 50, NAVY, false),
-        ("Sailor shirt", "shirt", 75, WHITE, false),
-        ("Sailor trousers", "pants", 50, NAVY, false),
-        ("Samurai robe", "shirt", 175, [120, 25, 30], true),
-    ]
-    .into_iter()
-    .map(|(name, kind, price, color, sleeves)| (name.to_owned(), kind, price, color, sleeves))
-    .collect();
-    for (color, rgb) in [
-        ("Red", [200, 40, 40]),
-        ("Blue", [40, 70, 200]),
-        ("Green", [40, 150, 60]),
-        ("Yellow", [240, 210, 50]),
-        ("Orange", [240, 130, 30]),
-        ("Purple", [120, 60, 180]),
-        ("Pink", [235, 110, 180]),
-        ("Cyan", [60, 210, 220]),
-    ] {
-        list.push((format!("{color} space suit"), "shirt", 10, rgb, true));
-        list.push((format!("{color} space suit trousers"), "pants", 5, rgb, false));
-    }
-    list
-}
-
 pub(crate) fn items() -> Vec<(String, String, &'static str, u32, Value)> {
     let id = |name: &str| format!("shop-{}", name.to_lowercase().replace(' ', "-"));
-    let mut list: Vec<_> = hats()
+    hats()
         .into_iter()
         .map(|(name, price, parts)| {
             (id(name), name.to_owned(), "hat", price, json!({ "name": name, "parts": parts }))
         })
-        .collect();
-    for (name, kind, price, color, sleeves) in clothes() {
-        let data = match kind {
-            "shirt" => json!({ "name": name, "color": color, "sleeves": sleeves }),
-            _ => json!({ "name": name, "color": color }),
-        };
-        list.push((id(&name), name, kind, price, data));
-    }
-    list
+        .collect()
 }
 
 #[cfg(test)]
@@ -692,10 +626,8 @@ mod tests {
         assert_eq!(ids.len(), items.len());
         for (_, name, kind, _, data) in &items {
             assert!(data.to_string().len() <= crate::MAX_ITEM, "{name}");
-            match *kind {
-                "hat" => assert!(playlibre_avatar::CustomHat::from_json(data).is_some(), "{name}"),
-                _ => assert!(crate::is_clothing(data), "{name}"),
-            }
+            assert_eq!(*kind, "hat");
+            assert!(playlibre_avatar::CustomHat::from_json(data).is_some(), "{name}");
         }
     }
 
