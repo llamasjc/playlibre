@@ -34,8 +34,7 @@ project in public, for example by posting from an official account.
 ## Reporting
 
 If you experience or witness unacceptable behaviour, please report it to the
-maintainers at **conduct@playlibre.net** <!-- TODO: replace with a real
-contact address before publishing --> or by messaging a maintainer
+maintainers at **conduct@playlibre.net** or by messaging a maintainer
 privately. Reports are handled confidentially, and we will not retaliate
 against anyone for reporting in good faith.
 
