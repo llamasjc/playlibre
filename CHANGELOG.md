@@ -3,6 +3,24 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **Multiplayer:** a weak Wi-Fi or phone connection no longer leaves
+  players looking at an empty blue sky. A join whose key exchange took
+  more than 10 seconds was taken for "a different version of PlayLibre"
+  and never tried again; joins now wait up to 30 seconds, and running out
+  of time is treated as the network, so the game tries again.
+- **Multiplayer:** when the connection drops, the world stays on screen
+  while the game reconnects by itself (it keeps trying until the player
+  leaves), and the new world takes its place only once it has fully
+  arrived. Games joined with a code can now reconnect at all: the code's
+  connection used to serve one connection only.
+- **Multiplayer:** a card over the game says when the player's connection
+  is weak or has dropped, and to check their Wi-Fi or mobile data, with
+  Reconnect and Leave buttons. It used to show only in the pause menu's
+  Settings. The loading screen says the same and stays up while the
+  connection comes back, instead of leaving to an empty world.
+
 ## 0.1.61 (2026-12-21)
 
 - **Frame rate:** automatic graphics aims at 200fps on computers, physics

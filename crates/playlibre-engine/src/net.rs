@@ -139,8 +139,12 @@ const FILES_BURST: f32 = 4000.0;
 const MAX_SHARED_FILE: usize = 8 * 1024 * 1024;
 const MAX_ASKS: usize = 32;
 const MOST_ACCEPTS: usize = 64;
-/// How long a computer may stay connected without saying hello.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a computer may stay connected without saying hello. Its hello
+/// comes right after the key exchange, which a weak connection can hold up
+/// for most of [`HANDSHAKE_TIMEOUT`]; at ten seconds, players on poor Wi-Fi
+/// were hung up on before they could say it. [`MAX_WAITING`] still bounds
+/// how many may wait.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(35);
 /// Each side says something at least this often (a `ka`, "keep alive",
 /// when it has nothing else to say), so the other can tell a quiet game
 /// from a connection that went away without hanging up.
@@ -236,8 +240,11 @@ const MAGIC: &[u8; 4] = b"LRXE";
 /// The most a Noise message may carry, and so each frame's plain part.
 const NOISE_MAX: usize = 65535;
 const FRAME_PLAIN: usize = NOISE_MAX - 16;
-/// How long the key exchange may take before giving up.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the key exchange may take before giving up. Weak Wi-Fi and
+/// phone signal lose and resend packets for many seconds, and a join code
+/// has to find the host first, so this is generous: running out of time is
+/// a network that was too slow, never a sign of a different version.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A byte stream that never blocks, other than a TCP socket: reads and
 /// writes that can't go ahead yet fail with [`ErrorKind::WouldBlock`], as a
@@ -310,6 +317,9 @@ pub(crate) struct Conn {
     /// Bytes from the wire not yet decrypted.
     wire_in: Vec<u8>,
     read_buf: Vec<u8>,
+    /// Joining: the host answered in plain JSON, as copies of PlayLibre
+    /// from before encryption do (see [`disagreed`](Self::disagreed)).
+    answered_plain: bool,
     /// Decrypted bytes not yet split into messages.
     received: Vec<u8>,
     /// Messages waiting to be encrypted (until the keys are agreed).
@@ -467,6 +477,7 @@ impl Conn {
             magic_seen: false,
             wire_in: Vec::new(),
             read_buf: Vec::new(),
+            answered_plain: false,
             received: Vec::new(),
             plain_out: Vec::new(),
             unsent: Vec::new(),
@@ -493,6 +504,14 @@ impl Conn {
     /// Whether the keys are agreed and messages flow.
     pub(crate) fn ready(&self) -> bool {
         matches!(self.noise, Noise::Ready(_))
+    }
+
+    /// Whether the other side answered but keys could not be agreed: a
+    /// copy of PlayLibre too old or too new to talk to (one from before
+    /// encryption answers in plain JSON). A key exchange that just never
+    /// finished, because the network was too slow or dropped, is not this.
+    fn disagreed(&self) -> bool {
+        matches!(self.noise, Noise::Failed) || self.answered_plain
     }
 
     /// Eight digits both ends of this connection see alike, once the keys
@@ -883,6 +902,9 @@ impl Conn {
             self.closed = true;
         }
         if self.closed {
+            if !self.ready() && self.side == Side::Joining && self.wire_in.first() == Some(&b'{') {
+                self.answered_plain = true;
+            }
             self.received = Vec::new();
             self.wire_in = Vec::new();
         }
@@ -4073,6 +4095,50 @@ impl PlaySession {
         Ok(())
     }
 
+    /// Starts joining the same game again after the connection was lost
+    /// (see [`can_reconnect`](Self::can_reconnect)), as the same name and
+    /// look, but into a world of its own: this session keeps showing what
+    /// it had meanwhile. Step both; once the new one has
+    /// [`arrived`](Self::arrived), show it in place of this one (see
+    /// [`EngineState::take_over_rejoin`](crate::view::EngineState)). If it
+    /// loses its connection before then, drop it and try again later.
+    ///
+    /// On a weak connection the world can take a long while to come again;
+    /// [`reconnect`](Self::reconnect) empties the world first, so players
+    /// stared at an empty sky all that time.
+    pub fn rejoin(&self) -> Result<Self, String> {
+        let Link::Client(joined) = &self.link else { return Err("not a joined game".to_owned()) };
+        let tree: SharedTree = std::rc::Rc::new(std::cell::RefCell::new(InstanceTree::new()));
+        let mut again = Self::join(tree, &joined.address, &joined.name)?;
+        if let Link::Client(fresh) = &mut again.link {
+            fresh.silence = joined.silence;
+            if let Some(look) = joined.look.clone() {
+                fresh.conn.send(&json!({ "t": "look", "look": look }));
+                fresh.look = Some(look);
+            }
+        }
+        Ok(again)
+    }
+
+    /// Whether this joined game has its whole world and the player in it,
+    /// and is still connected: a [`rejoin`](Self::rejoin) ready to be shown.
+    pub fn arrived(&self) -> bool {
+        matches!(&self.link, Link::Client(j) if !j.conn.closed && j.me.is_some())
+    }
+
+    /// How long the host of this joined game has said nothing (it sends
+    /// something at least every second while all is well), or `None` when
+    /// not joined or no longer connected. A few seconds means the network
+    /// between is struggling.
+    pub fn host_quiet(&self) -> Option<Duration> {
+        match &self.link {
+            Link::Client(j) if !j.conn.closed && j.conn.keeps_alive && j.conn.ready() => {
+                Some(j.conn.silent_for(Instant::now()))
+            }
+            _ => None,
+        }
+    }
+
     /// How many instances the session keeps records about besides the
     /// world itself (what was sent, ids matched up, effects seen): for
     /// checking that a long game doesn't keep growing.
@@ -5343,7 +5409,7 @@ impl PlaySession {
                 self.info(mark);
             }
         }
-        if joined.conn.closed && !joined.conn.ready() && joined.conn.bytes_read > 0 {
+        if joined.conn.closed && !joined.conn.ready() && joined.conn.disagreed() {
             joined.wrong_version = true;
         }
         if !joined.conn.closed && joined.conn.gone_quiet(joined.silence, Instant::now()) {

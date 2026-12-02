@@ -251,6 +251,9 @@ pub struct Rejoin {
     pub tries: u32,
     pub next: Option<std::time::Instant>,
     pub probe: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Whether this game was ever fully joined: a game that never got in
+    /// says it couldn't connect, one that did says its connection dropped.
+    pub ever_in: bool,
 }
 
 #[cfg(feature = "app")]

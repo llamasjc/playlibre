@@ -401,8 +401,7 @@ where
 /// path than usual) goes on a stream of its own instead of being lost
 /// every time; one that is merely lost on the way is lost, as the game
 /// expects.
-async fn carry_datagrams(udp: UdpSocket, connection: Connection, mut game: Option<SocketAddr>) {
-    let udp = Arc::new(udp);
+async fn carry_datagrams(udp: Arc<UdpSocket>, connection: Connection, mut game: Option<SocketAddr>) {
     let learn = game.is_none();
     let mut buf = vec![0u8; MAX_GAME_DATAGRAM];
     loop {
@@ -460,7 +459,7 @@ async fn pipe(
     tcp: TcpStream,
     connection: Connection,
     opened: bool,
-    udp: Option<(UdpSocket, Option<SocketAddr>)>,
+    udp: Option<(Arc<UdpSocket>, Option<SocketAddr>)>,
 ) {
     let datagrams = udp.map(|(udp, game)| tokio::spawn(carry_datagrams(udp, connection.clone(), game)));
     use tokio::io::AsyncWriteExt;
@@ -557,7 +556,7 @@ impl HostTunnel {
                     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                         .await
                         .ok()
-                        .map(|udp| (udp, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, game_port)))));
+                        .map(|udp| (Arc::new(udp), Some(SocketAddr::from((Ipv4Addr::LOCALHOST, game_port)))));
                     shared.connections.fetch_add(1, Ordering::Relaxed);
                     pipe(tcp, connection, false, udp).await;
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
@@ -929,8 +928,12 @@ pub fn check_reachable(code: &str) -> Reachability {
 // Joining
 // ---------------------------------------------------------------------------
 
-/// A local address that leads to the host a join code points at.
-/// Dropping it ends the connection.
+/// How long a join may spend finding and reaching the host before the game
+/// is told it couldn't (it then tries again).
+const REACH_WAIT: Duration = Duration::from_secs(25);
+
+/// A local address that leads to the host a join code points at, each
+/// time the game connects to it. Dropping it ends the connection.
 pub struct JoinTunnel {
     local: SocketAddr,
     code: String,
@@ -969,23 +972,57 @@ impl JoinTunnel {
             let Ok(listener) = TcpListener::from_std(listener) else {
                 return shared.fail("could not start networking");
             };
-            // The game connects once, so one TCP connection is all we serve.
-            let Ok((tcp, _)) = listener.accept().await else { return };
-            drop(listener);
-            let endpoint = match bind(&identity, network, Vec::new()).await {
-                Ok(endpoint) => endpoint,
-                Err(e) => return shared.fail(e),
+            let Ok(udp) = UdpSocket::from_std(udp) else {
+                return shared.fail("could not start networking");
             };
-            *shared.endpoint.lock().unwrap() = Some(endpoint.clone());
-            let connection = match endpoint.connect(host, ALPN).await {
-                Ok(connection) => connection,
-                Err(e) => return shared.fail(format!("could not reach the host: {e}")),
-            };
-            shared.connections.store(1, Ordering::Relaxed);
-            let udp = UdpSocket::from_std(udp).ok().map(|udp| (udp, None));
-            pipe(tcp, connection, true, udp).await;
-            shared.connections.store(0, Ordering::Relaxed);
-            endpoint.close().await;
+            let udp = Arc::new(udp);
+            let mut endpoint: Option<Endpoint> = None;
+            let mut last: Option<Connection> = None;
+            // The game connects again when its connection drops (weak
+            // Wi-Fi, a phone between towers), so each time it does the host
+            // is reached afresh, until the tunnel is dropped.
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Some(old) = last.take() {
+                    // The game gave up on it: let it go now rather than
+                    // when the network notices.
+                    old.close(0u32.into(), b"again");
+                }
+                let ready = match &endpoint {
+                    Some(endpoint) => endpoint.clone(),
+                    None => match bind(&identity, network, Vec::new()).await {
+                        Ok(bound) => {
+                            *shared.endpoint.lock().unwrap() = Some(bound.clone());
+                            endpoint = Some(bound.clone());
+                            bound
+                        }
+                        Err(e) => {
+                            shared.fail(e);
+                            continue;
+                        }
+                    },
+                };
+                let connection =
+                    match tokio::time::timeout(REACH_WAIT, ready.connect(host.clone(), ALPN)).await {
+                        Ok(Ok(connection)) => connection,
+                        Ok(Err(e)) => {
+                            // Dropping `tcp` tells the game; it tries again.
+                            shared.fail(format!("could not reach the host: {e}"));
+                            continue;
+                        }
+                        Err(_) => {
+                            shared.fail("could not reach the host: no answer");
+                            continue;
+                        }
+                    };
+                *shared.error.lock().unwrap() = None;
+                last = Some(connection.clone());
+                let (shared, udp) = (shared.clone(), udp.clone());
+                tokio::spawn(async move {
+                    shared.connections.fetch_add(1, Ordering::Relaxed);
+                    pipe(tcp, connection, true, Some((udp, None))).await;
+                    shared.connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
         })?;
         Ok(Self { local, code: code.trim().to_owned(), status, _stop: stop })
     }
