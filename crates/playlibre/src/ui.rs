@@ -848,7 +848,7 @@ pub fn editor_ui(
                 egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => playlibre_script::TouchPhase::Ended,
             };
-            let at = pos - central.min;
+            let at = (pos - central.min) / gui::gui_px(&ctx);
             screen_touches.touches.push(playlibre_engine::devices::ScreenTouch {
                 id,
                 phase,
@@ -905,7 +905,9 @@ pub fn editor_ui(
     }
     editor.gizmo_active = gizmo_hot;
     if let Some(session) = engine.session.as_mut() {
-        session.set_viewport(central.width(), central.height());
+        // In the game's GUI pixels (see `gui::gui_px`).
+        let px = gui::gui_px(&ctx);
+        session.set_viewport(central.width() / px, central.height() / px);
     }
 
     // Where the mouse points, for scripts' `Player:GetMouse()`.
@@ -919,8 +921,8 @@ pub fn editor_ui(
                 playlibre_script::MouseRay {
                     origin: playlibre_instance::Vec3::new(o.x, o.y, o.z),
                     direction: playlibre_instance::Vec3::new(d.x, d.y, d.z),
-                    x: pointer.map_or(0.0, |p| p.x - central.min.x),
-                    y: pointer.map_or(0.0, |p| p.y - central.min.y),
+                    x: pointer.map_or(0.0, |p| (p.x - central.min.x) / gui::gui_px(&ctx)),
+                    y: pointer.map_or(0.0, |p| (p.y - central.min.y) / gui::gui_px(&ctx)),
                 }
             });
         session.set_mouse(ray);
