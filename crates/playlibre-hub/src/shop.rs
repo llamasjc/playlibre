@@ -204,22 +204,23 @@ fn hats() -> Vec<(&'static str, u32, Vec<Value>)> {
                 b([0.1, 0.15, 0.1], [0.0, 1.05, 0.0], [120, 30, 50]),
             ],
         ),
-        ("Nerd glasses", 50, {
-            // Thick black rims round clear lenses, so the eyes show.
-            let mut parts = Vec::new();
-            for x in [-0.38f32, 0.38] {
-                parts.push(b([0.6, 0.09, 0.08], [x, 0.35, -0.76], BLACK));
-                parts.push(b([0.6, 0.09, 0.08], [x, -0.13, -0.76], BLACK));
-                parts.push(b([0.09, 0.57, 0.08], [x - 0.255, 0.11, -0.76], BLACK));
-                parts.push(b([0.09, 0.57, 0.08], [x + 0.255, 0.11, -0.76], BLACK));
-                parts.push(json!({ "size": [0.42, 0.4, 0.05], "at": [x, 0.11, -0.76], "turn": FLAT,
-                        "shape": "Block", "color": [200, 230, 255], "neon": false, "transparency": 0.8 }));
-            }
-            parts.push(b([0.16, 0.07, 0.08], [0.0, 0.2, -0.76], BLACK));
-            parts.push(b([0.08, 0.08, 1.4], [-0.84, 0.28, -0.1], BLACK));
-            parts.push(b([0.08, 0.08, 1.4], [0.84, 0.28, -0.1], BLACK));
-            parts
-        }),
+        (
+            "Nerd glasses",
+            50,
+            // One pair: two frames with their lenses, a bridge between
+            // them, and hinges out to the arms along the sides of the head.
+            vec![
+                b([0.55, 0.42, 0.06], [-0.38, 0.1, -0.73], BLACK),
+                b([0.55, 0.42, 0.06], [0.38, 0.1, -0.73], BLACK),
+                b([0.4, 0.26, 0.06], [-0.38, 0.1, -0.75], [200, 230, 255]),
+                b([0.4, 0.26, 0.06], [0.38, 0.1, -0.75], [200, 230, 255]),
+                b([0.24, 0.1, 0.06], [0.0, 0.15, -0.73], BLACK),
+                b([0.22, 0.1, 0.06], [-0.74, 0.15, -0.73], BLACK),
+                b([0.22, 0.1, 0.06], [0.74, 0.15, -0.73], BLACK),
+                b([0.06, 0.1, 1.26], [-0.81, 0.15, -0.13], BLACK),
+                b([0.06, 0.1, 1.26], [0.81, 0.15, -0.13], BLACK),
+            ],
+        ),
         (
             "Bucket hat",
             75,
@@ -696,6 +697,37 @@ mod tests {
                 _ => assert!(crate::is_clothing(data), "{name}"),
             }
         }
+    }
+
+    #[test]
+    fn the_nerd_glasses_are_one_piece() {
+        let data = super::items().into_iter().find(|i| i.1 == "Nerd glasses").unwrap().4;
+        let boxes: Vec<([f64; 3], [f64; 3])> = data["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let v = |k: &str| [0, 1, 2].map(|i| p[k][i].as_f64().unwrap());
+                (v("at"), v("size"))
+            })
+            .collect();
+        // Boxes touch when they meet (or overlap) along every axis.
+        let touch = |a: usize, b: usize| {
+            (0..3).all(|i| {
+                (boxes[a].0[i] - boxes[b].0[i]).abs() <= (boxes[a].1[i] + boxes[b].1[i]) * 0.5 + 1e-4
+            })
+        };
+        let mut joined = vec![0];
+        let mut k = 0;
+        while k < joined.len() {
+            for other in 0..boxes.len() {
+                if !joined.contains(&other) && touch(joined[k], other) {
+                    joined.push(other);
+                }
+            }
+            k += 1;
+        }
+        assert_eq!(joined.len(), boxes.len(), "loose parts: {boxes:?}");
     }
 
     #[test]
