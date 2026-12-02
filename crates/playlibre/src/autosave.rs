@@ -199,6 +199,14 @@ mod tests {
     use super::*;
     use playlibre_instance::{ClassKind, Property, PropertyValue, Vec3};
 
+    /// Deleting a copy anywhere drops background writes that haven't
+    /// started yet, so tests that write or delete copies take turns.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("playlibre-autosave-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -216,6 +224,7 @@ mod tests {
 
     #[test]
     fn a_copy_comes_back_as_it_was() {
+        let _serial = serial();
         let dir = scratch("back");
         assert_eq!(read(&dir), None);
         write(&dir, &world(), Some(Path::new("/games/castle.lrx"))).unwrap();
@@ -233,6 +242,7 @@ mod tests {
 
     #[test]
     fn a_copy_written_on_its_own_thread_lands_unless_deleted_first() {
+        let _serial = serial();
         let dir = scratch("thread");
         write_in_background(&dir, world(), None);
         let began = std::time::Instant::now();
@@ -254,6 +264,7 @@ mod tests {
 
     #[test]
     fn copies_are_written_after_a_minute_and_deleted_once_saved() {
+        let _serial = serial();
         let dir = scratch("tick");
         let mut auto = Autosave::default();
         let save = |d: &Path| write(d, &world(), None);
@@ -275,6 +286,7 @@ mod tests {
 
     #[test]
     fn a_copy_being_offered_is_left_alone() {
+        let _serial = serial();
         let dir = scratch("held");
         write(&dir, &world(), None).unwrap();
         let mut auto = Autosave::default();
