@@ -636,7 +636,7 @@ pub struct NewItem {
     /// Who made it: items always belong to someone.
     pub creator_id: String,
     pub name: String,
-    /// What kind of thing it is: "hat", "shirt" or "pants" (trousers).
+    /// What kind of thing it is: "hat".
     pub kind: String,
     /// The item itself, as the app saves it.
     pub data: serde_json::Value,
@@ -1828,21 +1828,7 @@ fn save_account(
     }
 }
 
-/// What the catalog sells: hats, and shirts and trousers ("pants").
-pub const ITEM_KINDS: [&str; 3] = ["hat", "shirt", "pants"];
-
-/// Whether `data` is a shirt or trousers: `{"name", "color": [r, g, b], "sleeves"}`.
-fn is_clothing(data: &serde_json::Value) -> bool {
-    let color = data
-        .get("color")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|c| c.len() == 3 && c.iter().all(|n| n.as_u64().is_some_and(|n| n <= 255)));
-    let sleeves = data.get("sleeves").is_none_or(serde_json::Value::is_boolean);
-    let only_these = data
-        .as_object()
-        .is_some_and(|o| o.keys().all(|k| ["name", "color", "sleeves"].contains(&k.as_str())));
-    color && sleeves && only_these
-}
+pub const ITEM_KINDS: [&str; 1] = ["hat"];
 
 async fn share_item(
     State(db): State<Db>,
@@ -1855,23 +1841,15 @@ async fn share_item(
     }
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if !ITEM_KINDS.contains(&item.kind.as_str()) {
-        return bad("the catalog takes hats, shirts and trousers");
+        return bad("the catalog takes hats");
     }
     let name = clip(&item.name);
     if name.is_empty() || name != item.name {
         return bad("an item needs a name, without spaces at the ends");
     }
     let data = item.data.to_string();
-    let fits = match item.kind.as_str() {
-        "hat" => item.data.get("parts").is_some_and(serde_json::Value::is_array),
-        _ => is_clothing(&item.data),
-    };
-    if data.len() > MAX_ITEM || !fits {
-        return bad(if item.kind == "hat" {
-            "that is not a hat the catalog can take"
-        } else {
-            "clothes need a colour, as [red, green, blue] from 0 to 255"
-        });
+    if data.len() > MAX_ITEM || !item.data.get("parts").is_some_and(serde_json::Value::is_array) {
+        return bad("that is not a hat the catalog can take");
     }
     if !verify(
         &item.creator_id,
@@ -1982,7 +1960,7 @@ async fn list_items(State(db): State<Db>, Query(query): Query<CatalogQuery>) -> 
     Json(items_where(
         &db,
         &format!(
-            "(i.name LIKE ?1 OR COALESCE(a.name, '') LIKE ?1) AND (?2 IS NULL OR i.kind = ?2) AND {price}"
+            "(i.name LIKE ?1 OR COALESCE(a.name, '') LIKE ?1) AND i.kind = 'hat' AND (?2 IS NULL OR i.kind = ?2) AND {price}"
         ),
         params![pattern, kind],
         order,
@@ -3143,7 +3121,7 @@ impl HubClient {
         self.shop(search, "", "", "")
     }
 
-    /// The Marketplace's avatar items: `kind` "hat", "shirt" or "pants";
+    /// The Marketplace's avatar items: `kind` "hat";
     /// `sort` "new", "cheap", "dear" or "name"; `price` "free" or "paid".
     /// Empty means any.
     pub fn shop(&self, search: &str, kind: &str, sort: &str, price: &str) -> Result<Vec<Item>, String> {

@@ -928,7 +928,7 @@ impl Platform {
         ui.add_space(6.0);
         let q = &mut self.shop_query;
         for (choices, chosen) in [
-            (&[("", "All"), ("hat", "Hats"), ("shirt", "Shirts"), ("pants", "Trousers")][..], &mut q.kind),
+            (&[("", "All"), ("hat", "Hats")][..], &mut q.kind),
             (&[("", "Any price"), ("free", "Free"), ("paid", "Paid")][..], &mut q.price),
             (
                 &[

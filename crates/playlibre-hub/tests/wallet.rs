@@ -197,7 +197,7 @@ fn free_items_go_in_the_inventory() {
     let hats = hub.shop("", "hat", "cheap", "").unwrap();
     assert_eq!(hats.first().map(|i| i.price), Some(0));
     assert!(hats.windows(2).all(|w| w[0].price <= w[1].price));
-    assert!(hub.shop("", "shirt", "", "").unwrap().iter().all(|i| i.kind == "shirt"));
+    assert!(hub.shop("", "", "", "").unwrap().iter().all(|i| i.kind == "hat"));
     assert!(hub.shop("", "", "", "paid").unwrap().iter().all(|i| i.price > 0));
     assert!(hub.shop("", "", "", "free").unwrap().iter().any(|i| i.item_id == hat.item_id));
     let dear = hub.shop("", "", "dear", "").unwrap();

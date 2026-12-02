@@ -2773,9 +2773,6 @@ function limitedPanel() {
   ];
 }
 
-/** For now only Hat-Makers (the Hub's owners give it out, and are ones themselves) make catalog hats. */
-const mayMakeItems = () => Boolean(data.me && (data.me.hat_maker || data.me.admin));
-
 /** The account's Credits, at the top right by its name. */
 function creditsChip() {
   loadWallet();
@@ -2891,14 +2888,10 @@ function avatar() {
     ];
   } else {
     const slot = SLOTS[avatarTab];
-    const clothes = owned.map((item) => [item, readClothing(item.data)]).filter(([, c]) => c);
-    const same = (c) => JSON.stringify(look[slot] || null) === JSON.stringify(c);
     panel = [
       el('div', { class: 'caps' }, 'Colour'), swatches(avatarTab, AVATAR.clothes),
-      el('div', { class: 'owns' },
-        tile(!look[slot], lookPicture({ ...look, [slot]: undefined, item: undefined, hat: 'No hat' }, 'body', 84), 'None', () => { delete look[slot]; changed(); }),
-        clothes.map(([item, c]) => tile(same(c), itemPicture(item, 84), item.name, () => { look[slot] = c; wear(item); changed(); }))),
-      !clothes.length && none,
+      look[slot] && el('div', { class: 'owns' },
+        tile(false, lookPicture({ ...look, [slot]: undefined, item: undefined, hat: 'No hat' }, 'body', 84), 'None', () => { delete look[slot]; changed(); })),
     ];
   }
   const save = el('button', { class: 'btn go', onclick: () => saveAccount(save) }, icon(ICON.check), 'Save');
@@ -2914,50 +2907,6 @@ function avatar() {
           el('button', { class: 'chip', onclick: () => { draft.look = lookFor(0n); changed(); } }, 'Back to the usual look')),
         draft.message && status(draft.message.text, draft.message.kind))),
   ];
-}
-
-const clothesForm = { name: '', kind: 'shirt', color: '#2060c0', sleeves: false, busy: false };
-
-/** Shares a shirt or trousers to the catalog (Hat-Makers only, as hats). */
-async function shareClothes() {
-  const f = clothesForm;
-  const name = f.name.trim();
-  if (!name || f.busy) return;
-  f.busy = true;
-  render();
-  const data = { color: f.color.match(/[0-9a-f]{2}/gi).map((h) => parseInt(h, 16)), name };
-  if (f.kind === 'shirt') data.sleeves = f.sleeves;
-  // Keys in the order the Hub writes them, as the signature covers the text.
-  const time = hubNow();
-  const signature = signText(secretKey(), `playlibre item\n${session.playerId}\n${name}\n${f.kind}\n${JSON.stringify(data)}\n${time}`);
-  try {
-    await api('/catalog', { method: 'POST', body: { creator_id: session.playerId, name, kind: f.kind, data, time, signature } });
-    flash = { text: `${name} is in the Marketplace.` };
-    f.name = '';
-    shop.key = null;
-    walletInfo = null;
-  } catch (e) {
-    flash = { text: e.message, kind: 'error' };
-  }
-  f.busy = false;
-  render();
-}
-
-function clothesMaker() {
-  const f = clothesForm;
-  const kind = pickFrom({ shirt: 'Shirt', pants: 'Trousers' }, f.kind);
-  kind.addEventListener('change', () => { f.kind = kind.value; render(); });
-  const colour = el('input', { type: 'color', class: 'swatch pick', value: f.color });
-  colour.addEventListener('change', () => { f.color = colour.value; });
-  const sleeves = el('input', { type: 'checkbox', checked: f.sleeves });
-  sleeves.addEventListener('change', () => { f.sleeves = sleeves.checked; });
-  return el('div', { class: 'form manage' },
-    el('div', { class: 'caps' }, 'Make clothes'),
-    el('label', { class: 'field' }, el('span', {}, 'Name'), el('input', { type: 'text', maxlength: 40, value: f.name, oninput: (e) => { f.name = e.target.value; } })),
-    el('label', { class: 'field' }, el('span', {}, 'Kind'), kind),
-    el('label', { class: 'field' }, el('span', {}, 'Colour'), colour),
-    f.kind === 'shirt' && el('label', { class: 'field' }, el('span', {}, 'Long sleeves'), sleeves),
-    el('div', { class: 'form-actions' }, el('button', { class: 'btn go small', disabled: f.busy, onclick: shareClothes }, icon(ICON.check), 'Add to the Marketplace')));
 }
 
 function profile() {
@@ -4099,7 +4048,6 @@ function itemList() {
   else if (!shop.list.length) out.push(el('div', { class: 'empty' }, 'Nothing here yet.'));
   else out.push(el('div', { class: 'shop' }, shop.list.map(itemCard)));
   if (session) out.push(limitedPanel());
-  if (mayMakeItems()) out.push(clothesMaker());
   return out;
 }
 
@@ -4119,7 +4067,7 @@ function assetList() {
   return out;
 }
 
-const SHOP_KINDS = [['', 'All'], ['hat', 'Hats'], ['shirt', 'Shirts'], ['pants', 'Trousers'], ['model', 'Models'], ['plugin', 'Plugins']];
+const SHOP_KINDS = [['', 'All'], ['hat', 'Hats'], ['model', 'Models'], ['plugin', 'Plugins']];
 
 function marketPage() {
   if (route.id) return marketItemPage(route.id);

@@ -860,28 +860,10 @@ impl Menu {
                                     look.pants = None;
                                 }
                             }
-                            for item in &mine {
-                                let Some(shown) = crate::browse::item_look(item) else { continue };
-                                let (wearing, offered) = if shirts {
-                                    (&look.shirt, &shown.shirt)
-                                } else {
-                                    (&look.pants, &shown.pants)
-                                };
-                                let on = wearing.is_some() && wearing == offered;
-                                if tile(ui, &shown, false, &item.name, on).clicked() {
-                                    let offered = offered.clone();
-                                    if shirts {
-                                        look.shirt = offered;
-                                    } else {
-                                        look.pants = offered;
-                                    }
-                                    worn = Some(item.item_id.clone());
-                                }
-                            }
                         });
                     }
                 }
-                if self.part != Part::Body && mine.is_empty() {
+                if self.part == Part::Hats && mine.is_empty() {
                     ui.add_space(6.0);
                     if platform.inventory_loading() {
                         ui.spinner();
