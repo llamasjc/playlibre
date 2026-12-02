@@ -8,20 +8,24 @@
 # Linux x86_64. Luau, the scripting language, is C++, and a browser has no C
 # library, so the first run also downloads the WASI SDK (a clang and C
 # library for WebAssembly) and builds the C++ exception support it lacks
-# from LLVM's sources; both are kept in target/web-tools for next time.
+# from LLVM's sources; both are kept in ~/.cache/playlibre-web-tools (or
+# $PLAYLIBRE_WEB_TOOLS) for next time. They stay out of target/ because the
+# release's Rust cache saves target/ with every file it doesn't know removed,
+# which left an LLVM folder with no sources in it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="${1:-$root/target/web-player}"
-tools="$root/target/web-tools"
+tools="${PLAYLIBRE_WEB_TOOLS:-$HOME/.cache/playlibre-web-tools}"
 WASI_SDK_VERSION=30
 LLVM_TAG=llvmorg-21.1.8
 mkdir -p "$tools" "$out"
 out="$(cd "$out" && pwd)"
 
 sdk="$tools/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux"
-if [ ! -x "$sdk/bin/clang" ]; then
+if [ ! -x "$sdk/bin/clang" ] || [ ! -f "$sdk/share/wasi-sysroot/lib/wasm32-wasip1/libc++.a" ]; then
     echo "== Downloading WASI SDK $WASI_SDK_VERSION"
+    rm -rf "$sdk"
     curl -fsSL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$WASI_SDK_VERSION/wasi-sdk-$WASI_SDK_VERSION.0-x86_64-linux.tar.gz" \
         | tar xz -C "$tools"
 fi
@@ -31,10 +35,20 @@ libs="$sysroot/lib/wasm32-wasip1"
 # C++ exceptions for WebAssembly: the WASI SDK's libc++abi is built without
 # them, but Luau's parser reports mistakes in scripts by throwing.
 eh="$tools/eh-$LLVM_TAG"
+cxxabi_sources=(cxa_aux_runtime cxa_default_handlers cxa_demangle cxa_exception_storage cxa_guard cxa_handlers
+    cxa_vector cxa_virtual stdlib_exception stdlib_stdexcept stdlib_typeinfo stdlib_new_delete
+    abort_message fallback_malloc private_typeinfo cxa_exception cxa_personality)
 if [ ! -f "$eh/libcxxabi_eh.a" ]; then
     echo "== Building C++ exception support ($LLVM_TAG)"
     src="$tools/llvm-$LLVM_TAG"
-    if [ ! -d "$src/libcxxabi" ]; then
+    # Fetch LLVM again unless every source this needs is there: a half-saved
+    # or half-downloaded copy has the folders without the files.
+    complete=1
+    for f in "${cxxabi_sources[@]}"; do
+        [ -f "$src/libcxxabi/src/$f.cpp" ] || complete=0
+    done
+    [ -f "$src/libunwind/src/Unwind-wasm.c" ] && [ -d "$src/libcxx/include" ] || complete=0
+    if [ "$complete" = 0 ]; then
         rm -rf "$src"
         git clone -q --depth 1 --filter=blob:none --sparse --branch "$LLVM_TAG" https://github.com/llvm/llvm-project.git "$src"
         git -C "$src" sparse-checkout set libcxxabi libunwind libcxx/include libcxx/src
@@ -44,9 +58,7 @@ if [ ! -f "$eh/libcxxabi_eh.a" ]; then
         -D_LIBCPP_BUILDING_LIBRARY -D_LIBCXXABI_BUILDING_LIBRARY -DLIBCXXABI_NON_DEMANGLING_TERMINATE
         -D_LIBCXXABI_HAS_NO_THREADS -D_LIBCPP_HAS_NO_THREADS
         -I "$src/libcxxabi/include" -I "$src/libcxx/src" -I "$src/libcxx/src/include" -I "$src/libunwind/include")
-    for f in cxa_aux_runtime cxa_default_handlers cxa_demangle cxa_exception_storage cxa_guard cxa_handlers \
-        cxa_vector cxa_virtual stdlib_exception stdlib_stdexcept stdlib_typeinfo stdlib_new_delete \
-        abort_message fallback_malloc private_typeinfo cxa_exception cxa_personality; do
+    for f in "${cxxabi_sources[@]}"; do
         "$sdk/bin/clang++" "${flags[@]}" -std=c++23 -c "$src/libcxxabi/src/$f.cpp" -o "$eh/obj/$f.o"
     done
     "$sdk/bin/clang" "${flags[@]}" -std=c11 -D_LIBUNWIND_HIDE_SYMBOLS -D_LIBUNWIND_HAS_NO_THREADS \

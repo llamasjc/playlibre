@@ -95,7 +95,8 @@ bash packaging/web/build-player.sh web/player   # then serve web/ as below
 
 The first run downloads the WASI SDK and builds C++ exception support from
 LLVM's sources (Luau is C++, and a browser has no C library); later runs
-reuse them from `target/web-tools`.
+reuse them from `~/.cache/playlibre-web-tools` (set `PLAYLIBRE_WEB_TOOLS` to
+keep them somewhere else).
 
 ## Putting it online
 

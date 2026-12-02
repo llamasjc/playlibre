@@ -579,7 +579,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@v4
         with:
-          path: target/web-tools
+          # Outside target/: the Rust cache above saves target/ with unknown
+          # files removed, which broke the LLVM sources kept there.
+          path: ~/.cache/playlibre-web-tools
           key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
       - name: Build
         run: |
