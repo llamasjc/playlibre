@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
-use playlibre_instance::{ClassKind, Color3, EnumValue, InstanceId, InstanceTree, PartShape, Property};
+use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, PartShape, Property};
 
 use crate::view::{EngineSet, EngineState, PartMeshes};
 
@@ -383,24 +383,110 @@ pub fn particle_count(world: &World) -> usize {
 // Highlights
 // ---------------------------------------------------------------------------
 
-/// The fill and outline drawn over one part for one highlight.
-struct Overlay {
-    fill: Entity,
-    outline: Entity,
-}
-
 /// Fill colour and transparency, then outline colour and transparency.
 type HighlightLook = (Vec3, f32, Vec3, f32);
 
+/// One highlight, drawn as one merged fill (and, for a few parts, one
+/// merged outline) over all its parts: a dome of a thousand triangles is
+/// two see-through draws instead of two thousand, and its meshes are made
+/// again only when its parts change, not every frame.
 struct HighlightState {
     fill: Handle<StandardMaterial>,
     outline: Handle<StandardMaterial>,
     look: HighlightLook,
-    parts: HashMap<InstanceId, Overlay>,
+    /// What the meshes were made from (0 before they were).
+    print: u64,
+    fill_entity: Option<Entity>,
+    outline_entity: Option<Entity>,
+}
+
+impl HighlightState {
+    fn clear(&mut self, commands: &mut Commands) {
+        for e in [self.fill_entity.take(), self.outline_entity.take()].into_iter().flatten() {
+            commands.entity(e).despawn();
+        }
+        self.print = 0;
+    }
 }
 
 #[derive(Resource, Default)]
 struct Highlights(HashMap<InstanceId, HighlightState>);
+
+/// A highlighted part: its shape, and where and how big it is.
+#[derive(Clone, Copy)]
+struct Piece {
+    shape: PartShape,
+    pos: Vec3,
+    rot: Quat,
+    size: Vec3,
+}
+
+/// The pieces' shapes, each grown by `grow` studs, as one mesh in the
+/// world's frame, and its bounds.
+fn merged(
+    meshes: &Assets<Mesh>,
+    part_meshes: &PartMeshes,
+    pieces: &[Piece],
+    grow: f32,
+) -> Option<(Mesh, bevy::camera::primitives::Aabb)> {
+    use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for piece in pieces {
+        let Some(mesh) = meshes.get(&part_meshes.get(piece.shape)) else { continue };
+        let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            continue;
+        };
+        let affine = Transform::from_translation(piece.pos)
+            .with_rotation(piece.rot)
+            .with_scale(piece.size + Vec3::splat(grow))
+            .compute_affine();
+        let turn = Mat3::from(affine.matrix3).inverse().transpose();
+        let base = positions.len() as u32;
+        for p in points {
+            let at = affine.transform_point3(Vec3::from_array(*p));
+            lo = lo.min(at);
+            hi = hi.max(at);
+            positions.push(at.to_array());
+        }
+        match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+            Some(VertexAttributeValues::Float32x3(n)) if n.len() == points.len() => {
+                normals
+                    .extend(n.iter().map(|n| (turn * Vec3::from_array(*n)).normalize_or_zero().to_array()));
+            }
+            _ => normals.extend(std::iter::repeat_n([0.0, 1.0, 0.0], points.len())),
+        }
+        match mesh.indices() {
+            Some(list) => indices.extend(list.iter().map(|i| base + i as u32)),
+            None => indices.extend(base..base + points.len() as u32),
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let mesh = Mesh::new(PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_indices(Indices::U32(indices));
+    Some((mesh, bevy::camera::primitives::Aabb::from_min_max(lo, hi)))
+}
+
+/// A fingerprint of the pieces, to tell when the meshes must be made again.
+fn print_of(pieces: &[Piece], outlined: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    outlined.hash(&mut h);
+    for p in pieces {
+        (p.shape as u8).hash(&mut h);
+        for v in [p.pos.to_array(), p.size.to_array()] {
+            v.map(f32::to_bits).hash(&mut h);
+        }
+        p.rot.to_array().map(f32::to_bits).hash(&mut h);
+    }
+    h.finish() | 1
+}
 
 /// How far the outline sticks out past the part, in studs.
 const OUTLINE: f32 = 0.22;
@@ -435,8 +521,8 @@ fn sync_highlights(
     part_meshes: Option<Res<PartMeshes>>,
     mut highlights: ResMut<Highlights>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
-    mut transforms: Query<&mut Transform>,
     time: Res<Time>,
 ) {
     let Some(part_meshes) = part_meshes else { return };
@@ -490,10 +576,7 @@ fn sync_highlights(
         if wanted.contains_key(id) {
             return true;
         }
-        for o in state.parts.values() {
-            commands.entity(o.fill).despawn();
-            commands.entity(o.outline).despawn();
-        }
+        state.clear(&mut commands);
         false
     });
     for (id, (look, parts)) in wanted {
@@ -503,7 +586,9 @@ fn sync_highlights(
                 fill: materials.add(fill),
                 outline: materials.add(outline),
                 look,
-                parts: HashMap::new(),
+                print: 0,
+                fill_entity: None,
+                outline_entity: None,
             }
         });
         if state.look != look {
@@ -516,71 +601,101 @@ fn sync_highlights(
             }
             state.look = look;
         }
-        let keep: HashSet<InstanceId> = parts.iter().copied().collect();
-        state.parts.retain(|part, o| {
-            if keep.contains(part) {
-                return true;
-            }
-            commands.entity(o.fill).despawn();
-            commands.entity(o.outline).despawn();
-            false
-        });
         // The reference platform outlines a highlighted model once, around its silhouette.
         // Outlining each of many parts instead (a dome of a thousand
         // triangles) piles the outlines up where the parts meet, as dots
         // and seams, so a model of many parts gets the fill only.
         let outlined = parts.len() <= 16;
         let fill_grow = if outlined { 0.04 } else { 0.0 };
-        for part in parts {
-            let (Some(pos), Some(size)) =
-                (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Size))
-            else {
-                continue;
-            };
-            let rot = crate::physics::orientation_quat(
-                tree.get_vec3(part, Property::Orientation).unwrap_or_default(),
-            );
-            let shape = match tree.get_enum(part, Property::Shape) {
-                Some(EnumValue::Shape(s)) => s,
-                _ => PartShape::Block,
-            };
-            let size = to_bevy(size);
-            let at = |grow: f32| {
-                Transform::from_translation(to_bevy(pos))
-                    .with_rotation(rot)
-                    .with_scale(size + Vec3::splat(grow))
-            };
-            match state.parts.get(&part) {
-                Some(o) => {
-                    if let Ok(mut t) = transforms.get_mut(o.fill) {
-                        t.set_if_neq(at(fill_grow));
-                    }
-                    if let Ok(mut t) = transforms.get_mut(o.outline) {
-                        t.set_if_neq(at(OUTLINE));
-                    }
-                }
-                None => {
-                    let mesh = part_meshes.get(shape);
-                    let fill = commands
-                        .spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(state.fill.clone()),
-                            at(fill_grow),
-                            bevy::light::NotShadowCaster,
-                        ))
-                        .id();
-                    let outline = commands
-                        .spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(state.outline.clone()),
-                            at(OUTLINE),
-                            bevy::light::NotShadowCaster,
-                            if outlined { Visibility::Inherited } else { Visibility::Hidden },
-                        ))
-                        .id();
-                    state.parts.insert(part, Overlay { fill, outline });
-                }
-            }
+        let pieces: Vec<Piece> = parts
+            .iter()
+            .filter_map(|part| {
+                Some(Piece {
+                    shape: crate::view::part_shape(&tree, *part),
+                    pos: to_bevy(tree.get_vec3(*part, Property::Position)?),
+                    rot: crate::physics::orientation_quat(
+                        tree.get_vec3(*part, Property::Orientation).unwrap_or_default(),
+                    ),
+                    size: to_bevy(tree.get_vec3(*part, Property::Size)?),
+                })
+            })
+            .collect();
+        let print = print_of(&pieces, outlined);
+        if print == state.print {
+            continue;
         }
+        state.print = print;
+        let fill = merged(&meshes, &part_meshes, &pieces, fill_grow);
+        let outline = outlined.then(|| merged(&meshes, &part_meshes, &pieces, OUTLINE)).flatten();
+        let mut show = |entity: &mut Option<Entity>,
+                        made: Option<(Mesh, bevy::camera::primitives::Aabb)>,
+                        material: &Handle<StandardMaterial>| {
+            match (made, *entity) {
+                (Some((mesh, aabb)), Some(e)) => {
+                    commands.entity(e).insert((Mesh3d(meshes.add(mesh)), aabb));
+                }
+                (Some((mesh, aabb)), None) => {
+                    *entity = Some(
+                        commands
+                            .spawn((
+                                Mesh3d(meshes.add(mesh)),
+                                MeshMaterial3d(material.clone()),
+                                Transform::IDENTITY,
+                                aabb,
+                                bevy::light::NotShadowCaster,
+                            ))
+                            .id(),
+                    );
+                }
+                (None, Some(e)) => {
+                    commands.entity(e).despawn();
+                    *entity = None;
+                }
+                (None, None) => {}
+            }
+        };
+        show(&mut state.fill_entity, fill, &state.fill);
+        show(&mut state.outline_entity, outline, &state.outline);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_highlight_of_many_parts_is_one_mesh() {
+        let mut meshes = Assets::<Mesh>::default();
+        let block = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let part_meshes = PartMeshes {
+            block: block.clone(),
+            ball: block.clone(),
+            cylinder: block.clone(),
+            wedge: block.clone(),
+            ball_far: block.clone(),
+            cylinder_far: block.clone(),
+            quad: block,
+        };
+        let pieces: Vec<Piece> = (0..1000)
+            .map(|i| Piece {
+                shape: PartShape::Block,
+                pos: Vec3::new(i as f32 * 3.0, 0.0, 0.0),
+                rot: Quat::IDENTITY,
+                size: Vec3::new(2.0, 4.0, 2.0),
+            })
+            .collect();
+        let (mesh, aabb) = merged(&meshes, &part_meshes, &pieces, 0.0).unwrap();
+        assert_eq!(mesh.count_vertices(), 1000 * 24);
+        assert_eq!(mesh.indices().unwrap().len(), 1000 * 36);
+        let (lo, hi) = (Vec3::from(aabb.min()), Vec3::from(aabb.max()));
+        assert!(lo.abs_diff_eq(Vec3::new(-1.0, -2.0, -1.0), 1e-4), "{lo}");
+        assert!(hi.abs_diff_eq(Vec3::new(2998.0, 2.0, 1.0), 1e-4), "{hi}");
+        // The meshes are made again only when a part changes.
+        let print = print_of(&pieces, false);
+        assert_eq!(print, print_of(&pieces, false));
+        let mut moved = pieces.clone();
+        moved[500].pos.y += 0.5;
+        assert_ne!(print, print_of(&moved, false));
+        assert_ne!(print, print_of(&pieces, true));
     }
 }
