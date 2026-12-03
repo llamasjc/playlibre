@@ -315,6 +315,15 @@ pub fn buy(db: &Connection, sale: &Sale) -> Result<i64, Refused> {
     Ok(id)
 }
 
+pub(crate) async fn owns_item(
+    State(db): State<Db>,
+    UrlPath((item_id, player)): UrlPath<(String, String)>,
+) -> Json<bool> {
+    let db = db.lock().unwrap();
+    let pass = item_id.parse().ok().is_some_and(|n| crate::earnings::owns_pass(&db, &player, n));
+    Json(pass || owns(&db, &player, &item_id))
+}
+
 pub fn owns(db: &Connection, player_id: &str, item_id: &str) -> bool {
     db.query_row(
         "SELECT 1 FROM owned WHERE player_id = ?1 AND item_id = ?2

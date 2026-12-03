@@ -535,6 +535,27 @@ fn take_founder_hats(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Gives every account without a number the next ones, in the order they joined.
+/// A player's `UserId` in games, from their player id.
+pub fn user_id_of(player_id: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in player_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    1_000_000_000 + (hash % (1 << 52)) as i64
+}
+
+fn fill_user_ids(db: &Connection) -> rusqlite::Result<()> {
+    let missing: Vec<String> = db
+        .prepare("SELECT player_id FROM accounts WHERE user_id IS NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in missing {
+        db.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![id, user_id_of(&id)])?;
+    }
+    Ok(())
+}
+
 fn number_accounts(db: &Connection) -> rusqlite::Result<()> {
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS accounts_number ON accounts(number)", [])?;
     let next: i64 = db.query_row("SELECT COALESCE(MAX(number), -1) + 1 FROM accounts", [], |r| r.get(0))?;
@@ -1086,6 +1107,8 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     // Hubs from before account numbers: number everyone in the order they joined.
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN number INTEGER", []);
     number_accounts(&db).map_err(|e| format!("could not number the Hub's accounts: {e}"))?;
+    let _ = db.execute("ALTER TABLE accounts ADD COLUMN user_id INTEGER", []);
+    let _ = db.execute("CREATE INDEX IF NOT EXISTS accounts_user_id ON accounts(user_id)", []);
     take_founder_hats(&db).map_err(|e| format!("could not check founder hats: {e}"))?;
     social::create_tables(&db)?;
     parties::create_tables(&db)?;
@@ -1299,6 +1322,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/private-servers/{id}", get(places::list_private_servers))
         .route("/passes/buy", post(earnings::buy_pass))
         .route("/passes/{id}/owners/{player}", get(earnings::owns))
+        .route("/items/{id}/owners/{player}", get(wallet::owns_item))
         .route("/games/{id}/products", get(products::list_products).post(products::change_product))
         .route("/games/{id}/receipts/{player}", get(products::list_waiting))
         .route("/products/buy", post(products::buy_product))
@@ -2184,13 +2208,16 @@ async fn find_people(State(db): State<Db>, Query(query): Query<ListQuery>) -> Js
 async fn profile(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Profile>, StatusCode> {
     let db = db.lock().unwrap();
     let now = now();
-    // An account number (names always have a letter), a player id or a name.
+    // An account number (names always have a letter), a user id, a player id or a name.
     let number: Option<i64> = id.parse().ok();
+    if number.is_some_and(|n| n >= 1_000_000_000) {
+        let _ = fill_user_ids(&db);
+    }
     let found: Option<(String, i64, String, String, String, i64)> = db
         .query_row(
             &format!(
                 "SELECT player_id, number, name, about, look, created FROM accounts
-                 WHERE (player_id = ?1 OR name = ?1 OR number = ?2) AND NOT {}",
+                 WHERE (player_id = ?1 OR name = ?1 OR number = ?2 OR user_id = ?2) AND NOT {}",
                 owner::banned_sql("accounts.player_id")
             ),
             params![id, number],
@@ -3410,6 +3437,17 @@ impl HubClient {
         let request = self
             .agent
             .get(format!("{}/passes/{pass_id}/owners/{player_id}", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        self.answer(request)
+    }
+
+    pub fn owns_item(&self, item_id: &str, player_id: &str) -> Result<bool, String> {
+        let request = self
+            .agent
+            .get(format!("{}/items/{item_id}/owners/{player_id}", self.base))
             .config()
             .http_status_as_error(false)
             .build()

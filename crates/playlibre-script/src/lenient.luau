@@ -1611,6 +1611,12 @@ add(props, "Sound", {
 	PlayOnRemove = false,
 	PlaybackRegionsEnabled = false,
 })
+add(setters, "Sound", {
+	SoundGroup = function(self, v, s)
+		s.values.SoundGroup = v
+		L.set_sound_group(self, v)
+	end,
+})
 add(getters, "Sound", {
 	TimeLength = function(_, s)
 		return stored(s, "TimeLength", 0)
@@ -1925,42 +1931,122 @@ local function empty_pages()
 	function pages.AdvanceToNextPageAsync() end
 	return pages
 end
+local function whole(id)
+	return type(id) == "number" and string.format("%d", id) or tostring(id)
+end
+local function hub_user(id)
+	if type(id) ~= "number" then
+		return nil
+	end
+	local _, user = L.ask_hub("user:" .. whole(id))
+	return type(user) == "table" and user or nil
+end
+local LIMBS = { "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" }
+local function user_colors(user)
+	local out = {}
+	for _, limb in ipairs(LIMBS) do
+		local c = user.colors and user.colors[limb]
+		if type(c) == "table" then
+			out[limb] = Color3.new(c[1] or 0, c[2] or 0, c[3] or 0)
+		end
+	end
+	return out
+end
+local function described_from(id)
+	local p = player_with_id(id)
+	local h = p and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+	if h then
+		return h:GetAppliedDescription()
+	end
+	local user = hub_user(id)
+	if not user then
+		return nil
+	end
+	local d = Instance.new("HumanoidDescription")
+	for limb, c in pairs(user_colors(user)) do
+		pcall(function()
+			d[limb .. "Color"] = c
+		end)
+	end
+	return d
+end
 add(methods, "Players", {
 	GetUserIdFromNameAsync = function(_, name)
 		local p = player_named(name)
-		if not p then
-			error("no one called " .. tostring(name) .. " is in this game", 2)
+		if p then
+			return p.UserId
 		end
-		return p.UserId
+		local _, user = L.ask_hub("name:" .. tostring(name))
+		if type(user) ~= "table" then
+			error("no one is called " .. tostring(name), 2)
+		end
+		return user.user_id
 	end,
 	GetNameFromUserIdAsync = function(_, id)
 		local p = player_with_id(id)
-		if not p then
-			error("no one with user id " .. tostring(id) .. " is in this game", 2)
+		if p then
+			return p.Name
 		end
-		return p.Name
+		local user = hub_user(id)
+		if not user then
+			error("no one has user id " .. tostring(id), 2)
+		end
+		return user.name
 	end,
-	GetUserThumbnailAsync = function()
-		return "", true
+	GetUserThumbnailAsync = function(_, id, kind)
+		if type(id) ~= "number" then
+			return "", false
+		end
+		local shot = kind == Enum.ThumbnailType.AvatarThumbnail and "body" or "head"
+		local _, content = L.ask_hub("thumb:" .. whole(id) .. ":" .. shot)
+		if type(content) ~= "string" then
+			return "", false
+		end
+		return content, true
 	end,
 	GetFriendsAsync = function()
 		return empty_pages()
 	end,
-	GetCharacterAppearanceInfoAsync = function()
-		return {}
+	GetCharacterAppearanceInfoAsync = function(_, id)
+		local user = hub_user(id)
+		if not user then
+			error("no one has user id " .. tostring(id), 2)
+		end
+		local body = {}
+		for limb, c in pairs(user_colors(user)) do
+			body[string.lower(string.sub(limb, 1, 1)) .. string.sub(limb, 2) .. "ColorId"] = BrickColor.new(c).Number
+		end
+		return {
+			bodyColors = body,
+			assets = {},
+			defaultPantsApplied = false,
+			defaultShirtApplied = false,
+			playerAvatarType = "R6",
+			scales = { height = 1, width = 1, head = 1, depth = 1, proportion = 0, bodyType = 0 },
+			emotes = {},
+		}
 	end,
-	GetCharacterAppearanceAsync = function()
-		return Instance.new("Model")
+	GetCharacterAppearanceAsync = function(self, id)
+		return self:CreateHumanoidModelFromUserId(id)
 	end,
-	GetHumanoidDescriptionFromUserId = function()
-		return nil
+	GetHumanoidDescriptionFromUserId = function(_, id)
+		local d = described_from(id)
+		if not d then
+			error("no one has user id " .. tostring(id), 2)
+		end
+		return d
 	end,
 	GetHumanoidDescriptionFromOutfitId = function()
 		return nil
 	end,
-	CreateHumanoidModelFromUserId = function(_, id)
+	CreateHumanoidModelFromUserId = function(self, id)
 		local p = player_with_id(id)
-		return L.copy_character(p and p.Character) or Instance.new("Model")
+		local copy = L.copy_character(p and p.Character)
+		if copy then
+			return copy
+		end
+		local d = described_from(id)
+		return d and self:CreateHumanoidModelFromDescription(d) or Instance.new("Model")
 	end,
 	CreateHumanoidModelFromDescription = function(_, desc)
 		local model = L.copy_character(L.described[desc])
@@ -3394,7 +3480,12 @@ local SERVICES = {
 	InsertService = {
 		methods = {
 			LoadAsset = function(_, id)
-				error("loading asset " .. tostring(id) .. " isn't available in playlibre: put the model in the game instead", 2)
+				local key = type(id) == "number" and string.format("%d", id) or tostring(id)
+				local done, text = L.ask_hub("asset:" .. key)
+				if type(text) ~= "string" then
+					error(done and ("there is no model " .. key .. " on the Hub") or ("loading model " .. key .. " needs the Hub"), 2)
+				end
+				return L.insert_model(text)
 			end,
 			LoadAssetVersion = function()
 				error("loading assets isn't available in playlibre", 2)

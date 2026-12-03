@@ -1612,6 +1612,29 @@ impl PlaySession {
         self.player_answers.splice(0..0, answers);
     }
 
+    /// Lets scripts ask the Hub (see [`playlibre_script::ScriptRuntime::take_lookups`]).
+    pub fn set_lookups_on(&mut self, on: bool) {
+        self.runtime.set_lookups_on(on);
+    }
+
+    pub fn take_lookups(&mut self) -> Vec<String> {
+        self.runtime.take_lookups()
+    }
+
+    pub fn answer_lookup(&mut self, key: &str, answer: Option<playlibre_instance::serde_json::Value>) {
+        self.runtime.answer_lookup(key, answer);
+    }
+
+    /// Takes the `PromptPurchase` calls scripts made: user id, item id.
+    pub fn take_item_prompts(&mut self) -> Vec<(i64, String)> {
+        self.runtime.take_item_prompts()
+    }
+
+    pub fn item_prompt_finished(&mut self, user: i64, item: &str, bought: bool) {
+        let errors = self.runtime.item_prompt_finished(user, item, bought);
+        self.collect(errors);
+    }
+
     /// Takes the `PromptGamePassPurchase` calls scripts made: player, pass id.
     pub fn take_pass_prompts(&mut self) -> Vec<(InstanceId, i64)> {
         self.runtime

@@ -470,6 +470,92 @@ fn game_passes_come_from_the_host_and_prompts_wait_for_the_player() {
 }
 
 #[test]
+fn people_models_and_items_come_from_the_hub() {
+    use playlibre_instance::{Property, PropertyValue};
+    let rt = runtime();
+    {
+        let mut tree = rt.tree().borrow_mut();
+        let players = tree.service(ClassKind::Players).unwrap();
+        let player = tree.create(ClassKind::Player, "Sam").unwrap();
+        tree.set(player, Property::UserId, PropertyValue::Number(7.0)).unwrap();
+        tree.set_parent(player, Some(players)).unwrap();
+    }
+    rt.set_lookups_on(true);
+    let model = {
+        let mut tree = playlibre_instance::InstanceTree::new();
+        let ws = tree.workspace();
+        let part = tree.create(ClassKind::Part, "Crate").unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        playlibre_instance::place::save_model(&tree, part).unwrap()
+    };
+    run(
+        &rt,
+        r#"
+        local Players = game:GetService("Players")
+        local MarketplaceService = game:GetService("MarketplaceService")
+        local player = Players:GetPlayers()[1]
+        MarketplaceService.PromptPurchaseFinished:Connect(function(who, id, bought)
+            print("finished", who == player, id, bought, MarketplaceService:PlayerOwnsAsset(who, id))
+        end)
+        task.spawn(function()
+            print("name", Players:GetNameFromUserIdAsync(1000000042))
+            print("id", Players:GetUserIdFromNameAsync("Alex"))
+            local d = Players:GetHumanoidDescriptionFromUserId(1000000042)
+            print("colour", d.HeadColor == Color3.new(1, 0, 0))
+            print("thumb", Players:GetUserThumbnailAsync(1000000042, Enum.ThumbnailType.HeadShot))
+            local m = game:GetService("InsertService"):LoadAsset(55)
+            print("model", m.ClassName, m:FindFirstChild("Crate") ~= nil)
+            print("owns", MarketplaceService:PlayerOwnsAsset(player, 99))
+            MarketplaceService:PromptPurchase(player, 99)
+            print("missing", pcall(function() return Players:GetNameFromUserIdAsync(5) end))
+        end)
+    "#,
+    );
+    let user = serde_json::json!({
+        "name": "Alex",
+        "user_id": 1000000042,
+        "colors": { "Head": [1, 0, 0] },
+    });
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["user:1000000042"]);
+    rt.answer_lookup("user:1000000042", Some(user.clone()));
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["name:Alex"]);
+    rt.answer_lookup("name:Alex", Some(user));
+    play(&rt, 0.3);
+    assert_eq!(rt.take_lookups(), ["thumb:1000000042:head"]);
+    rt.answer_lookup("thumb:1000000042:head", Some(serde_json::json!("asset://abc.png")));
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["asset:55"]);
+    rt.answer_lookup("asset:55", Some(serde_json::Value::String(model)));
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["owns:7:99"]);
+    rt.answer_lookup("owns:7:99", Some(serde_json::json!(false)));
+    play(&rt, 0.2);
+    assert_eq!(rt.take_item_prompts(), [(7, "99".to_string())]);
+    assert_eq!(rt.take_lookups(), ["user:5"]);
+    rt.answer_lookup("user:5", None);
+    play(&rt, 0.2);
+    let errors = rt.item_prompt_finished(7, "99", true);
+    assert!(errors.is_empty(), "{errors:?}");
+    play(&rt, 0.1);
+    let out = printed(&rt);
+    assert_eq!(
+        out[..6],
+        [
+            "name Alex",
+            "id 1000000042",
+            "colour true",
+            "thumb asset://abc.png true",
+            "model Model true",
+            "owns false",
+        ]
+    );
+    assert!(out[6].starts_with("missing false"), "{out:?}");
+    assert_eq!(out[7], "finished true 99 true true");
+}
+
+#[test]
 fn teleports_wait_for_the_host_and_places_know_who_they_are() {
     use playlibre_instance::{Property, PropertyValue};
     let rt = runtime();

@@ -895,6 +895,43 @@ fn sounds_play_stop_and_end() {
 }
 
 #[test]
+fn sound_effects_reach_the_renderer() {
+    let mut tree = world();
+    let bell = part(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    let ding = tree.create(ClassKind::Sound, "Ding").unwrap();
+    tree.set(ding, Property::SoundId, PropertyValue::String("playlibre://chime".into())).unwrap();
+    tree.set_parent(ding, Some(bell)).unwrap();
+    script(
+        &mut tree,
+        "Effects",
+        r#"
+        local ding = workspace.Bell.Ding
+        local reverb = Instance.new("ReverbSoundEffect")
+        reverb.DecayTime = 3
+        reverb.Priority = 1
+        reverb.Parent = ding
+        local group = Instance.new("SoundGroup")
+        group.Parent = workspace
+        local eq = Instance.new("EqualizerSoundEffect")
+        eq.HighGain = -20
+        eq.Parent = group
+        local off = Instance.new("EchoSoundEffect")
+        off.Enabled = false
+        off.Parent = ding
+        ding.SoundGroup = group
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let shared = session.runtime().tree().clone();
+    session.step(DT, CharacterInput::default());
+    let effects = playlibre_engine::sound_effects::effects_on(&shared.borrow(), ding);
+    use playlibre_engine::sound_effects::Effect;
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    assert!(matches!(effects[0], Effect::Reverb { decay, .. } if decay == 3.0), "{effects:?}");
+    assert!(matches!(effects[1], Effect::Equalizer { high, .. } if high == -20.0), "{effects:?}");
+}
+
+#[test]
 fn using_a_tool_swings_the_arm() {
     let mut tree = world();
     let pack = tree.service(ClassKind::StarterPack).unwrap();

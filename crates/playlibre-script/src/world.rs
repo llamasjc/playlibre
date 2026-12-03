@@ -75,6 +75,7 @@ pub(crate) struct WorldState {
     pub(crate) products: Products,
     pub(crate) teleports: Teleports,
     pub(crate) invites: Invites,
+    pub(crate) lookups: Lookups,
 }
 
 /// Which game, place and server this is: `game.GameId`, `game.PlaceId`,
@@ -171,6 +172,14 @@ pub(crate) struct Passes {
     pub(crate) known: std::collections::HashSet<i64>,
     /// `PromptGamePassPurchase` calls waiting for the host: user id, pass id.
     pub(crate) prompts: Vec<(i64, i64)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Lookups {
+    pub(crate) on: bool,
+    pub(crate) asked: Vec<String>,
+    pub(crate) answers: HashMap<String, Option<serde_json::Value>>,
+    pub(crate) item_prompts: Vec<(i64, String)>,
 }
 
 /// `SocialService` game invites.
