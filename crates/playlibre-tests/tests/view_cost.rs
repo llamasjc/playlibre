@@ -10,146 +10,17 @@
 
 use std::time::{Duration, Instant};
 
-use bevy::camera::RenderTarget;
 use bevy::camera::visibility::ViewVisibility;
 use bevy::mesh::Mesh3d;
 use bevy::pbr::MeshMaterial3d;
 use bevy::prelude::*;
-use bevy::render::render_resource::TextureFormat;
-use bevy::time::TimeUpdateStrategy;
-use bevy::window::ExitCondition;
-use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, StepTime};
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
-
-const DT: f32 = 1.0 / 60.0;
+use playlibre_engine::view::{EngineState, StepTime};
+use playlibre_instance::{ClassKind, Property, PropertyValue};
+use playlibre_tests::view;
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
-
-/// About 14,000 parts: 400 machines of 30 parts in 40 colours and 6
-/// materials, 3 of each turning, and 1,600 items riding belts. The
-/// turning parts and the items move every frame.
-fn factory() -> (InstanceTree, Riders) {
-    let mut tree = playlibre_tests::baseplate();
-    let ws = tree.workspace();
-    let v = |x, y, z| PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z));
-    let materials = [
-        playlibre_instance::Material::Plastic,
-        playlibre_instance::Material::Metal,
-        playlibre_instance::Material::Wood,
-        playlibre_instance::Material::SmoothPlastic,
-        playlibre_instance::Material::DiamondPlate,
-        playlibre_instance::Material::Concrete,
-    ];
-    let mut n = 0usize;
-    let mut spinners = Vec::new();
-    let mut part = |tree: &mut InstanceTree,
-                    parent,
-                    pos,
-                    size,
-                    shape: Option<playlibre_instance::PartShape>| {
-        let id = tree.create(ClassKind::Part, "Part").unwrap();
-        tree.set(id, Property::Position, pos).unwrap();
-        tree.set(id, Property::Size, size).unwrap();
-        tree.set(id, Property::Anchored, PropertyValue::Bool(true)).unwrap();
-        let c = (n * 7 % 40) as f32 / 40.0;
-        tree.set(
-            id,
-            Property::Color,
-            PropertyValue::Color3(playlibre_instance::Color3::new(c, 0.6, 1.0 - c)),
-        )
-        .unwrap();
-        tree.set(
-            id,
-            Property::Material,
-            PropertyValue::Enum(playlibre_instance::EnumValue::Material(materials[n % materials.len()])),
-        )
-        .unwrap();
-        if let Some(shape) = shape {
-            tree.set(id, Property::Shape, PropertyValue::Enum(playlibre_instance::EnumValue::Shape(shape)))
-                .unwrap();
-        }
-        tree.set_parent(id, Some(parent)).unwrap();
-        n += 1;
-        id
-    };
-    for m in 0..400 {
-        let model = tree.create(ClassKind::Model, format!("Machine{m}")).unwrap();
-        tree.set_parent(model, Some(ws)).unwrap();
-        let (x, z) = ((m % 20) as f32 * 20.0 - 200.0, (m / 20) as f32 * 20.0 - 200.0);
-        for p in 0..30 {
-            let shape = match p % 5 {
-                3 => Some(playlibre_instance::PartShape::Cylinder),
-                4 => Some(playlibre_instance::PartShape::Ball),
-                _ => None,
-            };
-            let (px, py, pz) = ((p % 3) as f32 * 2.0, 1.0 + (p / 9) as f32 * 2.0, ((p / 3) % 3) as f32 * 2.0);
-            let id = part(&mut tree, model, v(x + px, py, z + pz), v(1.8, 1.8, 1.8), shape);
-            if p >= 27 {
-                spinners.push(id);
-            }
-        }
-    }
-    let belts = tree.create(ClassKind::Folder, "Items").unwrap();
-    tree.set_parent(belts, Some(ws)).unwrap();
-    let items = (0..1600)
-        .map(|i| {
-            let (x, z) = ((i % 40) as f32 * 10.0 - 200.0, (i / 40) as f32 * 10.0 - 200.0 + 8.0);
-            part(&mut tree, belts, v(x, 0.5, z), v(1.0, 1.0, 1.0), None)
-        })
-        .collect();
-    (tree, Riders { items, spinners })
-}
-
-#[derive(Resource, Default)]
-struct Riders {
-    items: Vec<InstanceId>,
-    spinners: Vec<InstanceId>,
-}
-
-/// Slides the belt items along, as a factory's scripts do.
-fn ride(engine: NonSend<EngineState>, riders: Res<Riders>, time: Res<Time>) {
-    let mut tree = engine.tree.borrow_mut();
-    let t = time.elapsed_secs();
-    for (i, id) in riders.items.iter().enumerate() {
-        let Some(mut p) = tree.get_vec3(*id, Property::Position) else { continue };
-        p.x = (i % 40) as f32 * 10.0 - 200.0 + ((t * 4.0 + i as f32) % 10.0);
-        let _ = tree.set(*id, Property::Position, PropertyValue::Vec3(p));
-    }
-    for id in &riders.spinners {
-        let o = playlibre_instance::Vec3::new(0.0, (t * 90.0) % 360.0, 0.0);
-        let _ = tree.set(*id, Property::Orientation, PropertyValue::Vec3(o));
-    }
-}
-
-#[derive(Resource)]
-struct Target(Handle<Image>);
-
-fn aim_off_screen(
-    mut commands: Commands,
-    mut images: ResMut<Assets<Image>>,
-    cameras: Query<Entity, With<CameraRig>>,
-    size: Res<Size>,
-    mut done: Local<bool>,
-) {
-    for entity in &cameras {
-        if !*done {
-            let image = images.add(Image::new_target_texture(
-                size.0.x,
-                size.0.y,
-                TextureFormat::Rgba8UnormSrgb,
-                None,
-            ));
-            commands.entity(entity).insert(RenderTarget::Image(image.clone().into()));
-            commands.insert_resource(Target(image));
-            *done = true;
-        }
-    }
-}
-
-#[derive(Resource)]
-struct Size(UVec2);
 
 #[test]
 #[ignore = "draws with the machine's graphics; run by hand"]
@@ -162,9 +33,9 @@ fn a_big_place_plays_smoothly() {
             } else {
                 playlibre_rbx::open(&path).unwrap().0
             };
-            (tree, Riders::default())
+            (tree, view::Riders::default())
         }
-        None => factory(),
+        None => view::factory(),
     };
     let mut tree = tree;
     if std::env::var_os("VC_WALL").is_some() {
@@ -189,31 +60,7 @@ fn a_big_place_plays_smoothly() {
         .ok()
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or(UVec2::new(960, 540));
-    let mut engine = EngineState::new(InstanceTree::new());
-    *engine.tree.borrow_mut() = tree;
-    let mut session =
-        playlibre_engine::PlaySession::start(engine.tree.clone(), true).expect("the game starts");
-    session.load_characters_now();
-    engine.session = Some(session);
-
-    let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .build()
-            .disable::<bevy::winit::WinitPlugin>()
-            .disable::<bevy::audio::AudioPlugin>()
-            .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }),
-    )
-    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
-    .insert_non_send(engine)
-    .insert_resource(GraphicsQuality::new(false, env("VC_LEVEL", 6)))
-    .insert_resource(riders)
-    .insert_resource(Size(size))
-    .add_plugins((EnginePlugin, RenderPlugin))
-    .add_systems(Update, ride.before(playlibre_engine::view::EngineSet::Sync))
-    .add_systems(Update, aim_off_screen);
-    app.finish();
-    app.cleanup();
+    let mut app = view::app(tree, riders, size, env("VC_LEVEL", 6));
 
     let count: usize = env("VC_FRAMES", 600);
     let settle = count / 3;
@@ -279,7 +126,7 @@ fn a_big_place_plays_smoothly() {
         drawn.len(),
     );
     if let Some(path) = std::env::var_os("VC_SHOT") {
-        let target = app.world().resource::<Target>().0.clone();
+        let target = app.world().resource::<view::Target>().0.clone();
         app.world_mut()
             .spawn(bevy::render::view::screenshot::Screenshot::image(target))
             .observe(bevy::render::view::screenshot::save_to_disk(std::path::PathBuf::from(path)));

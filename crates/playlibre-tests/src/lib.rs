@@ -35,6 +35,8 @@
 //! - **Benchmarks** (`src/bin/bench.rs`) time fixed workloads; CI runs the
 //!   old and new commit on the same machine and compares.
 
+pub mod view;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
