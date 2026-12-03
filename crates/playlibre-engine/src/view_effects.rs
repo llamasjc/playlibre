@@ -380,7 +380,7 @@ pub fn star_directions(count: u32) -> Vec<Vec3> {
 /// sky fade into the horizon's haze.
 pub fn star_colour(i: u32, dir: Vec3) -> [f32; 4] {
     let shine = star_noise(i, 4);
-    let brightness = 0.12 + 0.88 * shine * shine * shine;
+    let brightness = 0.25 + 0.75 * shine * shine * shine;
     let hue = star_noise(i, 5);
     let (r, g, b) = if hue < 0.2 {
         (0.75, 0.85, 1.0)
@@ -405,7 +405,7 @@ fn star_mesh(count: u32) -> Mesh {
         let other = dir.cross(side);
         // Mostly tiny points (about a pixel), with a few brighter, bigger ones.
         let big = star_noise(i as u32, 3);
-        let size = SKY_DISTANCE * (0.0006 + big * big * big * big * 0.0012);
+        let size = SKY_DISTANCE * (0.0008 + big * big * big * big * 0.0014);
         let colour = star_colour(i as u32, dir);
         let base = positions.len() as u32;
         for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -720,7 +720,7 @@ fn sync_sky(
                 if (state.brightness - look.stars.1).abs() > 0.01 {
                     state.brightness = look.stars.1;
                     if let Some(mut m) = materials.get_mut(&handle.0) {
-                        m.base_color = Color::WHITE.with_alpha(look.stars.1 * 0.95);
+                        m.base_color = Color::WHITE.with_alpha(look.stars.1);
                     }
                 }
                 visibility.set_if_neq(if look.stars.1 > 0.01 {
@@ -764,9 +764,7 @@ fn sync_sky(
                 part_meshes.quad.clone(),
                 picture_material(Color::srgb(0.95, 0.96, 1.0), images.add(moon_image(128))),
             ),
-            _ => {
-                (part_meshes.quad.clone(), picture_material(Color::srgba(0.7, 0.8, 1.0, 0.22), glow.clone()))
-            }
+            _ => (part_meshes.quad.clone(), picture_material(Color::srgba(0.7, 0.8, 1.0, 0.3), glow.clone())),
         };
         commands.spawn((
             piece,
