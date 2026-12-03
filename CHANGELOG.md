@@ -3,6 +3,23 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.35 (2026-12-03)
+
+- **Play:** games run in the game view, not inside the editor, and Play
+  starts the game for everyone editing together.
+- **Play in browser:** the play page loads again.
+- **Chat:** voice controls and chat are in one panel.
+- **Physics:** round cylinders, higher steps, real unions and special mesh
+  settings. Terrain cells are 4 studs.
+- **Graphics:** no more flicker, a longer view distance, steadier auto
+  graphics, and a darker night sky with brighter stars.
+- **Scripts:** lenient script members have real behaviour, handle
+  adornments are drawn, and parallel code can read the viewport size and
+  server time.
+- **Online:** Hub lookups for players, models and items, and sound effects.
+- **Catalog:** shirts and pants are no longer sold.
+- **Code of conduct:** reports go to conduct@playlibre.net.
+
 ## 0.1.34 (2026-12-02)
 
 - **Games:** with display scaling on Windows and Linux (150%, 175% and so
