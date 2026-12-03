@@ -49,6 +49,14 @@ pub(crate) fn counts() -> (usize, usize, usize) {
     (get(0), get(1), get(2))
 }
 
+static CHURN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// Clusters formed and broken up since the last call.
+pub(crate) fn take_churn() -> (usize, usize) {
+    let take = |i: usize| CHURN[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+    (take(0), take(1))
+}
+
 /// A surface: the material, how shiny (rounded), whether it casts a
 /// shadow, and how see-through it is (rounded).
 type Surface = (Material, u16, bool, u16);
@@ -283,6 +291,7 @@ pub(crate) fn cluster_parts(
         commands.entity(cluster).insert(Cluster { key, members });
         state.by_key.insert(key, cluster);
         state.swaps.push(Swap { cluster, old, at: frame + SWAP_FRAMES });
+        CHURN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     use std::sync::atomic::Ordering::Relaxed;
     COUNTS[0].store(parts.iter().count(), Relaxed);
@@ -301,6 +310,7 @@ fn dissolve(
     let Ok(found) = clusters.get(cluster) else {
         return;
     };
+    CHURN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(at) = state.swaps.iter().position(|s| s.cluster == cluster)
         && let Some(old) = state.swaps.remove(at).old
     {

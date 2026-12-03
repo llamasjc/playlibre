@@ -1099,6 +1099,28 @@ impl ScriptRuntime {
         world::set_viewport(&self.lua, playlibre_instance::Vec2::new(width, height))
     }
 
+    /// The graphics level the player picked, 1 to 10, or `None` for automatic.
+    pub fn set_graphics_level(&self, level: Option<u8>) {
+        let _ = self
+            .lua
+            .load(
+                r#"
+                local level = ...
+                local gs = UserSettings():GetService("UserGameSettings")
+                local item = level and Enum.SavedQualitySetting["QualityLevel" .. level]
+                    or Enum.SavedQualitySetting.Automatic
+                if gs.GraphicsQualityLevel ~= (level or 0) then
+                    gs.GraphicsQualityLevel = level or 0
+                end
+                if gs.SavedQualityLevel ~= item then
+                    gs.SavedQualityLevel = item
+                end
+                "#,
+            )
+            .set_name("=quality")
+            .call::<()>(level);
+    }
+
     /// Tells scripts how fast each moving part is going, after a physics step.
     pub fn set_velocities(
         &self,

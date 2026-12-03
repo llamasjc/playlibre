@@ -294,6 +294,28 @@ fn settings_and_services_act_like_instances() {
 }
 
 #[test]
+fn scripts_see_the_graphics_level_the_player_picked() {
+    let rt = ScriptRuntime::new_with_tree(tree_with_player().0).unwrap();
+    run(
+        &rt,
+        r#"
+        local gs = UserSettings():GetService("UserGameSettings")
+        print("start", gs.SavedQualityLevel.Name)
+        gs:GetPropertyChangedSignal("SavedQualityLevel"):Connect(function()
+            print("now", gs.SavedQualityLevel.Name, gs.SavedQualityLevel.Value, gs.GraphicsQualityLevel)
+        end)
+        "#,
+    );
+    assert!(rt.step(0.05).is_empty());
+    rt.set_graphics_level(Some(10));
+    rt.set_graphics_level(Some(10));
+    assert!(rt.step(0.05).is_empty());
+    rt.set_graphics_level(None);
+    assert!(rt.step(0.05).is_empty());
+    assert_eq!(printed(&rt), ["start Automatic", "now QualityLevel10 10 10", "now Automatic 0 0"]);
+}
+
+#[test]
 fn more_of_the_script_library_is_there() {
     let rt = ScriptRuntime::new_with_tree(tree_with_player().0).unwrap();
     run(
