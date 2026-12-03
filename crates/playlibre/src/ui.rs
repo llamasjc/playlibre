@@ -1273,6 +1273,7 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
         let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
         if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))
             && !playing
+            && !not_mine(editor)
         {
             open_save_as(editor);
         }
@@ -1282,7 +1283,8 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
         if i.consume_shortcut(&cmd(Key::N)) {
             actions.push(Action::New);
         }
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::P)) && !playing {
+        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::P)) && !playing && !not_mine(editor)
+        {
             open_publish(editor);
         }
         if i.consume_shortcut(&cmd(Key::O)) {
@@ -1494,16 +1496,17 @@ fn file_menu(ui: &mut egui::Ui, editor: &mut Editor, playing: bool, actions: &mu
         });
     });
     ui.separator();
-    if ui.add_enabled(!playing, egui::Button::new(t("Save        Ctrl+S"))).clicked() {
+    let mine = !playing && !not_mine(editor);
+    if ui.add_enabled(mine, egui::Button::new(t("Save        Ctrl+S"))).clicked() {
         actions.push(Action::Save);
     }
-    if ui.add_enabled(!playing, egui::Button::new(t("Save as…")).shortcut_text("Ctrl+Shift+S")).clicked() {
+    if ui.add_enabled(mine, egui::Button::new(t("Save as…")).shortcut_text("Ctrl+Shift+S")).clicked() {
         open_save_as(editor);
     }
     ui.separator();
     if ui
         .add_enabled(
-            !playing,
+            mine,
             egui::Button::new(format!("{}  {}", icon::GLOBE_HEMISPHERE_WEST, t("Publish…")))
                 .shortcut_text("Alt+P"),
         )
@@ -1512,6 +1515,15 @@ fn file_menu(ui: &mut egui::Ui, editor: &mut Editor, playing: bool, actions: &mu
     {
         open_publish(editor);
     }
+}
+
+fn not_mine(editor: &Editor) -> bool {
+    editor.coedit.as_ref().is_some_and(|c| c.is_guest())
+        || editor
+            .file
+            .as_ref()
+            .and_then(|f| f.parent())
+            .is_some_and(|dir| dir == crate::server::data_dir().join("downloads"))
 }
 
 fn open_save_as(editor: &mut Editor) {
@@ -4371,6 +4383,11 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 }
                 Err(err) => log(engine, LogLevel::Error, format!("Could not open {}: {err}", path.display())),
             }
+        }
+        Action::Save | Action::SaveTo(_) | Action::Publish { .. } | Action::PublishAsset(_)
+            if not_mine(editor) =>
+        {
+            log(engine, LogLevel::Error, "Only the owner can save this game");
         }
         Action::Save => match editor.file.clone() {
             Some(path) => save_to(engine, editor, path),
