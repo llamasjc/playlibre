@@ -29,6 +29,7 @@ pub struct TextChat {
     lines: VecDeque<Line>,
     me: Option<InstanceId>,
     draft: String,
+    typed: Option<String>,
     open: bool,
     focus: bool,
     muted: HashSet<String>,
@@ -52,6 +53,14 @@ pub fn name_colour(name: &str) -> egui::Color32 {
 }
 
 impl TextChat {
+    pub fn send(&mut self, session: &mut PlaySession) {
+        let Some(typed) = self.typed.take() else { return };
+        if let (Some(said), Some(me)) = (session.say(&typed), session.local_player()) {
+            let name = session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
+            self.lines.push_back(Line { from: me, name, text: said, at: Instant::now() });
+        }
+    }
+
     pub fn available(&self, session: Option<&PlaySession>) -> bool {
         session.is_some_and(|s| self.level_in(s).is_some_and(|l| l != Chat::Off))
     }
@@ -223,10 +232,7 @@ impl TextChat {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         let typed = std::mem::take(&mut self.draft);
                         let typed = if level == Chat::Strict { strict_filter(&typed) } else { typed };
-                        if let (Some(said), Some(me)) = (session.say(&typed), session.local_player()) {
-                            let name = session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
-                            self.lines.push_back(Line { from: me, name, text: said, at: now });
-                        }
+                        self.typed = Some(typed);
                     }
                     self.open = false;
                 }

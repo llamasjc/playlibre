@@ -930,6 +930,11 @@ impl ScriptRuntime {
         services::load_data(&self.lua, json)
     }
 
+    /// Whether data stores changed since the last [`save_data`](Self::save_data).
+    pub fn data_changed(&self) -> bool {
+        bindings::host(&self.lua).data_changed.get()
+    }
+
     /// Everything data stores hold, as JSON to keep between play sessions.
     pub fn save_data(&self) -> String {
         services::save_data(&self.lua)
