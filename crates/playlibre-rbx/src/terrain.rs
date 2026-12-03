@@ -1,5 +1,5 @@
 //! Terrain from a place file: the `SmoothGrid` blob a terrain saves its
-//! voxels in, turned into PlayLibre's one-stud terrain cells.
+//! voxels in, turned into PlayLibre's terrain cells (one per voxel).
 //!
 //! The blob starts with a version byte (1) and the base-2 log of a chunk's
 //! size (5, so chunks of 32 × 32 × 32 voxels, each voxel 4 studs across).
@@ -21,11 +21,11 @@ const CHUNK_LOG2: u8 = 5;
 const CHUNK: i32 = 1 << CHUNK_LOG2;
 const CHUNK_VOXELS: i32 = CHUNK * CHUNK * CHUNK;
 
-/// Past this many filled one-stud cells, the rest of the terrain is left out.
-pub const MAX_CELLS: usize = 48_000_000;
+/// Past this many filled cells, the rest of the terrain is left out.
+pub const MAX_CELLS: usize = 12_000_000;
 
-/// The most voxels read from one terrain blob: well past what fills
-/// [`MAX_CELLS`], and few enough (a few hundred MB) to hold.
+/// The most voxels read from one terrain blob: few enough (a few hundred
+/// MB) to hold.
 const MAX_VOXELS: usize = 12_000_000;
 
 /// The file's terrain materials, by their number in a voxel.
@@ -85,7 +85,7 @@ pub fn material(id: u8) -> Option<Material> {
     })
 }
 
-/// A one-stud cell and what fills it.
+/// A cell and what fills it.
 pub type Cell = ((i32, i32, i32), Material);
 
 /// One filled voxel.
@@ -197,39 +197,25 @@ pub fn decode(bytes: &[u8]) -> Result<HashMap<(i32, i32, i32), Voxel>, GridError
     Ok(voxels)
 }
 
-/// One-stud cells for decoded voxels: a voxel fills its 4 × 4 × 4 studs,
-/// or for a surface voxel (air above) only as many layers from the bottom
-/// as it is full; water fills the layers above that. Stops at
-/// [`MAX_CELLS`]; the second value says whether it had to.
+/// Cells for decoded voxels, one per voxel: a voxel at least half full
+/// of its material is that material, else one at least half full of water
+/// is water. Stops at [`MAX_CELLS`]; the second value says whether it had to.
 pub fn cells(voxels: &HashMap<(i32, i32, i32), Voxel>) -> (Vec<Cell>, bool) {
-    let mut out = Vec::new();
     let mut keys: Vec<_> = voxels.keys().copied().collect();
     keys.sort_unstable_by_key(|&(x, y, z)| (y, z, x));
-    let layers = |fill: f32| ((fill * VOXEL as f32).round() as i32).clamp(0, VOXEL);
-    for (x, y, z) in keys {
-        let v = voxels[&(x, y, z)];
-        let covered = voxels.get(&(x, y + 1, z)).is_some_and(|a| a.solid >= 0.5 || a.water >= 0.5);
-        let (mut solid, mut wet) =
-            if covered { (if v.solid >= 0.5 { VOXEL } else { 0 }, 0) } else { (layers(v.solid), 0) };
-        let material = material(v.material);
-        if material == Some(Material::Water) {
-            (solid, wet) = (0, if covered { VOXEL } else { layers(v.solid.max(v.water)).max(1) });
-        } else if v.water > 0.0 {
-            wet = if covered { VOXEL - solid } else { (layers(v.solid + v.water) - solid).max(0) };
-        }
-        let material = material.filter(|m| *m != Material::Water);
-        for dy in 0..solid + wet {
-            let fill = if dy < solid { material } else { Some(Material::Water) };
-            let Some(fill) = fill else { continue };
-            for dz in 0..VOXEL {
-                for dx in 0..VOXEL {
-                    out.push(((x * VOXEL + dx, y * VOXEL + dy, z * VOXEL + dz), fill));
-                }
-            }
-        }
+    let mut out = Vec::new();
+    for at in keys {
+        let v = voxels[&at];
+        let fill = match material(v.material) {
+            Some(Material::Water) if v.solid.max(v.water) >= 0.5 => Material::Water,
+            Some(m) if m != Material::Water && v.solid >= 0.5 => m,
+            _ if v.water >= 0.5 => Material::Water,
+            _ => continue,
+        };
         if out.len() >= MAX_CELLS {
             return (out, true);
         }
+        out.push((at, fill));
     }
     (out, false)
 }
@@ -306,16 +292,11 @@ mod tests {
         let (cells, cut) = cells(&voxels);
         assert!(!cut);
         let at = |p: (i32, i32, i32)| cells.iter().find(|(c, _)| *c == p).map(|(_, m)| *m);
-        // Half-full rock: the bottom two of its four layers.
-        assert_eq!(at((0, -128, 0)), Some(Material::Rock));
-        assert_eq!(at((0, -127, 3)), Some(Material::Rock));
-        assert_eq!(at((0, -126, 0)), None);
-        // Full grass: all four layers.
-        assert_eq!(at((4, -125, 0)), Some(Material::Grass));
-        // Half water: two layers of water.
-        assert_eq!(at((16, -127, 0)), Some(Material::Water));
-        assert_eq!(at((16, -126, 0)), None);
-        assert_eq!(cells.len(), 2 * 16 + 3 * 64 + 2 * 16);
+        assert_eq!(at((0, -32, 0)), Some(Material::Rock));
+        assert_eq!(at((1, -32, 0)), Some(Material::Grass));
+        assert_eq!(at((3, -32, 0)), Some(Material::Grass));
+        assert_eq!(at((4, -32, 0)), Some(Material::Water));
+        assert_eq!(cells.len(), 5);
     }
 
     #[test]

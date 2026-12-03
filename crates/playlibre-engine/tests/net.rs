@@ -936,11 +936,11 @@ fn streamed_terrain_comes_only_near_the_player() {
     until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
         g.character().is_some() && cell(g, 0).is_some()
     });
-    assert!(cell(&guest, 900).is_none(), "far terrain isn't sent");
-    assert!(cell(&host, 900).is_some());
+    assert!(cell(&guest, 225).is_none(), "far terrain isn't sent");
+    assert!(cell(&host, 225).is_some());
     host.runtime().run("tp", "workspace.Bea.HumanoidRootPart.Position = Vector3.new(900, 10, 0)").unwrap();
     until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
-        cell(g, 900).is_some() && cell(g, 0).is_none()
+        cell(g, 225).is_some() && cell(g, 0).is_none()
     });
 }
 

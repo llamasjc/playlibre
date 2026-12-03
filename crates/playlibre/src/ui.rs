@@ -2025,7 +2025,7 @@ fn terrain_bar(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>
                     );
                 }
             });
-        ui.add(egui::Slider::new(&mut brush.size, 1.0..=32.0).text(t("studs across")));
+        ui.add(egui::Slider::new(&mut brush.size, 4.0..=64.0).text(t("studs across")));
         ui.separator();
         if ui.button(t("Make a hill")).on_hover_text(t("A grassy hill where the view is looking")).clicked() {
             actions.push(Action::MakeHill(playlibre_instance::Vec3::ZERO));
@@ -2538,7 +2538,7 @@ pub(crate) fn class_hint(class: ClassKind) -> Option<&'static str> {
             "While playing, spins Attachment0's part at AngularVelocity (radians a second about X, Y and Z), with up to MaxTorque. Unanchor the part first.",
         ),
         ClassKind::Terrain => Some(
-            "Ground made of one-stud cubes. Pick the Terrain tool (5) to add, dig or paint it by dragging in the view, or to make a hill. Scripts use workspace.Terrain:FillBlock, FillBall and FillCylinder (Enum.Material.Air digs) and Clear.",
+            "Ground made of 4-stud cubes. Pick the Terrain tool (5) to add, dig or paint it by dragging in the view, or to make a hill. Scripts use workspace.Terrain:FillBlock, FillBall and FillCylinder (Enum.Material.Air digs) and Clear.",
         ),
         ClassKind::Decal | ClassKind::Texture => Some(
             "Put one inside a part to show a PNG picture on one Face of it. A Decal stretches the \
@@ -4774,7 +4774,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             let Ok(terrain) = tree.terrain_or_make() else { return };
             let seed = (now * 1000.0) as u32;
             let ground = playlibre_instance::Vec3::new(at.x, at.y.round(), at.z);
-            let _ = tree.edit_voxels(terrain, |v| crate::terrain_tools::hill(v, ground, 24.0, 12.0, seed));
+            let _ = tree.edit_voxels(terrain, |v| crate::terrain_tools::hill(v, ground, 48.0, 24.0, seed));
             editor.dirty = true;
         }
         Action::ClearTerrain if !playing => {

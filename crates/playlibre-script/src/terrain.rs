@@ -42,8 +42,8 @@ fn region(value: &Value, method: &str) -> mlua::Result<(playlibre_instance::Vec3
 const MOST_CELLS: i32 = 512;
 
 fn cell_range(lo: f32, hi: f32) -> std::ops::Range<i32> {
-    let lo = lo.round() as i32;
-    lo..(hi.round() as i32).min(lo.saturating_add(MOST_CELLS))
+    let lo = (lo / CELL).round() as i32;
+    lo..((hi / CELL).round() as i32).min(lo.saturating_add(MOST_CELLS))
 }
 
 fn material_value(lua: &mlua::Lua, material: Option<Material>) -> mlua::Result<Value> {
@@ -51,8 +51,8 @@ fn material_value(lua: &mlua::Lua, material: Option<Material>) -> mlua::Result<V
     crate::bindings::property_to_lua(lua, playlibre_instance::PropertyValue::Enum(EnumValue::Material(m)))
 }
 
-/// A grid of `size` blocks, each `resolution` studs, as the reference platform's
-/// three-deep tables with a `Size` field.
+/// A grid of `size` cells, as the reference platform's three-deep tables
+/// with a `Size` field.
 fn grid(lua: &mlua::Lua, size: [usize; 3]) -> mlua::Result<mlua::Table> {
     let t = lua.create_table()?;
     let n = |v: usize| v as f32;
@@ -66,7 +66,9 @@ fn grid(lua: &mlua::Lua, size: [usize; 3]) -> mlua::Result<mlua::Table> {
 /// Turns down a box too big (or endless) for one fill, rather than keep
 /// the game busy for minutes.
 fn check_size(size: playlibre_instance::Vec3, method: &str) -> mlua::Result<()> {
-    let cells = f64::from(size.x.abs()) * f64::from(size.y.abs()) * f64::from(size.z.abs());
+    let cell = f64::from(CELL);
+    let cells =
+        f64::from(size.x.abs()) / cell * f64::from(size.y.abs()) / cell * f64::from(size.z.abs()) / cell;
     if cells.is_finite() && cells <= playlibre_instance::voxels::MOST_EDIT_CELLS as f64 {
         Ok(())
     } else {
@@ -77,14 +79,12 @@ fn check_size(size: playlibre_instance::Vec3, method: &str) -> mlua::Result<()> 
     }
 }
 
-/// The most blocks one `ReadVoxels` or `WriteVoxels` call covers: at a
-/// resolution of 4, 64 million cells.
+/// The most cells one `ReadVoxels` or `WriteVoxels` call covers.
 const MOST_BLOCKS: usize = 1 << 20;
 
-/// Only a resolution of 4 is used by real games; anything else is read as 4 at
-/// most, so a huge one can't make a call loop for ever.
-fn voxel_resolution(value: &Value) -> i32 {
-    as_number(value).filter(|r| r.is_finite()).unwrap_or(4.0).clamp(1.0, 4.0).round() as i32
+/// The first cell of a region's corner.
+fn first_cell(lo: playlibre_instance::Vec3) -> [i32; 3] {
+    [(lo.x / CELL).round() as i32, (lo.y / CELL).round() as i32, (lo.z / CELL).round() as i32]
 }
 
 fn edit(
@@ -160,11 +160,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         let max = (xs.end - 1, ys.end - 1, zs.end - 1);
         edit(lua, this.0, |v| v.replace(min, max, from, to))
     });
-    m.add_method("ReadVoxels", |lua, this, (r, resolution): (Value, Value)| {
+    m.add_method("ReadVoxels", |lua, this, (r, _resolution): (Value, Value)| {
         require_class(lua, this.0, ClassKind::Terrain, "ReadVoxels")?;
         let (lo, hi) = region(&r, "ReadVoxels")?;
-        let res = voxel_resolution(&resolution);
-        let count = |a: f32, b: f32| (((b - a) / res as f32).round().max(0.0) as usize).min(256);
+        let count = |a: f32, b: f32| (((b - a) / CELL).round().max(0.0) as usize).min(256);
         let size = [count(lo.x, hi.x), count(lo.y, hi.y), count(lo.z, hi.z)];
         if size[0] * size[1] * size[2] > MOST_BLOCKS {
             return Err(err(format!("ReadVoxels: the region is too big (at most {MOST_BLOCKS} blocks)")));
@@ -174,34 +173,15 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         let host = host(lua);
         let tree = host.tree.borrow();
         let voxels = tree.voxels(this.0).map_err(tree_err)?;
-        let start = [lo.x.round() as i32, lo.y.round() as i32, lo.z.round() as i32];
+        let start = first_cell(lo);
         for i in 0..size[0] {
             let (mx, ox) = (lua.create_table()?, lua.create_table()?);
             for j in 0..size[1] {
                 let (my, oy) = (lua.create_table()?, lua.create_table()?);
                 for k in 0..size[2] {
-                    // The block's most common material, and how full it is.
-                    let mut counts: Vec<(Material, u32)> = Vec::new();
-                    let mut solid = 0;
-                    for dy in 0..res {
-                        for dz in 0..res {
-                            for dx in 0..res {
-                                let x = start[0] + i as i32 * res + dx;
-                                let y = start[1] + j as i32 * res + dy;
-                                let z = start[2] + k as i32 * res + dz;
-                                if let Some(m) = voxels.get(x, y, z) {
-                                    solid += 1;
-                                    match counts.iter_mut().find(|c| c.0 == m) {
-                                        Some(c) => c.1 += 1,
-                                        None => counts.push((m, 1)),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let most = counts.iter().max_by_key(|c| c.1).map(|c| c.0);
-                    my.raw_set(k + 1, material_value(lua, most)?)?;
-                    oy.raw_set(k + 1, f64::from(solid) / f64::from(res * res * res))?;
+                    let m = voxels.get(start[0] + i as i32, start[1] + j as i32, start[2] + k as i32);
+                    my.raw_set(k + 1, material_value(lua, m)?)?;
+                    oy.raw_set(k + 1, if m.is_some() { 1.0 } else { 0.0 })?;
                 }
                 mx.raw_set(j + 1, my)?;
                 ox.raw_set(j + 1, oy)?;
@@ -215,18 +195,15 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         "WriteVoxels",
         |lua,
          this,
-         (r, resolution, materials, occupancy): (Value, Value, mlua::Table, Option<mlua::Table>)| {
+         (r, _resolution, materials, occupancy): (Value, Value, mlua::Table, Option<mlua::Table>)| {
             require_class(lua, this.0, ClassKind::Terrain, "WriteVoxels")?;
             let (lo, _) = region(&r, "WriteVoxels")?;
-            let res = voxel_resolution(&resolution);
-            let start = [lo.x.round() as i32, lo.y.round() as i32, lo.z.round() as i32];
+            let start = first_cell(lo);
             let mut cells = Vec::new();
-            let mut blocks = 0;
             for (i, plane) in materials.sequence_values::<mlua::Table>().enumerate().take(256) {
                 for (j, row) in plane?.sequence_values::<mlua::Table>().enumerate().take(256) {
                     for (k, m) in row?.sequence_values::<Value>().enumerate().take(256) {
-                        blocks += 1;
-                        if blocks > MOST_BLOCKS {
+                        if cells.len() >= MOST_BLOCKS {
                             return Err(err(format!(
                                 "WriteVoxels: too many blocks (at most {MOST_BLOCKS} at once)"
                             )));
@@ -240,21 +217,8 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                                 .unwrap_or(1.0),
                             None => 1.0,
                         };
-                        // A part-full block fills from the bottom.
-                        let layers = (full.clamp(0.0, 1.0) * res as f32).round() as i32;
-                        for dy in 0..res {
-                            let filled = material.is_some() && dy < layers;
-                            for dz in 0..res {
-                                for dx in 0..res {
-                                    let at = (
-                                        start[0] + i as i32 * res + dx,
-                                        start[1] + j as i32 * res + dy,
-                                        start[2] + k as i32 * res + dz,
-                                    );
-                                    cells.push((at, if filled { material } else { None }));
-                                }
-                            }
-                        }
+                        let at = (start[0] + i as i32, start[1] + j as i32, start[2] + k as i32);
+                        cells.push((at, material.filter(|_| full >= 0.5)));
                     }
                 }
             }
@@ -297,12 +261,8 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     m.add_method("CopyRegion", |lua, this, r: Value| {
         require_class(lua, this.0, ClassKind::Terrain, "CopyRegion")?;
         let (lo, hi) = region(&r, "CopyRegion")?;
-        let lo = [lo.x.round() as i32 * CELL, lo.y.round() as i32 * CELL, lo.z.round() as i32 * CELL];
-        let hi = [
-            (hi.x.round() as i32 + 1) * CELL,
-            (hi.y.round() as i32 + 1) * CELL,
-            (hi.z.round() as i32 + 1) * CELL,
-        ];
+        let lo = [lo.x.round() as i32, lo.y.round() as i32, lo.z.round() as i32];
+        let hi = [hi.x.round() as i32 + 1, hi.y.round() as i32 + 1, hi.z.round() as i32 + 1];
         let host = host(lua);
         let tree = host.tree.borrow();
         let voxels = tree.voxels(this.0).map_err(tree_err)?;
@@ -325,11 +285,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                 copied.borrow::<TerrainRegion>().map_err(|_| err("PasteRegion expects a TerrainRegion"))?;
             let corner =
                 as_vector3(&corner).ok_or_else(|| err("PasteRegion expects a Vector3int16 corner"))?;
-            let at = [
-                corner.x.round() as i32 * CELL,
-                corner.y.round() as i32 * CELL,
-                corner.z.round() as i32 * CELL,
-            ];
+            let at = [corner.x.round() as i32, corner.y.round() as i32, corner.z.round() as i32];
             let size = copied.size;
             let cells: Vec<_> = copied
                 .cells
@@ -382,7 +338,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
 }
 
-const CELL: i32 = 4;
+use playlibre_instance::voxels::CELL;
 
 pub(crate) struct TerrainRegion {
     size: [i32; 3],
@@ -392,7 +348,7 @@ pub(crate) struct TerrainRegion {
 impl mlua::UserData for TerrainRegion {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("SizeInCells", |_, this| {
-            let s = this.size.map(|v| (v / CELL) as f32);
+            let s = this.size.map(|v| v as f32);
             Ok(crate::bindings::LuaVector3(playlibre_instance::Vec3::new(s[0], s[1], s[2])))
         });
         fields.add_field_method_get("IsSmooth", |_, _| Ok(true));

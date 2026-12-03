@@ -15,7 +15,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use bevy::math::{Quat, Vec3 as GVec3};
 use playlibre_instance::{
     InstanceId, PartShape, Vec3,
-    voxels::{CHUNK, Voxels},
+    voxels::{CELL, CHUNK, CHUNK_STUDS, Voxels, cell_at},
 };
 use rapier3d::glamx::{Quat as RQuat, Vec3 as RVec};
 use rapier3d::prelude::*;
@@ -207,11 +207,12 @@ fn water_between(voxels: &Voxels, x: f32, z: f32, lo: f32, hi: f32) -> f32 {
         let mid = (lo + hi) * 0.5;
         return if voxels.water_at(Vec3::new(x, mid, z)) { (hi - lo).max(0.0) } else { 0.0 };
     }
-    let (cx, cz) = (x.floor() as i32, z.floor() as i32);
+    let (cx, _, cz) = cell_at(Vec3::new(x, 0.0, z));
     let mut wet = 0.0;
-    for y in lo.floor() as i32..=hi.floor() as i32 {
+    for y in (lo / CELL).floor() as i32..=(hi / CELL).floor() as i32 {
         if voxels.is_water(cx, y, cz) {
-            wet += (hi.min(y as f32 + 1.0) - lo.max(y as f32)).max(0.0);
+            let bottom = y as f32 * CELL;
+            wet += (hi.min(bottom + CELL) - lo.max(bottom)).max(0.0);
         }
     }
     wet
@@ -404,15 +405,14 @@ impl Rigid {
     /// Terrain far from anything loose can't be hit this step, and a big
     /// world's terrain changes too often to rebuild all of it each time.
     fn sync_terrain(&mut self, voxels: Option<&Voxels>, specs: &[Spec]) {
-        use playlibre_instance::voxels::CHUNK;
         const REACH: i32 = 2;
         let voxels = voxels.filter(|v| !v.is_empty());
         let mut wanted: HashSet<(i32, i32, i32)> = HashSet::new();
         if voxels.is_some() {
             for spec in specs.iter().filter(|s| matches!(s.role, Role::Dynamic | Role::Member { .. })) {
-                let reach = spec.size.length() as i32 / CHUNK + REACH;
-                let c = |v: f32| (v.floor() as i32).div_euclid(CHUNK);
-                let (cx, cy, cz) = (c(spec.pos.x), c(spec.pos.y), c(spec.pos.z));
+                let reach = (spec.size.length() / CHUNK_STUDS) as i32 + REACH;
+                let (x, y, z) = cell_at(spec.pos);
+                let (cx, cy, cz) = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
                 for x in cx - reach..=cx + reach {
                     for y in cy - reach..=cy + reach {
                         for z in cz - reach..=cz + reach {
@@ -453,7 +453,8 @@ impl Rigid {
                 .map(|((x, y, z), _)| rapier3d::math::IVector::new(x, y, z))
                 .collect();
             let collider = (!cells.is_empty()).then(|| {
-                let collider = ColliderBuilder::voxels(RVec::ONE, &cells).friction(0.5).user_data(u128::MAX);
+                let collider =
+                    ColliderBuilder::voxels(RVec::splat(CELL), &cells).friction(0.5).user_data(u128::MAX);
                 let bodies = &mut self.world.bodies;
                 self.world.colliders.insert_with_parent(collider, body, bodies)
             });
@@ -480,7 +481,7 @@ impl Rigid {
         }
         let near_water = |spec: &Spec| {
             let r = spec.size.x.abs() + spec.size.y.abs() + spec.size.z.abs();
-            let chunk = |v: f32| ((v.clamp(-1.0e7, 1.0e7)) / CHUNK as f32).floor() as i32;
+            let chunk = |v: f32| ((v.clamp(-1.0e7, 1.0e7)) / CHUNK_STUDS).floor() as i32;
             let (lo, hi) = (spec.pos - Vec3::new(r, r, r) * 0.5, spec.pos + Vec3::new(r, r, r) * 0.5);
             let (x0, x1, y0, y1, z0, z1) =
                 (chunk(lo.x), chunk(hi.x), chunk(lo.y), chunk(hi.y), chunk(lo.z), chunk(hi.z));

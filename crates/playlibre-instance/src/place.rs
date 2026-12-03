@@ -529,7 +529,7 @@ mod tests {
         let (back, report) = load(&text).unwrap();
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let t = back.terrain().unwrap();
-        assert_eq!(back.voxels(t).unwrap().get(-20, -4, 19), Some(crate::Material::Grass));
+        assert_eq!(back.voxels(t).unwrap().get(-5, -1, 4), Some(crate::Material::Grass));
         assert_eq!(back.voxels(t).unwrap().encode(), tree.voxels(terrain).unwrap().encode());
     }
 

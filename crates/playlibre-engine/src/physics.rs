@@ -80,8 +80,8 @@ fn cells_between(a: (i32, i32, i32), b: (i32, i32, i32)) -> i64 {
 const COARSE_CELL: f32 = 64.0;
 /// Characters climb onto anything whose top is at most this far above their feet.
 pub const STEP_HEIGHT: f32 = 1.1;
-/// Terrain is made of one-stud steps, so moving things climb those.
-pub const TERRAIN_STEP: f32 = 1.05;
+/// Terrain is made of cell-high steps, so moving things climb those.
+pub const TERRAIN_STEP: f32 = playlibre_instance::voxels::CELL + 0.05;
 /// How much bigger, sideways, a character is to the loose parts it shoves
 /// than to the walls that stop it, so walking into a crate pushes it.
 const SHOVE_REACH: f32 = 0.15;
@@ -939,7 +939,8 @@ impl Physics {
     fn terrain_print(voxels: Option<&playlibre_instance::voxels::Voxels>, pos: Vec3, r: f32) -> u64 {
         use playlibre_instance::voxels::{CHUNK, cell_at};
         let Some(voxels) = voxels.filter(|v| !v.is_empty()) else { return 0 };
-        let (lo, hi) = (cell_at(pos - Vec3::new(r, r + 1.0, r)), cell_at(pos + Vec3::new(r, r, r)));
+        let below = playlibre_instance::voxels::CELL;
+        let (lo, hi) = (cell_at(pos - Vec3::new(r, r + below, r)), cell_at(pos + Vec3::new(r, r, r)));
         let mut print = 0u64;
         for x in lo.0.div_euclid(CHUNK)..=hi.0.div_euclid(CHUNK) {
             for y in lo.1.div_euclid(CHUNK)..=hi.1.div_euclid(CHUNK) {
@@ -1722,9 +1723,6 @@ impl Physics {
         near
     }
 
-    /// Moves the walking bodies (characters) on by `h` seconds. On smooth
-    /// terrain (`ground`: the terrain and its cells) they walk up and down
-    /// the slopes it is drawn with, not the one-stud steps of its cells.
     /// Whether `body` (standing in for `bodies[i]`) would be inside
     /// something solid above its feet.
     fn blocked(
@@ -1748,6 +1746,9 @@ impl Physics {
         })
     }
 
+    /// Moves the walking bodies (characters) on by `h` seconds. On smooth
+    /// terrain (`ground`: the terrain and its cells) they walk up and down
+    /// the slopes it is drawn with, not the steps of its cells.
     #[allow(clippy::too_many_arguments)]
     fn integrate(
         &mut self,
@@ -1923,8 +1924,8 @@ impl Physics {
                 }
             }
 
-            // Walking down a terrain slope: stay on it instead of stepping
-            // off into the air at every cell.
+            // Walking up or down a terrain slope: stay on it instead of
+            // stepping up or off at every cell.
             if !on_part
                 && v.y <= 0.0
                 && bodies[i].can_collide
@@ -1932,7 +1933,7 @@ impl Physics {
                 && let Some(top) = ground_under(&bodies[i])
             {
                 let drop = bodies[i].min().y - top;
-                if drop > 0.0 && drop <= TERRAIN_STEP {
+                if drop.abs() > EPS && drop.abs() <= TERRAIN_STEP {
                     bodies[i].pos.y -= drop;
                     v.y = 0.0;
                     grounded = true;
