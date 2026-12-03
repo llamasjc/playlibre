@@ -6,3 +6,8 @@ rustflags = ["--cfg", 'target_abi="sim"', "-A", "explicit_builtin_cfgs_in_flags"
 # has it, and Bevy's maths, physics and drawing use it everywhere.
 [target.armv7-linux-androideabi]
 rustflags = ["-C", "target-cpu=cortex-a8"]
+
+[env]
+CXXFLAGS_aarch64_linux_android = "-DLUA_USE_LONGJMP=1"
+CXXFLAGS_armv7_linux_androideabi = "-DLUA_USE_LONGJMP=1"
+CXXFLAGS_x86_64_linux_android = "-DLUA_USE_LONGJMP=1"
