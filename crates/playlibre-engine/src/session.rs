@@ -339,6 +339,7 @@ pub struct PlaySession {
     /// were destroyed then (see [`tidy`](Self::tidy)).
     tidy_steps: u32,
     doomed: Vec<InstanceId>,
+    graphics_level: Option<Option<u8>>,
     /// Explosions still being drawn: where, how big, and how long ago.
     pub(crate) blasts: Vec<Blast>,
     /// Particle bursts scripts asked for, for the renderer to send out.
@@ -407,6 +408,7 @@ impl PlaySession {
             died: Default::default(),
             tidy_steps: 0,
             doomed: Vec::new(),
+            graphics_level: None,
             blasts: Vec::new(),
             emits: Vec::new(),
             sound_restarts: Vec::new(),
@@ -1673,6 +1675,14 @@ impl PlaySession {
     /// corner and size, in pixels from the view's corner.
     pub fn set_gui_rects(&mut self, rects: Vec<(InstanceId, [f32; 4])>) {
         self.runtime.set_gui_rects(rects);
+    }
+
+    /// Tells scripts the graphics level the player picked (`None`: automatic).
+    pub fn set_graphics_level(&mut self, level: Option<u8>) {
+        if self.graphics_level != Some(level) {
+            self.graphics_level = Some(level);
+            self.runtime.set_graphics_level(level);
+        }
     }
 
     /// Tells scripts how big the view is, in pixels.

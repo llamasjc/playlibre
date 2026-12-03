@@ -268,6 +268,11 @@ pub fn cluster_counts() -> (usize, usize, usize) {
     crate::clusters::counts()
 }
 
+/// Clusters formed and broken up since the last call.
+pub fn cluster_churn() -> (usize, usize) {
+    crate::clusters::take_churn()
+}
+
 /// Seconds spent copying parts into the 3D view since the last call.
 pub fn take_sync_seconds() -> f64 {
     SYNC_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
@@ -489,12 +494,16 @@ fn step_session(
     time: Res<Time>,
     input: Res<PlayInput>,
     mut took: ResMut<StepTime>,
+    quality: Option<Res<GraphicsQuality>>,
 ) {
     let engine = &mut *engine;
     let Some(session) = engine.session.as_mut() else {
         took.0 = 0.0;
         return;
     };
+    if let Some(q) = quality {
+        session.set_graphics_level((!q.auto).then_some(q.level));
+    }
     // Clamp long frames (a window drag, a breakpoint) so physics stays sane.
     let dt = time.delta_secs().min(0.1);
     let began = web_time::Instant::now();
@@ -950,6 +959,7 @@ impl Plugin for RenderPlugin {
                     crate::surfaces::use_surfaces,
                     use_mesh_textures,
                     crate::clusters::cluster_parts,
+                    forget_unused_materials,
                 )
                     .chain(),
             )
@@ -2323,6 +2333,30 @@ impl LookKey {
     }
 }
 
+/// Whether anything but the cache holds `handle`.
+pub(crate) fn in_use<A: Asset>(handle: &Handle<A>) -> bool {
+    match handle {
+        Handle::Strong(arc) => std::sync::Arc::strong_count(arc) > 1,
+        Handle::Uuid(..) => true,
+    }
+}
+
+/// Lets go of the cached materials no part uses any more.
+fn forget_unused_materials(
+    mut shared: ResMut<SharedMaterials>,
+    mut textured: ResMut<MeshTextures>,
+    mut surfaces: ResMut<crate::surfaces::SurfacePictures>,
+    mut frame: Local<u32>,
+) {
+    *frame = frame.wrapping_add(1);
+    if !frame.is_multiple_of(300) {
+        return;
+    }
+    shared.0.retain(|_, h| in_use(h));
+    textured.materials.retain(|_, h| in_use(h));
+    surfaces.forget_unused();
+}
+
 impl SharedMaterials {
     pub(crate) fn get(
         &mut self,
@@ -2499,7 +2533,7 @@ fn model_detail(
 
 /// How far away, in times its biggest side, a ball or cylinder is drawn
 /// with its rough copy.
-const FAR_SHAPE: f32 = 25.0;
+const FAR_SHAPE: f32 = 60.0;
 
 /// A part whose shape may be drawn with fewer sides far away.
 type DetailedShape = (
