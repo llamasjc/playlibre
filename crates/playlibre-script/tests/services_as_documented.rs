@@ -751,3 +751,95 @@ fn chat_box_lines_reach_admin_scripts_and_commands() {
         ["true 0", "loaded by llamas", "got /load", "command llamas true /kick bob", "got hello"]
     );
 }
+
+#[test]
+fn input_actions_follow_their_bindings_and_contexts() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local function make(parent, class, props)
+            local o = Instance.new(class)
+            for k, v in props do
+                o[k] = v
+            end
+            o.Parent = parent
+            return o
+        end
+        local low = make(workspace, "InputContext", { Priority = 1 })
+        local high = make(workspace, "InputContext", { Priority = 2, Sink = true, Enabled = false })
+        local jump = make(low, "InputAction", { Name = "Jump" })
+        make(jump, "InputBinding", { KeyCode = Enum.KeyCode.Space })
+        local shout = make(high, "InputAction", { Name = "Shout" })
+        make(shout, "InputBinding", { KeyCode = Enum.KeyCode.Space })
+        local move = make(low, "InputAction", { Type = Enum.InputActionType.Direction2D })
+        make(move, "InputBinding", { Up = Enum.KeyCode.W, Down = Enum.KeyCode.S, Left = Enum.KeyCode.A, Right = Enum.KeyCode.D })
+        local sprint = make(low, "InputAction", {})
+        make(sprint, "InputBinding", { KeyCode = Enum.KeyCode.E, PrimaryModifier = Enum.KeyCode.LeftShift })
+        local zoom = make(low, "InputAction", { Type = Enum.InputActionType.Direction1D })
+        make(zoom, "InputBinding", { KeyCode = Enum.KeyCode.MouseWheel, Scale = 2 })
+        local fake = make(low, "InputAction", {})
+        local scripted = make(fake, "InputBinding", { Type = Enum.InputBindingType.Scriptable })
+
+        jump.Pressed:Connect(function() print("jump pressed") end)
+        jump.Released:Connect(function() print("jump released") end)
+        shout.Pressed:Connect(function() print("shout pressed") end)
+        move.StateChanged:Connect(function(v) print("move", v.X, v.Y) end)
+        sprint.StateChanged:Connect(function(v) print("sprint", v) end)
+        zoom.StateChanged:Connect(function(v) print("zoom", v) end)
+        fake.Pressed:Connect(function() print("fake pressed") end)
+        _G.high, _G.jump, _G.scripted = high, jump, scripted
+        print(jump:GetState(), move:GetState(), jump.PreferredBinding.KeyCode.Name)
+        local label = Instance.new("InputActionLabel")
+        label.InputAction = sprint
+        print(label.ResolvedText)
+        print(tostring(select(2, pcall(jump.Fire, jump, 1))):match("Fire expects a boolean") ~= nil)
+    "#,
+    );
+    rt.input_began(UserInput::Key(KeyCode::Space), false);
+    run(&rt, "print(_G.jump:GetState())");
+    rt.input_ended(UserInput::Key(KeyCode::Space), false);
+    rt.input_began(UserInput::Key(KeyCode::W), false);
+    rt.input_began(UserInput::Key(KeyCode::D), false);
+    rt.input_ended(UserInput::Key(KeyCode::W), false);
+    rt.input_ended(UserInput::Key(KeyCode::D), false);
+    rt.input_began(UserInput::Key(KeyCode::E), false);
+    rt.input_ended(UserInput::Key(KeyCode::E), false);
+    rt.input_began(UserInput::Key(KeyCode::LeftShift), false);
+    rt.input_began(UserInput::Key(KeyCode::E), false);
+    rt.input_ended(UserInput::Key(KeyCode::E), false);
+    rt.input_ended(UserInput::Key(KeyCode::LeftShift), false);
+    run(&rt, "_G.high.Enabled = true");
+    play(&rt, 0.1);
+    rt.input_began(UserInput::Key(KeyCode::Space), false);
+    rt.input_ended(UserInput::Key(KeyCode::Space), false);
+    rt.input_changed(playlibre_script::InputChange::Wheel(1.0), false);
+    play(&rt, 0.1);
+    run(
+        &rt,
+        "_G.scripted:Fire(true) local b = _G.jump.PreferredBinding print(tostring(select(2, pcall(b.Fire, b, true))):match('Scriptable') ~= nil)",
+    );
+    play(&rt, 0.1);
+    assert_eq!(
+        printed(&rt),
+        [
+            "false 0, 0 Space",
+            "LeftShift + E",
+            "true",
+            "jump pressed",
+            "true",
+            "jump released",
+            "move 0 1",
+            "move 0.7071067690849304 0.7071067690849304",
+            "move 1 0",
+            "move 0 0",
+            "sprint true",
+            "sprint false",
+            "shout pressed",
+            "zoom 2",
+            "zoom 0",
+            "fake pressed",
+            "true",
+        ]
+    );
+}

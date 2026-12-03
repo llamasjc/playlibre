@@ -230,6 +230,9 @@ pub(crate) fn input_changed(lua: &Lua, change: InputChange, processed: bool) -> 
         }
     };
     let object = lua.create_userdata(ChangedInput(change)).map(Value::UserData);
+    if !processed {
+        report("InputAction", object.clone().and_then(|o| crate::lenient::input_action_changed(lua, &o)));
+    }
     report(
         services::USER_INPUT_SERVICE,
         object.clone().and_then(|o| {
@@ -291,6 +294,13 @@ pub(crate) fn input(lua: &Lua, input: UserInput, began: bool, processed: bool) -
                 message: err.to_string(),
             });
         }
+    }
+    let object = lua.create_userdata(InputObject(input, began)).map(Value::UserData);
+    if let Err(err) = object.and_then(|o| crate::lenient::input_action_input(lua, &o, began, processed)) {
+        host(lua)
+            .errors
+            .borrow_mut()
+            .push(ScriptError { script: "InputAction".to_owned(), message: err.to_string() });
     }
     if input == UserInput::MouseButton1 && !processed {
         crate::items::mouse_button(lua, began);

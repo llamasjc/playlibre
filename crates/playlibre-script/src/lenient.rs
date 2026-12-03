@@ -204,6 +204,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     )?;
     layer.set("ask_hub", crate::compat::ask_hub(lua)?)?;
     layer.set(
+        "key_of",
+        lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,
+    )?;
+    layer.set(
         "set_sound_group",
         lua.create_function(|lua, (sound, group): (Value, Value)| {
             let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };
@@ -708,6 +712,19 @@ pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Resu
 }
 
 /// Fires [`changed_signal`] for `key`, if a script asked for it.
+pub(crate) fn input_action_input(
+    lua: &Lua,
+    object: &Value,
+    began: bool,
+    processed: bool,
+) -> mlua::Result<()> {
+    layer(lua)?.get::<Function>("input_action_input")?.call((object, began, processed))
+}
+
+pub(crate) fn input_action_changed(lua: &Lua, object: &Value) -> mlua::Result<()> {
+    layer(lua)?.get::<Function>("input_action_changed")?.call(object)
+}
+
 pub(crate) fn fire_changed(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("fire_changed")?.call((instance_key(id), key))
 }
