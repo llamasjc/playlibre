@@ -1328,6 +1328,8 @@ pub struct CameraRig {
     /// Follow mode: how long the way behind the character has been clear
     /// (see [`crate::camera::steady`]).
     pub clear_for: f32,
+    /// Follow mode: a script has taken the camera over (`CameraType.Scriptable`).
+    pub scripted: bool,
     /// Fly mode: studs per second.
     pub fly_speed: f32,
 }
@@ -1344,6 +1346,7 @@ impl Default for CameraRig {
             shown: d,
             following: None,
             clear_for: 0.0,
+            scripted: false,
             fly_speed: 30.0,
         }
     }
@@ -3129,7 +3132,10 @@ fn subject_followed(
 
 /// Whether the follow camera is in the character's head.
 pub fn first_person(rig: &CameraRig) -> bool {
-    rig.mode == CameraMode::Follow && rig.following.is_some() && rig.zoom <= crate::camera::FIRST_PERSON
+    rig.mode == CameraMode::Follow
+        && !rig.scripted
+        && rig.following.is_some()
+        && rig.zoom <= crate::camera::FIRST_PERSON
 }
 
 pub fn lens_reach(distance: f32, fov: f32) -> f32 {
@@ -3200,6 +3206,7 @@ fn follow_camera(
         } else if rig.mode == CameraMode::Follow {
             rig.mode = CameraMode::Fly;
         }
+        rig.scripted = rig.mode == CameraMode::Follow && scripted;
         if rig.mode != CameraMode::Follow {
             rig.following = None;
             continue;
@@ -3273,7 +3280,7 @@ fn hide_self_in_first_person(
 ) {
     let shown = rigs
         .iter()
-        .filter(|rig| rig.mode == CameraMode::Follow && rig.following.is_some())
+        .filter(|rig| rig.mode == CameraMode::Follow && !rig.scripted && rig.following.is_some())
         .map(|rig| rig.shown)
         .reduce(f32::min);
     let fade = shown.map_or(0.0, crate::camera::self_fade);
@@ -3920,6 +3927,16 @@ mod tests {
         assert_eq!(size("Big"), playlibre_avatar::HEAD_SIZE);
         assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
         assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_scripted_camera_is_never_first_person() {
+        let mut rig =
+            CameraRig { mode: CameraMode::Follow, zoom: crate::camera::FIRST_PERSON, ..Default::default() };
+        rig.following = Some(InstanceTree::new().workspace());
+        assert!(first_person(&rig));
+        rig.scripted = true;
+        assert!(!first_person(&rig));
     }
 
     /// A new sky shine is only shown once its pictures have had a few frames
