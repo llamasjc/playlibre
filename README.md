@@ -844,9 +844,9 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   `NextInteger(min, max)`.
 - **Services:** `RunService.Stepped(time, dt)`, `Heartbeat(dt)` and
   `RenderStepped(dt)` fire each frame in that order. While play testing on
-  one computer `IsClient`, `IsServer` and `IsStudio` all return true; in a
-  hosted game the host is the server and a joined computer is a client
-  (`IsStudio` is false for both). Scripts start when they are in Workspace or ServerScriptService.
+  one computer `IsClient` and `IsServer` both return true; in a hosted game
+  the host is the server and a joined computer is a client. `IsStudio` and
+  `IsRunMode` are always false. Scripts start when they are in Workspace or ServerScriptService.
 
 A kill brick, for example:
 

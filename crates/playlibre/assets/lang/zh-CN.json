@@ -163,7 +163,6 @@
  "Joins Attachment1's part to Attachment0's so it can only turn about Attachment0's X axis (turn the attachment to aim it). ActuatorType None swings freely, Motor turns at AngularVelocity radians a second, Servo turns to TargetAngle degrees at AngularSpeed.": "把 Attachment1 所在零件连接到 Attachment0 所在零件，使其只能绕 Attachment0 的 X 轴转动（转动附着点来调整方向）。ActuatorType 为 None 时自由摆动，Motor 以 AngularVelocity 弧度/秒转动，Servo 以 AngularSpeed 转到 TargetAngle 度。",
  "Joins the busiest server with room": "加入人最多且有空位的服务器",
  "Kart race": "卡丁车赛",
- "Keep the side panels open while playing (off: the game gets the whole width)": "游玩时保持侧边面板打开（关闭时游戏占满整个宽度）",
  "Keeps Attachment0 and Attachment1 exactly Length studs apart, like a stiff bar between them.": "让 Attachment0 和 Attachment1 之间正好保持 Length 格，就像中间有一根硬杆。",
  "Keeps Attachment0 and Attachment1 no further apart than Length studs, so a loose part hangs and swings from an anchored one. Visible draws the rope.": "让 Attachment0 和 Attachment1 的距离不超过 Length 格，这样松散的零件会挂在锚固的零件上摆动。Visible 会画出绳子。",
  "Keeps the text and everything inside this GUI object away from its edges.": "让文本和此 GUI 对象内的所有内容与边缘保持距离。",

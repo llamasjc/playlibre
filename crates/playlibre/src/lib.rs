@@ -214,9 +214,6 @@ pub struct Editor {
     pub show_properties: bool,
     pub show_output: bool,
     pub show_toolbox: bool,
-    /// Keep the toolbox, explorer and properties open while playing (the
-    /// default, as in other editors); off, the game gets the whole width.
-    pub panels_in_play: bool,
     pub players_shown: bool,
     pub logs_shown: bool,
     pub logs_server: bool,
@@ -267,7 +264,6 @@ impl Editor {
         self.show_properties = prefs.properties;
         self.show_output = prefs.output;
         self.show_toolbox = prefs.toolbox;
-        self.panels_in_play = prefs.in_play;
         self.show_grid = prefs.grid;
         self.snap = prefs.snap;
         self.angle_snap = prefs.angle_snap;
@@ -282,7 +278,6 @@ impl Editor {
         p.properties = self.show_properties;
         p.output = self.show_output;
         p.toolbox = self.show_toolbox;
-        p.in_play = self.panels_in_play;
         p.grid = self.show_grid;
         p.snap = self.snap;
         p.angle_snap = self.angle_snap;
@@ -352,7 +347,6 @@ impl Default for Editor {
             show_properties: true,
             show_output: true,
             show_toolbox: true,
-            panels_in_play: true,
             players_shown: true,
             logs_shown: false,
             logs_server: false,
