@@ -276,8 +276,10 @@ pub(crate) fn chunk_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Ma
             }
             let faces = out.entry(material).or_default();
             let base = faces.positions.len() as u32;
+            let level = if material == Material::Water { voxels.water_level(x, y, z) } else { 1.0 };
             for c in corners {
-                let p = [(x as f32 + c[0]) * CELL, (y as f32 + c[1]) * CELL, (z as f32 + c[2]) * CELL];
+                let p =
+                    [(x as f32 + c[0]) * CELL, (y as f32 + c[1] * level) * CELL, (z as f32 + c[2]) * CELL];
                 faces.positions.push(p);
                 faces.normals.push([normal[0] as f32, normal[1] as f32, normal[2] as f32]);
                 // Textures run across the world, so neighbouring cells line up.
@@ -311,6 +313,7 @@ fn water_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Faces> {
                     continue;
                 }
                 let world = (origin.0 + x, origin.1 + y, origin.2 + z);
+                let level = voxels.water_level(world.0, world.1, world.2);
                 for (normal, corners) in &SIDES {
                     if at(x + normal[0], y + normal[1], z + normal[2]).is_some() {
                         continue;
@@ -319,7 +322,7 @@ fn water_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Faces> {
                     for c in corners {
                         let p = [
                             (world.0 as f32 + c[0]) * CELL,
-                            (world.1 as f32 + c[1]) * CELL,
+                            (world.1 as f32 + c[1] * level) * CELL,
                             (world.2 as f32 + c[2]) * CELL,
                         ];
                         faces.positions.push(p);

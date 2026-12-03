@@ -63,7 +63,36 @@ fn code_of(material: Material) -> u8 {
 }
 
 fn material_of(code: u8) -> Option<Material> {
+    if code > PARTIAL_WATER && code < PARTIAL_WATER + WATER_STEPS {
+        return Some(Material::Water);
+    }
     code.checked_sub(1).and_then(|i| TERRAIN_MATERIALS.get(i as usize)).copied()
+}
+
+/// Codes above this are water filling only the bottom of its cell:
+/// `code - PARTIAL_WATER` [`WATER_STEPS`]ths of it (the reference engine
+/// keeps how full each cell is, and draws water's top that high).
+const PARTIAL_WATER: u8 = 239;
+
+/// How finely a cell's water height is kept.
+const WATER_STEPS: u8 = 16;
+
+/// The code for water filling `level` (0 to 1) of its cell; full water for
+/// 1, and at least the smallest step.
+fn water_code(level: f32) -> u8 {
+    let steps = (level * f32::from(WATER_STEPS)).round().clamp(1.0, f32::from(WATER_STEPS)) as u8;
+    if steps >= WATER_STEPS { code_of(Material::Water) } else { PARTIAL_WATER + steps }
+}
+
+/// How much of its cell a code's water fills, from 0 to 1 (0: not water).
+fn water_level_of(code: u8) -> f32 {
+    if code > PARTIAL_WATER && code < PARTIAL_WATER + WATER_STEPS {
+        f32::from(code - PARTIAL_WATER) / f32::from(WATER_STEPS)
+    } else if code != 0 && code == code_of(Material::Water) {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// Every cell of terrain.
@@ -153,14 +182,32 @@ impl Voxels {
 
     /// The chunks that hold any water.
     pub fn water_chunks(&self) -> Vec<(i32, i32, i32)> {
-        let water = code_of(Material::Water);
-        self.chunks.iter().filter(|(_, cells)| cells.contains(&water)).map(|(key, _)| *key).collect()
+        self.chunks
+            .iter()
+            .filter(|(_, cells)| cells.iter().any(|c| water_level_of(*c) > 0.0))
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// How much of a cell its water fills, from the cell's bottom up: 1 for
+    /// a full cell, 0 for one that isn't water.
+    pub fn water_level(&self, x: i32, y: i32, z: i32) -> f32 {
+        let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
+        self.chunks.get(&(cx, cy, cz)).map_or(0.0, |chunk| water_level_of(chunk[index(lx, ly, lz)]))
+    }
+
+    /// Fills a cell with water `level` (0 to 1) of the way up.
+    pub fn set_water(&mut self, x: i32, y: i32, z: i32, level: f32) {
+        self.put(x, y, z, water_code(level));
+        self.tidy([(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK))]);
+        self.version += 1;
     }
 
     /// Whether the point `p` is in water.
     pub fn water_at(&self, p: Vec3) -> bool {
         let (x, y, z) = cell_at(p);
-        self.is_water(x, y, z)
+        let level = self.water_level(x, y, z);
+        level > 0.0 && p.y < (y as f32 + level) * CELL
     }
 
     /// The height of the ground at `(x, z)` for something whose feet are at
@@ -258,7 +305,10 @@ impl Voxels {
         if from == to {
             return 0;
         }
-        self.change_where(min, max, from == 0, |_, now| (now == from).then_some(to))
+        let water = from != 0 && from == code_of(Material::Water);
+        self.change_where(min, max, from == 0, |_, now| {
+            (now == from || (water && water_level_of(now) > 0.0)).then_some(to)
+        })
     }
 
     /// Looks at every cell from `min` to `max` (inclusive) and sets the
@@ -341,6 +391,28 @@ impl Voxels {
             (axes[0].z * half.x).abs() + (axes[1].z * half.y).abs() + (axes[2].z * half.z).abs(),
         );
         let (min, max) = (cell_at(centre - reach), cell_at(centre + reach));
+        // Upright water fills cells as far up as it reaches, as the
+        // reference engine keeps how full each cell is: a lake whose top
+        // is partway up a cell has its surface there, not at the cell's top.
+        if material == Some(Material::Water) && axes[1].y.abs() > 0.999 {
+            let (bottom, top) = (centre.y - reach.y, centre.y + reach.y);
+            let full = code_of(Material::Water);
+            return self.change_where(min, max, true, |c, now| {
+                let p = middle_of(c);
+                let d = p - centre;
+                if d.dot(axes[0]).abs() > half.x || d.dot(axes[2]).abs() > half.z {
+                    return None;
+                }
+                let low = c.1 as f32 * CELL;
+                let wet = (top.min(low + CELL) - bottom.max(low)) / CELL;
+                if wet * f32::from(WATER_STEPS) < 0.5 {
+                    return None;
+                }
+                let code = if wet >= 1.0 { full } else { water_code(wet) };
+                let was = water_level_of(now);
+                (if was > 0.0 { water_level_of(code) > was } else { now != code }).then_some(code)
+            });
+        }
         self.fill_where(min, max, material, |p| {
             let d = p - centre;
             d.dot(axes[0]).abs() <= half.x && d.dot(axes[1]).abs() <= half.y && d.dot(axes[2]).abs() <= half.z

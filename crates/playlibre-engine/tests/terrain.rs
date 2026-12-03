@@ -221,6 +221,72 @@ fn things_float_and_characters_swim_in_water() {
 }
 
 #[test]
+fn a_lake_ending_partway_up_a_cell_is_swum_in_below_the_ground() {
+    let mut tree = InstanceTree::new();
+    // Ground parts with their top at y = 0 either side of a lake whose
+    // water reaches y = -0.8 (inside the cell from -4 to 0), under a solid
+    // lake part players pass through.
+    script(
+        &mut tree,
+        r#"
+        local PS = game:GetService("PhysicsService")
+        PS:RegisterCollisionGroup("Water")
+        PS:RegisterCollisionGroup("Players")
+        PS:CollisionGroupSetCollidable("Water", "Players", false)
+        for _, x in ipairs({-60, 60}) do
+            local p = Instance.new("Part")
+            p.Anchored, p.Size, p.Position = true, Vector3.new(60, 1, 200), Vector3.new(x, -0.5, 0)
+            p.Parent = workspace
+        end
+        local w = Instance.new("Part")
+        w.Name, w.Anchored, w.Transparency = "Water", true, 1
+        w.Size, w.Position, w.CollisionGroup = Vector3.new(60, 2.2, 200), Vector3.new(0, -0.8, 0), "Water"
+        w.Parent = workspace
+        local t = workspace.Terrain
+        t:FillBlock(CFrame.new(0, -8.8, 0), Vector3.new(64, 16, 200), Enum.Material.Water)
+        t:FillBlock(CFrame.new(0, -22, 0), Vector3.new(64, 4, 200), Enum.Material.Mud)
+        local m, o = t:ReadVoxels(Region3.new(Vector3.new(0, -4, 0), Vector3.new(4, 0, 4)), 4)
+        print(m[1][1][1], o[1][1][1])
+        game:GetService("Players").PlayerAdded:Connect(function(pl)
+            pl.CharacterAdded:Connect(function(c)
+                for _, d in ipairs(c:GetDescendants()) do
+                    if d:IsA("BasePart") then d.CollisionGroup = "Players" end
+                end
+            end)
+        end)
+        "#,
+    );
+    let mut session = start_on(tree, true).unwrap();
+    let log = printed(&mut session);
+    assert_eq!(log[0], "Enum.Material.Water 0.8125", "filled 3.25 of the cell's 4 studs");
+    let t = session.runtime().tree().clone();
+    {
+        let tree = t.borrow();
+        let v = tree.voxels(tree.terrain().unwrap()).unwrap();
+        assert!(v.water_at(Vec3::new(0.0, -1.0, 0.0)) && !v.water_at(Vec3::new(0.0, -0.5, 0.0)));
+        let back = playlibre_instance::voxels::Voxels::decode(&v.encode());
+        assert_eq!(back.water_level(0, -1, 0), 0.8125, "kept when sent");
+    }
+    for _ in 0..10 {
+        session.step(DT, CharacterInput::default());
+    }
+    let c = session.character().unwrap();
+    let at = |id| t.borrow().get_vec3(id, Property::Position).unwrap();
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 6.0, 0.0))).unwrap();
+    for _ in 0..240 {
+        session.step(DT, CharacterInput::default());
+    }
+    let treading = at(c.root).y;
+    assert!(treading > -4.0 && treading < -1.0, "treads water under the ground's top: {treading}");
+    let swim = CharacterInput { move_dir: Vec3::new(0.0, 0.0, 1.0), ..Default::default() };
+    for _ in 0..60 {
+        session.step(DT, swim);
+    }
+    assert!(at(c.root).z > 2.0 && at(c.root).y < -1.0, "swims along: {:?}", at(c.root));
+    printed(&mut session);
+}
+
+#[test]
 fn terrain_slopes_are_walked_smoothly_not_as_steps() {
     let mut tree = InstanceTree::new();
     script(&mut tree, FIELD);

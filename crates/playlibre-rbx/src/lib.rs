@@ -409,6 +409,8 @@ struct Importer<'a> {
     /// for the whole file at once when the first union is met (see
     /// [`unions::Rebuilt`]), once [`Importer::assets`] is known.
     rebuilt: Option<unions::Rebuilt>,
+    /// The fullest copy of each union shape (see [`unions::Copies`]).
+    copies: Option<unions::Copies>,
 }
 
 impl<'a> Importer<'a> {
@@ -424,6 +426,7 @@ impl<'a> Importer<'a> {
             animations_read: Default::default(),
             assets: None,
             rebuilt: None,
+            copies: None,
         }
     }
 
@@ -518,6 +521,20 @@ impl<'a> Importer<'a> {
                 {
                     physics = asset.physics.clone().or(physics);
                     text = unions::from_asset(inst, &asset, &find).map(|t| t.to_obj());
+                }
+                let copy = (text.is_none() || physics.as_deref().and_then(meshes::union_pieces).is_none())
+                    .then(|| self.copies.get_or_insert_with(|| unions::Copies::all_in(dom)).best(dom, inst))
+                    .flatten();
+                if let Some(copy) = copy {
+                    if text.is_none() {
+                        text = match unions::graphics(copy) {
+                            Some(mesh) => Some(mesh.to_obj()),
+                            None => rebuilt.obj(copy, &find),
+                        };
+                    }
+                    if physics.as_deref().and_then(meshes::union_pieces).is_none() {
+                        physics = unions::physics_bytes(copy).map(<[u8]>::to_vec).or(physics);
+                    }
                 }
                 // Last, its collision pieces: near its shape, but rough.
                 let rough = text.is_none();
