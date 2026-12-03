@@ -35,6 +35,8 @@ pub struct Web {
     pub(crate) draft: String,
     pub(crate) chatting: bool,
     pub(crate) me: Option<InstanceId>,
+    pub socket: Option<crate::socket::Watch>,
+    pub(crate) shown: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51,6 +53,14 @@ pub fn play_ui(
         ctx.request_repaint();
         return Ok(());
     }
+    if !web.shown {
+        web.shown = true;
+        if let Some(start) =
+            web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("start"))
+        {
+            let _ = start.set_attribute("hidden", "");
+        }
+    }
     let now = time.elapsed_secs_f64();
     let engine = &mut *engine;
     let web = &mut *web;
@@ -66,7 +76,13 @@ pub fn play_ui(
         return Ok(());
     };
     if session.disconnected() {
-        ended(&ctx, "Lost the connection to the game.");
+        let (opened, reason) = web.socket.as_ref().map(|s| s.why()).unwrap_or_default();
+        let why = match (opened, reason.is_empty()) {
+            (false, true) => "Couldn't reach the game server.".to_owned(),
+            (_, true) => "Lost the connection to the game.".to_owned(),
+            (_, false) => format!("Lost the connection to the game: {reason}."),
+        };
+        ended(&ctx, &why);
         capture.pointer = true;
         capture.keyboard = true;
         return Ok(());

@@ -103,6 +103,29 @@ async function mayChat(me) {
   }
 }
 
+async function download(path) {
+  const response = await fetch(path);
+  if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
+  const total = Number(response.headers.get('Content-Length')) || 0;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    say(total ? `Loading the game… ${Math.floor((got / total) * 100)}%` : `Loading the game… ${(got / 1048576).toFixed(0)} MB`);
+  }
+  const bytes = new Uint8Array(got);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.length;
+  }
+  return bytes;
+}
+
 async function main() {
   const gameId = new URLSearchParams(location.search).get('game') || '';
   if (!gameId) {
@@ -126,13 +149,8 @@ async function main() {
   }
   $('title').textContent = title;
   document.title = `${title} · Play in browser · PlayLibre`;
-  if (me) {
-    say(`Playing as ${me.name || 'you'}.`);
-  } else {
-    say('Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
-    $('name-row').hidden = false;
-    $('name').value = `Guest${Math.floor(1000 + Math.random() * 9000)}`;
-  }
+  const name = me?.name || 'Player';
+  say(me ? `Playing as ${name}.` : 'Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
     $('go').disabled = true;
@@ -140,10 +158,11 @@ async function main() {
       say('Finding a server…');
       const serverId = await findServer(gameId, me);
       say('Loading the game…');
-      const [player, url, chat] = await Promise.all([import('/player/playlibre_web.js'), socketUrl(serverId, me), mayChat(me)]);
-      await player.default();
-      const name = me ? me.name || 'Player' : ($('name').value.trim() || 'Guest').slice(0, 20);
-      $('start').hidden = true;
+      const [player, url, chat, wasm] = await Promise.all([
+        import('/player/playlibre_web.js'), socketUrl(serverId, me), mayChat(me), download('/player/playlibre_web_bg.wasm'),
+      ]);
+      await player.default({ module_or_path: wasm });
+      say('Starting…');
       $('game').focus();
       player.play(HUB, url, name, title, chat);
     } catch (e) {
