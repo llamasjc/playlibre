@@ -1830,13 +1830,14 @@ pub fn sun_direction(clock: f32) -> Vec3 {
 }
 
 /// The night sky straight up: a deep navy, never pure black.
-const NIGHT_ZENITH: Vec3 = Vec3::new(0.05, 0.07, 0.17);
+const NIGHT_ZENITH: Vec3 = Vec3::new(0.02, 0.035, 0.1);
 /// The night horizon: a little lighter and bluer, as if lit by far towns.
-const NIGHT_HORIZON: Vec3 = Vec3::new(0.13, 0.17, 0.3);
+const NIGHT_HORIZON: Vec3 = Vec3::new(0.1, 0.15, 0.28);
 /// Moonlight: a cool, slightly blue white.
-const MOONLIGHT: Vec3 = Vec3::new(0.62, 0.72, 1.0);
+const MOONLIGHT: Vec3 = Vec3::new(0.72, 0.82, 1.0);
 /// How bright the full moon lights the world, against the sun's 10,000.
-const MOON_LUX: f32 = 450.0;
+const MOON_LUX: f32 = 900.0;
+const NIGHT_SHADE: Vec3 = Vec3::new(0.66, 0.76, 1.0);
 
 /// How the sky and the light look at a time of day (hours, 0 to 24) and
 /// brightness (Lighting.Brightness).
@@ -1904,11 +1905,12 @@ fn update_lighting(
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
     mut cameras: Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
+    lenses: Query<&Projection, With<CameraRig>>,
     mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     mut reflected: Local<Reflection>,
 ) {
-    let (clock, brightness, tint, exposure, fog, haze) = {
+    let (clock, brightness, tint, exposure, fog, haze, streaming) = {
         let tree = engine.tree.borrow();
         let lighting = tree.service(ClassKind::Lighting);
         let atmosphere =
@@ -1937,8 +1939,16 @@ fn update_lighting(
                 read(Property::FogEnd).unwrap_or(100_000.0),
             ),
             atmosphere.map(|a| atmosphere_fog(&tree, a)),
+            if engine.is_playing() { streaming_radius(&tree) } else { f32::INFINITY },
         )
     };
+    let edge = lenses
+        .iter()
+        .filter_map(|p| match p {
+            Projection::Perspective(p) => Some(p.far),
+            _ => None,
+        })
+        .fold(streaming, f32::min);
     let look = sky_at(clock, brightness);
     let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
     // Exposure brightens (or darkens) everything, a stop at a time.
@@ -1955,14 +1965,14 @@ fn update_lighting(
     let sky_top = sky_tint.red.max(sky_tint.green).max(sky_tint.blue).max(0.01);
     let shade = |s: f32, m: f32| {
         let day = 0.65 + 0.35 * s / sky_top;
-        let night = 0.55 + 0.45 * m;
+        let night = 0.3 + 0.7 * m;
         day + (night - day) * (1.0 - look.daylight)
     };
     let ambient_color = if strongest > 0.0 {
         Color::srgb(
-            tint.r / strongest * shade(sky_tint.red, MOONLIGHT.x),
-            tint.g / strongest * shade(sky_tint.green, MOONLIGHT.y),
-            tint.b / strongest * shade(sky_tint.blue, MOONLIGHT.z),
+            tint.r / strongest * shade(sky_tint.red, NIGHT_SHADE.x),
+            tint.g / strongest * shade(sky_tint.green, NIGHT_SHADE.y),
+            tint.b / strongest * shade(sky_tint.blue, NIGHT_SHADE.z),
         )
     } else {
         Color::WHITE
@@ -1974,6 +1984,7 @@ fn update_lighting(
     let fog_end = fog_end.max(fog_start + 0.01);
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
+    let horizon = look.horizon.to_srgba();
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dark moonlit
         // blue at night (a bright haze at night washes the world out).
@@ -1986,9 +1997,25 @@ fn update_lighting(
                 tone(colour.g, MOONLIGHT.y),
                 tone(colour.b, MOONLIGHT.z),
             );
-            (colour, bevy::pbr::FogFalloff::Exponential { density })
+            let colour = playlibre_instance::Color3::new(
+                (colour.r + horizon.red) * 0.5,
+                (colour.g + horizon.green) * 0.5,
+                (colour.b + horizon.blue) * 0.5,
+            );
+            let falloff = if edge.is_finite() && density * edge < EDGE_HAZE {
+                bevy::pbr::FogFalloff::ExponentialSquared { density: EDGE_HAZE.sqrt() / edge }
+            } else {
+                bevy::pbr::FogFalloff::Exponential { density }
+            };
+            (colour, falloff)
         }
-        None => (fog_colour, bevy::pbr::FogFalloff::Linear { start: fog_start, end: fog_end }),
+        None if fog_end < edge => {
+            (fog_colour, bevy::pbr::FogFalloff::Linear { start: fog_start, end: fog_end })
+        }
+        None => (
+            playlibre_instance::Color3::new(horizon.red, horizon.green, horizon.blue),
+            bevy::pbr::FogFalloff::Linear { start: edge * EDGE_FADE, end: edge },
+        ),
     };
     let fog_colour = Color::srgb(fog_colour.r, fog_colour.g, fog_colour.b);
     for mut f in &mut fogs {
@@ -2000,6 +2027,10 @@ fn update_lighting(
             (
                 bevy::pbr::FogFalloff::Exponential { density },
                 bevy::pbr::FogFalloff::Exponential { density: d },
+            ) => density != d,
+            (
+                bevy::pbr::FogFalloff::ExponentialSquared { density },
+                bevy::pbr::FogFalloff::ExponentialSquared { density: d },
             ) => density != d,
             _ => true,
         };
@@ -2124,8 +2155,11 @@ pub fn night_ambient(
     }
 }
 
+const EDGE_FADE: f32 = 0.35;
+const EDGE_HAZE: f32 = 3.5;
+
 /// How much of the outdoor ambient is left at midnight.
-const NIGHT_OUTDOOR: f32 = 0.6;
+const NIGHT_OUTDOOR: f32 = 0.55;
 
 /// An atmosphere's haze: its colour and how fast it thickens (per stud).
 pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre_instance::Color3, f32) {
