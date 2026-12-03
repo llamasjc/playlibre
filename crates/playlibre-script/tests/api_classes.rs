@@ -199,7 +199,7 @@ fn terrain_voxels_can_be_written_and_read_back() {
         print(t:GetMaterialColor(Enum.Material.Grass).R, t:GetMaterialColor(Enum.Material.Mud).R > 0)
         "#,
     );
-    assert_eq!(printed(&rt), ["2, 1, 1 Grass 1 Sand 0.5", "Rock 1, 0, -1", "1 true"]);
+    assert_eq!(printed(&rt), ["2, 1, 1 Grass 1 Sand 1", "Rock 1, 0, -1", "1 true"]);
 }
 
 #[test]

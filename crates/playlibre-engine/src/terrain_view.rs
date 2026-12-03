@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use playlibre_instance::voxels::{CHUNK, Voxels};
+use playlibre_instance::voxels::{CELL, CHUNK, Voxels};
 use playlibre_instance::{InstanceId, Material};
 
 use crate::view::{EngineState, MaterialTextures, PartAppearance, material_for};
@@ -144,7 +144,11 @@ impl Field {
         }
         let local = if count > 0.0 { sum.map(|s| s / count) } else { [0.5; 3] };
         // Cell middles are at whole numbers plus a half.
-        let pos = [c.0 as f32 + 0.5 + local[0], c.1 as f32 + 0.5 + local[1], c.2 as f32 + 0.5 + local[2]];
+        let pos = [
+            (c.0 as f32 + 0.5 + local[0]) * CELL,
+            (c.1 as f32 + 0.5 + local[1]) * CELL,
+            (c.2 as f32 + 0.5 + local[2]) * CELL,
+        ];
         // Outward: from fuller towards emptier.
         let mut g = [0.0f32; 3];
         for (i, v) in d.iter().enumerate() {
@@ -273,7 +277,7 @@ pub(crate) fn chunk_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Ma
             let faces = out.entry(material).or_default();
             let base = faces.positions.len() as u32;
             for c in corners {
-                let p = [x as f32 + c[0], y as f32 + c[1], z as f32 + c[2]];
+                let p = [(x as f32 + c[0]) * CELL, (y as f32 + c[1]) * CELL, (z as f32 + c[2]) * CELL];
                 faces.positions.push(p);
                 faces.normals.push([normal[0] as f32, normal[1] as f32, normal[2] as f32]);
                 // Textures run across the world, so neighbouring cells line up.
@@ -313,7 +317,11 @@ fn water_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Faces> {
                     }
                     let base = faces.positions.len() as u32;
                     for c in corners {
-                        let p = [world.0 as f32 + c[0], world.1 as f32 + c[1], world.2 as f32 + c[2]];
+                        let p = [
+                            (world.0 as f32 + c[0]) * CELL,
+                            (world.1 as f32 + c[1]) * CELL,
+                            (world.2 as f32 + c[2]) * CELL,
+                        ];
                         faces.positions.push(p);
                         faces.normals.push([normal[0] as f32, normal[1] as f32, normal[2] as f32]);
                         let uv = if normal[0] != 0 {
@@ -552,12 +560,12 @@ mod tests {
     fn water_is_drawn_as_cell_by_cell() {
         let mut v = Voxels::new();
         v.fill_block(
-            Vec3::new(8.0, 4.0, 8.0),
+            Vec3::new(32.0, 16.0, 32.0),
             [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
-            Vec3::new(30.0, 6.0, 30.0),
+            Vec3::new(120.0, 24.0, 120.0),
             Some(Material::Water),
         );
-        v.fill_ball(Vec3::new(10.0, 3.0, 12.0), 4.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(40.0, 12.0, 48.0), 16.0, Some(Material::Rock));
         for chunk in v.chunks().collect::<Vec<_>>() {
             assert_eq!(water_faces(&v, chunk), chunk_faces(&v, chunk).remove(&Material::Water), "{chunk:?}");
         }
@@ -566,8 +574,8 @@ mod tests {
     #[test]
     fn chunks_drawn_together_match_one_by_one() {
         let mut v = Voxels::new();
-        v.fill_ball(Vec3::new(20.0, 10.0, 20.0), 18.0, Some(Material::Grass));
-        v.fill_ball(Vec3::new(40.0, 5.0, 5.0), 9.0, Some(Material::Water));
+        v.fill_ball(Vec3::new(80.0, 40.0, 80.0), 72.0, Some(Material::Grass));
+        v.fill_ball(Vec3::new(160.0, 20.0, 20.0), 36.0, Some(Material::Water));
         let chunks: Vec<_> = v.chunks().collect();
         assert!(chunks.len() >= 8);
         let together = draw_chunks(&v, &chunks);
@@ -581,7 +589,7 @@ mod tests {
         let mut v = Voxels::new();
         let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
         // A 2 x 1 x 1 bar: 10 outside faces, the two touching ones hidden.
-        v.fill_block(Vec3::new(1.0, 0.5, 0.5), axes, Vec3::new(2.0, 1.0, 1.0), Some(Material::Rock));
+        v.fill_block(Vec3::new(4.0, 2.0, 2.0), axes, Vec3::new(8.0, 4.0, 4.0), Some(Material::Rock));
         let faces = chunk_faces(&v, (0, 0, 0));
         let rock = &faces[&Material::Rock];
         assert_eq!(rock.positions.len(), 10 * 4);
@@ -598,11 +606,11 @@ mod tests {
     #[test]
     fn smooth_ground_is_closed_round_and_faces_out() {
         let mut v = Voxels::new();
-        v.fill_ball(Vec3::new(8.0, 8.0, 8.0), 5.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(32.0, 32.0, 32.0), 20.0, Some(Material::Rock));
         let faces = smooth_faces(&v, (0, 0, 0));
         let rock = &faces[&Material::Rock];
         assert!(!rock.indices.is_empty());
-        let centre = bevy::math::Vec3::new(8.0, 8.0, 8.0);
+        let centre = bevy::math::Vec3::new(32.0, 32.0, 32.0);
         let mut far: f32 = 0.0;
         let mut near = f32::MAX;
         for tri in rock.indices.chunks(3) {
@@ -615,7 +623,7 @@ mod tests {
             near = near.min(mid.distance(centre));
         }
         // ...and the ball comes out round, not cubed.
-        assert!(far - near < 1.2, "{near}..{far}");
+        assert!(far - near < 4.8, "{near}..{far}");
         for n in &rock.normals {
             assert!((bevy::math::Vec3::from_array(*n).length() - 1.0).abs() < 1e-3);
         }
@@ -625,7 +633,7 @@ mod tests {
     fn smooth_ground_has_no_gap_between_chunks() {
         let mut v = Voxels::new();
         let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
-        v.fill_block(Vec3::new(16.0, 2.0, 8.0), axes, Vec3::new(20.0, 4.0, 10.0), Some(Material::Grass));
+        v.fill_block(Vec3::new(64.0, 8.0, 32.0), axes, Vec3::new(80.0, 16.0, 40.0), Some(Material::Grass));
         // Every edge of the surface is shared by exactly two faces, across
         // both chunks together.
         let mut edges: HashMap<([i32; 3], [i32; 3]), i32> = HashMap::new();
@@ -651,7 +659,7 @@ mod tests {
     fn faces_between_chunks_are_hidden() {
         let mut v = Voxels::new();
         let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
-        v.fill_block(Vec3::new(16.0, 0.5, 0.5), axes, Vec3::new(2.0, 1.0, 1.0), Some(Material::Grass));
+        v.fill_block(Vec3::new(64.0, 2.0, 2.0), axes, Vec3::new(8.0, 4.0, 4.0), Some(Material::Grass));
         assert_eq!(v.chunks().count(), 2);
         let left = chunk_faces(&v, (0, 0, 0));
         assert_eq!(left[&Material::Grass].positions.len(), 5 * 4);
@@ -679,7 +687,7 @@ mod speed {
             }
         }
         v.set_cells(cells);
-        v.fill_ball(Vec3::new(100.0, 20.0, 100.0), 12.0, Some(Material::Sand));
+        v.fill_ball(Vec3::new(400.0, 80.0, 400.0), 48.0, Some(Material::Sand));
         v
     }
 

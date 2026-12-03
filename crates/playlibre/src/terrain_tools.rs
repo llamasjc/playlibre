@@ -1,7 +1,7 @@
 //! The editor's terrain tools: a brush that adds, digs or paints cells
 //! where you click, and a hill maker.
 
-use playlibre_instance::voxels::Voxels;
+use playlibre_instance::voxels::{CELL, Voxels, cell_at};
 use playlibre_instance::{Material, Vec3};
 
 /// What the terrain brush does.
@@ -22,14 +22,14 @@ pub struct Brush {
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { mode: BrushMode::Add, material: Material::Grass, size: 6.0 }
+        Self { mode: BrushMode::Add, material: Material::Grass, size: 12.0 }
     }
 }
 
 /// Uses the brush where a ray met the terrain (or something else) at
 /// `point`, on a surface facing `normal`. Returns how many cells changed.
 pub fn apply_brush(voxels: &mut Voxels, brush: Brush, point: Vec3, normal: Vec3) -> usize {
-    let radius = (brush.size / 2.0).max(0.5);
+    let radius = (brush.size / 2.0).max(CELL / 2.0);
     match brush.mode {
         // Grow out of the surface, or dig into it.
         BrushMode::Add => voxels.fill_ball(point + normal * (radius * 0.4), radius, Some(brush.material)),
@@ -57,30 +57,32 @@ fn bumps(x: f32, z: f32, seed: u32) -> f32 {
 }
 
 /// Builds a hill on the ground at height `base`: grass on top, rock under
-/// it, a sandy edge, and snow on the highest bits.
+/// it, a sandy edge, and snow on the highest bits. Sizes are in studs.
 pub fn hill(voxels: &mut Voxels, centre: Vec3, radius: f32, height: f32, seed: u32) {
+    let (radius, height) = (radius / CELL, height / CELL);
     let r = radius.ceil() as i32;
-    let (cx, cz) = (centre.x.floor() as i32, centre.z.floor() as i32);
-    let base = centre.y.floor() as i32;
+    let (cx, base, cz) = cell_at(centre);
+    let (fx, fz) = (centre.x / CELL, centre.z / CELL);
     let mut cells = Vec::new();
     for z in cz - r..=cz + r {
         for x in cx - r..=cx + r {
-            let (dx, dz) = (x as f32 + 0.5 - centre.x, z as f32 + 0.5 - centre.z);
+            let (dx, dz) = (x as f32 + 0.5 - fx, z as f32 + 0.5 - fz);
             let d = (dx * dx + dz * dz).sqrt() / radius;
+            let (sx, sz) = (x as f32 * CELL, z as f32 * CELL);
             // A wobbly edge, so it isn't a perfect circle.
-            let edge = 0.85 + 0.3 * bumps(x as f32 / 9.0, z as f32 / 9.0, seed + 7);
+            let edge = 0.85 + 0.3 * bumps(sx / 36.0, sz / 36.0, seed + 7);
             if d > edge {
                 continue;
             }
             let fall = 1.0 - (d / edge);
             let shape = fall * fall * (3.0 - 2.0 * fall);
-            let lumps = bumps(x as f32 / 6.0, z as f32 / 6.0, seed) * 0.35 + 0.65;
+            let lumps = bumps(sx / 24.0, sz / 24.0, seed) * 0.35 + 0.65;
             let h = ((height * shape * lumps).round() as i32).max(1);
             for y in 0..h {
                 let depth = h - 1 - y;
-                let material = if h <= 2 {
+                let material = if h <= 1 {
                     Material::Sand
-                } else if depth >= 3 {
+                } else if depth >= 2 {
                     Material::Rock
                 } else if depth == 0 && h as f32 > height * 0.8 {
                     Material::Snow
@@ -94,11 +96,11 @@ pub fn hill(voxels: &mut Voxels, centre: Vec3, radius: f32, height: f32, seed: u
     voxels.set_cells(cells);
 }
 
-/// A square pool of water `depth` deep on the ground at `centre`, `2 * half`
-/// cells across inside, with a rim of rock steps to climb in by.
+/// A square pool of water `depth` cells deep on the ground at `centre`,
+/// `2 * half` cells across inside, with a rim of rock steps to climb in by.
 #[cfg(test)]
 pub fn pool(voxels: &mut Voxels, centre: Vec3, half: i32, depth: i32) {
-    let (cx, base, cz) = (centre.x.floor() as i32, centre.y.floor() as i32, centre.z.floor() as i32);
+    let (cx, base, cz) = cell_at(centre);
     let outer = half + depth;
     let mut cells = Vec::new();
     for z in -outer..outer {
@@ -133,7 +135,7 @@ mod tests {
     #[test]
     fn a_hill_is_highest_in_the_middle_with_sand_round_the_edge() {
         let mut v = Voxels::new();
-        hill(&mut v, Vec3::new(0.0, 0.0, 0.0), 20.0, 10.0, 3);
+        hill(&mut v, Vec3::new(0.0, 0.0, 0.0), 80.0, 40.0, 3);
         let top = |x: i32, z: i32| (0..40).rev().find(|y| v.is_solid(x, *y, z));
         let middle = top(0, 0).unwrap();
         assert!(middle >= 6, "{middle}");
@@ -148,15 +150,15 @@ mod tests {
     fn brushes_add_dig_and_paint() {
         let mut v = Voxels::new();
         let up = Vec3::new(0.0, 1.0, 0.0);
-        let mut brush = Brush { size: 4.0, ..Default::default() };
+        let mut brush = Brush { size: 16.0, ..Default::default() };
         assert!(apply_brush(&mut v, brush, Vec3::new(0.0, 0.0, 0.0), up) > 0);
         assert!(v.is_solid(0, 1, 0));
         brush.mode = BrushMode::Paint;
         brush.material = Material::Snow;
-        apply_brush(&mut v, brush, Vec3::new(0.0, 1.0, 0.0), up);
+        apply_brush(&mut v, brush, Vec3::new(0.0, 4.0, 0.0), up);
         assert_eq!(v.get(0, 1, 0), Some(Material::Snow));
         brush.mode = BrushMode::Dig;
-        apply_brush(&mut v, brush, Vec3::new(0.0, 3.0, 0.0), up);
+        apply_brush(&mut v, brush, Vec3::new(0.0, 12.0, 0.0), up);
         assert!(!v.is_solid(0, 2, 0));
     }
 }

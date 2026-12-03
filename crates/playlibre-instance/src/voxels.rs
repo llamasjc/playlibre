@@ -1,17 +1,27 @@
-//! Terrain voxels: a grid of one-stud cubes, each empty (air) or filled
-//! with a material. Cell `(x, y, z)` covers the box from `(x, y, z)` to
-//! `(x + 1, y + 1, z + 1)` in world studs.
+//! Terrain voxels: a grid of [`CELL`]-stud cubes, each empty (air) or
+//! filled with a material. Cell `(x, y, z)` covers the box from
+//! `(x, y, z) * CELL` to `(x + 1, y + 1, z + 1) * CELL` in world studs.
 //!
 //! Cells are kept in chunks of 16 × 16 × 16. Saved and sent as text: each
 //! chunk is `cx,cy,cz:` followed by runs of `code*count`, chunks joined by
 //! `;`, where a code is a material's place in [`TERRAIN_MATERIALS`] plus one.
+//! A whole terrain's text starts with `v2;`; text without it is from before
+//! cells were 4 studs, and is read as one-stud cells.
 
 use std::collections::BTreeMap;
 
 use crate::{Material, Vec3};
 
+/// Studs along each side of a cell.
+pub const CELL: f32 = 4.0;
+
 /// The size of a chunk along each side, in cells.
 pub const CHUNK: i32 = 16;
+
+/// Studs along each side of a chunk.
+pub const CHUNK_STUDS: f32 = CHUNK as f32 * CELL;
+
+const HEADER: &str = "v2";
 const CHUNK_CELLS: usize = (CHUNK * CHUNK * CHUNK) as usize;
 
 /// Materials terrain cells can be, in the order of their codes (code 0 is air).
@@ -83,8 +93,8 @@ fn index(x: usize, y: usize, z: usize) -> usize {
     (y * CHUNK as usize + z) * CHUNK as usize + x
 }
 
-/// The most cells one fill or replace looks at: a flat 4096 by 4096 stud
-/// map 16 studs deep. Bigger (or endless, from a NaN or infinite size)
+/// The most cells one fill or replace looks at: a flat 16384 by 16384
+/// stud map 64 studs deep. Bigger (or endless, from a NaN or infinite size)
 /// would keep the game busy for minutes and take gigabytes.
 pub const MOST_EDIT_CELLS: u64 = 1 << 28;
 
@@ -102,7 +112,12 @@ const MOST_RAY_REACH: f32 = 1.0e6;
 
 /// The cell a point is in.
 pub fn cell_at(p: Vec3) -> (i32, i32, i32) {
-    (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+    ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32, (p.z / CELL).floor() as i32)
+}
+
+/// The middle of a cell, in world studs.
+pub fn middle_of(c: (i32, i32, i32)) -> Vec3 {
+    Vec3::new((c.0 as f32 + 0.5) * CELL, (c.1 as f32 + 0.5) * CELL, (c.2 as f32 + 0.5) * CELL)
 }
 
 impl Voxels {
@@ -150,13 +165,14 @@ impl Voxels {
 
     /// The height of the ground at `(x, z)` for something whose feet are at
     /// `feet`, as terrain is drawn: smooth, sloping between neighbouring
-    /// cells that are a step apart instead of in one-stud stairs. Columns
+    /// cells that are a step apart instead of in stairs. Columns
     /// more than a step higher or lower are cliffs, not slopes, and are
     /// left out. `None` when there is no top of the ground near the feet.
     pub fn ground_height(&self, x: f32, z: f32, feet: f32) -> Option<f32> {
         if ![x, z, feet].iter().all(|v| v.is_finite() && v.abs() < 1.0e7) {
             return None;
         }
+        let (x, z, feet) = (x / CELL, z / CELL, feet / CELL);
         let base = feet.floor() as i32;
         // The top of the ground in a column, near the feet.
         let top = |cx: i32, cz: i32| {
@@ -174,7 +190,7 @@ impl Voxels {
         let height = |cx: i32, cz: i32| top(cx, cz).filter(|h| (h - own).abs() <= 1.0 + 1e-3).unwrap_or(own);
         let near = height(ix, iz) * (1.0 - tx) + height(ix + 1, iz) * tx;
         let far = height(ix, iz + 1) * (1.0 - tx) + height(ix + 1, iz + 1) * tx;
-        Some(near * (1.0 - tz) + far * tz)
+        Some((near * (1.0 - tz) + far * tz) * CELL)
     }
 
     fn put(&mut self, x: i32, y: i32, z: i32, code: u8) {
@@ -226,10 +242,7 @@ impl Voxels {
         test: impl Fn(Vec3) -> bool,
     ) -> usize {
         let code = material.map_or(0, code_of);
-        self.change_where(min, max, code != 0, |p, now| {
-            (now != code && test(Vec3::new(p.0 as f32 + 0.5, p.1 as f32 + 0.5, p.2 as f32 + 0.5)))
-                .then_some(code)
-        })
+        self.change_where(min, max, code != 0, |p, now| (now != code && test(middle_of(p))).then_some(code))
     }
 
     /// Turns every cell of `from` in the cells from `min` to `max`
@@ -407,8 +420,7 @@ impl Voxels {
         for y in min.1..=max.1 {
             for z in min.2..=max.2 {
                 for x in min.0..=max.0 {
-                    let middle = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
-                    if (middle - centre).length() <= radius
+                    if (middle_of((x, y, z)) - centre).length() <= radius
                         && self.get(x, y, z).is_some_and(|m| code_of(m) != code)
                     {
                         changed.push(((x, y, z), Some(material)));
@@ -516,8 +528,8 @@ impl Voxels {
                         (true, None) => run = Some(x),
                         (false, Some(start)) => {
                             out.push((
-                                Vec3::new(start as f32, y as f32, z as f32),
-                                Vec3::new(x as f32, y as f32 + 1.0, z as f32 + 1.0),
+                                Vec3::new(start as f32, y as f32, z as f32) * CELL,
+                                Vec3::new(x as f32, y as f32 + 1.0, z as f32 + 1.0) * CELL,
                             ));
                             run = None;
                         }
@@ -536,7 +548,8 @@ impl Voxels {
         if self.chunks.is_empty() || ![origin.x, origin.y, origin.z].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let reach = reach.min(MOST_RAY_REACH);
+        let reach = reach.min(MOST_RAY_REACH) / CELL;
+        let origin = origin * (1.0 / CELL);
         // Past the last chunk on the way out there is nothing to hit.
         let (lo, hi) = self.chunks.keys().fold(
             ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN)),
@@ -549,7 +562,7 @@ impl Voxels {
             (hi.0 * CHUNK + CHUNK - 1, hi.1 * CHUNK + CHUNK - 1, hi.2 * CHUNK + CHUNK - 1),
         );
         let leaving = |c: i32, s: i32, lo: i32, hi: i32| (s > 0 && c > hi) || (s < 0 && c < lo);
-        let mut cell = cell_at(origin);
+        let mut cell = (origin.x.floor() as i32, origin.y.floor() as i32, origin.z.floor() as i32);
         let step = |d: f32| {
             if d > 0.0 {
                 1
@@ -596,14 +609,15 @@ impl Voxels {
                 return None;
             }
             if self.is_solid(cell.0, cell.1, cell.2) {
-                return Some((t, normal, cell));
+                return Some((t * CELL, normal, cell));
             }
         }
     }
 
     /// As text, for saving and sending.
     pub fn encode(&self) -> String {
-        self.encode_chunks(self.chunks.keys().copied())
+        let chunks = self.encode_chunks(self.chunks.keys().copied());
+        if chunks.is_empty() { HEADER.to_owned() } else { format!("{HEADER};{chunks}") }
     }
 
     /// [`encode`](Self::encode) for only some chunks; an empty one is sent
@@ -643,7 +657,7 @@ impl Voxels {
     /// Replaces the chunks in [`encode_chunks`](Self::encode_chunks)'s text,
     /// leaving the rest.
     pub fn patch(&mut self, text: &str) {
-        let mut parts = Self::decode(text);
+        let mut parts = Self::parse(text);
         let named = text.split(';').filter_map(|chunk| {
             let at: Vec<i32> =
                 chunk.split_once(':')?.0.split(',').filter_map(|v| v.trim().parse().ok()).collect();
@@ -667,6 +681,46 @@ impl Voxels {
 
     /// Reads [`encode`](Self::encode)'s text. Anything malformed is skipped.
     pub fn decode(text: &str) -> Voxels {
+        if text.split(';').any(|c| c.trim() == HEADER) {
+            Self::parse(text)
+        } else {
+            Self::parse(text).shrunk()
+        }
+    }
+
+    /// One-stud cells as cells [`CELL`] studs across: a cell is filled
+    /// when at least a quarter of the small cells in it were, with the
+    /// commonest of their materials.
+    fn shrunk(&self) -> Voxels {
+        let n = CELL as i32;
+        let mut counts: std::collections::HashMap<(i32, i32, i32), Vec<(u8, u32)>> = Default::default();
+        for (&(cx, cy, cz), cells) in &self.chunks {
+            for (i, &code) in cells.iter().enumerate().filter(|(_, c)| **c != 0) {
+                let (x, z, y) = (i as i32 % CHUNK, (i as i32 / CHUNK) % CHUNK, i as i32 / (CHUNK * CHUNK));
+                let at = (
+                    (cx * CHUNK + x).div_euclid(n),
+                    (cy * CHUNK + y).div_euclid(n),
+                    (cz * CHUNK + z).div_euclid(n),
+                );
+                let seen = counts.entry(at).or_default();
+                match seen.iter_mut().find(|c| c.0 == code) {
+                    Some(c) => c.1 += 1,
+                    None => seen.push((code, 1)),
+                }
+            }
+        }
+        let mut out = Voxels::default();
+        let quarter = (n * n * n / 4) as u32;
+        out.set_cells(counts.into_iter().filter_map(|(at, seen)| {
+            let total: u32 = seen.iter().map(|c| c.1).sum();
+            let most = seen.iter().max_by_key(|c| (c.1, std::cmp::Reverse(c.0)))?.0;
+            (total >= quarter).then(|| (at, material_of(most)))
+        }));
+        out.version = 1;
+        out
+    }
+
+    fn parse(text: &str) -> Voxels {
         let mut voxels = Voxels::default();
         for chunk in text.split(';').filter(|c| !c.trim().is_empty()) {
             let Some((at, runs)) = chunk.split_once(':') else { continue };
@@ -704,7 +758,7 @@ mod tests {
     #[test]
     fn a_cube_reads_what_get_reads() {
         let mut v = Voxels::new();
-        v.fill_ball(Vec3::new(3.0, -2.0, 17.0), 9.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(12.0, -8.0, 68.0), 36.0, Some(Material::Rock));
         v.set(-5, 0, 20, Some(Material::Water));
         let origin = (-8, -13, 9);
         let cube = v.cube(origin, 22);
@@ -738,13 +792,13 @@ mod tests {
     fn blocks_and_balls_fill_cells_and_air_empties_them() {
         let mut v = Voxels::new();
         let n =
-            v.fill_block(Vec3::new(0.0, -2.0, 0.0), AXES, Vec3::new(8.0, 4.0, 8.0), Some(Material::Grass));
+            v.fill_block(Vec3::new(0.0, -8.0, 0.0), AXES, Vec3::new(32.0, 16.0, 32.0), Some(Material::Grass));
         assert_eq!(n, 8 * 4 * 8);
         assert_eq!(v.get(-4, -4, -4), Some(Material::Grass));
         assert_eq!(v.get(3, -1, 3), Some(Material::Grass));
         assert_eq!(v.get(4, -1, 0), None);
         assert_eq!(v.get(0, 0, 0), None);
-        let dug = v.fill_ball(Vec3::new(0.0, 0.0, 0.0), 2.0, None);
+        let dug = v.fill_ball(Vec3::new(0.0, 0.0, 0.0), 8.0, None);
         assert!(dug > 0);
         assert_eq!(v.get(0, -1, 0), None);
         assert_eq!(v.get(-4, -4, -4), Some(Material::Grass));
@@ -755,8 +809,8 @@ mod tests {
     #[test]
     fn text_round_trips() {
         let mut v = Voxels::new();
-        v.fill_block(Vec3::new(10.0, 0.0, -30.0), AXES, Vec3::new(20.0, 2.0, 6.0), Some(Material::Sand));
-        v.fill_ball(Vec3::new(10.0, 3.0, -30.0), 3.0, Some(Material::Rock));
+        v.fill_block(Vec3::new(40.0, 0.0, -120.0), AXES, Vec3::new(80.0, 8.0, 24.0), Some(Material::Sand));
+        v.fill_ball(Vec3::new(40.0, 12.0, -120.0), 12.0, Some(Material::Rock));
         let text = v.encode();
         let back = Voxels::decode(&text);
         assert_eq!(back.chunks, v.chunks);
@@ -767,23 +821,23 @@ mod tests {
     #[test]
     fn rays_stop_at_the_first_filled_cell() {
         let mut v = Voxels::new();
-        v.fill_block(Vec3::new(0.0, -0.5, 0.0), AXES, Vec3::new(10.0, 1.0, 10.0), Some(Material::Grass));
+        v.fill_block(Vec3::new(0.0, -2.0, 0.0), AXES, Vec3::new(40.0, 4.0, 40.0), Some(Material::Grass));
         let (t, normal, cell) =
-            v.raycast(Vec3::new(0.3, 5.0, 0.2), Vec3::new(0.0, -1.0, 0.0), 100.0).unwrap();
-        assert!((t - 5.0).abs() < 1e-4);
+            v.raycast(Vec3::new(1.2, 20.0, 0.8), Vec3::new(0.0, -1.0, 0.0), 400.0).unwrap();
+        assert!((t - 20.0).abs() < 1e-4);
         assert_eq!(normal, Vec3::new(0.0, 1.0, 0.0));
         assert_eq!(cell, (0, -1, 0));
-        assert!(v.raycast(Vec3::new(0.3, 5.0, 0.2), Vec3::new(0.0, 1.0, 0.0), 100.0).is_none());
-        assert!(v.raycast(Vec3::new(0.3, 5.0, 0.2), Vec3::new(0.0, -1.0, 0.0), 4.0).is_none());
+        assert!(v.raycast(Vec3::new(1.2, 20.0, 0.8), Vec3::new(0.0, 1.0, 0.0), 400.0).is_none());
+        assert!(v.raycast(Vec3::new(1.2, 20.0, 0.8), Vec3::new(0.0, -1.0, 0.0), 16.0).is_none());
         let side = Vec3::new(-1.0, -1.0, 0.0).normalize_or_zero();
-        let (_, normal, _) = v.raycast(Vec3::new(10.0, 4.0, 0.5), side, 100.0).unwrap();
+        let (_, normal, _) = v.raycast(Vec3::new(40.0, 16.0, 2.0), side, 400.0).unwrap();
         assert_eq!(normal, Vec3::new(1.0, 0.0, 0.0));
     }
 
     #[test]
     fn damaged_text_never_panics() {
         // A run long enough to wrap around once added up.
-        let text = format!("0,0,0:1*5,2*{}", usize::MAX);
+        let text = format!("v2;0,0,0:1*5,2*{}", usize::MAX);
         let v = Voxels::decode(&text);
         assert_eq!(v.get(0, 0, 0), Some(material_of(1).unwrap()));
         let mut v = Voxels::new();
@@ -823,8 +877,27 @@ mod tests {
     #[test]
     fn merged_boxes_cover_the_filled_cells() {
         let mut v = Voxels::new();
-        v.fill_block(Vec3::new(0.0, 0.5, 0.5), AXES, Vec3::new(6.0, 1.0, 1.0), Some(Material::Rock));
-        let boxes = v.boxes_in(Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 0.5, 0.5));
-        assert_eq!(boxes, vec![(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0))]);
+        v.fill_block(Vec3::new(0.0, 2.0, 2.0), AXES, Vec3::new(24.0, 4.0, 4.0), Some(Material::Rock));
+        let boxes = v.boxes_in(Vec3::new(-40.0, 0.0, 0.0), Vec3::new(40.0, 2.0, 2.0));
+        assert_eq!(boxes, vec![(Vec3::new(-12.0, 0.0, 0.0), Vec3::new(12.0, 4.0, 4.0))]);
+    }
+
+    #[test]
+    fn one_stud_text_is_read_as_four_stud_cells() {
+        let mut old = Voxels::new();
+        for x in 0..8 {
+            for z in 0..4 {
+                old.set(x, 0, z, Some(Material::Grass));
+                old.set(x, 1, z, Some(Material::Rock));
+                old.set(x, 2, z, Some(Material::Rock));
+            }
+        }
+        old.set(20, 20, 20, Some(Material::Sand));
+        let v = Voxels::decode(&old.encode_chunks(old.chunks()));
+        assert_eq!(v.get(0, 0, 0), Some(Material::Rock));
+        assert_eq!(v.get(1, 0, 0), Some(Material::Rock));
+        assert_eq!(v.get(5, 5, 5), None);
+        assert_eq!(v.cells_in_chunk((0, 0, 0)).len(), 2);
+        assert_eq!(Voxels::decode(&v.encode()), v);
     }
 }

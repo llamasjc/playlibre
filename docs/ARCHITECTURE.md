@@ -183,11 +183,11 @@
   using a rough moment of inertia for the assembly.
 - **Terrain** is a `Terrain` instance whose cells live beside its
   properties (`playlibre-instance/src/voxels.rs`): chunks of 16³ one-byte
-  cells, a code per material, saved and sent as run-length text.
+  4-stud cells, a code per material, saved and sent as run-length text.
   `InstanceTree::edit_voxels` bumps the terrain's revision and journals a
   `VoxelsChanged`, so the replicator resends the cells (as `x`) and the
   renderer notices. Physics adds the cells near each moving body as anchored
-  boxes (runs along X merged) that can be climbed one stud at a time
+  boxes (runs along X merged) that can be climbed a cell at a time
   (`TERRAIN_STEP`). Water cells aren't solid: a loose body whose middle is
   in water floats up against drag, and a character's root hangs there while
   `character::drive` swims it. Rays step through cells with a grid walk
@@ -373,7 +373,7 @@
 - The ECS sync still lists the workspace's parts each frame, though it
   only copies the ones whose revision changed.
 - Characters treat cylinders that aren't wheels as boxes, and walk on
-  smooth terrain's slopes as one-stud steps.
+  smooth terrain's slopes as 4-stud steps.
 - Water doesn't flow.
 - Unless the workspace streams, the host sends everyone the whole shared
   world, every step something changes. With `StreamingEnabled`, each

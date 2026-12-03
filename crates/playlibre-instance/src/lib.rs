@@ -201,7 +201,7 @@ pub enum ClassKind {
     AngularVelocity,
     /// Inside a part: the older way to make it spin at AngularVelocity.
     BodyAngularVelocity,
-    /// In the workspace: ground made of one-stud cubes, built by scripts
+    /// In the workspace: ground made of 4-stud cubes, built by scripts
     /// (FillBlock, FillBall) or the editor's terrain tools.
     Terrain,
     /// Plays a WAV or OGG file (SoundId) while playing: Play, Stop, Pause,

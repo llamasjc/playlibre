@@ -1936,7 +1936,7 @@ impl Replicator {
             return None;
         }
         self.chunks_version = voxels.version();
-        let size = playlibre_instance::voxels::CHUNK as f32;
+        let size = playlibre_instance::voxels::CHUNK_STUDS;
         let half = size * 0.75f32.sqrt();
         let distance = |(x, y, z): (i32, i32, i32)| {
             let centre = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * size;

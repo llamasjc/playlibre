@@ -105,7 +105,7 @@ impl Report {
             lines.push(format!("Animations saved beside the file: {}.", self.animations));
         }
         if self.terrain_cells > 0 {
-            lines.push(format!("Terrain: {} one-stud cells.", self.terrain_cells));
+            lines.push(format!("Terrain: {} cells.", self.terrain_cells));
         }
         if self.online_unions > 0 {
             lines.push(format!(

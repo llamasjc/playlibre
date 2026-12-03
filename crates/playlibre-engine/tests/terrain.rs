@@ -23,13 +23,13 @@ fn printed(session: &mut PlaySession) -> Vec<String> {
     log.into_iter().map(|l| l.text).collect()
 }
 
-/// A grass field 60 studs across with its top at y = 0, and three one-stud
-/// steps of rock up towards +X.
+/// A grass field 80 studs across with its top at y = 0, and three 4-stud
+/// steps of rock up towards +X, from x = 12 to 24.
 const FIELD: &str = r#"
     local t = workspace.Terrain
-    t:FillBlock(CFrame.new(0, -4, 0), Vector3.new(60, 8, 60), Enum.Material.Grass)
+    t:FillBlock(CFrame.new(0, -4, 0), Vector3.new(80, 8, 60), Enum.Material.Grass)
     for i = 1, 3 do
-        t:FillBlock(CFrame.new(10 + i * 3, i / 2, 0), Vector3.new(3, i, 8), Enum.Material.Rock)
+        t:FillBlock(CFrame.new(10 + i * 4, i * 2, 0), Vector3.new(4, i * 4, 8), Enum.Material.Rock)
     end
 "#;
 
@@ -85,13 +85,13 @@ fn characters_walk_up_terrain_steps() {
     let ground = at().y;
     let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };
     let mut highest = ground;
-    for _ in 0..90 {
+    for _ in 0..120 {
         session.step(DT, walk);
         highest = highest.max(at().y);
     }
     let end = at();
-    assert!(end.x > 22.0, "got over the steps: {end:?}");
-    assert!(highest > ground + 2.5, "climbed three studs: {ground} -> {highest}");
+    assert!(end.x > 26.0, "got over the steps: {end:?}");
+    assert!(highest > ground + 10.0, "climbed twelve studs: {ground} -> {highest}");
     assert!((end.y - ground).abs() < 0.1, "and down the far side: {end:?}");
     printed(&mut session);
 }
@@ -116,7 +116,7 @@ fn rays_hit_terrain_and_say_what_it_is_made_of() {
     let mut session = start_on(tree, false).unwrap();
     session.step(DT, CharacterInput::default());
     let out = printed(&mut session);
-    assert_eq!(out, ["Terrain 0 Enum.Material.Grass 1", "2 Enum.Material.Rock", "nil"]);
+    assert_eq!(out, ["Terrain 0 Enum.Material.Grass 1", "8 Enum.Material.Rock", "nil"]);
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn terrain_is_saved_with_the_game_and_reaches_joined_players() {
     for _ in 0..600 {
         host.step(DT, CharacterInput::default());
         guest.step(DT, CharacterInput::default());
-        if has_sand(&guest, 31) && guest.character().is_some() {
+        if has_sand(&guest, 7) && guest.character().is_some() {
             ok = true;
             break;
         }
@@ -152,14 +152,14 @@ fn terrain_is_saved_with_the_game_and_reaches_joined_players() {
     host.runtime()
         .run(
             "dig",
-            "workspace.Terrain:FillBlock(CFrame.new(31, -2, 0), Vector3.new(2, 4, 2), Enum.Material.Air)",
+            "workspace.Terrain:FillBlock(CFrame.new(30, -2, 2), Vector3.new(4, 4, 4), Enum.Material.Air)",
         )
         .unwrap();
     let mut dug = false;
     for _ in 0..600 {
         host.step(DT, CharacterInput::default());
         guest.step(DT, CharacterInput::default());
-        if !has_sand(&guest, 31) {
+        if !has_sand(&guest, 7) {
             dug = true;
             break;
         }
@@ -172,36 +172,36 @@ fn terrain_is_saved_with_the_game_and_reaches_joined_players() {
 #[test]
 fn things_float_and_characters_swim_in_water() {
     let mut tree = InstanceTree::new();
-    // A rock basin with water 8 deep inside, its top at y = 8.
+    // A rock basin with water 8 deep inside, its top at y = 12.
     script(
         &mut tree,
         r#"
         local t = workspace.Terrain
-        t:FillBlock(CFrame.new(0, 4, 0), Vector3.new(40, 10, 40), Enum.Material.Rock)
-        t:FillBlock(CFrame.new(0, 5, 0), Vector3.new(30, 8, 30), Enum.Material.Water)
+        t:FillBlock(CFrame.new(0, 6, 0), Vector3.new(48, 12, 48), Enum.Material.Rock)
+        t:FillBlock(CFrame.new(0, 8, 0), Vector3.new(32, 8, 32), Enum.Material.Water)
         local hit = workspace:Raycast(Vector3.new(0, 30, 0), Vector3.new(0, -50, 0))
         print(hit.Material, hit.Position.Y)
         "#,
     );
     let ws = tree.workspace();
     let float = tree.create(ClassKind::Part, "Float").unwrap();
-    tree.set(float, Property::Position, PropertyValue::Vec3(Vec3::new(8.0, 3.0, 8.0))).unwrap();
+    tree.set(float, Property::Position, PropertyValue::Vec3(Vec3::new(8.0, 7.0, 8.0))).unwrap();
     tree.set(float, Property::Size, PropertyValue::Vec3(Vec3::new(1.0, 1.0, 1.0))).unwrap();
     tree.set_parent(float, Some(ws)).unwrap();
     let mut session = start_on(tree, true).unwrap();
     // Rays go through water to the bottom.
-    assert_eq!(printed(&mut session), ["Enum.Material.Rock 1"]);
+    assert_eq!(printed(&mut session), ["Enum.Material.Rock 4"]);
     let c = session.character().unwrap();
     let t = session.runtime().tree().clone();
     let at = |id| t.borrow().get_vec3(id, Property::Position).unwrap();
-    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(-5.0, 4.0, 0.0))).unwrap();
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(-5.0, 8.0, 0.0))).unwrap();
     for _ in 0..240 {
         session.step(DT, CharacterInput::default());
     }
     // The block bobbed up to the top; the character drifted up and treads water.
-    assert!((at(float).y - 8.0).abs() < 1.0, "floats: {:?}", at(float));
+    assert!((at(float).y - 12.0).abs() < 1.0, "floats: {:?}", at(float));
     let treading = at(c.root).y;
-    assert!(treading > 5.5 && treading < 9.0, "{treading}");
+    assert!(treading > 9.5 && treading < 13.0, "{treading}");
     // Swimming along.
     let swim = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };
     for _ in 0..30 {
@@ -216,7 +216,7 @@ fn things_float_and_characters_swim_in_water() {
         session.step(DT, jump);
         highest = highest.max(at(c.root).y);
     }
-    assert!(highest > 10.0, "leapt out: {highest}");
+    assert!(highest > 14.0, "leapt out: {highest}");
     printed(&mut session);
 }
 
@@ -236,12 +236,12 @@ fn terrain_slopes_are_walked_smoothly_not_as_steps() {
     let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..Default::default() };
     let (mut last, mut biggest_rise, mut biggest_drop) = (at().y, 0.0f32, 0.0f32);
     let mut airborne = 0;
-    for _ in 0..90 {
+    for _ in 0..120 {
         session.step(DT, walk);
         let (x, y) = (at().x, at().y);
         biggest_rise = biggest_rise.max(y - last);
-        // (Past the top step is a three-stud cliff, which is fallen down.)
-        if x < 19.0 {
+        // (Past the top step is a twelve-stud cliff, which is fallen down.)
+        if x < 23.0 {
             biggest_drop = biggest_drop.max(last - y);
         }
         last = y;
@@ -249,14 +249,14 @@ fn terrain_slopes_are_walked_smoothly_not_as_steps() {
             airborne += 1;
         }
     }
-    // A step of a stud is a slope a stud long: at walking speed (16 studs a
-    // second) that is about a quarter of a stud a frame, never a whole stud.
+    // A step of a cell is a slope a cell long: at walking speed (16 studs a
+    // second) that is about a quarter of a stud a frame, never a whole step.
     assert!(biggest_rise < 0.45, "went up in jumps: {biggest_rise}");
     assert!(biggest_drop < 0.1, "never dropped on the way up: {biggest_drop}");
-    assert!(airborne <= 12, "kept its feet on the slope ({airborne} frames off it, the cliff included)");
-    assert!(at().x > 22.0, "got over the steps: {:?}", at());
+    assert!(airborne <= 30, "kept its feet on the slope ({airborne} frames off it, the cliff included)");
+    assert!(at().x > 26.0, "got over the steps: {:?}", at());
     // Back down them from the top: still on the slope all the way.
-    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(19.0, 7.0, 0.0))).unwrap();
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(22.0, 15.0, 0.0))).unwrap();
     for _ in 0..60 {
         session.step(DT, CharacterInput::default());
     }
@@ -270,7 +270,7 @@ fn terrain_slopes_are_walked_smoothly_not_as_steps() {
             airborne += 1;
         }
     }
-    assert!(at().x < 9.0, "walked down: {:?}", at());
+    assert!(at().x < 11.0, "walked down: {:?}", at());
     assert!(biggest_drop < 0.45, "came down in drops: {biggest_drop}");
     assert!(airborne <= 2, "kept its feet on the way down ({airborne} frames off it)");
     printed(&mut session);
@@ -279,19 +279,19 @@ fn terrain_slopes_are_walked_smoothly_not_as_steps() {
 #[test]
 fn parts_float_by_how_heavy_they_are() {
     let mut tree = InstanceTree::new();
-    // The same basin: rock, with water from y = 1 up to y = 9.
+    // The same basin: rock, with water from y = 4 up to y = 12.
     script(
         &mut tree,
         r#"
         local t = workspace.Terrain
-        t:FillBlock(CFrame.new(0, 4, 0), Vector3.new(40, 10, 40), Enum.Material.Rock)
-        t:FillBlock(CFrame.new(0, 5, 0), Vector3.new(30, 8, 30), Enum.Material.Water)
+        t:FillBlock(CFrame.new(0, 6, 0), Vector3.new(48, 12, 48), Enum.Material.Rock)
+        t:FillBlock(CFrame.new(0, 8, 0), Vector3.new(32, 8, 32), Enum.Material.Water)
         "#,
     );
     let ws = tree.workspace();
     let block = |tree: &mut InstanceTree, name: &str, x: f32, material: Material| {
         let p = tree.create(ClassKind::Part, name).unwrap();
-        tree.set(p, Property::Position, PropertyValue::Vec3(Vec3::new(x, 5.0, 8.0))).unwrap();
+        tree.set(p, Property::Position, PropertyValue::Vec3(Vec3::new(x, 8.0, 8.0))).unwrap();
         tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(2.0, 2.0, 2.0))).unwrap();
         tree.set(
             p,
@@ -311,7 +311,7 @@ fn parts_float_by_how_heavy_they_are() {
     }
     let t = session.runtime().tree().clone();
     let y = |id| t.borrow().get_vec3(id, Property::Position).unwrap().y;
-    let surface = 9.0;
+    let surface = 12.0;
     // Plastic (seven tenths as heavy as water) floats with about seven
     // tenths of its two studs under; wood, lighter, rides higher.
     let plastic_under = surface - (y(plastic) - 1.0);
@@ -319,7 +319,7 @@ fn parts_float_by_how_heavy_they_are() {
     let wood_under = surface - (y(wood) - 1.0);
     assert!(wood_under < plastic_under, "wood {wood_under} under, plastic {plastic_under}");
     // Metal sinks to the bottom.
-    assert!(y(metal) < 2.5, "metal sank: {}", y(metal));
+    assert!(y(metal) < 5.5, "metal sank: {}", y(metal));
     printed(&mut session);
 }
 

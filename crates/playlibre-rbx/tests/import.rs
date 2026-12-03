@@ -322,15 +322,13 @@ fn terrain_meshes_and_old_style_meshes_come_across() {
     let mut tree = InstanceTree::new();
     let report = playlibre_rbx::import_place(&mut tree, &dom);
 
-    // Terrain: a full 4x4x4 block of grass with two layers of rock above.
+    // Terrain: a full voxel of grass with a half-full one of rock above.
     let terrain = tree.terrain().expect("terrain");
     let voxels = tree.voxels(terrain).unwrap();
     assert_eq!(voxels.get(0, 0, 0), Some(Material::Grass));
-    assert_eq!(voxels.get(3, 3, 3), Some(Material::Grass));
-    assert_eq!(voxels.get(0, 4, 0), Some(Material::Rock));
-    assert_eq!(voxels.get(3, 5, 3), Some(Material::Rock));
-    assert_eq!(voxels.get(0, 6, 0), None);
-    assert_eq!(report.terrain_cells, 64 + 32);
+    assert_eq!(voxels.get(0, 1, 0), Some(Material::Rock));
+    assert_eq!(voxels.get(0, 2, 0), None);
+    assert_eq!(report.terrain_cells, 2);
 
     let shape = |name| tree.get(find(&tree, name), Property::Shape).unwrap();
     assert_eq!(shape("Ball"), PropertyValue::Enum(EnumValue::Shape(PartShape::Ball)));
