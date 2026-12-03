@@ -60,13 +60,18 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
     let mut app = App::new();
     assets::start(&hub);
     let socket = socket::Socket::connect(&socket_url).map_err(|e| JsValue::from_str(&e))?;
+    let watch = socket.watch();
     let mut engine = EngineState::new(InstanceTree::new());
     let session =
         playlibre_engine::PlaySession::join_over(engine.tree.clone(), Box::new(socket), &title, &name)
             .map_err(|e| JsValue::from_str(&e))?;
     engine.session = Some(session);
-    let web =
-        play::Web { title: Some(title).filter(|t| !t.is_empty()), chat_allowed: chat, ..Default::default() };
+    let web = play::Web {
+        title: Some(title).filter(|t| !t.is_empty()),
+        chat_allowed: chat,
+        socket: Some(watch),
+        ..Default::default()
+    };
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "PlayLibre".into(),

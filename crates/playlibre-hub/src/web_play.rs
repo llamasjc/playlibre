@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -54,49 +54,77 @@ pub(crate) async fn web_play(
     UrlPath(server_id): UrlPath<String>,
     Query(signed): Query<WebPlay>,
 ) -> Response {
-    let Some(fleet) = fleet else {
-        return (StatusCode::NOT_FOUND, "this Hub doesn't run game servers").into_response();
-    };
-    let (door, player) = {
-        let db = db.lock().unwrap();
-        let Some(door) = fleet.web_door(&db, &server_id) else {
-            return (StatusCode::NOT_FOUND, "that server isn't running").into_response();
-        };
-        let player = match (signed.player, signed.time, signed.signature) {
-            (Some(player), Some(time), Some(signature)) => {
-                if (now() - time).abs() > SIGNED_WITHIN
-                    || !verify(&player, &web_play_message(&player, &server_id, time), &signature)
-                {
-                    return (StatusCode::FORBIDDEN, "that signature doesn't check out").into_response();
-                }
-                if let Some(why) = crate::family::playtime_up(&db, &player) {
-                    return (StatusCode::FORBIDDEN, why).into_response();
-                }
-                Some(player)
-            }
-            (None, None, None) => None,
-            _ => return (StatusCode::BAD_REQUEST, "player, time and signature go together").into_response(),
-        };
-        (door, player)
-    };
-    if BRIDGES.load(Ordering::Relaxed) >= MAX_BRIDGES {
+    let found = door_for(&db, fleet.as_deref(), &server_id, signed);
+    if found.is_ok() && BRIDGES.load(Ordering::Relaxed) >= MAX_BRIDGES {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many players in web browsers right now")
             .into_response();
     }
-    upgrade.max_message_size(MAX_FROM_BROWSER).on_upgrade(move |socket| bridge(socket, door, player))
+    upgrade.max_message_size(MAX_FROM_BROWSER).on_upgrade(move |socket| async move {
+        match found {
+            Ok((door, player)) => bridge(socket, door, player).await,
+            Err(why) => close(socket, why).await,
+        }
+    })
+}
+
+fn door_for(
+    db: &Db,
+    fleet: Option<&Fleet>,
+    server_id: &str,
+    signed: WebPlay,
+) -> Result<((u16, String), Option<String>), String> {
+    let fleet = fleet.ok_or("this Hub doesn't run game servers")?;
+    let db = db.lock().unwrap();
+    let door = fleet.web_door(&db, server_id).ok_or("that server isn't running")?;
+    let player = match (signed.player, signed.time, signed.signature) {
+        (Some(player), Some(time), Some(signature)) => {
+            if (now() - time).abs() > SIGNED_WITHIN
+                || !verify(&player, &web_play_message(&player, server_id, time), &signature)
+            {
+                return Err("that signature doesn't check out".into());
+            }
+            if let Some(why) = crate::family::playtime_up(&db, &player) {
+                return Err(why);
+            }
+            Some(player)
+        }
+        (None, None, None) => None,
+        _ => return Err("player, time and signature go together".into()),
+    };
+    Ok((door, player))
+}
+
+async fn close(mut socket: WebSocket, why: String) {
+    let mut end = why.len().min(120);
+    while !why.is_char_boundary(end) {
+        end -= 1;
+    }
+    let reason = why[..end].to_owned();
+    let frame = CloseFrame { code: 4000, reason: reason.into() };
+    let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
 /// Passes bytes between the browser and the server's web door until either
 /// side hangs up.
-async fn bridge(mut socket: WebSocket, (port, password): (u16, String), player: Option<String>) {
-    BRIDGES.fetch_add(1, Ordering::Relaxed);
-    let Ok(mut game) = TcpStream::connect(("127.0.0.1", port)).await else {
-        BRIDGES.fetch_sub(1, Ordering::Relaxed);
-        let _ = socket.send(Message::Close(None)).await;
+async fn bridge(socket: WebSocket, (port, password): (u16, String), player: Option<String>) {
+    let mut game = None;
+    for _ in 0..10 {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            game = Some(stream);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let Some(mut game) = game else {
+        eprintln!("web play: nothing answers on port {port}");
+        close(socket, "the game server isn't taking web players".into()).await;
         return;
     };
+    let mut socket = socket;
+    BRIDGES.fetch_add(1, Ordering::Relaxed);
     let _ = game.set_nodelay(true);
     let line = format!("{password} {}\n", player.as_deref().unwrap_or("-"));
+    let mut heard = false;
     if game.write_all(line.as_bytes()).await.is_ok() {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -113,6 +141,7 @@ async fn bridge(mut socket: WebSocket, (port, password): (u16, String), player: 
                 from_game = game.read(&mut buf) => match from_game {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        heard = true;
                         if socket.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
                             break;
                         }
@@ -121,7 +150,12 @@ async fn bridge(mut socket: WebSocket, (port, password): (u16, String), player: 
             }
         }
     }
-    let _ = socket.send(Message::Close(None)).await;
+    if heard {
+        let _ = socket.send(Message::Close(None)).await;
+    } else {
+        eprintln!("web play: the game server on port {port} hung up without answering");
+        close(socket, "the game server hung up".into()).await;
+    }
     let _ = game.shutdown().await;
     BRIDGES.fetch_sub(1, Ordering::Relaxed);
 }

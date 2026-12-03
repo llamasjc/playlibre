@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use web_sys::{BinaryType, MessageEvent, WebSocket};
+use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
 #[derive(Default)]
 struct State {
@@ -18,6 +18,20 @@ struct State {
     incoming: VecDeque<u8>,
     /// Bytes written before the socket opened.
     waiting: Vec<u8>,
+    ever_open: bool,
+    reason: String,
+}
+
+/// What became of a [`Socket`], once the session owns it.
+#[derive(Clone)]
+pub struct Watch(Rc<RefCell<State>>);
+
+impl Watch {
+    /// Why it closed, if it said, and whether it ever opened.
+    pub fn why(&self) -> (bool, String) {
+        let state = self.0.borrow();
+        (state.ever_open, state.reason.clone())
+    }
 }
 
 /// A WebSocket as a byte stream that never blocks, for
@@ -40,6 +54,7 @@ impl Socket {
             Closure::<dyn FnMut(JsValue)>::new(move |_| {
                 let mut state = state.borrow_mut();
                 state.open = true;
+                state.ever_open = true;
                 let waiting = std::mem::take(&mut state.waiting);
                 if !waiting.is_empty() && socket.send_with_u8_array(&waiting).is_err() {
                     state.closed = true;
@@ -58,13 +73,23 @@ impl Socket {
         };
         let on_close = {
             let state = state.clone();
-            Closure::<dyn FnMut(JsValue)>::new(move |_| state.borrow_mut().closed = true)
+            Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+                let mut state = state.borrow_mut();
+                state.closed = true;
+                if let Ok(event) = event.dyn_into::<CloseEvent>() {
+                    state.reason = event.reason();
+                }
+            })
         };
         socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         // An error is always followed by a close.
         Ok(Self { socket, state, _handlers: [on_open, on_message, on_close] })
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch(self.state.clone())
     }
 }
 
