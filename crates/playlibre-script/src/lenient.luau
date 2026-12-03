@@ -22,7 +22,7 @@ local CURRENT
 local function slot(key)
 	local s = store[key]
 	if not s then
-		s = { values = {}, signals = {} }
+		s = { values = {}, signals = {}, key_id = key }
 		store[key] = s
 	end
 	return s
@@ -615,9 +615,15 @@ end
 
 local State -- Enum.HumanoidStateType, once the enums are in
 
+local function state_allowed(s, state)
+	local e = s.values.__enabled
+	return not e or e[state] ~= false
+end
+
 local function humanoid_state(h, s)
-	if s.values.__forced and s.values.__forced_until and time() < s.values.__forced_until then
-		return s.values.__forced
+	local forced = s.values.__forced
+	if forced and (s.values.__forced_until or 0) > time() then
+		return forced
 	end
 	if h.Health <= 0 then
 		return State.Dead
@@ -625,20 +631,87 @@ local function humanoid_state(h, s)
 	if h.Sit then
 		return State.Seated
 	end
+	if h.PlatformStand then
+		return State.PlatformStanding
+	end
 	local moving = L.moving(h)
-	if moving then
+	if moving and state_allowed(s, State[moving]) then
 		return State[moving]
 	end
 	local root = root_part(h.Parent)
 	if root then
 		local v = velocity(root)
-		if v.Y > 2 then
+		if v.Y > 2 and state_allowed(s, State.Jumping) then
 			return State.Jumping
-		elseif v.Y < -2 then
+		elseif v.Y < -2 and state_allowed(s, State.Freefall) then
 			return State.Freefall
 		end
 	end
 	return State.Running
+end
+
+-- States that have an event of their own, fired true on the way in and
+-- false on the way out.
+local STATE_EVENTS = {
+	Jumping = "Jumping",
+	Freefall = "FreeFalling",
+	GettingUp = "GettingUp",
+	PlatformStanding = "PlatformStanding",
+	FallingDown = "FallingDown",
+	Ragdoll = "Ragdoll",
+}
+
+local function state_step(h, s)
+	local sig = s.signals
+	local up = s.values.__get_up
+	if up and time() >= up then
+		s.values.__get_up = nil
+		h.PlatformStand = false
+		s.values.__forced = State.GettingUp
+		s.values.__forced_until = time() + 0.5
+	end
+	local now = humanoid_state(h, s)
+	local last = s.last_state or now
+	if now ~= last then
+		local steps = { now }
+		if last == State.Freefall and now == State.Running and state_allowed(s, State.Landed) then
+			steps = { State.Landed, now }
+		end
+		for _, step in ipairs(steps) do
+			if sig.StateChanged then
+				sig.StateChanged:Fire(last, step)
+			end
+			local out, into = STATE_EVENTS[last.Name], STATE_EVENTS[step.Name]
+			if out and sig[out] then
+				sig[out]:Fire(false)
+			end
+			if into and sig[into] then
+				sig[into]:Fire(true)
+			end
+			last = step
+		end
+	end
+	s.last_state = now
+	local root = root_part(h.Parent)
+	local speed = 0
+	if root then
+		local v = velocity(root)
+		speed = Vector3.new(v.X, 0, v.Z).Magnitude
+	end
+	-- Climbing tells how fast it goes up; swimming, how fast it goes.
+	local along = now == State.Climbing and sig.Climbing or now == State.Swimming and sig.Swimming
+	local last_speed = s.last_speed or -1
+	if along then
+		local v = root and velocity(root) or Vector3.zero
+		local rate = now == State.Climbing and v.Y or v.Magnitude
+		if math.abs(rate - last_speed) > 0.1 then
+			s.last_speed = rate
+			along:Fire(rate)
+		end
+	elseif sig.Running and math.abs(speed - last_speed) > 0.1 then
+		s.last_speed = speed
+		sig.Running:Fire(speed)
+	end
 end
 
 -- Watches a humanoid each frame so its state events fire.
@@ -647,50 +720,15 @@ local function watch_humanoid(h, s)
 		return
 	end
 	s.watching = true
-	local last, last_speed = humanoid_state(h, s), -1
+	s.last_state = humanoid_state(h, s)
 	local conn
 	conn = service("RunService").Heartbeat:Connect(function()
 		if not h.Parent then
 			conn:Disconnect()
+			s.watching = false
 			return
 		end
-		local now = humanoid_state(h, s)
-		local sig = s.signals
-		if now ~= last then
-			if sig.StateChanged then
-				sig.StateChanged:Fire(last, now)
-			end
-			if now == State.Jumping and sig.Jumping then
-				sig.Jumping:Fire(true)
-			elseif last == State.Jumping and sig.Jumping then
-				sig.Jumping:Fire(false)
-			end
-			if now == State.Freefall and sig.FreeFalling then
-				sig.FreeFalling:Fire(true)
-			elseif last == State.Freefall and sig.FreeFalling then
-				sig.FreeFalling:Fire(false)
-			end
-			last = now
-		end
-		local root = root_part(h.Parent)
-		local speed = 0
-		if root then
-			local v = velocity(root)
-			speed = Vector3.new(v.X, 0, v.Z).Magnitude
-		end
-		-- Climbing tells how fast it goes up; swimming, how fast it goes.
-		local along = now == State.Climbing and sig.Climbing or now == State.Swimming and sig.Swimming
-		if along then
-			local v = root and velocity(root) or Vector3.zero
-			local rate = now == State.Climbing and v.Y or v.Magnitude
-			if math.abs(rate - last_speed) > 0.1 then
-				last_speed = rate
-				along:Fire(rate)
-			end
-		elseif sig.Running and math.abs(speed - last_speed) > 0.1 then
-			last_speed = speed
-			sig.Running:Fire(speed)
-		end
+		state_step(h, s)
 	end)
 end
 
@@ -793,14 +831,8 @@ add(getters, "BasePart", {
 	AssemblyRootPart = function(self)
 		return self
 	end,
-	AssemblyCenterOfMass = function(self)
-		return self.Position
-	end,
 	CenterOfMass = function(self)
 		return self.Position
-	end,
-	ExtentsSize = function(self)
-		return self.Size
 	end,
 	MeshSize = function(self)
 		return self.Size
@@ -827,10 +859,6 @@ add(methods, "BasePart", {
 	Resize = function()
 		return true
 	end,
-	GetJoints = function()
-		return {}
-	end,
-	MakeJoints = function() end,
 	BreakJoints = function(self)
 		for _, child in ipairs(self:GetChildren()) do
 			if child:IsA("JointInstance") or child:IsA("WeldConstraint") then
@@ -855,14 +883,8 @@ add(methods, "BasePart", {
 	CanSetNetworkOwnership = function()
 		return true, nil
 	end,
-	GetVelocityAtPosition = function(self)
-		return velocity(self)
-	end,
 	GetRenderCFrame = function(self)
 		return self.CFrame
-	end,
-	GetConnectedParts = function(self)
-		return { self }
 	end,
 })
 
@@ -930,8 +952,6 @@ add(methods, "Model", {
 			end
 		end
 	end,
-	MakeJoints = function() end,
-	ResetOrientationToIdentity = function() end,
 	AddPersistentPlayer = function() end,
 	RemovePersistentPlayer = function() end,
 })
@@ -1017,6 +1037,15 @@ add(methods, "Workspace", {
 
 -- Humanoids ------------------------------------------------------------------
 
+local LIMBS = {
+	Head = { "Head" },
+	Torso = { "Torso", "UpperTorso", "LowerTorso" },
+	LeftArm = { "Left Arm", "LeftUpperArm", "LeftLowerArm", "LeftHand" },
+	RightArm = { "Right Arm", "RightUpperArm", "RightLowerArm", "RightHand" },
+	LeftLeg = { "Left Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot" },
+	RightLeg = { "Right Leg", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
+}
+
 add(props, "Humanoid", {
 	HipHeight = 2,
 	AutoRotate = true,
@@ -1079,23 +1108,45 @@ add(methods, "Humanoid", {
 	end,
 	ChangeState = function(self, state)
 		local s = CURRENT
-		local old = humanoid_state(self, s)
+		if State:FromName(tostring(state and state.Name)) ~= state then
+			error("ChangeState expects a HumanoidStateType", 2)
+		end
+		if not state_allowed(s, state) then
+			return
+		end
+		watch_humanoid(self, s)
+		local hold = 0.25
+		s.values.__get_up = nil
 		if state == State.Jumping then
 			self.Jump = true
 		elseif state == State.Dead then
 			self.Health = 0
+		elseif state == State.Physics or state == State.PlatformStanding or state == State.Ragdoll then
+			self.PlatformStand = true
+			hold = math.huge
+		elseif state == State.FallingDown then
+			self.PlatformStand = true
+			hold = math.huge
+			s.values.__get_up = time() + 1
+		elseif self.PlatformStand and state ~= State.Seated then
+			self.PlatformStand = false
 		end
 		s.values.__forced = state
-		s.values.__forced_until = time() + 0.25
-		if s.signals.StateChanged and old ~= state then
-			s.signals.StateChanged:Fire(old, state)
-		end
+		s.values.__forced_until = time() + hold
+		state_step(self, s)
 	end,
-	SetStateEnabled = function(_, state, enabled)
+	SetStateEnabled = function(self, state, enabled)
 		local s = CURRENT
 		s.values.__enabled = s.values.__enabled or {}
+		enabled = enabled ~= false
+		local was = s.values.__enabled[state] ~= false
 		s.values.__enabled[state] = enabled
-		if s.signals.StateEnabledChanged then
+		local engine = { Jumping = "playlibre.no_jump", Climbing = "playlibre.no_climb", Swimming = "playlibre.no_swim" }
+		local key = typeof(state) == "EnumItem" and engine[state.Name]
+		if key then
+			L.keep(self, key, if enabled then nil else true)
+		end
+		if was ~= enabled and s.signals.StateEnabledChanged then
 			s.signals.StateEnabledChanged:Fire(state, enabled)
 		end
 	end,
@@ -1142,14 +1193,27 @@ add(methods, "Humanoid", {
 			a:Destroy()
 		end
 	end,
-	GetLimb = function()
+	GetLimb = function(_, part)
+		local name = typeof(part) == "Instance" and part.Name or ""
+		for limb, names in pairs(LIMBS) do
+			if table.find(names, name) then
+				return Enum.Limb[limb]
+			end
+		end
 		return Enum.Limb.Unknown
 	end,
 	ApplyDescription = function() end,
 	ApplyDescriptionReset = function() end,
 	BuildRigFromAttachments = function() end,
-	GetBodyPartR15 = function()
-		return nil
+	GetBodyPartR15 = function(_, part)
+		local name = typeof(part) == "Instance" and part.Name or ""
+		local ok, item = pcall(function()
+			return Enum.BodyPartR15[name]
+		end)
+		if ok and item then
+			return item
+		end
+		return Enum.BodyPartR15.Unknown
 	end,
 	ReplaceBodyPartR15 = function()
 		return false
@@ -1164,12 +1228,12 @@ add(signals, "Humanoid", {
 	Jumping = state_signal,
 	FreeFalling = state_signal,
 	Climbing = state_signal,
-	GettingUp = true,
+	GettingUp = state_signal,
 	Swimming = state_signal,
 	Strafing = true,
-	PlatformStanding = true,
-	FallingDown = true,
-	Ragdoll = true,
+	PlatformStanding = state_signal,
+	FallingDown = state_signal,
+	Ragdoll = state_signal,
 	StateEnabledChanged = true,
 	AnimationPlayed = true,
 	Touched = true,
@@ -1177,6 +1241,39 @@ add(signals, "Humanoid", {
 })
 
 -- GUI ------------------------------------------------------------------------
+
+local ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
+-- What rich text shows: the text without its tags.
+local function plain_text(text)
+	text = string.gsub(text, "<br%s*/?>", "\n")
+	text = string.gsub(text, "<!%-%-.-%-%->", "")
+	text = string.gsub(text, "</?%a[^<>]*>", "")
+	text = string.gsub(text, "&(%a+);", ENTITIES)
+	return text
+end
+L.plain_text = plain_text
+
+local function text_bounds(self)
+	local ok, text = pcall(function()
+		return self.ContentText
+	end)
+	if not ok or text == "" then
+		return Vector2.zero
+	end
+	local size = self.TextSize or 14
+	local width = math.huge
+	if self.TextWrapped then
+		width = abs_size(self).X
+	end
+	local font = self.Font
+	local ok2, bounds = pcall(function()
+		return service("TextService"):GetTextSize(text, size, font, Vector2.new(width, math.huge))
+	end)
+	if ok2 and typeof(bounds) == "Vector2" then
+		return bounds
+	end
+	return Vector2.new(#text * size * 0.5, size)
+end
 
 add(props, "GuiObject", {
 	Rotation = 0,
@@ -1232,6 +1329,24 @@ add(props, "GuiObject", {
 	ScrollingEnabled = true,
 })
 add(setters, "GuiObject", {
+	Font = function(_, v, s)
+		if type(v) == "string" then
+			v = Enum.Font[v]
+		end
+		s.values.Font = v
+		s.values.FontFace = nil
+	end,
+	FontFace = function(_, v, s)
+		s.values.FontFace = v
+		local family = type(v) == "table" and tostring(v.Family) or ""
+		local name = string.match(family, "([^/]+)$") or ""
+		name = string.gsub(name, "%.json$", "")
+		local bold = type(v) == "table" and v.Bold
+		local item = bold and Enum.Font:FromName(name .. "Bold") or Enum.Font:FromName(name)
+		if item then
+			s.values.Font = item
+		end
+	end,
 	-- A picture by address, or one a script draws (an EditableImage).
 	ImageContent = function(self, v, s)
 		s.values.ImageContent = v
@@ -1265,8 +1380,13 @@ add(getters, "GuiObject", {
 		end
 		return abs_position(self)
 	end,
-	AbsoluteRotation = function(self, s)
-		return stored(s, "Rotation", 0)
+	AbsoluteRotation = function(self)
+		local r, at = 0, self
+		while at ~= nil and at:IsA("GuiObject") do
+			r += at.Rotation
+			at = at.Parent
+		end
+		return r
 	end,
 	AbsoluteWindowSize = function(self)
 		return abs_size(self)
@@ -1275,17 +1395,18 @@ add(getters, "GuiObject", {
 		return stored(s, "FontFace", nil) or Font.fromEnum(stored(s, "Font", Enum.Font.SourceSans))
 	end,
 	ContentText = function(self)
-		return self.Text
-	end,
-	TextFits = function()
-		return true
+		local text = self.Text
+		if self.RichText then
+			return plain_text(text)
+		end
+		return text
 	end,
 	TextBounds = function(self)
-		local ok, text = pcall(function()
-			return self.Text
-		end)
-		local size = self.TextSize or 14
-		return Vector2.new(#(ok and text or "") * size * 0.5, size)
+		return text_bounds(self)
+	end,
+	TextFits = function(self)
+		local bounds, size = text_bounds(self), abs_size(self)
+		return bounds.X <= size.X + 0.5 and bounds.Y <= size.Y + 0.5
 	end,
 	IsLoaded = function()
 		return true
@@ -1390,16 +1511,7 @@ end
 add(props, "UIListLayout", layout)
 add(props, "UIGridLayout", layout)
 add(getters, "UIListLayout", { AbsoluteContentSize = content_size })
-add(getters, "UIGridLayout", {
-	AbsoluteContentSize = content_size,
-	AbsoluteCellSize = function(self)
-		local cell = self.CellSize
-		return Vector2.new(cell.X.Offset, cell.Y.Offset)
-	end,
-	AbsoluteCellCount = function(self)
-		return Vector2.new(1, #self.Parent:GetChildren())
-	end,
-})
+add(getters, "UIGridLayout", { AbsoluteContentSize = content_size })
 -- A scrolling frame's canvas in pixels: its CanvasSize, grown to hold what's
 -- in it along the axes AutomaticCanvasSize names, and never smaller than
 -- the frame (as the renderer draws it).
@@ -1585,25 +1697,15 @@ add(methods, "Camera", {
 	GetRenderCFrame = function(self)
 		return self.CFrame
 	end,
-	GetRoll = function()
-		return 0
-	end,
-	SetRoll = function() end,
 	Interpolate = function(self, cf, focus, duration)
-		local info = TweenInfo.new(duration or 1)
-		service("TweenService"):Create(self, info, { CFrame = cf }):Play()
-		self.Focus = focus
-	end,
-	GetPartsObscuringTarget = function()
-		return {}
-	end,
-	ZoomToExtents = function() end,
-	PanUnits = function() end,
-	TiltUnits = function()
-		return true
-	end,
-	Zoom = function()
-		return true
+		local s = CURRENT
+		local tween = service("TweenService"):Create(self, TweenInfo.new(duration or 1), { CFrame = cf, Focus = focus })
+		tween.Completed:Connect(function(status)
+			if status == Enum.PlaybackState.Completed and s.signals.InterpolationFinished then
+				s.signals.InterpolationFinished:Fire()
+			end
+		end)
+		tween:Play()
 	end,
 	GetLargestCutoffDistance = function()
 		return 0
@@ -2012,8 +2114,10 @@ add(methods, "StarterGui", {
 	end,
 	RegisterSetCore = function() end,
 	RegisterGetCore = function() end,
-	GetGuiObjectsAtPosition = function()
-		return {}
+	GetGuiObjectsAtPosition = function(_, x, y)
+		local player = game:GetService("Players").LocalPlayer
+		local gui = player and player:FindFirstChildOfClass("PlayerGui")
+		return gui and L.gui_at(gui, x, y) or {}
 	end,
 })
 add(props, "StarterGui", { ShowDevelopmentGui = true, ScreenOrientation = NIL, RtlTextSupport = NIL })
@@ -2562,7 +2666,28 @@ function L.flush_editables()
 		send()
 	end
 end
-local function editable_image(size)
+-- Puts the source pixel at `j` of `src` onto the one at `i` of `dst`.
+local function blend(dst, i, src, j, mode)
+	if mode == "Overwrite" then
+		buffer.writeu32(dst, i, buffer.readu32(src, j))
+		return
+	end
+	local sa = buffer.readu8(src, j + 3) / 255
+	if sa <= 0 then
+		return
+	end
+	local da = buffer.readu8(dst, i + 3) / 255
+	local out_a = sa + da * (1 - sa)
+	for c = 0, 2 do
+		local s, d = buffer.readu8(src, j + c), buffer.readu8(dst, i + c)
+		local v = if out_a > 0 then (s * sa + d * da * (1 - sa)) / out_a else 0
+		buffer.writeu8(dst, i + c, math.clamp(math.floor(v + 0.5), 0, 255))
+	end
+	buffer.writeu8(dst, i + 3, math.clamp(math.floor(out_a * 255 + 0.5), 0, 255))
+end
+
+local editable_image
+function editable_image(size)
 	size = size or Vector2.new(512, 512)
 	local w, h = math.max(1, math.floor(size.X)), math.max(1, math.floor(size.Y))
 	if w > 4096 or h > 4096 then
@@ -2592,7 +2717,12 @@ local function editable_image(size)
 	end
 	local img
 	img = L.stand_in("EditableImage", {
-		props = { Size = Vector2.new(w, h), Name = "EditableImage" },
+		props = { Name = "EditableImage" },
+		getters = {
+			Size = function()
+				return Vector2.new(w, h)
+			end,
+		},
 		methods = {
 			Destroy = function()
 				gone = true
@@ -2682,15 +2812,127 @@ local function editable_image(size)
 					end
 				end
 			end,
-			DrawImage = function() end,
-			DrawImageTransformed = function() end,
+			DrawImage = function(_, pos, other, combine)
+				check()
+				local size = other.Size
+				local from = other:ReadPixelsBuffer(Vector2.zero, size)
+				local sw, sh = math.floor(size.X), math.floor(size.Y)
+				local mode = typeof(combine) == "EnumItem" and combine.Name or tostring(combine or "AlphaBlend")
+				local ox, oy = math.floor(pos.X), math.floor(pos.Y)
+				for y = 0, sh - 1 do
+					local ty = oy + y
+					if ty >= 0 and ty < h then
+						for x = 0, sw - 1 do
+							local tx = ox + x
+							if tx >= 0 and tx < w then
+								blend(pixels, (ty * w + tx) * 4, from, (y * sw + x) * 4, mode)
+							end
+						end
+					end
+				end
+			end,
+			DrawImageTransformed = function(self, pos, scale, rotation, other, options)
+				check()
+				local size = other.Size
+				local from = other:ReadPixelsBuffer(Vector2.zero, size)
+				local sw, sh = math.floor(size.X), math.floor(size.Y)
+				local pivot = options and options.PivotPoint or size / 2
+				local mode = options and options.CombineType and options.CombineType.Name or "AlphaBlend"
+				local a = math.rad(rotation or 0)
+				local c, sn = math.cos(a), math.sin(a)
+				local sx, sy = math.max(math.abs(scale.X), 1e-6), math.max(math.abs(scale.Y), 1e-6)
+				local reach = (Vector2.new(sw * sx, sh * sy)).Magnitude
+				for y = math.max(0, math.floor(pos.Y - reach)), math.min(h - 1, math.ceil(pos.Y + reach)) do
+					for x = math.max(0, math.floor(pos.X - reach)), math.min(w - 1, math.ceil(pos.X + reach)) do
+						local dx, dy = x + 0.5 - pos.X, y + 0.5 - pos.Y
+						local u = (dx * c + dy * sn) / scale.X + pivot.X
+						local v = (-dx * sn + dy * c) / scale.Y + pivot.Y
+						local ux, vy = math.floor(u), math.floor(v)
+						if ux >= 0 and vy >= 0 and ux < sw and vy < sh then
+							blend(pixels, (y * w + x) * 4, from, (vy * sw + ux) * 4, mode)
+						end
+					end
+				end
+			end,
 			DrawImageProjected = function() end,
-			DrawTriangle = function() end,
-			Crop = function() end,
-			Resize = function() end,
-			Rotate = function() end,
+			DrawTriangle = function(_, a, b, c, color, transparency)
+				check()
+				local v = rgba(color, transparency)
+				local function edge(p, q, x, y)
+					return (q.X - p.X) * (y - p.Y) - (q.Y - p.Y) * (x - p.X)
+				end
+				local area = edge(a, b, c.X, c.Y)
+				if area == 0 then
+					return
+				end
+				local x0 = math.max(0, math.floor(math.min(a.X, b.X, c.X)))
+				local x1 = math.min(w - 1, math.ceil(math.max(a.X, b.X, c.X)))
+				local y0 = math.max(0, math.floor(math.min(a.Y, b.Y, c.Y)))
+				local y1 = math.min(h - 1, math.ceil(math.max(a.Y, b.Y, c.Y)))
+				for y = y0, y1 do
+					for x = x0, x1 do
+						local px, py = x + 0.5, y + 0.5
+						local e1, e2, e3 = edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)
+						if (e1 >= 0 and e2 >= 0 and e3 >= 0) or (e1 <= 0 and e2 <= 0 and e3 <= 0) then
+							buffer.writeu32(pixels, (y * w + x) * 4, v)
+						end
+					end
+				end
+			end,
+			Crop = function(_, lo, hi)
+				check()
+				local x0, y0 = math.clamp(math.floor(lo.X), 0, w), math.clamp(math.floor(lo.Y), 0, h)
+				local x1, y1 = math.clamp(math.floor(hi.X), x0, w), math.clamp(math.floor(hi.Y), y0, h)
+				local nw, nh = math.max(1, x1 - x0), math.max(1, y1 - y0)
+				local out = buffer.create(nw * nh * 4)
+				for y = 0, math.min(nh, h - y0) - 1 do
+					buffer.copy(out, y * nw * 4, pixels, ((y0 + y) * w + x0) * 4, math.min(nw, w - x0) * 4)
+				end
+				pixels, w, h = out, nw, nh
+			end,
+			Resize = function(_, size)
+				check()
+				local nw, nh = math.max(1, math.floor(size.X)), math.max(1, math.floor(size.Y))
+				if nw > 4096 or nh > 4096 then
+					error("an EditableImage can be at most 4096 by 4096", 2)
+				end
+				local out = buffer.create(nw * nh * 4)
+				for y = 0, nh - 1 do
+					local sy = math.min(h - 1, math.floor((y + 0.5) * h / nh))
+					for x = 0, nw - 1 do
+						local sx = math.min(w - 1, math.floor((x + 0.5) * w / nw))
+						buffer.writeu32(out, (y * nw + x) * 4, buffer.readu32(pixels, (sy * w + sx) * 4))
+					end
+				end
+				pixels, w, h = out, nw, nh
+			end,
+			Rotate = function(_, degrees, change_size)
+				check()
+				local a = math.rad(degrees)
+				local c, sn = math.cos(a), math.sin(a)
+				local nw, nh = w, h
+				if change_size then
+					nw = math.max(1, math.floor(math.abs(w * c) + math.abs(h * sn) + 0.5))
+					nh = math.max(1, math.floor(math.abs(w * sn) + math.abs(h * c) + 0.5))
+				end
+				local out = buffer.create(nw * nh * 4)
+				for y = 0, nh - 1 do
+					for x = 0, nw - 1 do
+						local dx, dy = x + 0.5 - nw / 2, y + 0.5 - nh / 2
+						local sx = math.floor(dx * c + dy * sn + w / 2)
+						local sy = math.floor(-dx * sn + dy * c + h / 2)
+						if sx >= 0 and sy >= 0 and sx < w and sy < h then
+							buffer.writeu32(out, (y * nw + x) * 4, buffer.readu32(pixels, (sy * w + sx) * 4))
+						end
+					end
+				end
+				pixels, w, h = out, nw, nh
+			end,
 			Copy = function()
-				return img
+				check()
+				local copy = editable_image(Vector2.new(w, h))
+				copy:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), pixels)
+				return copy
 			end,
 			IsA = function(_, c)
 				return c == "EditableImage" or c == "Object"
@@ -2701,35 +2943,236 @@ local function editable_image(size)
 	return img
 end
 L.editable_image = editable_image
-local mesh_ids = 0
-local function next_id()
-	mesh_ids += 1
-	return mesh_ids
-end
+local mesh_count = 0
+-- A mesh scripts build vertex by vertex. It keeps what it's given, so
+-- reading it back and the queries on it work.
 local function editable_mesh()
+	mesh_count += 1
+	local ids = 0
+	local function next_id()
+		ids += 1
+		return ids
+	end
+	local verts, faces = {}, {}
+	local normals, uvs, colors, alphas = {}, {}, {}, {}
+	local face_normals, face_uvs, face_colors = {}, {}, {}
+	local function vertex(id)
+		local v = verts[id]
+		if not v then
+			error("no vertex with id " .. tostring(id), 3)
+		end
+		return v
+	end
+	local function face(id)
+		local f = faces[id]
+		if not f then
+			error("no face with id " .. tostring(id), 3)
+		end
+		return f
+	end
+	local function keys(t)
+		local out = {}
+		for k in pairs(t) do
+			table.insert(out, k)
+		end
+		table.sort(out)
+		return out
+	end
+	local function getter(t)
+		return function(_, id)
+			return t[id]
+		end
+	end
+	local function setter(t)
+		return function(_, id, v)
+			if t[id] == nil then
+				error("no item with id " .. tostring(id), 2)
+			end
+			t[id] = v
+		end
+	end
+	local function face_lists(t)
+		return function(_, id, list)
+			face(id)
+			t[id] = table.clone(list)
+		end, function(_, id)
+			face(id)
+			return table.clone(t[id] or face(id))
+		end
+	end
+	local set_fn, get_fn = face_lists(face_normals)
+	local set_fu, get_fu = face_lists(face_uvs)
+	local set_fc, get_fc = face_lists(face_colors)
 	return L.stand_in("EditableMesh", {
 		props = { Name = "EditableMesh", SkinningEnabled = false },
 		methods = {
-			Destroy = function() end,
-			AddVertex = next_id,
-			AddTriangle = next_id,
-			AddColor = next_id,
-			AddNormal = next_id,
-			AddUV = next_id,
-			SetFaceColors = NOOP,
-			SetFaceNormals = NOOP,
-			SetFaceUVs = NOOP,
-			SetColor = NOOP,
-			SetColorAlpha = NOOP,
-			SetNormal = NOOP,
-			SetUV = NOOP,
-			SetPosition = NOOP,
-			RemoveFace = NOOP,
-			RemoveUnused = function() return {} end,
-			GetVertices = function() return {} end,
-			GetFaces = function() return {} end,
+			Destroy = NOOP,
+			AddVertex = function(_, p)
+				local id = next_id()
+				verts[id] = p
+				return id
+			end,
+			GetPosition = function(_, id)
+				return vertex(id)
+			end,
+			SetPosition = function(_, id, p)
+				vertex(id)
+				verts[id] = p
+			end,
+			RemoveVertex = function(_, id)
+				verts[id] = nil
+			end,
+			AddTriangle = function(_, a, b, c)
+				vertex(a)
+				vertex(b)
+				vertex(c)
+				local id = next_id()
+				faces[id] = { a, b, c }
+				return id
+			end,
+			RemoveFace = function(_, id)
+				faces[id] = nil
+				face_normals[id], face_uvs[id], face_colors[id] = nil, nil, nil
+			end,
+			GetFaceVertices = function(_, id)
+				return table.clone(face(id))
+			end,
+			SetFaceVertices = function(_, id, list)
+				face(id)
+				faces[id] = table.clone(list)
+			end,
+			GetVertices = function()
+				return keys(verts)
+			end,
+			GetFaces = function()
+				return keys(faces)
+			end,
+			GetFacesWithAttribute = function(_, id)
+				local out = {}
+				for fid, f in pairs(faces) do
+					if table.find(f, id) or table.find(face_normals[fid] or {}, id) or table.find(face_uvs[fid] or {}, id)
+						or table.find(face_colors[fid] or {}, id) then
+						table.insert(out, fid)
+					end
+				end
+				table.sort(out)
+				return out
+			end,
+			GetAdjacentVertices = function(_, id)
+				local seen, out = {}, {}
+				for _, f in pairs(faces) do
+					if table.find(f, id) then
+						for _, v in ipairs(f) do
+							if v ~= id and not seen[v] then
+								seen[v] = true
+								table.insert(out, v)
+							end
+						end
+					end
+				end
+				table.sort(out)
+				return out
+			end,
+			GetAdjacentFaces = function(_, id)
+				local f = face(id)
+				local out = {}
+				for other, g in pairs(faces) do
+					if other ~= id then
+						local shared = 0
+						for _, v in ipairs(g) do
+							if table.find(f, v) then
+								shared += 1
+							end
+						end
+						if shared >= 2 then
+							table.insert(out, other)
+						end
+					end
+				end
+				table.sort(out)
+				return out
+			end,
+			FindClosestVertex = function(_, p)
+				local best, dist
+				for id, v in pairs(verts) do
+					local d = (v - p).Magnitude
+					if not dist or d < dist then
+						best, dist = id, d
+					end
+				end
+				return best
+			end,
+			GetVerticesWithinSphere = function(_, center, radius)
+				local out = {}
+				for id, v in pairs(verts) do
+					if (v - center).Magnitude <= radius then
+						table.insert(out, id)
+					end
+				end
+				table.sort(out)
+				return out
+			end,
+			RemoveUnused = function()
+				local used = {}
+				for _, f in pairs(faces) do
+					for _, v in ipairs(f) do
+						used[v] = true
+					end
+				end
+				local gone = {}
+				for id in pairs(verts) do
+					if not used[id] then
+						verts[id] = nil
+						table.insert(gone, id)
+					end
+				end
+				table.sort(gone)
+				return gone
+			end,
+			AddNormal = function(_, n)
+				local id = next_id()
+				normals[id] = n or Vector3.yAxis
+				return id
+			end,
+			AddUV = function(_, uv)
+				local id = next_id()
+				uvs[id] = uv or Vector2.zero
+				return id
+			end,
+			AddColor = function(_, color, alpha)
+				local id = next_id()
+				colors[id] = color or Color3.new(1, 1, 1)
+				alphas[id] = alpha or 1
+				return id
+			end,
+			GetNormal = getter(normals),
+			SetNormal = setter(normals),
+			GetUV = getter(uvs),
+			SetUV = setter(uvs),
+			GetColor = getter(colors),
+			SetColor = setter(colors),
+			GetColorAlpha = getter(alphas),
+			SetColorAlpha = setter(alphas),
+			GetNormals = function()
+				return keys(normals)
+			end,
+			GetUVs = function()
+				return keys(uvs)
+			end,
+			GetColors = function()
+				return keys(colors)
+			end,
+			SetFaceNormals = set_fn,
+			GetFaceNormals = get_fn,
+			SetFaceUVs = set_fu,
+			GetFaceUVs = get_fu,
+			SetFaceColors = set_fc,
+			GetFaceColors = get_fc,
+			IdDebugString = function(_, id)
+				return tostring(id)
+			end,
 		},
-	}, "editablemesh:" .. tostring(math.random()))
+	}, "editablemesh:" .. mesh_count)
 end
 
 
@@ -2759,7 +3202,13 @@ local SERVICES = {
 	CoreGui = { props = { SelectionImageObject = NIL } },
 	AnimationClipProvider = {
 		methods = {
-			GetAnimationClipAsync = NOOP,
+			GetAnimationClipAsync = function(_, id)
+				local sequence = L.registered_sequence(tostring(id))
+				if sequence == nil then
+					error("playlibre can't fetch the animation clip " .. tostring(id), 2)
+				end
+				return sequence:Clone()
+			end,
 			RegisterAnimationClip = returns(""),
 		},
 	},
@@ -2886,30 +3335,6 @@ local SERVICES = {
 	},
 	LocalizationService = {
 		props = { SystemLocaleId = "en-us", RobloxLocaleId = "en-us" },
-		methods = (function()
-			local function translator()
-				return {
-					LocaleId = "en-us",
-					Translate = function(_, _, text)
-						return text
-					end,
-					FormatByKey = function(_, key)
-						return key
-					end,
-				}
-			end
-			return {
-				GetTranslatorForPlayerAsync = translator,
-				GetTranslatorForPlayer = translator,
-				GetTranslatorForLocaleAsync = translator,
-				GetCountryRegionForPlayerAsync = function()
-					return "US"
-				end,
-				GetTableEntries = function()
-					return {}
-				end,
-			}
-		end)(),
 	},
 	GroupService = {
 		methods = {
@@ -3562,12 +3987,6 @@ add(methods, "BasePart", {
 
 plain_signals("Dialog", { "DialogChoiceSelected" })
 
-add(methods, "UIPageLayout", {
-	Next = function() end,
-	Previous = function() end,
-	JumpTo = function() end,
-	JumpToIndex = function() end,
-})
 plain_signals("UIPageLayout", { "PageEnter", "PageLeave", "Stopped" })
 
 add(methods, "RunService", {
@@ -3992,25 +4411,7 @@ add(methods, "CollectionService", {
 	end,
 })
 plain_signals("CollectionService", { "TagAdded", "TagRemoved" })
-add(methods, "Path", {
-	CheckOcclusionAsync = function()
-		return -1
-	end,
-})
 add(methods, "WorldModel", {
-	Raycast = function() end,
-	Blockcast = function() end,
-	Spherecast = function() end,
-	Shapecast = function() end,
-	GetPartBoundsInBox = function()
-		return {}
-	end,
-	GetPartBoundsInRadius = function()
-		return {}
-	end,
-	GetPartsInPart = function()
-		return {}
-	end,
 	BulkMoveTo = function(_, parts, cframes)
 		for i, p in ipairs(parts) do
 			if cframes[i] then
@@ -4485,12 +4886,72 @@ add(methods, "MeshPart", {
 })
 plain_signals("RocketPropulsion", { "ReachedTarget" })
 add(methods, "RocketPropulsion", { Fire = NOOP, Abort = NOOP })
+-- Handle adornments: the engine draws them from what's kept here on the
+-- instance (the part they follow, their offset, and a wireframe's lines).
+add(getters, "PVAdornment", {
+	Adornee = function(_, s)
+		return s.values.Adornee
+	end,
+})
+add(setters, "PVAdornment", {
+	Adornee = function(self, v, s)
+		s.values.Adornee = v
+		L.keep(self, "playlibre.adornee", if typeof(v) == "Instance" then v else nil)
+	end,
+})
+add(getters, "HandleAdornment", {
+	CFrame = function(_, s)
+		return s.values.CFrame or CFrame.new()
+	end,
+})
+add(setters, "HandleAdornment", {
+	CFrame = function(self, v, s)
+		s.values.CFrame = v
+		local rx, ry, rz = v:ToOrientation()
+		L.keep(self, "playlibre.offset_position", v.Position)
+		L.keep(self, "playlibre.offset_orientation", Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz)))
+	end,
+})
+local function keep_lines(self, s)
+	local out = {}
+	for _, l in ipairs(s.values.__lines or {}) do
+		table.insert(out, string.format("%g,%g,%g,%g,%g,%g", l[1].X, l[1].Y, l[1].Z, l[2].X, l[2].Y, l[2].Z))
+	end
+	L.keep(self, "playlibre.lines", table.concat(out, ";"))
+end
+local function add_line(self, a, b)
+	local s = CURRENT
+	s.values.__lines = s.values.__lines or {}
+	table.insert(s.values.__lines, { a, b })
+	keep_lines(self, s)
+end
 add(methods, "WireframeHandleAdornment", {
-	AddLine = NOOP,
-	AddLines = NOOP,
-	AddPath = NOOP,
+	AddLine = function(self, a, b)
+		add_line(self, a, b)
+	end,
+	AddLines = function(self, points)
+		local s = CURRENT
+		for i = 1, #points - 1, 2 do
+			CURRENT = s
+			add_line(self, points[i], points[i + 1])
+		end
+	end,
+	AddPath = function(self, points, loop)
+		local s = CURRENT
+		for i = 1, #points - 1 do
+			CURRENT = s
+			add_line(self, points[i], points[i + 1])
+		end
+		if loop and #points > 2 then
+			CURRENT = s
+			add_line(self, points[#points], points[1])
+		end
+	end,
 	AddText = NOOP,
-	Clear = NOOP,
+	Clear = function(self)
+		CURRENT.values.__lines = nil
+		L.keep(self, "playlibre.lines", nil)
+	end,
 })
 add(methods, "DataStoreSetOptions", {
 	SetMetadata = function(_, t)
@@ -4590,6 +5051,813 @@ SERVICE_EXTRAS.PhysicsService = {
 		end,
 	},
 }
+
+-- Joints from surfaces ------------------------------------------------------
+-- MakeJoints joins parts whose faces touch where the surfaces join: Weld
+-- and Glue join anything, Studs join Inlet and Universal, and Universal
+-- joins Universal.
+
+local FACES = {
+	{ "Top", Vector3.new(0, 1, 0) },
+	{ "Bottom", Vector3.new(0, -1, 0) },
+	{ "Right", Vector3.new(1, 0, 0) },
+	{ "Left", Vector3.new(-1, 0, 0) },
+	{ "Back", Vector3.new(0, 0, 1) },
+	{ "Front", Vector3.new(0, 0, -1) },
+}
+
+local function surface_of(part, face)
+	local ok, v = pcall(function()
+		return part[face .. "Surface"]
+	end)
+	if not ok or v == nil then
+		return "Smooth"
+	end
+	if typeof(v) == "EnumItem" then
+		return v.Name
+	end
+	return string.match(tostring(v), "([^%.]+)$")
+end
+
+local function surfaces_join(a, b)
+	if a == "Weld" or b == "Weld" or a == "Glue" or b == "Glue" then
+		return true
+	end
+	if a == "Studs" then
+		return b == "Inlet" or b == "Universal"
+	end
+	if b == "Studs" then
+		return a == "Inlet" or a == "Universal"
+	end
+	return a == "Universal" and b == "Universal"
+end
+
+local function face_of(part, i)
+	local n = FACES[i][2]
+	local cf = part.CFrame
+	local half = part.Size / 2
+	local center = cf:PointToWorldSpace(Vector3.new(n.X * half.X, n.Y * half.Y, n.Z * half.Z))
+	local axes = {}
+	for _, ax in ipairs({ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }) do
+		if math.abs(ax:Dot(n)) < 0.5 then
+			table.insert(axes, cf:VectorToWorldSpace(ax) * ax:Dot(half))
+		end
+	end
+	return center, cf:VectorToWorldSpace(n), axes
+end
+
+local function faces_touch(a, i, b, j)
+	local ca, na, aa = face_of(a, i)
+	local cb, nb, ab = face_of(b, j)
+	if na:Dot(nb) > -0.99 then
+		return false
+	end
+	local gap = cb - ca
+	if math.abs(gap:Dot(na)) > 0.05 then
+		return false
+	end
+	for _, axis in ipairs({ aa[1], aa[2], ab[1], ab[2] }) do
+		if axis.Magnitude > 1e-6 then
+			local u = axis.Unit
+			local ra = math.abs(aa[1]:Dot(u)) + math.abs(aa[2]:Dot(u))
+			local rb = math.abs(ab[1]:Dot(u)) + math.abs(ab[2]:Dot(u))
+			if math.abs(gap:Dot(u)) >= ra + rb - 0.01 then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local JOINT_NAMES = { Weld = "Weld", Glue = "Glue", Studs = "Snap", Inlet = "Snap", Universal = "Snap" }
+
+-- The kind of joint `a` and `b` should have, or nil.
+local function surface_joint(a, b)
+	for i = 1, 6 do
+		local sa = surface_of(a, FACES[i][1])
+		if sa ~= "Smooth" and sa ~= "SmoothNoOutlines" then
+			for j = 1, 6 do
+				local sb = surface_of(b, FACES[j][1])
+				if surfaces_join(sa, sb) and faces_touch(a, i, b, j) then
+					return JOINT_NAMES[sa] or JOINT_NAMES[sb] or "Weld"
+				end
+			end
+		else
+			for j = 1, 6 do
+				local sb = surface_of(b, FACES[j][1])
+				if (sb == "Weld" or sb == "Glue") and faces_touch(a, i, b, j) then
+					return JOINT_NAMES[sb]
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function joined(a, b)
+	for _, j in ipairs(joints_of(a)) do
+		local p, q = ends_of(j)
+		if (p == a and q == b) or (p == b and q == a) then
+			return true
+		end
+	end
+	return false
+end
+
+local function make_joints(parts)
+	local made = {}
+	for _, a in ipairs(parts) do
+		if a:IsA("BasePart") and not a:IsA("Terrain") then
+			local near = workspace:GetPartBoundsInBox(a.CFrame, a.Size + Vector3.one * 0.2)
+			for _, b in ipairs(near) do
+				if b ~= a and not b:IsA("Terrain") and not joined(a, b) then
+					local kind = surface_joint(a, b)
+					if kind then
+						local w = Instance.new("Weld")
+						w.Name = kind
+						w.Part0 = a
+						w.Part1 = b
+						w.C0 = a.CFrame:Inverse() * b.CFrame
+						w.C1 = CFrame.new()
+						w.Parent = a
+						table.insert(made, w)
+					end
+				end
+			end
+		end
+	end
+	return made
+end
+
+add(methods, "BasePart", {
+	MakeJoints = function(self)
+		make_joints({ self })
+	end,
+	GetVelocityAtPosition = function(self, at)
+		local root = root_of(self)
+		local w = root.AssemblyAngularVelocity
+		return velocity(root) + w:Cross(at - root.Position)
+	end,
+})
+add(methods, "Model", {
+	MakeJoints = function(self)
+		local parts = {}
+		for _, d in ipairs(self:GetDescendants()) do
+			if d:IsA("BasePart") then
+				table.insert(parts, d)
+			end
+		end
+		make_joints(parts)
+	end,
+	ResetOrientationToIdentity = function(self)
+		self:PivotTo(CFrame.new(self:GetPivot().Position))
+	end,
+})
+local function extents(cf, size)
+	local x, y, z = cf.XVector, cf.YVector, cf.ZVector
+	local h = size / 2
+	return Vector3.new(
+		math.abs(x.X) * h.X + math.abs(y.X) * h.Y + math.abs(z.X) * h.Z,
+		math.abs(x.Y) * h.X + math.abs(y.Y) * h.Y + math.abs(z.Y) * h.Z,
+		math.abs(x.Z) * h.X + math.abs(y.Z) * h.Y + math.abs(z.Z) * h.Z
+	) * 2
+end
+add(getters, "BasePart", {
+	AssemblyCenterOfMass = function(self)
+		local sum, total = Vector3.zero, 0
+		for _, p in ipairs(assembly(self, true)) do
+			local m = p:GetMass()
+			sum += p.Position * m
+			total += m
+		end
+		if total <= 0 then
+			return self.Position
+		end
+		return sum / total
+	end,
+	ExtentsSize = function(self)
+		return extents(self.CFrame, self.Size)
+	end,
+})
+
+-- Localization tables ---------------------------------------------------------
+
+local function entry_matches(e, key, source, context)
+	if key ~= nil and key ~= "" then
+		return e.Key == key
+	end
+	return e.Source == source and (e.Context or "") == (context or "")
+end
+
+local function find_entry(list, key, source, context)
+	for i, e in ipairs(list) do
+		if entry_matches(e, key, source, context) then
+			return e, i
+		end
+	end
+	return nil
+end
+
+local function copy_entry(e)
+	local values = {}
+	for k, v in pairs(type(e.Values) == "table" and e.Values or {}) do
+		values[tostring(k)] = tostring(v)
+	end
+	return {
+		Key = e.Key and tostring(e.Key) or "",
+		Source = e.Source and tostring(e.Source) or "",
+		Context = e.Context and tostring(e.Context) or "",
+		Example = e.Example and tostring(e.Example) or "",
+		Values = values,
+	}
+end
+
+local function entry_list(s)
+	s.values.__entries = s.values.__entries or {}
+	return s.values.__entries
+end
+
+local function value_for(e, locale)
+	locale = string.lower(locale)
+	local lang = string.match(locale, "^(%a+)")
+	local near
+	for k, v in pairs(e.Values) do
+		local l = string.lower(k)
+		if l == locale then
+			return v
+		end
+		if not near and string.match(l, "^(%a+)") == lang then
+			near = v
+		end
+	end
+	return near
+end
+
+local function new_translator(locale, tables)
+	locale = tostring(locale or "en-us")
+	local function entries()
+		local out = {}
+		for _, t in ipairs(tables()) do
+			for _, e in ipairs(t:GetEntries()) do
+				table.insert(out, e)
+			end
+		end
+		return out
+	end
+	local tr = { LocaleId = locale }
+	function tr.Translate(_, context, text)
+		text = tostring(text)
+		local path = typeof(context) == "Instance" and context:GetFullName() or ""
+		local any
+		for _, e in ipairs(entries()) do
+			if e.Source == text then
+				local v = value_for(e, locale)
+				if v then
+					if e.Context ~= "" and string.find(path, e.Context, 1, true) then
+						return v
+					end
+					if e.Context == "" or not any then
+						any = v
+					end
+				end
+			end
+		end
+		return any or text
+	end
+	local function format(text, args)
+		args = args or {}
+		return (string.gsub(text, "{([^{}]+)}", function(name)
+			name = string.match(name, "^([^:]+)")
+			local v = args[tonumber(name) or name]
+			if v == nil then
+				return nil
+			end
+			return tostring(v)
+		end))
+	end
+	function tr.FormatByKey(_, key, args)
+		for _, e in ipairs(entries()) do
+			if e.Key == key then
+				return format(value_for(e, locale) or e.Source, args)
+			end
+		end
+		error("no localization entry with the key " .. tostring(key), 2)
+	end
+	function tr.RobloxOnlyTranslate(self, context, text)
+		return self:Translate(context, text)
+	end
+	return tr
+end
+
+local function all_tables()
+	local out = {}
+	for _, d in ipairs(game:GetDescendants()) do
+		if d.ClassName == "LocalizationTable" then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+add(methods, "LocalizationTable", {
+	GetEntries = function()
+		local out = {}
+		for _, e in ipairs(entry_list(CURRENT)) do
+			table.insert(out, copy_entry(e))
+		end
+		return out
+	end,
+	SetEntries = function(_, entries)
+		if type(entries) ~= "table" then
+			error("SetEntries expects a list of entries", 2)
+		end
+		local list = {}
+		for _, e in ipairs(entries) do
+			table.insert(list, copy_entry(e))
+		end
+		CURRENT.values.__entries = list
+	end,
+	GetContents = function()
+		return service("HttpService"):JSONEncode(entry_list(CURRENT))
+	end,
+	SetContents = function(_, json)
+		local list = {}
+		for _, e in ipairs(service("HttpService"):JSONDecode(json)) do
+			table.insert(list, copy_entry(e))
+		end
+		CURRENT.values.__entries = list
+	end,
+	GetEntry = function(_, key)
+		local e = find_entry(entry_list(CURRENT), key)
+		return e and copy_entry(e)
+	end,
+	SetEntryValue = function(_, key, source, context, locale, text)
+		local list = entry_list(CURRENT)
+		local e = find_entry(list, key, source, context)
+		if not e then
+			e = copy_entry({ Key = key, Source = source, Context = context })
+			table.insert(list, e)
+		end
+		e.Values[tostring(locale)] = tostring(text)
+	end,
+	RemoveEntry = function(_, key, source, context)
+		local list = entry_list(CURRENT)
+		local _, i = find_entry(list, key, source, context)
+		if i then
+			table.remove(list, i)
+		end
+	end,
+	RemoveEntryValue = function(_, key, source, context, locale)
+		local e = find_entry(entry_list(CURRENT), key, source, context)
+		if e then
+			e.Values[tostring(locale)] = nil
+		end
+	end,
+	SetEntryKey = function(_, key, source, context, new)
+		local e = find_entry(entry_list(CURRENT), key, source, context)
+		if e then
+			e.Key = tostring(new)
+		end
+	end,
+	SetEntrySource = function(_, key, source, context, new)
+		local e = find_entry(entry_list(CURRENT), key, source, context)
+		if e then
+			e.Source = tostring(new)
+		end
+	end,
+	SetEntryContext = function(_, key, source, context, new)
+		local e = find_entry(entry_list(CURRENT), key, source, context)
+		if e then
+			e.Context = tostring(new)
+		end
+	end,
+	SetEntryExample = function(_, key, source, context, example)
+		local e = find_entry(entry_list(CURRENT), key, source, context)
+		if e then
+			e.Example = tostring(example)
+		end
+	end,
+	GetTranslator = function(self, locale)
+		return new_translator(locale, function()
+			return { self }
+		end)
+	end,
+})
+add(props, "LocalizationTable", { SourceLocaleId = "en-us" })
+SERVICES.LocalizationService.methods = {
+	GetTranslatorForPlayerAsync = function(_, player)
+		return new_translator(player and player.LocaleId or "en-us", all_tables)
+	end,
+	GetTranslatorForPlayer = function(_, player)
+		return new_translator(player and player.LocaleId or "en-us", all_tables)
+	end,
+	GetTranslatorForLocaleAsync = function(_, locale)
+		return new_translator(locale, all_tables)
+	end,
+	GetCountryRegionForPlayerAsync = function()
+		return "US"
+	end,
+	GetTableEntries = function(_, within)
+		local out = {}
+		for _, t in ipairs(all_tables()) do
+			if typeof(within) ~= "Instance" or t == within or t:IsDescendantOf(within) then
+				for _, e in ipairs(t:GetEntries()) do
+					table.insert(out, e)
+				end
+			end
+		end
+		return out
+	end,
+	GetCorescriptLocalizations = function()
+		return {}
+	end,
+}
+
+-- Worlds of their own ---------------------------------------------------------
+-- A WorldModel's parts aren't in the workspace's physics: queries on it go
+-- over its parts' boxes here.
+
+local function obb_overlap(ca, sa, cb, sb)
+	local A = { ca.XVector, ca.YVector, ca.ZVector }
+	local B = { cb.XVector, cb.YVector, cb.ZVector }
+	local ea = { sa.X / 2, sa.Y / 2, sa.Z / 2 }
+	local eb = { sb.X / 2, sb.Y / 2, sb.Z / 2 }
+	local t = cb.Position - ca.Position
+	local axes = { A[1], A[2], A[3], B[1], B[2], B[3] }
+	for i = 1, 3 do
+		for j = 1, 3 do
+			local c = A[i]:Cross(B[j])
+			if c.Magnitude > 1e-6 then
+				table.insert(axes, c.Unit)
+			end
+		end
+	end
+	for _, l in ipairs(axes) do
+		local ra = ea[1] * math.abs(A[1]:Dot(l)) + ea[2] * math.abs(A[2]:Dot(l)) + ea[3] * math.abs(A[3]:Dot(l))
+		local rb = eb[1] * math.abs(B[1]:Dot(l)) + eb[2] * math.abs(B[2]:Dot(l)) + eb[3] * math.abs(B[3]:Dot(l))
+		if math.abs(t:Dot(l)) > ra + rb then
+			return false
+		end
+	end
+	return true
+end
+
+-- Where a ray from `origin` along `dir` enters `part`'s box, as a share of
+-- `dir`, and the face's normal.
+local function ray_box(origin, dir, part)
+	local cf = part.CFrame
+	local o = cf:PointToObjectSpace(origin)
+	local d = cf:VectorToObjectSpace(dir)
+	local h = part.Size / 2
+	local near, far, normal = -math.huge, math.huge, nil
+	local units = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
+	for _, ax in ipairs({ "X", "Y", "Z" }) do
+		local oo, dd, hh = o[ax], d[ax], h[ax]
+		if math.abs(dd) < 1e-12 then
+			if oo < -hh or oo > hh then
+				return nil
+			end
+		else
+			local t1, t2 = (-hh - oo) / dd, (hh - oo) / dd
+			if t1 > t2 then
+				t1, t2 = t2, t1
+			end
+			if t1 > near then
+				near = t1
+				normal = units[ax] * (dd > 0 and -1 or 1)
+			end
+			far = math.min(far, t2)
+			if near > far then
+				return nil
+			end
+		end
+	end
+	if near < 0 or near > 1 or not normal then
+		return nil
+	end
+	return near, cf:VectorToWorldSpace(normal)
+end
+
+local function listed(part, list)
+	for _, f in ipairs(list) do
+		if part == f or part:IsDescendantOf(f) then
+			return true
+		end
+	end
+	return false
+end
+
+local function world_parts(model, params)
+	local list = params and params.FilterDescendantsInstances or {}
+	local include = params and params.FilterType == Enum.RaycastFilterType.Include
+	local out = {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and d.CanQuery ~= false and listed(d, list) == (include == true) then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+local function world_raycast(model, origin, dir, params)
+	local best, best_t, best_n
+	for _, p in ipairs(world_parts(model, params)) do
+		local t, n = ray_box(origin, dir, p)
+		if t and (not best_t or t < best_t) then
+			best, best_t, best_n = p, t, n
+		end
+	end
+	if not best then
+		return nil
+	end
+	return {
+		Instance = best,
+		Position = origin + dir * best_t,
+		Normal = best_n,
+		Distance = dir.Magnitude * best_t,
+		Material = best.Material,
+	}
+end
+
+local function world_overlap(model, cf, size, params, skip)
+	local out = {}
+	for _, p in ipairs(world_parts(model, params)) do
+		if p ~= skip and obb_overlap(cf, size, p.CFrame, p.Size) then
+			table.insert(out, p)
+		end
+	end
+	return out
+end
+
+local function world_sweep(model, cf, size, dir, params)
+	local length = dir.Magnitude
+	if length < 1e-6 then
+		return nil
+	end
+	local unit = dir / length
+	local steps = math.clamp(math.ceil(length / math.max(math.min(size.X, size.Y, size.Z), 0.5)), 1, 64)
+	for i = 1, steps do
+		local at = cf + unit * (length * i / steps)
+		local hit = world_overlap(model, at, size, params)[1]
+		if hit then
+			return {
+				Instance = hit,
+				Position = at.Position,
+				Normal = -unit,
+				Distance = length * i / steps,
+				Material = hit.Material,
+			}
+		end
+	end
+	return nil
+end
+
+add(methods, "WorldModel", {
+	Raycast = function(self, origin, dir, params)
+		return world_raycast(self, origin, dir, params)
+	end,
+	Blockcast = function(self, cf, size, dir, params)
+		return world_sweep(self, cf, size, dir, params)
+	end,
+	Spherecast = function(self, at, radius, dir, params)
+		return world_sweep(self, CFrame.new(at), Vector3.one * (radius * 2), dir, params)
+	end,
+	Shapecast = function(self, part, dir, params)
+		return world_sweep(self, part.CFrame, part.Size, dir, params)
+	end,
+	GetPartBoundsInBox = function(self, cf, size, params)
+		return world_overlap(self, cf, size, params)
+	end,
+	GetPartBoundsInRadius = function(self, at, radius, params)
+		local out = {}
+		for _, p in ipairs(world_parts(self, params)) do
+			local o = p.CFrame:PointToObjectSpace(at)
+			local h = p.Size / 2
+			local near = Vector3.new(math.clamp(o.X, -h.X, h.X), math.clamp(o.Y, -h.Y, h.Y), math.clamp(o.Z, -h.Z, h.Z))
+			if (near - o).Magnitude <= radius then
+				table.insert(out, p)
+			end
+		end
+		return out
+	end,
+	GetPartsInPart = function(self, part, params)
+		return world_overlap(self, part.CFrame, part.Size, params, part)
+	end,
+})
+
+-- Cameras ---------------------------------------------------------------------
+
+local function orbit(camera, yaw, pitch)
+	local focus = camera.Focus.Position
+	local offset = camera.CFrame.Position - focus
+	local turned = CFrame.Angles(0, yaw, 0) * offset
+	local right = turned:Cross(Vector3.yAxis)
+	if pitch ~= 0 and right.Magnitude > 1e-6 then
+		turned = CFrame.fromAxisAngle(right.Unit, pitch) * turned
+	end
+	camera.CFrame = CFrame.lookAt(focus + turned, focus)
+end
+
+add(methods, "Camera", {
+	GetRoll = function(self)
+		local _, _, roll = self.CFrame:ToEulerAnglesYXZ()
+		return roll
+	end,
+	SetRoll = function(self, roll)
+		local x, y = self.CFrame:ToEulerAnglesYXZ()
+		self.CFrame = CFrame.new(self.CFrame.Position) * CFrame.fromEulerAnglesYXZ(x, y, roll)
+	end,
+	GetPartsObscuringTarget = function(self, points, ignore)
+		local out, seen = {}, {}
+		local from = self.CFrame.Position
+		local skip = table.clone(ignore or {})
+		for _, point in ipairs(points or {}) do
+			for _ = 1, 32 do
+				local params = RaycastParams.new()
+				params.FilterDescendantsInstances = skip
+				local hit = workspace:Raycast(from, point - from, params)
+				if not hit or (hit.Position - point).Magnitude < 1e-3 then
+					break
+				end
+				if not seen[hit.Instance] then
+					seen[hit.Instance] = true
+					table.insert(out, hit.Instance)
+				end
+				table.insert(skip, hit.Instance)
+			end
+		end
+		return out
+	end,
+	Zoom = function(self, distance)
+		local cf = self.CFrame
+		local focus = self.Focus.Position
+		local gap = (focus - cf.Position).Magnitude
+		local step = math.min(distance, gap - 0.5)
+		self.CFrame = cf + cf.LookVector * step
+		return true
+	end,
+	ZoomToExtents = function(self, cf, size)
+		local radius = size.Magnitude / 2
+		local distance = radius / math.tan(math.rad(self.FieldOfView) / 2)
+		local look = self.CFrame.LookVector
+		self.CFrame = CFrame.lookAt(cf.Position - look * distance, cf.Position)
+		self.Focus = cf
+	end,
+	PanUnits = function(self, units)
+		orbit(self, math.rad(45) * units, 0)
+	end,
+	TiltUnits = function(self, units)
+		orbit(self, 0, math.rad(10) * units)
+		return true
+	end,
+})
+
+-- Page layouts ----------------------------------------------------------------
+
+local function pages_of(layout)
+	local parent = layout.Parent
+	local list = {}
+	if not parent then
+		return list
+	end
+	for _, c in ipairs(parent:GetChildren()) do
+		if c:IsA("GuiObject") then
+			table.insert(list, c)
+		end
+	end
+	local by_name = tostring(layout.SortOrder) == "Enum.SortOrder.Name"
+	table.sort(list, function(a, b)
+		if not by_name and a.LayoutOrder ~= b.LayoutOrder then
+			return a.LayoutOrder < b.LayoutOrder
+		end
+		return a.Name < b.Name
+	end)
+	return list
+end
+
+local function show_page(layout, s, index)
+	local list = pages_of(layout)
+	if #list == 0 then
+		return
+	end
+	local circular = layout.Circular == true
+	if circular then
+		index = (index - 1) % #list + 1
+	else
+		index = math.clamp(index, 1, #list)
+	end
+	local old = s.values.__page and list[table.find(list, s.values.__page) or 0]
+	local new = list[index]
+	for _, p in ipairs(list) do
+		p.Visible = p == new
+	end
+	s.values.__page = new
+	if old ~= new then
+		local sig = s.signals
+		if old and sig.PageLeave then
+			sig.PageLeave:Fire(old)
+		end
+		if sig.PageEnter then
+			sig.PageEnter:Fire(new)
+		end
+		if sig.Stopped then
+			sig.Stopped:Fire(new)
+		end
+		L.fire_changed(s.key_id, "CurrentPage")
+	end
+end
+
+local function page_index(layout, s)
+	local list = pages_of(layout)
+	return table.find(list, s.values.__page) or 1, list
+end
+
+add(props, "UIPageLayout", {
+	Animated = true,
+	Circular = false,
+	EasingDirection = "EasingDirection.Out",
+	EasingStyle = "EasingStyle.Back",
+	Padding = UDim.new(0, 0),
+	TweenTime = 1,
+	GamepadInputEnabled = true,
+	ScrollWheelInputEnabled = true,
+	TouchInputEnabled = true,
+})
+add(getters, "UIPageLayout", {
+	CurrentPage = function(self, s)
+		local i, list = page_index(self, s)
+		return list[i]
+	end,
+})
+add(methods, "UIPageLayout", {
+	Next = function(self)
+		local s = CURRENT
+		show_page(self, s, page_index(self, s) + 1)
+	end,
+	Previous = function(self)
+		local s = CURRENT
+		show_page(self, s, page_index(self, s) - 1)
+	end,
+	JumpTo = function(self, page)
+		local s = CURRENT
+		local i = table.find(pages_of(self), page)
+		if i then
+			show_page(self, s, i)
+		end
+	end,
+	JumpToIndex = function(self, index)
+		show_page(self, CURRENT, index + 1)
+	end,
+})
+
+add(getters, "UIGridLayout", {
+	AbsoluteCellSize = function(self)
+		local parent = self.Parent
+		local within = parent and parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
+		local cell = self.CellSize
+		return Vector2.new(cell.X.Scale * within.X + cell.X.Offset, cell.Y.Scale * within.Y + cell.Y.Offset)
+	end,
+	AbsoluteCellCount = function(self)
+		local parent = self.Parent
+		if not parent then
+			return Vector2.zero
+		end
+		local n = 0
+		for _, c in ipairs(parent:GetChildren()) do
+			if c:IsA("GuiObject") and c.Visible then
+				n += 1
+			end
+		end
+		local within = parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
+		local cell = self.AbsoluteCellSize
+		local pad = self.CellPadding
+		local gap = pad.X.Scale * within.X + pad.X.Offset
+		local columns = math.max(1, math.floor((within.X + gap) / math.max(cell.X + gap, 1)))
+		local most = self.FillDirectionMaxCells
+		if most and most > 0 then
+			columns = math.min(columns, most)
+		end
+		columns = math.min(columns, math.max(n, 1))
+		return Vector2.new(columns, math.ceil(n / columns))
+	end,
+})
+
+-- Paths -----------------------------------------------------------------------
+
+add(methods, "Path", {
+	CheckOcclusionAsync = function(self, start)
+		local points = self:GetWaypoints()
+		local lift = Vector3.new(0, 1, 0)
+		for i = math.max(start or 1, 1), #points - 1 do
+			local a, b = points[i].Position + lift, points[i + 1].Position + lift
+			local hit = workspace:Raycast(a, b - a)
+			if hit and hit.Instance.CanCollide then
+				return i
+			end
+		end
+		return -1
+	end,
+})
 
 -- Members' older spellings (mostly lower-case) that scripts written long
 -- ago still use, and the names they go by now. Only asked once nothing
@@ -5065,9 +6333,16 @@ function L.globals()
 
 	local FontMeta = {}
 	FontMeta.__index = FontMeta
+	FontMeta.__eq = function(a, b)
+		return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
+	end
 	FontMeta.__tostring = function(f)
 		return "Font { Family = " .. f.Family .. " }"
 	end
+	local ENUM_WEIGHTS = {
+		{ "Semibold", "SemiBold" }, { "Bold", "Bold" }, { "Black", "Heavy" }, { "Medium", "Medium" },
+		{ "Light", "Light" }, { "Italic", nil },
+	}
 	local function font(family, weight, style)
 		local f = setmetatable({
 			Family = family,
@@ -5080,7 +6355,19 @@ function L.globals()
 	g.Font = table.freeze({
 		new = font,
 		fromEnum = function(e)
-			return font("playlibre://fonts/" .. e.Name)
+			local name = e and e.Name
+			if type(name) ~= "string" then
+				error("Font.fromEnum expects a Font", 2)
+			end
+			for _, w in ipairs(ENUM_WEIGHTS) do
+				local base = string.match(name, "^(.-)" .. w[1] .. "$")
+				if base and base ~= "" then
+					local style = w[1] == "Italic" and Enum.FontStyle.Italic or nil
+					local weight = w[2] and Enum.FontWeight[w[2]] or nil
+					return font("playlibre://fonts/" .. base, weight, style)
+				end
+			end
+			return font("playlibre://fonts/" .. name)
 		end,
 		fromName = function(name, weight, style)
 			return font("playlibre://fonts/" .. name, weight, style)
