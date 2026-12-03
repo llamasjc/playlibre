@@ -210,15 +210,8 @@ impl TouchPad {
                 let moved = match self.fingers.get_mut(&id) {
                     Some(Finger::Gui | Finger::Jump | Finger::Action) => return true,
                     None => return false,
-                    Some(Finger::Stick { origin, at }) => {
+                    Some(Finger::Stick { at, .. }) => {
                         *at = pos;
-                        // Past the edge, the stick follows the thumb, so
-                        // turning back doesn't need the whole way.
-                        let r = stick_radius(view);
-                        let d = *at - *origin;
-                        if d.length() > r {
-                            *origin = *at - d.normalized() * r;
-                        }
                         return true;
                     }
                     Some(Finger::Look { at }) => {
@@ -506,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stick_comes_up_under_the_thumb_and_follows_it() {
+    fn the_stick_comes_up_under_the_thumb_and_stays_there() {
         let mut pad = TouchPad::default();
         let v = view();
         // Well away from where the stick rests, but still in its corner.
@@ -514,11 +507,12 @@ mod tests {
         assert!(stick_zone(v).contains(down));
         pad.touch(1, TouchPhase::Start, down, v, |_| false);
         assert!(pad.has_pointer(), "the stick's tap isn't a click on the world");
-        // Far to the right, then back: the stick turned round straight away.
         pad.touch(1, TouchPhase::Move, down + Vec2::new(stick_radius(v) * 4.0, 0.0), v, |_| false);
         assert!((pad.stick(v) - Vec2::new(1.0, 0.0)).length() < 1e-5);
         pad.touch(1, TouchPhase::Move, down + Vec2::new(stick_radius(v) * 2.0, 0.0), v, |_| false);
-        assert!(pad.stick(v).x < -0.99, "{:?}", pad.stick(v));
+        assert!((pad.stick(v) - Vec2::new(1.0, 0.0)).length() < 1e-5);
+        pad.touch(1, TouchPhase::Move, down - Vec2::new(stick_radius(v) * 0.5, 0.0), v, |_| false);
+        assert!((pad.stick(v) - Vec2::new(-0.5, 0.0)).length() < 1e-5, "{:?}", pad.stick(v));
     }
 
     #[test]
