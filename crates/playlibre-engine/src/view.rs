@@ -1715,6 +1715,16 @@ impl GraphicsQuality {
         Self::PARTICLES[self.index()]
     }
 
+    /// How far away emitters still send out particles, in studs.
+    pub fn particle_reach(&self) -> f32 {
+        (self.view_distance() * 0.5).min(if self.phone { 300.0 } else { 500.0 })
+    }
+
+    /// How far past its range a light is still drawn, in studs.
+    pub fn light_reach(&self) -> f32 {
+        self.view_distance().min(if self.phone { 400.0 } else { 800.0 })
+    }
+
     /// How far away parts are still drawn, in studs.
     pub fn view_distance(&self) -> f32 {
         Self::VIEW_DISTANCE[self.index()]
@@ -3453,6 +3463,9 @@ fn sync_lights(
             let c = tree.get_color(light, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
             let brightness = tree.get_number(light, Property::Brightness).unwrap_or(1.0).max(0.0) as f32;
             let range = tree.get_number(light, Property::Range).unwrap_or(8.0).max(0.0) as f32;
+            if brightness <= 0.0 || range <= 0.0 {
+                continue;
+            }
             let angle = tree.get_number(light, Property::Angle).unwrap_or(90.0) as f32;
             let transform = Transform::from_translation(to_bevy(pos)).with_rotation(rotation);
             wanted.insert(
@@ -3468,9 +3481,14 @@ fn sync_lights(
             );
         }
     }
+    let eye = cameras.iter().next().map(|t| t.translation());
+    if let Some(eye) = eye {
+        let reach = quality.light_reach();
+        wanted.retain(|_, w| w.1.translation.distance(eye) < w.4 + reach);
+    }
     let most = quality.lights();
     if wanted.len() > most {
-        let eye = cameras.iter().next().map_or(Vec3::ZERO, |t| t.translation());
+        let eye = eye.unwrap_or(Vec3::ZERO);
         let mut near: Vec<_> = wanted.drain().collect();
         near.sort_by(|a, b| {
             a.1.1.translation.distance_squared(eye).total_cmp(&b.1.1.translation.distance_squared(eye))
@@ -3483,9 +3501,12 @@ fn sync_lights(
     for (entity, link, mut light, mut transform) in &mut points {
         match wanted.remove(&link.0) {
             Some((false, t, color, brightness, range, _)) => {
-                light.color = color;
-                light.intensity = intensity(brightness, range);
-                light.range = range;
+                let i = intensity(brightness, range);
+                if light.color != color || light.intensity != i || light.range != range {
+                    light.color = color;
+                    light.intensity = i;
+                    light.range = range;
+                }
                 transform.set_if_neq(t);
             }
             _ => commands.entity(entity).despawn(),
@@ -3495,11 +3516,19 @@ fn sync_lights(
         match wanted.get(&link.0).copied() {
             Some((true, t, color, brightness, range, angle)) => {
                 wanted.remove(&link.0);
-                light.color = color;
-                light.intensity = intensity(brightness, range);
-                light.range = range;
-                light.outer_angle = (angle / 2.0).to_radians().min(1.5);
-                light.inner_angle = light.outer_angle * 0.7;
+                let i = intensity(brightness, range);
+                let outer = (angle / 2.0).to_radians().min(1.5);
+                if light.color != color
+                    || light.intensity != i
+                    || light.range != range
+                    || light.outer_angle != outer
+                {
+                    light.color = color;
+                    light.intensity = i;
+                    light.range = range;
+                    light.outer_angle = outer;
+                    light.inner_angle = outer * 0.7;
+                }
                 transform.set_if_neq(t);
             }
             _ => commands.entity(entity).despawn(),

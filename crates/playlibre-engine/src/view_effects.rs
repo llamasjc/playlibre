@@ -1026,7 +1026,10 @@ fn sync_trails(
     for (entity, link, mesh, material) in &drawn {
         match live.remove(&link.0) {
             Some((strip, wanted, transparency)) => {
-                if let Some(mut m) = meshes.get_mut(&mesh.0) {
+                let bare = strip.len() < 2;
+                if (!bare || meshes.get(&mesh.0).is_some_and(|m| m.indices().is_some_and(|i| !i.is_empty())))
+                    && let Some(mut m) = meshes.get_mut(&mesh.0)
+                {
                     *m = trail_mesh(&strip, transparency);
                 }
                 if let Some(mut m) = materials.get_mut(&material.0)

@@ -540,6 +540,8 @@ struct Voice {
     /// Comes from somewhere, so plays louder in the ear on its side.
     placed: bool,
     effects: Vec<crate::sound_effects::Effect>,
+    volume: f32,
+    speed: f32,
 }
 
 /// How far apart the ears are. Placed sounds are put in the direction they
@@ -600,12 +602,25 @@ pub struct SoundState {
 
 /// The sounds that can be heard: those in the workspace or under players.
 pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(InstanceId, SoundState)> {
+    sounds_heard(tree, listener, |_| true)
+}
+
+/// The playing sounds, and the stopped ones `keep` asks for.
+pub fn sounds_heard(
+    tree: &InstanceTree,
+    listener: Option<Vec3>,
+    keep: impl Fn(InstanceId) -> bool,
+) -> Vec<(InstanceId, SoundState)> {
     let mut roots = vec![tree.workspace()];
     roots.extend(tree.service(ClassKind::Players));
     let scale = rolloff_scale(tree);
     let mut out = Vec::new();
     for root in roots {
         for id in tree.descendants_of_class(root, ClassKind::Sound) {
+            let playing = tree.get_bool(id, Property::Playing) == Some(true);
+            if !playing && !keep(id) {
+                continue;
+            }
             let name = tree.get_string(id, Property::SoundId).unwrap_or_default();
             let mut volume = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32;
             let position = sound_position(tree, id).map(to_bevy);
@@ -616,7 +631,7 @@ pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(Insta
                 id,
                 SoundState {
                     name,
-                    playing: tree.get_bool(id, Property::Playing) == Some(true),
+                    playing,
                     looped: tree.get_bool(id, Property::Looped) == Some(true),
                     volume,
                     speed: tree.get_number(id, Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0)
@@ -679,7 +694,7 @@ fn play_sounds(
     }
     let camera = camera.iter().next();
     let listener = camera.map(|t| t.translation());
-    let sounds = audible_sounds(&engine.tree.borrow(), listener);
+    let sounds = sounds_heard(&engine.tree.borrow(), listener, |id| playing.voices.contains_key(&id));
 
     let live: std::collections::HashSet<InstanceId> = sounds.iter().map(|(id, _)| *id).collect();
     playing.voices.retain(|id, voice| {
@@ -706,7 +721,7 @@ fn play_sounds(
         }
         let around = sound.position.map_or(Vec3::ZERO, |at| around_ears(camera, at));
         let volume = if placed { sound.volume * PLACED_GAIN } else { sound.volume };
-        match playing.voices.get(&id) {
+        match playing.voices.get_mut(&id) {
             Some(voice) => {
                 let Ok((plain, spatial, transform)) = sinks.get_mut(voice.entity) else { continue };
                 let sink: &mut dyn AudioSinkPlayback = match (plain, spatial) {
@@ -717,8 +732,14 @@ fn play_sounds(
                 if let Some(mut transform) = transform {
                     transform.set_if_neq(Transform::from_translation(around));
                 }
-                sink.set_volume(Volume::Linear(volume));
-                sink.set_speed(sound.speed);
+                if voice.volume != volume {
+                    voice.volume = volume;
+                    sink.set_volume(Volume::Linear(volume));
+                }
+                if voice.speed != sound.speed {
+                    voice.speed = sound.speed;
+                    sink.set_speed(sound.speed);
+                }
                 if sink.empty() {
                     if sound.playing && !sound.looped {
                         ended.push(id);
@@ -770,7 +791,15 @@ fn play_sounds(
                 let entity = player.id();
                 playing.voices.insert(
                     id,
-                    Voice { entity, name: sound.name, looped: sound.looped, placed, effects: sound.effects },
+                    Voice {
+                        entity,
+                        name: sound.name,
+                        looped: sound.looped,
+                        placed,
+                        effects: sound.effects,
+                        volume,
+                        speed: sound.speed,
+                    },
                 );
             }
             None => {}

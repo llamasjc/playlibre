@@ -212,6 +212,7 @@ struct Particle {
 
 struct Emitter {
     particles: Vec<Particle>,
+    spare: Vec<Entity>,
     materials: Vec<Handle<StandardMaterial>>,
     look: Option<Look>,
     carry: f32,
@@ -223,7 +224,14 @@ impl Emitter {
         let seed = format!("{id}")
             .bytes()
             .fold(0x9E37_79B9_7F4A_7C15u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
-        Self { particles: Vec::new(), materials: Vec::new(), look: None, carry: 0.0, rng: seed | 1 }
+        Self {
+            particles: Vec::new(),
+            spare: Vec::new(),
+            materials: Vec::new(),
+            look: None,
+            carry: 0.0,
+            rng: seed | 1,
+        }
     }
 
     /// A number in [0, 1).
@@ -236,6 +244,15 @@ impl Emitter {
 
     fn between(&mut self, (lo, hi): (f32, f32)) -> f32 {
         lo + (hi - lo) * self.random()
+    }
+
+    fn clear(&mut self, commands: &mut Commands) {
+        for e in self.particles.drain(..).map(|p| p.entity).chain(self.spare.drain(..)) {
+            commands.entity(e).despawn();
+        }
+        self.materials.clear();
+        self.look = None;
+        self.carry = 0.0;
     }
 }
 
@@ -256,6 +273,8 @@ fn stage_material(look: &Look, stage: usize) -> StandardMaterial {
     }
 }
 
+type ParticleParts<'a> = (&'a mut Transform, &'a mut MeshMaterial3d<StandardMaterial>, &'a mut Visibility);
+
 #[allow(clippy::too_many_arguments)]
 fn update_particles(
     mut engine: NonSendMut<EngineState>,
@@ -264,7 +283,8 @@ fn update_particles(
     mut emitters: ResMut<Emitters>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
-    mut transforms: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut drawn: Query<ParticleParts>,
+    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let Some(meshes) = meshes else { return };
@@ -273,33 +293,49 @@ fn update_particles(
         *m.entry(id).or_default() += n;
         m
     });
+    let eye = cameras.iter().next().map(|t| t.translation());
+    let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
+    let share = quality.as_ref().map_or(1.0, |q| q.particles());
     let tree = engine.tree.borrow();
     let mut seen = HashSet::new();
     for class in [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles] {
         for id in tree.descendants_of_class(tree.workspace(), class) {
             seen.insert(id);
-            let settings = settings(&tree, id, class);
             let enabled = tree.get_bool(id, Property::Enabled) == Some(true);
             let burst = bursts.get(&id).copied().unwrap_or(0);
             let emitter = emitters.0.entry(id).or_insert_with(|| Emitter::new(id));
-            let Some(s) = settings else { continue };
-            if emitter.look != Some(s.look) {
-                emitter.materials = (0..STAGES).map(|i| materials.add(stage_material(&s.look, i))).collect();
-                emitter.look = Some(s.look);
-                for p in &mut emitter.particles {
-                    p.stage = usize::MAX; // pick up the new materials
+            if !enabled && burst == 0 && emitter.particles.is_empty() {
+                if !emitter.materials.is_empty() || !emitter.spare.is_empty() {
+                    emitter.clear(&mut commands);
                 }
+                continue;
             }
-            // How many to send out this frame.
-            let mut count = burst as usize;
-            if enabled {
-                emitter.carry += s.rate.max(0.0) * quality.as_ref().map_or(1.0, |q| q.particles()) * dt;
+            let Some(s) = settings(&tree, id, class) else { continue };
+            let near = eye.is_none_or(|e| e.distance_squared(s.origin.0) < reach * reach);
+            let mut count = if near { burst as usize } else { 0 };
+            if enabled && near {
+                emitter.carry += s.rate.max(0.0) * share * dt;
                 let whole = emitter.carry.floor();
                 emitter.carry -= whole;
                 count += whole as usize;
             }
-            let room = MAX_PARTICLES.saturating_sub(emitter.particles.len());
-            for _ in 0..count.min(room) {
+            let count = count.min(MAX_PARTICLES.saturating_sub(emitter.particles.len()));
+            if emitter.particles.is_empty() && count == 0 {
+                continue;
+            }
+            if emitter.look != Some(s.look) {
+                if emitter.look.is_some_and(|l| l.cube != s.look.cube) {
+                    for e in emitter.spare.drain(..) {
+                        commands.entity(e).despawn();
+                    }
+                }
+                emitter.materials = (0..STAGES).map(|i| materials.add(stage_material(&s.look, i))).collect();
+                emitter.look = Some(s.look);
+                for p in &mut emitter.particles {
+                    p.stage = usize::MAX;
+                }
+            }
+            for _ in 0..count {
                 let (centre, half, rot) = s.origin;
                 let local = Vec3::new(
                     (emitter.random() * 2.0 - 1.0) * half.x,
@@ -320,23 +356,36 @@ fn update_particles(
                     emitter.random() * 6.3,
                     emitter.random() * 6.3,
                 );
-                let mesh = if s.look.cube { meshes.cube.clone() } else { meshes.puff.clone() };
-                let entity = commands
-                    .spawn((
-                        Mesh3d(mesh),
-                        MeshMaterial3d(emitter.materials[0].clone()),
-                        Transform::from_translation(pos).with_scale(Vec3::splat(s.size.0)),
-                        bevy::light::NotShadowCaster,
-                    ))
-                    .id();
+                let transform = Transform::from_translation(pos).with_scale(Vec3::splat(s.size.0));
+                let reused = emitter.spare.pop().filter(|e| {
+                    let Ok((mut t, mut m, mut v)) = drawn.get_mut(*e) else { return false };
+                    *t = transform;
+                    m.0 = emitter.materials[0].clone();
+                    *v = Visibility::Inherited;
+                    true
+                });
+                let entity = reused.unwrap_or_else(|| {
+                    let mesh = if s.look.cube { meshes.cube.clone() } else { meshes.puff.clone() };
+                    commands
+                        .spawn((
+                            Mesh3d(mesh),
+                            MeshMaterial3d(emitter.materials[0].clone()),
+                            transform,
+                            bevy::light::NotShadowCaster,
+                        ))
+                        .id()
+                });
                 emitter.particles.push(Particle { entity, pos, vel, age: 0.0, life, spin, stage: 0 });
             }
             // Move, age and draw what's alive.
-            let materials_now = emitter.materials.clone();
-            emitter.particles.retain_mut(|p| {
+            let Emitter { particles, spare, materials: stages, .. } = emitter;
+            particles.retain_mut(|p| {
                 p.age += dt;
                 if p.age >= p.life {
-                    commands.entity(p.entity).despawn();
+                    if let Ok((_, _, mut v)) = drawn.get_mut(p.entity) {
+                        *v = Visibility::Hidden;
+                    }
+                    spare.push(p.entity);
                     return false;
                 }
                 p.vel += s.accel * dt;
@@ -349,12 +398,12 @@ fn update_particles(
                     size *= 1.0 - (t - 0.85) / 0.15;
                 }
                 let stage = ((t * STAGES as f32) as usize).min(STAGES - 1);
-                if let Ok((mut transform, mut material)) = transforms.get_mut(p.entity) {
+                if let Ok((mut transform, mut material, _)) = drawn.get_mut(p.entity) {
                     *transform = Transform::from_translation(p.pos)
                         .with_rotation(p.spin)
                         .with_scale(Vec3::splat(size.max(0.001)));
                     if stage != p.stage {
-                        material.0 = materials_now[stage].clone();
+                        material.0 = stages[stage].clone();
                     }
                 }
                 p.stage = stage;
@@ -367,9 +416,7 @@ fn update_particles(
         if seen.contains(id) {
             return true;
         }
-        for p in &emitter.particles {
-            commands.entity(p.entity).despawn();
-        }
+        emitter.clear(&mut commands);
         false
     });
 }
