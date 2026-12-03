@@ -210,9 +210,10 @@ fn water_between(voxels: &Voxels, x: f32, z: f32, lo: f32, hi: f32) -> f32 {
     let (cx, _, cz) = cell_at(Vec3::new(x, 0.0, z));
     let mut wet = 0.0;
     for y in (lo / CELL).floor() as i32..=(hi / CELL).floor() as i32 {
-        if voxels.is_water(cx, y, cz) {
+        let level = voxels.water_level(cx, y, cz);
+        if level > 0.0 {
             let bottom = y as f32 * CELL;
-            wet += (hi.min(bottom + CELL) - lo.max(bottom)).max(0.0);
+            wet += (hi.min(bottom + CELL * level) - lo.max(bottom)).max(0.0);
         }
     }
     wet

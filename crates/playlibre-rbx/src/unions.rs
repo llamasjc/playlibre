@@ -14,6 +14,11 @@ use crate::meshes::{self, Triangles};
 const DEEPEST: u32 = 8;
 const MOST: usize = 200_000;
 
+thread_local! {
+    /// The sides round parts are made with while rebuilding a union.
+    static ROUND_SIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(32) };
+}
+
 /// Closed pieces that together make a shape.
 type Solid = Vec<Vec<Polygon>>;
 
@@ -79,7 +84,14 @@ pub fn from_parts(inst: &Instance, find: Find) -> Option<Triangles> {
 /// from (its own, or its saved asset's), in its own space at its size.
 pub fn from_parts_in(inst: &Instance, data: &[u8], find: Find) -> Option<Triangles> {
     let size = vec3(inst, "Size")?;
-    let pieces = from_child_data(data, 0, find)?;
+    // Many round parts cut by many others can split into more pieces than
+    // are kept: rounder first, then coarser until it fits.
+    let pieces = [32, 16, 8].into_iter().find_map(|sides| {
+        ROUND_SIDES.set(sides);
+        let made = from_child_data(data, 0, find);
+        ROUND_SIDES.set(32);
+        made
+    })?;
     let scale = stretched(inst, size);
     let polys: Vec<Polygon> =
         pieces.into_iter().flat_map(|p| csg::transform(p, scale, &Frame::IDENTITY)).collect();
@@ -283,7 +295,7 @@ fn keep(file: &std::path::Path, bytes: &[u8]) {
 
 /// Bumped whenever rebuilding changes, so shapes kept by an older version
 /// are made again rather than used.
-const SHAPE_VERSION: u64 = 2;
+const SHAPE_VERSION: u64 = 3;
 
 /// What a union's rebuilt shape depends on: its parts and its sizes. The
 /// same in every run and version of the app, as it names cached shapes.
@@ -370,6 +382,75 @@ fn decode(bytes: &[u8]) -> Option<Option<Triangles>> {
     }))
 }
 
+/// The fullest copy of each union shape in a file, found by its asset
+/// number or by its size and mass (the same shape, published or not, has
+/// the same). Copies of a union can each keep a different part of it: a
+/// model saved with a box for collision keeps no shape at all, while the
+/// same union elsewhere keeps the parts it was made from.
+#[derive(Default)]
+pub struct Copies {
+    by_number: HashMap<String, (usize, rbx_dom_weak::types::Ref)>,
+    by_mass: HashMap<String, (usize, rbx_dom_weak::types::Ref)>,
+}
+
+/// A union's size and mass, which only the same shape shares.
+fn mass_print(inst: &Instance) -> Option<String> {
+    let initial = vec3(inst, "InitialSize")?;
+    let centre = vec3(inst, "UnscaledCofm")?;
+    let diagonal = vec3(inst, "UnscaledVolInertiaDiags")?;
+    let off = vec3(inst, "UnscaledVolInertiaOffDiags").unwrap_or(V3::new(0.0, 0.0, 0.0));
+    if diagonal.x == 0.0 && diagonal.y == 0.0 && diagonal.z == 0.0 {
+        return None;
+    }
+    let round =
+        |v: V3| [v.x, v.y, v.z].map(|n| if n.abs() < 1e-6 { "0".to_owned() } else { format!("{n:.4e}") });
+    Some(format!("{:?}{:?}{:?}{:?}", round(initial), round(centre), round(diagonal), round(off)))
+}
+
+impl Copies {
+    pub fn all_in(dom: &WeakDom) -> Self {
+        let mut copies = Self::default();
+        for inst in dom.descendants().filter(|i| is_union(i)) {
+            let score = if graphics(inst).is_some() {
+                3 << 32
+            } else if child_bytes(inst).is_some() {
+                2 << 32
+            } else {
+                physics_bytes(inst)
+                    .filter(|b| meshes::union_pieces(b).is_some())
+                    .map_or(0, |b| (1 << 32) + b.len())
+            };
+            if score == 0 {
+                continue;
+            }
+            let keep = |map: &mut HashMap<String, (usize, rbx_dom_weak::types::Ref)>, key: String| {
+                let entry = map.entry(key).or_insert((score, inst.referent()));
+                if score > entry.0 {
+                    *entry = (score, inst.referent());
+                }
+            };
+            if let Some(number) = online_number(inst) {
+                keep(&mut copies.by_number, number);
+            }
+            if let Some(print) = mass_print(inst) {
+                keep(&mut copies.by_mass, print);
+            }
+        }
+        copies
+    }
+
+    /// The fullest copy of `inst`'s shape that isn't `inst` itself, and
+    /// keeps more of it.
+    pub fn best<'d>(&self, dom: &'d WeakDom, inst: &Instance) -> Option<&'d Instance> {
+        let mut found = [
+            online_number(inst).and_then(|n| self.by_number.get(&n)),
+            mass_print(inst).and_then(|p| self.by_mass.get(&p)),
+        ];
+        found.sort_by_key(|f| std::cmp::Reverse(f.map_or(0, |f| f.0)));
+        found.into_iter().flatten().find(|f| f.1 != inst.referent()).and_then(|f| dom.get_by_ref(f.1))
+    }
+}
+
 fn is_union(inst: &Instance) -> bool {
     matches!(inst.class.as_str(), "UnionOperation" | "NegateOperation" | "PartOperation")
 }
@@ -415,17 +496,14 @@ fn from_child_data(data: &[u8], depth: u32, find: Find) -> Option<Solid> {
     }
     let cut: Solid =
         children.iter().filter(|i| negative(i)).filter_map(|i| piece(i, depth, find)).flatten().collect();
-    let mut out = Vec::new();
-    let mut count = 0;
-    for p in keep {
-        let p = csg::subtract_all(p, &cut);
-        count += p.len();
-        if count > MOST {
-            return None;
-        }
-        if !p.is_empty() {
-            out.push(p);
-        }
+    let out = if keep.len() > 1 && !cut.is_empty() {
+        vec![csg::subtract_from_all(keep, &cut)]
+    } else {
+        keep.into_iter().map(|p| csg::subtract_all(p, &cut)).collect::<Solid>()
+    };
+    let out: Solid = out.into_iter().filter(|p| !p.is_empty()).collect();
+    if out.iter().map(Vec::len).sum::<usize>() > MOST {
+        return None;
     }
     (!out.is_empty()).then_some(out)
 }
@@ -460,7 +538,7 @@ fn piece(inst: &Instance, depth: u32, find: Find) -> Option<Solid> {
     };
     Some(vec![match shape {
         0 => csg::ball(size, &at),
-        2 => csg::cylinder(size, &at),
+        2 => csg::cylinder_with(size, &at, ROUND_SIDES.get()),
         3 => csg::wedge(size, &at),
         4 => csg::corner_wedge(size, &at),
         _ => csg::block(size, &at),
@@ -621,5 +699,100 @@ mod tests {
         }
         set_shape_cache(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_union_saved_without_its_shape_takes_it_from_a_copy() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::Vector3;
+        let mut dom = cups();
+        let full = dom.descendants().find(|i| i.class == "UnionOperation").unwrap().referent();
+        let mass = |b: InstanceBuilder| {
+            b.with_property("InitialSize", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("UnscaledCofm", Vector3::new(0.0, -0.25, 0.0))
+                .with_property("UnscaledVolInertiaDiags", Vector3::new(9.0, 8.0, 9.0))
+        };
+        let ws = dom.root().children()[0];
+        let props: Vec<_> = dom.get_by_ref(full).unwrap().properties.clone().into_iter().collect();
+        let mut with_mass = mass(InstanceBuilder::new("UnionOperation"));
+        for (k, v) in props {
+            if k.as_str() != "InitialSize" {
+                with_mass = with_mass.with_property(k, v);
+            }
+        }
+        let copy = dom.insert(ws, with_mass);
+        let bare = dom.insert(
+            ws,
+            mass(InstanceBuilder::new("UnionOperation")).with_property("Size", Vector3::new(2.0, 2.0, 2.0)),
+        );
+        let other = dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("InitialSize", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("UnscaledCofm", Vector3::new(0.0, 0.25, 0.0))
+                .with_property("UnscaledVolInertiaDiags", Vector3::new(9.0, 8.0, 9.0)),
+        );
+        let copies = Copies::all_in(&dom);
+        let found = copies.best(&dom, dom.get_by_ref(bare).unwrap()).map(Instance::referent);
+        assert_eq!(found, Some(copy), "the same size and mass");
+        assert!(copies.best(&dom, dom.get_by_ref(other).unwrap()).is_none(), "another shape");
+        assert!(copies.best(&dom, dom.get_by_ref(copy).unwrap()).is_none(), "never itself");
+    }
+
+    #[test]
+    fn a_ring_cut_from_many_round_parts_is_rebuilt() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+        let binary = |dom: &WeakDom| {
+            let mut out = Vec::new();
+            rbx_binary::to_writer(&mut out, dom, dom.root().children()).unwrap();
+            out
+        };
+        let disc = |size: Vector3, turn: f32| {
+            let (s, c) = turn.sin_cos();
+            let m =
+                Matrix3::new(Vector3::new(c, 0.0, s), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-s, 0.0, c));
+            let at = Vector3::new(8.0 * (1.0 - c), 0.0, 8.0 * s);
+            InstanceBuilder::new("Part")
+                .with_property("Size", size)
+                .with_property("Shape", Enum::from_u32(2))
+                .with_property("CFrame", CFrame::new(at, m))
+        };
+        let mut parts = InstanceBuilder::new("DataModel");
+        for i in 0..24 {
+            let turn = i as f32 / 23.0 * std::f32::consts::FRAC_PI_2;
+            let hole = binary(&WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(disc(Vector3::new(4.0, 13.6, 13.6), 0.0)),
+            ));
+            let (s, c) = turn.sin_cos();
+            parts = parts.with_child(disc(Vector3::new(2.4, 16.0, 16.0), turn)).with_child(
+                InstanceBuilder::new("NegateOperation")
+                    .with_property("Size", Vector3::new(4.0, 13.6, 13.6))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(
+                            Vector3::new(8.0 * (1.0 - c), 0.0, 8.0 * s),
+                            Matrix3::new(
+                                Vector3::new(c, 0.0, s),
+                                Vector3::new(0.0, 1.0, 0.0),
+                                Vector3::new(-s, 0.0, c),
+                            ),
+                        ),
+                    )
+                    .with_property("ChildData", Variant::BinaryString(hole.into())),
+            );
+        }
+        let data = binary(&WeakDom::new(parts));
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("UnionOperation")
+                    .with_property("Size", Vector3::new(16.0, 16.0, 16.0))
+                    .with_property("ChildData", Variant::BinaryString(data.into())),
+            ),
+        );
+        let arc = dom.descendants().find(|i| i.class == "UnionOperation").unwrap();
+        let shape = from_parts(arc, &find_nothing).expect("rebuilt");
+        assert!(shape.corners.len() / 3 < 100_000, "{} triangles", shape.corners.len() / 3);
     }
 }

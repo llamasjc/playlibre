@@ -179,9 +179,15 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             for j in 0..size[1] {
                 let (my, oy) = (lua.create_table()?, lua.create_table()?);
                 for k in 0..size[2] {
-                    let m = voxels.get(start[0] + i as i32, start[1] + j as i32, start[2] + k as i32);
+                    let at = (start[0] + i as i32, start[1] + j as i32, start[2] + k as i32);
+                    let m = voxels.get(at.0, at.1, at.2);
                     my.raw_set(k + 1, material_value(lua, m)?)?;
-                    oy.raw_set(k + 1, if m.is_some() { 1.0 } else { 0.0 })?;
+                    let full = match m {
+                        Some(Material::Water) => voxels.water_level(at.0, at.1, at.2),
+                        Some(_) => 1.0,
+                        None => 0.0,
+                    };
+                    oy.raw_set(k + 1, full)?;
                 }
                 mx.raw_set(j + 1, my)?;
                 ox.raw_set(j + 1, oy)?;
@@ -200,6 +206,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             let (lo, _) = region(&r, "WriteVoxels")?;
             let start = first_cell(lo);
             let mut cells = Vec::new();
+            let mut water = Vec::new();
             for (i, plane) in materials.sequence_values::<mlua::Table>().enumerate().take(256) {
                 for (j, row) in plane?.sequence_values::<mlua::Table>().enumerate().take(256) {
                     for (k, m) in row?.sequence_values::<Value>().enumerate().take(256) {
@@ -218,13 +225,23 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                             None => 1.0,
                         };
                         let at = (start[0] + i as i32, start[1] + j as i32, start[2] + k as i32);
-                        cells.push((at, material.filter(|_| full >= 0.5)));
+                        if material == Some(Material::Water) && full > 0.0 && full < 1.0 {
+                            water.push((at, full));
+                        }
+                        cells.push((
+                            at,
+                            material
+                                .filter(|_| full >= 0.5 || (material == Some(Material::Water) && full > 0.0)),
+                        ));
                     }
                 }
             }
             edit(lua, this.0, |v| {
                 let n = cells.len();
                 v.set_cells(cells);
+                for ((x, y, z), level) in water {
+                    v.set_water(x, y, z, level);
+                }
                 n
             })
         },

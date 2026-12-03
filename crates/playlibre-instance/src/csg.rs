@@ -142,6 +142,16 @@ pub struct Polygon {
 }
 
 impl Polygon {
+    fn area(&self) -> f64 {
+        let v = &self.vertices;
+        let mut sum = V3::new(0.0, 0.0, 0.0);
+        for i in 1..v.len().saturating_sub(1) {
+            let c = (v[i].pos - v[0].pos).cross(v[i + 1].pos - v[0].pos);
+            sum = V3::new(sum.x + c.x, sum.y + c.y, sum.z + c.z);
+        }
+        sum.length() * 0.5
+    }
+
     pub fn new(vertices: Vec<Vertex>) -> Option<Polygon> {
         if vertices.len() < 3 {
             return None;
@@ -275,7 +285,7 @@ fn choose(polys: &[Polygon]) -> Plane {
     best.1
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Node {
     plane: Option<Plane>,
     front: Option<usize>,
@@ -355,6 +365,23 @@ impl Tree {
         self.nodes.iter().flat_map(|n| n.polygons.iter().cloned()).collect()
     }
 
+    /// [`Tree::clip_polygons`], but a polygon nothing is cut from stays
+    /// whole instead of in the pieces the tree's planes split it into.
+    fn clip_whole(&self, polygons: Vec<Polygon>) -> Vec<Polygon> {
+        let mut out = Vec::with_capacity(polygons.len());
+        for p in polygons {
+            let kept = self.clip_polygons(vec![p.clone()]);
+            if kept.len() > 1
+                && (kept.iter().map(Polygon::area).sum::<f64>() - p.area()).abs() <= p.area() * 1e-6
+            {
+                out.push(p);
+            } else {
+                out.extend(kept);
+            }
+        }
+        out
+    }
+
     /// The parts of `polygons` outside this tree's solid.
     fn clip_polygons(&self, polygons: Vec<Polygon>) -> Vec<Polygon> {
         let mut out = Vec::new();
@@ -407,7 +434,7 @@ pub fn subtract_all(a: Vec<Polygon>, cuts: &[Vec<Polygon>]) -> Vec<Polygon> {
         }];
         for (cb, tree, _) in &cuts {
             if touch(pb, *cb) {
-                pieces = tree.clip_polygons(pieces);
+                pieces = tree.clip_whole(pieces);
             }
         }
         for mut q in pieces {
@@ -423,10 +450,71 @@ pub fn subtract_all(a: Vec<Polygon>, cuts: &[Vec<Polygon>]) -> Vec<Polygon> {
         inner = outside.clip_polygons(inner);
         for (j, (bj, tree, _)) in cuts.iter().enumerate() {
             if i != j && touch(*bi, *bj) {
-                inner = tree.clip_polygons(inner);
+                inner = tree.clip_whole(inner);
             }
         }
         out.extend(inner);
+    }
+    out
+}
+
+/// What's inside any of `keep` but none of `cuts`, as one surface: the
+/// faces each piece hides inside another are left out.
+pub fn subtract_from_all(keep: Vec<Vec<Polygon>>, cuts: &[Vec<Polygon>]) -> Vec<Polygon> {
+    let solid = |s: &Vec<Polygon>| Some((bounds(s)?, Tree::new(s.clone())));
+    let cut_trees: Vec<((V3, V3), Tree)> = cuts.iter().filter_map(solid).collect();
+    let keep_trees: Vec<((V3, V3), Tree)> = keep.iter().filter_map(solid).collect();
+    let inverted: Vec<Tree> = keep_trees
+        .iter()
+        .map(|(_, t)| {
+            let mut t = Tree { nodes: t.nodes.clone() };
+            t.invert();
+            t
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, piece) in keep.into_iter().enumerate() {
+        for mut p in piece {
+            let Some(pb) = bounds(std::slice::from_ref(&p)) else { continue };
+            p.flip();
+            let mut pieces = vec![p];
+            for (cb, tree) in &cut_trees {
+                if touch(pb, *cb) {
+                    pieces = tree.clip_whole(pieces);
+                }
+            }
+            for q in &mut pieces {
+                q.flip();
+            }
+            for (kb, tree) in keep_trees.iter().take(i) {
+                if touch(pb, *kb) {
+                    pieces = tree.clip_whole(pieces);
+                }
+            }
+            out.extend(pieces);
+        }
+    }
+    for (i, c) in cuts.iter().enumerate() {
+        let Some(cb) = bounds(c) else { continue };
+        let mut rest = c.clone();
+        for (j, (b, tree)) in cut_trees.iter().enumerate() {
+            if i != j && touch(cb, *b) {
+                rest = tree.clip_whole(rest);
+            }
+        }
+        for ((kb, tree), inside) in keep_trees.iter().zip(&inverted) {
+            if rest.is_empty() {
+                break;
+            }
+            if touch(cb, *kb) {
+                let mut kept = inside.clip_whole(rest.clone());
+                for q in &mut kept {
+                    q.flip();
+                }
+                out.extend(kept);
+                rest = tree.clip_whole(rest);
+            }
+        }
     }
     out
 }
