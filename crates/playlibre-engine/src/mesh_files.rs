@@ -357,8 +357,8 @@ impl Model {
             m.0 += Vec3::from(*p);
             m.1 += 1.0;
         }
-        // Normals and texture positions averaged among the corners that
-        // face much the same way and show much the same part of the picture.
+        // Normals averaged among the corners that face much the same way
+        // and show much the same part of the picture.
         let facing = |n: [f32; 3]| {
             let n = Vec3::from(n);
             let axis = n.abs().max_position();
@@ -372,19 +372,10 @@ impl Model {
                 IVec2::new((uv[0] * 8.0).floor() as i32, (uv[1] * 8.0).floor() as i32),
             )
         };
-        let mut looks: HashMap<(IVec3, i32, IVec2), (Vec3, Vec2)> = HashMap::new();
+        let mut looks: HashMap<(IVec3, i32, IVec2), Vec3> = HashMap::new();
         for i in 0..self.positions.len() {
-            let l = looks.entry(key(i)).or_insert((Vec3::ZERO, Vec2::ZERO));
-            l.0 += Vec3::from(self.normals[i]);
-            l.1 += Vec2::from(self.uvs.get(i).copied().unwrap_or_default());
+            *looks.entry(key(i)).or_insert(Vec3::ZERO) += Vec3::from(self.normals[i]);
         }
-        let counts = {
-            let mut counts: HashMap<(IVec3, i32, IVec2), f32> = HashMap::new();
-            for i in 0..self.positions.len() {
-                *counts.entry(key(i)).or_default() += 1.0;
-            }
-            counts
-        };
         let mut far = Model { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), size: self.size };
         for t in 0..triangles {
             let corners = [t * 3, t * 3 + 1, t * 3 + 2];
@@ -395,10 +386,10 @@ impl Model {
             for i in corners {
                 let (m, n) = middles[&cell(self.positions[i])];
                 let k = key(i);
-                let (normal, uv) = looks[&k];
+                let normal = looks[&k];
                 far.positions.push((m / n).to_array());
                 far.normals.push(normal.normalize_or(Vec3::from(self.normals[i])).to_array());
-                far.uvs.push((uv / counts[&k]).to_array());
+                far.uvs.push(self.uvs.get(i).copied().unwrap_or_default());
             }
         }
         (far.positions.len() / 3 * 2 <= triangles && !far.positions.is_empty()).then_some(far)

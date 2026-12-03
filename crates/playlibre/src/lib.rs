@@ -571,7 +571,7 @@ pub fn run() {
     .add_systems(
         PostUpdate,
         render_scale::apply
-            .after(bevy_egui::EguiPostUpdateSet::EndPass)
+            .before(bevy_egui::EguiPostUpdateSet::EndPass)
             .before(bevy::camera::CameraUpdateSystems),
     )
     .add_systems(EguiPrimaryContextPass, ui::editor_ui)
