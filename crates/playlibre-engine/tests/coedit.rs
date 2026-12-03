@@ -241,3 +241,45 @@ fn the_sharing_person_decides_who_gets_in() {
     assert!(named(&eve.tree, sss, "Secret").is_none());
     assert!(host.asking().is_empty() && host.people().is_empty());
 }
+
+#[test]
+fn play_starts_and_stops_for_everyone() {
+    let (mut host, mut guest) = shared();
+    guest.edit.ask_to_play();
+    let mut asked = false;
+    for _ in 0..400 {
+        host.step();
+        guest.step();
+        asked |= host.edit.take_play_request();
+        if asked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(asked);
+    host.edit.hosting(Some((7420, Some("lrx1abc"))));
+    let mut play = None;
+    for _ in 0..400 {
+        host.step();
+        guest.step();
+        play = play.or_else(|| guest.edit.take_play());
+        if play.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (address, code) = play.unwrap();
+    assert_eq!(address.port(), 7420);
+    assert_eq!(code.as_deref(), Some("lrx1abc"));
+    assert!(!guest.edit.play_ended());
+    host.edit.hosting(None);
+    let mut ended = false;
+    for _ in 0..400 {
+        ended |= guest.edit.play_ended();
+        if ended {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ended);
+}
