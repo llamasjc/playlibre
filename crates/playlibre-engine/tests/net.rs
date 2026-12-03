@@ -1344,3 +1344,50 @@ fn a_joined_computer_reads_the_hosts_clock() {
     // One computer here, so one clock: the readings only lag by the trip.
     assert!(ahead.abs() < 0.25, "{ahead}");
 }
+
+#[test]
+fn a_local_copy_held_by_its_joints_stays_up_on_a_joined_computer() {
+    let mut tree = game();
+    let scripts = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        scripts,
+        "Actor",
+        r#"
+        local model = Instance.new("Model")
+        local root = Instance.new("Part")
+        root.Name = "HumanoidRootPart"
+        root.Anchored = true
+        root.CFrame = CFrame.new(0, 3, 0)
+        root.Parent = model
+        local torso = Instance.new("Part")
+        torso.Name = "Torso"
+        torso.CanCollide = false
+        torso.Parent = model
+        local joint = Instance.new("Motor6D")
+        joint.Part0, joint.Part1 = root, torso
+        joint.Parent = root
+        model.Parent = workspace
+        task.wait(1)
+        print(("torso at %.1f"):format(torso.Position.Y))
+        "#,
+    );
+    let tree = Rc::new(RefCell::new(tree));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let mut log = Vec::new();
+    for _ in 0..600 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        log.extend(printed(&mut guest));
+        if log.iter().any(|l| l.starts_with("torso at")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(log.contains(&"torso at 3.0".to_owned()), "{log:?}");
+}

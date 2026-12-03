@@ -83,9 +83,9 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) -> Vec<InstanceId> {
 }
 
 /// [`pose_joints`] for the parts `ours` says this computer moves. Returns
-/// the parts of ours that joints hold to a part of someone else's: those
-/// go where the joint puts them, not where physics would. Then, as
-/// [`pose_joints`] does, the eyes and hats put on heads.
+/// the parts of ours that joints hold (to a part of ours or of someone
+/// else's): those go where the joint puts them, not where physics would.
+/// Then, as [`pose_joints`] does, the eyes and hats put on heads.
 pub fn pose_joints_of(
     tree: &mut InstanceTree,
     dt: f32,
@@ -221,6 +221,9 @@ pub fn pose_joints_of(
                     }
                 }
             }
+        }
+        if ours(root) {
+            held.extend(done.into_iter().filter(|p| *p != root && ours(*p)));
         }
     }
     for model in bodies.into_iter().filter(|m| ours(*m)) {
