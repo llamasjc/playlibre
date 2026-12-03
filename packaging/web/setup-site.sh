@@ -136,7 +136,7 @@ $DOMAIN {
         # Only this site's own files run, and they only talk to the Hub (and GitHub, for downloads).
         # The browser player is WebAssembly, hence 'wasm-unsafe-eval'.
         # Avatar pictures are drawn by the Hub, so pictures may come from it too.
-        Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: $HUB; font-src 'self'; connect-src 'self' $HUB $hub_socket$github; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'nonce-{http.request.uuid}' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: $HUB; font-src 'self'; connect-src 'self' $HUB $hub_socket$github https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
         X-Content-Type-Options nosniff
         Referrer-Policy strict-origin-when-cross-origin
         Strict-Transport-Security "max-age=31536000"
