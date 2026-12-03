@@ -9,14 +9,22 @@ use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
     app.add_systems(
         Update,
-        (sync_screen_effects, draw_selection_boxes, sync_beams, sync_sky, sync_trails).after(EngineSet::Sync),
+        (
+            sync_screen_effects,
+            draw_selection_boxes,
+            draw_handle_adornments,
+            sync_beams,
+            sync_sky,
+            sync_trails,
+        )
+            .after(EngineSet::Sync),
     );
 }
 
@@ -187,6 +195,142 @@ fn draw_selection_boxes(engine: NonSend<EngineState>, mut gizmos: Gizmos) {
     let tree = engine.tree.borrow();
     for (c, center, size) in selection_boxes(&tree) {
         gizmos.cube(Transform::from_translation(center).with_scale(size), Color::srgb(c.r, c.g, c.b));
+    }
+}
+
+/// What a handle adornment looks like.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdornmentKind {
+    Box(Vec3),
+    Sphere(f32),
+    Cylinder { radius: f32, height: f32 },
+    Cone { radius: f32, height: f32 },
+    Line(f32),
+    Lines(Vec<(Vec3, Vec3)>),
+}
+
+/// A handle adornment to draw: its shape, where it is and its colour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adornment {
+    pub kind: AdornmentKind,
+    pub at: Transform,
+    pub colour: playlibre_instance::Color3,
+    pub transparency: f32,
+}
+
+fn kept_number(tree: &InstanceTree, id: InstanceId, key: &str, default: f32) -> f32 {
+    match tree.get_extra(id, key) {
+        Ok(Some(PropertyValue::Number(n))) => n as f32,
+        _ => default,
+    }
+}
+
+fn kept_vec3(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<playlibre_instance::Vec3> {
+    match tree.get_extra(id, key) {
+        Ok(Some(PropertyValue::Vec3(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn parse_lines(text: &str) -> Vec<(Vec3, Vec3)> {
+    text.split(';')
+        .filter_map(|line| {
+            let n: Vec<f32> = line.split(',').filter_map(|v| v.parse().ok()).collect();
+            (n.len() == 6).then(|| (Vec3::new(n[0], n[1], n[2]), Vec3::new(n[3], n[4], n[5])))
+        })
+        .collect()
+}
+
+/// Each visible handle adornment with a part to follow.
+pub fn handle_adornments(tree: &InstanceTree) -> Vec<Adornment> {
+    let mut out = Vec::new();
+    for id in tree.descendants_of_class(tree.root(), ClassKind::Other) {
+        let Ok(PropertyValue::String(class)) = tree.get(id, Property::OtherClass) else { continue };
+        let kind = match class.as_str() {
+            "BoxHandleAdornment" => AdornmentKind::Box(to_bevy(
+                kept_vec3(tree, id, "Size").unwrap_or(playlibre_instance::Vec3::new(1.0, 1.0, 1.0)),
+            )),
+            "SphereHandleAdornment" => AdornmentKind::Sphere(kept_number(tree, id, "Radius", 1.0)),
+            "CylinderHandleAdornment" => AdornmentKind::Cylinder {
+                radius: kept_number(tree, id, "Radius", 1.0),
+                height: kept_number(tree, id, "Height", 1.0),
+            },
+            "ConeHandleAdornment" => AdornmentKind::Cone {
+                radius: kept_number(tree, id, "Radius", 0.5),
+                height: kept_number(tree, id, "Height", 2.0),
+            },
+            "LineHandleAdornment" => AdornmentKind::Line(kept_number(tree, id, "Length", 5.0)),
+            "WireframeHandleAdornment" => match tree.get_extra(id, "playlibre.lines") {
+                Ok(Some(PropertyValue::String(text))) => AdornmentKind::Lines(parse_lines(&text)),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if matches!(tree.get_extra(id, "Visible"), Ok(Some(PropertyValue::Bool(false)))) {
+            continue;
+        }
+        let Ok(Some(PropertyValue::Ref(Some(part)))) = tree.get_extra(id, "playlibre.adornee") else {
+            continue;
+        };
+        let (Some(pos), Some(turn)) =
+            (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Orientation))
+        else {
+            continue;
+        };
+        let base =
+            Transform::from_translation(to_bevy(pos)).with_rotation(crate::physics::orientation_quat(turn));
+        let offset = Transform::from_translation(
+            kept_vec3(tree, id, "playlibre.offset_position").map_or(Vec3::ZERO, to_bevy),
+        )
+        .with_rotation(
+            kept_vec3(tree, id, "playlibre.offset_orientation")
+                .map_or(Quat::IDENTITY, crate::physics::orientation_quat),
+        );
+        let colour = match tree.get_extra(id, "Color3") {
+            Ok(Some(PropertyValue::Color3(c))) => c,
+            _ => playlibre_instance::Color3::new(13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0),
+        };
+        let transparency = kept_number(tree, id, "Transparency", 0.0);
+        if transparency >= 1.0 {
+            continue;
+        }
+        out.push(Adornment { kind, at: base * offset, colour, transparency });
+    }
+    out
+}
+
+fn draw_handle_adornments(engine: NonSend<EngineState>, mut gizmos: Gizmos) {
+    let tree = engine.tree.borrow();
+    for a in handle_adornments(&tree) {
+        let colour = Color::srgba(a.colour.r, a.colour.g, a.colour.b, 1.0 - a.transparency);
+        let iso = Isometry3d::new(a.at.translation, a.at.rotation);
+        // Cylinders and cones run along the adornment's Z.
+        let along_z = Isometry3d::new(
+            a.at.translation,
+            a.at.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        );
+        match &a.kind {
+            AdornmentKind::Box(size) => {
+                gizmos.cube(a.at.with_scale(*size), colour);
+            }
+            AdornmentKind::Sphere(r) => {
+                gizmos.sphere(iso, *r, colour);
+            }
+            AdornmentKind::Cylinder { radius, height } => {
+                gizmos.primitive_3d(&Cylinder::new(*radius, *height), along_z, colour);
+            }
+            AdornmentKind::Cone { radius, height } => {
+                gizmos.primitive_3d(&Cone { radius: *radius, height: *height }, along_z, colour);
+            }
+            AdornmentKind::Line(length) => {
+                gizmos.line(a.at.translation, a.at.transform_point(Vec3::new(0.0, 0.0, -*length)), colour);
+            }
+            AdornmentKind::Lines(lines) => {
+                for (from, to) in lines {
+                    gizmos.line(a.at.transform_point(*from), a.at.transform_point(*to), colour);
+                }
+            }
+        }
     }
 }
 
