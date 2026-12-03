@@ -411,6 +411,7 @@ pub fn editor_ui(
     if !playing {
         edit_together(engine, editor);
     }
+    play_together(engine, editor, now);
     if editor.player_mode
         && !editor.menu.open
         && editor.platform.social.joined.is_some()
@@ -3822,6 +3823,43 @@ fn edit_together(engine: &mut EngineState, editor: &mut Editor) {
     }
 }
 
+fn play_together(engine: &mut EngineState, editor: &mut Editor, now: f64) {
+    let Some(coedit) = editor.coedit.as_mut() else { return };
+    if coedit.is_guest() {
+        if engine.is_playing() {
+            if coedit.play_ended() {
+                apply(Action::Stop, engine, editor, now);
+            }
+        } else if let Some((address, code)) = coedit.take_play() {
+            let address = if matches!(editor.edit_tunnel, Some(Tunnel::Join(_))) {
+                code
+            } else {
+                Some(address.to_string())
+            };
+            match address {
+                Some(address) => {
+                    let name = editor.platform.name.clone();
+                    apply(Action::Join { address, name }, engine, editor, now);
+                }
+                None => log(engine, LogLevel::Warn, "Could not join the game: no join code"),
+            }
+        }
+        return;
+    }
+    let port = engine.session.as_ref().and_then(|s| s.host_address()).map(|a| a.port());
+    let play = port.and_then(|port| match &editor.tunnel {
+        Some(Tunnel::Host(tunnel)) => match tunnel.code() {
+            Some(code) => Some((port, Some(code))),
+            None => tunnel.error().map(|_| (port, None)),
+        },
+        _ => Some((port, None)),
+    });
+    coedit.hosting(play.as_ref().map(|(port, code)| (*port, code.as_deref())));
+    if coedit.take_play_request() && !engine.is_playing() {
+        apply(Action::Host, engine, editor, now);
+    }
+}
+
 /// The toolbar's word on editing together.
 fn together_status(
     ui: &mut egui::Ui,
@@ -4296,6 +4334,19 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         action @ (Action::Play | Action::Host | Action::Join { .. }) => {
             if playing {
                 return;
+            }
+            if matches!(action, Action::Play)
+                && let Some(coedit) = editor.coedit.as_mut()
+            {
+                if coedit.is_guest() {
+                    if coedit.ready() {
+                        coedit.ask_to_play();
+                    }
+                    return;
+                }
+                if !coedit.people().is_empty() {
+                    return apply(Action::Host, engine, editor, now);
+                }
             }
             editor.history.tick(f64::INFINITY, false);
             editor.edit_snapshot = Some(engine.tree.borrow().clone());

@@ -45,7 +45,8 @@ pub const EDIT_PORT: u16 = 7421;
 /// 3: everything is encrypted, as in a played game.
 /// 4: guests give the share's password and wait to be let in.
 /// 5: the material service is edited together too.
-pub const EDIT_PROTOCOL: u64 = 5;
+/// 6: Play starts the game for everyone.
+pub const EDIT_PROTOCOL: u64 = 6;
 
 /// What separates an edit password from the address or code before it:
 /// `192.168.1.20#abcde-fghij`.
@@ -113,6 +114,10 @@ struct Sharing {
     /// The services' ids, as sent to guests. When they change (another game
     /// was opened), every guest starts over.
     services: Vec<InstanceId>,
+    /// The game being played, as last told to guests.
+    play: Option<Json>,
+    /// Whether a guest pressed Play.
+    play_asked: bool,
 }
 
 struct Peer {
@@ -152,6 +157,14 @@ struct Guest {
     /// Whether the sharing computer has the password and is deciding.
     waiting: bool,
     reported: bool,
+    /// Where the sharing computer is.
+    address: SocketAddr,
+    /// The game the sharing computer is playing: its port and join code.
+    play: Option<(u16, Option<String>)>,
+    /// Whether that game is still to be joined.
+    new_play: bool,
+    /// Messages taken in while playing, for the next step.
+    held: Vec<Json>,
 }
 
 impl CoEdit {
@@ -179,6 +192,8 @@ impl CoEdit {
                 next_ticket: 1,
                 peers: Vec::new(),
                 services: Vec::new(),
+                play: None,
+                play_asked: false,
             })),
             log: Vec::new(),
         })
@@ -254,6 +269,10 @@ impl CoEdit {
                 welcomed: false,
                 waiting: false,
                 reported: false,
+                address: target,
+                play: None,
+                new_play: false,
+                held: Vec::new(),
             })),
             log: vec!["👥 Joining to edit together".to_owned()],
         })
@@ -308,6 +327,72 @@ impl CoEdit {
     /// Whether this guest gave the right password and waits to be let in.
     pub fn waiting(&self) -> bool {
         matches!(&self.side, Side::Guest(guest) if guest.waiting && !guest.welcomed)
+    }
+
+    /// Tells guests the game this computer hosts (its port and join code),
+    /// or that it stopped. Call every frame.
+    pub fn hosting(&mut self, play: Option<(u16, Option<&str>)>) {
+        let Side::Host(host) = &mut self.side else { return };
+        let message = play.map(|(port, code)| json!({ "t": "play", "port": port, "code": code }));
+        if message == host.play {
+            return;
+        }
+        let message = message.unwrap_or_else(|| json!({ "t": "stop" }));
+        host.play = (message["t"] == "play").then(|| message.clone());
+        for peer in host.peers.iter_mut().filter(|p| p.allowed) {
+            peer.conn.send(&message);
+            peer.conn.flush();
+        }
+    }
+
+    /// Whether a guest pressed Play since the last call.
+    pub fn take_play_request(&mut self) -> bool {
+        match &mut self.side {
+            Side::Host(host) => std::mem::take(&mut host.play_asked),
+            Side::Guest(_) => false,
+        }
+    }
+
+    /// A guest's Play: joins the game if it is being played, or asks the
+    /// sharing computer to start it.
+    pub fn ask_to_play(&mut self) {
+        let Side::Guest(guest) = &mut self.side else { return };
+        if guest.play.is_some() {
+            guest.new_play = true;
+        } else {
+            guest.conn.send(&json!({ "t": "play" }));
+            guest.conn.flush();
+        }
+    }
+
+    /// The game to join, once, when the sharing computer starts playing:
+    /// its address and join code.
+    pub fn take_play(&mut self) -> Option<(SocketAddr, Option<String>)> {
+        let Side::Guest(guest) = &mut self.side else { return None };
+        if !std::mem::take(&mut guest.new_play) {
+            return None;
+        }
+        let (port, code) = guest.play.clone()?;
+        let mut address = guest.address;
+        address.set_port(port);
+        Some((address, code))
+    }
+
+    /// While a guest plays: whether the sharing computer stopped the game.
+    pub fn play_ended(&mut self) -> bool {
+        let Side::Guest(guest) = &mut self.side else { return false };
+        let mut ended = false;
+        for message in guest.conn.receive() {
+            match message.get("t").and_then(Json::as_str) {
+                Some("stop") => {
+                    guest.play = None;
+                    guest.new_play = false;
+                    ended = true;
+                }
+                _ => guest.held.push(message),
+            }
+        }
+        ended || guest.conn.closed
     }
 
     /// Whether a joined game's connection is gone.
@@ -424,6 +509,7 @@ impl Sharing {
                             peer.applied = peer.applied.max(seq);
                         }
                     }
+                    Some("play") if peer.allowed => self.play_asked = true,
                     _ => {}
                 }
             }
@@ -443,6 +529,9 @@ impl Sharing {
                     .filter_map(|c| Some((c.file_name().to_owned(), bits(fixed(tree, *c)?))))
                     .collect();
                 peer.conn.send(&json!({ "t": "welcome", "services": services }));
+                if let Some(play) = &self.play {
+                    peer.conn.send(play);
+                }
                 let ops = peer.replicator.delta(tree);
                 peer.conn.send_encoded(&encode_line(rep_line(&ops, &format!(",\"ack\":{}", peer.applied))));
                 peer.told = peer.applied;
@@ -537,7 +626,9 @@ impl Guest {
             }
         }
         let mut changed = false;
-        for message in self.conn.receive() {
+        let mut messages = std::mem::take(&mut self.held);
+        messages.extend(self.conn.receive());
+        for message in messages {
             match message.get("t").and_then(Json::as_str) {
                 Some("welcome") => {
                     *tree = InstanceTree::new();
@@ -578,6 +669,18 @@ impl Guest {
                     let ops: Vec<Json> = ops.into_iter().map(|op| self.without_pending(op)).collect();
                     apply(tree, &ops, &mut GuestIds { ids: &mut self.ids, back: &mut self.back });
                     changed = true;
+                }
+                Some("play") if self.welcomed => {
+                    let port = message.get("port").and_then(Json::as_u64).and_then(|p| u16::try_from(p).ok());
+                    if let Some(port) = port {
+                        let code = message.get("code").and_then(Json::as_str).map(str::to_owned);
+                        self.new_play = true;
+                        self.play = Some((port, code));
+                    }
+                }
+                Some("stop") => {
+                    self.play = None;
+                    self.new_play = false;
                 }
                 Some("waiting") if !self.welcomed => {
                     log.push("👥 Waiting for the person sharing the game to let you in".to_owned());
