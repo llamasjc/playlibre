@@ -90,6 +90,23 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             })
         })?,
     )?;
+    layer.set(
+        "keep",
+        lua.create_function(|lua, (obj, key, value): (Value, String, Value)| {
+            let Some(id) = crate::bindings::as_instance(&obj) else { return Ok(()) };
+            let value = match &value {
+                Value::Nil => None,
+                Value::Boolean(b) => Some(PropertyValue::Bool(*b)),
+                Value::Integer(n) => Some(PropertyValue::Number(*n as f64)),
+                Value::Number(n) => Some(PropertyValue::Number(*n)),
+                Value::String(s) => Some(PropertyValue::String(s.to_str()?.to_owned())),
+                Value::Vector(v) => Some(PropertyValue::Vec3(Vec3::new(v.x(), v.y(), v.z()))),
+                other => Some(PropertyValue::Ref(crate::bindings::as_instance(other))),
+            };
+            let _ = crate::bindings::host(lua).tree.borrow_mut().set_extra(id, &key, value);
+            Ok(())
+        })?,
+    )?;
     // The player's own controls (see `player_module`).
     layer.set(
         "set_controls",

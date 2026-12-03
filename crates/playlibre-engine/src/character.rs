@@ -935,6 +935,9 @@ pub fn drive(
         input.move_dir = Vec3::ZERO;
         input.jump = false;
     }
+    if kept_bool(tree, humanoid, "playlibre.no_jump", false) {
+        input.jump = false;
+    }
     {
         let walk = tree.get_number(humanoid, Property::WalkSpeed).unwrap_or(16.0) as f32;
         let jump = jump_speed(tree, humanoid);
@@ -943,7 +946,7 @@ pub fn drive(
             dir = dir.normalize_or_zero();
         }
         let mut v = physics.velocity(root);
-        if physics.is_in_water(root) {
+        if physics.is_in_water(root) && !kept_bool(tree, humanoid, "playlibre.no_swim", false) {
             // Swimming: a little slower, and where the camera looks, so
             // looking down while swimming forward dives. Swimmers left
             // alone drift up to the top and tread water there; Space swims
@@ -970,7 +973,9 @@ pub fn drive(
             physics.set_velocity(root, v);
             return;
         }
-        if climb(tree, physics, root, dir, input.jump, walk, &mut v) {
+        if !kept_bool(tree, humanoid, "playlibre.no_climb", false)
+            && climb(tree, physics, root, dir, input.jump, walk, &mut v)
+        {
             physics.set_velocity(root, v);
             return;
         }
