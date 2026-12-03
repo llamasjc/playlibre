@@ -2430,6 +2430,526 @@ add(signals, "UserInputService", {
 	DeviceRotationChanged = true,
 })
 
+-- Input actions ----------------------------------------------------------------
+
+local ia = {
+	actions = {},
+	by_key = {},
+	held = {},
+	order = 0,
+	delta = Vector2.zero,
+	wheel = 0,
+	buttons = {},
+	watched = {},
+	scripted = {},
+	queued = false,
+	settling = false,
+}
+local ZERO = {
+	Bool = false,
+	Direction1D = 0,
+	Direction2D = Vector2.zero,
+	Direction3D = Vector3.zero,
+	ViewportPosition = Vector2.zero,
+}
+local MOUSE_KEYS = {
+	MouseButton1 = "MouseLeftButton",
+	MouseButton2 = "MouseRightButton",
+	MouseButton3 = "MouseMiddleButton",
+}
+local POINTER_KEYS = { MousePosition = true, TouchPosition = true }
+local PAD = { "Button", "DPad", "Thumbstick" }
+
+local function key_name(k)
+	local n = k and k.Name
+	if n == nil or n == "None" or n == "Unknown" then
+		return nil
+	end
+	return n
+end
+
+local function kind_of(action)
+	local t = action.Type
+	return t and ZERO[t.Name] ~= nil and t.Name or "Bool"
+end
+
+local function context_of(action)
+	local p = action.Parent
+	while p do
+		if p.ClassName == "InputContext" then
+			return p
+		end
+		p = p.Parent
+	end
+	return nil
+end
+
+local function bindings_of(action)
+	local list = {}
+	for _, b in ipairs(action:GetChildren()) do
+		if b.ClassName == "InputBinding" then
+			table.insert(list, b)
+		end
+	end
+	return list
+end
+
+local function magnitude(v)
+	if type(v) == "number" then
+		return math.abs(v)
+	end
+	return v.Magnitude
+end
+
+local function pointer()
+	return game:GetService("UserInputService"):GetMouseLocation()
+end
+
+local function watch_button(button)
+	if not button or ia.watched[button] then
+		return
+	end
+	ia.watched[button] = true
+	button.MouseButton1Down:Connect(function()
+		ia.order += 1
+		ia.buttons[button] = ia.order
+		L.input_actions_update()
+	end)
+	button.MouseButton1Up:Connect(function()
+		ia.buttons[button] = nil
+		L.input_actions_update()
+	end)
+end
+
+local function modifiers_held(b, at, sunk)
+	for _, m in ipairs({ key_name(b.PrimaryModifier) or false, key_name(b.SecondaryModifier) or false }) do
+		if m then
+			local t = not sunk[m] and ia.held[m]
+			if not t or t > at then
+				return false
+			end
+		end
+	end
+	local ui = b.UIModifier
+	if ui then
+		watch_button(ui)
+		local t = ia.buttons[ui]
+		if not t or t > at then
+			return false
+		end
+	end
+	return true
+end
+
+local function binding_value(b, kind, sunk)
+	if b.Type and b.Type.Name == "Scriptable" then
+		local v = ia.scripted[b]
+		if v == nil or v == ZERO[kind] then
+			return nil
+		end
+		return v, 0
+	end
+	local function down(n)
+		return n and not sunk[n] and ia.held[n]
+	end
+	local key = key_name(b.KeyCode)
+	local at = down(key)
+	local button = b.UIButton
+	if button then
+		watch_button(button)
+		local t = ia.buttons[button]
+		if t and (not at or t < at) then
+			at = t
+		end
+	end
+	local v
+	if kind == "Bool" then
+		v = at and true or nil
+	elseif kind == "ViewportPosition" then
+		if POINTER_KEYS[key] then
+			v, at = pointer(), 0
+		elseif at then
+			v = pointer()
+		end
+	else
+		local scale = b.Scale or 1
+		if key == "MouseWheel" then
+			v, at = ia.wheel, 0
+		elseif key == "MouseDelta" then
+			v, at = ia.delta, 0
+		elseif POINTER_KEYS[key] then
+			v, at = pointer(), 0
+		elseif at then
+			v = 1
+		end
+		if v == nil then
+			local x, y, z = 0, 0, 0
+			local first
+			local function axis(n, sign)
+				local t = down(key_name(b[n]))
+				if t then
+					first = math.min(first or t, t)
+					return sign
+				end
+				return 0
+			end
+			x = axis("Right", 1) + axis("Left", -1)
+			y = axis("Up", 1) + axis("Down", -1)
+			if kind == "Direction3D" then
+				z = axis("Backward", 1) + axis("Forward", -1)
+			end
+			if not first then
+				return nil
+			end
+			at = first
+			local clamp = b.ClampMagnitudeToOne ~= false
+			if kind == "Direction1D" then
+				v = y
+			elseif kind == "Direction2D" then
+				v = Vector2.new(x, y)
+				if clamp and v.Magnitude > 1 then
+					v = v.Unit
+				end
+			else
+				v = Vector3.new(x, y, z)
+				if clamp and v.Magnitude > 1 then
+					v = v.Unit
+				end
+			end
+		end
+		if kind == "Direction1D" then
+			if typeof(v) == "Vector2" then
+				v = v.Y
+			end
+			v = v * scale
+		elseif kind == "Direction2D" then
+			if type(v) == "number" then
+				v = Vector2.new(0, v)
+			end
+			v = v * scale * (b.Vector2Scale or Vector2.one)
+		else
+			if type(v) == "number" then
+				v = Vector3.new(0, v, 0)
+			elseif typeof(v) == "Vector2" then
+				v = Vector3.new(v.X, v.Y, 0)
+			end
+			v = v * scale * (b.Vector3Scale or Vector3.one)
+		end
+		if v == ZERO[kind] then
+			return nil
+		end
+	end
+	if v == nil or not modifiers_held(b, at, sunk) then
+		return nil
+	end
+	return v, at
+end
+
+local function hardware(action, kind, sunk)
+	local best, size = nil, -1
+	for _, b in ipairs(bindings_of(action)) do
+		local v = binding_value(b, kind, sunk)
+		if v ~= nil then
+			if kind == "Bool" then
+				return true
+			end
+			local m = magnitude(v)
+			if m > size then
+				best, size = v, m
+			end
+		end
+	end
+	if best == nil then
+		return ZERO[kind]
+	end
+	return best
+end
+
+local function keys_of(action, into)
+	for _, b in ipairs(bindings_of(action)) do
+		for _, n in ipairs({ "KeyCode", "Up", "Down", "Left", "Right", "Forward", "Backward" }) do
+			local k = key_name(b[n])
+			if k then
+				into[k] = true
+			end
+		end
+	end
+end
+
+local function set_state(action, s, kind, value)
+	local before = s.ia_state
+	if before == nil then
+		before = ZERO[kind]
+	end
+	if value == before then
+		return
+	end
+	s.ia_state = value
+	if kind == "Bool" then
+		local sig = s.signals[value and "Pressed" or "Released"]
+		if sig then
+			sig:Fire()
+		end
+	end
+	local sig = s.signals.StateChanged
+	if sig then
+		sig:Fire(value)
+	end
+end
+
+local function is_on(action)
+	if not action.Enabled or not action:IsDescendantOf(game) then
+		return false
+	end
+	local ctx = context_of(action)
+	return ctx == nil or ctx.Enabled
+end
+
+local function update()
+	ia.queued = false
+	local list = {}
+	for action, s in pairs(ia.actions) do
+		local ctx = context_of(action)
+		table.insert(list, { action = action, s = s, ctx = ctx, priority = ctx and ctx.Priority or 0 })
+	end
+	table.sort(list, function(a, b)
+		return a.priority > b.priority
+	end)
+	local sunk, sinking, level = {}, {}, nil
+	for _, e in ipairs(list) do
+		if e.priority ~= level then
+			for k in pairs(sinking) do
+				sunk[k] = true
+			end
+			table.clear(sinking)
+			level = e.priority
+		end
+		local action, s = e.action, e.s
+		local kind = kind_of(action)
+		if s.ia_kind ~= kind then
+			s.ia_kind, s.ia_hw, s.ia_state = kind, nil, nil
+		end
+		if is_on(action) then
+			local hw = hardware(action, kind, sunk)
+			if e.ctx and e.ctx.Sink then
+				keys_of(action, sinking)
+			end
+			if hw ~= s.ia_hw then
+				s.ia_hw = hw
+				set_state(action, s, kind, hw)
+			end
+		else
+			s.ia_hw = ZERO[kind]
+			set_state(action, s, kind, ZERO[kind])
+		end
+	end
+	if not ia.settling and (ia.wheel ~= 0 or ia.delta ~= Vector2.zero) then
+		ia.settling = true
+		task.delay(0, function()
+			ia.settling = false
+			ia.wheel, ia.delta = 0, Vector2.zero
+			update()
+		end)
+	end
+end
+L.input_actions_update = update
+
+local function track(action, s)
+	if ia.actions[action] then
+		return
+	end
+	ia.actions[action] = s
+	ia.by_key[s.key_id] = action
+	local kind = kind_of(action)
+	s.ia_kind = kind
+	s.ia_hw = is_on(action) and hardware(action, kind, {}) or ZERO[kind]
+	s.ia_state = s.ia_hw
+	local ctx = context_of(action)
+	if ctx then
+		for _, d in ipairs(ctx:GetDescendants()) do
+			if d.ClassName == "InputAction" and not ia.actions[d] then
+				local key = L.key_of(d)
+				if key then
+					track(d, slot(key))
+				end
+			end
+		end
+	end
+end
+
+local function queue_update()
+	if next(ia.actions) and not ia.queued then
+		ia.queued = true
+		task.defer(update)
+	end
+end
+L.input_actions_changed = queue_update
+
+function L.forget_input_action(key_id)
+	local action = ia.by_key[key_id]
+	if action then
+		ia.by_key[key_id] = nil
+		ia.actions[action] = nil
+	end
+end
+
+function L.input_action_input(input, began, processed)
+	local n = MOUSE_KEYS[input.UserInputType.Name] or key_name(input.KeyCode)
+	if not n then
+		return
+	end
+	if began then
+		if processed then
+			return
+		end
+		ia.order += 1
+		ia.held[n] = ia.order
+	elseif ia.held[n] then
+		ia.held[n] = nil
+	else
+		return
+	end
+	if next(ia.actions) then
+		update()
+	end
+end
+
+function L.input_action_changed(input)
+	if not next(ia.actions) then
+		return
+	end
+	local kind = input.UserInputType.Name
+	if kind == "MouseWheel" then
+		ia.wheel = input.Position.Z
+	elseif kind == "MouseMovement" then
+		local d = input.Delta
+		ia.delta = Vector2.new(d.X, d.Y)
+	end
+	update()
+end
+
+local function check_state(kind, v)
+	local want = ({
+		Bool = "boolean",
+		Direction1D = "number",
+		Direction2D = "Vector2",
+		Direction3D = "Vector3",
+		ViewportPosition = "Vector2",
+	})[kind]
+	if typeof(v) ~= want then
+		error("Fire expects a " .. want .. " for a " .. kind .. " action", 0)
+	end
+end
+
+local function state_signal_link(self, _, s)
+	track(self, s)
+end
+add(signals, "InputAction", {
+	Pressed = state_signal_link,
+	Released = state_signal_link,
+	StateChanged = state_signal_link,
+})
+add(methods, "InputAction", {
+	GetState = function(self)
+		local s = CURRENT
+		track(self, s)
+		local kind = kind_of(self)
+		if s.ia_kind ~= kind or s.ia_state == nil then
+			return ZERO[kind]
+		end
+		return s.ia_state
+	end,
+	Fire = function(self, state)
+		local s = CURRENT
+		track(self, s)
+		local kind = kind_of(self)
+		check_state(kind, state)
+		if is_on(self) then
+			s.ia_kind = kind
+			set_state(self, s, kind, state)
+		end
+	end,
+})
+add(getters, "InputAction", {
+	PreferredBinding = function(self)
+		local first
+		for _, b in ipairs(bindings_of(self)) do
+			first = first or b
+			local k = key_name(b.KeyCode)
+			local pad = false
+			for _, p in ipairs(PAD) do
+				if k and string.sub(k, 1, #p) == p then
+					pad = true
+				end
+			end
+			if not pad then
+				return b
+			end
+		end
+		return first
+	end,
+})
+add(methods, "InputBinding", {
+	Fire = function(self, state)
+		if not (self.Type and self.Type.Name == "Scriptable") then
+			error("Fire can only be called on a Scriptable InputBinding", 0)
+		end
+		local action = self.Parent
+		if not action or action.ClassName ~= "InputAction" then
+			return
+		end
+		local kind = kind_of(action)
+		check_state(kind, state)
+		local key = L.key_of(action)
+		if not key then
+			return
+		end
+		track(action, slot(key))
+		ia.scripted[self] = state
+		update()
+	end,
+})
+
+local function label_binding(self)
+	local action = self.InputAction
+	return action and action.PreferredBinding
+end
+add(getters, "InputActionLabel", {
+	ResolvedText = function(self)
+		local b = label_binding(self)
+		if not b then
+			return ""
+		end
+		if b.DisplayName ~= "" then
+			return b.DisplayName
+		end
+		local parts = {}
+		for _, n in ipairs({ "PrimaryModifier", "SecondaryModifier", "KeyCode" }) do
+			local k = key_name(b[n])
+			if k then
+				table.insert(parts, k)
+			end
+		end
+		if #parts == 0 or not key_name(b.KeyCode) then
+			local dirs = {}
+			for _, n in ipairs({ "Up", "Left", "Down", "Right", "Forward", "Backward" }) do
+				local k = key_name(b[n])
+				if k then
+					table.insert(dirs, k)
+				end
+			end
+			if #dirs > 0 then
+				table.insert(parts, table.concat(dirs, "/"))
+			end
+		end
+		return table.concat(parts, " + ")
+	end,
+	ResolvedImageContent = function(self)
+		local b = label_binding(self)
+		return b and b.DisplayImage or ""
+	end,
+})
+
 -- Ordered data stores, kept in one value of an ordinary data store. As
 -- documented, they hold only whole numbers, and sort by value.
 local function ordered_store(name, scope)
@@ -6142,6 +6662,7 @@ function L.changed_signal(key_id, key)
 end
 
 function L.fire_changed(key_id, key)
+	L.input_actions_changed()
 	local s = store[key_id]
 	local sig = s and s.changed and s.changed[key]
 	if sig then
@@ -6247,6 +6768,7 @@ end
 
 function L.forget(keys)
 	for _, key_id in ipairs(keys) do
+		L.forget_input_action(key_id)
 		store[key_id] = nil
 	end
 end
