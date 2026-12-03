@@ -152,6 +152,80 @@ pub(crate) fn drawn_size(
     size
 }
 
+/// How a `SpecialMesh` (or an older `BlockMesh` or `CylinderMesh`) in a
+/// part draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MeshLook {
+    pub kind: &'static str,
+    pub scale: Vec3,
+    pub offset: Vec3,
+    pub file: String,
+    pub texture: String,
+}
+
+const MESH_KINDS: [&str; 12] = [
+    "Head",
+    "Torso",
+    "Wedge",
+    "Sphere",
+    "Cylinder",
+    "FileMesh",
+    "Brick",
+    "Prism",
+    "Pyramid",
+    "ParallelRamp",
+    "RightAngleRamp",
+    "CornerWedge",
+];
+
+pub(crate) fn mesh_look(tree: &InstanceTree, part: InstanceId) -> Option<MeshLook> {
+    use playlibre_script::names::{MESH_SCALE, MESH_TYPE, STAND_IN};
+    let children = tree.children(part).ok()?;
+    let child = children.iter().copied().find(|c| match tree.class(*c) {
+        Ok(ClassKind::SpecialMesh) => true,
+        Ok(ClassKind::Other) => {
+            matches!(tree.get_string(*c, Property::OtherClass).as_deref(), Some("BlockMesh" | "CylinderMesh"))
+        }
+        _ => false,
+    })?;
+    let extra = |name: &str| tree.get_extra(child, name).ok().flatten();
+    let class = match extra(STAND_IN) {
+        Some(PropertyValue::String(c)) => c,
+        _ => tree.get_string(child, Property::OtherClass).unwrap_or_default(),
+    };
+    let kind = match (class.as_str(), extra(MESH_TYPE)) {
+        ("BlockMesh", _) => "Brick",
+        ("CylinderMesh", _) => "CylinderMesh",
+        (_, Some(PropertyValue::String(k))) => MESH_KINDS.iter().copied().find(|n| *n == k).unwrap_or("Head"),
+        (_, Some(PropertyValue::Number(n))) => MESH_KINDS.get(n as usize).copied().unwrap_or("Head"),
+        _ => "Head",
+    };
+    let vec = |names: &[&str], default: Vec3| {
+        names
+            .iter()
+            .find_map(|n| match extra(n) {
+                Some(PropertyValue::Vec3(v)) => Some(to_bevy(v)),
+                _ => None,
+            })
+            .unwrap_or(default)
+    };
+    let text = |name: &str| match extra(name) {
+        Some(PropertyValue::String(s)) => s.trim().to_owned(),
+        _ => String::new(),
+    };
+    Some(MeshLook {
+        kind,
+        scale: vec(&[MESH_SCALE, "Scale"], Vec3::ONE),
+        offset: vec(&["Offset"], Vec3::ZERO),
+        file: text("MeshId"),
+        texture: text("TextureId"),
+    })
+}
+
+/// How a model file is named to be drawn at its own size rather than
+/// stretched over its part.
+pub(crate) const NATURAL: &str = "#natural";
+
 /// Reads a part's shape, defaulting to a block.
 pub fn part_shape(tree: &InstanceTree, id: InstanceId) -> PartShape {
     match tree.get_enum(id, Property::Shape) {
@@ -753,7 +827,52 @@ fn sync_parts(
             shape = PartShape::Block;
         }
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-        let transform = part_transform(pos, drawn, orientation, shape);
+        let mut transform = part_transform(pos, drawn, orientation, shape);
+        let (mut mesh_file, mut mesh_texture) = (mesh_file, mesh_texture);
+        if drawn == size
+            && let Some(look) = mesh_look(&tree, id)
+        {
+            let stretched = to_bevy(size).max(Vec3::splat(0.01)) * look.scale;
+            let mut scale = stretched;
+            match look.kind {
+                "FileMesh" if !look.file.is_empty() => {
+                    mesh_file = PartMeshFile(format!("{}{NATURAL}", look.file));
+                    shape = PartShape::Block;
+                    scale = look.scale;
+                }
+                "FileMesh" => {}
+                "Sphere" => {
+                    mesh_file = PartMeshFile::default();
+                    shape = PartShape::Ball;
+                }
+                "Cylinder" => {
+                    mesh_file = PartMeshFile::default();
+                    shape = PartShape::Cylinder;
+                }
+                "CylinderMesh" => {
+                    mesh_file = PartMeshFile::default();
+                    shape = PartShape::Cylinder;
+                    transform.rotation *= Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                    scale = Vec3::new(stretched.y, stretched.x, stretched.z);
+                }
+                "Wedge" => {
+                    mesh_file = PartMeshFile::default();
+                    shape = PartShape::Wedge;
+                }
+                "Head" | "CornerWedge" => {
+                    scale = part_transform(pos, size, orientation, shape).scale * look.scale;
+                }
+                _ => {
+                    mesh_file = PartMeshFile::default();
+                    shape = PartShape::Block;
+                }
+            }
+            transform.scale = scale;
+            transform.translation += transform.rotation * look.offset;
+            if !look.texture.is_empty() {
+                mesh_texture = PartMeshTexture(look.texture);
+            }
+        }
         let texture_repeat = (size.x.max(size.y).max(size.z) / 8.0).max(0.25);
         let reflectance = tree.get_number(id, Property::Reflectance).unwrap_or(0.0) as f32;
         let shadow = tree.get_bool(id, Property::CastShadow) != Some(false);

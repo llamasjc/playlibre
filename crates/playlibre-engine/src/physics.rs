@@ -78,8 +78,8 @@ fn cells_between(a: (i32, i32, i32), b: (i32, i32, i32)) -> i64 {
 }
 /// The size of the broadphase's coarse cells (for big boxes), in studs.
 const COARSE_CELL: f32 = 64.0;
-/// Moving boxes climb onto anything whose top is at most this far above their bottom.
-pub const STEP_HEIGHT: f32 = 0.6;
+/// Characters climb onto anything whose top is at most this far above their feet.
+pub const STEP_HEIGHT: f32 = 1.1;
 /// Terrain is made of one-stud steps, so moving things climb those.
 pub const TERRAIN_STEP: f32 = 1.05;
 /// How much bigger, sideways, a character is to the loose parts it shoves
@@ -160,6 +160,11 @@ enum Collider {
     Sphere {
         radius: f32,
     },
+    /// A cylinder along the part's X axis.
+    Cylinder {
+        rotation: Mat3,
+        half: GVec3,
+    },
     /// One convex piece of a part with a model (see
     /// [`crate::collision_shapes`]); `centre` is the part's middle.
     Convex {
@@ -235,6 +240,27 @@ impl Body {
                 }
                 Hull { points, normals, edges }
             }
+            Collider::Cylinder { rotation, half } => {
+                let radius = half.y.min(half.z);
+                let mut points = Vec::with_capacity(2 * CYLINDER_SIDES);
+                let mut normals = vec![rotation.x_axis];
+                let mut edges = vec![rotation.x_axis];
+                for k in 0..CYLINDER_SIDES {
+                    let a = k as f32 * std::f32::consts::TAU / CYLINDER_SIDES as f32;
+                    let (sin, cos) = a.sin_cos();
+                    let round = rotation * GVec3::new(0.0, cos * radius, sin * radius);
+                    for x in [-half.x, half.x] {
+                        points.push(c + rotation.x_axis * x + round);
+                    }
+                    if k < CYLINDER_SIDES / 2 {
+                        let mid = a + std::f32::consts::PI / CYLINDER_SIDES as f32;
+                        let (s, co) = mid.sin_cos();
+                        normals.push(rotation * GVec3::new(0.0, co, s));
+                        edges.push(rotation * GVec3::new(0.0, -s, co));
+                    }
+                }
+                Hull { points, normals, edges }
+            }
             Collider::Convex { shape, piece, centre, rotation, size } => {
                 match crate::collision_shapes::shape(shape) {
                     Some(found) => {
@@ -271,6 +297,9 @@ fn project(points: &[GVec3], axis: GVec3) -> (f32, f32) {
         (lo.min(d), hi.max(d))
     })
 }
+
+/// The sides of the prism a cylinder collides as (an even number).
+const CYLINDER_SIDES: usize = 16;
 
 /// How to push `mover` (always a box) out of `obstacle`: the direction,
 /// pointing away from the obstacle, and the depth. `None` if they are more
@@ -397,6 +426,9 @@ fn mesh_shape(tree: &InstanceTree, id: InstanceId) -> Option<u32> {
     if mesh.trim().is_empty() {
         return None;
     }
+    if tree.children(id).is_ok_and(|c| c.iter().any(|c| tree.class(*c) == Ok(ClassKind::SpecialMesh))) {
+        return None;
+    }
     crate::collision_shapes::for_mesh(mesh)
 }
 
@@ -416,7 +448,13 @@ fn collider_for(size: Vec3, shape: PartShape, orientation: Vec3) -> (Vec3, Colli
         let a = v.abs();
         a < 1e-4 || (a - 1.0).abs() < 1e-4
     });
-    // Cylinders collide as the box around them.
+    if shape == PartShape::Cylinder {
+        let radius = local_half.y.min(local_half.z);
+        let along = rotation.x_axis;
+        let reach = |a: f32| a.abs() * local_half.x + radius * (1.0 - a * a).max(0.0).sqrt();
+        let bounds = Vec3::new(reach(along.x), reach(along.y), reach(along.z));
+        return (bounds, Collider::Cylinder { rotation, half: local_half });
+    }
     if right_angles && !wedge {
         (bounds, Collider::Aabb)
     } else {
@@ -1687,6 +1725,29 @@ impl Physics {
     /// Moves the walking bodies (characters) on by `h` seconds. On smooth
     /// terrain (`ground`: the terrain and its cells) they walk up and down
     /// the slopes it is drawn with, not the one-stud steps of its cells.
+    /// Whether `body` (standing in for `bodies[i]`) would be inside
+    /// something solid above its feet.
+    fn blocked(
+        &self,
+        bodies: &[Body],
+        near: &[usize],
+        i: usize,
+        body: &Body,
+        terrain: Option<InstanceId>,
+    ) -> bool {
+        near.iter().any(|&j| {
+            let other = &bodies[j];
+            j != i
+                && Some(other.id) != terrain
+                && other.can_collide
+                && other.max().y > body.min().y + EPS
+                && overlaps(body, other, -EPS)
+                && !self.ignores(body.id, other.id)
+                && (other.collider == Collider::Aabb
+                    || penetration(body, other, 0.0).is_some_and(|(_, d)| d > EPS))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn integrate(
         &mut self,
@@ -1766,8 +1827,12 @@ impl Physics {
                     // Walk up small ledges (like the top of a ramp) instead of stopping.
                     let rise = other.max().y - bodies[i].min().y;
                     if ax != 1 && rise > 0.0 && rise <= other.climb {
-                        bodies[i].pos.y += rise + EPS;
-                        continue;
+                        let mut lifted = bodies[i];
+                        lifted.pos.y += rise + EPS;
+                        if !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t)) {
+                            bodies[i].pos = lifted.pos;
+                            continue;
+                        }
                     }
                     let half = axis(bodies[i].half, ax);
                     let mut pos = bodies[i].pos;
@@ -1809,6 +1874,21 @@ impl Physics {
                         pushed = true;
                         let mut pos = g(bodies[i].pos);
                         let mut vel = g(v);
+                        let rise = other.max().y - bodies[i].min().y;
+                        if n.y <= 0.7 && rise > 0.0 && rise <= other.climb {
+                            let mut lifted = bodies[i];
+                            lifted.pos.y += rise + EPS;
+                            if penetration(&lifted, &other, 0.0).is_none_or(|(_, d)| d <= EPS)
+                                && !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t))
+                            {
+                                bodies[i].pos = lifted.pos;
+                                vel.y = vel.y.max(0.0);
+                                v = l(vel);
+                                grounded = true;
+                                on_part = true;
+                                continue;
+                            }
+                        }
                         if n.y > 0.7 {
                             // Standing on a gentle slope: lift straight up so we don't slide.
                             pos.y += (depth / n.y).min(depth * 2.0);
@@ -2108,6 +2188,60 @@ mod tests {
         }
         assert!((tree.get_vec3(top, Property::Position).unwrap().y - 2.5).abs() < 0.05);
         assert!(tree.get_vec3(corner, Property::Position).unwrap().y < 0.0, "slipped past the curve");
+    }
+
+    fn walker(tree: &mut InstanceTree, pos: Vec3) -> InstanceId {
+        add_part(tree, names::character::ROOT_PART, pos, Vec3::new(2.0, 2.0, 1.0), false)
+    }
+
+    #[test]
+    fn characters_walk_up_one_stud_steps_but_not_walls() {
+        for (height, climbs) in [(1.0, true), (3.0, false)] {
+            let mut tree = InstanceTree::new();
+            add_part(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0), true);
+            add_part(
+                &mut tree,
+                "Step",
+                Vec3::new(12.0, height / 2.0, 0.0),
+                Vec3::new(16.0, height, 10.0),
+                true,
+            );
+            let me = walker(&mut tree, Vec3::new(0.0, 1.0, 0.0));
+            let mut physics = Physics::default();
+            for _ in 0..90 {
+                let v = physics.velocity(me);
+                physics.set_velocity(me, Vec3::new(10.0, v.y, 0.0));
+                physics.step(&mut tree, 1.0 / 60.0);
+            }
+            let p = tree.get_vec3(me, Property::Position).unwrap();
+            if climbs {
+                assert!(p.x > 4.5 && p.y > height + 0.9, "{p:?}");
+            } else {
+                assert!(p.x < 3.1 && p.y < 1.5, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn characters_meet_cylinders_as_round() {
+        let mut tree = InstanceTree::new();
+        add_part(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0), true);
+        // A pillar standing up: round, so a character beside its box corner isn't stopped.
+        let pillar = add_part(&mut tree, "Pillar", Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 8.0, 8.0), true);
+        tree.set(pillar, Property::Shape, PropertyValue::Enum(EnumValue::Shape(PartShape::Cylinder)))
+            .unwrap();
+        rotate(&mut tree, pillar, Vec3::new(0.0, 0.0, 90.0));
+        let me = walker(&mut tree, Vec3::new(-8.0, 1.0, 3.9));
+        let mut physics = Physics::default();
+        for _ in 0..90 {
+            let v = physics.velocity(me);
+            physics.set_velocity(me, Vec3::new(8.0, v.y, 0.0));
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        let p = tree.get_vec3(me, Property::Position).unwrap();
+        assert!(p.x > 0.0, "slid round the curve: {p:?}");
+        let d = (p.x * p.x + p.z * p.z).sqrt();
+        assert!(d > 4.0, "outside the pillar: {p:?}");
     }
 
     #[test]

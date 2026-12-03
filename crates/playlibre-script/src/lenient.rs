@@ -7,6 +7,42 @@ use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
 use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec3};
 
 use crate::names;
+use playlibre_instance::csg::V3;
+use playlibre_instance::solid;
+use playlibre_instance::{EnumValue, InstanceTree, PartShape};
+
+/// A part as one of the shapes a union is made from, placed relative to `base`.
+fn solid_operand(
+    tree: &InstanceTree,
+    id: InstanceId,
+    base: &playlibre_instance::csg::Frame,
+    at: playlibre_instance::csg::Frame,
+) -> solid::Operand {
+    let size = tree.get_vec3(id, Property::Size).unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+    let mesh = tree.get_string(id, Property::MeshId).unwrap_or_default();
+    let mesh = mesh.trim();
+    let shape = if mesh.starts_with(solid::PREFIX) {
+        solid::Shape::Made(mesh.to_owned())
+    } else if mesh.eq_ignore_ascii_case("cornerwedge.obj") {
+        solid::Shape::CornerWedge
+    } else if !mesh.is_empty() {
+        solid::Shape::Block
+    } else {
+        match tree.get_enum(id, Property::Shape) {
+            Some(EnumValue::Shape(PartShape::Ball)) => solid::Shape::Ball,
+            Some(EnumValue::Shape(PartShape::Cylinder)) => solid::Shape::Cylinder,
+            Some(EnumValue::Shape(PartShape::Wedge)) => solid::Shape::Wedge,
+            _ => solid::Shape::Block,
+        }
+    };
+    let negative = matches!(tree.get_extra(id, names::STAND_IN), Ok(Some(PropertyValue::String(c))) if c == "NegateOperation");
+    solid::Operand {
+        shape,
+        negative,
+        size: V3::new(f64::from(size.x), f64::from(size.y), f64::from(size.z)),
+        frame: solid::relative(base, &at),
+    }
+}
 
 const LAYER_KEY: &str = "playlibre.lenient";
 const GROUPS_KEY: &str = "playlibre.lenient.groups";
@@ -197,12 +233,74 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     // A SpecialMesh's type and scale, for the engine to draw its part by.
     layer.set(
         "set_mesh_look",
-        lua.create_function(|lua, (obj, kind, x, y, z): (Value, String, f32, f32, f32)| {
+        lua.create_function(
+            |lua, (obj, kind, scale, offset, mesh, texture): (Value, String, Value, Value, String, String)| {
+                if let Some(id) = crate::bindings::as_instance(&obj) {
+                    let host = crate::bindings::host(lua);
+                    let mut tree = host.tree.borrow_mut();
+                    let vec = |v: &Value| crate::bindings::as_vector3(v).unwrap_or_default();
+                    let text = |t: String| Some(PropertyValue::String(t));
+                    let _ = tree.set_extra(id, names::MESH_TYPE, text(kind));
+                    let _ = tree.set_extra(id, names::MESH_SCALE, Some(PropertyValue::Vec3(vec(&scale))));
+                    let _ = tree.set_extra(id, "Offset", Some(PropertyValue::Vec3(vec(&offset))));
+                    let _ = tree.set_extra(id, "MeshId", text(mesh));
+                    let _ = tree.set_extra(id, "TextureId", text(texture));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    layer.set(
+        "make_solid",
+        lua.create_function(|lua, (op, first, others): (String, Value, Vec<Value>)| {
+            let Some(first) = crate::bindings::as_instance(&first) else { return Ok(MultiValue::new()) };
+            let others: Vec<InstanceId> = others.iter().filter_map(crate::bindings::as_instance).collect();
+            let op = match op.as_str() {
+                "Subtract" => solid::Op::Subtract,
+                "Intersect" => solid::Op::Intersect,
+                _ => solid::Op::Union,
+            };
+            let host = crate::bindings::host(lua);
+            let made = {
+                let tree = host.tree.borrow();
+                let at = |id| {
+                    solid::frame_of(
+                        tree.get_vec3(id, Property::Position).unwrap_or_default(),
+                        tree.get_vec3(id, Property::Orientation).unwrap_or_default(),
+                    )
+                };
+                let base = at(first);
+                let operands: Vec<solid::Operand> = std::iter::once(first)
+                    .chain(others.iter().copied().filter(|o| *o != first))
+                    .filter(|id| tree.class(*id).is_ok_and(|c| c.is_physical()))
+                    .map(|id| solid_operand(&tree, id, &base, at(id)))
+                    .collect();
+                solid::make(op, operands).map(|m| (m, base))
+            };
+            let Some((made, base)) = made else { return Ok(MultiValue::new()) };
+            let p = base.point(made.centre);
+            Ok(MultiValue::from_iter([
+                Value::String(lua.create_string(&made.mesh_id)?),
+                Value::Number(p.x),
+                Value::Number(p.y),
+                Value::Number(p.z),
+                Value::Number(made.size.x),
+                Value::Number(made.size.y),
+                Value::Number(made.size.z),
+            ]))
+        })?,
+    )?;
+    layer.set(
+        "set_solid",
+        lua.create_function(|lua, (obj, mesh_id, negative): (Value, String, bool)| {
             if let Some(id) = crate::bindings::as_instance(&obj) {
                 let host = crate::bindings::host(lua);
                 let mut tree = host.tree.borrow_mut();
-                let _ = tree.set_extra(id, names::MESH_TYPE, Some(PropertyValue::String(kind)));
-                let _ = tree.set_extra(id, names::MESH_SCALE, Some(PropertyValue::Vec3(Vec3::new(x, y, z))));
+                let _ = tree.set(id, Property::MeshId, PropertyValue::String(mesh_id));
+                let _ =
+                    tree.set(id, Property::Shape, PropertyValue::Enum(EnumValue::Shape(PartShape::Block)));
+                let class = if negative { "NegateOperation" } else { "UnionOperation" };
+                let _ = tree.set_extra(id, names::STAND_IN, Some(PropertyValue::String(class.to_owned())));
             }
             Ok(())
         })?,

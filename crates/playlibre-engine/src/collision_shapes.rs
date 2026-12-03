@@ -93,6 +93,11 @@ pub fn shape(shape: u32) -> Option<Arc<Shape>> {
 
 fn build(name: &str) -> Option<Vec<Piece>> {
     let lower = name.to_ascii_lowercase();
+    if lower.starts_with(playlibre_instance::solid::PREFIX)
+        && let Some(pieces) = made(name)
+    {
+        return Some(pieces);
+    }
     if lower.ends_with(".obj") && !lower.starts_with(crate::pictures::HUB_ASSET) {
         let companion = format!("{}.collision.obj", &name[..name.len() - 4]);
         if let Some(bytes) = crate::pictures::bytes_for(&companion)
@@ -104,6 +109,19 @@ fn build(name: &str) -> Option<Vec<Piece>> {
     let model = crate::mesh_files::load(name)?;
     let points: Vec<GVec3> = model.positions.iter().map(|p| GVec3::from_array(*p)).collect();
     Some(from_lumps(&points))
+}
+
+/// The pieces of a shape a script made, fitted as its drawn shape is.
+fn made(name: &str) -> Option<Vec<Piece>> {
+    let drawn = playlibre_instance::solid::drawn(name)?;
+    let (lo, hi) = playlibre_instance::csg::bounds(&drawn)?;
+    let v = |p: playlibre_instance::csg::V3| GVec3::from_array(p.to_f32());
+    let (centre, scale) = (v((lo + hi) * 0.5), v(hi - lo).max(GVec3::splat(1e-4)).recip());
+    let pieces: Vec<Piece> = playlibre_instance::solid::pieces(name)?
+        .iter()
+        .filter_map(|p| piece(&p.iter().map(|q| (v(*q) - centre) * scale).collect::<Vec<_>>()))
+        .collect();
+    (!pieces.is_empty()).then_some(pieces)
 }
 
 /// Pieces from .obj text with one `o` group per piece, fitted together.

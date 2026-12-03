@@ -487,3 +487,28 @@ fn a_cloned_script_starts_where_it_is_put() {
     "#);
     assert_eq!(out.iter().filter(|l| l.starts_with("copy runs")).collect::<Vec<_>>(), ["copy runs in Box"]);
 }
+
+#[test]
+fn unions_made_while_playing_take_the_shape_of_their_parts() {
+    let printed = run(r#"
+        local a = Instance.new("Part")
+        a.Size = Vector3.new(4, 4, 4)
+        a.Position = Vector3.new(10, 2, 0)
+        a.Anchored = true
+        a.Parent = workspace
+        local b = Instance.new("Part")
+        b.Size = Vector3.new(2, 2, 2)
+        b.Position = Vector3.new(12.5, 2, 0)
+        local u = a:UnionAsync({ b })
+        u.Parent = workspace
+        print(string.format("%.2f %.2f %.2f %.2f", u.Size.X, u.Size.Y, u.Position.X, u.Position.Y))
+        local hole = Instance.new("Part")
+        hole.Size = Vector3.new(2, 8, 2)
+        hole.Position = Vector3.new(10, 2, 0)
+        local s = a:SubtractAsync({ hole })
+        print(string.format("%.2f %.2f", s.Size.X, s.Size.Y), s.Name)
+        local i = a:IntersectAsync({ b })
+        print(string.format("%.2f %.2f", i.Size.X, i.Position.X))
+    "#);
+    assert_eq!(printed, ["5.50 4.00 10.75 2.00", "4.00 4.00 Union", "0.50 11.75"]);
+}

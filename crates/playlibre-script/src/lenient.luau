@@ -1749,12 +1749,16 @@ add(props, "SpecialMesh", {
 -- The engine draws a head mesh's part as a character's head, sized by the
 -- mesh's Scale: it is told both whenever either changes.
 local function mesh_look(self, s)
-	local kind, scale = s.values.MeshType, s.values.Scale
+	local v = s.values
+	local kind, scale, offset = v.MeshType, v.Scale, v.Offset
 	local name = typeof(kind) == "EnumItem" and kind.Name or "Head"
 	if typeof(scale) ~= "Vector3" then
 		scale = Vector3.one
 	end
-	L.set_mesh_look(self, name, scale.X, scale.Y, scale.Z)
+	if typeof(offset) ~= "Vector3" then
+		offset = Vector3.zero
+	end
+	L.set_mesh_look(self, name, scale, offset, tostring(v.MeshId or ""), tostring(v.TextureId or ""))
 end
 add(setters, "SpecialMesh", {
 	MeshType = function(self, v, s)
@@ -1769,6 +1773,18 @@ add(setters, "SpecialMesh", {
 	end,
 	Scale = function(self, v, s)
 		s.values.Scale = v
+		mesh_look(self, s)
+	end,
+	Offset = function(self, v, s)
+		s.values.Offset = v
+		mesh_look(self, s)
+	end,
+	MeshId = function(self, v, s)
+		s.values.MeshId = v
+		mesh_look(self, s)
+	end,
+	TextureId = function(self, v, s)
+		s.values.TextureId = v
 		mesh_look(self, s)
 	end,
 })
@@ -3512,41 +3528,35 @@ add(methods, "Humanoid", {
 	ApplyDescriptionClientServer = function() end,
 })
 
--- Making shapes from others while playing: playlibre can't carve parts, so
--- a union is one part over all of them, and a subtraction keeps the part.
-local function bounds(parts)
-	local lo, hi
-	for _, p in ipairs(parts) do
-		local half = p.Size / 2
-		local c = p.Position
-		local a, b = c - half, c + half
-		lo = lo and Vector3.new(math.min(lo.X, a.X), math.min(lo.Y, a.Y), math.min(lo.Z, a.Z)) or a
-		hi = hi and Vector3.new(math.max(hi.X, b.X), math.max(hi.Y, b.Y), math.max(hi.Z, b.Z)) or b
+local function made(self, op, others)
+	local list = {}
+	for _, o in ipairs(type(others) == "table" and others or {}) do
+		if typeof(o) == "Instance" and o:IsA("BasePart") then
+			table.insert(list, o)
+		end
 	end
-	return lo, hi
+	local id, x, y, z, sx, sy, sz = L.make_solid(op, self, list)
+	if not id then
+		error("could not make the shape", 3)
+	end
+	local turn = self.CFrame - self.CFrame.Position
+	local u = self:Clone()
+	u:ClearAllChildren()
+	u.Name = op == "Intersect" and "Intersection" or "Union"
+	L.set_solid(u, id, false)
+	u.Size = Vector3.new(sx, sy, sz)
+	u.CFrame = CFrame.new(x, y, z) * turn
+	return u
 end
 add(methods, "BasePart", {
 	UnionAsync = function(self, others)
-		local all = { self }
-		for _, o in ipairs(others or {}) do
-			table.insert(all, o)
-		end
-		local lo, hi = bounds(all)
-		local u = self:Clone()
-		u.Name = "Union"
-		u.Size = hi - lo
-		u.CFrame = CFrame.new((lo + hi) / 2)
-		return u
+		return made(self, "Union", others)
 	end,
-	SubtractAsync = function(self)
-		local u = self:Clone()
-		u.Name = "Union"
-		return u
+	SubtractAsync = function(self, others)
+		return made(self, "Subtract", others)
 	end,
-	IntersectAsync = function(self)
-		local u = self:Clone()
-		u.Name = "Intersection"
-		return u
+	IntersectAsync = function(self, others)
+		return made(self, "Intersect", others)
 	end,
 })
 
