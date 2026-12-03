@@ -164,7 +164,7 @@ fn every_page_has_a_view() {
 
 #[test]
 fn the_server_sends_every_page_to_the_site() {
-    assert!(SITE_SETUP.contains("try_files {path} /index.html"));
+    assert!(SITE_SETUP.contains("try_files {path} {path}index.html /index.html"));
 }
 
 #[test]

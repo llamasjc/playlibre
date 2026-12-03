@@ -4464,12 +4464,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     let by = next
                         .and_then(|g| g.game_id)
                         .and_then(|id| {
-                            editor
-                                .platform
-                                .games()
-                                .iter()
-                                .find(|g| g.game_id == id)
-                                .map(|g| g.author.clone())
+                            editor.platform.games().iter().find(|g| g.game_id == id).map(|g| g.author.clone())
                         })
                         .filter(|a| !a.is_empty());
                     let title = title.or_else(|| {
