@@ -153,12 +153,13 @@ impl TextChat {
         lines.join("\n")
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &egui::Ui,
-        session: Option<&mut PlaySession>,
-        under: Option<f32>,
-    ) -> Option<String> {
+    pub fn button(&mut self, ui: &mut egui::Ui, size: f32) {
+        if theme::block_button(ui, theme::Kind::Plain, icon::CHAT_CIRCLE, "", size).clicked() {
+            self.toggle();
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, session: Option<&mut PlaySession>, width: f32) -> Option<String> {
         let session = session?;
         let level = self.level_in(session).filter(|l| *l != Chat::Off)?;
         let muted_by_hub = session.online() && self.muted_by_hub();
@@ -171,19 +172,7 @@ impl TextChat {
         let now = Instant::now();
         let mut report = None;
         let mut toggle = None;
-        let rect = ui.max_rect();
-        let at = match under {
-            Some(y) => rect.left_top() + egui::vec2(10.0, y),
-            None => rect.left_top() + egui::vec2(54.0, 10.0),
-        };
-        let width = (rect.width() - 20.0).clamp(200.0, 360.0);
-        egui::Area::new("text-chat".into()).fixed_pos(at).show(ui.ctx(), |ui| {
-            ui.set_max_width(width);
-            if under.is_none()
-                && theme::block_button(ui, theme::Kind::Plain, icon::CHAT_CIRCLE, "", 30.0).clicked()
-            {
-                self.toggle();
-            }
+        ui.scope(|ui| {
             let recent: Vec<(InstanceId, String, String)> = self
                 .lines
                 .iter()

@@ -698,10 +698,7 @@ pub fn editor_ui(
             if let Some(session) = engine.session.as_ref() {
                 hotbar_hit = gui::hotbar(ui, &tree_rc.borrow(), &session.hotbar());
             }
-            editor.voice.ui(ui, &tree_rc.borrow());
-            let chat_on = engine.session.as_ref().is_none_or(|s| s.runtime().core_gui_enabled("Chat"));
-            let under = editor.player_mode.then(|| under_top_bar(ui.max_rect(), editor.touch.seen));
-            if chat_on && let Some(name) = editor.text_chat.ui(ui, engine.session.as_mut(), under) {
+            if let Some(name) = chat_and_voice(ui, editor, engine.session.as_mut(), &tree_rc.borrow()) {
                 let evidence = editor.text_chat.evidence(&game_name(editor), &name);
                 editor.platform.report_player(&name, evidence);
             }
@@ -1573,6 +1570,39 @@ fn top_bar_size(view: egui::Rect, touch: bool) -> f32 {
 
 fn under_top_bar(view: egui::Rect, touch: bool) -> f32 {
     10.0 + top_bar_size(view, touch) + 8.0 + 6.0
+}
+
+fn chat_and_voice(
+    ui: &egui::Ui,
+    editor: &mut Editor,
+    session: Option<&mut PlaySession>,
+    tree: &InstanceTree,
+) -> Option<String> {
+    let chat_on = session.as_deref().is_none_or(|s| s.runtime().core_gui_enabled("Chat"));
+    let button = chat_on && !editor.player_mode && editor.text_chat.available(session.as_deref());
+    let voice = editor.voice.shown();
+    let view = ui.max_rect();
+    let (at, size) = if editor.player_mode {
+        (egui::vec2(10.0, under_top_bar(view, editor.touch.seen)), theme::hud_size(view) - 4.0)
+    } else {
+        (egui::vec2(54.0, 10.0), 30.0)
+    };
+    let width = (view.width() - 20.0).clamp(200.0, 360.0);
+    egui::Area::new("chat".into())
+        .fixed_pos(view.left_top() + at)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(width);
+            if button || voice {
+                ui.horizontal_wrapped(|ui| {
+                    if button {
+                        editor.text_chat.button(ui, size);
+                    }
+                    editor.voice.ui(ui, tree, size);
+                });
+            }
+            if chat_on { editor.text_chat.ui(ui, session, width) } else { None }
+        })
+        .inner
 }
 
 fn top_bar(
