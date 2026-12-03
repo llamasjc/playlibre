@@ -3257,14 +3257,17 @@ fn follow_camera(
             let orientation = tree.get_vec3(cam, Property::Orientation).unwrap_or_default();
             (to_bevy(pos), crate::physics::orientation_quat(orientation))
         });
-        if scripted && let Some((translation, rotation)) = shown {
-            transform.translation = translation;
-            transform.rotation = rotation;
-            continue;
-        }
         if let Some((translation, rotation)) = shown {
             transform.translation = translation;
             transform.rotation = rotation;
+            let (yaw, pitch, _) = rotation.to_euler(EulerRot::YXZ);
+            if yaw.is_finite() && pitch.is_finite() {
+                rig.yaw = yaw;
+                rig.pitch = pitch.clamp(-1.4, 1.4);
+            }
+            if scripted {
+                continue;
+            }
         }
         let mut follow = *transform;
         if let Some(f) = &followed {
