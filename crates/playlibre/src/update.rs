@@ -341,7 +341,7 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
-mod android {
+pub(crate) mod android {
     use jni::objects::{JObject, JString, JValue};
     use jni::{JNIEnv, JavaVM};
 
