@@ -3,12 +3,17 @@
 //! ```text
 //! bench run [--out results.json] [--repeat 3] [--only name,name]
 //! bench compare --old a.json[,b.json] --new c.json[,d.json] [--threshold 1.3]
+//! bench place <place file or folder> [--seconds 20]
 //! ```
 //!
 //! `run` times each workload `repeat` times and writes every time (in
 //! seconds) to JSON. `compare` takes the fastest time of each workload on
 //! each side (the least disturbed by a busy computer) and fails when the
-//! new code is slower than `threshold` times the old.
+//! new code is slower than `threshold` times the old. Some workloads also
+//! time their parts (`heavy_place.physics`), compared the same way.
+//!
+//! `place` plays a place and shows where each second's frame time went and
+//! the slowest frames.
 //!
 //! Times only mean something next to times from the same computer, so CI
 //! builds the old and new commit on one runner and runs them in turn.
@@ -18,80 +23,116 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use playlibre_engine::{CharacterInput, PlaySession};
+use bevy::math::UVec2;
+use playlibre_engine::FrameTimes;
+use playlibre_engine::view::StepTime;
+use playlibre_engine::{CharacterInput, LogLevel, PlaySession};
 use playlibre_instance::{
     ClassKind, Color3, EnumValue, InstanceTree, Material, Property, PropertyValue, Vec3, place,
 };
-use playlibre_tests::{DT, baseplate, corpus_games, play, start};
+use playlibre_tests::{DT, baseplate, corpus_games, play, start, view};
 
-/// A workload: its name, a line about it, and the function that runs it
-/// and returns the time of the part being measured.
+/// Times by part; the part named "" is the workload's own time.
+type Times = Vec<(&'static str, Duration)>;
+
+enum Run {
+    One(fn() -> Duration),
+    Parts(fn() -> Times),
+}
+
+impl Run {
+    fn times(&self) -> Times {
+        match self {
+            Run::One(f) => vec![("", f())],
+            Run::Parts(f) => f(),
+        }
+    }
+}
+
 struct Workload {
     name: &'static str,
     about: &'static str,
-    run: fn() -> Duration,
+    run: Run,
 }
 
 const WORKLOADS: &[Workload] = &[
     Workload {
         name: "script_property_loop",
         about: "Luau reading and writing part properties",
-        run: script_property_loop,
+        run: Run::One(script_property_loop),
     },
     Workload {
         name: "script_pure_luau",
         about: "Luau maths, tables and strings with no engine calls",
-        run: script_pure_luau,
+        run: Run::One(script_pure_luau),
     },
     Workload {
         name: "script_lookups",
         about: "finding children, descendants and classes",
-        run: script_lookups,
+        run: Run::One(script_lookups),
     },
     Workload {
         name: "script_methods",
         about: "attributes, IsA, events and other method calls",
-        run: script_methods,
+        run: Run::One(script_methods),
     },
-    Workload { name: "script_maths", about: "CFrame and Vector3 maths", run: script_maths },
-    Workload { name: "script_tasks", about: "task.spawn, task.defer and coroutines", run: script_tasks },
+    Workload { name: "script_maths", about: "CFrame and Vector3 maths", run: Run::One(script_maths) },
+    Workload {
+        name: "script_tasks",
+        about: "task.spawn, task.defer and coroutines",
+        run: Run::One(script_tasks),
+    },
     Workload {
         name: "script_frames",
         about: "200 Heartbeat handlers moving parts each frame",
-        run: script_frames,
+        run: Run::One(script_frames),
     },
-    Workload { name: "instance_churn", about: "scripts creating and destroying parts", run: instance_churn },
+    Workload {
+        name: "instance_churn",
+        about: "scripts creating and destroying parts",
+        run: Run::One(instance_churn),
+    },
     Workload {
         name: "physics_falling_parts",
         about: "1,000 loose parts falling onto a floor",
-        run: physics_falling_parts,
+        run: Run::One(physics_falling_parts),
     },
     Workload {
         name: "place_save_load",
         about: "saving and loading a 40,000 part place",
-        run: place_save_load,
+        run: Run::One(place_save_load),
     },
     Workload {
         name: "heavy_join",
         about: "joining a hosted 20,000 part game over the network",
-        run: heavy_join,
+        run: Run::One(heavy_join),
     },
     Workload {
         name: "rich_join",
         about: "joining a hosted 60,000 instance game with varied parts",
-        run: rich_join,
+        run: Run::One(rich_join),
     },
     Workload {
         name: "live_updates",
         about: "a host sending 3,000 moving parts to 4 players for 300 steps",
-        run: live_updates,
+        run: Run::One(live_updates),
     },
     Workload {
         name: "big_world_steps",
         about: "a host with a 60,000 instance world and 2 players, 20 parts moving, for 300 steps",
-        run: big_world_steps,
+        run: Run::One(big_world_steps),
     },
-    Workload { name: "corpus_play", about: "playing the whole golden corpus", run: corpus_play },
+    Workload { name: "corpus_play", about: "playing the whole golden corpus", run: Run::One(corpus_play) },
+    Workload {
+        name: "heavy_place",
+        about: "300 frames of a 30,000 instance place with 80 busy scripts, 400 loose parts and a character",
+        run: Run::Parts(heavy_place),
+    },
+    Workload {
+        name: "view_frame",
+        about: "60 frames of a 14,000 part factory drawn off screen",
+        run: Run::Parts(view_frame),
+    },
 ];
 
 fn script_session(source: &str) -> PlaySession {
@@ -298,10 +339,9 @@ fn instance_churn() -> Duration {
     )
 }
 
-fn physics_falling_parts() -> Duration {
-    let mut tree = baseplate();
+fn add_loose_parts(tree: &mut InstanceTree, count: usize) {
     let ws = tree.workspace();
-    for i in 0..1000 {
+    for i in 0..count {
         let part = tree.create(ClassKind::Part, format!("Loose{i}")).unwrap();
         let (x, z, y) =
             ((i % 20) as f32 * 3.0 - 30.0, ((i / 20) % 20) as f32 * 3.0 - 30.0, 5.0 + (i / 400) as f32 * 3.0);
@@ -309,6 +349,11 @@ fn physics_falling_parts() -> Duration {
         tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(2.0, 2.0, 2.0))).unwrap();
         tree.set_parent(part, Some(ws)).unwrap();
     }
+}
+
+fn physics_falling_parts() -> Duration {
+    let mut tree = baseplate();
+    add_loose_parts(&mut tree, 1000);
     let mut session = start(tree);
     session.step(DT, CharacterInput::default());
     let began = Instant::now();
@@ -499,6 +544,177 @@ fn corpus_play() -> Duration {
     began.elapsed()
 }
 
+const BUSY_SCRIPT: &str = r#"
+local RunService = game:GetService("RunService")
+local model = script.Parent
+local parts = {}
+for _, p in model:GetChildren() do
+    if p:IsA("BasePart") then table.insert(parts, p) end
+end
+local changes = 0
+model:GetAttributeChangedSignal("Owner"):Connect(function() changes += 1 end)
+parts[2].Changed:Connect(function() changes += 1 end)
+RunService.Heartbeat:Connect(function(dt)
+    for i = 1, 3 do
+        parts[i].CFrame = parts[i].CFrame * CFrame.Angles(0, dt, 0)
+    end
+end)
+local n = 0
+while true do
+    task.wait(0.1)
+    n += 1
+    model:SetAttribute("Owner", "player" .. n % 7)
+    parts[n % #parts + 1].Color = Color3.new((n % 10) / 10, 0.5, 0.5)
+    for _, d in model:GetDescendants() do
+        if d:IsA("Decal") then d.Transparency = (n % 4) / 4 end
+    end
+end
+"#;
+
+fn heavy_tree() -> InstanceTree {
+    let mut tree = rich_tree(2000);
+    let models = tree.descendants_of_class(tree.workspace(), ClassKind::Model);
+    for model in models.into_iter().step_by(25) {
+        let script = tree.create(ClassKind::Script, "Busy").unwrap();
+        tree.set(script, Property::Source, PropertyValue::String(BUSY_SCRIPT.into())).unwrap();
+        tree.set_parent(script, Some(model)).unwrap();
+    }
+    add_loose_parts(&mut tree, 400);
+    tree
+}
+
+fn walk(step: usize) -> CharacterInput {
+    let angle = step as f32 * DT * 0.5;
+    CharacterInput { move_dir: Vec3::new(angle.cos(), 0.0, angle.sin()), ..CharacterInput::default() }
+}
+
+fn p95(frames: &[Duration]) -> Duration {
+    let mut sorted = frames.to_vec();
+    sorted.sort();
+    sorted[sorted.len() * 95 / 100]
+}
+
+fn heavy_place() -> Times {
+    let tree = heavy_tree();
+    let began = Instant::now();
+    let mut session = start(tree);
+    let started = began.elapsed();
+    session.step(DT, walk(0));
+    session.take_frame_times();
+    let mut frames = Vec::with_capacity(300);
+    for step in 1..=300 {
+        let began = Instant::now();
+        session.step(DT, walk(step));
+        frames.push(began.elapsed());
+    }
+    let errors: Vec<_> =
+        session.take_log().into_iter().filter(|l| l.level == LogLevel::Error).map(|l| l.text).collect();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let parts = session.take_frame_times();
+    let secs = Duration::from_secs_f64;
+    vec![
+        ("", frames.iter().sum()),
+        ("p95", p95(&frames)),
+        ("start", started),
+        ("scripts", secs(parts.scripts)),
+        ("events", secs(parts.change_events)),
+        ("physics", secs(parts.physics)),
+        ("other", secs(parts.other)),
+    ]
+}
+
+fn view_frame() -> Times {
+    let (tree, riders) = view::factory();
+    let mut app = view::app(tree, riders, UVec2::new(320, 180), 6);
+    for _ in 0..30 {
+        app.update();
+    }
+    playlibre_engine::view::take_sync_seconds();
+    let (mut frames, mut step) = (Vec::with_capacity(60), 0.0);
+    for _ in 0..60 {
+        let began = Instant::now();
+        app.update();
+        frames.push(began.elapsed());
+        step += f64::from(app.world().resource::<StepTime>().0);
+    }
+    let sync = playlibre_engine::view::take_sync_seconds();
+    vec![
+        ("", frames.iter().sum()),
+        ("p95", p95(&frames)),
+        ("step", Duration::from_secs_f64(step)),
+        ("sync", Duration::from_secs_f64(sync)),
+    ]
+}
+
+fn place(args: &[String]) -> Result<(), String> {
+    let path = std::path::Path::new(args.first().ok_or("place needs a place file or folder")?);
+    let seconds: f32 =
+        flag(args, "--seconds").map_or(Ok(20.0), str::parse).map_err(|_| "--seconds needs a number")?;
+    let began = Instant::now();
+    let tree = if path.is_dir() {
+        playlibre_tests::load_folder(path)?
+    } else {
+        playlibre_rbx::open(path).map_err(|e| e.to_string())?.0
+    };
+    let loaded = began.elapsed();
+    let instances = tree.len();
+    let began = Instant::now();
+    let mut session = start(tree);
+    println!(
+        "{instances} instances, loaded in {:.0} ms, started in {:.0} ms",
+        loaded.as_secs_f64() * 1e3,
+        began.elapsed().as_secs_f64() * 1e3
+    );
+    let ms = |s: f64, n: u32| s * 1e3 / f64::from(n.max(1));
+    let per_second = (1.0 / DT).round() as usize;
+    let mut frames: Vec<(usize, Duration, FrameTimes)> = Vec::new();
+    let mut second = FrameTimes::default();
+    let (mut worst, mut errors) = (Duration::ZERO, 0usize);
+    println!("  sec   frame    max  scripts  events  physics   other");
+    for step in 0..(seconds / DT).ceil() as usize {
+        let began = Instant::now();
+        session.step(DT, walk(step));
+        let took = began.elapsed();
+        let t = session.take_frame_times();
+        errors += session.take_log().iter().filter(|l| l.level == LogLevel::Error).count();
+        second.add(&t);
+        worst = worst.max(took);
+        frames.push((step, took, t));
+        if (step + 1) % per_second == 0 {
+            let n = second.frames;
+            let total: Duration = frames[frames.len() - per_second..].iter().map(|f| f.1).sum();
+            println!(
+                "{:>5} {:>7.2} {:>6.1} {:>8.2} {:>7.2} {:>8.2} {:>7.2}",
+                (step + 1) / per_second,
+                total.as_secs_f64() * 1e3 / per_second as f64,
+                worst.as_secs_f64() * 1e3,
+                ms(second.scripts, n),
+                ms(second.change_events, n),
+                ms(second.physics, n),
+                ms(second.other, n),
+            );
+            second = FrameTimes::default();
+            worst = Duration::ZERO;
+        }
+    }
+    frames.sort_by_key(|f| std::cmp::Reverse(f.1));
+    println!("slowest frames:");
+    for (step, took, t) in frames.iter().take(10) {
+        println!(
+            "  frame {step:>5}: {:.1} ms (scripts {:.1}, events {:.1}, physics {:.1}, other {:.1})",
+            took.as_secs_f64() * 1e3,
+            t.scripts * 1e3,
+            t.change_events * 1e3,
+            t.physics * 1e3,
+            t.other * 1e3
+        );
+    }
+    if errors > 0 {
+        println!("{errors} script errors");
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -507,14 +723,29 @@ fn run(args: &[String]) -> Result<(), String> {
     let repeat: usize =
         flag(args, "--repeat").map_or(Ok(3), str::parse).map_err(|_| "--repeat needs a number")?;
     let only: Option<Vec<&str>> = flag(args, "--only").map(|o| o.split(',').collect());
-    let mut results: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut results: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for workload in WORKLOADS.iter().filter(|w| only.as_ref().is_none_or(|o| o.contains(&w.name))) {
         // One untimed round fills caches and compiles the JIT's code.
-        (workload.run)();
-        let times: Vec<f64> = (0..repeat).map(|_| (workload.run)().as_secs_f64()).collect();
-        let best = times.iter().copied().fold(f64::INFINITY, f64::min);
-        eprintln!("{:<24} best {:>9.2} ms  ({})", workload.name, best * 1000.0, workload.about);
-        results.insert(workload.name, times);
+        workload.run.times();
+        let mut keys = Vec::new();
+        for _ in 0..repeat {
+            for (part, took) in workload.run.times() {
+                let key = if part.is_empty() {
+                    workload.name.to_string()
+                } else {
+                    format!("{}.{part}", workload.name)
+                };
+                if !keys.contains(&key) {
+                    keys.push(key.clone());
+                }
+                results.entry(key).or_default().push(took.as_secs_f64());
+            }
+        }
+        for key in keys {
+            let best = results[&key].iter().copied().fold(f64::INFINITY, f64::min);
+            let about = if key == workload.name { workload.about } else { "" };
+            eprintln!("{key:<24} best {:>9.2} ms  {about}", best * 1000.0);
+        }
     }
     let json = serde_json::to_string_pretty(&results).unwrap();
     match flag(args, "--out") {
@@ -582,13 +813,14 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
         Some("compare") => compare(&args[1..]),
+        Some("place") => place(&args[1..]),
         Some("list") => {
             for w in WORKLOADS {
                 println!("{:<24} {}", w.name, w.about);
             }
             Ok(())
         }
-        _ => Err("usage: bench run [--out file] [--repeat n] [--only a,b] | bench compare --old a.json --new b.json [--threshold 1.3] | bench list".into()),
+        _ => Err("usage: bench run [--out file] [--repeat n] [--only a,b] | bench compare --old a.json --new b.json [--threshold 1.3] | bench place <file> [--seconds n] | bench list".into()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
