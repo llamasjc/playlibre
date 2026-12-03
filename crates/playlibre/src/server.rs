@@ -425,6 +425,10 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
             .map(|p| p.with_identity(Some(identity.clone()))),
         _ => None,
     };
+    let mut lookups = match &hub {
+        HubUse::At(address) => Some(crate::hub_lookups::Lookups::new(HubClient::new(address))),
+        HubUse::None => None,
+    };
     // Port 0 picks a free one: the tunnel needs the one it got.
     let port = session.host_address().map_or(port, |a| a.port());
     let tunnel = HostTunnel::start_on(&identity, Network::Internet, port, udp_port)?;
@@ -526,6 +530,9 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         }
         if let Some(passes) = passes.as_mut() {
             passes.tick(&mut session, None);
+        }
+        if let Some(lookups) = lookups.as_mut() {
+            lookups.tick(&mut session, None);
         }
         if let Some(said) = saved.as_mut().and_then(|s| s.tick(&session)) {
             say(said);

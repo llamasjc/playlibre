@@ -112,7 +112,12 @@ fn credits_buy_a_hat_once() {
     assert_eq!(wallet(&hub, &me).balance, 25);
 
     assert!(buy(&hub, &me, &hat.item_id, 5).unwrap_err().contains("price"));
+    let my_id = playlibre_hub::player_id_of(&me);
+    assert!(!hub.owns_item(&hat.item_id, &my_id).unwrap());
     let w = buy(&hub, &me, &hat.item_id, 10).unwrap();
+    assert!(hub.owns_item(&hat.item_id, &my_id).unwrap());
+    let found = hub.profile(&playlibre_hub::user_id_of(&my_id).to_string()).unwrap().unwrap();
+    assert_eq!(found.name, "shopper");
     assert_eq!(w.balance, 15);
     assert_eq!(w.owned, vec![hat.item_id.clone()]);
     assert_eq!((w.history[0].reason.as_str(), w.history[0].amount), ("buy", -10));

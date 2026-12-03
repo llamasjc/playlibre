@@ -539,6 +539,7 @@ struct Voice {
     looped: bool,
     /// Comes from somewhere, so plays louder in the ear on its side.
     placed: bool,
+    effects: Vec<crate::sound_effects::Effect>,
 }
 
 /// How far apart the ears are. Placed sounds are put in the direction they
@@ -594,6 +595,7 @@ pub struct SoundState {
     /// Where it comes from (in the renderer's space), for a sound in a part
     /// or attachment; `None` plays the same in both ears.
     pub position: Option<Vec3>,
+    pub effects: Vec<crate::sound_effects::Effect>,
 }
 
 /// The sounds that can be heard: those in the workspace or under players.
@@ -620,6 +622,7 @@ pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(Insta
                     speed: tree.get_number(id, Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0)
                         as f32,
                     position,
+                    effects: crate::sound_effects::effects_on(tree, id),
                 },
             ));
         }
@@ -693,7 +696,10 @@ fn play_sounds(
         // A different file or looping now, or moved into or out of a part:
         // start again from scratch.
         if let Some(voice) = playing.voices.get(&id)
-            && (voice.name != sound.name || voice.looped != sound.looped || voice.placed != placed)
+            && (voice.name != sound.name
+                || voice.looped != sound.looped
+                || voice.placed != placed
+                || voice.effects != sound.effects)
         {
             commands.entity(voice.entity).despawn();
             playing.voices.remove(&id);
@@ -726,14 +732,25 @@ fn play_sounds(
                 }
             }
             None if sound.playing => {
+                let key = if sound.effects.is_empty() {
+                    sound.name.clone()
+                } else {
+                    format!("{}\n{}\n{:?}", sound.name, sound.looped, sound.effects)
+                };
                 let handle = playing
                     .loaded
-                    .entry(sound.name.clone())
+                    .entry(key)
                     .or_insert_with(|| {
                         let bytes = bytes_for(&sound.name);
                         if bytes.is_none() && !sound.name.trim().is_empty() {
                             warn!("couldn't find the sound {:?}", sound.name);
                         }
+                        let bytes = bytes.map(|b| {
+                            if sound.effects.is_empty() {
+                                return b;
+                            }
+                            crate::sound_effects::apply(b.clone(), &sound.effects, sound.looped).unwrap_or(b)
+                        });
                         bytes.map(|b| sources.add(AudioSource { bytes: b.into() }))
                     })
                     .clone();
@@ -751,7 +768,10 @@ fn play_sounds(
                     player.insert(Transform::from_translation(around));
                 }
                 let entity = player.id();
-                playing.voices.insert(id, Voice { entity, name: sound.name, looped: sound.looped, placed });
+                playing.voices.insert(
+                    id,
+                    Voice { entity, name: sound.name, looped: sound.looped, placed, effects: sound.effects },
+                );
             }
             None => {}
         }

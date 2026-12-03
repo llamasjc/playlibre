@@ -33,6 +33,7 @@ mod gui;
 mod history;
 mod hub_assets;
 mod hub_home;
+mod hub_lookups;
 mod i18n;
 mod images;
 mod loading;

@@ -375,6 +375,18 @@ pub fn editor_ui(
         let game = editor.platform.playing_game_id(engine.session.is_some());
         let account = editor.platform.account.as_ref().map(|a| a.player_id.clone());
         editor.platform.shop.tick(engine.session.as_mut(), &hub, game.as_deref(), account.as_deref());
+        match engine.session.as_mut() {
+            Some(session) => {
+                let lookups = &mut editor.platform.lookups;
+                if lookups.as_ref().is_none_or(|l| l.url() != hub.url()) {
+                    *lookups = Some(crate::hub_lookups::Lookups::new(hub.clone()));
+                }
+                if let Some(l) = lookups.as_mut() {
+                    l.tick(session, account.as_deref());
+                }
+            }
+            None => editor.platform.lookups = None,
+        }
         let code = invite_code(editor);
         editor.platform.invites.tick(engine.session.as_mut(), code.as_deref(), account.is_some());
         let teleported =

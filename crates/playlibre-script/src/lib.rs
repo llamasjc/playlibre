@@ -573,6 +573,50 @@ impl ScriptRuntime {
         self.run_everywhere("MarketplaceService", &source)
     }
 
+    /// Lets scripts ask the Hub about people, models and what players own
+    /// (see [`take_lookups`](Self::take_lookups)).
+    pub fn set_lookups_on(&self, on: bool) {
+        bindings::host(&self.lua).world.borrow_mut().lookups.on = on;
+    }
+
+    /// Takes what scripts asked the Hub: `user:<user id>`, `name:<name>`,
+    /// `thumb:<user id>:<head|body>`, `asset:<id>` or `owns:<user id>:<item>`.
+    pub fn take_lookups(&self) -> Vec<String> {
+        std::mem::take(&mut bindings::host(&self.lua).world.borrow_mut().lookups.asked)
+    }
+
+    /// The Hub's answer to a lookup; `None` when there is nothing.
+    pub fn answer_lookup(&self, key: &str, answer: Option<serde_json::Value>) {
+        let host = bindings::host(&self.lua);
+        host.world.borrow_mut().lookups.answers.insert(key.to_owned(), answer);
+    }
+
+    /// Takes the `PromptPurchase` calls waiting: user id, item id.
+    pub fn take_item_prompts(&self) -> Vec<(i64, String)> {
+        std::mem::take(&mut bindings::host(&self.lua).world.borrow_mut().lookups.item_prompts)
+    }
+
+    /// A `PromptPurchase` prompt closed: fires `PromptPurchaseFinished`.
+    pub fn item_prompt_finished(&self, user_id: i64, item: &str, bought: bool) -> Vec<ScriptError> {
+        if bought {
+            let host = bindings::host(&self.lua);
+            let key = format!("owns:{user_id}:{item}");
+            host.world.borrow_mut().lookups.answers.insert(key, Some(serde_json::Value::Bool(true)));
+        }
+        let item = serde_json::Value::String(item.to_owned());
+        let source = format!(
+            "local userId, item, bought = {user_id}, {item}, {bought}
+             local market = game:GetService(\"MarketplaceService\")
+             for _, player in game:GetService(\"Players\"):GetPlayers() do
+                 if player.UserId == userId then
+                     market.PromptPurchaseFinished:Fire(player, tonumber(item) or item, bought)
+                     return
+                 end
+             end"
+        );
+        self.run_everywhere("MarketplaceService", &source)
+    }
+
     /// Whether the app can send game invites now: the player is signed in
     /// and their friends have a way to join. `SocialService:PromptGameInvite`
     /// goes to the app only while this is on.

@@ -346,6 +346,7 @@ impl HostPasses {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassOffer {
     pub product: bool,
+    pub item: Option<String>,
     pub game_id: String,
     pub pass_id: i64,
     pub name: String,
@@ -355,15 +356,17 @@ pub struct PassOffer {
 
 impl PassOffer {
     pub fn from_ask(ask: &Value) -> Option<Self> {
-        let product = match ask.get("kind")?.as_str()? {
-            "pass" => false,
-            "product" => true,
+        let (product, item) = match ask.get("kind")?.as_str()? {
+            "pass" => (false, None),
+            "product" => (true, None),
+            "item" => (false, Some(ask.get("id")?.as_str()?.chars().take(80).collect())),
             _ => return None,
         };
         Some(Self {
             product,
-            game_id: ask.get("game_id")?.as_str()?.chars().take(80).collect(),
-            pass_id: ask.get("id")?.as_i64()?,
+            game_id: ask.get("game_id").and_then(Value::as_str).unwrap_or("").chars().take(80).collect(),
+            pass_id: if item.is_some() { 0 } else { ask.get("id")?.as_i64()? },
+            item,
             name: ask.get("name").and_then(Value::as_str).unwrap_or("").chars().take(60).collect(),
             about: ask.get("about").and_then(Value::as_str).unwrap_or("").chars().take(300).collect(),
             price: ask.get("price").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -372,12 +375,25 @@ impl PassOffer {
 
     /// The answer to send the host.
     pub fn answer(&self, bought: bool) -> Value {
+        if let Some(item) = &self.item {
+            return json!({ "kind": "item", "id": item, "bought": bought });
+        }
         json!({ "kind": if self.product { "product" } else { "pass" }, "id": self.pass_id, "bought": bought })
     }
 
     fn bought_product(&self, receipt: i64) -> Value {
         json!({ "kind": "product", "id": self.pass_id, "bought": true, "receipt": receipt })
     }
+}
+
+fn finish(session: &mut PlaySession, offer: &PassOffer, bought: bool) {
+    if let Some(item) = &offer.item
+        && session.is_joined()
+        && let Some(me) = session.local_player().and_then(|p| session.user_id_of(p))
+    {
+        session.item_prompt_finished(me, item, bought);
+    }
+    session.answer_host(offer.answer(bought));
 }
 
 /// The player's side, in the app: shows the host's purchase prompts and
@@ -438,10 +454,8 @@ impl Shop {
                 let _ = error;
                 match result {
                     Ok(Some(receipt)) => session.answer_host(offer.bought_product(receipt)),
-                    Ok(None) => session.answer_host(offer.answer(true)),
-                    Err(e) if !offer.product && e.contains("already have") => {
-                        session.answer_host(offer.answer(true))
-                    }
+                    Ok(None) => finish(session, &offer, true),
+                    Err(e) if !offer.product && e.contains("already have") => finish(session, &offer, true),
                     Err(e) => self.offer = Some((offer, Some(e))),
                 }
             }
@@ -492,15 +506,20 @@ impl Shop {
         });
         if cancel {
             self.offer = None;
-            session.answer_host(offer.answer(false));
+            finish(session, &offer, false);
         } else if buy {
             let now = playlibre_hub::hub_now_ms();
             self.clock = now.max(self.clock + 1);
             let (time, hub, id, price) = (self.clock, hub.clone(), offer.pass_id, offer.price);
-            let product = offer.product;
+            let (product, item) = (offer.product, offer.item.clone());
             self.buying = Some(put(move || {
                 let me = crate::identity()?;
                 let player_id = me.player_id();
+                if let Some(item_id) = item {
+                    let signature = me.sign(&playlibre_hub::buy_message(&player_id, &item_id, price, time));
+                    let buy = playlibre_hub::Buy { player_id, item_id, price, time, signature };
+                    return hub.buy_item(&buy).map(|_| None);
+                }
                 if product {
                     let signature = me.sign(&playlibre_hub::buy_product_message(&player_id, id, price, time));
                     let buy = playlibre_hub::BuyProduct { player_id, product_id: id, price, time, signature };

@@ -1020,6 +1020,72 @@ fn badge_id(value: &Value) -> Option<String> {
     }
 }
 
+fn item_id(value: &Value) -> Option<String> {
+    badge_id(value).filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+fn user_of(player: &Value) -> Option<i64> {
+    match player {
+        Value::UserData(ud) => {
+            mlua::ObjectLike::get::<Option<f64>>(ud, "UserId").ok().flatten().map(|u| u as i64)
+        }
+        other => whole_id(other),
+    }
+}
+
+pub(crate) fn hub_state(lua: &Lua, key: String) -> mlua::Result<(&'static str, Value)> {
+    let host = host(lua);
+    let answer = {
+        let mut world = host.world.borrow_mut();
+        let l = &mut world.lookups;
+        if !l.on {
+            return Ok(("off", Value::Nil));
+        }
+        match l.answers.get(&key) {
+            Some(answer) => answer.clone(),
+            None => {
+                if !l.asked.contains(&key) {
+                    l.asked.push(key);
+                }
+                return Ok(("wait", Value::Nil));
+            }
+        }
+    };
+    Ok((
+        "done",
+        match answer {
+            Some(v) => crate::services::from_json(lua, &v)?,
+            None => Value::Nil,
+        },
+    ))
+}
+
+const ASK_HUB: &str = "playlibre.ask_hub";
+
+pub(crate) fn ask_hub(lua: &Lua) -> mlua::Result<Function> {
+    if let Ok(f) = lua.named_registry_value::<Function>(ASK_HUB) {
+        return Ok(f);
+    }
+    let state = lua.create_function(|lua, key: String| hub_state(lua, key))?;
+    let f: Function = lua
+        .load(
+            "local state = ...
+             return function(key)
+                 local s, value = state(key)
+                 local waited = 0
+                 while s == \"wait\" and waited < 15 do
+                     waited += task.wait(0.1)
+                     s, value = state(key)
+                 end
+                 return s == \"done\", value
+             end",
+        )
+        .set_name("=Hub")
+        .call(state)?;
+    lua.set_named_registry_value(ASK_HUB, f.clone())?;
+    Ok(f)
+}
+
 // A Luau integer is an i32 on 32-bit processors and an i64 elsewhere.
 #[allow(clippy::useless_conversion)]
 fn whole_id(value: &Value) -> Option<i64> {
@@ -1301,6 +1367,17 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
                             }
                             return Ok(());
                         }
+                    } else if prompt == PROMPT_PURCHASE && host(lua).world.borrow().lookups.on {
+                        let (Some(user), Some(item)) = (user_of(&player), item_id(&id)) else {
+                            return Err(mlua::Error::runtime("PromptPurchase needs a player and an item id"));
+                        };
+                        let host = host(lua);
+                        let mut world = host.world.borrow_mut();
+                        let prompts = &mut world.lookups.item_prompts;
+                        if !prompts.contains(&(user, item.clone())) {
+                            prompts.push((user, item));
+                        }
+                        return Ok(());
                     } else {
                         warn(lua, format!("{MARKETPLACE_SERVICE}.{prompt} {NOT_AVAILABLE}"));
                     }
@@ -1349,10 +1426,31 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
                 .call((known, has))?;
             t.set(USER_OWNS_GAME_PASS_ASYNC, owns_pass.clone())?;
             t.set("UserOwnsGamePass", owns_pass)?;
-            for owns in
-                [PLAYER_OWNS_ASSET, "PlayerOwnsAssetAsync", "PlayerOwnsBundle", "PlayerOwnsBundleAsync"]
-            {
-                method(lua, &t, owns, |_, _: MultiValue| Ok(false))?;
+            let key = lua.create_function(|_, (player, item): (Value, Value)| {
+                Ok(match (user_of(&player), item_id(&item)) {
+                    (Some(user), Some(item)) => Some(format!("owns:{user}:{item}")),
+                    _ => None,
+                })
+            })?;
+            let owns: Function = lua
+                .load(
+                    "local key, ask = ...
+                     return function(_, player, item)
+                         local k = key(player, item)
+                         if not k then
+                             return false
+                         end
+                         local _, owned = ask(k)
+                         return owned == true
+                     end",
+                )
+                .set_name("=MarketplaceService")
+                .call((key, ask_hub(lua)?))?;
+            for name in [PLAYER_OWNS_ASSET, "PlayerOwnsAssetAsync"] {
+                t.set(name, owns.clone())?;
+            }
+            for name in ["PlayerOwnsBundle", "PlayerOwnsBundleAsync"] {
+                method(lua, &t, name, |_, _: MultiValue| Ok(false))?;
             }
             for info in [GET_PRODUCT_INFO, "GetProductInfoAsync"] {
                 method(lua, &t, info, |lua, (id, kind): (Option<f64>, Value)| {

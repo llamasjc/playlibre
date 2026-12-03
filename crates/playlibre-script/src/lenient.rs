@@ -202,6 +202,38 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(t)
         })?,
     )?;
+    layer.set("ask_hub", crate::compat::ask_hub(lua)?)?;
+    layer.set(
+        "set_sound_group",
+        lua.create_function(|lua, (sound, group): (Value, Value)| {
+            let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };
+            let group = crate::bindings::as_instance(&group);
+            let value = group.map(|g| PropertyValue::Ref(Some(g)));
+            let _ = crate::bindings::host(lua).tree.borrow_mut().set_extra(id, "SoundGroup", value);
+            Ok(())
+        })?,
+    )?;
+    layer.set(
+        "insert_model",
+        lua.create_function(|lua, text: String| {
+            let host = crate::bindings::host(lua);
+            let id = {
+                let mut tree = host.tree.borrow_mut();
+                if tree.held() >= playlibre_instance::MOST_INSTANCES {
+                    return Err(mlua::Error::runtime("this game has too many instances"));
+                }
+                let model = tree
+                    .create(ClassKind::Model, "Model")
+                    .map_err(|e| mlua::Error::runtime(e.to_string()))?;
+                if let Err(e) = playlibre_instance::place::insert_model(&mut tree, &text, model) {
+                    let _ = tree.destroy(model);
+                    return Err(mlua::Error::runtime(e.to_string()));
+                }
+                model
+            };
+            crate::bindings::push_instance(lua, id)
+        })?,
+    )?;
     // The phone's vibration motor, for HapticService.
     layer.set(
         "can_vibrate",
