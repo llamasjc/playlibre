@@ -210,6 +210,18 @@ pub fn parse(bytes: &[u8]) -> Option<Model> {
 }
 
 impl Model {
+    /// The model at the size it has in its file, round its middle.
+    pub fn natural(mut self) -> Model {
+        let size = self.size.max(Vec3::splat(1e-4));
+        for p in &mut self.positions {
+            *p = (Vec3::from(*p) * size).to_array();
+        }
+        for n in &mut self.normals {
+            *n = (Vec3::from(*n) / size).normalize_or(Vec3::Y).to_array();
+        }
+        self
+    }
+
     /// The model as a mesh for the graphics chip. Its triangles come as
     /// three corners each, so most corners appear several times; each is
     /// kept once and the triangles point at it, which the chip then works
@@ -280,6 +292,12 @@ fn weld(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]]) -> Welde
 /// file is either.
 pub fn load(name: &str) -> Option<Model> {
     let name = name.trim();
+    if name.starts_with(playlibre_instance::solid::PREFIX) {
+        return made(name);
+    }
+    if let Some(file) = name.strip_suffix(crate::view::NATURAL) {
+        return load(file).map(Model::natural);
+    }
     let lower = name.to_ascii_lowercase();
     let bytes = if crate::pictures::asset_id(name).is_some() {
         crate::pictures::bytes_for_kind(name, &["mesh", "obj"])?
@@ -289,6 +307,22 @@ pub fn load(name: &str) -> Option<Model> {
         return None;
     };
     parse(&bytes)
+}
+
+/// A shape a script made from parts (see [`playlibre_instance::solid`]).
+fn made(name: &str) -> Option<Model> {
+    let polys = playlibre_instance::solid::drawn(name)?;
+    let v = |p: playlibre_instance::csg::V3| Vec3::from(p.to_f32());
+    let mut corners: Vec<Corner> = Vec::new();
+    for p in &polys {
+        let first = &p.vertices[0];
+        for pair in p.vertices[1..].windows(2) {
+            for c in [first, &pair[0], &pair[1]] {
+                corners.push((v(c.pos), None, Some(v(c.normal))));
+            }
+        }
+    }
+    fit(corners)
 }
 
 /// How finely [`Model::simplified`] keeps a model's shape: corners closer

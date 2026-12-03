@@ -1,5 +1,6 @@
 //! Solid shapes joined and cut by planes (a BSP tree, as in csg.js), for
-//! rebuilding a union from the parts it was made of.
+//! rebuilding a union from the parts it was made of, or making one while
+//! a game plays (see [`crate::solid`]).
 
 use std::ops::{Add, Mul, Neg, Sub};
 
@@ -344,6 +345,16 @@ impl Tree {
         }
     }
 
+    fn clip_to(&mut self, other: &Tree) {
+        for node in &mut self.nodes {
+            node.polygons = other.clip_polygons(std::mem::take(&mut node.polygons));
+        }
+    }
+
+    fn all_polygons(&self) -> Vec<Polygon> {
+        self.nodes.iter().flat_map(|n| n.polygons.iter().cloned()).collect()
+    }
+
     /// The parts of `polygons` outside this tree's solid.
     fn clip_polygons(&self, polygons: Vec<Polygon>) -> Vec<Polygon> {
         let mut out = Vec::new();
@@ -418,6 +429,71 @@ pub fn subtract_all(a: Vec<Polygon>, cuts: &[Vec<Polygon>]) -> Vec<Polygon> {
         out.extend(inner);
     }
     out
+}
+
+/// What's inside both `a` and `b`.
+pub fn intersect(a: Vec<Polygon>, b: Vec<Polygon>) -> Vec<Polygon> {
+    let (Some(ab), Some(bb)) = (bounds(&a), bounds(&b)) else { return Vec::new() };
+    if !touch(ab, bb) {
+        return Vec::new();
+    }
+    let (mut a, mut b) = (Tree::new(a), Tree::new(b));
+    a.invert();
+    b.clip_to(&a);
+    b.invert();
+    a.clip_to(&b);
+    b.clip_to(&a);
+    a.build(b.all_polygons());
+    a.invert();
+    a.all_polygons()
+}
+
+/// The planes a convex solid's faces lie on, as (outward normal, distance).
+pub fn planes(polys: &[Polygon]) -> Vec<(V3, f64)> {
+    let mut out: Vec<(V3, f64)> = Vec::new();
+    for p in polys {
+        let (n, w) = (p.plane.normal, p.plane.w);
+        if !out.iter().any(|(m, v)| (*m - n).length() < 1e-9 && (v - w).abs() < 1e-9) {
+            out.push((n, w));
+        }
+    }
+    out
+}
+
+/// A convex solid cut in two by a plane: the part in front of it and the
+/// part behind, each closed again with a face along the cut.
+pub fn cut(polys: &[Polygon], normal: V3, w: f64) -> (Vec<Polygon>, Vec<Polygon>) {
+    let plane = Plane { normal, w };
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    let (mut cf, mut cb) = (Vec::new(), Vec::new());
+    for p in polys {
+        split(&plane, p.clone(), &mut cf, &mut cb, &mut front, &mut back);
+    }
+    front.append(&mut cb);
+    back.append(&mut cf);
+    if front.is_empty() || back.is_empty() {
+        return (front, back);
+    }
+    let on: Vec<V3> = front
+        .iter()
+        .chain(&back)
+        .flat_map(|p| p.vertices.iter().map(|v| v.pos))
+        .filter(|p| (normal.dot(*p) - w).abs() < EPSILON * 10.0)
+        .collect();
+    if on.len() >= 3 {
+        let mid = on.iter().fold(V3::default(), |s, p| s + *p) * (1.0 / on.len() as f64);
+        let side = if normal.x.abs() < 0.9 { V3::new(1.0, 0.0, 0.0) } else { V3::new(0.0, 1.0, 0.0) };
+        let u = normal.cross(side).normalize();
+        let v = normal.cross(u);
+        let mut ring: Vec<(f64, V3)> =
+            on.iter().map(|p| ((*p - mid).dot(v).atan2((*p - mid).dot(u)), *p)).collect();
+        ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ring.dedup_by(|a, b| (a.1 - b.1).length() < 1e-7);
+        let corners: Vec<V3> = ring.into_iter().map(|(_, p)| p).collect();
+        back.extend(face(&corners, normal, None));
+        front.extend(face(&corners, -normal, None));
+    }
+    (front, back)
 }
 
 fn touch(a: (V3, V3), b: (V3, V3)) -> bool {
@@ -522,7 +598,12 @@ pub fn corner_wedge(size: V3, frame: &Frame) -> Vec<Polygon> {
 
 /// Round along X, as wide as the smaller of its other two sides.
 pub fn cylinder(size: V3, frame: &Frame) -> Vec<Polygon> {
-    const SIDES: usize = 32;
+    cylinder_with(size, frame, 32)
+}
+
+/// [`cylinder`] with `SIDES` sides.
+#[allow(non_snake_case)]
+pub fn cylinder_with(size: V3, frame: &Frame, SIDES: usize) -> Vec<Polygon> {
     let r = size.y.min(size.z) * 0.5;
     let hx = size.x * 0.5;
     let ring: Vec<V3> = (0..SIDES)
@@ -551,8 +632,12 @@ pub fn cylinder(size: V3, frame: &Frame) -> Vec<Polygon> {
 
 /// As wide as its smallest side.
 pub fn ball(size: V3, frame: &Frame) -> Vec<Polygon> {
-    const AROUND: usize = 24;
-    const UP: usize = 12;
+    ball_with(size, frame, 24, 12)
+}
+
+/// [`ball`] with `AROUND` faces round and `UP` from pole to pole.
+#[allow(non_snake_case)]
+pub fn ball_with(size: V3, frame: &Frame, AROUND: usize, UP: usize) -> Vec<Polygon> {
     let r = size.x.min(size.y).min(size.z) * 0.5;
     let dir = |i: usize, j: usize| {
         let a = i as f64 / AROUND as f64 * std::f64::consts::TAU;

@@ -20,7 +20,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{Instance, WeakDom};
 
 mod collision;
-mod csg;
+use playlibre_instance::csg;
 pub mod meshes;
 mod migrations;
 pub mod terrain;
