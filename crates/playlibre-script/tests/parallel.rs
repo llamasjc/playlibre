@@ -273,3 +273,25 @@ fn the_camera_view_and_server_clock_read_in_parallel() {
     play(&rt, 2);
     assert_eq!(printed(&rt), ["800 600 true true"]);
 }
+
+#[test]
+fn the_camera_and_terrain_found_in_parallel() {
+    let mut tree = InstanceTree::new();
+    add_actor(
+        &mut tree,
+        "Finder",
+        r#"
+        local _ = workspace.CurrentCamera, workspace.Terrain
+        local conn
+        conn = game:GetService("RunService").Heartbeat:ConnectParallel(function()
+            local cam, terrain = workspace.CurrentCamera, workspace.Terrain
+            task.synchronize()
+            print(cam:IsA("Camera"), terrain:IsA("Terrain"))
+            conn:Disconnect()
+        end)
+        "#,
+    );
+    let rt = start(tree);
+    play(&rt, 2);
+    assert_eq!(printed(&rt), ["true true"]);
+}

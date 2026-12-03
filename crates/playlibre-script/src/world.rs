@@ -265,11 +265,16 @@ fn request(lua: &Lua, id: InstanceId, request: VelocityRequest) {
 /// The workspace's camera, made if there isn't one yet.
 fn current_camera(lua: &Lua) -> mlua::Result<InstanceId> {
     let host = host(lua);
+    {
+        let tree = host.tree.borrow();
+        if let Some(cam) =
+            tree.find_first_child_of_class(tree.workspace(), ClassKind::Camera).map_err(tree_err)?
+        {
+            return Ok(cam);
+        }
+    }
     let mut tree = host.tree.borrow_mut();
     let ws = tree.workspace();
-    if let Some(cam) = tree.find_first_child_of_class(ws, ClassKind::Camera).map_err(tree_err)? {
-        return Ok(cam);
-    }
     let cam = tree.create(ClassKind::Camera, extras::CAMERA_NAME).map_err(tree_err)?;
     tree.set_parent(cam, Some(ws)).map_err(tree_err)?;
     Ok(cam)
@@ -284,7 +289,11 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
             Value::UserData(push_instance(lua, current_camera(lua)?)?)
         }
         extras::TERRAIN if class == ClassKind::Workspace => {
-            let terrain = host(lua).tree.borrow_mut().terrain_or_make().map_err(tree_err)?;
+            let found = host(lua).tree.borrow().terrain();
+            let terrain = match found {
+                Some(t) => t,
+                None => host(lua).tree.borrow_mut().terrain_or_make().map_err(tree_err)?,
+            };
             Value::UserData(push_instance(lua, terrain)?)
         }
         extras::ASSEMBLY_LINEAR_VELOCITY if class.is_physical() => {
