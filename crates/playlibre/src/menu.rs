@@ -368,7 +368,7 @@ impl Menu {
         // You always play as your account's name: it can't be changed
         // here (a new name is claimed on the Avatar tab).
         platform.look_up_account();
-        self.name = platform.account.as_ref().map_or_else(|| "Player".to_owned(), |a| a.name.clone());
+        self.name = platform.player_name();
         let screen = ctx.content_rect();
         let mut ui = egui::Ui::new(
             ctx.clone(),
@@ -548,7 +548,7 @@ impl Menu {
         }
         ui.add_space(if phone { 4.0 } else { 10.0 });
         ui.spacing_mut().item_spacing.x = 2.0;
-        let chip = player_chip_width(ui, &self.name, phone);
+        let chip = player_chip_width(ui, &self.name, phone) + if platform.offline { 22.0 } else { 0.0 };
         let credits = platform.balance();
         let update = crate::update::ready();
         let gap = if phone { 4.0 } else { 8.0 };
@@ -654,6 +654,10 @@ impl Menu {
                         languages(ui);
                     });
                 });
+            }
+            if platform.offline {
+                ui.label(egui::RichText::new(theme::icon::WIFI_SLASH).size(18.0).color(theme::RED))
+                    .on_hover_text(t("Offline"));
             }
             if player_chip(ui, &self.name, platform.account.is_some(), phone).clicked() {
                 self.go(Tab::Profile);

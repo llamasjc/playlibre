@@ -1167,6 +1167,10 @@ impl PlaySession {
     }
 
     /// What data stores hold now, as JSON.
+    pub fn data_changed(&self) -> bool {
+        self.runtime.data_changed()
+    }
+
     pub fn save_data(&self) -> String {
         self.runtime.save_data()
     }

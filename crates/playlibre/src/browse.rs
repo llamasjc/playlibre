@@ -146,6 +146,8 @@ pub struct Platform {
     account_saved: Slot<String>,
     account_busy: bool,
     pub account: Option<Profile>,
+    pub offline: bool,
+    offline_name: Option<Option<String>>,
     pub account_status: Option<Result<String, String>>,
     /// Accounts saved on this computer to switch between (read again when None).
     saved_accounts: Option<Vec<crate::accounts::Saved>>,
@@ -275,6 +277,8 @@ impl Default for Platform {
             account_saved: Arc::default(),
             account_busy: false,
             account: None,
+            offline: false,
+            offline_name: None,
             account_status: None,
             password: String::new(),
             password_again: String::new(),
@@ -350,7 +354,15 @@ impl Default for Platform {
 impl Platform {
     /// Who you play as: your account's name, or "Player" before you claim one.
     pub fn player_name(&self) -> String {
-        self.account.as_ref().map_or_else(|| "Player".to_owned(), |a| a.name.clone())
+        self.known_name().unwrap_or_else(|| "Player".to_owned())
+    }
+
+    /// The account's name, or offline the name it last had on this computer.
+    pub fn known_name(&self) -> Option<String> {
+        if let Some(a) = &self.account {
+            return Some(a.name.clone());
+        }
+        self.offline.then(|| self.offline_name.clone().flatten()).flatten()
     }
 
     /// Starts with the Hub ([`playlibre_hub::hub_address`]).
@@ -447,6 +459,9 @@ impl Platform {
         let taken = self.account_found.lock().unwrap().take();
         if let Some(result) = taken {
             self.account_busy = false;
+            if result.is_ok() {
+                self.offline = false;
+            }
             match result {
                 Ok(Some(mut profile)) => {
                     self.guest = false;
@@ -487,7 +502,19 @@ impl Platform {
                     }
                 }
                 Err(e) if e == playlibre_hub::SIGNED_OUT => self.signed_out(),
-                Err(e) => self.account_status = Some(Err(e)),
+                Err(e) => {
+                    if !self.offline {
+                        self.offline = true;
+                        let me = crate::identity().ok().map(|me| me.player_id());
+                        self.offline_name = Some(
+                            crate::accounts::saved()
+                                .into_iter()
+                                .find(|a| Some(&a.player_id) == me.as_ref())
+                                .map(|a| a.name),
+                        );
+                    }
+                    self.account_status = Some(Err(e));
+                }
             }
         }
         if let Some(result) = self.account_saved.lock().unwrap().take() {

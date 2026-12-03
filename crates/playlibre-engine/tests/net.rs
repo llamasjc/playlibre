@@ -1108,6 +1108,23 @@ fn a_host_that_cannot_agree_keys_is_a_different_version() {
 }
 
 #[test]
+fn a_host_that_hangs_up_unheard_is_not_a_different_version() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gone = std::thread::spawn(move || drop(listener.accept().unwrap()));
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    gone.join().unwrap();
+    for _ in 0..200 {
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(guest.disconnected());
+    assert!(!guest.wrong_version());
+}
+
+#[test]
 fn a_game_that_works_is_not_a_different_version() {
     let tree = Rc::new(RefCell::new(game()));
     let mut host = PlaySession::host(tree, 0, None, true).unwrap();

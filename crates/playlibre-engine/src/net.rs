@@ -4212,7 +4212,7 @@ impl PlaySession {
         for mark in marks {
             self.info(mark);
         }
-        if joined.conn.closed && !joined.conn.ready() {
+        if joined.conn.closed && !joined.conn.ready() && joined.conn.bytes_read > 0 {
             joined.wrong_version = true;
         }
         if !joined.conn.closed && joined.conn.gone_quiet(joined.silence, Instant::now()) {

@@ -352,6 +352,7 @@ pub fn editor_ui(
         editor.tunnel = None;
     }
     rejoin_tick(engine, editor);
+    keep_data(engine, editor);
     let hosting = engine.session.as_ref().filter(|s| s.host_address().is_some()).map(|s| {
         let code = match &editor.tunnel {
             Some(Tunnel::Host(tunnel)) => tunnel.code(),
@@ -714,6 +715,9 @@ pub fn editor_ui(
             if let Some(name) = chat_and_voice(ui, editor, engine.session.as_mut(), &tree_rc.borrow()) {
                 let evidence = editor.text_chat.evidence(&game_name(editor), &name);
                 editor.platform.report_player(&name, evidence);
+            }
+            if let Some(session) = engine.session.as_mut() {
+                editor.text_chat.send(session);
             }
             if let (Some(session), Ok((cam, gt, _, _))) = (engine.session.as_ref(), cameras.single()) {
                 let tree = tree_rc.borrow();
@@ -3707,6 +3711,13 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
 // ---------------------------------------------------------------------------
 
 /// Where play tests keep the current game's saved data: beside its file.
+fn server_id(path: &std::path::Path) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(path.to_string_lossy().as_bytes());
+    let x = |r: std::ops::Range<usize>| h[r].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    format!("{}-{}-{}-{}-{}", x(0..4), x(4..6), x(6..8), x(8..10), x(10..16))
+}
+
 fn data_path(editor: &Editor) -> PathBuf {
     match &editor.file {
         Some(file) => file.with_extension("data.json"),
@@ -3795,16 +3806,42 @@ fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
     if session.is_joined() {
         return true;
     }
-    let json = session.save_data();
-    let path = data_path(editor);
-    if json.trim() != "{}" || path.exists() {
-        let written =
-            path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, json));
-        if let Err(e) = written {
-            log(engine, LogLevel::Error, format!("Could not keep saved data: {e}"));
-        }
+    if let Err(e) = write_data(editor, &session) {
+        log(engine, LogLevel::Error, format!("Could not keep saved data: {e}"));
     }
     true
+}
+
+const KEEP_DATA_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn keep_data(engine: &mut EngineState, editor: &mut Editor) {
+    let Some(session) = engine.session.as_ref() else {
+        editor.data_kept = None;
+        return;
+    };
+    if session.is_joined() || !session.data_changed() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if editor.data_kept.is_some_and(|t| now.duration_since(t) < KEEP_DATA_EVERY) {
+        return;
+    }
+    editor.data_kept = Some(now);
+    if let Err(e) = write_data(editor, session) {
+        log(engine, LogLevel::Error, format!("Could not keep saved data: {e}"));
+    }
+}
+
+fn write_data(editor: &Editor, session: &PlaySession) -> std::io::Result<()> {
+    let json = session.save_data();
+    let path = data_path(editor);
+    if json.trim() == "{}" && !path.exists() {
+        return Ok(());
+    }
+    let part = path.with_extension("json.part");
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(&part, json)?;
+    std::fs::rename(&part, &path)
 }
 
 /// Sends this frame's edits to the people editing with us and takes in theirs.
@@ -4363,8 +4400,14 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             editor.history.tick(f64::INFINITY, false);
             editor.edit_snapshot = Some(engine.tree.borrow().clone());
             let saved = std::fs::read_to_string(data_path(editor)).ok();
+            if !matches!(action, Action::Join { .. }) {
+                playlibre_engine::session::set_next_game_identity(Some(playlibre_script::GameIdentity {
+                    private_server_id: server_id(&data_path(editor)),
+                    ..Default::default()
+                }));
+            }
             // You play as your account's name, in play tests and games you host.
-            let me = editor.platform.account.as_ref().map(|a| a.name.clone());
+            let me = editor.platform.known_name();
             playlibre_engine::session::set_local_player_name(me.as_deref());
             let (started, what) = match &action {
                 Action::Host => (
