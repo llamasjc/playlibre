@@ -39,7 +39,7 @@ const BUDGET: usize = 6000;
 /// Frames a new cluster is drawn before its parts (or the cluster it
 /// replaces) are hidden. The GPU needs a few frames before a new mesh
 /// draws, and hiding the parts at once made whole areas blink out.
-const SWAP_FRAMES: u32 = 8;
+const SWAP_FRAMES: u32 = 30;
 
 static COUNTS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 

@@ -236,8 +236,8 @@ pub fn part_shape(tree: &InstanceTree, id: InstanceId) -> PartShape {
 
 /// While playing, a part is drawn out to this many times its biggest side
 /// (and at least `DETAIL_MIN` studs away).
-const DETAIL_PER_STUD: f32 = 60.0;
-const DETAIL_MIN: f32 = 150.0;
+const DETAIL_PER_STUD: f32 = 120.0;
+const DETAIL_MIN: f32 = 300.0;
 
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
@@ -1435,6 +1435,8 @@ pub struct GraphicsQuality {
     /// At level 1, the share of the pixels still drawn once frames are
     /// slow even there.
     squeeze: f32,
+    /// Seconds left before frames count again.
+    settle: f32,
 }
 
 impl Default for GraphicsQuality {
@@ -1445,7 +1447,8 @@ impl Default for GraphicsQuality {
 
 impl GraphicsQuality {
     pub const MAX: u8 = 10;
-    const VIEW_DISTANCE: [f32; 10] = [150.0, 200.0, 275.0, 350.0, 450.0, 600.0, 750.0, 900.0, 1000.0, 1500.0];
+    const VIEW_DISTANCE: [f32; 10] =
+        [400.0, 500.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0, 2500.0, 4000.0];
     const LIGHTS: [usize; 10] = [0, 0, 4, 8, 16, 32, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
     const PARTICLES: [f32; 10] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.0, 1.0];
 
@@ -1465,7 +1468,18 @@ impl GraphicsQuality {
             phone: false,
             software: false,
             squeeze: 1.0,
+            settle: Self::SETTLE,
         }
+    }
+
+    const SETTLE: f32 = 3.0;
+
+    /// Stops counting frames for `seconds`.
+    pub fn hold(&mut self, seconds: f32) {
+        self.settle = self.settle.max(seconds);
+        self.slow_for = 0.0;
+        self.fast_for = 0.0;
+        self.average = 1.0 / self.target;
     }
 
     /// For drawing without a graphics driver: automatic starts at the
@@ -1536,12 +1550,16 @@ impl GraphicsQuality {
             return false;
         }
         let dt = dt.clamp(0.0, 0.5);
+        if self.settle > 0.0 {
+            self.settle -= dt;
+            return false;
+        }
         let goal = 1.0 / self.target;
-        self.average += (dt - self.average) * 0.1;
+        self.average += (dt.min(goal * 4.0) - self.average) * 0.1;
         self.since_drop += dt;
         self.slow_for = if self.average > goal * 1.1 { self.slow_for + dt } else { 0.0 };
         self.fast_for = if self.average < goal * 1.04 { self.fast_for + dt } else { 0.0 };
-        if self.since_drop > 60.0 && self.ceiling < self.top() {
+        if self.since_drop > 30.0 && self.ceiling < self.top() {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
@@ -1551,7 +1569,7 @@ impl GraphicsQuality {
             self.fast_for = 0.0;
             return false;
         }
-        if self.fast_for > 4.0 && self.level == 1 && self.squeeze < 1.0 {
+        if self.fast_for > 6.0 && self.level == 1 && self.squeeze < 1.0 {
             self.squeeze = (self.squeeze + 0.15).min(1.0);
             self.fast_for = 0.0;
             return false;
@@ -1564,14 +1582,13 @@ impl GraphicsQuality {
             };
             self.level = self.level.saturating_sub(step).max(1);
             self.ceiling = self.level;
-            self.slow_for = 0.0;
-            self.fast_for = 0.0;
             self.since_drop = 0.0;
+            self.hold(Self::SETTLE);
             return true;
         }
         if self.fast_for > 4.0 && self.level < self.ceiling {
             self.level += 1;
-            self.fast_for = 0.0;
+            self.hold(Self::SETTLE);
             return true;
         }
         false
@@ -1732,7 +1749,15 @@ fn auto_quality(
     if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
         quality.set_target(hz as f32 / 1000.0);
     }
-    quality.frame((time.delta_secs() - step.0).max(0.0));
+    let busy = view_hidden()
+        || LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
+        || MENU_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
+        || VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
+    if busy {
+        quality.hold(GraphicsQuality::SETTLE);
+    } else {
+        quality.frame((time.delta_secs() - step.0).max(0.0));
+    }
     if quality.applied == Some(quality.level) {
         return;
     }
@@ -2399,7 +2424,7 @@ fn use_mesh_files(
 /// How far away, in times its biggest side, a detailed model switches to
 /// its rough copy (and, a little nearer, back): its smallest details are
 /// then about a pixel or two across.
-const FAR_MODEL: f32 = 40.0;
+const FAR_MODEL: f32 = 80.0;
 
 /// Draws detailed models far from the camera with their rough copy (see
 /// [`crate::mesh_files::Model::simplified`]), a few times a second.

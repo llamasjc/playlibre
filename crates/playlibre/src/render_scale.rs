@@ -23,6 +23,9 @@ pub struct RenderScale {
     pub image: Option<Handle<Image>>,
     /// Pixels for each point of the window, for the 3D camera's viewport.
     pub pixels_per_point: f32,
+    picture: Option<Handle<Image>>,
+    last_share: f32,
+    covered: bool,
 }
 
 /// The share of the window's pixels the 3D view draws, for a window of
@@ -60,24 +63,31 @@ pub fn apply(
     // what clears the strip beside a notch, outside the 3D view.
     let phone = quality.as_ref().is_some_and(|q| q.render_density().is_some());
     let scaled = (share < 0.99 || phone) && window.physical_width() > 0;
-    let changed = if scaled {
-        let fits = scale.image.as_ref().and_then(|h| images.get(h)).is_some_and(|i| {
+    let was = scale.image.is_some();
+    if scaled {
+        let picture = match scale.picture.clone() {
+            Some(handle) if images.contains(&handle) => handle,
+            _ => {
+                let mut image =
+                    Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
+                image.sampler = bevy::image::ImageSampler::linear();
+                let handle = images.add(image);
+                scale.picture = Some(handle.clone());
+                handle
+            }
+        };
+        let fits = images.get(&picture).is_some_and(|i| {
             i.texture_descriptor.size.width == size.x && i.texture_descriptor.size.height == size.y
         });
-        if fits {
-            false
-        } else {
-            let mut image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
-            image.texture_descriptor.size =
-                Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 };
-            // Stretched smoothly, not in blocks.
-            image.sampler = bevy::image::ImageSampler::linear();
-            scale.image = Some(images.add(image));
-            true
+        if !fits && let Some(mut image) = images.get_mut(&picture) {
+            image.resize(Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 });
         }
+        scale.image = Some(picture);
     } else {
-        std::mem::take(&mut scale.image).is_some()
-    };
+        scale.image = None;
+    }
+    let changed = was != scaled || (scaled && scale.last_share != ppp * share);
+    scale.last_share = ppp * share;
     if scaled {
         // The picture's points are the window's points.
         scale.pixels_per_point = ppp * share;
@@ -94,26 +104,30 @@ pub fn apply(
             }
         }
     }
-    if !changed {
+    let covered = world_cameras.iter().all(|(_, c)| !c.is_active);
+    if !changed && covered == scale.covered {
         return;
     }
-    let target = match &scale.image {
-        Some(handle) => {
-            RenderTarget::Image(ImageRenderTarget { handle: handle.clone(), scale_factor: ppp * share })
+    scale.covered = covered;
+    if changed {
+        let target = match &scale.image {
+            Some(handle) => {
+                RenderTarget::Image(ImageRenderTarget { handle: handle.clone(), scale_factor: ppp * share })
+            }
+            None => RenderTarget::Window(bevy::window::WindowRef::Primary),
+        };
+        for (camera, _) in &world_cameras {
+            commands.entity(camera).insert(target.clone());
         }
-        None => RenderTarget::Window(bevy::window::WindowRef::Primary),
-    };
-    for (camera, _) in &world_cameras {
-        commands.entity(camera).insert(target.clone());
     }
-    // The 3D camera no longer paints the window, so the UI's camera clears it.
+    let clear = if scale.image.is_some() || covered {
+        ClearColorConfig::Custom(Color::BLACK)
+    } else {
+        ClearColorConfig::None
+    };
     for mut camera in &mut ui_cameras {
         if let bevy::camera::CameraOutputMode::Write { clear_color, .. } = &mut camera.output_mode {
-            *clear_color = if scale.image.is_some() {
-                ClearColorConfig::Custom(Color::BLACK)
-            } else {
-                ClearColorConfig::None
-            };
+            *clear_color = clear;
         }
     }
 }
