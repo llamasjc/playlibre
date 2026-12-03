@@ -103,7 +103,9 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    let _ = crate::update::android::open(url);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
