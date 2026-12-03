@@ -486,7 +486,7 @@ pub fn editor_ui(
         egui::Panel::top("ribbon").show(&mut root, |ui| {
             ribbon(ui, editor, engine.session.as_ref(), &tree_rc.borrow(), &mut actions);
         });
-        let side_panels = !playing || editor.panels_in_play;
+        let side_panels = !playing;
         // In a tall, narrow window the side panels at their usual sizes
         // would leave the 3D view a sliver: they give way, so it keeps at
         // least about half the width. The sizes chosen for wider windows
@@ -4358,37 +4358,35 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     } else if !what.is_empty() {
                         log(engine, LogLevel::Info, what);
                     }
-                    if editor.player_mode || session.is_joined() {
-                        let next = editor.platform.social.next_game.clone();
-                        let title = next.as_ref().map(|g| g.title.clone()).filter(|t| !t.is_empty());
-                        let by = next
-                            .and_then(|g| g.game_id)
-                            .and_then(|id| {
-                                editor
-                                    .platform
-                                    .games()
-                                    .iter()
-                                    .find(|g| g.game_id == id)
-                                    .map(|g| g.author.clone())
-                            })
-                            .filter(|a| !a.is_empty());
-                        let title = title.or_else(|| {
-                            editor
-                                .file
-                                .as_ref()
-                                .and_then(|f| f.file_stem())
-                                .map(|s| s.to_string_lossy().into_owned())
-                        });
-                        editor.loading.start(now, title, by);
-                    }
-                    // Someone else's game is seen only the way players see
-                    // it: no explorer, properties or script editor over it.
-                    if session.is_joined() && !editor.player_mode {
+                    if !editor.player_mode {
                         editor.player_mode = true;
                         editor.joined_from_editor = !editor.menu.open;
+                    }
+                    if session.is_joined() {
                         editor.open_script = None;
                         editor.selection = None;
                     }
+                    let next = editor.platform.social.next_game.clone();
+                    let title = next.as_ref().map(|g| g.title.clone()).filter(|t| !t.is_empty());
+                    let by = next
+                        .and_then(|g| g.game_id)
+                        .and_then(|id| {
+                            editor
+                                .platform
+                                .games()
+                                .iter()
+                                .find(|g| g.game_id == id)
+                                .map(|g| g.author.clone())
+                        })
+                        .filter(|a| !a.is_empty());
+                    let title = title.or_else(|| {
+                        editor
+                            .file
+                            .as_ref()
+                            .and_then(|f| f.file_stem())
+                            .map(|s| s.to_string_lossy().into_owned())
+                    });
+                    editor.loading.start(now, title, by);
                     engine.session = Some(session);
                     engine.log.extend(lines);
                 }
@@ -5213,7 +5211,7 @@ fn ribbon(
                     RibbonTab::Home => home_tab(ui, editor, playing, tree, actions),
                     RibbonTab::Model => model_tab(ui, editor, playing, actions),
                     RibbonTab::Test => test_tab(ui, editor, playing, actions),
-                    RibbonTab::View => view_tab(ui, editor, playing),
+                    RibbonTab::View => view_tab(ui, editor),
                 });
             });
         },
@@ -5533,35 +5531,17 @@ fn test_tab(ui: &mut egui::Ui, editor: &mut Editor, playing: bool, actions: &mut
     });
 }
 
-fn view_tab(ui: &mut egui::Ui, editor: &mut Editor, playing: bool) {
+fn view_tab(ui: &mut egui::Ui, editor: &mut Editor) {
     theme::ribbon_group(ui, "Show", |ui| {
-        let side = !playing || editor.panels_in_play;
-        let mut opened_side = false;
-        for (glyph, label, on, is_side) in [
-            (icon::TREE_STRUCTURE, "Explorer", &mut editor.show_explorer, true),
-            (icon::SLIDERS_HORIZONTAL, "Properties", &mut editor.show_properties, true),
-            (icon::TOOLBOX, "Toolbox", &mut editor.show_toolbox, true),
-            (icon::TERMINAL_WINDOW, "Output", &mut editor.show_output, false),
+        for (glyph, label, on) in [
+            (icon::TREE_STRUCTURE, "Explorer", &mut editor.show_explorer),
+            (icon::SLIDERS_HORIZONTAL, "Properties", &mut editor.show_properties),
+            (icon::TOOLBOX, "Toolbox", &mut editor.show_toolbox),
+            (icon::TERMINAL_WINDOW, "Output", &mut editor.show_output),
         ] {
-            let shown = *on && (side || !is_side);
-            if theme::ribbon_button(ui, glyph, label, shown).clicked() {
-                if is_side && !side {
-                    // Asking for a side panel while playing brings the panels back.
-                    *on = true;
-                    opened_side = true;
-                } else {
-                    *on = !*on;
-                }
+            if theme::ribbon_button(ui, glyph, label, *on).clicked() {
+                *on = !*on;
             }
-        }
-        if opened_side {
-            editor.panels_in_play = true;
-        }
-        if theme::ribbon_button(ui, icon::SIDEBAR, "In play", editor.panels_in_play)
-            .on_hover_text(t("Keep the side panels open while playing (off: the game gets the whole width)"))
-            .clicked()
-        {
-            editor.panels_in_play = !editor.panels_in_play;
         }
     });
     theme::ribbon_group(ui, "Settings", |ui| {

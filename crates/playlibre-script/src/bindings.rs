@@ -1832,7 +1832,7 @@ impl UserData for RunService {
         methods.add_method(IS_SERVER, |lua, _, ()| {
             Ok(crate::net::role(lua) != NetRole::Client && running_side(lua) != Some(Side::Client))
         });
-        methods.add_method(IS_STUDIO, |lua, _, ()| Ok(crate::net::role(lua) == NetRole::Solo));
+        methods.add_method(IS_STUDIO, |_, _, ()| Ok(false));
         crate::lenient::add_service_members(methods, names::services::RUN_SERVICE);
     }
 }

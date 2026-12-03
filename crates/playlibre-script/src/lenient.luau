@@ -2077,7 +2077,7 @@ add(methods, "RunService", {
 		end
 	end,
 	IsRunMode = function()
-		return true
+		return false
 	end,
 	IsEdit = function()
 		return false
@@ -3563,9 +3563,6 @@ plain_signals("UIPageLayout", { "PageEnter", "PageLeave", "Stopped" })
 add(methods, "RunService", {
 	IsRunning = function()
 		return true
-	end,
-	IsStudio = function()
-		return false
 	end,
 })
 

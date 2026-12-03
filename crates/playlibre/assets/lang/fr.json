@@ -163,7 +163,6 @@
  "Joins Attachment1's part to Attachment0's so it can only turn about Attachment0's X axis (turn the attachment to aim it). ActuatorType None swings freely, Motor turns at AngularVelocity radians a second, Servo turns to TargetAngle degrees at AngularSpeed.": "Joint la pièce d'Attachment1 à celle d'Attachment0 pour qu'elle ne tourne qu'autour de l'axe X d'Attachment0 (tourne l'attachment pour l'orienter). ActuatorType None oscille librement, Motor tourne à AngularVelocity radians par seconde, Servo tourne jusqu'à TargetAngle degrés à AngularSpeed.",
  "Joins the busiest server with room": "Rejoint le serveur le plus animé qui a de la place",
  "Kart race": "Course de karts",
- "Keep the side panels open while playing (off: the game gets the whole width)": "Garder les panneaux latéraux ouverts en jouant (désactivé : le jeu prend toute la largeur)",
  "Keeps Attachment0 and Attachment1 exactly Length studs apart, like a stiff bar between them.": "Garde Attachment0 et Attachment1 exactement à Length studs, comme une barre rigide entre eux.",
  "Keeps Attachment0 and Attachment1 no further apart than Length studs, so a loose part hangs and swings from an anchored one. Visible draws the rope.": "Garde Attachment0 et Attachment1 à au plus Length studs, pour qu'une pièce libre pende et se balance depuis une pièce ancrée. Visible dessine la corde.",
  "Keeps the text and everything inside this GUI object away from its edges.": "Éloigne le texte et tout ce qui est dans cet objet GUI de ses bords.",
