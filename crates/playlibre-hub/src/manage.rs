@@ -31,6 +31,8 @@ pub enum Change {
         description: String,
         private: bool,
         max_players: u32,
+        #[serde(default)]
+        offline: bool,
     },
     Restore {
         version: u32,
@@ -69,8 +71,9 @@ pub struct ManageGame {
 
 pub fn manage_message(player_id: &str, game_id: &str, time: i64, change: &Change) -> Vec<u8> {
     let what = match change {
-        Change::Settings { title, description, private, max_players } => {
-            format!("settings\n{}\n{max_players}\n{title}\n{description}", u8::from(*private))
+        Change::Settings { title, description, private, max_players, offline } => {
+            let offline = if *offline { "\noffline" } else { "" };
+            format!("settings\n{}\n{max_players}\n{title}\n{description}{offline}", u8::from(*private))
         }
         Change::Restore { version } => format!("restore\n{version}"),
         Change::Remove => "remove".into(),
@@ -82,6 +85,7 @@ pub fn manage_message(player_id: &str, game_id: &str, time: i64, change: &Change
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     let _ = db.execute("ALTER TABLE games ADD COLUMN private INTEGER NOT NULL DEFAULT 0", []);
     let _ = db.execute("ALTER TABLE games ADD COLUMN max_players INTEGER NOT NULL DEFAULT 0", []);
+    let _ = db.execute("ALTER TABLE games ADD COLUMN offline INTEGER NOT NULL DEFAULT 0", []);
     let _ = db.execute("ALTER TABLE games ADD COLUMN genre TEXT NOT NULL DEFAULT ''", []);
     let _ = db.execute("ALTER TABLE games ADD COLUMN tags TEXT NOT NULL DEFAULT ''", []);
     db.execute_batch(
@@ -253,18 +257,20 @@ pub(crate) async fn manage(
     let db = db.lock().unwrap();
     owned(&db, &game_id, &ask.player_id)?;
     match ask.change {
-        Change::Settings { title, description, private, max_players } => {
+        Change::Settings { title, description, private, max_players, offline } => {
             if title.trim().is_empty() {
                 return Err((StatusCode::BAD_REQUEST, "a published game needs a title".into()));
             }
             db.execute(
-                "UPDATE games SET title = ?2, description = ?3, private = ?4, max_players = ?5 WHERE game_id = ?1",
+                "UPDATE games SET title = ?2, description = ?3, private = ?4, max_players = ?5, offline = ?6
+                 WHERE game_id = ?1",
                 params![
                     game_id,
                     clip(&title),
                     clip_to(&description, crate::MAX_DESCRIPTION),
                     private,
-                    max_players.min(MOST_PLAYERS)
+                    max_players.min(MOST_PLAYERS),
+                    offline
                 ],
             )
             .map_err(internal)?;

@@ -41,12 +41,20 @@ fn settings_versions_and_remove() {
         publish(&hub, &me, Some(id.clone()), &format!(r#"{{"v":{v}}}"#));
     }
 
-    let settings =
-        Change::Settings { title: "Tower".into(), description: "Up".into(), private: true, max_players: 500 };
+    let settings = Change::Settings {
+        title: "Tower".into(),
+        description: "Up".into(),
+        private: true,
+        max_players: 500,
+        offline: true,
+    };
     assert!(hub.manage(&id, &ask(&them, &id, settings.clone())).is_err());
     hub.manage(&id, &ask(&me, &id, settings)).unwrap();
     let game = hub.game(&id).unwrap();
-    assert_eq!((game.title.as_str(), game.private, game.max_players), ("Tower", true, 100));
+    assert_eq!(
+        (game.title.as_str(), game.private, game.max_players, game.offline),
+        ("Tower", true, 100, true)
+    );
     assert!(hub.games("").unwrap().is_empty());
     assert!(hub.download(&id, None).is_err());
 
@@ -65,8 +73,10 @@ fn settings_versions_and_remove() {
         description: String::new(),
         private: false,
         max_players: 0,
+        offline: false,
     };
     hub.manage(&id, &ask(&me, &id, open)).unwrap();
+    assert!(!hub.game(&id).unwrap().offline);
     let proof = DownloadProof::new(&id, player_id_of(&me), |m| sign(&me, m));
     assert_eq!(hub.download(&id, Some(&proof)).unwrap(), r#"{"v":5}"#);
     assert_eq!(hub.game(&id).unwrap().version, 13);

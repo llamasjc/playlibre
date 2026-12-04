@@ -493,5 +493,8 @@
  "Open recent": "Abrir recente",
  "Publish over {game}?": "Publicar por cima de {game}?",
  "Can't reach the Hub. Showing saved games.": "Não foi possível acessar o Hub. Mostrando jogos salvos.",
- "No internet. Showing saved games.": "Sem internet. Mostrando jogos salvos."
+ "No internet. Showing saved games.": "Sem internet. Mostrando jogos salvos.",
+ "On": "Ligado",
+ "Offline play": "Jogar offline",
+ "This game can't be played offline.": "Este jogo não pode ser jogado offline."
 }

@@ -493,5 +493,8 @@
  "Open recent": "打开最近",
  "Publish over {game}?": "覆盖发布到 {game}？",
  "Can't reach the Hub. Showing saved games.": "无法连接 Hub。正在显示已保存的游戏。",
- "No internet. Showing saved games.": "没有网络。正在显示已保存的游戏。"
+ "No internet. Showing saved games.": "没有网络。正在显示已保存的游戏。",
+ "On": "开",
+ "Offline play": "离线游玩",
+ "This game can't be played offline.": "这个游戏不能离线玩。"
 }
