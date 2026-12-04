@@ -21,6 +21,7 @@ struct Edit {
     description: String,
     private: bool,
     max_players: u32,
+    offline: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -330,6 +331,7 @@ fn settings(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &
         description: game.description.clone(),
         private: game.private,
         max_players: game.max_players,
+        offline: game.offline,
     });
     ui.add_space(8.0);
     egui::Grid::new(("settings", &game.game_id)).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -357,6 +359,12 @@ fn settings(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &
                 .custom_formatter(|n, _| if n == 0.0 { t("Any").to_owned() } else { format!("{n}") }),
         );
         ui.end_row();
+        ui.label(t("Offline play"));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut edit.offline, false, t("Off"));
+            ui.selectable_value(&mut edit.offline, true, t("On"));
+        });
+        ui.end_row();
     });
     let edit = edit.clone();
     ui.horizontal(|ui| {
@@ -367,6 +375,7 @@ fn settings(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &
                 description: edit.description.trim().to_owned(),
                 private: edit.private,
                 max_players: edit.max_players,
+                offline: edit.offline,
             };
             state.change(platform, game.game_id.clone(), change, t("Saved.").to_owned());
         }

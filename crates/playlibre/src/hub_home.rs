@@ -684,6 +684,13 @@ fn host(entry: &Entry, platform: &mut Platform) -> Option<Pick> {
 }
 
 fn get(entry: &Entry, platform: &mut Platform, host: bool) -> Option<Pick> {
+    if let Source::Published(game) = &entry.source
+        && !game.offline
+        && platform.offline().is_some()
+    {
+        platform.find_error = Some(t("This game can't be played offline.").to_owned());
+        return None;
+    }
     match &entry.source {
         Source::Official(game) => {
             platform.get_official(game, host);

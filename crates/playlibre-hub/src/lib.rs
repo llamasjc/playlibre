@@ -881,6 +881,8 @@ pub struct GameInfo {
     /// Players following it.
     #[serde(default)]
     pub followers: u32,
+    #[serde(default)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1428,7 +1430,7 @@ const GAME_COLUMNS: &str = concat!(
     gr.group_id, gr.name, gr.tag, gr.color, g.private, g.max_players, closed_games(),
     (SELECT n.number FROM game_numbers n WHERE n.game_id = g.game_id), g.genre, g.tags,
     (SELECT group_concat(m.slot || ':' || m.version) FROM game_media m WHERE m.game_id = g.game_id),
-    (SELECT COUNT(*) FROM follows fo WHERE fo.kind = 'game' AND fo.target = g.game_id)"
+    (SELECT COUNT(*) FROM follows fo WHERE fo.kind = 'game' AND fo.target = g.game_id), g.offline"
 );
 const GAMES: &str = "games g LEFT JOIN accounts a ON a.player_id = g.author_id
     LEFT JOIN group_games gg ON gg.game_id = g.game_id LEFT JOIN groups gr ON gr.group_id = gg.group_id";
@@ -1472,6 +1474,7 @@ fn game_row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<GameInfo> {
         tags: r.get::<_, String>(23)?.split(',').filter(|t| !t.is_empty()).map(str::to_owned).collect(),
         media: media::parse_refs(r.get(24)?),
         followers: r.get::<_, i64>(25)? as u32,
+        offline: r.get(26)?,
     })
 }
 

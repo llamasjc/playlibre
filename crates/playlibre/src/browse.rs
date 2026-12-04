@@ -2361,7 +2361,8 @@ impl Platform {
         self.downloading = Some(game.title.clone());
         self.download_error = None;
         let client = self.client();
-        let (id, title, version) = (game.game_id.clone(), game.title.clone(), game.version);
+        let (id, title, version, offline) =
+            (game.game_id.clone(), game.title.clone(), game.version, game.offline);
         let proof = crate::identity()
             .ok()
             .map(|me| playlibre_hub::DownloadProof::new(&id, me.player_id(), |m| me.sign(m)));
@@ -2382,7 +2383,7 @@ impl Platform {
                         let _ = std::fs::write(&stamp, version.to_string());
                         Downloaded { path, host }
                     }),
-                    Err(_) if path.exists() => Ok(Downloaded { path, host }),
+                    Err(_) if offline && path.exists() => Ok(Downloaded { path, host }),
                     Err(e) => Err(e),
                 }
             };
