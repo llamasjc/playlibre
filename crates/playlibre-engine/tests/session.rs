@@ -744,6 +744,53 @@ fn a_screen_turned_back_on_by_its_own_changed_event_never_shows_off() {
 }
 
 #[test]
+fn a_colour_put_back_in_render_stepped_never_shows_changed() {
+    let mut tree = world();
+    let starter = tree.service(ClassKind::StarterGui).unwrap();
+    let local = tree.create(ClassKind::LocalScript, "Skin").unwrap();
+    tree.set_parent(local, Some(starter)).unwrap();
+    let source = r#"
+        local pg = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "Hud"
+        gui.ResetOnSpawn = false
+        local b = Instance.new("TextButton")
+        b.Name = "Freeze"
+        b.BackgroundColor3 = Color3.new(0, 0, 1)
+        b.Parent = gui
+        gui.Parent = pg
+        local dirty = false
+        b:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
+            if b.BackgroundColor3 ~= Color3.new(0, 0, 1) then dirty = true end
+        end)
+        game:GetService("RunService").RenderStepped:Connect(function()
+            if dirty then
+                dirty = false
+                b.BackgroundColor3 = Color3.new(0, 0, 1)
+            end
+        end)
+        task.spawn(function()
+            while true do
+                task.wait()
+                b.BackgroundColor3 = Color3.new(1, 0, 0)
+            end
+        end)
+    "#;
+    tree.set(local, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    let gui = session.player_gui().unwrap();
+    for _ in 0..20 {
+        session.step(DT, CharacterInput::default());
+        let t = session.runtime().tree().clone();
+        let t = t.borrow();
+        let hud = t.find_first_child(gui, "Hud").unwrap().unwrap();
+        let b = t.find_first_child(hud, "Freeze").unwrap().unwrap();
+        let c = t.get_color(b, Property::BackgroundColor).unwrap();
+        assert!(c.b > 0.99 && c.r < 0.01, "{c:?}");
+    }
+}
+
+#[test]
 fn the_pointer_entering_and_leaving_gui_objects_fires_events() {
     let mut tree = world();
     let starter = tree.service(ClassKind::StarterGui).unwrap();

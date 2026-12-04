@@ -3628,6 +3628,12 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     crate::services::step_debris(lua, now);
     fire(lua, SignalKind::Stepped, || Ok([Value::Number(now), Value::Number(dt)].into_iter().collect()));
     fire(lua, SignalKind::Heartbeat, || Ok(std::iter::once(Value::Number(dt)).collect()));
+    take_errors(lua)
+}
+
+/// Fires RenderStepped, after the Changed events of the rest of the step,
+/// so what a handler marks there is put right before the frame is drawn.
+pub(crate) fn render_step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     fire(lua, SignalKind::RenderStepped, || Ok(std::iter::once(Value::Number(dt)).collect()));
     // Last, so pictures drawn in this frame's Heartbeat or RenderStepped
     // show this frame, together with the moves and turns of the labels

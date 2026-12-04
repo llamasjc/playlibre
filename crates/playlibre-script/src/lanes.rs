@@ -340,6 +340,13 @@ fn run_phase(main: &Lua) {
 
 /// One step of every VM: each serial part, then the parallel phases.
 pub(crate) fn step(main: &Lua, dt: f64) -> Vec<ScriptError> {
+    let mut errors = advance(main, dt);
+    errors.extend(finish(main, dt));
+    errors
+}
+
+/// The serial part of a step, up to RenderStepped.
+pub(crate) fn advance(main: &Lua, dt: f64) -> Vec<ScriptError> {
     let vms = all_vms(main);
     stop_disabled(&vms);
     // Messages sent since the last step are handled in this one.
@@ -347,6 +354,17 @@ pub(crate) fn step(main: &Lua, dt: f64) -> Vec<ScriptError> {
     errors.extend(crate::bindings::step(main, dt));
     for lane in &vms[1..] {
         errors.extend(crate::bindings::step(lane, dt));
+    }
+    errors.extend(deliver_mail(&vms));
+    errors
+}
+
+/// The rest of a step: RenderStepped, then the parallel phases.
+pub(crate) fn finish(main: &Lua, dt: f64) -> Vec<ScriptError> {
+    let vms = all_vms(main);
+    let mut errors = Vec::new();
+    for vm in &vms {
+        errors.extend(crate::bindings::render_step(vm, dt));
     }
     errors.extend(deliver_mail(&vms));
     if vms.len() == 1 {
