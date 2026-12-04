@@ -33,6 +33,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 mlua = { version = "0.12", features = ["luau", "vendored"] }
 bevy = { version = "0.20", default-features = false, features = ["3d", "audio", "wav", "mp3", "jpeg"] }
 rapier3d = "0.36"
+mimalloc = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

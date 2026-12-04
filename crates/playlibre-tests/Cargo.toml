@@ -16,6 +16,7 @@ playlibre-script.workspace = true
 serde_json.workspace = true
 bevy.workspace = true
 playlibre-rbx.workspace = true
+mimalloc.workspace = true
 
 [lints]
 workspace = true

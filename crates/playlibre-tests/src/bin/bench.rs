@@ -67,6 +67,11 @@ const WORKLOADS: &[Workload] = &[
         run: Run::One(script_pure_luau),
     },
     Workload {
+        name: "script_world_gen",
+        about: "noise, cell caches and chunk tables like a world generator",
+        run: Run::One(script_world_gen),
+    },
+    Workload {
         name: "script_lookups",
         about: "finding children, descendants and classes",
         run: Run::One(script_lookups),
@@ -202,6 +207,52 @@ fn script_pure_luau() -> Duration {
         local count = 0
         for _ in joined:gmatch("W%d+") do count += 1 end
         assert(count == 20000)"#,
+    )
+}
+
+fn script_world_gen() -> Duration {
+    time_script(
+        "",
+        r#"
+        local function fbm(x, y, octaves, ox, oz)
+            local value, amp, freq, total = 0, 1, 1, 0
+            for _ = 1, octaves do
+                value += (math.noise(x * freq + ox, y * freq + oz) + 1) * 0.5 * amp
+                total += amp
+                amp *= 0.55
+                freq *= 2.1
+            end
+            return value / total
+        end
+        local elev, names, rows = {}, {}, {}
+        local kinds = { "grass1", "grass2", "dirt1", "sand1", "water", "ore", "tree" }
+        local count = 0
+        for chunk = 0, 63 do
+            local cx, cz = chunk % 8 * 32, chunk // 8 * 32
+            local cells = {}
+            for gx = cx, cx + 31 do
+                local row = rows[gx]
+                if not row then row = {}; rows[gx] = row end
+                for gz = cz, cz + 31 do
+                    local k = gx * 1000003 + gz
+                    local e = elev[k]
+                    if not e then
+                        e = fbm(gx * 0.013, gz * 0.013, 4, 1234.5, 987.25)
+                        elev[k] = e
+                    end
+                    local m = fbm(gx * 0.021, gz * 0.021, 3, 55.5, 77.75)
+                    local kind = kinds[math.floor(e * 4 + m * 3) % #kinds + 1]
+                    row[gz] = kind
+                    names[gx .. "_" .. gz] = kind
+                    cells[#cells + 1] = { x = gx, z = gz, kind = kind, h = e }
+                    if elev[k - 1] and elev[k + 1000003] then count += 1 end
+                end
+            end
+            for _, c in cells do
+                if names[c.x .. "_" .. c.z] == c.kind and rows[c.x][c.z] == c.kind then count += 1 end
+            end
+        end
+        assert(count > 0)"#,
     )
 }
 
@@ -827,3 +878,6 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
