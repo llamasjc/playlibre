@@ -8,7 +8,7 @@
 //! is lost. Properties are matched by name and converted; whatever can't
 //! be is counted in the [`Report`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use playlibre_instance::{
@@ -466,6 +466,9 @@ struct Importer<'a> {
     rebuilt: Option<unions::Rebuilt>,
     /// The fullest copy of each union shape (see [`unions::Copies`]).
     copies: Option<unions::Copies>,
+    file_names: HashSet<String>,
+    asset_files: Option<HashSet<String>>,
+    union_names: HashMap<[usize; 4], String, foldhash::fast::RandomState>,
 }
 
 impl<'a> Importer<'a> {
@@ -482,6 +485,9 @@ impl<'a> Importer<'a> {
             assets: None,
             rebuilt: None,
             copies: None,
+            file_names: HashSet::new(),
+            asset_files: None,
+            union_names: HashMap::default(),
         }
     }
 
@@ -560,6 +566,16 @@ impl<'a> Importer<'a> {
     fn shape_from_file(&mut self, tree: &mut InstanceTree, inst: &Instance, id: InstanceId) {
         let made = match inst.class.as_str() {
             "UnionOperation" | "NegateOperation" | "PartOperation" => {
+                let key = unions::graphics_bytes(inst).map(|g| {
+                    let p = unions::physics_bytes(inst).unwrap_or_default();
+                    [g.as_ptr() as usize, g.len(), p.as_ptr() as usize, p.len()]
+                });
+                if let Some(name) = key.and_then(|k| self.union_names.get(&k))
+                    && tree.set(id, Property::MeshId, PropertyValue::String(name.clone())).is_ok()
+                {
+                    self.report.properties += 1;
+                    return;
+                }
                 let dir = self.assets.clone();
                 let find = move |id: &str| unions::read_saved(dir.as_deref()?, id);
                 let dom = self.dom;
@@ -567,10 +583,9 @@ impl<'a> Importer<'a> {
                 let mut physics = unions::physics_bytes(inst).map(<[u8]>::to_vec);
                 // Its drawn shape, its parts, then its saved asset (a
                 // published union keeps only its asset number).
-                let mut text = match unions::graphics(inst) {
-                    Some(mesh) => Some(mesh.to_obj()),
-                    None => rebuilt.obj(inst, &find),
-                };
+                let drawn = unions::graphics(inst).map(|mesh| mesh.to_obj());
+                let key = key.filter(|_| drawn.is_some());
+                let mut text = drawn.or_else(|| rebuilt.obj(inst, &find));
                 if text.is_none()
                     && let Some(asset) = unions::saved_asset(inst, &find)
                 {
@@ -604,9 +619,10 @@ impl<'a> Importer<'a> {
                         let name = meshes::file_name("union", &text);
                         if let Some(collision) = physics.as_deref().and_then(meshes::union_collision) {
                             let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));
-                            if !self.report.files.iter().any(|(n, _)| *n == file) {
-                                self.report.files.push((file, collision.into_bytes()));
-                            }
+                            self.add_file(file, || collision.into_bytes());
+                        }
+                        if let Some(key) = key {
+                            self.union_names.insert(key, name.clone());
                         }
                         Some((name, text))
                     }
@@ -636,9 +652,7 @@ impl<'a> Importer<'a> {
                         let name = meshes::file_name("mesh", &text);
                         if let Some(collision) = physics.and_then(meshes::union_collision) {
                             let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));
-                            if !self.report.files.iter().any(|(n, _)| *n == file) {
-                                self.report.files.push((file, collision.into_bytes()));
-                            }
+                            self.add_file(file, || collision.into_bytes());
                         }
                         Some((name, text))
                     }
@@ -648,13 +662,15 @@ impl<'a> Importer<'a> {
             "TrussPart" => {
                 let size = tree.get_vec3(id, Property::Size).unwrap_or(Vec3::new(2.0, 2.0, 2.0));
                 let cells = [size.x, size.y, size.z].map(|s| (s / 2.0).round().max(1.0) as u32);
-                let (model, solid) = meshes::truss(cells);
                 let name = format!("truss-{}x{}x{}.obj", cells[0], cells[1], cells[2]);
-                let collision = format!("truss-{}x{}x{}.collision.obj", cells[0], cells[1], cells[2]);
-                if !self.report.files.iter().any(|(n, _)| *n == collision) {
-                    self.report.files.push((collision, solid.into_bytes()));
+                if self.file_names.contains(&name) {
+                    Some((name, String::new()))
+                } else {
+                    let (model, solid) = meshes::truss(cells);
+                    let collision = format!("truss-{}x{}x{}.collision.obj", cells[0], cells[1], cells[2]);
+                    self.add_file(collision, || solid.into_bytes());
+                    Some((name, model))
                 }
-                Some((name, model))
             }
             "CornerWedgePart" => {
                 let _ =
@@ -667,8 +683,13 @@ impl<'a> Importer<'a> {
         if tree.set(id, Property::MeshId, PropertyValue::String(name.clone())).is_ok() {
             self.report.properties += 1;
         }
-        if !self.report.files.iter().any(|(n, _)| *n == name) {
-            self.report.files.push((name, text.into_bytes()));
+        self.add_file(name, || text.into_bytes());
+    }
+
+    fn add_file(&mut self, name: String, bytes: impl FnOnce() -> Vec<u8>) {
+        if !self.file_names.contains(&name) {
+            self.file_names.insert(name.clone());
+            self.report.files.push((name, bytes()));
         }
     }
 
@@ -713,8 +734,18 @@ impl<'a> Importer<'a> {
         self.report.animations += 1;
     }
 
-    fn has_asset(&self, id: &str, endings: &[&str]) -> bool {
-        self.assets.as_ref().is_some_and(|dir| endings.iter().any(|e| dir.join(format!("{id}{e}")).is_file()))
+    fn has_asset(&mut self, id: &str, endings: &[&str]) -> bool {
+        let Some(dir) = self.assets.as_ref() else { return false };
+        let files = self.asset_files.get_or_insert_with(|| {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        });
+        endings.iter().any(|e| files.contains(&format!("{id}{e}")))
     }
 
     /// An old-style mesh inside a part: changes the part's shape, or gives
@@ -760,10 +791,7 @@ impl<'a> Importer<'a> {
                 }
             }
             "CornerWedge" => {
-                let text = meshes::corner_wedge();
-                if !self.report.files.iter().any(|(n, _)| n == "cornerwedge.obj") {
-                    self.report.files.push(("cornerwedge.obj".to_owned(), text.into_bytes()));
-                }
+                self.add_file("cornerwedge.obj".to_owned(), || meshes::corner_wedge().into_bytes());
                 tree.set(part, Property::MeshId, PropertyValue::String("cornerwedge.obj".to_owned()))
             }
             _ => Ok(()),
