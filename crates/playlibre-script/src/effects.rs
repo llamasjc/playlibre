@@ -31,12 +31,13 @@ impl UserData for LuaNumberRange {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct NumberKeypoint(f32, f32);
+struct NumberKeypoint(f32, f32, f32);
 
 impl UserData for NumberKeypoint {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(effects::TIME, |_, this| Ok(this.0));
         fields.add_field_method_get(effects::VALUE, |_, this| Ok(this.1));
+        fields.add_field_method_get("Envelope", |_, this| Ok(this.2));
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_KEYPOINT);
     }
 }
@@ -58,7 +59,7 @@ pub(crate) struct LuaNumberSequence(pub(crate) Vec<(f32, f32)>);
 impl UserData for LuaNumberSequence {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(effects::KEYPOINTS, |_, this| {
-            Ok(this.0.iter().map(|&(t, v)| NumberKeypoint(t, v)).collect::<Vec<_>>())
+            Ok(this.0.iter().map(|&(t, v)| NumberKeypoint(t, v, 0.0)).collect::<Vec<_>>())
         });
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_SEQUENCE);
     }
@@ -232,6 +233,10 @@ fn emitter(lua: &Lua, id: InstanceId) -> mlua::Result<()> {
 
 pub(crate) fn add_instance_methods<M: UserDataMethods<crate::bindings::LuaInstance>>(m: &mut M) {
     m.add_method(effects::EMIT, |lua, this, count: Option<f64>| {
+        let class = crate::bindings::class_of(lua, this.0)?;
+        if crate::lenient::api_class(lua, this.0, class) == "ParticleEmitter2D" {
+            return Ok(());
+        }
         emitter(lua, this.0)?;
         let count = count.unwrap_or(16.0).clamp(0.0, 1000.0) as u32;
         host(lua).world.borrow_mut().emits.push((this.0, count));
@@ -267,7 +272,9 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         lib(&|t| {
             t.set(
                 constructors::NEW,
-                lua.create_function(|_, (time, v): (f32, f32)| Ok(NumberKeypoint(time, v)))?,
+                lua.create_function(|_, (time, v, envelope): (f32, f32, Option<f32>)| {
+                    Ok(NumberKeypoint(time, v, envelope.unwrap_or(0.0).max(0.0)))
+                })?,
             )
         })?,
     )?;

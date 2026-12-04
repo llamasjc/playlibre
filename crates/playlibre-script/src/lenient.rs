@@ -76,6 +76,18 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
     more?.call::<()>((layer.clone(), lua.globals()))?;
     layer.get::<Function>("add_enums")?.call::<()>((enum_lib.clone(), crate::reflection::enums(lua)?))?;
+    layer.set(
+        "typed",
+        lua.create_function(|lua, (name, index, new_index): (String, Function, Function)| {
+            match TYPED.iter().position(|n| *n == name) {
+                Some(0) => lua.create_userdata(Typed::<0>(index, new_index)),
+                Some(1) => lua.create_userdata(Typed::<1>(index, new_index)),
+                Some(2) => lua.create_userdata(Typed::<2>(index, new_index)),
+                Some(3) => lua.create_userdata(Typed::<3>(index, new_index)),
+                _ => Err(mlua::Error::runtime(format!("no value type {name}"))),
+            }
+        })?,
+    )?;
     layer.get::<Function>("globals")?.call::<()>(())?;
     crate::animation::install_layer(lua, &layer)?;
     // What the engine says a humanoid's character is doing (climbing,
@@ -982,4 +994,24 @@ pub(crate) fn new_signal(lua: &Lua) -> mlua::Result<Value> {
 /// Pages of `rows` (a list), `size` to a page, like the documented `Pages` objects.
 pub(crate) fn list_pages(lua: &Lua, rows: Table, size: usize) -> mlua::Result<Value> {
     layer(lua)?.get::<Function>("list_pages")?.call((rows, size.max(1)))
+}
+
+const TYPED: [&str; 4] = ["InstanceHandle", "SecurityCapabilities", "User", "CatalogSearchParams"];
+
+/// A value type made in the layer, so `typeof` gives its name.
+struct Typed<const N: usize>(Function, Function);
+
+impl<const N: usize> mlua::UserData for Typed<N> {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, TYPED[N]);
+    }
+
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods
+            .add_meta_method(mlua::MetaMethod::Index, |_, this, (key,): (Value,)| this.0.call::<Value>(key));
+        methods.add_meta_method(mlua::MetaMethod::NewIndex, |_, this, (key, value): (Value, Value)| {
+            this.1.call::<()>((key, value))
+        });
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok(TYPED[N]));
+    }
 }

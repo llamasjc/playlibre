@@ -13,8 +13,18 @@ fn db() -> &'static ReflectionDatabase<'static> {
     rbx_reflection_database::get_bundled()
 }
 
+/// Classes newer than the class database: name, then the class it comes from.
+const NEWER: &[(&str, &str)] = &[("AnimationPlayer", "Instance"), ("ParticleEmitter2D", "Instance")];
+
+fn newer_class(name: &str) -> Option<&'static str> {
+    NEWER.iter().find(|(n, _)| *n == name).map(|(_, base)| *base)
+}
+
 /// Whether `class` (or a class it comes from) is called `ancestor`.
 pub(crate) fn class_is_a(class: &str, ancestor: &str) -> bool {
+    if let Some(base) = newer_class(class) {
+        return class == ancestor || class_is_a(base, ancestor);
+    }
     let mut current = db().classes.get(class);
     while let Some(c) = current {
         if c.name == ancestor {
@@ -27,16 +37,21 @@ pub(crate) fn class_is_a(class: &str, ancestor: &str) -> bool {
 
 /// Whether instances of `name` can be made with `Instance.new`.
 pub(crate) fn is_creatable(name: &str) -> bool {
-    db().classes.get(name).is_some_and(|c| {
-        !c.tags.contains(&rbx_reflection::ClassTag::NotCreatable)
-            && !c.tags.contains(&rbx_reflection::ClassTag::Service)
-    })
+    newer_class(name).is_some()
+        || db().classes.get(name).is_some_and(|c| {
+            !c.tags.contains(&rbx_reflection::ClassTag::NotCreatable)
+                && !c.tags.contains(&rbx_reflection::ClassTag::Service)
+        })
 }
 
 /// The class and the classes it comes from, nearest first.
 pub(crate) fn lineage(name: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
     let mut current = db().classes.get(name);
+    if let Some((n, base)) = NEWER.iter().find(|(n, _)| *n == name) {
+        out.push(*n);
+        current = db().classes.get(*base);
+    }
     while let Some(c) = current {
         out.push(c.name);
         current = c.superclass.and_then(|s| db().classes.get(s));
@@ -223,10 +238,37 @@ pub(crate) fn enum_number(name: &str, item: &str) -> Option<u32> {
     }
 }
 
+fn newer_enums() -> impl Iterator<Item = (&'static str, Vec<(&'static str, u32)>)> {
+    include_str!("enums.txt").lines().filter_map(|line| {
+        let mut parts = line.split(' ');
+        let name = parts.next()?;
+        let items = parts
+            .filter_map(|p| {
+                let (k, v) = p.split_once('=')?;
+                Some((k, v.parse().ok()?))
+            })
+            .collect();
+        Some((name, items))
+    })
+}
+
 pub(crate) fn enums(lua: &Lua) -> mlua::Result<Table> {
+    let mut all: std::collections::BTreeMap<&str, Vec<(&str, u32)>> =
+        db().enums.iter().map(|(name, e)| (*name, e.items.iter().map(|(k, v)| (*k, *v)).collect())).collect();
+    for (name, items) in lens::ENUMS {
+        all.entry(name).or_insert_with(|| items.to_vec());
+    }
+    for (name, items) in newer_enums() {
+        let list = all.entry(name).or_default();
+        for (k, v) in items {
+            match list.iter_mut().find(|(n, _)| *n == k) {
+                Some(found) => found.1 = v,
+                None => list.push((k, v)),
+            }
+        }
+    }
     let out = lua.create_table()?;
-    for (name, e) in &db().enums {
-        let mut items: Vec<(&str, u32)> = e.items.iter().map(|(k, v)| (*k, *v)).collect();
+    for (name, mut items) in all {
         items.sort_by_key(|(k, v)| (*v, *k));
         let list = lua.create_table()?;
         for (k, v) in items {
@@ -235,20 +277,7 @@ pub(crate) fn enums(lua: &Lua) -> mlua::Result<Table> {
                 Value::Integer(v as mlua::Integer),
             ])?)?;
         }
-        out.raw_set(*name, list)?;
-    }
-    for (name, items) in lens::ENUMS {
-        if db().enums.contains_key(name) {
-            continue;
-        }
-        let list = lua.create_table()?;
-        for (k, v) in *items {
-            list.raw_push(lua.create_sequence_from([
-                Value::String(lua.create_string(k)?),
-                Value::Integer(*v as mlua::Integer),
-            ])?)?;
-        }
-        out.raw_set(*name, list)?;
+        out.raw_set(name, list)?;
     }
     Ok(out)
 }

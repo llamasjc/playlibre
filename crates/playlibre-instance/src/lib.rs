@@ -514,7 +514,6 @@ impl ClassKind {
                 self,
                 ClassKind::Player
                     | ClassKind::PlayerGui
-                    | ClassKind::Backpack
                     | ClassKind::PlayerScripts
                     | ClassKind::StarterPlayerScripts
                     | ClassKind::StarterCharacterScripts

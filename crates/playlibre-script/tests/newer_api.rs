@@ -1,0 +1,105 @@
+//! Services, classes, types and library functions from the newer reference API.
+
+use playlibre_instance::InstanceTree;
+use playlibre_script::ScriptRuntime;
+
+fn output(src: &str) -> Vec<String> {
+    let rt = ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+    if let Err(err) = rt.run("test", src) {
+        panic!("script failed: {err}");
+    }
+    rt.take_output().into_iter().map(|l| l.text).collect()
+}
+
+#[test]
+fn newer_enums_and_items() {
+    assert_eq!(
+        output(
+            r#"
+            print(Enum.Platform.None.Value, Enum.AccessoryType.TShirt.Value, Enum.Font.BuilderSans.Value)
+            print(Enum.ProjectionType.Orthographic.Value, #Enum.TextChatCommandMatchMode:GetEnumItems())
+            "#
+        ),
+        ["22 9 46", "1 3"]
+    );
+}
+
+#[test]
+fn encoding_service() {
+    assert_eq!(
+        output(
+            r#"
+            local E = game:GetService("EncodingService")
+            local b = E:Base64Encode(buffer.fromstring("hello"))
+            print(buffer.tostring(b), buffer.tostring(E:Base64Decode(b)))
+            local h = E:ComputeStringHash("abc", Enum.HashAlgorithm.Sha256)
+            print(#h, string.format("%02x%02x", h:byte(1), h:byte(2)))
+            local text = string.rep("abcdef", 1000)
+            local z = Enum.CompressionAlgorithm.Zstd
+            local c = E:CompressBuffer(buffer.fromstring(text), z)
+            print(buffer.len(c) < 1000, E:GetDecompressedBufferSize(c, z), buffer.tostring(E:DecompressBuffer(c, z)) == text)
+            "#
+        ),
+        ["aGVsbG8= hello", "32 ba78", "true 6000 true"]
+    );
+}
+
+#[test]
+fn library_functions() {
+    assert_eq!(
+        output(
+            r#"
+            local b = buffer.create(12)
+            buffer.writevectorf32x3(b, 0, Vector3.new(1, 2, 3))
+            print(buffer.readvectorf32x2(b, 4))
+            for a, z in utf8.graphemes("ae\u{301}x") do print(a, z) end
+            print(#utf8.nfdnormalize("\u{e9}"), #utf8.nfcnormalize("e\u{301}"))
+            debug.setmemorycategory("X")
+            print(debug.getmemorycategory())
+            local co = coroutine.create(function(a) coroutine.yield() return a * 2 end)
+            coroutine.finally(co, function(...) print("done", ...) end)
+            coroutine.resume(co, 21)
+            coroutine.resume(co)
+            local e = coroutine.create(function() error("boom", 0) end)
+            coroutine.finally(e, print)
+            coroutine.resume(e)
+            "#
+        ),
+        ["2, 3, 0", "1 1", "2 4", "5 5", "3 2", "X", "done finished 42", "error boom"]
+    );
+}
+
+#[test]
+fn services_classes_and_types() {
+    assert_eq!(
+        output(
+            r#"
+            local m = game:GetService("MatchmakingService")
+            m:SetServerAttribute("a", 5)
+            print(m:GetServerAttribute("a"), game:GetService("VirtualUser").Name)
+            local a = Instance.new("AnimationPlayer")
+            a:Play()
+            print(a.IsPlaying, a:IsA("Instance"), Instance.new("ParticleEmitter2D").EmissionMode, Instance.new("Backpack").ClassName)
+            print(Color3.new(0, 0, 0):GetContrastRatio(Color3.new(1, 1, 1)), NumberSequenceKeypoint.new(0, 1, 0.5).Envelope)
+            local p = Instance.new("Part", workspace)
+            local params = RaycastParams.new()
+            params.ExcludeInstances = { p }
+            print(workspace:Raycast(Vector3.new(0, -5, 0), Vector3.new(0, 10, 0), params))
+            print(typeof(InstanceHandle.new(p)), InstanceHandle.new(p):Get() == p)
+            local caps = SecurityCapabilities.new(Enum.SecurityCapability.Players)
+            print(caps:Contains(Enum.SecurityCapability.Players), caps:Remove(Enum.SecurityCapability.Players):Contains(Enum.SecurityCapability.Players))
+            local u = User.fromId(5000000000000)
+            print(User.fromString(u:ToString()).Id == u.Id, typeof(CatalogSearchParams.new()))
+            "#
+        ),
+        [
+            "5 VirtualUser",
+            "true true Enum.ParticleEmitter2DEmissionMode.Point Backpack",
+            "21 0.5",
+            "nil",
+            "InstanceHandle true",
+            "true false",
+            "true CatalogSearchParams",
+        ]
+    );
+}

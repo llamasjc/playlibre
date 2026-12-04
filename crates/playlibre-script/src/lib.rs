@@ -26,6 +26,7 @@ mod calls;
 mod compat;
 pub mod drawn;
 mod effects;
+mod encoding;
 mod fast;
 pub mod filter;
 mod items;

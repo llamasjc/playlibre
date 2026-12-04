@@ -850,6 +850,26 @@ return {
 }
 "##;
 
+fn as_color3(v: &Value) -> Option<Color3> {
+    match v {
+        Value::UserData(ud) => ud.borrow::<LuaColor3>().ok().map(|c| c.0),
+        _ => None,
+    }
+}
+
+fn luminance(c: Color3) -> f64 {
+    let linear = |v: f32| {
+        let v = f64::from(v.clamp(0.0, 1.0));
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+fn contrast(a: Color3, b: Color3) -> f64 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 impl UserData for LuaColor3 {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         use names::color3::*;
@@ -874,6 +894,31 @@ impl UserData for LuaColor3 {
         });
         methods.add_method(names::color3::TO_HSV, |_, this, ()| Ok(crate::calls::to_hsv(this.0)));
         methods.add_method(names::color3::TO_HEX, |_, this, ()| Ok(crate::calls::to_hex(this.0)));
+        methods.add_method("GetLuminance", |_, this, ()| Ok(luminance(this.0)));
+        methods.add_method("GetContrastRatio", |_, this, other: Value| {
+            let other =
+                as_color3(&other).ok_or_else(|| mlua::Error::runtime("GetContrastRatio expects a Color3"))?;
+            Ok(contrast(this.0, other))
+        });
+        methods.add_method("GetContrastingColor", |_, this, others: mlua::Variadic<Value>| {
+            let mut list = Vec::new();
+            for v in others.iter() {
+                list.push(
+                    as_color3(v)
+                        .ok_or_else(|| mlua::Error::runtime("GetContrastingColor expects Color3s"))?,
+                );
+            }
+            if list.is_empty() {
+                list = vec![Color3::new(0.0, 0.0, 0.0), Color3::new(1.0, 1.0, 1.0)];
+            }
+            let mut best = list[0];
+            for c in &list[1..] {
+                if contrast(this.0, *c) > contrast(this.0, best) {
+                    best = *c;
+                }
+            }
+            Ok(LuaColor3(best))
+        });
         methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
             let colour = |v: &Value| match v {
                 Value::UserData(ud) => ud.borrow::<LuaColor3>().ok().map(|c| c.0),
@@ -1492,6 +1537,9 @@ impl UserData for LuaInstance {
                 return Ok(Value::UserData(lua.create_userdata(TweenService)?));
             }
             if let Some(service) = crate::services::get_service(lua, &name)? {
+                return Ok(service);
+            }
+            if let Some(service) = crate::encoding::get_service(lua, &name)? {
                 return Ok(service);
             }
             if let Some(service) = crate::calls::get_service(lua, &name)? {
@@ -3049,6 +3097,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     crate::services::install(lua)?;
     crate::world::install(lua)?;
     crate::compat::install(lua)?;
+    crate::encoding::install(lua)?;
     lua.set_named_registry_value(WAIT_FOR_CHILD_FN, wait_for_child)?;
     g.set(globals::REQUIRE, require)?;
 

@@ -885,6 +885,44 @@ struct QueryOptions {
     respect_can_collide: bool,
     brute_force: bool,
     collision_group: Option<String>,
+    exclude: Option<Vec<InstanceId>>,
+    include: Option<Vec<InstanceId>>,
+    margin: f32,
+    size_gradient: f32,
+    tolerance: f32,
+}
+
+impl QueryOptions {
+    fn lets_through(&self, tree: &playlibre_instance::InstanceTree, part: InstanceId) -> bool {
+        let within = |list: &[InstanceId]| {
+            list.iter().any(|f| *f == part || tree.is_descendant_of(part, *f).unwrap_or(false))
+        };
+        !self.exclude.as_deref().is_some_and(within) && self.include.as_deref().is_none_or(within)
+    }
+}
+
+fn optional_list(lua: &Lua, list: &Option<Vec<InstanceId>>) -> mlua::Result<Value> {
+    match list {
+        None => Ok(Value::Nil),
+        Some(ids) => Ok(Value::Table(lua.create_sequence_from(
+            ids.iter().map(|id| push_instance(lua, *id)).collect::<mlua::Result<Vec<_>>>()?,
+        )?)),
+    }
+}
+
+fn set_optional_list(value: Value, name: &str) -> mlua::Result<Option<Vec<InstanceId>>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::Table(t) => instance_list(t).map(Some),
+        _ => Err(runtime_err(format!("{name} must be a list of Instances or nil"))),
+    }
+}
+
+fn checked(value: f64, least: f64, most: f64, name: &str) -> mlua::Result<f32> {
+    if !value.is_finite() || value < least {
+        return Err(runtime_err(format!("{name} must be finite and at least {least}")));
+    }
+    Ok(value.min(most) as f32)
 }
 
 /// Adds the settings in [`QueryOptions`] to a query type's fields.
@@ -910,6 +948,16 @@ macro_rules! query_options {
         });
         $fields.add_field_method_set("CollisionGroup", |_, this, v: String| {
             this.more.collision_group = Some(v);
+            Ok(())
+        });
+        $fields.add_field_method_get("ExcludeInstances", |lua, this| optional_list(lua, &this.more.exclude));
+        $fields.add_field_method_set("ExcludeInstances", |_, this, v: Value| {
+            this.more.exclude = set_optional_list(v, "ExcludeInstances")?;
+            Ok(())
+        });
+        $fields.add_field_method_get("IncludeInstances", |lua, this| optional_list(lua, &this.more.include));
+        $fields.add_field_method_set("IncludeInstances", |_, this, v: Value| {
+            this.more.include = set_optional_list(v, "IncludeInstances")?;
             Ok(())
         });
     };
@@ -958,6 +1006,16 @@ impl UserData for RaycastParams {
             }
         });
         query_options!(fields);
+        fields.add_field_method_get("Margin", |_, this| Ok(this.more.margin));
+        fields.add_field_method_set("Margin", |_, this, v: f64| {
+            this.more.margin = checked(v, 0.0, f64::MAX, "Margin")?;
+            Ok(())
+        });
+        fields.add_field_method_get("SizeGradient", |_, this| Ok(this.more.size_gradient));
+        fields.add_field_method_set("SizeGradient", |_, this, v: f64| {
+            this.more.size_gradient = checked(v, -1.0, f64::MAX, "SizeGradient")?;
+            Ok(())
+        });
         fields.add_meta_field(MetaMethod::Type, raycast::PARAMS_TYPE_NAME);
     }
 
@@ -1003,6 +1061,11 @@ impl UserData for OverlapParams {
             Ok(())
         });
         query_options!(fields);
+        fields.add_field_method_get("Tolerance", |_, this| Ok(this.more.tolerance));
+        fields.add_field_method_set("Tolerance", |_, this, v: f64| {
+            this.more.tolerance = checked(v.max(0.0), 0.0, 0.05, "Tolerance")?;
+            Ok(())
+        });
         fields.add_meta_field(MetaMethod::Type, names::overlap::PARAMS_TYPE_NAME);
     }
 
@@ -1064,6 +1127,7 @@ fn query(
                     RaycastFilterType::Exclude => !listed(part),
                     RaycastFilterType::Include => listed(part),
                 }
+                && params.more.lets_through(&tree, part)
         };
         match scope {
             None => geometry::parts_in_indexed(
@@ -1151,6 +1215,7 @@ fn workspace_raycast(
                     RaycastFilterType::Exclude => !listed(part),
                     RaycastFilterType::Include => listed(part),
                 }
+                && params.more.lets_through(&tree, part)
         };
         let hit = match scope {
             None => geometry::raycast_indexed(
