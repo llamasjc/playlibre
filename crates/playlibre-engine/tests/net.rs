@@ -1408,3 +1408,67 @@ fn a_local_copy_held_by_its_joints_stays_up_on_a_joined_computer() {
     }
     assert!(log.contains(&"torso at 3.0".to_owned()), "{log:?}");
 }
+
+#[test]
+fn a_crown_the_host_welds_to_a_joined_players_head_goes_with_them() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Crown",
+        r#"
+        game.Players.PlayerAdded:Connect(function(player)
+            local char = player.Character or player.CharacterAdded:Wait()
+            local head = char:WaitForChild("Head")
+            task.wait(1)
+            local crown = Instance.new("Model")
+            crown.Name = "KingCrown"
+            local ring = Instance.new("Part")
+            ring.Name = "Ring"
+            ring.Size = Vector3.new(3, 1, 3)
+            ring.Parent = crown
+            local jewel = Instance.new("Part")
+            jewel.Name = "Jewel"
+            jewel.Size = Vector3.new(0.5, 0.5, 0.5)
+            jewel.Parent = crown
+            crown.PrimaryPart = ring
+            crown:PivotTo(head.CFrame * CFrame.new(0, 1, 0))
+            jewel.CFrame = ring.CFrame * CFrame.new(0, 0.75, 0)
+            for _, p in ipairs({ ring, jewel }) do
+                p.CanCollide, p.CanTouch, p.CanQuery = false, false, false
+                p.Massless = true
+            end
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1 = ring, jewel
+            w.Parent = jewel
+            local w2 = Instance.new("WeldConstraint")
+            w2.Part0, w2.Part1 = head, ring
+            w2.Parent = ring
+            crown.Parent = char
+        end)
+        "#,
+    );
+    let tree = Rc::new(RefCell::new(tree));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let crown = |g: &PlaySession| {
+        let c = g.character()?;
+        let t = g.runtime().tree().borrow();
+        let k = t.find_first_child(c.model, "KingCrown").ok()??;
+        let ring = t.find_first_child(k, "Ring").ok()??;
+        let head = t.find_first_child(c.model, "Head").ok()??;
+        Some((t.get_vec3(head, Property::Position)?, t.get_vec3(ring, Property::Position)?))
+    };
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| crown(g).is_some());
+    let (start, _) = crown(&guest).unwrap();
+    let walk = CharacterInput { move_dir: Vec3::new(0.0, 0.0, 1.0), ..CharacterInput::default() };
+    until(&mut host, &mut guest, walk, |_, g| crown(g).is_some_and(|(h, _)| h.z > start.z + 15.0));
+    let (h, r) = crown(&guest).unwrap();
+    let gap = r - h;
+    assert!(gap.x.abs() < 0.3 && (gap.y - 1.0).abs() < 0.3 && gap.z.abs() < 0.3, "head {h:?} crown {r:?}");
+}

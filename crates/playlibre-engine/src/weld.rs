@@ -365,6 +365,32 @@ impl Welds {
         }
     }
 
+    /// On a joined computer: puts what is welded to our own character on it.
+    pub fn carry_within(&mut self, tree: &mut InstanceTree, model: InstanceId) {
+        let inside = |p: InstanceId| tree.is_descendant_of(p, model).unwrap_or(false);
+        let mut carried = HashMap::new();
+        for parts in assemblies(tree) {
+            let root = root_of(tree, &parts);
+            if !inside(root) {
+                continue;
+            }
+            let Some(root_pose) = pose(tree, root) else { continue };
+            for &part in &parts {
+                if part == root || !inside(part) {
+                    continue;
+                }
+                let Some(now) = pose(tree, part) else { continue };
+                let carry = match self.carried.get(&part) {
+                    Some(c) if c.root == root && c.placed == now => *c,
+                    _ => Carry { root, offset: cframe(root_pose).inverse() * cframe(now), placed: now },
+                };
+                carried.insert(part, carry);
+            }
+        }
+        self.carried = carried;
+        self.after_physics(tree);
+    }
+
     /// The part physics moves for `part`: its assembly's root, or itself.
     pub fn root_for(&self, part: InstanceId) -> InstanceId {
         self.carried.get(&part).map_or(part, |c| c.root)
