@@ -47,6 +47,7 @@ pub fn play_ui(
     mut capture: ResMut<InputCapture>,
     cameras: Query<(&Camera, &GlobalTransform), With<CameraRig>>,
     time: Res<Time>,
+    render_scale: Res<crate::render_scale::RenderScale>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if !crate::theme::install(&ctx) {
@@ -112,9 +113,19 @@ pub fn play_ui(
     let mut hotbar_hit: Vec<(usize, egui::Rect)> = Vec::new();
     let mut typed: Option<(Option<InstanceId>, bool)> = None;
     let camera = cameras.single().ok();
+    let world_picture = render_scale.image.as_ref().map(|image| {
+        contexts
+            .image_id(image)
+            .unwrap_or_else(|| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(image.id())))
+    });
     let mut root = root_ui(&ctx);
     let central = egui::CentralPanel::no_frame()
         .show(&mut root, |ui| {
+            if let Some(picture) = world_picture {
+                let whole = ctx.viewport_rect();
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                ui.painter().with_clip_rect(whole).image(picture, whole, uv, Color32::WHITE);
+            }
             if let Some((cam, gt)) = camera
                 && cam.is_active
             {

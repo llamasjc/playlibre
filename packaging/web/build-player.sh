@@ -18,6 +18,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="${1:-$root/target/web-player}"
 tools="${PLAYLIBRE_WEB_TOOLS:-$HOME/.cache/playlibre-web-tools}"
 WASI_SDK_VERSION=30
+BINARYEN_VERSION=128
 LLVM_TAG=llvmorg-21.1.8
 mkdir -p "$tools" "$out"
 out="$(cd "$out" && pwd)"
@@ -68,6 +69,14 @@ if [ ! -f "$eh/libcxxabi_eh.a" ]; then
     ln -sf "$libs/libc++.a" "$eh/libstdc++.a"
 fi
 
+binaryen="$tools/binaryen-version_$BINARYEN_VERSION"
+if [ ! -x "$binaryen/bin/wasm-opt" ]; then
+    echo "== Downloading Binaryen $BINARYEN_VERSION"
+    rm -rf "$binaryen"
+    curl -fsSL --retry 3 "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" \
+        | tar xz -C "$tools"
+fi
+
 # The same wasm-bindgen as Cargo.lock, or the page and the module disagree.
 bindgen_version="$(grep -A1 '^name = "wasm-bindgen"$' "$root/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p')"
 if ! wasm-bindgen --version 2>/dev/null | grep -q " $bindgen_version\$"; then
@@ -81,10 +90,20 @@ export CC_wasm32_unknown_unknown="$sdk/bin/clang"
 export CXX_wasm32_unknown_unknown="$sdk/bin/clang++"
 export AR_wasm32_unknown_unknown="$sdk/bin/llvm-ar"
 # Luau runs its errors on longjmp, made of WebAssembly exceptions, like its parser's.
-export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS"
-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
+export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS -msimd128"
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -C target-feature=+simd128 -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
 cd "$root"
 cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir "$out" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
+wasm="$out/playlibre_web_bg.wasm"
+"$binaryen/bin/wasm-opt" -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+    --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
+    "$wasm" -o "$wasm.opt"
+mv "$wasm.opt" "$wasm"
+for f in "$wasm" "$out/playlibre_web.js"; do
+    gzip -9kf "$f"
+    zstd -19 -qf "$f"
+    if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
+done
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"
 ls -l "$out"

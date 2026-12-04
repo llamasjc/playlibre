@@ -1701,7 +1701,7 @@ impl GraphicsQuality {
     /// Not on phones and tablets: the extra depth pass costs them more than
     /// it saves.
     pub fn occlusion_culling(&self) -> bool {
-        !self.phone && !self.software
+        !self.phone && !self.software && !cfg!(target_arch = "wasm32")
     }
 
     pub fn bloom(&self) -> bool {
@@ -1709,7 +1709,7 @@ impl GraphicsQuality {
     }
 
     pub fn neon_bloom(&self) -> bool {
-        self.look() >= if self.phone { 6 } else { 4 }
+        self.look() >= if self.phone { 8 } else { 4 }
     }
 
     /// How many point and spot lights are drawn (the nearest ones).
@@ -4196,7 +4196,7 @@ mod tests {
             q.frame(1.0 / 60.0);
         }
         assert_eq!(q.level, 6);
-        assert!(!q.smoothing() && !q.bloom(), "the costliest effects stay off");
+        assert!(!q.smoothing() && !q.bloom() && !q.neon_bloom(), "the costliest effects stay off");
         // Picking a level by hand still reaches the top.
         q.set(false, 10);
         assert!(q.smoothing() && q.bloom() && q.shadows());
