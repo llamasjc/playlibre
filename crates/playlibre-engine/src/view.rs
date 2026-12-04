@@ -242,6 +242,10 @@ const DETAIL_MIN: f32 = 300.0;
 
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
+/// Frames the rolling look takes to go through the whole workspace.
+const ROLL_FRAMES: usize = 30;
+/// How far the camera moves in a frame, in studs, to count as a jump.
+const JUMP: f32 = 64.0;
 
 /// Nanoseconds spent copying parts into the 3D view, for the speed report.
 static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -305,6 +309,9 @@ struct PartSync {
     part_appearance: FastMap<InstanceId, InstanceId>,
     work: Vec<InstanceId>,
     once: FastSet<InstanceId>,
+    /// The parts the rolling look goes through, and how far it got.
+    roll: Vec<InstanceId>,
+    roll_at: usize,
 }
 
 impl PartSync {
@@ -592,24 +599,22 @@ fn sync_parts(
     let budget = if loading { SPAWN_BUDGET * 4 } else { SPAWN_BUDGET };
     let small = quality.as_ref().map_or(1.0, |q| q.small_part_reach());
     let tree_ptr = std::rc::Rc::as_ptr(&engine.tree) as usize;
-    let (epoch, _) = tree.touched_since(0);
+    let (epoch, _) = tree.touched_since(sync.read);
     sync.frames += 1;
-    let full = sync.tree != tree_ptr
-        || sync.epoch != epoch
-        || tree.touched_len() < sync.read
-        || sync.frames.is_multiple_of(120);
-    let moved_far = match (eye, sync.eye) {
-        (Some(e), Some(old)) => e.distance(old) > 8.0,
-        (a, b) => a.is_some() != b.is_some(),
-    };
-    let periodic = limited && (moved_far || sync.frames.is_multiple_of(30));
-    let scan = full || sync.structure != tree.workspace_structure() || sync.pending || periodic;
+    let full = sync.tree != tree_ptr || sync.epoch != epoch || tree.touched_len() < sync.read;
+    let jumped = limited
+        && match (eye, sync.eye) {
+            (Some(e), Some(old)) => e.distance(old) > JUMP,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+    sync.eye = eye;
+    let scan = full || jumped || sync.structure != tree.workspace_structure() || sync.pending;
     // When only parts came or went (a game building its world adds some
     // nearly every frame), just those are looked at, from the tree's log of
     // what moved, instead of every part in the workspace.
     let (moved_epoch, came_or_went) = tree.moved_since(sync.moved_read);
     let incremental =
-        scan && !full && !periodic && moved_epoch == sync.moved_epoch && came_or_went.len() < 20_000;
+        scan && !full && !jumped && moved_epoch == sync.moved_epoch && came_or_went.len() < 20_000;
 
     let mut work = std::mem::take(&mut sync.work);
     let mut once = std::mem::take(&mut sync.once);
@@ -653,7 +658,7 @@ fn sync_parts(
         }
     }
     sync.tree = tree_ptr;
-    sync.epoch = epoch;
+    sync.epoch = tree.touched_epoch();
     sync.read = tree.touched_len();
     // Like the reference platform's streaming: while playing, only parts within the
     // workspace's streaming radius of the camera are drawn, and new parts
@@ -736,13 +741,11 @@ fn sync_parts(
         sync.pending = !sync.backlog.is_empty();
     } else if scan {
         sync.structure = tree.workspace_structure();
-        sync.eye = eye;
         let live: Vec<InstanceId> = tree.descendants_of_class(tree.workspace(), ClassKind::Part);
         let live_set: FastSet<InstanceId> = live.iter().copied().collect();
-        // Out-of-range parts are measured again only when the camera moved
-        // a fair bit (or now and then); otherwise the ones measured before
-        // are skipped.
-        let measure = full || moved_far || sync.frames.is_multiple_of(30);
+        // Out-of-range parts are measured again only after a jump; otherwise
+        // the ones measured before are skipped.
+        let measure = full || jumped;
         if measure {
             sync.far.clear();
         }
@@ -792,6 +795,38 @@ fn sync_parts(
         work.extend(
             spawned.keys().copied().filter(|id| seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))),
         );
+    }
+    if incremental || !scan {
+        if sync.roll_at >= sync.roll.len() {
+            sync.roll = tree.descendants_of_class(tree.workspace(), ClassKind::Part);
+            sync.roll_at = 0;
+        }
+        let end = (sync.roll_at + sync.roll.len() / ROLL_FRAMES + 1).min(sync.roll.len());
+        let PartEntities(spawned, seen) = &mut *entities;
+        for i in sync.roll_at..end {
+            let id = sync.roll[i];
+            if tree.is_destroyed(id).unwrap_or(true) {
+                continue;
+            }
+            if let Some(entity) = spawned.get(&id) {
+                if limited && reach(id) > 1.1 {
+                    commands.entity(*entity).despawn();
+                    spawned.remove(&id);
+                    seen.remove(&id);
+                    sync.far.insert(id);
+                } else if seen.get(&id) != Some(&tree.revision(id).unwrap_or(0)) && once.insert(id) {
+                    work.push(id);
+                }
+            } else if limited
+                && reach(id) <= 1.0
+                && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false)
+                && once.insert(id)
+            {
+                sync.far.remove(&id);
+                work.push(id);
+            }
+        }
+        sync.roll_at = end;
     }
     sync.moved_epoch = tree.moved_epoch();
     sync.moved_read = tree.moved_len();
@@ -3811,7 +3846,7 @@ fn sync_decals(
     // did are looked at again (all of them when decals came or went, the
     // pictures or the player's own fading changed, or the tree is new).
     let tree_ptr = std::rc::Rc::as_ptr(&engine.tree) as usize;
-    let (epoch, _) = tree.touched_since(0);
+    let (epoch, _) = tree.touched_since(sync.read);
     let fade = (own.fade.to_bits(), own.model);
     let forget = pictures.seen.check();
     let full = sync.tree != tree_ptr
@@ -3828,7 +3863,7 @@ fn sync_decals(
     }
     if full {
         sync.tree = tree_ptr;
-        sync.epoch = epoch;
+        sync.epoch = tree.touched_epoch();
         sync.structure = tree.workspace_structure();
         sync.fade = fade;
         sync.ids = [ClassKind::Decal, ClassKind::Texture]
