@@ -7,9 +7,10 @@ use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 
 use mlua::{Lua, ffi};
-use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec3};
+use playlibre_instance::{CFrame, ClassKind, InstanceId, Property, PropertyValue, Vec3};
 
 use crate::bindings::{Host, LuaInstance, host};
+use crate::types::LuaCFrame;
 
 type Names = foldhash::HashMap<Box<[u8]>, Property>;
 
@@ -48,13 +49,18 @@ impl Members {
 const CACHE: c_int = ffi::lua_upvalueindex(2);
 const HOST: c_int = ffi::lua_upvalueindex(3);
 const META: c_int = ffi::lua_upvalueindex(4);
+const CFRAME_META: c_int = ffi::lua_upvalueindex(5);
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let probe = lua.create_userdata(LuaInstance(InstanceId::from_bits(0)))?;
+    let cframe = lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?;
     let cache: mlua::Table = lua.named_registry_value(crate::bindings::INSTANCE_CACHE)?;
     let host = host(lua) as *const Host as *mut c_void;
     unsafe {
-        lua.exec_raw::<()>((probe, cache), |state| {
+        lua.exec_raw::<()>((probe, cache, cframe), |state| {
+            ffi::lua_getmetatable(state, 3);
+            let cframe_meta = ffi::lua_topointer(state, 4) as *mut c_void;
+            ffi::lua_settop(state, 2);
             ffi::lua_getmetatable(state, 1);
             let meta = ffi::lua_topointer(state, 3) as *mut c_void;
             let readonly = ffi::lua_getreadonly(state, 3);
@@ -66,7 +72,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 ffi::lua_pushvalue(state, 2);
                 ffi::lua_pushlightuserdata(state, host);
                 ffi::lua_pushlightuserdata(state, meta);
-                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 4, None);
+                ffi::lua_pushlightuserdata(state, cframe_meta);
+                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 5, None);
                 ffi::lua_rawsetfield(state, 3, name.as_ptr());
             }
             ffi::lua_setreadonly(state, 3, readonly);
@@ -209,9 +216,39 @@ fn write(
     true
 }
 
+unsafe fn incoming_cframe(state: *mut ffi::lua_State) -> Option<CFrame> {
+    unsafe {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, 3), ffi::lua_touserdata(state, CFRAME_META)) {
+            return None;
+        }
+        mlua::userdata::userdata_ptr::<LuaCFrame>(state, 3).map(|cf| (*cf).0)
+    }
+}
+
+fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
+    if crate::parallel::active() {
+        return false;
+    }
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+    let Ok(class) = tree.class(id) else { return false };
+    if !class.is_physical() {
+        return false;
+    }
+    if tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos)).is_err() {
+        return false;
+    }
+    let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(cf.rot.to_orientation()));
+    drop(tree);
+    crate::bindings::note_move(host, id);
+    true
+}
+
 unsafe extern "C-unwind" fn new_index(state: *mut ffi::lua_State) -> c_int {
     unsafe {
         let done = match (instance(state), key(state)) {
+            (Some((id, host)), Some(b"CFrame")) => {
+                incoming_cframe(state).is_some_and(|cf| write_cframe(host, id, cf))
+            }
             (Some((id, host)), Some(key)) => write(host, id, key, |p| incoming(state, p)),
             _ => false,
         };
