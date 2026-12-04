@@ -76,26 +76,56 @@ pub fn base_grading() -> ColorGrading {
     out
 }
 
-/// The colour grading the tree's colour correction asks for (the default
-/// when there's none).
+fn effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
+    let ws = tree.workspace();
+    let camera = tree.find_first_child_of_class(ws, ClassKind::Camera).ok().flatten();
+    [tree.service(ClassKind::Lighting), camera]
+        .into_iter()
+        .flatten()
+        .flat_map(|holder| tree.children(holder).map(|c| c.to_vec()).unwrap_or_default())
+        .filter(|c| tree.class(*c) == Ok(class) && tree.get_bool(*c, Property::Enabled) != Some(false))
+        .collect()
+}
+
+/// The colour grading the tree's colour corrections ask for, all of them
+/// stacked (the default when there's none).
 pub fn grading(tree: &InstanceTree) -> ColorGrading {
     let mut out = base_grading();
-    let Some(id) = effect(tree, ClassKind::ColorCorrectionEffect) else { return out };
-    let n = |p| tree.get_number(id, p).unwrap_or(0.0) as f32;
-    out.global.exposure = n(Property::Brightness) * 2.0;
-    out.global.post_saturation *= (1.0 + n(Property::Saturation)).max(0.0);
-    let contrast = (1.0 + n(Property::Contrast)).max(0.0);
-    for section in [&mut out.shadows, &mut out.midtones, &mut out.highlights] {
+    let clock = tree
+        .service(ClassKind::Lighting)
+        .and_then(|l| tree.get_number(l, Property::ClockTime))
+        .unwrap_or(14.0) as f32;
+    let daylight = crate::view::sky_at(clock, 2.0).daylight;
+    out.global.post_saturation = 1.0 + (out.global.post_saturation - 1.0) * daylight;
+    let ids = effects(tree, ClassKind::ColorCorrectionEffect);
+    if ids.is_empty() {
+        return out;
+    }
+    let sum = |p| ids.iter().map(|id| tree.get_number(*id, p).unwrap_or(0.0) as f32).sum::<f32>();
+    out.global.exposure = sum(Property::Brightness) * 2.0;
+    out.global.post_saturation *= (1.0 + sum(Property::Saturation)).max(0.0);
+    let contrast = (1.0 + sum(Property::Contrast)).max(0.0);
+    for section in [&mut out.midtones, &mut out.highlights] {
         section.contrast *= contrast;
     }
-    // A tint warms (more red) or cools (more blue) the picture, and tints
-    // it green or magenta.
-    if let Some(tint) = tree.get_color(id, Property::TintColor) {
-        out.global.temperature = (tint.r - tint.b).clamp(-1.0, 1.0);
-        out.global.tint = ((tint.r + tint.b) / 2.0 - tint.g).clamp(-1.0, 1.0);
-        let strongest = tint.r.max(tint.g).max(tint.b);
-        if strongest < 1.0 {
-            out.global.exposure += strongest.max(0.01).log2();
+    let mut tint = Vec3::ONE;
+    for id in &ids {
+        if let Some(c) = tree.get_color(*id, Property::TintColor) {
+            tint *= Vec3::new(c.r, c.g, c.b);
+        }
+    }
+    if tint != Vec3::ONE {
+        // The tint multiplies the picture: white becomes the tint.
+        let lin = Color::srgb(tint.x, tint.y, tint.z).to_linear();
+        let (r, g, b) = (lin.red, lin.green, lin.blue);
+        let x = 0.4124 * r + 0.3576 * g + 0.1805 * b;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = 0.0193 * r + 0.1192 * g + 0.9505 * b;
+        let sum = x + y + z;
+        if sum > 1e-4 {
+            out.global.temperature = (x / sum - 0.3127).clamp(-0.2, 0.2);
+            out.global.tint = (0.329 - y / sum).clamp(-0.2, 0.2);
+            out.global.exposure += y.max(0.01).log2();
         }
     }
     out
