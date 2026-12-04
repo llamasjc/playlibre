@@ -243,23 +243,6 @@ const DETAIL_MIN: f32 = 300.0;
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
 
-/// How far from the camera parts are drawn while playing: the workspace's
-/// `StreamingTargetRadius` (the reference platform's default is 1024 studs), or everything
-/// when its `StreamingEnabled` is off.
-fn streaming_radius(tree: &playlibre_instance::InstanceTree) -> f32 {
-    let ws = tree.workspace();
-    if matches!(
-        tree.get_extra(ws, "StreamingEnabled"),
-        Ok(Some(playlibre_instance::PropertyValue::Bool(false)))
-    ) {
-        return f32::INFINITY;
-    }
-    match tree.get_extra(ws, "StreamingTargetRadius") {
-        Ok(Some(playlibre_instance::PropertyValue::Number(r))) if r > 0.0 => (r as f32).max(64.0),
-        _ => 1024.0,
-    }
-}
-
 /// Nanoseconds spent copying parts into the 3D view, for the speed report.
 static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -502,8 +485,9 @@ fn step_session(
         took.0 = 0.0;
         return;
     };
-    if let Some(q) = quality {
+    if let Some(q) = &quality {
         session.set_graphics_level((!q.auto).then_some(q.level));
+        session.set_view_reach(q.view_distance());
     }
     // Clamp long frames (a window drag, a breakpoint) so physics stays sane.
     let dt = time.delta_secs().min(0.1);
@@ -590,9 +574,7 @@ fn sync_parts(
     let lens = lens_reach(1.0, fov);
     let detail = engine.is_playing();
     let radius = if detail {
-        // (No further than the camera sees at this graphics level.)
-        streaming_radius(&tree)
-            .min(quality.as_ref().map_or(f32::INFINITY, |q| lens_reach(q.view_distance(), fov) + 50.0))
+        quality.as_ref().map_or(f32::INFINITY, |q| lens_reach(q.view_distance(), fov) + 50.0)
     } else {
         f32::INFINITY
     };
@@ -1973,7 +1955,7 @@ fn update_lighting(
                 read(Property::FogEnd).unwrap_or(100_000.0),
             ),
             atmosphere.map(|a| atmosphere_fog(&tree, a)),
-            if engine.is_playing() { streaming_radius(&tree) } else { f32::INFINITY },
+            f32::INFINITY,
         )
     };
     let edge = lenses

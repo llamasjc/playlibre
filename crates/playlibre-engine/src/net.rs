@@ -78,6 +78,7 @@ const LOADING_APPLY_BUDGET: Duration = Duration::from_millis(30);
 /// How many instances a streamed player gets when joining, and then each
 /// step at most, nearest first.
 const STREAM_FIRST: usize = 5_000;
+const MAX_REACH: f64 = 2048.0;
 const STREAM_STEP: usize = 2_000;
 /// How many terrain chunks go each step at most, and how many steps apart
 /// a streamed player's terrain is looked at when it hasn't changed.
@@ -1011,6 +1012,9 @@ struct Peer {
     stream: Replicator,
     /// Areas `RequestStreamAroundAsync` asked to send them, until when.
     stream_requests: Vec<(Vec3, Instant)>,
+    /// How far their graphics level draws, sent further than the game's
+    /// streaming radius when it is bigger.
+    reach: f32,
     /// `PersistentPerPlayer` models `AddPersistentPlayer` added them to.
     persistent: HashSet<InstanceId>,
     logs: bool,
@@ -1052,6 +1056,7 @@ impl Peer {
             warned: false,
             stream: Replicator { split_motion: true, ..Replicator::default() },
             stream_requests: Vec::new(),
+            reach: 0.0,
             persistent: HashSet::new(),
             logs: false,
             fast_from: None,
@@ -1163,6 +1168,7 @@ impl Peer {
 /// A joined game: the connection and how the host's ids map to ours.
 pub(crate) struct Joined {
     conn: Conn,
+    reach: f32,
     /// The host's ids (as bits) to ours, and back.
     ids: HashMap<u64, InstanceId>,
     back: HashMap<InstanceId, u64>,
@@ -3055,6 +3061,7 @@ impl PlaySession {
             address: address.clone(),
             name: name.to_owned(),
             look: None,
+            reach: 0.0,
             calls: HashSet::new(),
             ended: false,
             turned_away: false,
@@ -3091,6 +3098,16 @@ impl PlaySession {
                 players.peek().is_some() && players.all(|p| p.lane_ready(host.udp.as_ref(), now))
             }
             Link::Alone => false,
+        }
+    }
+
+    /// Tells the host how far this computer draws, when joined.
+    pub fn set_view_reach(&mut self, far: f32) {
+        if let Link::Client(joined) = &mut self.link
+            && (joined.reach - far).abs() > 1.0
+        {
+            joined.conn.send(&json!({ "t": "reach", "far": far }));
+            joined.reach = far;
         }
     }
 
@@ -3562,6 +3579,11 @@ impl PlaySession {
                     peer.conn.keeps_alive = true;
                     continue;
                 }
+                if kind == "reach" {
+                    peer.reach =
+                        message.get("far").and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, MAX_REACH) as f32;
+                    continue;
+                }
                 let Some(index) = self.avatar_of(player) else { continue };
                 match kind {
                     "input" => self.avatars[index].input = input_from(&message),
@@ -3967,10 +3989,11 @@ impl PlaySession {
                 .or_else(|| t.get_ref(player, Property::Character).and_then(position_of))
                 .unwrap_or(spawn);
             points.push(centre);
+            let radius = radius.max(peer.reach);
             let focus = Focus {
                 points,
                 radius,
-                keep,
+                keep: if opportunistic { radius * 1.5 } else { keep },
                 always: always.clone(),
                 persistent: peer.persistent.clone(),
                 budget: if peer.fresh { STREAM_FIRST } else { STREAM_STEP },
