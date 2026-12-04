@@ -59,6 +59,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 pub const PROTOCOL: u64 = 8;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
+/// How hard messages sent while playing are compressed.
+const QUICK: flate2::Compression = flate2::Compression::new(2);
 /// The first byte of a compressed message, followed by the deflated
 /// message's length (four bytes, little-endian) and the deflated message.
 const PACKED: u8 = 0x01;
@@ -851,7 +853,7 @@ fn pack(line: &[u8]) -> Option<Vec<u8>> {
     use flate2::write::DeflateEncoder;
     let mut packed = Vec::with_capacity(line.len() / 4);
     packed.extend_from_slice(&[PACKED, 0, 0, 0, 0]);
-    let mut encoder = DeflateEncoder::new(packed, flate2::Compression::fast());
+    let mut encoder = DeflateEncoder::new(packed, QUICK);
     encoder.write_all(line).ok()?;
     let mut packed = encoder.finish().ok()?;
     let length = u32::try_from(packed.len() - PACKED_HEAD).ok()?;

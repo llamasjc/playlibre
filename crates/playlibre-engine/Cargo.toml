@@ -18,7 +18,7 @@ bevy.workspace = true
 rapier3d.workspace = true
 serde = "1"
 # Compresses long network messages (pure Rust).
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 data-encoding = "2"
 # Encrypts every connection (the Noise protocol, pure Rust). The raw split
 # gives the datagram lane keys of its own (see `lane`).
