@@ -15,50 +15,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  wait-for-main:
-    # A tag pushed with main starts two Release runs at once, and their Mac jobs
-    # queue for the same few Macs until GitHub cancels one. On a tag, wait for
-    # main's run of this commit to finish first. A push to main that raises the
-    # version builds nothing, as the tag's run builds that commit.
-    name: Wait for main
+  check:
+    name: Check version
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
     outputs:
       skip: ${{ steps.release.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push' && github.ref_type == 'branch'
-      - name: Check for a release
-        id: release
+      - id: release
         if: github.event_name == 'push' && github.ref_type == 'branch'
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml | head -n1)
           tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
           if [[ -z "$tagged" || "$tagged" == "$GITHUB_SHA" ]]; then
-            echo "v$version is released from its tag, not built here"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Wait for main's build of this commit
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          for _ in $(seq 120); do
-            left=$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status != "completed")] | length') || left=0
-            [[ "$left" == 0 ]] && exit 0
-            echo "main is still building this commit, checking again in 30 seconds"
-            sleep 30
-          done
-          echo "::warning::main was still building after an hour, carrying on anyway"
 
   build:
     name: Build (${{ matrix.name }})
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       actions: read
@@ -221,8 +198,8 @@ jobs:
 
   mac-half:
     name: Build (${{ matrix.name }})
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     # macos-15, not macos-latest: the newest image has few Macs, and jobs
     # waiting for one were cancelled after 15 minutes. iOS stays on the
     # newest, as App Store uploads need the latest SDK.
@@ -340,8 +317,8 @@ jobs:
 
   hub:
     name: Build (Hub server)
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -364,8 +341,8 @@ jobs:
 
   android-lib:
     name: Build (Android ${{ matrix.abi }})
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -537,8 +514,8 @@ jobs:
 
   ios:
     name: Build (iOS)
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: macos-latest
     # No continue-on-error: a release without the iOS app must not publish.
     env:
@@ -634,8 +611,8 @@ jobs:
   web-player:
     # Play in browser on the website: the engine built for WebAssembly.
     name: Build (browser player)
-    needs: wait-for-main
-    if: needs.wait-for-main.outputs.skip != 'true'
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
