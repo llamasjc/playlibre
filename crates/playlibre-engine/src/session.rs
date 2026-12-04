@@ -340,6 +340,7 @@ pub struct PlaySession {
     /// Steps since destroyed instances were last freed, and those that
     /// were destroyed then (see [`tidy`](Self::tidy)).
     tidy_steps: u32,
+    pub(crate) changes: Vec<playlibre_instance::Change>,
     doomed: Vec<InstanceId>,
     graphics_level: Option<Option<u8>>,
     /// Explosions still being drawn: where, how big, and how long ago.
@@ -409,6 +410,7 @@ impl PlaySession {
             exploded: Default::default(),
             died: Default::default(),
             tidy_steps: 0,
+            changes: Vec::new(),
             doomed: Vec::new(),
             graphics_level: None,
             blasts: Vec::new(),
@@ -1882,8 +1884,9 @@ impl PlaySession {
     /// the reference platform does): a screen that a handler turns straight back on never
     /// shows off for a frame.
     pub(crate) fn settle_changes(&mut self) {
+        let mut changes = std::mem::take(&mut self.changes);
         for _ in 0..4 {
-            let changes = self.runtime.tree().borrow_mut().drain_changes();
+            self.runtime.tree().borrow_mut().take_changes(&mut changes);
             if changes.is_empty() {
                 break;
             }
@@ -1891,6 +1894,7 @@ impl PlaySession {
             self.collect(errors);
             self.notice_deaths(&changes);
         }
+        self.changes = changes;
     }
 
     /// Fires Died for humanoids whose health a change took to 0, whatever
@@ -1945,10 +1949,12 @@ impl PlaySession {
     fn simulate(&mut self, dt: f32, input: CharacterInput) {
         let began = web_time::Instant::now();
         // Everything that changed since last frame, for Changed events.
-        let changes = self.runtime.tree().borrow_mut().drain_changes();
+        let mut changes = std::mem::take(&mut self.changes);
+        self.runtime.tree().borrow_mut().take_changes(&mut changes);
         let errors = self.runtime.fire_changes(&changes);
         self.collect(errors);
         self.notice_deaths(&changes);
+        self.changes = changes;
         let changed = began.elapsed().as_secs_f64();
         let errors = self.runtime.advance(dt as f64);
         self.collect(errors);
