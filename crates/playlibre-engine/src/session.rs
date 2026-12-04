@@ -185,6 +185,7 @@ pub(crate) struct Avatar {
     /// Whether the current character's death has been seen.
     pub(crate) death_seen: bool,
     pub(crate) hold: Option<PromptHold>,
+    pub(crate) shown: Vec<InstanceId>,
     /// The seat their character sits in.
     pub(crate) seating: crate::seat::Seating,
     /// How far through a stride the character's walk is, in radians.
@@ -234,6 +235,7 @@ impl Avatar {
             first_spawn_in: None,
             death_seen: false,
             hold: None,
+            shown: Vec::new(),
             seating: Default::default(),
             stride: 0.0,
             slash: 0.0,
@@ -1357,6 +1359,20 @@ impl PlaySession {
         best.into_iter().map(|(_, a)| a).collect()
     }
 
+    fn show_prompts(&mut self) {
+        let Some(index) = self.local() else { return };
+        let now: Vec<InstanceId> = self.prompts_for(index).into_iter().map(|p| p.prompt).collect();
+        let before = std::mem::replace(&mut self.avatars[index].shown, now.clone());
+        let mut errors = Vec::new();
+        for gone in before.iter().filter(|p| !now.contains(p)) {
+            errors.extend(self.runtime.prompt_shown(*gone, false));
+        }
+        for new in now.iter().filter(|p| !before.contains(p)) {
+            errors.extend(self.runtime.prompt_shown(*new, true));
+        }
+        self.collect(errors);
+    }
+
     /// Moves a held prompt on by `dt`, triggering it once the hold is long enough.
     pub(crate) fn advance_hold(&mut self, index: usize, dt: f32) {
         let Some(mut hold) = self.avatars[index].hold else { return };
@@ -1945,6 +1961,7 @@ impl PlaySession {
         for index in 0..self.avatars.len() {
             self.advance_hold(index, dt);
         }
+        self.show_prompts();
 
         let tree = self.runtime.tree().clone();
         self.explode(&tree);

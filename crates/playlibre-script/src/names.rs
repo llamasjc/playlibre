@@ -114,9 +114,8 @@ fn is_layer(class: ClassKind) -> bool {
 pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
     Some(match name {
         "WedgePart" | "CornerWedgePart" => (ClassKind::Part, Some(PartShape::Wedge)),
-        "MeshPart" | "TrussPart" | "UnionOperation" | "NegateOperation" | "PartOperation" => {
-            (ClassKind::Part, None)
-        }
+        "MeshPart" | "TrussPart" | "UnionOperation" | "IntersectOperation" | "NegateOperation"
+        | "PartOperation" => (ClassKind::Part, None),
         "Platform" | "SkateboardPlatform" => (ClassKind::Part, None),
         "ManualWeld" | "Snap" | "Glue" => (ClassKind::Weld, None),
         // GUI rectangles PlayLibre draws as plain frames.

@@ -180,6 +180,9 @@ impl UserData for LuaTrack {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        crate::lenient::add_object_members(methods, names::TRACK_TYPE_NAME, |t: &LuaTrack| {
+            format!("track:{}", t.0)
+        });
         methods.add_function(
             names::PLAY,
             |lua, (ud, fade, weight, speed): (mlua::AnyUserData, Option<f32>, Option<f32>, Option<f32>)| {
@@ -321,6 +324,7 @@ fn extra_member(lua: &Lua, id: u64, key: &str) -> mlua::Result<Value> {
 
 const LOAD_KEY: &str = "playlibre.animation.load";
 const PLAYING_KEY: &str = "playlibre.animation.playing";
+const BY_ID_KEY: &str = "playlibre.animation.by_id";
 
 /// The humanoid an animator or humanoid plays animations for.
 fn humanoid_of(lua: &Lua, id: InstanceId) -> mlua::Result<InstanceId> {
@@ -397,6 +401,19 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         Ok(ids.into_iter().map(|id| LuaTrack::new(id, &tracks.held)).collect::<Vec<_>>())
     })?;
     lua.set_named_registry_value(PLAYING_KEY, playing)?;
+    let by_id = lua.create_function(|lua, (this, id): (Value, String)| {
+        let this = as_instance(&this).ok_or_else(|| runtime_err("call it with a colon"))?;
+        let humanoid = humanoid_of(lua, this)?;
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        let tracks = host.animations.borrow();
+        let found = tracks.tracks.iter().find(|t| {
+            t.humanoid == humanoid
+                && tree.get_string(t.animation, Property::AnimationId).is_some_and(|a| a.trim() == id.trim())
+        });
+        Ok(found.map(|t| LuaTrack::new(t.id, &tracks.held)))
+    })?;
+    lua.set_named_registry_value(BY_ID_KEY, by_id)?;
     Ok(())
 }
 
@@ -488,6 +505,7 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
     match key {
         names::LOAD_ANIMATION => Ok(Some(lua.named_registry_value(LOAD_KEY)?)),
         names::GET_PLAYING_ANIMATION_TRACKS => Ok(Some(lua.named_registry_value(PLAYING_KEY)?)),
+        "GetTrackByAnimationId" => Ok(Some(lua.named_registry_value(BY_ID_KEY)?)),
         _ => Ok(None),
     }
 }

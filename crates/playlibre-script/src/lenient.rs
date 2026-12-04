@@ -70,9 +70,11 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(false);
     let layer = lua.load(include_str!("lenient.luau")).set_name("=playlibre.lenient").into_function();
+    let more = lua.load(include_str!("api.luau")).set_name("=playlibre.api").into_function();
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
+    more?.call::<()>((layer.clone(), lua.globals()))?;
     layer.get::<Function>("add_enums")?.call::<()>((enum_lib.clone(), crate::reflection::enums(lua)?))?;
     layer.get::<Function>("globals")?.call::<()>(())?;
     crate::animation::install_layer(lua, &layer)?;
@@ -182,6 +184,25 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         "set_physical",
         lua.create_function(|lua, (part, value): (Value, Value)| {
             crate::compat::set_custom_physical(lua, &part, &value)
+        })?,
+    )?;
+    layer.set(
+        "substitute_geometry",
+        lua.create_function(|lua, (to, from): (Value, Value)| {
+            let (Some(to), Some(from)) =
+                (crate::bindings::as_instance(&to), crate::bindings::as_instance(&from))
+            else {
+                return Ok(());
+            };
+            let host = crate::bindings::host(lua);
+            let mut tree = host.tree.borrow_mut();
+            let mesh = tree.get_string(from, Property::MeshId).unwrap_or_default();
+            let size = tree.get_vec3(from, Property::Size);
+            let _ = tree.set(to, Property::MeshId, PropertyValue::String(mesh));
+            if let Some(size) = size {
+                let _ = tree.set(to, Property::Size, PropertyValue::Vec3(size));
+            }
+            Ok(())
         })?,
     )?;
     // Player:GetJoinData(): the place a player came from, and its teleport data.
@@ -724,6 +745,42 @@ pub(crate) fn add_service_members<T: mlua::UserData, M: mlua::UserDataMethods<T>
     );
 }
 
+/// Gives a plain object's type (a tween, an animation track) the lenient
+/// layer's members for `class` and what every instance has, kept per object.
+pub(crate) fn add_object_members<T: mlua::UserData + 'static, M: mlua::UserDataMethods<T>>(
+    methods: &mut M,
+    class: &'static str,
+    key: fn(&T) -> String,
+) {
+    methods.add_meta_function(mlua::MetaMethod::Index, move |lua, (obj, k): (AnyUserData, String)| {
+        let key_id = key(&*obj.borrow::<T>()?);
+        let groups = lua.create_sequence_from([class])?;
+        if let Some(v) = lookup(lua, key_id.clone(), Value::UserData(obj), &k, groups)? {
+            return Ok(v);
+        }
+        match common(lua, &key_id, class, &k)? {
+            Some(v) => Ok(v),
+            None if crate::reflection::has_property(class, &k) => {
+                Ok(crate::reflection::default_value(lua, class, &k)?.unwrap_or(Value::Nil))
+            }
+            None => Err(mlua::Error::runtime(format!("{k} is not a valid member of {class}"))),
+        }
+    });
+    methods.add_meta_function(
+        mlua::MetaMethod::NewIndex,
+        move |lua, (obj, k, value): (AnyUserData, String, Value)| {
+            let key_id = key(&*obj.borrow::<T>()?);
+            let groups = lua.create_sequence_from([class])?;
+            let known = crate::reflection::has_property(class, &k);
+            if store(lua, key_id, Value::UserData(obj), &k, value, groups, known)? {
+                Ok(())
+            } else {
+                Err(mlua::Error::runtime(format!("{k} is not a valid member of {class}")))
+            }
+        },
+    );
+}
+
 /// A service playlibre only stands in for, if `name` is one.
 pub(crate) fn service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> {
     let make: Function = layer(lua)?.get("service")?;
@@ -829,6 +886,20 @@ pub(crate) fn fire_service_event(
 
 pub(crate) fn fire_mouse(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("fire_mouse")?.call((instance_key(id), key))
+}
+
+pub(crate) fn prompt_shown(lua: &Lua, prompt: InstanceId, shown: bool) -> Vec<crate::ScriptError> {
+    let fired = (|| -> mlua::Result<()> {
+        let obj = crate::bindings::push_instance(lua, prompt)?;
+        layer(lua)?.get::<Function>("prompt_shown")?.call::<()>((obj, shown))
+    })();
+    if let Err(err) = fired {
+        crate::bindings::host(lua)
+            .errors
+            .borrow_mut()
+            .push(crate::ScriptError { script: "ProximityPrompt".to_owned(), message: err.to_string() });
+    }
+    crate::bindings::take_errors(lua)
 }
 
 pub(crate) fn fire_event(lua: &Lua, id: InstanceId, key: &str, args: MultiValue) -> mlua::Result<()> {

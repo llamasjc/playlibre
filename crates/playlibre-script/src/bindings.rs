@@ -2339,6 +2339,9 @@ impl UserData for LuaTween {
         methods.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
         });
+        crate::lenient::add_object_members(methods, names::tween::TYPE_NAME, |t: &LuaTween| {
+            format!("tween:{}", t.0)
+        });
         methods.add_method(names::tween::PAUSE, |lua, this, ()| {
             this.with(lua, |t| {
                 if t.phase == TweenPhase::Playing {
@@ -3955,6 +3958,7 @@ pub(crate) fn press_button2(lua: &Lua, button: InstanceId, down: bool) -> Vec<Sc
 /// The right mouse button went down and up on the same GUI button.
 pub(crate) fn click_button2(lua: &Lua, button: InstanceId) -> Vec<ScriptError> {
     let _ = crate::lenient::fire_event(lua, button, "MouseButton2Click", MultiValue::new());
+    let _ = crate::lenient::fire_event(lua, button, "SecondaryActivated", MultiValue::new());
     take_errors(lua)
 }
 
@@ -4043,6 +4047,8 @@ const CLOSING: &str = "BindToClose";
 /// `game:BindToClose` runs, and the game keeps going (up to 30 seconds of
 /// game time, as on the reference platform) until they have all finished.
 pub(crate) fn close(lua: &Lua) -> Vec<ScriptError> {
+    let game = host(lua).tree.borrow().root();
+    let _ = crate::lenient::fire_event(lua, game, "Close", MultiValue::new());
     let funcs: Vec<Function> = match lua.named_registry_value::<Value>(CLOSE_KEY) {
         Ok(Value::Table(t)) => t.sequence_values::<Function>().filter_map(Result::ok).collect(),
         _ => Vec::new(),
