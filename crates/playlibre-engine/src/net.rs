@@ -4647,6 +4647,7 @@ impl PlaySession {
         if !joined.owning {
             return;
         }
+        self.welds.carry_within(&mut tree.borrow_mut(), c.model);
         let (Some(model), Some(pos)) =
             (joined.back.get(&c.model).copied(), tree.borrow().get_vec3(c.root, Property::Position))
         else {
