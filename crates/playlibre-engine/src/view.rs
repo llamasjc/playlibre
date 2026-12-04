@@ -1847,10 +1847,10 @@ const NIGHT_ZENITH: Vec3 = Vec3::new(0.02, 0.035, 0.1);
 /// The night horizon: a little lighter and bluer, as if lit by far towns.
 const NIGHT_HORIZON: Vec3 = Vec3::new(0.1, 0.15, 0.28);
 /// Moonlight: a cool, slightly blue white.
-const MOONLIGHT: Vec3 = Vec3::new(0.72, 0.82, 1.0);
+const MOONLIGHT: Vec3 = Vec3::new(0.8, 0.87, 1.0);
 /// How bright the full moon lights the world, against the sun's 10,000.
 const MOON_LUX: f32 = 900.0;
-const NIGHT_SHADE: Vec3 = Vec3::new(0.66, 0.76, 1.0);
+const NIGHT_SHADE: Vec3 = Vec3::new(0.88, 0.93, 1.0);
 
 /// How the sky and the light look at a time of day (hours, 0 to 24) and
 /// brightness (Lighting.Brightness).
