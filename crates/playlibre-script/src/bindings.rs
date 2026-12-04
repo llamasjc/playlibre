@@ -1087,6 +1087,15 @@ pub(crate) fn property_from_lua(property: Property, value: &Value) -> Option<Pro
             other => as_instance(other).map(|id| PropertyValue::Ref(Some(id))),
         };
     }
+    match (property.expected_kind(), value) {
+        ("string", Value::Number(_) | Value::Integer(_)) => {
+            return value.to_string().ok().map(PropertyValue::String);
+        }
+        ("number", Value::String(s)) => {
+            return s.to_str().ok()?.trim().parse().ok().map(PropertyValue::Number);
+        }
+        _ => {}
+    }
     Some(match value {
         Value::Boolean(b) => PropertyValue::Bool(*b),
         Value::Number(n) => PropertyValue::Number(*n),

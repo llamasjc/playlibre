@@ -97,6 +97,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     add("plex-mono", include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"));
     add("phosphor", egui_phosphor::variants::bytes::bold::FONT);
     add("noto-sc", include_bytes!("../assets/fonts/NotoSansSC-Regular.otf"));
+    add("dejavu-symbols", include_bytes!("../assets/fonts/DejaVuSans-Symbols.ttf"));
     let cjk = (language == crate::i18n::Language::Chinese)
         .then(chinese_font)
         .flatten()
@@ -109,6 +110,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     let family = |first: &str| {
         let mut list =
             vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned(), "noto-sc".to_owned()];
+        list.push("dejavu-symbols".to_owned());
         if cjk {
             list.push("cjk".to_owned());
         }
@@ -119,7 +121,12 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
         list
     };
     let proportional = family("selawik");
-    let mut mono = vec!["plex-mono".to_owned(), "phosphor".to_owned(), "noto-sc".to_owned()];
+    let mut mono = vec![
+        "plex-mono".to_owned(),
+        "phosphor".to_owned(),
+        "noto-sc".to_owned(),
+        "dejavu-symbols".to_owned(),
+    ];
     if symbols {
         mono.push("symbols".to_owned());
     }

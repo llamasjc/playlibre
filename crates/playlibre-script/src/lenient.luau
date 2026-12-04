@@ -9129,7 +9129,7 @@ function L.touch_event(id, phase, x, y, processed, t)
 			UserInputType = Enum.UserInputType.Touch,
 			UserInputState = Enum.UserInputState.Begin,
 			KeyCode = Enum.KeyCode.Unknown,
-			Position = Vector3.new(x, y, 0),
+			Position = Vector3.new(x, y - GUI_INSET, 0),
 			Delta = Vector3.zero,
 		}
 		function obj:IsA(class)
@@ -9161,7 +9161,7 @@ function L.touch_event(id, phase, x, y, processed, t)
 		local moved = at - f.at
 		f.at, f.last = at, t
 		obj.Delta = Vector3.new(moved.X, moved.Y, 0)
-		obj.Position = Vector3.new(x, y, 0)
+		obj.Position = Vector3.new(x, y - GUI_INSET, 0)
 		obj.UserInputState = Enum.UserInputState.Change
 		uis_event("InputChanged", obj, processed)
 		uis_event("TouchMoved", obj, processed)
@@ -9194,7 +9194,7 @@ function L.touch_event(id, phase, x, y, processed, t)
 		return
 	end
 	-- The finger lifted.
-	obj.Position = Vector3.new(x, y, 0)
+	obj.Position = Vector3.new(x, y - GUI_INSET, 0)
 	obj.Delta = Vector3.zero
 	obj.UserInputState = Enum.UserInputState.End
 	f.at = at
