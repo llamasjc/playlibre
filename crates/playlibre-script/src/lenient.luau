@@ -2630,6 +2630,8 @@ local function bind_to_message(topic, fn)
 	s.topics[topic] = s.topics[topic] or {}
 	local list = s.topics[topic]
 	table.insert(list, fn)
+	s.who = s.who or setmetatable({}, { __mode = "k" })
+	s.who[fn] = table.pack(task.__who())
 	local conn = { Connected = true }
 	conn.Disconnect = function()
 		conn.Connected = false
@@ -2660,7 +2662,12 @@ function L.actor_receive(key_id, topic, ...)
 	local list = s and s.topics and s.topics[topic]
 	-- On the reference platform handlers run on the Actor's own core: never held back for the frame.
 	for _, fn in ipairs(list and table.clone(list) or {}) do
-		task.__parallel_defer(fn, ...)
+		local who = s.who and s.who[fn]
+		if who then
+			task.__parallel_defer(fn, who[1], who[2], ...)
+		else
+			task.__parallel_defer(fn, nil, nil, ...)
+		end
 	end
 end
 -- Makes a handler desynchronize first (`ConnectParallel`).
