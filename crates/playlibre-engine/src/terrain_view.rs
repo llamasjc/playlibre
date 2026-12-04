@@ -473,18 +473,49 @@ pub(crate) fn sync_terrain(
     }
     let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or(0, |v| v.version());
     let revision = terrain.and_then(|t| tree.revision(t).ok()).unwrap_or(0);
+    let kept = |name: &str| terrain.and_then(|t| tree.get_extra(t, name).ok().flatten());
     // A place (or a script) can change what colour each material is.
-    let colour =
-        |m: Material| match terrain.and_then(|t| tree.get_extra(t, &format!("MaterialColor.{m:?}")).ok()) {
-            Some(Some(playlibre_instance::PropertyValue::Color3(c))) => Color::srgb(c.r, c.g, c.b),
+    let colour = |m: Material| {
+        let key = if m == Material::Water { "WaterColor".to_owned() } else { format!("MaterialColor.{m:?}") };
+        match kept(&key) {
+            Some(playlibre_instance::PropertyValue::Color3(c)) => Color::srgb(c.r, c.g, c.b),
             _ => terrain_color(m),
-        };
+        }
+    };
+    let number = |name: &str| match kept(name) {
+        Some(playlibre_instance::PropertyValue::Number(n)) if n.is_finite() => {
+            Some((n as f32).clamp(0.0, 1.0))
+        }
+        _ => None,
+    };
+    let look = |material: Material| PartAppearance {
+        color: colour(material),
+        transparency: if material == Material::Water {
+            number("WaterTransparency").unwrap_or(0.45)
+        } else {
+            0.0
+        },
+        material,
+        texture_repeat: 1.0,
+        reflectance: if material == Material::Water {
+            number("WaterReflectance").unwrap_or(0.0)
+        } else {
+            0.0
+        },
+        shadow: true,
+    };
     if revision != drawn.revision {
         drawn.revision = revision;
         for (m, handle) in &drawn.materials {
             if let Some(mut mat) = materials.get_mut(handle) {
-                let alpha = mat.base_color.alpha();
-                mat.base_color = colour(*m).with_alpha(alpha);
+                if *m == Material::Water {
+                    let uv = mat.uv_transform;
+                    *mat = material_for(&look(*m), &textures);
+                    mat.uv_transform = uv;
+                } else {
+                    let alpha = mat.base_color.alpha();
+                    mat.base_color = colour(*m).with_alpha(alpha);
+                }
             }
         }
     }
@@ -532,17 +563,7 @@ pub(crate) fn sync_terrain(
             let handle = drawn
                 .materials
                 .entry(material)
-                .or_insert_with(|| {
-                    let look = PartAppearance {
-                        color: colour(material),
-                        transparency: if material == Material::Water { 0.45 } else { 0.0 },
-                        material,
-                        texture_repeat: 1.0,
-                        reflectance: 0.0,
-                        shadow: true,
-                    };
-                    materials.add(material_for(&look, &textures))
-                })
+                .or_insert_with(|| materials.add(material_for(&look(material), &textures)))
                 .clone();
             entities.push(
                 commands
