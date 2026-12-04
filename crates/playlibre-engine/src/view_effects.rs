@@ -56,10 +56,10 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
     let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
     Some(BloomLook {
         // A bloom of intensity 1 is a soft glow; 0 is none.
-        intensity: (n(Property::BloomIntensity, 1.0) * 0.25).clamp(0.0, 1.0),
+        intensity: (n(Property::BloomIntensity, 1.0) * 0.45).clamp(0.0, 1.0),
         spread: (n(Property::BloomSize, 24.0) / 56.0).clamp(0.0, 0.95),
-        threshold: (n(Property::Threshold, 2.0) * 0.5).max(0.0),
-        additive: false,
+        threshold: (n(Property::Threshold, 2.0) * 0.6).max(0.0),
+        additive: true,
     })
 }
 
@@ -111,8 +111,8 @@ fn sync_screen_effects(
 ) {
     let tree = engine.tree.borrow();
     let wanted = match bloom_look(&tree) {
-        Some(look) => quality.as_ref().is_none_or(|q| q.bloom()).then_some(look),
-        None => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
+        Some(look) if quality.as_ref().is_none_or(|q| q.bloom()) => Some(look),
+        _ => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
     };
     let grade = grading(&tree);
     for (entity, bloom, current) in &cameras {

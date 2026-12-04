@@ -2228,6 +2228,9 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             let glow = appearance.color.to_linear() * NEON_GLOW;
             material.base_color = Color::LinearRgba(glow.with_alpha(alpha));
             material.emissive = glow;
+            if alpha < 1.0 {
+                material.alpha_mode = AlphaMode::Add;
+            }
         }
         Material::Metal => {
             material.metallic = 0.65;
