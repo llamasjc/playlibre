@@ -1,6 +1,7 @@
 use playlibre_hub::{
-    AccountUpdate, AssetKind, HubClient, NewAsset, Publish, Report, Unmarket, account_message, asset_message,
-    new_secret, player_id_of, report_message, sign, start, unmarket_message,
+    AccountUpdate, AssetKind, BuyAsset, HubClient, NewAsset, Publish, Report, Unmarket, account_message,
+    asset_message, market_buy_message, market_data_message, new_secret, open_db, player_id_of,
+    report_message, sign, start, top_up, unmarket_message,
 };
 
 struct Player {
@@ -172,4 +173,58 @@ fn creators_share_models_and_plugins() {
     let right = Unmarket { time: t, signature: sign(&alice.key, &unmarket_message(&tool.asset_id, t)) };
     hub.unmarket(&tool.asset_id, &right).unwrap();
     assert!(hub.market("", None, None).unwrap().is_empty());
+}
+
+#[test]
+fn paid_items_are_bought_once() {
+    let dir = std::env::temp_dir().join(format!("playlibre-market-paid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("hub.sqlite");
+    let running = start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let hub = HubClient::new(&running.url());
+    let alice = Player::new(3, &hub, "Alice");
+    let bob = Player::new(4, &hub, "Bob");
+    let time = now();
+    let data = model(0..3);
+    let signature =
+        sign(&alice.key, &asset_message(&alice.id, None, AssetKind::Model, "Gate", "", &data, &[], 50, time));
+    let gate = hub
+        .publish_asset(&NewAsset {
+            asset_id: None,
+            creator_id: alice.id.clone(),
+            kind: AssetKind::Model,
+            name: "Gate".into(),
+            about: String::new(),
+            data: data.clone(),
+            permissions: Vec::new(),
+            price: 50,
+            time,
+            signature,
+        })
+        .unwrap();
+    assert_eq!(gate.price, 50);
+    assert!(hub.market_data(&gate.asset_id).is_err());
+
+    let buy = |player: &Player, price: u32| {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let t =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let signature = sign(&player.key, &market_buy_message(&player.id, &gate.asset_id, price, t));
+        hub.buy_asset(&gate.asset_id, &BuyAsset { player_id: player.id.clone(), price, time: t, signature })
+    };
+    assert!(buy(&bob, 50).unwrap_err().contains("enough"));
+    assert!(top_up(&open_db(Some(&path)).unwrap(), &bob.id, 80, "pay-1").unwrap());
+    assert!(buy(&bob, 40).is_err());
+    assert_eq!(buy(&bob, 50).unwrap().data, data);
+    assert_eq!(buy(&bob, 50).unwrap().data, data);
+    let db = open_db(Some(&path)).unwrap();
+    assert_eq!(playlibre_hub::balance(&db, &bob.id), 30);
+
+    let listed = hub.market_for("Gate", None, None, Some(&bob.id)).unwrap();
+    assert!(listed[0].owned);
+    let t = now();
+    let signature = sign(&bob.key, &market_data_message(&bob.id, &gate.asset_id, t));
+    assert_eq!(hub.market_data_as(&gate.asset_id, Some((&bob.id, t, &signature))).unwrap().data, data);
+    let signature = sign(&alice.key, &market_data_message(&alice.id, &gate.asset_id, t));
+    assert!(hub.market_data_as(&gate.asset_id, Some((&alice.id, t, &signature))).is_ok());
 }
