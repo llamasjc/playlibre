@@ -1639,6 +1639,811 @@ add(getters, "Sound", {
 	end,
 })
 plain_signals("Sound", { "Loaded", "Played", "Paused", "Resumed", "Stopped", "DidLoop" })
+
+do
+-- Audio objects and wires -----------------------------------------------------
+
+local CHANNELS = {
+	Mono = { "Center" },
+	Stereo = { "Left", "Right" },
+	Quad = { "Left", "Right", "BackLeft", "BackRight" },
+	Surround_5 = { "Left", "Right", "Center", "SurroundLeft", "SurroundRight" },
+	Surround_5_1 = { "Left", "Right", "Center", "LowFrequency", "SurroundLeft", "SurroundRight" },
+	Surround_7_1 = {
+		"Left", "Right", "Center", "LowFrequency", "SurroundLeft", "SurroundRight", "BackLeft", "BackRight",
+	},
+	Surround_7_1_4 = {
+		"Left", "Right", "Center", "LowFrequency", "SurroundLeft", "SurroundRight", "BackLeft", "BackRight",
+		"TopFrontLeft", "TopFrontRight", "TopBackLeft", "TopBackRight",
+	},
+}
+
+local function channels_of(self)
+	local ok, layout = pcall(function()
+		return self.Layout
+	end)
+	local name = ok and layout and (typeof(layout) == "EnumItem" and layout.Name or tostring(layout)) or "Stereo"
+	name = string.match(name, "([%w_]+)$") or name
+	return table.clone(CHANNELS[name] or CHANNELS.Stereo)
+end
+
+local SOURCES = { "AudioPlayer", "AudioTextToSpeech", "AudioDeviceInput", "AudioListener" }
+local SINKS = { "AudioEmitter", "AudioDeviceOutput", "AudioAnalyzer", "AudioRecorder", "AudioSpeechToText" }
+local EFFECTS = {
+	"AudioChorus", "AudioDistortion", "AudioEcho", "AudioEqualizer", "AudioFader", "AudioFilter", "AudioFlanger",
+	"AudioLimiter", "AudioPitchShifter", "AudioReverb", "AudioTremolo",
+}
+local AUDIO = {}
+
+local function pins(self)
+	local class = self.ClassName
+	if class == "AudioChannelMixer" then
+		return channels_of(self), { "Output" }
+	elseif class == "AudioChannelSplitter" then
+		return { "Input" }, channels_of(self)
+	elseif class == "AudioCompressor" then
+		return { "Input", "Sidechain" }, { "Output" }
+	elseif table.find(SOURCES, class) then
+		return {}, { "Output" }
+	elseif table.find(SINKS, class) then
+		return { "Input" }, {}
+	end
+	return { "Input" }, { "Output" }
+end
+
+local known_wires = setmetatable({}, { __mode = "k" })
+
+local function all_wires()
+	local out = {}
+	for w in pairs(known_wires) do
+		out[w] = true
+	end
+	for _, d in ipairs(game:GetDescendants()) do
+		if d.ClassName == "Wire" then
+			out[d] = true
+		end
+	end
+	return out
+end
+
+local function wire_connected(w)
+	local from, to = w.SourceInstance, w.TargetInstance
+	if not from or not to or not AUDIO[from.ClassName] or not AUDIO[to.ClassName] then
+		return false
+	end
+	local _, outs = pins(from)
+	local ins = pins(to)
+	return table.find(outs, w.SourceName) ~= nil and table.find(ins, w.TargetName) ~= nil
+end
+
+local function connected_wires(self, pin)
+	local out = {}
+	for w in pairs(all_wires()) do
+		if (w.SourceInstance == self and w.SourceName == pin) or (w.TargetInstance == self and w.TargetName == pin) then
+			table.insert(out, w)
+		end
+	end
+	return out
+end
+
+-- The instances wired into `self`'s inputs.
+local function upstream(self)
+	local out = {}
+	for w in pairs(all_wires()) do
+		if w.TargetInstance == self and w.SourceInstance and wire_connected(w) then
+			table.insert(out, w.SourceInstance)
+		end
+	end
+	return out
+end
+
+local function wiring_changed(obj, connected, pin, wire, other)
+	if obj and AUDIO[obj.ClassName] then
+		obj.WiringChanged:Fire(connected, pin, wire, other)
+	end
+end
+
+local function rewire(key)
+	return function(self, v, s)
+		local before = wire_connected(self)
+		local src, dst, sn, tn = self.SourceInstance, self.TargetInstance, self.SourceName, self.TargetName
+		s.values[key] = v == nil and NIL or v
+		L.keep(self, "playlibre." .. key, v)
+		known_wires[self] = true
+		local after = wire_connected(self)
+		local moved = src ~= self.SourceInstance
+			or dst ~= self.TargetInstance
+			or sn ~= self.SourceName
+			or tn ~= self.TargetName
+		if before and (moved or not after) then
+			wiring_changed(src, false, sn, self, dst)
+			wiring_changed(dst, false, tn, self, src)
+			before = false
+		end
+		if after and not before then
+			wiring_changed(self.SourceInstance, true, self.SourceName, self, self.TargetInstance)
+			wiring_changed(self.TargetInstance, true, self.TargetName, self, self.SourceInstance)
+		end
+	end
+end
+
+add(setters, "Wire", {
+	SourceInstance = rewire("SourceInstance"),
+	TargetInstance = rewire("TargetInstance"),
+	SourceName = rewire("SourceName"),
+	TargetName = rewire("TargetName"),
+})
+add(getters, "Wire", {
+	Connected = function(self)
+		return wire_connected(self)
+	end,
+})
+
+local audio_methods = {
+	GetInputPins = function(self)
+		return (pins(self))
+	end,
+	GetOutputPins = function(self)
+		local _, outs = pins(self)
+		return outs
+	end,
+	GetConnectedWires = function(self, pin)
+		return connected_wires(self, pin)
+	end,
+}
+
+for _, list in ipairs({ SOURCES, SINKS, EFFECTS, { "AudioChannelMixer", "AudioChannelSplitter", "AudioCompressor", "AudioGate" } }) do
+	for _, class in ipairs(list) do
+		AUDIO[class] = true
+		add(methods, class, audio_methods)
+		plain_signals(class, { "WiringChanged" })
+	end
+end
+
+-- Players ---------------------------------------------------------------------
+
+local function play_time(self, s)
+	local from = s.values.__from or 0
+	if not s.values.__playing then
+		return from
+	end
+	local t = from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0)
+	local len = tonumber(self.TimeLength) or 0
+	if len > 0 then
+		if self.Looping then
+			local lr = s.values.LoopRegion
+			local a, b = 0, len
+			if typeof(lr) == "NumberRange" and lr.Max > lr.Min then
+				a, b = math.clamp(lr.Min, 0, len), math.clamp(lr.Max, 0, len)
+			end
+			if t > b and b > a then
+				t = a + (t - a) % (b - a)
+			end
+		else
+			t = math.min(t, len)
+		end
+	end
+	return t
+end
+
+local function region_end(self, s)
+	local len = tonumber(self.TimeLength) or 0
+	if len <= 0 then
+		return 0
+	end
+	local pr = s.values.PlaybackRegion
+	if typeof(pr) == "NumberRange" and pr.Max > pr.Min then
+		return math.min(pr.Max, len)
+	end
+	return len
+end
+
+local function audio_finish(self, s)
+	s.values.__playing = false
+	s.values.__from = 0
+	s.values.__gen = (s.values.__gen or 0) + 1
+	L.keep(self, "playlibre.playing", false)
+	L.fire_changed(s.key_id, "IsPlaying")
+	self.Ended:Fire()
+end
+
+local function audio_watch(self, s)
+	local gen = s.values.__gen
+	task.spawn(function()
+		while s.values.__gen == gen and s.values.__playing do
+			local len = region_end(self, s)
+			if len <= 0 then
+				task.wait(0.25)
+			else
+				local speed = math.max(self.PlaybackSpeed, 0.01)
+				local t = s.values.__from + (time() - s.values.__at) * speed
+				if t >= len then
+					if self.Looping then
+						local lr = s.values.LoopRegion
+						local a = typeof(lr) == "NumberRange" and lr.Max > lr.Min and lr.Min or 0
+						s.values.__from = a
+						s.values.__at = time()
+						self.Looped:Fire()
+					else
+						audio_finish(self, s)
+						return
+					end
+				else
+					task.wait((len - t) / speed)
+				end
+			end
+		end
+	end)
+end
+
+local function audio_start(self, s)
+	if s.values.__playing then
+		return
+	end
+	local from = s.values.__from or 0
+	local len = region_end(self, s)
+	if len > 0 and from >= len then
+		from = 0
+	end
+	local pr = s.values.PlaybackRegion
+	if typeof(pr) == "NumberRange" and pr.Max > pr.Min and from < pr.Min then
+		from = pr.Min
+	end
+	s.values.__from = from
+	s.values.__at = time()
+	s.values.__playing = true
+	s.values.__gen = (s.values.__gen or 0) + 1
+	L.keep(self, "playlibre.from", from)
+	L.keep(self, "playlibre.playing", true)
+	L.restart_sound(self)
+	L.fire_changed(s.key_id, "IsPlaying")
+	audio_watch(self, s)
+end
+
+local function audio_stop(self, s)
+	if not s.values.__playing then
+		if s.values.__playing == nil then
+			s.values.__playing = false
+			L.keep(self, "playlibre.playing", false)
+		end
+		return
+	end
+	s.values.__from = play_time(self, s)
+	s.values.__playing = false
+	s.values.__gen = (s.values.__gen or 0) + 1
+	L.keep(self, "playlibre.playing", false)
+	L.fire_changed(s.key_id, "IsPlaying")
+end
+
+local function is_playing(self, s)
+	if s.values.__playing == nil then
+		local auto = self.AutoPlay and self:IsDescendantOf(game)
+		if auto then
+			s.values.__from = 0
+			s.values.__at = time()
+			s.values.__playing = true
+			s.values.__gen = 1
+			audio_watch(self, s)
+		end
+		return auto
+	end
+	return s.values.__playing
+end
+
+local player_members = {
+	IsPlaying = function(self, s)
+		return is_playing(self, s)
+	end,
+	IsReady = function(self)
+		return (self.Asset or "") ~= ""
+	end,
+	TimePosition = function(self, s)
+		is_playing(self, s)
+		return play_time(self, s)
+	end,
+}
+add(getters, "AudioPlayer", player_members)
+add(setters, "AudioPlayer", {
+	TimePosition = function(self, v, s)
+		s.values.__from = math.max(tonumber(v) or 0, 0)
+		s.values.__at = time()
+		s.values.__gen = (s.values.__gen or 0) + 1
+		L.keep(self, "playlibre.from", s.values.__from)
+		if s.values.__playing then
+			L.restart_sound(self)
+			audio_watch(self, s)
+		end
+	end,
+	IsPlaying = function(self, v, s)
+		if v then
+			audio_start(self, s)
+		else
+			audio_stop(self, s)
+		end
+	end,
+})
+local function at_time(fn)
+	return function(self, at, ...)
+		local s = CURRENT
+		if type(at) == "number" and at > time() then
+			task.delay(at - time(), fn, self, s)
+		else
+			fn(self, s)
+		end
+		return nil
+	end
+end
+add(methods, "AudioPlayer", {
+	Play = at_time(function(self, s)
+		is_playing(self, s)
+		audio_start(self, s)
+	end),
+	Stop = at_time(function(self, s)
+		is_playing(self, s)
+		audio_stop(self, s)
+	end),
+	Cancel = function()
+		return false
+	end,
+	GetWaveformAsync = function(_, _, samples)
+		local out = table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
+		return out
+	end,
+})
+plain_signals("AudioPlayer", { "Ended", "Looped" })
+
+-- The engine heard a player reach its end.
+function L.audio_ended(self)
+	local s = slot(L.key_of(self))
+	if s.values.__playing and not self.Looping then
+		audio_finish(self, s)
+	end
+end
+
+-- Speech: no voice to speak with, so it plays for as long as reading the text would take.
+local function speech_length(self)
+	local speed = math.max(tonumber(self.Speed) or 1, 0.1)
+	return #tostring(self.Text) * 0.06 / speed
+end
+add(getters, "AudioTextToSpeech", {
+	IsPlaying = function(_, s)
+		return s.values.__playing == true
+	end,
+	IsLoaded = function(_, s)
+		return s.values.__loaded == true
+	end,
+	TimeLength = function(self, s)
+		return s.values.__loaded and speech_length(self) or 0
+	end,
+	TimePosition = function(self, s)
+		local from = s.values.__from or 0
+		if not s.values.__playing then
+			return from
+		end
+		return math.min(from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0), speech_length(self))
+	end,
+})
+add(setters, "AudioTextToSpeech", {
+	TimePosition = function(_, v, s)
+		s.values.__from = math.max(tonumber(v) or 0, 0)
+		s.values.__at = time()
+	end,
+})
+add(methods, "AudioTextToSpeech", {
+	LoadAsync = function()
+		local s = CURRENT
+		s.values.__loaded = true
+		return Enum.AssetFetchStatus.Success
+	end,
+	Unload = function()
+		local s = CURRENT
+		s.values.__loaded = false
+		s.values.__playing = false
+		s.values.__gen = (s.values.__gen or 0) + 1
+	end,
+	Pause = function(self)
+		local s = CURRENT
+		if s.values.__playing then
+			s.values.__from = self.TimePosition
+			s.values.__playing = false
+			s.values.__gen = (s.values.__gen or 0) + 1
+		end
+	end,
+	Play = function(self)
+		local s = CURRENT
+		if s.values.__playing then
+			return
+		end
+		s.values.__loaded = true
+		local len = speech_length(self)
+		if (s.values.__from or 0) >= len then
+			s.values.__from = 0
+		end
+		s.values.__at = time()
+		s.values.__playing = true
+		s.values.__gen = (s.values.__gen or 0) + 1
+		local gen = s.values.__gen
+		task.spawn(function()
+			while s.values.__gen == gen and s.values.__playing do
+				local speed = math.max(self.PlaybackSpeed, 0.01)
+				local t = s.values.__from + (time() - s.values.__at) * speed
+				if t >= len then
+					if self.Looping then
+						s.values.__from = 0
+						s.values.__at = time()
+						self.Looped:Fire()
+					else
+						s.values.__playing = false
+						s.values.__from = 0
+						self.Ended:Fire()
+						return
+					end
+				else
+					task.wait((len - t) / speed)
+				end
+			end
+		end)
+	end,
+	GetWaveformAsync = function(_, _, samples)
+		return table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
+	end,
+})
+plain_signals("AudioTextToSpeech", { "Ended", "Looped" })
+
+-- Emitters and listeners ------------------------------------------------------
+
+local function curve_text(curve)
+	local keys = {}
+	for k, v in pairs(curve) do
+		if type(k) == "number" and type(v) == "number" then
+			table.insert(keys, k)
+		end
+	end
+	table.sort(keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		table.insert(parts, k .. ":" .. curve[k])
+	end
+	return table.concat(parts, ";"), keys
+end
+
+local function curve_at(curve, x, default)
+	if not curve or next(curve) == nil then
+		return default(x)
+	end
+	local _, keys = curve_text(curve)
+	if #keys == 0 then
+		return default(x)
+	end
+	if x <= keys[1] then
+		return curve[keys[1]]
+	end
+	for i = 2, #keys do
+		local a, b = keys[i - 1], keys[i]
+		if x <= b then
+			local f = (x - a) / (b - a)
+			return curve[a] + (curve[b] - curve[a]) * f
+		end
+	end
+	return curve[keys[#keys]]
+end
+
+local function inverse(d)
+	if d <= 10 then
+		return 1
+	elseif d >= 10000 then
+		return 0
+	end
+	return 10 / d
+end
+local function flat()
+	return 1
+end
+
+local function curve_setter(key, extra)
+	return function(self, curve)
+		local s = CURRENT
+		if type(curve) ~= "table" then
+			error("curve must be a table", 2)
+		end
+		local copy = {}
+		for k, v in pairs(curve) do
+			if type(k) ~= "number" or type(v) ~= "number" or k < 0 then
+				error("curve keys and values must be numbers of at least 0", 2)
+			end
+			copy[k] = math.clamp(v, 0, 1)
+		end
+		s.values[key] = copy
+		L.keep(self, extra, (curve_text(copy)))
+	end
+end
+local function curve_getter(key)
+	return function()
+		return table.clone(CURRENT.values[key] or {})
+	end
+end
+
+local function place_of(self)
+	local at = self.PositionInstance or self.Parent
+	if not at then
+		return nil
+	end
+	if at:IsA("BasePart") or at:IsA("Camera") then
+		return at.CFrame
+	elseif at:IsA("Attachment") then
+		return at.WorldCFrame
+	elseif at:IsA("Model") then
+		return at:GetPivot()
+	end
+	return nil
+end
+
+local function facing(cf, toward)
+	local d = toward - cf.Position
+	if d.Magnitude < 1e-6 then
+		return 0
+	end
+	local dot = math.clamp(cf.LookVector:Dot(d.Unit), -1, 1)
+	return math.deg(math.acos(dot))
+end
+
+local function audibility(emitter, listener)
+	if emitter.AudioInteractionGroup ~= listener.AudioInteractionGroup then
+		return 0
+	end
+	local e, l = place_of(emitter), place_of(listener)
+	if not e or not l then
+		return 0
+	end
+	local es, ls = slot(L.key_of(emitter)), slot(L.key_of(listener))
+	local d = (e.Position - l.Position).Magnitude
+	local v = curve_at(es.values.__distance, d, inverse) * curve_at(ls.values.__distance, d, flat)
+	v *= curve_at(es.values.__angle, facing(e, l.Position), flat)
+	v *= curve_at(ls.values.__angle, facing(l, e.Position), flat)
+	return math.clamp(v, 0, 1)
+end
+
+local function all_of(class)
+	local out = {}
+	for _, d in ipairs(game:GetDescendants()) do
+		if d.ClassName == class then
+			table.insert(out, d)
+		end
+	end
+	return out
+end
+
+local placed_members = {
+	SetDistanceAttenuation = curve_setter("__distance", "playlibre.distance"),
+	GetDistanceAttenuation = curve_getter("__distance"),
+	SetAngleAttenuation = curve_setter("__angle", "playlibre.angle"),
+	GetAngleAttenuation = curve_getter("__angle"),
+}
+add(methods, "AudioEmitter", placed_members)
+add(methods, "AudioListener", placed_members)
+add(methods, "AudioEmitter", {
+	GetAudibilityFor = function(self, listener)
+		return audibility(self, listener)
+	end,
+	GetInteractingListeners = function(self)
+		local out = {}
+		for _, l in ipairs(all_of("AudioListener")) do
+			if l.AudioInteractionGroup == self.AudioInteractionGroup then
+				table.insert(out, l)
+			end
+		end
+		return out
+	end,
+})
+add(methods, "AudioListener", {
+	GetAudibilityFor = function(self, emitter)
+		return audibility(emitter, self)
+	end,
+	GetInteractingEmitters = function(self)
+		local out = {}
+		for _, e in ipairs(all_of("AudioEmitter")) do
+			if e.AudioInteractionGroup == self.AudioInteractionGroup then
+				table.insert(out, e)
+			end
+		end
+		return out
+	end,
+})
+for _, class in ipairs({ "AudioEmitter", "AudioListener" }) do
+	add(setters, class, {
+		PositionInstance = function(self, v, s)
+			s.values.PositionInstance = v == nil and NIL or v
+			L.keep(self, "playlibre.PositionInstance", v)
+		end,
+	})
+end
+add(setters, "AudioDeviceOutput", {
+	Player = function(self, v, s)
+		s.values.Player = v == nil and NIL or v
+		L.keep(self, "playlibre.Player", v)
+	end,
+})
+
+-- Effects and analysis --------------------------------------------------------
+
+local function db(x)
+	return 20 * math.log10(math.max(x, 1e-9))
+end
+
+-- The filter's gain in decibels at `f` hertz, from its biquad's response.
+local function filter_gain(self, f)
+	if self.Bypass then
+		return 0
+	end
+	local kind = self.FilterType
+	kind = string.match(tostring(kind), "([%w_]+)$") or ""
+	local sr = 48000
+	local f0 = math.clamp(self.Frequency, 1, sr / 2 - 1)
+	local q = math.max(self.Q, 0.01)
+	local gain = self.Gain
+	local A = 10 ^ (gain / 40)
+	local w0 = 2 * math.pi * f0 / sr
+	local cw, sw = math.cos(w0), math.sin(w0)
+	local alpha = sw / (2 * q)
+	local b0, b1, b2, a0, a1, a2
+	local stages = 1
+	local slope = tonumber(string.match(kind, "(%d+)dB"))
+	if slope then
+		stages = math.max(slope // 12, 1)
+	end
+	if string.find(kind, "^Lowpass") then
+		b0, b1, b2 = (1 - cw) / 2, 1 - cw, (1 - cw) / 2
+		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+	elseif string.find(kind, "^Highpass") then
+		b0, b1, b2 = (1 + cw) / 2, -(1 + cw), (1 + cw) / 2
+		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+	elseif kind == "Bandpass" then
+		b0, b1, b2 = alpha, 0, -alpha
+		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+	elseif kind == "Notch" then
+		b0, b1, b2 = 1, -2 * cw, 1
+		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+	elseif kind == "LowShelf" or kind == "HighShelf" then
+		local sa = 2 * math.sqrt(A) * alpha
+		local s = kind == "LowShelf" and 1 or -1
+		b0 = A * ((A + 1) - s * (A - 1) * cw + sa)
+		b1 = s * 2 * A * ((A - 1) - s * (A + 1) * cw)
+		b2 = A * ((A + 1) - s * (A - 1) * cw - sa)
+		a0 = (A + 1) + s * (A - 1) * cw + sa
+		a1 = -s * 2 * ((A - 1) + s * (A + 1) * cw)
+		a2 = (A + 1) + s * (A - 1) * cw - sa
+	else
+		b0, b1, b2 = 1 + alpha * A, -2 * cw, 1 - alpha * A
+		a0, a1, a2 = 1 + alpha / A, -2 * cw, 1 - alpha / A
+	end
+	local w = 2 * math.pi * math.clamp(f, 0, sr / 2) / sr
+	local c1, s1, c2, s2 = math.cos(w), math.sin(w), math.cos(2 * w), math.sin(2 * w)
+	local nr, ni = b0 + b1 * c1 + b2 * c2, -(b1 * s1 + b2 * s2)
+	local dr, di = a0 + a1 * c1 + a2 * c2, -(a1 * s1 + a2 * s2)
+	local mag = math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+	return db(mag) * stages
+end
+add(setters, "AudioEqualizer", {
+	MidRange = function(self, v, s)
+		s.values.MidRange = v
+		if typeof(v) == "NumberRange" then
+			L.keep(self, "playlibre.mid_range", Vector2.new(v.Min, v.Max))
+		end
+	end,
+})
+add(methods, "AudioFilter", {
+	GetGainAt = function(self, f)
+		return filter_gain(self, tonumber(f) or 0)
+	end,
+})
+
+-- How loud what reaches `self` is, from 0 to 1: the players playing into it,
+-- through the faders on the way.
+local function level_into(self, seen)
+	seen = seen or {}
+	if seen[self] then
+		return 0
+	end
+	seen[self] = true
+	local total = 0
+	for _, from in ipairs(upstream(self)) do
+		local class = from.ClassName
+		if class == "AudioPlayer" then
+			if from.IsPlaying then
+				total += from.Volume
+			end
+		elseif class == "AudioTextToSpeech" then
+			if from.IsPlaying then
+				total += from.Volume
+			end
+		elseif class == "AudioListener" then
+			for _, e in ipairs(from:GetInteractingEmitters()) do
+				total += level_into(e, seen) * audibility(e, from)
+			end
+		elseif not (class == "AudioFader" or class == "AudioFilter" or class == "AudioEqualizer") or not from.Bypass then
+			local v = level_into(from, seen)
+			if class == "AudioFader" then
+				v *= from.Volume
+			end
+			total += v
+		else
+			total += level_into(from, seen)
+		end
+	end
+	return total
+end
+
+local function rms_of(self)
+	return math.clamp(level_into(self) * 0.25, 0, 1)
+end
+add(getters, "AudioAnalyzer", {
+	RmsLevel = function(self)
+		return rms_of(self)
+	end,
+	PeakLevel = function(self)
+		return math.clamp(rms_of(self) * math.sqrt(2), 0, 1)
+	end,
+})
+add(methods, "AudioAnalyzer", {
+	GetSpectrum = function(self)
+		if not self.SpectrumEnabled then
+			return {}
+		end
+		local size = string.match(tostring(self.WindowSize), "([%w_]+)$")
+		size = ({ Small = 256, Medium = 512, Large = 1024 })[size] or tonumber(string.match(size or "", "%d+")) or 512
+		local n = size // 2
+		local rms = rms_of(self)
+		local out = table.create(n, 0)
+		if rms > 0 then
+			for i = 1, n do
+				out[i] = rms / math.sqrt(i)
+			end
+		end
+		return out
+	end,
+})
+
+add(methods, "AudioDeviceInput", {
+	GetUserIdAccessList = function()
+		return table.clone(CURRENT.values.__access or {})
+	end,
+	SetUserIdAccessList = function(_, list)
+		local copy = {}
+		for _, id in ipairs(list or {}) do
+			table.insert(copy, tonumber(id))
+		end
+		CURRENT.values.__access = copy
+	end,
+})
+add(getters, "AudioDeviceInput", {
+	IsReady = function()
+		return true
+	end,
+})
+
+add(methods, "AudioRecorder", {
+	CanRecordAsync = function()
+		return false
+	end,
+	RecordAsync = function()
+		error("recording isn't available here", 2)
+	end,
+	Stop = function() end,
+	Clear = function() end,
+	GetTemporaryContent = function()
+		return Content and Content.none or nil
+	end,
+	GetUnrecordableInstancesAsync = function(self)
+		return upstream(self)
+	end,
+})
+add(getters, "AudioRecorder", {
+	IsRecording = function()
+		return false
+	end,
+})
+end
+
 add(props, "Lighting", {
 	OutdoorAmbient = Color3.fromRGB(128, 128, 128),
 	GlobalShadows = true,
@@ -4395,6 +5200,9 @@ local SERVICE_EXTRAS = {
 			RespectFilteringEnabled = true,
 		},
 		methods = {
+			GetMixerTime = function()
+				return time()
+			end,
 			SetListener = NOOP,
 			GetListener = function()
 				return Enum.ListenerType.Camera, nil

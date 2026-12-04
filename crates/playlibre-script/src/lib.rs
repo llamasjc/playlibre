@@ -36,7 +36,7 @@ pub mod names;
 mod net;
 mod parallel;
 mod pathfinding;
-mod reflection;
+pub mod reflection;
 mod services;
 mod shared_table;
 pub mod shield;

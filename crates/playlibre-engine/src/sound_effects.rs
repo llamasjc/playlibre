@@ -17,6 +17,7 @@ pub enum Effect {
     Chorus { depth: f32, mix: f32, rate: f32 },
     Flange { depth: f32, mix: f32, rate: f32 },
     Compressor { threshold: f32, ratio: f32, attack: f32, release: f32, makeup: f32 },
+    Filter { kind: String, frequency: f32, gain: f32, q: f32 },
 }
 
 const LONGEST: f32 = 600.0;
@@ -209,8 +210,57 @@ fn lowpass(x: &[f32], cutoff: f32, sr: f32) -> Vec<f32> {
         .collect()
 }
 
+fn biquad(kind: &str, frequency: f32, gain: f32, q: f32, sr: f32) -> [f32; 6] {
+    let a = 10f32.powf(gain / 40.0);
+    let w0 = TAU * frequency.min(sr * 0.49) / sr;
+    let (cw, sw) = (w0.cos(), w0.sin());
+    let alpha = sw / (2.0 * q.max(0.01));
+    if kind.starts_with("Lowpass") {
+        [(1.0 - cw) / 2.0, 1.0 - cw, (1.0 - cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha]
+    } else if kind.starts_with("Highpass") {
+        [(1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha]
+    } else if kind == "Bandpass" {
+        [alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cw, 1.0 - alpha]
+    } else if kind == "Notch" {
+        [1.0, -2.0 * cw, 1.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha]
+    } else if kind == "LowShelf" || kind == "HighShelf" {
+        let sa = 2.0 * a.sqrt() * alpha;
+        let s = if kind == "LowShelf" { 1.0 } else { -1.0 };
+        [
+            a * ((a + 1.0) - s * (a - 1.0) * cw + sa),
+            s * 2.0 * a * ((a - 1.0) - s * (a + 1.0) * cw),
+            a * ((a + 1.0) - s * (a - 1.0) * cw - sa),
+            (a + 1.0) + s * (a - 1.0) * cw + sa,
+            -s * 2.0 * ((a - 1.0) + s * (a + 1.0) * cw),
+            (a + 1.0) + s * (a - 1.0) * cw - sa,
+        ]
+    } else {
+        [1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a]
+    }
+}
+
+fn filter(x: &[f32], kind: &str, frequency: f32, gain: f32, q: f32, sr: f32) -> Vec<f32> {
+    let [b0, b1, b2, a0, a1, a2] = biquad(kind, frequency, gain, q, sr);
+    let stages = kind
+        .strip_suffix("dB")
+        .and_then(|k| k.trim_start_matches(|c: char| c.is_alphabetic()).parse::<usize>().ok())
+        .map_or(1, |slope| (slope / 12).max(1));
+    let mut y = x.to_vec();
+    for _ in 0..stages {
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for v in y.iter_mut() {
+            let x0 = *v;
+            let out = (b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+            (x2, x1, y2, y1) = (x1, x0, y1, out);
+            *v = out;
+        }
+    }
+    y
+}
+
 fn run(e: &Effect, x: &[f32], sr: f32) -> Vec<f32> {
     match *e {
+        Effect::Filter { ref kind, frequency, gain, q } => filter(x, kind, frequency, gain, q, sr),
         Effect::Reverb { decay, density, diffusion, dry, wet } => {
             reverb(x, sr, decay, density, diffusion, dry, wet)
         }

@@ -315,6 +315,29 @@ fn to_lua(lua: &Lua, value: &Variant, enum_name: Option<&str>) -> mlua::Result<V
     })
 }
 
+/// The number a new `class` starts with for `key` (an enumeration item's
+/// value for enumerations, 1 or 0 for true or false).
+pub fn default_number(class: &str, key: &str) -> Option<f64> {
+    let descriptor = find(class, key)?;
+    let start = db().classes.get(class).unwrap_or(descriptor);
+    Some(match db().find_default_property(start, key)? {
+        Variant::Int32(n) => f64::from(*n),
+        Variant::Int64(n) => *n as f64,
+        Variant::Float32(n) => f64::from(*n),
+        Variant::Float64(n) => *n,
+        Variant::Bool(b) => f64::from(u8::from(*b)),
+        Variant::Enum(e) => f64::from(e.to_u32()),
+        _ => return None,
+    })
+}
+
+/// The name of item `value` of the enumeration property `key` on `class`.
+pub fn enum_item(class: &str, key: &str, value: u32) -> Option<&'static str> {
+    let descriptor = find(class, key)?;
+    let rbx_reflection::DataType::Enum(name) = descriptor.properties[key].data_type else { return None };
+    db().enums.get(name)?.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

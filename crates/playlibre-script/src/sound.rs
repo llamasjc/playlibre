@@ -75,6 +75,13 @@ pub(crate) fn take_sound_restarts(lua: &Lua) -> Vec<InstanceId> {
 
 /// A sound played to its end: it stops playing and fires `Ended`.
 pub(crate) fn sound_ended(lua: &Lua, id: InstanceId) -> Vec<crate::ScriptError> {
+    let class = host(lua).tree.borrow().class(id);
+    if class == Ok(ClassKind::Other) {
+        if crate::lenient::api_class(lua, id, ClassKind::Other) == "AudioPlayer" {
+            let _ = crate::lenient::audio_ended(lua, id);
+        }
+        return take_errors(lua);
+    }
     // The sound may be gone already; then nothing is listening either.
     let _ = set_playing(lua, id, false);
     fire(lua, SignalKind::SoundEnded(id), || {

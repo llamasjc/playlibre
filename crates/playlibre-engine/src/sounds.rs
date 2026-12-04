@@ -583,6 +583,7 @@ struct Playing {
     voices: HashMap<InstanceId, Voice>,
     /// Loaded sounds by name (`None` when the file couldn't be found).
     loaded: HashMap<String, Option<Handle<AudioSource>>>,
+    lengths: HashMap<String, Option<f64>>,
     seen: crate::pictures::Seen,
 }
 
@@ -598,6 +599,7 @@ pub struct SoundState {
     /// or attachment; `None` plays the same in both ears.
     pub position: Option<Vec3>,
     pub effects: Vec<crate::sound_effects::Effect>,
+    pub from: f32,
 }
 
 /// The sounds that can be heard: those in the workspace or under players.
@@ -638,10 +640,12 @@ pub fn sounds_heard(
                         as f32,
                     position,
                     effects: crate::sound_effects::effects_on(tree, id),
+                    from: 0.0,
                 },
             ));
         }
     }
+    crate::audio::audible_players(tree, listener, &crate::session::local_player_name(), &mut out);
     out
 }
 
@@ -695,6 +699,19 @@ fn play_sounds(
     let camera = camera.iter().next();
     let listener = camera.map(|t| t.translation());
     let sounds = sounds_heard(&engine.tree.borrow(), listener, |id| playing.voices.contains_key(&id));
+    {
+        let mut tree = engine.tree.borrow_mut();
+        for (id, sound) in &sounds {
+            if !crate::audio::is_player(&tree, *id) || !matches!(tree.get_extra(*id, "TimeLength"), Ok(None))
+            {
+                continue;
+            }
+            let length = *playing.lengths.entry(sound.name.clone()).or_insert_with(|| length_of(&sound.name));
+            if let Some(length) = length {
+                let _ = tree.set_extra(*id, "TimeLength", Some(PropertyValue::Number(length)));
+            }
+        }
+    }
 
     let live: std::collections::HashSet<InstanceId> = sounds.iter().map(|(id, _)| *id).collect();
     playing.voices.retain(|id, voice| {
@@ -782,6 +799,8 @@ fn play_sounds(
                     speed: sound.speed,
                     spatial: placed,
                     spatial_scale: Some(SpatialScale::new(1.0)),
+                    start_position: (sound.from > 0.0)
+                        .then(|| std::time::Duration::from_secs_f32(sound.from)),
                     ..default()
                 };
                 let mut player = commands.spawn((AudioPlayer(handle), settings));
@@ -808,6 +827,21 @@ fn play_sounds(
     for id in ended {
         session.sound_ended(id);
     }
+}
+
+fn length_of(name: &str) -> Option<f64> {
+    use bevy::audio::{Decodable, Source};
+    let bytes = bytes_for(name)?;
+    let source = AudioSource { bytes: bytes.into() };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let d = source.decoder();
+        if let Some(t) = d.total_duration() {
+            return t.as_secs_f64();
+        }
+        let per_second = f64::from(d.channels().get()) * f64::from(d.sample_rate().get());
+        d.count() as f64 / per_second
+    }))
+    .ok()
 }
 
 #[cfg(test)]
