@@ -54,9 +54,15 @@ pub const DEFAULT_PORT: u16 = 7420;
 ///    short. Changing any class's starting value needs a new version; the
 ///    `starting_values_belong_to_the_protocol` test says when.
 /// 7: the material service (and the material variants in it) is shared.
-pub const PROTOCOL: u64 = 7;
+/// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
+///    binary datagrams (see [`motion_datagrams`]).
+pub const PROTOCOL: u64 = 8;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
+/// The first byte of a compressed message, followed by the deflated
+/// message's length (four bytes, little-endian) and the deflated message.
+const PACKED: u8 = 0x01;
+const PACKED_HEAD: usize = 5;
 /// How much unsent data a connection may build up before it is dropped,
 /// and the longest message it takes in.
 const MAX_BACKLOG: usize = 64 * 1024 * 1024;
@@ -345,19 +351,19 @@ impl Parser {
 
 /// One line as a message: `None` for one that isn't one.
 fn parse_line(line: &[u8], limit: usize, typed: bool) -> Option<Unpacked> {
+    if let Some(deflated) = line.strip_prefix(&[PACKED]) {
+        // It mustn't unpack to more than one message may be, so a small
+        // one can't fill this computer's memory.
+        return match unpack(deflated.get(PACKED_HEAD - 1..)?, limit, typed) {
+            Unpacked::Broken => None,
+            other => Some(other),
+        };
+    }
     if typed && let Some(rep) = rep::read(line) {
         return rep.ok().map(|rep| Unpacked::Rep(rep.ops, 0));
     }
     let message = serde_json::from_slice::<Json>(line).ok()?;
-    if message.get("t").and_then(Json::as_str) != Some("z") {
-        return Some(Unpacked::Message(message, 0));
-    }
-    // A compressed message: it mustn't unpack to more than one message
-    // may be, so a small one can't fill this computer's memory.
-    match unpack(&message, limit, typed) {
-        Unpacked::Broken => None,
-        other => Some(other),
-    }
+    Some(Unpacked::Message(message, 0))
 }
 
 impl Conn {
@@ -450,9 +456,9 @@ impl Conn {
         self.stream.is_local()
     }
 
-    /// Queues `message` to go out. A long one goes compressed, as
-    /// `{"t":"z","d":<base64 of the deflated message>}`: a newcomer's copy
-    /// of the world is several times smaller that way.
+    /// Queues `message` to go out. A long one goes compressed (see
+    /// [`PACKED`]): a newcomer's copy of the world is several times smaller
+    /// that way.
     pub(crate) fn send(&mut self, message: &Json) {
         if self.closed {
             return;
@@ -469,7 +475,9 @@ impl Conn {
             return;
         }
         self.plain_out.extend_from_slice(body);
-        self.plain_out.push(b'\n');
+        if body.first() != Some(&PACKED) {
+            self.plain_out.push(b'\n');
+        }
         self.said = Instant::now();
         self.seal();
     }
@@ -723,10 +731,14 @@ impl Conn {
         let mut parsed = 0;
         while parsed < READ_BUDGET
             && self.parser.as_ref().is_none_or(|p| p.pending < PARSE_AHEAD)
-            && let Some(offset) = self.received[start..].iter().position(|b| *b == b'\n')
+            && let Some(end) = next_message(&self.received[start..], limit)
         {
-            let line = &self.received[start..start + offset];
-            start += offset + 1;
+            let Some(end) = end else {
+                self.closed = true;
+                break;
+            };
+            let line = &self.received[start..start + end];
+            start += end + usize::from(line.first() != Some(&PACKED));
             parsed += line.len();
             if line.len() > limit {
                 self.closed = true;
@@ -777,7 +789,21 @@ impl Conn {
     }
 }
 
-/// `line` deflated and wrapped in a `z` message, if that's shorter.
+/// How long the next message in `received` is, once it has all arrived:
+/// up to its newline, or a [`PACKED`] one by its length. `Some(None)` for
+/// one longer than `limit`.
+fn next_message(received: &[u8], limit: usize) -> Option<Option<usize>> {
+    if received.first() != Some(&PACKED) {
+        return received.iter().position(|b| *b == b'\n').map(Some);
+    }
+    let head = received.get(1..PACKED_HEAD)?;
+    let length = u32::from_le_bytes(head.try_into().ok()?) as usize;
+    if length > limit {
+        return Some(None);
+    }
+    (received.len() >= PACKED_HEAD + length).then_some(Some(PACKED_HEAD + length))
+}
+
 /// The whole world written out once, on a thread of its own, for `count`
 /// players who join in the same step: one copy of the tree and one pass
 /// over it, however many join at once.
@@ -809,19 +835,26 @@ fn encode(message: &Json) -> Option<std::sync::Arc<[u8]>> {
 
 /// A message already written out, as it goes on the wire.
 pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
-    match (line.len() > COMPRESS_OVER).then(|| pack(&line)).flatten() {
+    encode_line_at(line, flate2::Compression::fast())
+}
+
+fn encode_line_at(line: Vec<u8>, level: flate2::Compression) -> std::sync::Arc<[u8]> {
+    match (line.len() > COMPRESS_OVER).then(|| pack(&line, level)).flatten() {
         Some(packed) => packed.into(),
         None => line.into(),
     }
 }
 
-fn pack(line: &[u8]) -> Option<Vec<u8>> {
-    use flate2::{Compression, write::DeflateEncoder};
-    let mut encoder = DeflateEncoder::new(Vec::with_capacity(line.len() / 4), Compression::fast());
+/// `line` deflated behind a [`PACKED`] head, if that's shorter.
+fn pack(line: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
+    use flate2::write::DeflateEncoder;
+    let mut packed = Vec::with_capacity(line.len() / 4);
+    packed.extend_from_slice(&[PACKED, 0, 0, 0, 0]);
+    let mut encoder = DeflateEncoder::new(packed, level);
     encoder.write_all(line).ok()?;
-    let deflated = encoder.finish().ok()?;
-    let packed =
-        serde_json::to_vec(&json!({ "t": "z", "d": data_encoding::BASE64.encode(&deflated) })).ok()?;
+    let mut packed = encoder.finish().ok()?;
+    let length = u32::try_from(packed.len() - PACKED_HEAD).ok()?;
+    packed[1..PACKED_HEAD].copy_from_slice(&length.to_le_bytes());
     (packed.len() < line.len()).then_some(packed)
 }
 
@@ -833,16 +866,11 @@ enum Unpacked {
     Broken,
 }
 
-/// The message inside a `z` message, unless it would unpack to more than `limit` bytes.
-fn unpack(message: &Json, limit: usize, typed: bool) -> Unpacked {
+/// A [`PACKED`] message's message, unless it would unpack to more than `limit` bytes.
+fn unpack(deflated: &[u8], limit: usize, typed: bool) -> Unpacked {
     use flate2::read::DeflateDecoder;
-    let Some(deflated) =
-        message.get("d").and_then(Json::as_str).and_then(|d| data_encoding::BASE64.decode(d.as_bytes()).ok())
-    else {
-        return Unpacked::Broken;
-    };
     let mut line = Vec::new();
-    if DeflateDecoder::new(deflated.as_slice()).take(limit as u64 + 1).read_to_end(&mut line).is_err() {
+    if DeflateDecoder::new(deflated).take(limit as u64 + 1).read_to_end(&mut line).is_err() {
         return Unpacked::Broken;
     }
     if line.len() > limit {
@@ -852,11 +880,8 @@ fn unpack(message: &Json, limit: usize, typed: bool) -> Unpacked {
         return rep.map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
     }
     match serde_json::from_slice::<Json>(&line) {
-        // No compressed messages inside compressed messages.
-        Ok(inner) if inner.get("t").and_then(Json::as_str) != Some("z") => {
-            Unpacked::Message(inner, line.len())
-        }
-        _ => Unpacked::Broken,
+        Ok(inner) => Unpacked::Message(inner, line.len()),
+        Err(_) => Unpacked::Broken,
     }
 }
 
@@ -1392,7 +1417,7 @@ pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
 }
 
 fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
-    let line = |ops: &[Op]| encode_line(rep_line(ops, ""));
+    let line = |ops: &[Op]| encode_line_at(rep_line(ops, ""), flate2::Compression::default());
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
     if threads < 2 || ops.len() <= share {
@@ -1651,65 +1676,103 @@ fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.finish()
 }
 
-/// How every `mo` message starts, so a joined computer can read one
-/// without building a JSON tree first.
-const MOTION_HEAD: &[u8] = br#"{"t":"mo","#;
+/// The first byte of a datagram of moves.
+const MOTION_MARK: u8 = 0x02;
+const MOTION_HEAD: usize = 1 + 8 + 8;
 
-/// An `mo` message as [`motion_datagrams`] writes it: the host's step,
-/// and each move as `[id, x, y, z, rx, ry, rz]`.
-#[derive(serde::Deserialize)]
-struct MotionMessage {
-    s: u64,
-    #[serde(default)]
-    c: Option<f64>,
-    m: Vec<(u64, f32, f32, f32, f32, f32, f32)>,
+fn write_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
 }
 
-/// A step's moves as `mo` messages, each small enough for one datagram:
-/// `{"t":"mo","s":step,"c":clock,"m":[[id,x,y,z,rx,ry,rz],...]}`.
-/// Positions go to a thousandth of a stud and turns to a hundredth of a
-/// degree, which is finer than shows and keeps the messages short.
+fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut n = 0u64;
+    for shift in (0..64).step_by(7) {
+        let (&b, rest) = bytes.split_first()?;
+        *bytes = rest;
+        n |= u64::from(b & 0x7F) << shift;
+        if b < 0x80 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// A turn in hundredths of a degree, between -180 and 180.
+fn turn_bits(degrees: f32) -> i16 {
+    let degrees = if degrees.abs() <= 180.0 { degrees } else { (degrees + 180.0).rem_euclid(360.0) - 180.0 };
+    (degrees * 100.0).round().clamp(-18000.0, 18000.0) as i16
+}
+
+/// A step's moves as datagrams, each small enough for one: [`MOTION_MARK`],
+/// the host's step and clock (eight bytes each, little-endian), then each
+/// move as the id's index and generation (varints), its position (three
+/// `f32`s) and its orientation (three `i16`s, hundredths of a degree).
 fn motion_datagrams(step: u64, clock: f64, motion: &[Motion]) -> Vec<Vec<u8>> {
-    let mut head = format!("{{\"t\":\"mo\",\"s\":{step},\"c\":").into_bytes();
-    let _ = serde_json::to_writer(&mut head, &clock_json(clock));
-    head.extend_from_slice(b",\"m\":[");
+    let mut head = Vec::with_capacity(MOTION_HEAD);
+    head.push(MOTION_MARK);
+    head.extend_from_slice(&step.to_le_bytes());
+    head.extend_from_slice(&clock_json(clock).to_le_bytes());
     let mut out = Vec::new();
     let mut current = head.clone();
-    let mut count = 0;
-    let mut entry = Vec::new();
+    let mut entry = Vec::with_capacity(32);
     for m in motion {
         let values =
             [m.position.x, m.position.y, m.position.z, m.orientation.x, m.orientation.y, m.orientation.z];
         if !values.iter().all(|v| v.is_finite()) {
             continue;
         }
-        // serde_json writes numbers several times faster than `format!`,
-        // and every moving part's six go out each step.
         entry.clear();
-        entry.push(b'[');
-        let _ = serde_json::to_writer(&mut entry, &m.id.to_bits());
-        for (i, v) in values.into_iter().enumerate() {
-            entry.push(b',');
-            let scale = if i < 3 { 1000.0 } else { 100.0 };
-            let _ = serde_json::to_writer(&mut entry, &((v * scale).round() / scale));
+        let bits = m.id.to_bits();
+        write_varint(&mut entry, bits & 0xFFFF_FFFF);
+        write_varint(&mut entry, bits >> 32);
+        for v in &values[..3] {
+            entry.extend_from_slice(&v.to_le_bytes());
         }
-        entry.push(b']');
-        if count > 0 && current.len() + entry.len() + 3 > lane::ROOM {
-            current.extend_from_slice(b"]}");
+        for v in &values[3..] {
+            entry.extend_from_slice(&turn_bits(*v).to_le_bytes());
+        }
+        if current.len() > MOTION_HEAD && current.len() + entry.len() > lane::ROOM {
             out.push(std::mem::replace(&mut current, head.clone()));
-            count = 0;
-        }
-        if count > 0 {
-            current.push(b',');
         }
         current.extend_from_slice(&entry);
-        count += 1;
     }
-    if count > 0 {
-        current.extend_from_slice(b"]}");
+    if current.len() > MOTION_HEAD {
         out.push(current);
     }
     out
+}
+
+/// A datagram [`motion_datagrams`] wrote: the step, the clock, and each
+/// move as the host's id and `[x, y, z, rx, ry, rz]`.
+type Moves = Vec<(u64, [f32; 6])>;
+
+fn read_motion(body: &[u8]) -> Option<(u64, f64, Moves)> {
+    let rest = body.strip_prefix(&[MOTION_MARK])?;
+    let step = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
+    let clock = f64::from_le_bytes(rest.get(8..16)?.try_into().ok()?);
+    let mut rest = &rest[16..];
+    let mut moves = Vec::with_capacity(rest.len() / 20);
+    while !rest.is_empty() {
+        let index = read_varint(&mut rest)?;
+        let generation = read_varint(&mut rest)?;
+        let values = rest.get(..18)?;
+        rest = &rest[18..];
+        let mut v = [0f32; 6];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = if i < 3 {
+                f32::from_le_bytes(values[i * 4..i * 4 + 4].try_into().ok()?)
+            } else {
+                let at = 12 + (i - 3) * 2;
+                f32::from(i16::from_le_bytes([values[at], values[at + 1]])) / 100.0
+            };
+        }
+        moves.push(((generation << 32) | (index & 0xFFFF_FFFF), v));
+    }
+    Some((step, clock, moves))
 }
 
 /// One step's changes for the players, written out once: the operations,
@@ -2550,21 +2613,6 @@ impl Joined {
 
     /// The moves in an `mo` datagram: each newer than the last one taken
     /// in for its instance glides it there.
-    fn take_moves(&mut self, tree: &mut InstanceTree, message: &Json) {
-        let Some(step) = message.get("s").and_then(Json::as_u64) else { return };
-        let Some(moves) = message.get("m").and_then(Json::as_array) else { return };
-        let stamp = self.heard_move(message.get("c").and_then(Json::as_f64));
-        for entry in moves {
-            let Some(entry) = entry.as_array().filter(|e| e.len() == 7) else { continue };
-            let Some(bits) = entry[0].as_u64() else { continue };
-            let mut v = [0f32; 6];
-            for (json, v) in entry[1..].iter().zip(&mut v) {
-                *v = json.as_f64().unwrap_or(f64::NAN) as f32;
-            }
-            self.take_move(tree, step, stamp, bits, v);
-        }
-    }
-
     /// Notes when an `mo` message stamped `clock` came; returns the host
     /// moment its moves were made at.
     fn heard_move(&mut self, clock: Option<f64>) -> f64 {
@@ -2577,15 +2625,12 @@ impl Joined {
         }
     }
 
-    /// An `mo` datagram read straight into its moves, without building a
-    /// JSON tree on the way: a step's moves fill hundreds of datagrams, so
-    /// this is most of what a joined computer reads each step. `false`
-    /// when it isn't in the shape [`motion_datagrams`] writes.
-    fn take_moves_raw(&mut self, tree: &mut InstanceTree, body: &[u8]) -> bool {
-        let Ok(moves) = serde_json::from_slice::<MotionMessage>(body) else { return false };
-        let stamp = self.heard_move(moves.c);
-        for (bits, x, y, z, rx, ry, rz) in moves.m {
-            self.take_move(tree, moves.s, stamp, bits, [x, y, z, rx, ry, rz]);
+    /// A datagram of moves (see [`motion_datagrams`]); `false` when it isn't one.
+    fn take_moves(&mut self, tree: &mut InstanceTree, body: &[u8]) -> bool {
+        let Some((step, clock, moves)) = read_motion(body) else { return false };
+        let stamp = self.heard_move(Some(clock));
+        for (bits, v) in moves {
+            self.take_move(tree, step, stamp, bits, v);
         }
         true
     }
@@ -4331,24 +4376,19 @@ impl PlaySession {
         // What came on the datagram lane: moves of the host's parts, and
         // unreliable events.
         for body in joined.receive_fast(Instant::now()) {
-            if body.starts_with(MOTION_HEAD) && joined.take_moves_raw(&mut tree.borrow_mut(), &body) {
+            if body.first() == Some(&MOTION_MARK) {
+                joined.take_moves(&mut tree.borrow_mut(), &body);
                 continue;
             }
             let Ok(message) = serde_json::from_slice::<Json>(&body) else { continue };
-            match message.get("t").and_then(Json::as_str).unwrap_or("") {
-                "mo" => joined.take_moves(&mut tree.borrow_mut(), &message),
-                "event" => {
-                    let remote = message.get("r").and_then(|r| joined.local_of(r));
-                    if let Some(remote) =
-                        remote.filter(|r| playlibre_script::is_unreliable(&tree.borrow(), *r))
-                    {
-                        let mut args = message.get("a").cloned().unwrap_or(Json::Array(Vec::new()));
-                        joined.to_local(&mut args);
-                        let errors = self.runtime.deliver_client_event(remote, &args);
-                        self.collect(errors);
-                    }
+            if message.get("t").and_then(Json::as_str) == Some("event") {
+                let remote = message.get("r").and_then(|r| joined.local_of(r));
+                if let Some(remote) = remote.filter(|r| playlibre_script::is_unreliable(&tree.borrow(), *r)) {
+                    let mut args = message.get("a").cloned().unwrap_or(Json::Array(Vec::new()));
+                    joined.to_local(&mut args);
+                    let errors = self.runtime.deliver_client_event(remote, &args);
+                    self.collect(errors);
                 }
-                _ => {}
             }
         }
 
@@ -4876,24 +4916,14 @@ mod tests {
         let mut seen = 0;
         for d in &datagrams {
             assert!(d.len() <= lane::ROOM, "{}", d.len());
-            let message: Json = serde_json::from_slice(d).unwrap();
-            assert_eq!(message["t"], "mo");
-            assert_eq!(message["s"], 42);
-            // The quick reading a joined computer does gives the same moves.
-            assert!(d.starts_with(MOTION_HEAD));
-            let quick: MotionMessage = serde_json::from_slice(d).unwrap();
-            assert_eq!(quick.s, 42);
-            assert_eq!(message["c"], 3.25);
-            assert_eq!(quick.m.len(), message["m"].as_array().unwrap().len());
-            for (i, (id, x, _, _, _, _, rz)) in quick.m.iter().enumerate() {
-                assert_eq!(*id, 1_000_000 + seen + i as u64);
-                assert!((*x - (seen + i as u64) as f32 * 0.37).abs() < 6e-4);
-                assert!((*rz + 179.99).abs() < 6e-3);
-            }
-            for entry in message["m"].as_array().unwrap() {
-                assert_eq!(entry[0].as_u64().unwrap(), 1_000_000 + seen);
-                assert!((entry[1].as_f64().unwrap() as f32 - seen as f32 * 0.37).abs() < 6e-4);
-                assert!((entry[6].as_f64().unwrap() as f32 + 179.99).abs() < 6e-3);
+            let (step, clock, moves) = read_motion(d).unwrap();
+            assert_eq!((step, clock), (42, 3.25));
+            for (id, v) in moves {
+                assert_eq!(id, 1_000_000 + seen);
+                assert_eq!(v[0], seen as f32 * 0.37);
+                assert_eq!(v[2], 1e6);
+                assert!((v[4] - 90.5).abs() < 6e-3);
+                assert!((v[5] + 179.99).abs() < 6e-3);
                 seen += 1;
             }
         }
@@ -4932,7 +4962,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (7, 11814724894969732238),
+            (8, 11814724894969732238),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
@@ -5135,15 +5165,14 @@ mod tests {
         let (mut host, mut guest) = pair(64 * 1024);
         // A few kilobytes that unpack to megabytes.
         let bomb = format!("\"{}\"", "a".repeat(8 * 1024 * 1024));
-        let mut packed = pack(bomb.as_bytes()).unwrap();
+        let packed = pack(bomb.as_bytes(), flate2::Compression::fast()).unwrap();
         assert!(packed.len() < 64 * 1024);
-        packed.push(b'\n');
         guest.send_raw(&packed);
         let got = deliver(&mut host, &mut guest, |c, _| c.closed);
         assert!(got.is_empty() && host.closed);
-        // Rubbish inside a z message is skipped, not taken in.
+        // Rubbish inside a compressed message is skipped, not taken in.
         let (mut host, mut guest) = pair(64 * 1024);
-        guest.send_raw(b"{\"t\":\"z\",\"d\":\"not base64!\"}\n{\"t\":\"ok\"}\n");
+        guest.send_raw(b"\x01\x03\x00\x00\x00abc{\"t\":\"ok\"}\n");
         let got = deliver(&mut host, &mut guest, |_, m| !m.is_empty());
         assert_eq!(got, vec![json!({ "t": "ok" })]);
     }

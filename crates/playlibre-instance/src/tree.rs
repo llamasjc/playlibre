@@ -141,12 +141,7 @@ fn next_revision() -> u64 {
 
 impl InstanceData {
     fn new(class: ClassKind, name: String) -> Self {
-        let props = class
-            .properties()
-            .iter()
-            .filter(|p| **p != Property::Name)
-            .filter_map(|p| class.default_value(*p))
-            .collect();
+        let props = starting_props(class).into();
         Self {
             class,
             name,
@@ -175,6 +170,28 @@ impl InstanceData {
     fn rare_mut(&mut self) -> &mut Rare {
         self.rare.get_or_insert_default()
     }
+}
+
+fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
+    use std::sync::OnceLock;
+    static STARTING: OnceLock<Vec<Box<[PropertyValue]>>> = OnceLock::new();
+    let all = STARTING.get_or_init(|| {
+        let mut all: Vec<Box<[PropertyValue]>> = Vec::new();
+        for &class in ClassKind::ALL.iter().chain(std::iter::once(&ClassKind::Other)) {
+            let n = class as usize;
+            if all.len() <= n {
+                all.resize(n + 1, Box::default());
+            }
+            all[n] = class
+                .properties()
+                .iter()
+                .filter(|p| **p != Property::Name)
+                .filter_map(|p| class.default_value(*p))
+                .collect();
+        }
+        all
+    });
+    &all[class as usize]
 }
 
 /// Each class's property positions in [`InstanceData::props`].

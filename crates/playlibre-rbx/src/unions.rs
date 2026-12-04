@@ -64,6 +64,10 @@ pub fn graphics(inst: &Instance) -> Option<Triangles> {
     meshes::union_graphics(bytes(inst, &["MeshData", "MeshData2"])?)
 }
 
+pub fn graphics_bytes(inst: &Instance) -> Option<&[u8]> {
+    bytes(inst, &["MeshData", "MeshData2"])
+}
+
 /// The collision pieces kept in the file.
 pub fn physics_bytes(inst: &Instance) -> Option<&[u8]> {
     bytes(inst, &["PhysicsData", "PhysicalConfigData"])
