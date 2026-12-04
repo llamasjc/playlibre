@@ -2,6 +2,8 @@
 //! `SubtractAsync`, `IntersectAsync`). The shape is kept as a `MeshId`
 //! holding how to make it again, so every computer builds the same one.
 
+use std::sync::{Arc, Mutex};
+
 use crate::Vec3;
 use crate::csg::{self, Frame, Polygon, V3};
 
@@ -9,6 +11,52 @@ pub const PREFIX: &str = "csg:";
 const DEEPEST: u32 = 8;
 const MOST_PIECES: usize = 96;
 const MOST_OPERANDS: usize = 256;
+const KEPT: usize = 64;
+
+type Solids = Arc<Vec<Vec<Polygon>>>;
+
+static MADE: Mutex<Vec<(bool, String, Option<Solids>)>> = Mutex::new(Vec::new());
+
+fn remembered(
+    convex: bool,
+    id: &str,
+    depth: u32,
+    make: impl FnOnce() -> Option<Vec<Vec<Polygon>>>,
+) -> Option<Solids> {
+    {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = made.iter().position(|(c, m, _)| *c == convex && m == id) {
+            let hit = made.remove(i);
+            let out = hit.2.clone();
+            made.push(hit);
+            return out;
+        }
+    }
+    let out = make().map(Arc::new);
+    if out.is_none() && depth > 0 {
+        return None;
+    }
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if made.len() >= KEPT {
+        made.remove(0);
+    }
+    made.push((convex, id.to_owned(), out.clone()));
+    out
+}
+
+fn made_solids(id: &str, depth: u32) -> Option<Solids> {
+    remembered(false, id, depth, || {
+        let (op, inner) = decode(id)?;
+        solids(op, &inner, depth)
+    })
+}
+
+fn made_pieces(id: &str, depth: u32) -> Option<Solids> {
+    remembered(true, id, depth, || {
+        let (op, inner) = decode(id)?;
+        convex(op, &inner, depth)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -92,8 +140,7 @@ pub fn make(op: Op, operands: Vec<Operand>) -> Option<Made> {
 
 /// The drawn shape a `MeshId` from [`make`] means, round its middle.
 pub fn drawn(mesh_id: &str) -> Option<Vec<Polygon>> {
-    let (op, operands) = decode(mesh_id)?;
-    let out: Vec<Polygon> = solids(op, &operands, 0)?.concat();
+    let out: Vec<Polygon> = made_solids(mesh_id, 0)?.concat();
     (!out.is_empty()).then_some(out)
 }
 
@@ -101,8 +148,7 @@ pub fn drawn(mesh_id: &str) -> Option<Vec<Polygon>> {
 /// corners (in the same space as [`drawn`]). None when it would take too
 /// many.
 pub fn pieces(mesh_id: &str) -> Option<Vec<Vec<V3>>> {
-    let (op, operands) = decode(mesh_id)?;
-    let pieces = convex(op, &operands, 0)?;
+    let pieces = made_pieces(mesh_id, 0)?;
     let out: Vec<Vec<V3>> = pieces
         .iter()
         .map(|p| p.iter().flat_map(|q| q.vertices.iter().map(|v| v.pos)).collect::<Vec<_>>())
@@ -133,10 +179,9 @@ fn placed(inner: Vec<Vec<Polygon>>, own: V3, size: V3, frame: &Frame) -> Vec<Vec
 fn operand_solids(o: &Operand, depth: u32) -> Option<Vec<Vec<Polygon>>> {
     match &o.shape {
         Shape::Made(id) => {
-            let (op, inner) = decode(id)?;
-            let made = solids(op, &inner, depth + 1)?;
+            let made = made_solids(id, depth + 1)?;
             let (lo, hi) = csg::bounds(&made.concat())?;
-            Some(placed(made, hi - lo, o.size, &o.frame))
+            Some(placed(made.to_vec(), hi - lo, o.size, &o.frame))
         }
         shape => Some(vec![primitive(shape, o.size, &o.frame, false)?]),
     }
@@ -145,9 +190,8 @@ fn operand_solids(o: &Operand, depth: u32) -> Option<Vec<Vec<Polygon>>> {
 fn operand_pieces(o: &Operand, depth: u32) -> Option<Vec<Vec<Polygon>>> {
     match &o.shape {
         Shape::Made(id) => {
-            let (op, inner) = decode(id)?;
-            let (lo, hi) = csg::bounds(&solids(op, &inner, depth + 1)?.concat())?;
-            Some(placed(convex(op, &inner, depth + 1)?, hi - lo, o.size, &o.frame))
+            let (lo, hi) = csg::bounds(&made_solids(id, depth + 1)?.concat())?;
+            Some(placed(made_pieces(id, depth + 1)?.to_vec(), hi - lo, o.size, &o.frame))
         }
         shape => Some(vec![primitive(shape, o.size, &o.frame, true)?]),
     }
