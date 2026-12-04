@@ -1439,6 +1439,7 @@ impl Physics {
             self.behind += dt;
         }
         let mut result = StepResult::default();
+        let mut seen = (HashSet::new(), HashSet::new(), HashSet::new());
         let due = (((self.behind + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS);
         for ticks in 1..=due {
             self.behind = (self.behind - TICK).max(0.0);
@@ -1448,21 +1449,9 @@ impl Physics {
             let one = self.tick(tree, TICK, slowing);
             // A pair that touched and let go again within one frame still
             // fires both, in that order.
-            for pair in one.touches {
-                if !result.touches.contains(&pair) {
-                    result.touches.push(pair);
-                }
-            }
-            for pair in one.untouches {
-                if !result.untouches.contains(&pair) {
-                    result.untouches.push(pair);
-                }
-            }
-            for id in one.fell {
-                if !result.fell.contains(&id) {
-                    result.fell.push(id);
-                }
-            }
+            result.touches.extend(one.touches.into_iter().filter(|p| seen.0.insert(*p)));
+            result.untouches.extend(one.untouches.into_iter().filter(|p| seen.1.insert(*p)));
+            result.fell.extend(one.fell.into_iter().filter(|id| seen.2.insert(*id)));
         }
         if due == MOST_TICKS {
             // Too far behind to catch up: let the rest go.
