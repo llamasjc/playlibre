@@ -612,6 +612,9 @@ fn press_play(state: &mut HomeState, platform: &mut Platform, entry: &Entry, nam
         return best_server(platform, &entry.servers)
             .map(|s| Pick::Join { code: s.code.clone(), name: name.to_owned() });
     }
+    if platform.offline().is_some() {
+        return get(entry, platform, false);
+    }
     state.finding_for = Some(entry.key.clone());
     platform.find_server(&entry.key, &entry.title);
     None
@@ -677,13 +680,17 @@ fn follow_link(state: &mut HomeState, platform: &mut Platform, list: &[Entry], n
 
 /// Starts a new server of `entry` on this computer, with friends welcome.
 fn host(entry: &Entry, platform: &mut Platform) -> Option<Pick> {
+    get(entry, platform, true)
+}
+
+fn get(entry: &Entry, platform: &mut Platform, host: bool) -> Option<Pick> {
     match &entry.source {
         Source::Official(game) => {
-            platform.get_official(game, true);
+            platform.get_official(game, host);
             None
         }
         Source::Published(game) => {
-            platform.get_game(game, true);
+            platform.get_game(game, host);
             None
         }
         Source::Live => None,

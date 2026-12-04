@@ -127,8 +127,12 @@ pub fn get_official(client: &HubClient, game: &OfficialGame) -> Result<PathBuf, 
     if let Some(path) = cached_official(game) {
         return Ok(path);
     }
-    let text = client.official_place(&game.name)?;
     let path = official_file(&game.name);
+    let text = match client.official_place(&game.name) {
+        Ok(text) => text,
+        Err(_) if path.exists() => return Ok(path),
+        Err(e) => return Err(e),
+    };
     write(&path, &text)?;
     Ok(path)
 }

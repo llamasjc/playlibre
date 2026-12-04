@@ -42,6 +42,7 @@ mod menu;
 mod mesh_import;
 mod messages;
 mod my_games;
+mod offline;
 mod open;
 mod party_games;
 mod plugins;
