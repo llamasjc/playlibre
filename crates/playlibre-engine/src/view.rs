@@ -1898,6 +1898,15 @@ pub fn sky_at(clock: f32, brightness: f32) -> DayLight {
 
 const SUN_STEP: f32 = 0.0087;
 
+/// A light's colour with Lighting's ColorShift added to it.
+fn shifted(c: Color, shift: Vec3) -> Color {
+    if shift == Vec3::ZERO {
+        return c;
+    }
+    let s = c.to_srgba();
+    Color::srgb((s.red + shift.x).min(1.0), (s.green + shift.y).min(1.0), (s.blue + shift.z).min(1.0))
+}
+
 fn sky_reflection(
     images: &mut Assets<Image>,
     look: &DayLight,
@@ -1925,7 +1934,26 @@ fn update_lighting(
     mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     mut reflected: Local<Reflection>,
+    quality: Option<Res<GraphicsQuality>>,
 ) {
+    let (shadows, shift_top, shift_bottom, specular) = {
+        let tree = engine.tree.borrow();
+        let lighting = tree.service(ClassKind::Lighting);
+        let extra = |name: &str| lighting.and_then(|l| tree.get_extra(l, name).ok().flatten());
+        let shift = |name: &str| match extra(name) {
+            Some(playlibre_instance::PropertyValue::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+            _ => Vec3::ZERO,
+        };
+        (
+            !matches!(extra("GlobalShadows"), Some(playlibre_instance::PropertyValue::Bool(false))),
+            shift("ColorShift_Top"),
+            shift("ColorShift_Bottom"),
+            match extra("EnvironmentSpecularScale") {
+                Some(playlibre_instance::PropertyValue::Number(n)) => n.clamp(0.0, 1.0) as f32,
+                _ => 1.0,
+            },
+        )
+    };
     let (clock, brightness, tint, exposure, fog, haze, streaming) = {
         let tree = engine.tree.borrow();
         let lighting = tree.service(ClassKind::Lighting);
@@ -1993,6 +2021,8 @@ fn update_lighting(
     } else {
         Color::WHITE
     };
+    let ambient_color = shifted(ambient_color, shift_bottom);
+    let sun_colour = shifted(sun_colour, shift_top);
     if ambient.color != ambient_color {
         ambient.color = ambient_color;
     }
@@ -2057,7 +2087,11 @@ fn update_lighting(
             f.color = fog_colour;
         }
     }
+    let shadows = shadows && quality.as_ref().is_none_or(|q| q.shadows());
     for (mut light, mut transform) in &mut sun {
+        if light.shadow_maps_enabled != shadows {
+            light.shadow_maps_enabled = shadows;
+        }
         if (light.illuminance - illuminance).abs() > 0.5 {
             light.illuminance = illuminance;
         }
@@ -2075,7 +2109,7 @@ fn update_lighting(
     if (ambient.brightness - ambient_brightness).abs() > 0.5 {
         ambient.brightness = ambient_brightness;
     }
-    let shine = ambient_brightness * 1.5;
+    let shine = ambient_brightness * 1.5 * specular;
     reflected.update(&mut images, &mut commands, &mut cameras, &look, shine);
 }
 

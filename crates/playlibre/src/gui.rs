@@ -277,7 +277,11 @@ fn padded(tree: &InstanceTree, id: InstanceId, rect: Rect, k: f32) -> Rect {
     Rect::from_min_max(min, max)
 }
 
-fn by_layout_order(tree: &InstanceTree, items: &mut [(InstanceId, ClassKind)]) {
+fn by_layout_order(tree: &InstanceTree, layout: InstanceId, items: &mut [(InstanceId, ClassKind)]) {
+    if extra_enum(tree, layout, "SortOrder") == Some(0) {
+        items.sort_by(|a, b| tree.name(a.0).unwrap_or("").cmp(tree.name(b.0).unwrap_or("")));
+        return;
+    }
     // Lowest LayoutOrder first; ties keep their order in the tree.
     items.sort_by(|a, b| {
         let order = |id| tree.get_number(id, Property::LayoutOrder).unwrap_or(0.0);
@@ -324,7 +328,7 @@ fn arrange_unsorted(
         .filter(|(c, class)| class.is_gui_object() && tree.get_bool(*c, Property::Visible) != Some(false))
         .collect();
     if let Some(grid) = child_of_class(tree, parent, ClassKind::UIGridLayout) {
-        by_layout_order(tree, &mut items);
+        by_layout_order(tree, grid, &mut items);
         let parent_size = Vec2::new(rect.width(), rect.height());
         let cell = res2(udim2(tree, grid, Property::CellSize), parent_size, k);
         let gap = res2(udim2(tree, grid, Property::CellPadding), parent_size, k);
@@ -336,15 +340,44 @@ fn arrange_unsorted(
         // How many cells fit along the direction being filled (at least one).
         let fit =
             |span: f32, size: f32, gap: f32| (((span + gap) / (size + gap).max(1.0)).floor() as usize).max(1);
-        let per_line = if rows_first { fit(rect.width(), cw, gap.x) } else { fit(rect.height(), ch, gap.y) };
+        let mut per_line =
+            if rows_first { fit(rect.width(), cw, gap.x) } else { fit(rect.height(), ch, gap.y) };
+        if let Some(most) = extra_number(tree, grid, "FillDirectionMaxCells").filter(|n| *n >= 1.0) {
+            per_line = per_line.min(most as usize);
+        }
+        let count = items.len();
+        let lines = count.div_ceil(per_line).max(1);
+        let used = count.min(per_line);
+        let (cols, rows) = if rows_first { (used, lines) } else { (lines, used) };
+        let block = egui::vec2(
+            cols as f32 * (cw + gap.x) - if cols > 0 { gap.x } else { 0.0 },
+            rows as f32 * (ch + gap.y) - if rows > 0 { gap.y } else { 0.0 },
+        );
+        let place = |align: Option<i64>, free: f32| match align {
+            Some(0) => free / 2.0,
+            Some(2) => free,
+            _ => 0.0,
+        };
+        let origin = Pos2::new(
+            rect.min.x + place(extra_enum(tree, grid, "HorizontalAlignment"), rect.width() - block.x),
+            rect.min.y + place(extra_enum(tree, grid, "VerticalAlignment"), rect.height() - block.y),
+        );
+        let corner = extra_enum(tree, grid, "StartCorner").unwrap_or(0);
+        let (from_right, from_bottom) = (corner == 1 || corner == 3, corner >= 2);
         return items
             .into_iter()
             .enumerate()
             .map(|(i, (c, class))| {
                 let (line, along) = (i / per_line, i % per_line);
-                let (col, row) = if rows_first { (along, line) } else { (line, along) };
+                let (mut col, mut row) = if rows_first { (along, line) } else { (line, along) };
+                if from_right {
+                    col = cols.saturating_sub(1) - col.min(cols.saturating_sub(1));
+                }
+                if from_bottom {
+                    row = rows.saturating_sub(1) - row.min(rows.saturating_sub(1));
+                }
                 let min =
-                    Pos2::new(rect.min.x + col as f32 * (cw + gap.x), rect.min.y + row as f32 * (ch + gap.y));
+                    Pos2::new(origin.x + col as f32 * (cw + gap.x), origin.y + row as f32 * (ch + gap.y));
                 (c, class, Rect::from_min_size(min, egui::vec2(cw, ch)))
             })
             .collect();
@@ -353,7 +386,7 @@ fn arrange_unsorted(
         return items.into_iter().map(|(c, class)| (c, class, layout(tree, c, rect, k))).collect();
     };
     let flow = Flow::of(tree, list, rect.size(), k);
-    by_layout_order(tree, &mut items);
+    by_layout_order(tree, list, &mut items);
     let parent_size = Vec2::new(rect.width(), rect.height());
     let sized: Vec<(InstanceId, ClassKind, egui::Vec2)> = items
         .into_iter()
@@ -683,7 +716,7 @@ fn list_content(
         .filter_map(|&c| Some((c, tree.class(c).ok()?)))
         .filter(|(c, class)| class.is_gui_object() && tree.get_bool(*c, Property::Visible) != Some(false))
         .collect();
-    by_layout_order(tree, &mut items);
+    by_layout_order(tree, list, &mut items);
     let parent = Vec2::new(inner.width(), inner.height());
     let sizes: Vec<egui::Vec2> = items
         .iter()
@@ -990,6 +1023,27 @@ fn draw_text(
     painter.galley(pos, galley, colour);
 }
 
+/// Which side of the edge a stroke or border is drawn on (0 outside,
+/// 1 over the edge, 2 inside).
+fn stroke_side(position: Option<i64>) -> StrokeKind {
+    match position {
+        Some(1) => StrokeKind::Middle,
+        Some(2) => StrokeKind::Inside,
+        _ => StrokeKind::Outside,
+    }
+}
+
+/// How a UI stroke inside `id` goes round it: whether it outlines the box
+/// even on a text object (ApplyStrokeMode Border) and on which side of the
+/// edge (BorderStrokePosition).
+fn stroke_mode(tree: &InstanceTree, id: InstanceId) -> (bool, StrokeKind) {
+    let Some(s) = child_of_class(tree, id, ClassKind::UIStroke) else { return (false, StrokeKind::Outside) };
+    (
+        extra_enum(tree, s, "ApplyStrokeMode") == Some(1),
+        stroke_side(extra_enum(tree, s, "BorderStrokePosition")),
+    )
+}
+
 /// A UI stroke inside `id`, if it has an enabled one: its colour and thickness.
 fn stroke_of(tree: &InstanceTree, id: InstanceId) -> Option<(Color32, f32)> {
     let s = child_of_class(tree, id, ClassKind::UIStroke)?;
@@ -1167,10 +1221,13 @@ fn draw_children(
             }
             if border > 0.0 && alpha > 0.0 {
                 let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
-                painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), StrokeKind::Outside);
+                let side = stroke_side(extra_enum(tree, child, "BorderMode"));
+                painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), side);
             }
-            if let Some((c, width)) = stroke.filter(|_| !is_text(class)) {
-                painter.rect_stroke(r, round, Stroke::new(width, c), StrokeKind::Outside);
+            let (boxed, side) = stroke_mode(tree, child);
+            let on_text = is_text(class) && !boxed;
+            if let Some((c, width)) = stroke.filter(|_| !on_text) {
+                painter.rect_stroke(r, round, Stroke::new(width, c), side);
             }
             if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
                 crate::viewport_frame::draw(painter, tree, child, r);
@@ -1187,7 +1244,7 @@ fn draw_children(
                 );
             }
             let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
-            let text_color =
+            let mut text_color =
                 tree.get_color(child, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
             let mut text = tree.get_string(child, Property::Text).unwrap_or_default().to_owned();
             let mut text_alpha =
@@ -1197,13 +1254,16 @@ fn draw_children(
                     text.clear();
                 } else if text.is_empty() {
                     text = tree.get_string(child, Property::PlaceholderText).unwrap_or_default().to_owned();
-                    text_alpha *= 0.45;
+                    match extra_color(tree, child, "PlaceholderColor3") {
+                        Some(c) => text_color = c,
+                        None => text_alpha *= 0.45,
+                    }
                 }
             }
             let inner = padded(tree, child, r, k);
             if !text.is_empty() && text_alpha > 0.0 {
                 let clipped = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-                let outline = stroke.filter(|_| is_text(class)).or_else(|| {
+                let outline = stroke.filter(|_| on_text).or_else(|| {
                     text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
                 });
                 draw_text(
@@ -1237,10 +1297,23 @@ fn draw_children(
             if hovered && (sideways || upright) {
                 boxes.scroll = Some((child, max));
             }
-            let clip = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-            let area = Rect::from_min_size(r.min - at, canvas);
-            draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes);
             let bar = tree.get_number(child, Property::ScrollBarThickness).unwrap_or(12.0) as f32 * k;
+            let left_bar = extra_enum(tree, child, "VerticalScrollBarPosition") == Some(1);
+            let inset = |name: &str, showing: bool| match extra_enum(tree, child, name) {
+                Some(2) => bar,
+                Some(1) if showing => bar,
+                _ => 0.0,
+            };
+            let inset_x = inset("VerticalScrollBarInset", max.y > 0.5 && upright);
+            let inset_y = inset("HorizontalScrollBarInset", max.x > 0.5 && sideways);
+            let view = Rect::from_min_max(
+                Pos2::new(r.min.x + if left_bar { inset_x } else { 0.0 }, r.min.y),
+                Pos2::new(r.max.x - if left_bar { 0.0 } else { inset_x }, r.max.y - inset_y),
+            );
+            let clip = painter.with_clip_rect(view.intersect(painter.clip_rect()));
+            let canvas_area = egui::vec2(canvas.x - inset_x, canvas.y - inset_y).max(view.size());
+            let area = Rect::from_min_size(view.min - at, canvas_area);
+            draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes);
             // The thumbs take ScrollBarImageColor3 and its transparency.
             let thumb_colour = {
                 let c =
@@ -1249,7 +1322,11 @@ fn draw_children(
                 color(c, 1.0 - t)
             };
             if max.y > 0.5 && bar > 0.0 && upright {
-                let track = Rect::from_min_max(Pos2::new(r.max.x - bar, r.min.y), r.max);
+                let track = if left_bar {
+                    Rect::from_min_max(r.min, Pos2::new(r.min.x + bar, r.max.y))
+                } else {
+                    Rect::from_min_max(Pos2::new(r.max.x - bar, r.min.y), r.max)
+                };
                 let thumb_h = (r.height() * r.height() / canvas.y).max(bar);
                 let thumb_y = track.min.y + (track.height() - thumb_h) * (at.y / max.y);
                 let thumb = Rect::from_min_size(Pos2::new(track.min.x, thumb_y), egui::vec2(bar, thumb_h));
