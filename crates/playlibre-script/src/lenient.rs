@@ -690,7 +690,9 @@ pub(crate) fn new_index(
     let in_database = crate::reflection::has_property(&api_name, key);
     if kept || in_database {
         // Plain values are kept on the instance, so saving keeps them.
-        if let Some(plain) = crate::reflection::extra_from_lua(&api_name, key, &value) {
+        let plain = crate::reflection::extra_from_lua(&api_name, key, &value)
+            .or_else(|| crate::items::rich_from_lua(lua, &value).map(Some));
+        if let Some(plain) = plain {
             let has_setter: bool = layer(lua)?.get::<Function>("has_setter")?.call((groups.clone(), key))?;
             if has_setter {
                 // The layer has its own handling: it owns the value.

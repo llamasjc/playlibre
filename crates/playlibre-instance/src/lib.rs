@@ -45,6 +45,30 @@ pub const RICH_ATTRIBUTE: &str = "\u{1}rbx:";
 
 pub const STYLE_PROPERTY: &str = "\u{1}style:";
 
+/// The numbers of a value kept as text (see [`RICH_ATTRIBUTE`]) of kind `kind`.
+pub fn rich_numbers(value: &PropertyValue, kind: &str) -> Option<Vec<f32>> {
+    let PropertyValue::String(text) = value else { return None };
+    let mut parts = text.strip_prefix(RICH_ATTRIBUTE)?.split(' ');
+    if parts.next()? != kind {
+        return None;
+    }
+    parts.map(|p| p.parse().ok()).collect()
+}
+
+/// A CFrame kept as text (see [`RICH_ATTRIBUTE`]).
+pub fn rich_cframe(value: &PropertyValue) -> Option<CFrame> {
+    let n = rich_numbers(value, "CFrame")?;
+    if n.len() < 12 || n.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let rot = Rotation {
+        x: Vec3::new(n[3], n[6], n[9]),
+        y: Vec3::new(n[4], n[7], n[10]),
+        z: Vec3::new(n[5], n[8], n[11]),
+    };
+    Some(CFrame::new(Vec3::new(n[0], n[1], n[2]), rot))
+}
+
 /// Kept on a keyframe sequence read from a saved asset: the asset address
 /// (`rbxassetid://123`) whose animations it plays. Scripts don't see it.
 pub const ANIMATION_ASSET: &str = "\u{1}AnimationAsset";
@@ -1645,5 +1669,19 @@ impl ClassKind {
             })
             .get(name)
             .copied()
+    }
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_kept_cframe() {
+        let v = PropertyValue::String(format!("{RICH_ATTRIBUTE}CFrame 1 2 3 1 0 0 0 0 -1 0 1 0"));
+        let cf = rich_cframe(&v).unwrap();
+        assert_eq!(cf.pos, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(cf.rot.y, Vec3::new(0.0, 0.0, 1.0));
+        assert!(rich_cframe(&PropertyValue::String("CFrame 1".into())).is_none());
     }
 }

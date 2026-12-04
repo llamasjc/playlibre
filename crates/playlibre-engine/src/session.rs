@@ -1007,6 +1007,7 @@ impl PlaySession {
         let (offset, tip) = crate::character::hand_offset(slash);
         let at = pos + Rotation::from_orientation(orientation).apply(offset);
         let orientation = Vec3::new(tip.to_degrees(), orientation.y, orientation.z);
+        let (at, orientation) = crate::character::gripped(&tree, tool, at, orientation);
         let _ = tree.set(handle, Property::Anchored, PropertyValue::Bool(true));
         let _ = tree.set(handle, Property::CanCollide, PropertyValue::Bool(false));
         let _ = tree.set(handle, Property::Position, PropertyValue::Vec3(at));

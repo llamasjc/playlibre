@@ -1398,7 +1398,9 @@ impl ScriptRuntime {
     /// another computer clicks while holding it.
     pub fn activate_tool(&self, tool: InstanceId, down: bool) -> Vec<ScriptError> {
         self.each(|lua| {
-            items::activate(lua, tool, down);
+            if !items::manual_only(lua, tool) {
+                items::activate(lua, tool, down);
+            }
             Vec::new()
         })
     }

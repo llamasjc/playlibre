@@ -86,6 +86,21 @@ pub const TERRAIN_STEP: f32 = playlibre_instance::voxels::CELL + 0.05;
 /// than to the walls that stop it, so walking into a crate pushes it.
 const SHOVE_REACH: f32 = 0.15;
 
+/// The cosine of the steepest slope a character stands on unless its
+/// humanoid's MaxSlopeAngle says otherwise.
+const GENTLE: f32 = 0.7;
+
+fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
+    let Some(model) = tree.parent(root).ok().flatten() else { return GENTLE };
+    let Some(humanoid) = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten() else {
+        return GENTLE;
+    };
+    match tree.get_extra(humanoid, "MaxSlopeAngle") {
+        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(0.0, 89.9).to_radians().cos(),
+        _ => GENTLE,
+    }
+}
+
 /// Turns an orientation in degrees (Y, then X, then Z) into a rotation.
 /// How far a humanoid's legs reach below its root part: the reference platform's
 /// `HipHeight` for an R15 rig, else the lowest of the rig's other parts.
@@ -198,6 +213,8 @@ struct Body {
     /// rigs): how far its legs reach below it. The body is stretched down by
     /// this much so the humanoid stands on its feet, like the reference platform's hip height.
     hip: f32,
+    /// The steepest ground it stands on, as the cosine of the slope.
+    slope: f32,
 }
 
 impl Body {
@@ -958,6 +975,7 @@ impl Physics {
                         water: None,
                         sim: false,
                         hip: 0.0,
+                        slope: GENTLE,
                     });
                 }
             }
@@ -1274,6 +1292,7 @@ impl Physics {
                         water: None,
                         sim,
                         hip: 0.0,
+                        slope: GENTLE,
                     }));
                     continue;
                 }
@@ -1308,6 +1327,7 @@ impl Physics {
                 water: None,
                 sim,
                 hip,
+                slope: if character { max_slope(tree, id) } else { GENTLE },
             });
         }
         out
@@ -1920,7 +1940,7 @@ impl Physics {
                         let mut pos = g(bodies[i].pos);
                         let mut vel = g(v);
                         let rise = other.max().y - bodies[i].min().y;
-                        if n.y <= 0.7 && rise > 0.0 && rise <= other.climb {
+                        if n.y <= bodies[i].slope && rise > 0.0 && rise <= other.climb {
                             let mut lifted = bodies[i];
                             lifted.pos.y += rise + EPS;
                             if penetration(&lifted, &other, 0.0).is_none_or(|(_, d)| d <= EPS)
@@ -1934,7 +1954,8 @@ impl Physics {
                                 continue;
                             }
                         }
-                        if n.y > 0.7 {
+                        let slope = bodies[i].slope;
+                        if n.y > slope {
                             // Standing on a gentle slope: lift straight up so we don't slide.
                             pos.y += (depth / n.y).min(depth * 2.0);
                             vel.y = vel.y.max(0.0);
@@ -1946,7 +1967,7 @@ impl Physics {
                             if into < 0.0 {
                                 vel -= n * into;
                             }
-                            if n.y > 0.3 {
+                            if n.y > slope.min(0.3) {
                                 grounded = true;
                                 on_part = true;
                             }
