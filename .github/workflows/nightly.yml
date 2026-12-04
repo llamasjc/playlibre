@@ -34,7 +34,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-soak
+          shared-key: ci-check
+          save-if: false
       - name: Soak
         env:
           SOAK_SECONDS: ${{ (inputs.soak_minutes || '120') }}
@@ -69,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Make room for the LTO build
-        # Keep in step with the Android job in release.yml.
+        # Keep in step with the android-lib job in release.yml.
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends time
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -85,7 +86,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-android-${{ matrix.abi }}
+          shared-key: dist-android-${{ matrix.abi }}
+          save-if: false
       - name: Build with the release settings
         shell: bash
         env:

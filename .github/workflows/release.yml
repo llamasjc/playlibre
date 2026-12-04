@@ -18,12 +18,28 @@ jobs:
   wait-for-main:
     # A tag pushed with main starts two Release runs at once, and their Mac jobs
     # queue for the same few Macs until GitHub cancels one. On a tag, wait for
-    # main's run of this commit to finish first, which also leaves its cache ready.
+    # main's run of this commit to finish first. A push to main that raises the
+    # version builds nothing, as the tag's run builds that commit.
     name: Wait for main
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
     steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+      - name: Check for a release
+        id: release
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml | head -n1)
+          tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
+          if [[ -z "$tagged" || "$tagged" == "$GITHUB_SHA" ]]; then
+            echo "v$version is released from its tag, not built here"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Wait for main's build of this commit
         if: github.ref_type == 'tag'
         env:
@@ -41,6 +57,8 @@ jobs:
 
   build:
     name: Build (${{ matrix.name }})
+    needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       actions: read
@@ -204,6 +222,7 @@ jobs:
   mac-half:
     name: Build (${{ matrix.name }})
     needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     # macos-15, not macos-latest: the newest image has few Macs, and jobs
     # waiting for one were cancelled after 15 minutes. iOS stays on the
     # newest, as App Store uploads need the latest SDK.
@@ -321,6 +340,8 @@ jobs:
 
   hub:
     name: Build (Hub server)
+    needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -341,13 +362,26 @@ jobs:
           path: hub/*
           if-no-files-found: error
 
-  android:
-    name: Build (Android)
+  android-lib:
+    name: Build (Android ${{ matrix.abi }})
+    needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    # No continue-on-error: a release without the Android app must not publish.
     timeout-minutes: 120
-    env:
-      PLAY: ${{ github.ref_type == 'tag' && secrets.PLAY_SERVICE_ACCOUNT != '' && secrets.ANDROID_KEYSTORE != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+            clang: aarch64-linux-android
+            machine: AArch64
+            class: ELF64
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi
+            machine: ARM
+            class: ELF32
     steps:
       - uses: actions/checkout@v4
       - name: Make room for the LTO build
@@ -366,12 +400,52 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-android
+          shared-key: dist-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - name: Build
+        shell: bash
+        env:
+          CARGO_PROFILE_DIST_STRIP: "false"
+          CARGO_PROFILE_DIST_LTO: fat
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            export PLAYLIBRE_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export PLAYLIBRE_VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          env="${{ matrix.target }}"; env="${env//-/_}"
+          export "CC_$env=$ndk/bin/${{ matrix.clang }}26-clang" "CXX_$env=$ndk/bin/${{ matrix.clang }}26-clang++" "AR_$env=$ndk/bin/llvm-ar"
+          export "CARGO_TARGET_${env^^}_LINKER=$ndk/bin/${{ matrix.clang }}26-clang"
+          cargo rustc --locked --profile dist -p playlibre --lib --crate-type cdylib --target ${{ matrix.target }} \
+            -- -C link-arg=-Wl,-z,max-page-size=16384
+          packaging/ci/check-android-lib.sh target/${{ matrix.target }}/dist/libplaylibre.so \
+            ${{ matrix.machine }} ${{ matrix.class }} ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: target/${{ matrix.target }}/dist/libplaylibre.so
+          if-no-files-found: error
+          retention-days: 1
+
+  android:
+    name: Build (Android)
+    needs: android-lib
+    runs-on: ubuntu-latest
+    # No continue-on-error: a release without the Android app must not publish.
+    timeout-minutes: 120
+    env:
+      PLAY: ${{ github.ref_type == 'tag' && secrets.PLAY_SERVICE_ACCOUNT != '' && secrets.ANDROID_KEYSTORE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-*
+          path: ${{ runner.temp }}/android
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -382,8 +456,6 @@ jobs:
       - name: Build
         shell: bash
         env:
-          CARGO_PROFILE_DIST_STRIP: "false"
-          CARGO_PROFILE_DIST_LTO: fat
           # SHA-256 of the certificate every released APK has been signed with (public, not a secret).
           ANDROID_CERT_SHA256: d46e9e2345a84df08d5c4c227d2cdea817b97edbc932a68ad017ec0589dd32bc
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE }}
@@ -392,23 +464,17 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            export VERSION="${GITHUB_REF_NAME#v}" PLAYLIBRE_VERSION="${GITHUB_REF_NAME#v}"
+            export VERSION="${GITHUB_REF_NAME#v}"
           else
-            export VERSION="dev-${GITHUB_SHA::7}" PLAYLIBRE_VERSION="dev-${GITHUB_SHA::7}"
+            export VERSION="dev-${GITHUB_SHA::7}"
           fi
           export VERSION_CODE="$GITHUB_RUN_NUMBER"
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-          for abi in arm64-v8a:aarch64-linux-android:aarch64-linux-android:AArch64:ELF64 armeabi-v7a:armv7-linux-androideabi:armv7a-linux-androideabi:ARM:ELF32; do
-            IFS=: read -r name target clang machine class <<< "$abi"
-            env="${target//-/_}"
-            export "CC_$env=$ndk/bin/${clang}26-clang" "CXX_$env=$ndk/bin/${clang}26-clang++" "AR_$env=$ndk/bin/llvm-ar"
-            export "CARGO_TARGET_${env^^}_LINKER=$ndk/bin/${clang}26-clang"
-            cargo rustc --locked --profile dist -p playlibre --lib --crate-type cdylib --target "$target" \
-              -- -C link-arg=-Wl,-z,max-page-size=16384
-            packaging/ci/check-android-lib.sh "target/$target/dist/libplaylibre.so" "$machine" "$class" "$target"
+          for abi in arm64-v8a:aarch64-linux-android:AArch64:ELF64 armeabi-v7a:armv7-linux-androideabi:ARM:ELF32; do
+            IFS=: read -r name target machine class <<< "$abi"
             libs="packaging/android/app/src/main/jniLibs/$name"
             mkdir -p "$libs"
-            cp "target/$target/dist/libplaylibre.so" "$libs/"
+            cp "$RUNNER_TEMP/android/android-$name/libplaylibre.so" "$libs/"
             lib="${target/armv7/arm}"
             cp "$ndk/sysroot/usr/lib/$lib/libc++_shared.so" "$libs/"
             # A library that names a symbol phones don't have (as v0.1.15 did
@@ -472,6 +538,7 @@ jobs:
   ios:
     name: Build (iOS)
     needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     runs-on: macos-latest
     # No continue-on-error: a release without the iOS app must not publish.
     env:
@@ -567,6 +634,8 @@ jobs:
   web-player:
     # Play in browser on the website: the engine built for WebAssembly.
     name: Build (browser player)
+    needs: wait-for-main
+    if: needs.wait-for-main.outputs.skip != 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
