@@ -153,14 +153,14 @@ struct Connection {
 /// Every connection, kept by signal so firing one doesn't look at the rest.
 #[derive(Default)]
 pub(crate) struct Connections {
-    by_signal: std::collections::HashMap<SignalKind, Vec<Connection>>,
-    signal_of: std::collections::HashMap<u64, SignalKind>,
+    by_signal: foldhash::HashMap<SignalKind, Vec<Connection>>,
+    signal_of: foldhash::HashMap<u64, SignalKind>,
     /// How many connections follow each instance's changes.
-    watched: std::collections::HashMap<InstanceId, usize>,
+    watched: foldhash::HashMap<InstanceId, usize>,
     /// How many connections each script instance made.
-    owners: std::collections::HashMap<InstanceId, usize>,
+    owners: foldhash::HashMap<InstanceId, usize>,
     /// How many connections each instance's signals have.
-    targets: std::collections::HashMap<InstanceId, usize>,
+    targets: foldhash::HashMap<InstanceId, usize>,
     tags: usize,
     tools: usize,
 }
@@ -350,7 +350,7 @@ pub(crate) struct Host {
     fill_instances: RefCell<Option<Function>>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
-    values_heard: RefCell<std::collections::HashMap<InstanceId, u32>>,
+    values_heard: RefCell<foldhash::HashMap<InstanceId, u32>>,
     pub(crate) tree: crate::parallel::TreeHandle,
     connections: RefCell<Connections>,
     next_connection: Cell<u64>,
@@ -400,7 +400,7 @@ pub(crate) struct Host {
     /// through each other (each pair in name order).
     pub(crate) groups: Shared<crate::compat::CollisionGroups>,
     /// Scripts that have been started, so none starts twice.
-    pub(crate) running_scripts: Shared<std::collections::HashSet<InstanceId>>,
+    pub(crate) running_scripts: Shared<foldhash::HashSet<InstanceId>>,
     /// Scripts enabled while the game runs, started on the next step.
     to_start: Shared<Vec<InstanceId>>,
     /// How long each script has run, and how many times it was resumed.
@@ -410,11 +410,11 @@ pub(crate) struct Host {
     pub(crate) fast: crate::fast::Members,
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
-    compiled: RefCell<std::collections::HashMap<u64, (String, String, Function)>>,
+    compiled: RefCell<foldhash::HashMap<u64, (String, String, Function)>>,
     to_compile: RefCell<std::collections::VecDeque<Function>>,
     /// How long each waiting thread ran the last time it was resumed from a
     /// wait (by its pointer), to tell heavy background work from the rest.
-    thread_cost: RefCell<std::collections::HashMap<usize, Duration>>,
+    thread_cost: RefCell<foldhash::HashMap<usize, Duration>>,
     /// How long each script's last resume from a wait took, for its threads
     /// not seen yet (a `pcall` or `task.spawn` inside a long loop makes a new
     /// thread for every piece of the work).
@@ -2696,7 +2696,7 @@ fn prelude() -> String {
 /// gets the main VM's (see [`Shares::of`]); the main VM gets new ones.
 pub(crate) struct Shares {
     tree: crate::parallel::TreeHandle,
-    running_scripts: Shared<std::collections::HashSet<InstanceId>>,
+    running_scripts: Shared<foldhash::HashSet<InstanceId>>,
     to_start: Shared<Vec<InstanceId>>,
     part_index: Shared<playlibre_instance::geometry::PartIndex>,
     inputs_down: Shared<std::collections::HashSet<crate::UserInput>>,
@@ -2807,9 +2807,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         script_time: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
         fast: Default::default(),
-        compiled: RefCell::new(std::collections::HashMap::new()),
+        compiled: RefCell::new(Default::default()),
         to_compile: RefCell::new(std::collections::VecDeque::new()),
-        thread_cost: RefCell::new(std::collections::HashMap::new()),
+        thread_cost: RefCell::new(Default::default()),
         script_cost: RefCell::new(Default::default()),
         heavy_debt: Cell::new(Duration::ZERO),
         last_step: Cell::new(None),
@@ -3575,14 +3575,14 @@ fn stop_destroyed_scripts(lua: &Lua) {
         // Each script looked at once, not each of its (maybe thousands of)
         // connections and waiting threads.
         let mut connections = host.connections.borrow_mut();
-        let dead: std::collections::HashSet<InstanceId> =
+        let dead: foldhash::HashSet<InstanceId> =
             connections.owners().filter(|o| !owner_alive(&tree, Some(*o))).collect();
         let gone = if dead.is_empty() {
             Vec::new()
         } else {
             connections.take_where(|c| c.owner.is_some_and(|o| dead.contains(&o)))
         };
-        let mut alive = std::collections::HashMap::new();
+        let mut alive = foldhash::HashMap::default();
         host.waiting.borrow_mut().retain(|w| {
             w.owner.is_none_or(|o| *alive.entry(o).or_insert_with(|| owner_alive(&tree, Some(o))))
         });
@@ -3815,7 +3815,7 @@ fn forget_destroyed(lua: &Lua, changes: &[Change]) {
     let gone: Vec<Connection> = {
         let host = host(lua);
         let mut connections = host.connections.borrow_mut();
-        let dead: std::collections::HashSet<InstanceId> =
+        let dead: foldhash::HashSet<InstanceId> =
             dead.iter().copied().filter(|id| connections.targets.contains_key(id)).collect();
         if dead.is_empty() {
             Vec::new()
@@ -3872,9 +3872,8 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
     // the batch are announced by their own move, not the folder's.
     // (And each instance is announced to an ancestor once a batch: a clone's
     // parts are put in it before it's parented, so both moves would.)
-    let mut announced: std::collections::HashSet<(bool, InstanceId, InstanceId)> =
-        std::collections::HashSet::new();
-    let mut moves_left: std::collections::HashMap<InstanceId, usize> = std::collections::HashMap::new();
+    let mut announced: foldhash::HashSet<(bool, InstanceId, InstanceId)> = foldhash::HashSet::default();
+    let mut moves_left: foldhash::HashMap<InstanceId, usize> = foldhash::HashMap::default();
     for change in changes {
         if let Change::Reparented { id, .. } = change {
             *moves_left.entry(*id).or_default() += 1;
