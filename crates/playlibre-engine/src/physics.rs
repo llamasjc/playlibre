@@ -891,6 +891,37 @@ impl Physics {
         bodies
     }
 
+    /// `bodies` after a tick, for touches: loose parts the tick moved or
+    /// put to sleep are read again, and terrain is found near everything.
+    fn recollect_bodies(&self, tree: &InstanceTree, bodies: Vec<Body>, dt: f32, gravity: f32) -> Vec<Body> {
+        let terrain = tree.terrain();
+        let mut again = Vec::new();
+        let mut out = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            if Some(body.id) == terrain {
+                continue;
+            }
+            if body.sim && (self.blends.contains_key(&body.id) || self.asleep(body.id)) {
+                if again.last() != Some(&body.id) {
+                    again.push(body.id);
+                }
+                continue;
+            }
+            out.push(body);
+        }
+        let mut redone = self.part_bodies(tree, &again);
+        if let Some(voxels) = terrain.and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty()) {
+            for body in redone.iter_mut().filter(|b| !b.anchored && !b.held) {
+                if voxels.water_at(body.pos) {
+                    body.water = Some(tree.name(body.id) != Ok(names::character::ROOT_PART));
+                }
+            }
+        }
+        out.append(&mut redone);
+        self.add_terrain(tree, &mut out, dt, gravity, true);
+        out
+    }
+
     /// Terrain cells near anything that moves, as boxes (runs of cells merged).
     /// Only near characters, unless `everything` (for touches).
     fn add_terrain(
@@ -1305,11 +1336,7 @@ impl Physics {
             };
             let character = !body.anchored && !body.sim && !body.held;
             let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-            let (rot, orientation) = if character {
-                (Quat::IDENTITY, Vec3::ZERO)
-            } else {
-                (orientation_quat(orientation), orientation)
-            };
+            let orientation = if character { Vec3::ZERO } else { orientation };
             let tree_anchored = tree.get_bool(id, Property::Anchored) != Some(false) || self.asleep(id);
             let role = if tree_anchored {
                 rigid::Role::Fixed
@@ -1357,7 +1384,6 @@ impl Physics {
                 id,
                 role,
                 pos,
-                rot,
                 orientation,
                 size,
                 shape: if character { PartShape::Block } else { shape },
@@ -1552,7 +1578,7 @@ impl Physics {
 
         // Touch detection, where everything is now: only pairs where something can move.
         lap();
-        let bodies = self.collect_bodies(tree, &parts, dt, gravity, true);
+        let bodies = self.recollect_bodies(tree, bodies, dt, gravity);
         gather += lap();
         let near = self.broadphase(&bodies, dt, gravity, false);
         broadphase += lap();
@@ -1625,7 +1651,7 @@ impl Physics {
         let grown: Vec<(Vec3, Vec3)> = bodies
             .iter()
             .map(|b| {
-                let reach = if b.anchored {
+                let reach = if b.anchored || !walkers_only {
                     TOUCH_MARGIN + EPS
                 } else {
                     let v = self.velocity(b.id);
