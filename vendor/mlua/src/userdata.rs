@@ -1258,6 +1258,20 @@ where
     }
 }
 
+/// A pointer to the `T` in the userdata at `index`, read without a borrow.
+/// The caller makes sure it is a `T` (by its metatable).
+#[doc(hidden)]
+pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index: std::os::raw::c_int) -> Option<*const T> {
+    let ud = crate::ffi::lua_touserdata(state, index) as *const UserDataStorage<T>;
+    if ud.is_null() {
+        return None;
+    }
+    match &*ud {
+        UserDataStorage::Owned(v) => Some(v.as_ptr()),
+        _ => None,
+    }
+}
+
 mod cell;
 mod lock;
 mod object;

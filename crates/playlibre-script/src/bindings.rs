@@ -21,7 +21,7 @@ use crate::names::{self, constructors, globals};
 use crate::parallel::{Shared, SharedCell};
 use crate::{OutputLevel, OutputLine, ScriptError, SharedTree};
 
-const INSTANCE_CACHE: &str = "playlibre.instance_cache";
+pub(crate) const INSTANCE_CACHE: &str = "playlibre.instance_cache";
 const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
 const SIGNAL_WAIT_FN: &str = "playlibre.signal_wait";
 /// How long a script may run without yielding before it is stopped.
@@ -406,6 +406,7 @@ pub(crate) struct Host {
     pub(crate) script_time: RefCell<foldhash::HashMap<Rc<str>, (f64, u64)>>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
+    pub(crate) fast: crate::fast::Members,
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
     compiled: RefCell<std::collections::HashMap<u64, (String, String, Function)>>,
@@ -1288,7 +1289,7 @@ pub(crate) fn part_cframe(lua: &Lua, id: InstanceId) -> mlua::Result<CFrame> {
     Ok(CFrame::new(pos, Rotation::from_orientation(orientation)))
 }
 
-fn note_move(host: &Host, id: InstanceId) {
+pub(crate) fn note_move(host: &Host, id: InstanceId) {
     if let (Some(watched), false) = host.watched.get()
         && watched == id
     {
@@ -1702,6 +1703,12 @@ impl UserData for LuaInstance {
                 let value = host(lua).tree.borrow().get(id, property);
                 match value {
                     Ok(value) => {
+                        if class != ClassKind::Other
+                            && property != Property::TeamColor
+                            && !crate::effects::is_range(property)
+                        {
+                            host(lua).fast.note_read(class, key, property);
+                        }
                         if let Some(special) = crate::effects::to_lua(lua, property, &value)? {
                             return Ok(special);
                         }
@@ -1787,7 +1794,19 @@ impl UserData for LuaInstance {
                 }
                 _ => None,
             };
+            let plain = primary.is_none()
+                && property != Property::PrimaryPart
+                && !(is_value_object(class) && names::property_name(property) == "Value")
+                && !(class == ClassKind::Humanoid
+                    && matches!(property, Property::Health | Property::MaxHealth))
+                && !(property == Property::Disabled && is_script_class(class))
+                && property.enum_kind().is_none()
+                && !crate::effects::is_range(property)
+                && matches!(property.expected_kind(), "number" | "bool" | "Vec3" | "string");
             set_heard_now(lua, id, class, property, value)?;
+            if plain {
+                host(lua).fast.note_write(class, key, property);
+            }
             if let Some(part) = primary.filter(|p| class_of(lua, *p).is_ok_and(|c| c.is_physical())) {
                 let cf = part_cframe(lua, part)?;
                 store_pivot(&mut host(lua).tree.borrow_mut(), id, cf);
@@ -2725,6 +2744,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
+        fast: Default::default(),
         compiled: RefCell::new(std::collections::HashMap::new()),
         thread_cost: RefCell::new(std::collections::HashMap::new()),
         script_cost: RefCell::new(Default::default()),
@@ -3058,7 +3078,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         }
     }
     enum_lib.set_readonly(true);
-    Ok(())
+    crate::fast::install(lua)
 }
 
 /// Each script gets its own global environment that falls back to the

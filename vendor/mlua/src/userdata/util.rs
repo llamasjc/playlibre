@@ -369,6 +369,7 @@ unsafe fn init_userdata_metatable_newindex(state: *mut ffi::lua_State) -> Result
     let code = cr#"
         local error, isfunction = ...
         return function (__newindex, field_setters)
+            local newindex_is_function = isfunction(__newindex)
             return function (self, key, value)
                 if field_setters ~= nil then
                     local field_setter = field_setters[key]
@@ -378,7 +379,7 @@ unsafe fn init_userdata_metatable_newindex(state: *mut ffi::lua_State) -> Result
                     end
                 end
 
-                if isfunction(__newindex) then
+                if newindex_is_function then
                     __newindex(self, key, value)
                 elseif __newindex == nil then
                     error("attempt to set an unknown field '"..key.."'")
