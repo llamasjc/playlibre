@@ -397,8 +397,10 @@ impl Menu {
             "home".into(),
             egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(screen),
         );
-        ui.painter().rect_filled(screen, 0.0, theme::BACK);
-        theme::paint_sky(ui.painter(), screen);
+        let whole = ctx.viewport_rect();
+        let back = ui.painter().with_clip_rect(whole);
+        back.rect_filled(whole, 0.0, theme::BACK);
+        theme::paint_sky(&back, whole);
         // The top bar, a sheet of sky-tinted glass: the mark (Home), the
         // tabs, and on the right Search and who you play as.
         let phone = theme::is_phone(screen);
@@ -406,9 +408,10 @@ impl Menu {
             screen.min,
             egui::vec2(screen.width(), if phone { 50.0 } else { 68.0 }),
         );
-        theme::glass_bar(ui.painter(), bar);
-        ui.painter().hline(
-            bar.x_range(),
+        let wide_bar = egui::Rect::from_x_y_ranges(whole.x_range(), bar.y_range());
+        theme::glass_bar(&back, wide_bar);
+        back.hline(
+            wide_bar.x_range(),
             bar.max.y,
             egui::Stroke::new(1.0, theme::see_through(20, 70, 130, 120)),
         );

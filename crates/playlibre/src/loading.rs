@@ -114,12 +114,13 @@ impl Loading {
         let alpha = fade.clamp(0.0, 1.0);
         egui::Area::new("loading".into())
             .fixed_pos(view.min)
+            .constrain(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(view.size(), egui::Sense::click_and_drag());
                 draw(ui.painter(), rect, t, shown, alpha, self.title.as_deref(), self.by.as_deref());
                 // Only while it is still loading, not as it fades away.
-                self.done.is_none() && close_button(ui, rect)
+                self.done.is_none() && close_button(ui, rect.intersect(ctx.content_rect()))
             })
             .inner
     }
