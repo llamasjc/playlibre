@@ -794,6 +794,9 @@ impl<'a> Importer<'a> {
 
     /// Whether scripts can use `class.property`, by the reflection database.
     fn scriptable(&self, class: &str, property: &str) -> bool {
+        if playlibre_instance::lens::MEMBERS.iter().any(|m| m.class == class && m.key == property) {
+            return true;
+        }
         let mut current = self.db.classes.get(class);
         while let Some(c) = current {
             if let Some(p) = c.properties.get(property) {

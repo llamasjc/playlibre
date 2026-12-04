@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
+use playlibre_instance::lens::Lens;
 use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, Material, NormalId, PartShape, Property, PropertyValue,
 };
@@ -3197,11 +3198,59 @@ pub fn lens_reach(distance: f32, fov: f32) -> f32 {
     distance * (usual / (fov * 0.5).tan().max(1e-3)).max(1.0)
 }
 
+fn set_lens(projection: &mut Projection, lens: &Lens, view: &Camera, quality: Option<&GraphicsQuality>) {
+    if lens.orthographic {
+        let aspect = view.logical_viewport_size().map_or(16.0 / 9.0, |s| s.x / s.y.max(1.0));
+        let (w, h) = lens.half_extents(aspect);
+        let (width, height) = (w * 2.0, h * 2.0);
+        let far = quality.map_or(1000.0, |q| lens_reach(q.view_distance(), 70f32.to_radians()));
+        match projection {
+            Projection::Orthographic(o) => {
+                if !matches!(o.scaling_mode, bevy::camera::ScalingMode::Fixed { width: x, height: y }
+                    if (x - width).abs() < 1e-4 && (y - height).abs() < 1e-4)
+                {
+                    o.scaling_mode = bevy::camera::ScalingMode::Fixed { width, height };
+                }
+                if o.far != far {
+                    o.far = far;
+                }
+            }
+            _ => {
+                *projection = Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: bevy::camera::ScalingMode::Fixed { width, height },
+                    far,
+                    ..OrthographicProjection::default_3d()
+                });
+            }
+        }
+        return;
+    }
+    let fov = lens.fov.to_radians();
+    let far = |fov| quality.map(|q| lens_reach(q.view_distance(), fov));
+    match projection {
+        Projection::Perspective(p) => {
+            if (p.fov - fov).abs() > 1e-4 {
+                p.fov = fov;
+                if let Some(far) = far(fov) {
+                    p.far = far;
+                }
+            }
+        }
+        _ => {
+            let mut p = PerspectiveProjection { fov, ..default() };
+            if let Some(far) = far(fov) {
+                p.far = far;
+            }
+            *projection = Projection::Perspective(p);
+        }
+    }
+}
+
 fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,
     quality: Option<Res<GraphicsQuality>>,
-    mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection)>,
+    mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let session = engine.session.as_ref();
@@ -3238,23 +3287,16 @@ fn follow_camera(
             subject_followed(&tree, subject, own_humanoid)
         })
         .or(followed);
-    let (scripted, fov) = camera.map_or((false, 70.0), |cam| {
+    let (scripted, lens) = camera.map_or((false, Lens::default()), |cam| {
         let tree = engine.tree.borrow();
         let scripted = tree.get_enum(cam, Property::CameraType)
             == Some(EnumValue::CameraType(playlibre_instance::CameraType::Scriptable));
-        (scripted, tree.get_number(cam, Property::FieldOfView).unwrap_or(70.0) as f32)
+        (scripted, Lens::of(&tree, cam))
     });
+    let lens = if engine.is_playing() { lens } else { Lens::default() };
     let limits = session.map_or((false, 0.0, f32::MAX), |s| s.runtime().camera_settings());
-    for (mut rig, mut transform, mut projection) in &mut rigs {
-        let wanted_fov = if engine.is_playing() { fov.to_radians() } else { 70f32.to_radians() };
-        if let Projection::Perspective(p) = &mut *projection
-            && (p.fov - wanted_fov).abs() > 1e-4
-        {
-            p.fov = wanted_fov;
-            if let Some(q) = &quality {
-                p.far = lens_reach(q.view_distance(), wanted_fov);
-            }
-        }
+    for (mut rig, mut transform, mut projection, view) in &mut rigs {
+        set_lens(&mut projection, &lens, view, quality.as_deref());
         if engine.is_playing() {
             rig.mode = CameraMode::Follow;
         } else if rig.mode == CameraMode::Follow {

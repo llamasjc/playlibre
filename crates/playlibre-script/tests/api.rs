@@ -933,6 +933,59 @@ fn the_mouse_tells_older_scripts_which_keys_go_down() {
 }
 
 #[test]
+fn orthographic_camera() {
+    let rt = runtime();
+    rt.set_viewport(800.0, 400.0);
+    run(
+        &rt,
+        r#"
+        local cam = workspace.CurrentCamera
+        print(cam.ProjectionType, cam.OrthographicMode, cam.OrthographicSize, cam.ViewStretch)
+        local changed = 0
+        cam:GetPropertyChangedSignal("ProjectionType"):Connect(function() changed += 1 end)
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.new(0, 0, 10)
+        cam.ProjectionType = Enum.ProjectionType.Orthographic
+        cam.OrthographicSize = 20
+        print(cam.ProjectionType == Enum.ProjectionType.Orthographic, changed)
+        local p, visible = cam:WorldToViewportPoint(Vector3.new(10, 5, -90))
+        print(p.X, p.Y, p.Z, visible)
+        local ray = cam:ViewportPointToRay(0, 0)
+        print(ray.Origin, ray.Direction.Z)
+        cam.OrthographicMode = "MaxAxis"
+        cam.ViewStretch = 5
+        print(cam.OrthographicMode, cam.ViewStretch)
+        cam.ViewStretch = 1
+        p = cam:WorldToViewportPoint(Vector3.new(10, 0, 0))
+        print(p.X)
+        cam.OrthographicSize = 0
+        print(cam.OrthographicSize)
+        cam.ProjectionType = Enum.ProjectionType.Perspective
+        cam.FieldOfView = 90
+        print(math.floor(cam.MaxAxisFieldOfView + 0.5))
+        cam.MaxAxisFieldOfView = 90
+        print(math.floor(cam.FieldOfView + 0.5))
+        print(#Enum.OrthographicMode:GetEnumItems())
+    "#,
+    );
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "Enum.ProjectionType.Perspective Enum.OrthographicMode.Vertical 35 1",
+            "true 1",
+            "600 100 100 true",
+            "-20, 10, 10 -1",
+            "Enum.OrthographicMode.MaxAxis 2",
+            "800",
+            "0.001",
+            "127",
+            "53",
+            "4",
+        ]
+    );
+}
+
+#[test]
 fn camera_velocity_text_boxes_and_explosions() {
     use playlibre_script::VelocityRequest;
     let rt = runtime();

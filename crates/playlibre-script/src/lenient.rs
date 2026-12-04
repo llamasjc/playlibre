@@ -265,6 +265,16 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    layer.set(
+        "camera_lens",
+        lua.create_function(|lua, (obj, aspect): (Value, f32)| {
+            let lens = crate::bindings::as_instance(&obj).map_or_else(Default::default, |id| {
+                playlibre_instance::lens::Lens::of(&crate::bindings::host(lua).tree.borrow(), id)
+            });
+            let (w, h) = lens.half_extents(aspect);
+            Ok((lens.orthographic, w, h))
+        })?,
+    )?;
     // A Motor6D's Transform, for the engine to pose its parts with.
     layer.set(
         "set_joint_transform",

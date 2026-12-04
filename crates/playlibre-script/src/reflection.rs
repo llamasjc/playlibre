@@ -5,6 +5,7 @@
 //! gets the class's usual default, instead of an error.
 
 use mlua::{Lua, ObjectLike, Table, Value};
+use playlibre_instance::lens;
 use rbx_reflection::{ClassDescriptor, ReflectionDatabase, Scriptability};
 use rbx_types::Variant;
 
@@ -56,13 +57,59 @@ fn find(class: &str, key: &str) -> Option<&'static ClassDescriptor<'static>> {
 
 /// Whether scripts can use property `key` on `class`.
 pub(crate) fn has_property(class: &str, key: &str) -> bool {
-    find(class, key).is_some()
+    find(class, key).is_some() || newer(class, key).is_some()
+}
+
+fn newer(class: &str, key: &str) -> Option<&'static lens::Member> {
+    lens::MEMBERS.iter().find(|m| m.key == key && class_is_a(class, m.class))
+}
+
+fn newer_items(name: &str) -> Option<&'static [(&'static str, u32)]> {
+    lens::ENUMS.iter().find(|(n, _)| *n == name).map(|(_, items)| *items)
+}
+
+fn newer_to_lua(lua: &Lua, member: &lens::Member, n: f64) -> mlua::Result<Value> {
+    let Some(name) = member.enumeration else { return Ok(Value::Number(n)) };
+    let Some((item, _)) = newer_items(name).and_then(|items| items.iter().find(|(_, v)| f64::from(*v) == n))
+    else {
+        return Ok(Value::Nil);
+    };
+    let enums: Table = lua.globals().get("Enum")?;
+    match enums.get::<Value>(name)? {
+        Value::Table(t) => t.get(*item),
+        Value::UserData(u) => Ok(u.get::<Value>(*item).unwrap_or(Value::Nil)),
+        _ => Ok(Value::Nil),
+    }
+}
+
+fn newer_from_lua(member: &lens::Member, value: &Value) -> Option<Option<playlibre_instance::PropertyValue>> {
+    let n = match (member.enumeration, value) {
+        (_, Value::Nil) => return Some(None),
+        (_, Value::Integer(n)) => *n as f64,
+        (_, Value::Number(n)) => *n,
+        (Some(name), _) => {
+            let item = match value {
+                Value::String(s) => s.to_str().ok()?.rsplit('.').next()?.to_owned(),
+                Value::Table(t) => t.raw_get::<String>("Name").ok()?,
+                Value::UserData(u) => u.get::<String>("Name").ok()?,
+                _ => return None,
+            };
+            f64::from(newer_items(name)?.iter().find(|(k, _)| *k == item)?.1)
+        }
+        _ => return None,
+    };
+    if member.enumeration.is_some() && n.fract() != 0.0 {
+        return None;
+    }
+    Some(Some(playlibre_instance::PropertyValue::Number(n.clamp(member.low, member.high))))
 }
 
 /// The value `key` starts at on a new `class`, if scripts can use it:
 /// `Some(nil)` when it has no simple default.
 pub(crate) fn default_value(lua: &Lua, class: &str, key: &str) -> mlua::Result<Option<Value>> {
-    let Some(descriptor) = find(class, key) else { return Ok(None) };
+    let Some(descriptor) = find(class, key) else {
+        return newer(class, key).map(|m| newer_to_lua(lua, m, m.default)).transpose();
+    };
     let start = db().classes.get(class).unwrap_or(descriptor);
     let canonical = match &descriptor.properties[key].kind {
         rbx_reflection::PropertyKind::Alias { alias_for } => alias_for,
@@ -91,6 +138,11 @@ pub(crate) fn extra_to_lua(
     value: playlibre_instance::PropertyValue,
 ) -> mlua::Result<Value> {
     use playlibre_instance::PropertyValue as P;
+    if find(class, key).is_none()
+        && let (Some(member), P::Number(n)) = (newer(class, key), &value)
+    {
+        return newer_to_lua(lua, member, *n);
+    }
     let data_type = find(class, key).map(|c| &c.properties[key].data_type);
     match (data_type, &value) {
         (Some(rbx_reflection::DataType::Enum(name)), P::Number(n)) => {
@@ -114,7 +166,8 @@ pub(crate) fn extra_from_lua(
     value: &Value,
 ) -> Option<Option<playlibre_instance::PropertyValue>> {
     use playlibre_instance::PropertyValue as P;
-    let data_type = &find(class, key)?.properties[key].data_type;
+    let Some(descriptor) = find(class, key) else { return newer_from_lua(newer(class, key)?, value) };
+    let data_type = &descriptor.properties[key].data_type;
     if let rbx_reflection::DataType::Enum(name) = data_type {
         let item = match value {
             Value::Nil => return Some(None),
@@ -164,7 +217,10 @@ pub(crate) fn extra_from_lua(
 /// `{item name, number}`, numbers in order.
 /// The number the reference platform gives item `item` of enumeration `name`.
 pub(crate) fn enum_number(name: &str, item: &str) -> Option<u32> {
-    db().enums.get(name)?.items.get(item).copied()
+    match db().enums.get(name) {
+        Some(e) => e.items.get(item).copied(),
+        None => newer_items(name)?.iter().find(|(k, _)| *k == item).map(|(_, v)| *v),
+    }
 }
 
 pub(crate) fn enums(lua: &Lua) -> mlua::Result<Table> {
@@ -177,6 +233,19 @@ pub(crate) fn enums(lua: &Lua) -> mlua::Result<Table> {
             list.raw_push(lua.create_sequence_from([
                 Value::String(lua.create_string(k)?),
                 Value::Integer(v as mlua::Integer),
+            ])?)?;
+        }
+        out.raw_set(*name, list)?;
+    }
+    for (name, items) in lens::ENUMS {
+        if db().enums.contains_key(name) {
+            continue;
+        }
+        let list = lua.create_table()?;
+        for (k, v) in *items {
+            list.raw_push(lua.create_sequence_from([
+                Value::String(lua.create_string(k)?),
+                Value::Integer(*v as mlua::Integer),
             ])?)?;
         }
         out.raw_set(*name, list)?;
@@ -256,6 +325,8 @@ mod tests {
         assert!(has_property("Lighting", "TimeOfDay"));
         assert!(has_property("Part", "Position"));
         assert!(!has_property("Part", "NoSuchThing"));
+        assert!(has_property("Camera", "ProjectionType"));
+        assert_eq!(enum_number("OrthographicMode", "MaxAxis"), Some(3));
         assert!(is_creatable("AnimationController"));
         assert!(!is_creatable("Workspace"));
         assert_eq!(lineage("Part")[..2], ["Part", "FormFactorPart"]);
