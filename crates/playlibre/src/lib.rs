@@ -14,6 +14,9 @@
 //! cargo run -p playlibre -- my_game.lrx  # edit a saved place
 //! ```
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod accounts;
 mod android_input;
 mod autosave;
