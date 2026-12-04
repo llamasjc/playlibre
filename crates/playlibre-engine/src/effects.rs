@@ -24,6 +24,7 @@ pub struct EffectsPlugin;
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Emitters>()
+            .init_resource::<StageMaterials>()
             .init_resource::<Highlights>()
             .add_systems(Startup, setup_effect_meshes)
             .add_systems(Update, (update_particles, sync_highlights).after(EngineSet::Sync));
@@ -303,6 +304,45 @@ impl Emitter {
 #[derive(Resource, Default)]
 struct Emitters(HashMap<InstanceId, Emitter>);
 
+#[derive(Resource, Default)]
+struct StageMaterials {
+    by_look: HashMap<[u32; 10], Vec<Handle<StandardMaterial>>>,
+    frame: u32,
+}
+
+impl StageMaterials {
+    fn get(
+        &mut self,
+        look: &Look,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Vec<Handle<StandardMaterial>> {
+        let q = |x: f32| (x * 512.0).round() as i32 as u32;
+        let key = [
+            q(look.start.x),
+            q(look.start.y),
+            q(look.start.z),
+            q(look.end.x),
+            q(look.end.y),
+            q(look.end.z),
+            q(look.alpha.0),
+            q(look.alpha.1),
+            q(look.glow),
+            look.cube as u32,
+        ];
+        self.by_look
+            .entry(key)
+            .or_insert_with(|| (0..STAGES).map(|i| materials.add(stage_material(look, i))).collect())
+            .clone()
+    }
+
+    fn prune(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        if self.frame.is_multiple_of(300) {
+            self.by_look.retain(|_, stages| stages.iter().any(crate::view::in_use));
+        }
+    }
+}
+
 fn stage_material(look: &Look, stage: usize) -> StandardMaterial {
     let t = stage as f32 / (STAGES - 1) as f32;
     let c = look.start.lerp(look.end, t);
@@ -326,12 +366,14 @@ fn update_particles(
     meshes: Option<Res<EffectMeshes>>,
     mut emitters: ResMut<Emitters>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut stages: ResMut<StageMaterials>,
     mut commands: Commands,
     mut drawn: Query<ParticleParts>,
     cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let Some(meshes) = meshes else { return };
+    stages.prune();
     let dt = time.delta_secs().min(0.1);
     let bursts: HashMap<InstanceId, u32> = engine.emits.drain(..).fold(HashMap::new(), |mut m, (id, n)| {
         *m.entry(id).or_default() += n;
@@ -379,7 +421,7 @@ fn update_particles(
                         commands.entity(e).despawn();
                     }
                 }
-                emitter.materials = (0..STAGES).map(|i| materials.add(stage_material(&s.look, i))).collect();
+                emitter.materials = stages.get(&s.look, &mut materials);
                 emitter.look = Some(s.look);
                 for p in &mut emitter.particles {
                     p.stage = usize::MAX;
