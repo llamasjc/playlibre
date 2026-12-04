@@ -41,6 +41,7 @@ mod services;
 mod shared_table;
 pub mod shield;
 mod sound;
+mod styles;
 mod terrain;
 mod types;
 mod world;

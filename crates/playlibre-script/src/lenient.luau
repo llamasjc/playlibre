@@ -7494,6 +7494,993 @@ add(methods, "Path", {
 	end,
 })
 
+-- Styles ----------------------------------------------------------------------
+
+;(function()
+	local STYLE_PROPS, STYLE_MOVES, QUERY = "\1style:", "\1style~:", "\1query:"
+	local rule_order = {}
+	local gui_states = {}
+	local styled = {}
+	local phantoms = {}
+	local styled_watch = {}
+	local class_defaults = {}
+	local selectors = {}
+	local isa_cache = {}
+
+	local function isa(class, obj, other)
+		local c = isa_cache[class]
+		if not c then
+			c = {}
+			isa_cache[class] = c
+		end
+		local v = c[other]
+		if v == nil then
+			v = obj:IsA(other)
+			c[other] = v
+		end
+		return v
+	end
+
+	local function default_of(class, prop)
+		local d = class_defaults[class]
+		if not d then
+			d = {}
+			class_defaults[class] = d
+			local ok, made = pcall(Instance.new, class)
+			d[NIL] = ok and made or false
+		end
+		local v = d[prop]
+		if v == nil then
+			v = NIL
+			local made = d[NIL]
+			if made then
+				local ok, got = pcall(function()
+					return made[prop]
+				end)
+				if ok and got ~= nil then
+					v = got
+				end
+			end
+			d[prop] = v
+		end
+		if v == NIL then
+			return nil
+		end
+		return v
+	end
+
+	local function word(text, i)
+		local s, e = string.find(text, "^[%w_%-]+", i)
+		if not s then
+			return nil, i
+		end
+		return string.sub(text, s, e), e + 1
+	end
+
+	local function parse_selector(text)
+		local chains = {}
+		local chain, compound = {}, nil
+		local comb = nil
+		local i, n = 1, #text
+		local function start()
+			if not compound or compound.phantom_open then
+				compound = { tags = {}, states = {}, queries = {} }
+				table.insert(chain, { comb = comb, c = compound })
+				comb = nil
+			end
+			return compound
+		end
+		local function finish()
+			if #chain == 0 then
+				error("empty selector")
+			end
+			if comb then
+				error("selector ends with " .. comb)
+			end
+			table.insert(chains, chain)
+			chain, compound, comb = {}, nil, nil
+		end
+		while i <= n do
+			local ch = string.sub(text, i, i)
+			if string.match(ch, "%s") then
+				i += 1
+				if compound and not chain.phantom then
+					local rest = string.match(text, "^%s*(.)", i)
+					if rest and rest ~= ">" and rest ~= "," then
+						comb = comb or ">>"
+						compound = nil
+					end
+				end
+			elseif string.sub(text, i, i + 1) == ">>" then
+				if chain.phantom then
+					error("nothing can follow ::" .. chain.phantom.class)
+				end
+				comb, compound = ">>", nil
+				i += 2
+			elseif ch == ">" then
+				if chain.phantom then
+					error("nothing can follow ::" .. chain.phantom.class)
+				end
+				comb, compound = ">", nil
+				i += 1
+			elseif ch == "," then
+				finish()
+				i += 1
+			elseif string.sub(text, i, i + 1) == "::" then
+				if chain.phantom then
+					error("only one :: per selector")
+				end
+				local class
+				class, i = word(text, i + 2)
+				if not class then
+					error("expected a class after ::")
+				end
+				if #chain == 0 then
+					start()
+				end
+				chain.phantom = { class = class, tags = {}, states = {}, queries = {} }
+				compound = chain.phantom
+				comb = nil
+			elseif ch == "." or ch == "#" or ch == ":" or ch == "@" then
+				local name
+				name, i = word(text, i + 1)
+				if not name then
+					error("expected a name after " .. ch)
+				end
+				local c = compound or start()
+				if ch == "." then
+					table.insert(c.tags, name)
+				elseif ch == "#" then
+					c.name = name
+				elseif ch == ":" then
+					table.insert(c.states, name)
+				else
+					table.insert(c.queries, name)
+				end
+			elseif ch == "*" then
+				start()
+				i += 1
+			else
+				local name
+				name, i = word(text, i)
+				if not name then
+					error("unexpected " .. ch)
+				end
+				if compound and compound.class then
+					error("unexpected " .. name)
+				end
+				local c = compound or start()
+				if chain.phantom and c == chain.phantom then
+					error("unexpected " .. name)
+				end
+				c.class = name
+			end
+		end
+		finish()
+		return chains
+	end
+
+	local function selector(text)
+		local got = selectors[text]
+		if got == nil then
+			local ok, chains = pcall(parse_selector, text)
+			if ok then
+				got = chains
+			else
+				got = tostring(chains):gsub("^.-:%d+: ", "")
+			end
+			selectors[text] = got
+		end
+		return got
+	end
+
+	local function split_list(text)
+		local out = {}
+		for part in string.gmatch(text, "[^,]+") do
+			part = string.match(part, "^%s*(.-)%s*$")
+			if part ~= "" then
+				table.insert(out, part)
+			end
+		end
+		return out
+	end
+
+	local function nest(parent, child)
+		if parent == nil or parent == "" then
+			return child
+		end
+		local out = {}
+		for _, p in ipairs(split_list(parent)) do
+			for _, c in ipairs(split_list(child)) do
+				if string.find(c, "&", 1, true) then
+					table.insert(out, (string.gsub(c, "&", function()
+						return p
+					end)))
+				elseif string.match(c, "^[>]") then
+					table.insert(out, p .. " " .. c)
+				elseif string.match(c, "^[:%.#@]") then
+					table.insert(out, p .. c)
+				else
+					table.insert(out, p .. " >> " .. c)
+				end
+			end
+		end
+		return table.concat(out, ", ")
+	end
+
+	local function input_kind()
+		local uis = service("UserInputService")
+		if uis.GamepadEnabled and not uis.KeyboardEnabled and not uis.TouchEnabled then
+			return "Gamepad"
+		elseif uis.TouchEnabled and not uis.KeyboardEnabled then
+			return "Touch"
+		end
+		return "KeyboardAndMouse"
+	end
+
+	local function display_size()
+		local v = viewport()
+		local short = math.min(v.X, v.Y)
+		if short < 500 then
+			return "Small"
+		elseif short < 900 then
+			return "Medium"
+		end
+		return "Large"
+	end
+
+	local function item_name(v)
+		if typeof(v) == "EnumItem" then
+			return v.Name
+		end
+		return tostring(v)
+	end
+
+	local BUILT_IN_QUERIES = {
+		ReducedMotionEnabledFalse = function()
+			return true
+		end,
+		ReducedMotionEnabledTrue = function()
+			return false
+		end,
+		PreferredTextSizeMedium = function()
+			return true
+		end,
+		PreferredTextSizeLarge = function()
+			return false
+		end,
+		PreferredTextSizeLarger = function()
+			return false
+		end,
+		PreferredTextSizeLargest = function()
+			return false
+		end,
+	}
+	for _, kind in ipairs({ "Gamepad", "KeyboardAndMouse", "Touch" }) do
+		BUILT_IN_QUERIES["PreferredInput" .. kind] = function()
+			return input_kind() == kind
+		end
+	end
+	for _, size in ipairs({ "Small", "Medium", "Large" }) do
+		BUILT_IN_QUERIES["ViewportDisplaySize" .. size] = function()
+			return display_size() == size
+		end
+	end
+
+	local function query_active(q)
+		local conditions = L.style_values(q, QUERY)
+		local parent = q.Parent
+		local size
+		local function parent_size()
+			if size == nil then
+				local ok, s = pcall(function()
+					return parent.AbsoluteSize
+				end)
+				size = ok and typeof(s) == "Vector2" and s or viewport()
+			end
+			return size
+		end
+		for name, v in pairs(conditions) do
+			if name == "MinSize" then
+				local s = parent_size()
+				if s.X < v.X or s.Y < v.Y then
+					return false
+				end
+			elseif name == "MaxSize" then
+				local s = parent_size()
+				if s.X >= v.X or s.Y >= v.Y then
+					return false
+				end
+			elseif name == "AspectRatioRange" then
+				local s = parent_size()
+				local r = s.Y > 0 and s.X / s.Y or 0
+				if r < v.Min or r >= v.Max then
+					return false
+				end
+			elseif name == "PreferredInput" then
+				if item_name(v) ~= input_kind() then
+					return false
+				end
+			elseif name == "ViewportDisplaySize" then
+				if item_name(v) ~= display_size() then
+					return false
+				end
+			elseif name == "PreferredTextSize" then
+				if item_name(v) ~= "Medium" then
+					return false
+				end
+			elseif name == "ReducedMotionEnabled" then
+				if v then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
+	local QUERY_CONDITIONS = {
+		AspectRatioRange = true,
+		MaxSize = true,
+		MinSize = true,
+		PreferredInput = true,
+		PreferredTextSize = true,
+		ReducedMotionEnabled = true,
+		ViewportDisplaySize = true,
+	}
+
+	local function element(obj)
+		local class = obj.ClassName
+		local tags = {}
+		for _, t in ipairs(obj:GetTags()) do
+			tags[t] = true
+		end
+		return { obj = obj, class = class, name = obj.Name, tags = tags }
+	end
+
+	local function gui_state_name(e)
+		local obj = e.obj
+		if not isa(e.class, obj, "GuiObject") then
+			return nil
+		end
+		local ok, on = pcall(function()
+			return obj.Interactable
+		end)
+		if ok and on == false then
+			return "NonInteractable"
+		end
+		return gui_states[obj] or "Idle"
+	end
+
+	local function has_query(e, name)
+		local q = BUILT_IN_QUERIES[name]
+		if q then
+			return q()
+		end
+		for _, child in ipairs(e.obj:GetChildren()) do
+			if child.Name == name and child.ClassName == "StyleQuery" then
+				return query_active(child)
+			end
+		end
+		return false
+	end
+
+	local function compound_matches(c, e)
+		if c.class and not isa(e.class, e.obj, c.class) then
+			return false
+		end
+		if c.name and e.name ~= c.name then
+			return false
+		end
+		for _, t in ipairs(c.tags) do
+			if not e.tags[t] then
+				return false
+			end
+		end
+		for _, s in ipairs(c.states) do
+			if gui_state_name(e) ~= s then
+				return false
+			end
+		end
+		for _, q in ipairs(c.queries) do
+			if not has_query(e, q) then
+				return false
+			end
+		end
+		return true
+	end
+
+	local function chain_matches(chain, n, path, depth)
+		if depth < 1 or not compound_matches(chain[n].c, path[depth]) then
+			return false
+		end
+		if n == 1 then
+			return true
+		end
+		if chain[n].comb == ">" then
+			return chain_matches(chain, n - 1, path, depth - 1)
+		end
+		for d = depth - 1, 1, -1 do
+			if chain_matches(chain, n - 1, path, d) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function rule_list(base)
+		local list = {}
+		for i, child in ipairs(base:GetChildren()) do
+			if child.ClassName == "StyleRule" then
+				table.insert(list, { rule = child, at = rule_order[child] or (1e6 + i) })
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.at < b.at
+		end)
+		for i, r in ipairs(list) do
+			list[i] = r.rule
+		end
+		return list
+	end
+
+	local function derives_of(sheet)
+		local list = {}
+		for i, child in ipairs(sheet:GetChildren()) do
+			if child.ClassName == "StyleDerive" then
+				table.insert(list, { d = child, p = tonumber(child.Priority) or 0, i = i })
+			end
+		end
+		table.sort(list, function(a, b)
+			if a.p == b.p then
+				return a.i < b.i
+			end
+			return a.p < b.p
+		end)
+		return list
+	end
+
+	local function collect_rules(base, parent_selector, chain, out, sheet)
+		for _, rule in ipairs(rule_list(base)) do
+			local text = nest(parent_selector, tostring(rule.Selector or ""))
+			local ancestry = table.clone(chain)
+			table.insert(ancestry, 1, rule)
+			local chains = selector(text)
+			if type(chains) == "table" then
+				table.insert(out, {
+					rule = rule,
+					chains = chains,
+					priority = tonumber(rule.Priority) or 0,
+					order = #out,
+					props = L.style_values(rule, STYLE_PROPS),
+					moves = L.style_values(rule, STYLE_MOVES),
+					ancestry = ancestry,
+					sheet = sheet,
+				})
+			end
+			collect_rules(rule, text, ancestry, out, sheet)
+		end
+	end
+
+	local function sheet_chain(sheet, list, seen)
+		if seen[sheet] then
+			return
+		end
+		seen[sheet] = true
+		local derives = derives_of(sheet)
+		for _, d in ipairs(derives) do
+			local other = d.d.StyleSheet
+			if other then
+				sheet_chain(other, list, seen)
+			end
+		end
+		table.insert(list, sheet)
+	end
+
+	local function sheet_rules(sheet)
+		local sheets = {}
+		sheet_chain(sheet, sheets, {})
+		local rules = {}
+		for _, s in ipairs(sheets) do
+			collect_rules(s, nil, {}, rules, s)
+		end
+		table.sort(rules, function(a, b)
+			if a.priority == b.priority then
+				return a.order < b.order
+			end
+			return a.priority < b.priority
+		end)
+		local token_sheets = {}
+		for i = #sheets, 1, -1 do
+			table.insert(token_sheets, sheets[i])
+		end
+		return rules, token_sheets
+	end
+
+	local function token(name, ancestry, sheets, depth)
+		for _, holder in ipairs(ancestry) do
+			local v = holder:GetAttribute(name)
+			if v ~= nil then
+				return v
+			end
+		end
+		for _, s in ipairs(sheets) do
+			local v = s:GetAttribute(name)
+			if v ~= nil then
+				return v
+			end
+		end
+		return nil
+	end
+
+	local function resolve_token(v, ancestry, sheets)
+		local depth = 0
+		while type(v) == "string" and string.sub(v, 1, 1) == "$" and depth < 16 do
+			v = token(string.sub(v, 2), ancestry, sheets)
+			depth += 1
+		end
+		return v
+	end
+
+	local function tween_info(v, ancestry, sheets)
+		v = resolve_token(v, ancestry, sheets)
+		if typeof(v) == "TweenInfo" then
+			return v
+		end
+		return nil
+	end
+
+	local function get(obj, prop)
+		local ok, v = pcall(function()
+			return obj[prop]
+		end)
+		if ok then
+			return v
+		end
+		return nil
+	end
+
+	local function set(obj, prop, v)
+		pcall(function()
+			obj[prop] = v
+		end)
+	end
+
+	local function fire_styled(obj, prop)
+		local w = styled_watch[obj]
+		if w then
+			if w[prop] then
+				w[prop]:Fire()
+			end
+			if w["*"] then
+				w["*"]:Fire()
+			end
+		end
+	end
+
+	local function apply(obj, class, wanted, prev, now_styled)
+		local now = {}
+		for prop, e in pairs(wanted) do
+			local v = resolve_token(e.value, e.rule.ancestry, e.sheets)
+			if v ~= nil then
+				local cur = get(obj, prop)
+				local last = prev and prev[prop]
+				local ours = (last ~= nil and (cur == last.value or last.moving)) or cur == default_of(class, prop)
+				if ours then
+					local base = last and last.base
+					if base == nil then
+						base = cur
+					end
+					local entry = { value = v, base = base }
+					if last == nil or last.value ~= v or (cur ~= v and not last.moving) then
+						local move = e.rule.moves[prop] or e.rule.moves["*"]
+						local info = move and last ~= nil and tween_info(move, e.rule.ancestry, e.sheets)
+						if info and cur ~= v then
+							local ok = pcall(function()
+								service("TweenService"):Create(obj, info, { [prop] = v }):Play()
+							end)
+							entry.moving = ok
+							if not ok then
+								set(obj, prop, v)
+							end
+						else
+							set(obj, prop, v)
+						end
+						if last == nil or last.value ~= v then
+							fire_styled(obj, prop)
+						end
+					elseif last.moving and cur ~= v then
+						entry.moving = true
+					end
+					now[prop] = entry
+				end
+			end
+		end
+		if prev then
+			for prop, last in pairs(prev) do
+				if now[prop] == nil then
+					if get(obj, prop) == last.value or last.moving then
+						set(obj, prop, last.base)
+					end
+					fire_styled(obj, prop)
+				end
+			end
+		end
+		if next(now) then
+			now_styled[obj] = now
+		end
+	end
+
+	local function make_phantom(obj, key, p, made_now)
+		local list = phantoms[obj]
+		local made = list and list[key]
+		if made and made.Parent ~= obj then
+			made = nil
+		end
+		if not made then
+			local ok, inst = pcall(Instance.new, p.class)
+			if not ok then
+				return nil
+			end
+			made = inst
+			made.Name = p.name or p.class
+			pcall(function()
+				made.Archivable = false
+			end)
+			made.Parent = obj
+		end
+		made_now[obj] = made_now[obj] or {}
+		made_now[obj][key] = made
+		return made
+	end
+
+	local function style_tree(root, rules, sheets, now_styled, made_now, seen)
+		local path = {}
+		local function visit(obj, depth)
+			if seen[obj] then
+				return
+			end
+			seen[obj] = true
+			local e = element(obj)
+			path[depth] = e
+			local wanted = {}
+			local phantom_wanted = {}
+			for _, r in ipairs(rules) do
+				for _, chain in ipairs(r.chains) do
+					if chain_matches(chain, #chain, path, depth) then
+						local p = chain.phantom
+						local target = wanted
+						if p then
+							local key = p.class .. "#" .. (p.name or "")
+							local pw = phantom_wanted[key]
+							if not pw then
+								pw = { p = p, wanted = {} }
+								phantom_wanted[key] = pw
+							end
+							target = pw.wanted
+						end
+						for prop, v in pairs(r.props) do
+							target[prop] = { value = v, rule = r, sheets = sheets }
+						end
+					end
+				end
+			end
+			for key, pw in pairs(phantom_wanted) do
+				local made = make_phantom(obj, key, pw.p, made_now)
+				if made then
+					seen[made] = true
+					if made.ClassName == "StyleQuery" then
+						for prop, entry in pairs(pw.wanted) do
+							if QUERY_CONDITIONS[prop] then
+								local v = resolve_token(entry.value, entry.rule.ancestry, sheets)
+								local was = L.style_values(made, QUERY)[prop]
+								if was ~= v then
+									L.style_set(made, QUERY, prop, v)
+								end
+							end
+						end
+					else
+						apply(made, made.ClassName, pw.wanted, styled[made], now_styled)
+					end
+				end
+			end
+			apply(obj, e.class, wanted, styled[obj], now_styled)
+			for _, child in ipairs(obj:GetChildren()) do
+				if not string.match(child.ClassName, "^Style") then
+					visit(child, depth + 1)
+				end
+			end
+			path[depth] = nil
+		end
+		visit(root, 1)
+	end
+
+	function L.style_step()
+		isa_cache = {}
+		local now_styled, made_now, seen = {}, {}, {}
+		for _, link in ipairs(L.style_links()) do
+			local sheet = link.StyleSheet
+			local root = link.Parent
+			if sheet and root and sheet:IsDescendantOf(game) then
+				local rules, sheets = sheet_rules(sheet)
+				style_tree(root, rules, sheets, now_styled, made_now, seen)
+			end
+		end
+		for obj, prev in pairs(styled) do
+			if not now_styled[obj] then
+				for prop, last in pairs(prev) do
+					if obj.Parent ~= nil and (get(obj, prop) == last.value or last.moving) then
+						set(obj, prop, last.base)
+					end
+					fire_styled(obj, prop)
+				end
+			end
+		end
+		for obj, list in pairs(phantoms) do
+			for key, made in pairs(list) do
+				if not (made_now[obj] and made_now[obj][key] == made) then
+					made:Destroy()
+				end
+			end
+		end
+		styled = now_styled
+		phantoms = made_now
+		for obj, w in pairs(styled_watch) do
+			if obj.Parent == nil and not styled[obj] then
+				styled_watch[obj] = nil
+			end
+		end
+		for obj in pairs(gui_states) do
+			if obj.Parent == nil then
+				gui_states[obj] = nil
+			end
+		end
+	end
+
+	function L.set_gui_state(obj, state)
+		gui_states[obj] = state ~= "Idle" and state or nil
+	end
+
+	add(methods, "Instance", {
+		GetStyled = function(self, prop)
+			local s = styled[self]
+			if s and s[prop] then
+				return s[prop].value
+			end
+			return self[prop]
+		end,
+		GetStyledPropertyChangedSignal = function(self, prop)
+			local w = styled_watch[self]
+			if not w then
+				w = {}
+				styled_watch[self] = w
+			end
+			if not w[prop] then
+				w[prop] = new_signal()
+			end
+			return w[prop]
+		end,
+		IsPropertyModified = function(self, prop)
+			local cur = self[prop]
+			local s = styled[self]
+			if s and s[prop] and cur == s[prop].value then
+				return false
+			end
+			return cur ~= default_of(self.ClassName, prop)
+		end,
+		ResetPropertyToDefault = function(self, prop)
+			local _ = self[prop]
+			self[prop] = default_of(self.ClassName, prop)
+			local s = styled[self]
+			if s and s[prop] then
+				s[prop].value = self[prop]
+			end
+			L.style_touch()
+		end,
+		QueryDescendants = function(self, text)
+			local chains = selector(tostring(text))
+			if type(chains) ~= "table" then
+				error("bad selector: " .. chains, 2)
+			end
+			local found, path = {}, { element(self) }
+			local function visit(obj, depth)
+				for _, child in ipairs(obj:GetChildren()) do
+					path[depth] = element(child)
+					for _, chain in ipairs(chains) do
+						if not chain.phantom and chain_matches(chain, #chain, path, depth) then
+							table.insert(found, child)
+							break
+						end
+					end
+					visit(child, depth + 1)
+					path[depth] = nil
+				end
+			end
+			visit(self, 2)
+			return found
+		end,
+	})
+	add(signals, "Instance", {
+		StyledPropertiesChanged = function(self, sig)
+			local w = styled_watch[self]
+			if not w then
+				w = {}
+				styled_watch[self] = w
+			end
+			w["*"] = sig
+		end,
+	})
+
+	add(getters, "GuiObject", {
+		GuiState = function(self)
+			local e = { obj = self, class = self.ClassName }
+			return Enum.GuiState[gui_state_name(e)]
+		end,
+	})
+
+	local function rules_changed(base)
+		L.style_touch()
+		local ok, sig = pcall(function()
+			return base.StyleRulesChanged
+		end)
+		if ok and sig then
+			sig:Fire()
+		end
+	end
+
+	local function place_rules(base, list)
+		for i, rule in ipairs(list) do
+			rule_order[rule] = i
+			if rule.Parent ~= base then
+				rule.Parent = base
+			end
+		end
+	end
+
+	add(methods, "StyleBase", {
+		GetStyleRules = function(self)
+			return rule_list(self)
+		end,
+		InsertStyleRule = function(self, rule, priority)
+			local list = rule_list(self)
+			local at = table.find(list, rule)
+			if at then
+				table.remove(list, at)
+			end
+			priority = tonumber(priority)
+			if priority == nil then
+				table.insert(list, rule)
+			else
+				table.insert(list, math.clamp(math.floor(priority) + 1, 1, #list + 1), rule)
+			end
+			place_rules(self, list)
+			rules_changed(self)
+		end,
+		SetStyleRules = function(self, rules)
+			for _, old in ipairs(rule_list(self)) do
+				if not table.find(rules, old) then
+					old.Parent = nil
+					rule_order[old] = nil
+				end
+			end
+			place_rules(self, rules)
+			rules_changed(self)
+		end,
+	})
+	plain_signals("StyleBase", { "StyleRulesChanged" })
+
+	local function set_all(self, prefix, values)
+		for name in pairs(L.style_values(self, prefix)) do
+			L.style_set(self, prefix, name, nil)
+		end
+		for name, v in pairs(values or {}) do
+			if v ~= nil then
+				L.style_set(self, prefix, name, v)
+			end
+		end
+	end
+
+	add(methods, "StyleRule", {
+		SetProperty = function(self, name, value)
+			L.style_set(self, STYLE_PROPS, name, value)
+		end,
+		SetProperties = function(self, values)
+			set_all(self, STYLE_PROPS, values)
+		end,
+		GetProperty = function(self, name)
+			return L.style_values(self, STYLE_PROPS)[name]
+		end,
+		GetProperties = function(self)
+			return L.style_values(self, STYLE_PROPS)
+		end,
+		SetPropertyTransition = function(self, name, info)
+			L.style_set(self, STYLE_MOVES, name, info)
+		end,
+		SetPropertyTransitions = function(self, values)
+			local default = L.style_values(self, STYLE_MOVES)["*"]
+			set_all(self, STYLE_MOVES, values)
+			if default ~= nil and (values == nil or values["*"] == nil) then
+				L.style_set(self, STYLE_MOVES, "*", default)
+			end
+		end,
+		GetPropertyTransitions = function(self)
+			local all = L.style_values(self, STYLE_MOVES)
+			all["*"] = nil
+			return all
+		end,
+		SetDefaultPropertyTransition = function(self, info)
+			L.style_set(self, STYLE_MOVES, "*", info)
+		end,
+		GetDefaultPropertyTransition = function(self)
+			return L.style_values(self, STYLE_MOVES)["*"]
+		end,
+	})
+	add(getters, "StyleRule", {
+		SelectorError = function(self)
+			local got = selector(tostring(self.Selector or ""))
+			if type(got) == "string" then
+				return got
+			end
+			return ""
+		end,
+	})
+
+	add(methods, "StyleSheet", {
+		GetDerives = function(self)
+			local out = {}
+			for _, d in ipairs(derives_of(self)) do
+				local sheet = d.d.StyleSheet
+				if sheet then
+					table.insert(out, sheet)
+				end
+			end
+			return out
+		end,
+		SetDerives = function(self, sheets)
+			for _, child in ipairs(self:GetChildren()) do
+				if child.ClassName == "StyleDerive" then
+					child:Destroy()
+				end
+			end
+			for i, sheet in ipairs(sheets) do
+				local d = Instance.new("StyleDerive")
+				d.StyleSheet = sheet
+				d.Priority = i - 1
+				d.Parent = self
+			end
+			L.style_touch()
+		end,
+	})
+
+	add(methods, "StyleQuery", {
+		GetCondition = function(self, name)
+			return L.style_values(self, QUERY)[name]
+		end,
+		GetConditions = function(self)
+			return L.style_values(self, QUERY)
+		end,
+		SetCondition = function(self, name, value)
+			if QUERY_CONDITIONS[name] then
+				L.style_set(self, QUERY, name, value)
+			end
+		end,
+		SetConditions = function(self, values)
+			for name in pairs(L.style_values(self, QUERY)) do
+				L.style_set(self, QUERY, name, nil)
+			end
+			for name, v in pairs(values or {}) do
+				if QUERY_CONDITIONS[name] then
+					L.style_set(self, QUERY, name, v)
+				end
+			end
+		end,
+	})
+	add(getters, "StyleQuery", {
+		IsActive = function(self)
+			return query_active(self)
+		end,
+	})
+end)()
+
 -- Members' older spellings (mostly lower-case) that scripts written long
 -- ago still use, and the names they go by now. Only asked once nothing
 -- else answers, so a class's own member of that name always wins.

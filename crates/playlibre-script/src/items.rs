@@ -39,7 +39,7 @@ fn check_attribute_name(name: &str) -> mlua::Result<()> {
 }
 
 /// The attribute value for a script value; nil means "remove".
-fn attribute_from_lua(value: &Value) -> mlua::Result<Option<PropertyValue>> {
+pub(crate) fn attribute_from_lua(value: &Value) -> mlua::Result<Option<PropertyValue>> {
     Ok(Some(match value {
         Value::Nil => return Ok(None),
         Value::Boolean(b) => PropertyValue::Bool(*b),
@@ -167,7 +167,12 @@ fn codec(lua: &Lua) -> mlua::Result<mlua::Table> {
 /// The tree's stand-in for a value with no kind of its own there: as text,
 /// when it has a text form (so it saves and reaches joined players), or
 /// else kept by scripts alone.
-fn rich_attribute(lua: &Lua, id: InstanceId, name: &str, value: Value) -> mlua::Result<PropertyValue> {
+pub(crate) fn rich_attribute(
+    lua: &Lua,
+    id: InstanceId,
+    name: &str,
+    value: Value,
+) -> mlua::Result<PropertyValue> {
     let text: Option<String> = codec(lua)?.get::<mlua::Function>("encode")?.call(value.clone())?;
     if let Some(text) = text {
         return Ok(PropertyValue::String(format!("{}{text}", playlibre_instance::RICH_ATTRIBUTE)));
@@ -187,7 +192,7 @@ pub(crate) fn rich_to_lua(lua: &Lua, text: &str) -> mlua::Result<Option<Value>> 
 }
 
 /// An attribute's value for scripts.
-fn attribute_to_lua(lua: &Lua, value: PropertyValue) -> mlua::Result<Value> {
+pub(crate) fn attribute_to_lua(lua: &Lua, value: PropertyValue) -> mlua::Result<Value> {
     if let PropertyValue::String(text) = &value
         && let Some(encoded) = text.strip_prefix(playlibre_instance::RICH_ATTRIBUTE)
     {

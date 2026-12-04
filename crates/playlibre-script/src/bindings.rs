@@ -381,6 +381,7 @@ pub(crate) struct Host {
     pub(crate) bus: Shared<crate::bus::BusLink>,
     /// A script reached `CollectionService.TagAdded` or `TagRemoved`.
     pub(crate) tag_sets_heard: Cell<bool>,
+    pub(crate) styles: crate::styles::Styles,
     /// Instances to destroy, and when.
     pub(crate) debris: RefCell<Vec<(InstanceId, f64)>>,
     /// Attribute and tag names that signals refer to by number.
@@ -2769,6 +2770,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         data_info: shares.data_info,
         bus: shares.bus,
         tag_sets_heard: Cell::new(false),
+        styles: Default::default(),
         debris: RefCell::new(Vec::new()),
         interned: RefCell::new(Vec::new()),
         mouse: shares.mouse,
@@ -3638,6 +3640,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
 /// so what a handler marks there is put right before the frame is drawn.
 pub(crate) fn render_step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     fire(lua, SignalKind::RenderStepped, || Ok(std::iter::once(Value::Number(dt)).collect()));
+    crate::styles::step(lua, now);
     // Last, so pictures drawn in this frame's Heartbeat or RenderStepped
     // show this frame, together with the moves and turns of the labels
     // around them made in the same handlers. (Sent before those events,
@@ -3661,6 +3664,7 @@ pub(crate) fn fire_plain(lua: &Lua, signal: SignalKind) -> Vec<ScriptError> {
 
 /// Fires change events for everything in `changes` that a script is listening to.
 pub(crate) fn fire_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
+    crate::styles::note(lua, changes);
     queue_moved_scripts(lua, changes);
     let errors = fire_heard_changes(lua, changes);
     forget_destroyed(lua, changes);
@@ -3937,6 +3941,7 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
 /// Fires `MouseEnter` (or, when `entered` is false, `MouseLeave`) on a GUI object.
 pub(crate) fn mouse_over(lua: &Lua, object: InstanceId, entered: bool) -> Vec<ScriptError> {
     let signal = if entered { SignalKind::MouseEnter(object) } else { SignalKind::MouseLeave(object) };
+    crate::styles::gui_state(lua, object, if entered { "Hover" } else { "Idle" });
     fire(lua, signal, || Ok(MultiValue::new()));
     take_errors(lua)
 }
@@ -3944,6 +3949,7 @@ pub(crate) fn mouse_over(lua: &Lua, object: InstanceId, entered: bool) -> Vec<Sc
 /// The left mouse button went down (or up) on a GUI button.
 pub(crate) fn press_button(lua: &Lua, button: InstanceId, down: bool) -> Vec<ScriptError> {
     let key = if down { "MouseButton1Down" } else { "MouseButton1Up" };
+    crate::styles::gui_state(lua, button, if down { "Press" } else { "Hover" });
     let _ = crate::lenient::fire_mouse(lua, button, key);
     take_errors(lua)
 }
