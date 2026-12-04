@@ -3,6 +3,33 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.36 (2026-12-04)
+
+- **Faster:** script property reads and writes, physics, avatar climb
+  checks, particles, lights, trails and sounds, GUI drawing, and the web
+  player and phone drawing.
+- **Play:** the chat command crash is fixed, worlds stay saved, and the
+  game shows when you are offline. Only the owner can save or publish a
+  game.
+- **Offline:** the game list and icons are kept for offline play.
+- **Play in browser:** the page shows why the connection was lost, keeps
+  the loading card up until the game starts, and names players like the
+  app.
+- **Android:** script errors no longer crash the app, links open in the
+  browser, the touch stick stays where the thumb went down, the cut-out
+  strip is filled, and menus scroll with a fling.
+- **Avatars:** joint-held parts no longer fall on joined computers, and the
+  body no longer fades while a script runs the camera.
+- **Camera:** scripts can turn the follow camera, and orthographic cameras
+  work.
+- **Graphics:** neon glows under a place's bloom, no more sky flash when
+  shaders change, GUI fixes show the same frame, games are told the picked
+  graphics level, and unused materials are freed.
+- **Terrain:** expanded terrain is read, and water can fill part of a cell.
+- **Unions:** shapes come from matching copies, and cut unions are lighter.
+- **Scripts:** input actions, and parallel code can read CurrentCamera and
+  Terrain.
+
 ## 0.1.35 (2026-12-03)
 
 - **Play:** games run in the game view, not inside the editor, and Play
