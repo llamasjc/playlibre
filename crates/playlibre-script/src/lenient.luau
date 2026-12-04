@@ -1800,295 +1800,297 @@ for _, list in ipairs({ SOURCES, SINKS, EFFECTS, { "AudioChannelMixer", "AudioCh
 	end
 end
 
--- Players ---------------------------------------------------------------------
+do
+	-- Players ---------------------------------------------------------------------
 
-local function play_time(self, s)
-	local from = s.values.__from or 0
-	if not s.values.__playing then
-		return from
-	end
-	local t = from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0)
-	local len = tonumber(self.TimeLength) or 0
-	if len > 0 then
-		if self.Looping then
-			local lr = s.values.LoopRegion
-			local a, b = 0, len
-			if typeof(lr) == "NumberRange" and lr.Max > lr.Min then
-				a, b = math.clamp(lr.Min, 0, len), math.clamp(lr.Max, 0, len)
-			end
-			if t > b and b > a then
-				t = a + (t - a) % (b - a)
-			end
-		else
-			t = math.min(t, len)
-		end
-	end
-	return t
-end
-
-local function region_end(self, s)
-	local len = tonumber(self.TimeLength) or 0
-	if len <= 0 then
-		return 0
-	end
-	local pr = s.values.PlaybackRegion
-	if typeof(pr) == "NumberRange" and pr.Max > pr.Min then
-		return math.min(pr.Max, len)
-	end
-	return len
-end
-
-local function audio_finish(self, s)
-	s.values.__playing = false
-	s.values.__from = 0
-	s.values.__gen = (s.values.__gen or 0) + 1
-	L.keep(self, "playlibre.playing", false)
-	L.fire_changed(s.key_id, "IsPlaying")
-	self.Ended:Fire()
-end
-
-local function audio_watch(self, s)
-	local gen = s.values.__gen
-	task.spawn(function()
-		while s.values.__gen == gen and s.values.__playing do
-			local len = region_end(self, s)
-			if len <= 0 then
-				task.wait(0.25)
-			else
-				local speed = math.max(self.PlaybackSpeed, 0.01)
-				local t = s.values.__from + (time() - s.values.__at) * speed
-				if t >= len then
-					if self.Looping then
-						local lr = s.values.LoopRegion
-						local a = typeof(lr) == "NumberRange" and lr.Max > lr.Min and lr.Min or 0
-						s.values.__from = a
-						s.values.__at = time()
-						self.Looped:Fire()
-					else
-						audio_finish(self, s)
-						return
-					end
-				else
-					task.wait((len - t) / speed)
-				end
-			end
-		end
-	end)
-end
-
-local function audio_start(self, s)
-	if s.values.__playing then
-		return
-	end
-	local from = s.values.__from or 0
-	local len = region_end(self, s)
-	if len > 0 and from >= len then
-		from = 0
-	end
-	local pr = s.values.PlaybackRegion
-	if typeof(pr) == "NumberRange" and pr.Max > pr.Min and from < pr.Min then
-		from = pr.Min
-	end
-	s.values.__from = from
-	s.values.__at = time()
-	s.values.__playing = true
-	s.values.__gen = (s.values.__gen or 0) + 1
-	L.keep(self, "playlibre.from", from)
-	L.keep(self, "playlibre.playing", true)
-	L.restart_sound(self)
-	L.fire_changed(s.key_id, "IsPlaying")
-	audio_watch(self, s)
-end
-
-local function audio_stop(self, s)
-	if not s.values.__playing then
-		if s.values.__playing == nil then
-			s.values.__playing = false
-			L.keep(self, "playlibre.playing", false)
-		end
-		return
-	end
-	s.values.__from = play_time(self, s)
-	s.values.__playing = false
-	s.values.__gen = (s.values.__gen or 0) + 1
-	L.keep(self, "playlibre.playing", false)
-	L.fire_changed(s.key_id, "IsPlaying")
-end
-
-local function is_playing(self, s)
-	if s.values.__playing == nil then
-		local auto = self.AutoPlay and self:IsDescendantOf(game)
-		if auto then
-			s.values.__from = 0
-			s.values.__at = time()
-			s.values.__playing = true
-			s.values.__gen = 1
-			audio_watch(self, s)
-		end
-		return auto
-	end
-	return s.values.__playing
-end
-
-local player_members = {
-	IsPlaying = function(self, s)
-		return is_playing(self, s)
-	end,
-	IsReady = function(self)
-		return (self.Asset or "") ~= ""
-	end,
-	TimePosition = function(self, s)
-		is_playing(self, s)
-		return play_time(self, s)
-	end,
-}
-add(getters, "AudioPlayer", player_members)
-add(setters, "AudioPlayer", {
-	TimePosition = function(self, v, s)
-		s.values.__from = math.max(tonumber(v) or 0, 0)
-		s.values.__at = time()
-		s.values.__gen = (s.values.__gen or 0) + 1
-		L.keep(self, "playlibre.from", s.values.__from)
-		if s.values.__playing then
-			L.restart_sound(self)
-			audio_watch(self, s)
-		end
-	end,
-	IsPlaying = function(self, v, s)
-		if v then
-			audio_start(self, s)
-		else
-			audio_stop(self, s)
-		end
-	end,
-})
-local function at_time(fn)
-	return function(self, at, ...)
-		local s = CURRENT
-		if type(at) == "number" and at > time() then
-			task.delay(at - time(), fn, self, s)
-		else
-			fn(self, s)
-		end
-		return nil
-	end
-end
-add(methods, "AudioPlayer", {
-	Play = at_time(function(self, s)
-		is_playing(self, s)
-		audio_start(self, s)
-	end),
-	Stop = at_time(function(self, s)
-		is_playing(self, s)
-		audio_stop(self, s)
-	end),
-	Cancel = function()
-		return false
-	end,
-	GetWaveformAsync = function(_, _, samples)
-		local out = table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
-		return out
-	end,
-})
-plain_signals("AudioPlayer", { "Ended", "Looped" })
-
--- The engine heard a player reach its end.
-function L.audio_ended(self)
-	local s = slot(L.key_of(self))
-	if s.values.__playing and not self.Looping then
-		audio_finish(self, s)
-	end
-end
-
--- Speech: no voice to speak with, so it plays for as long as reading the text would take.
-local function speech_length(self)
-	local speed = math.max(tonumber(self.Speed) or 1, 0.1)
-	return #tostring(self.Text) * 0.06 / speed
-end
-add(getters, "AudioTextToSpeech", {
-	IsPlaying = function(_, s)
-		return s.values.__playing == true
-	end,
-	IsLoaded = function(_, s)
-		return s.values.__loaded == true
-	end,
-	TimeLength = function(self, s)
-		return s.values.__loaded and speech_length(self) or 0
-	end,
-	TimePosition = function(self, s)
+	local function play_time(self, s)
 		local from = s.values.__from or 0
 		if not s.values.__playing then
 			return from
 		end
-		return math.min(from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0), speech_length(self))
-	end,
-})
-add(setters, "AudioTextToSpeech", {
-	TimePosition = function(_, v, s)
-		s.values.__from = math.max(tonumber(v) or 0, 0)
-		s.values.__at = time()
-	end,
-})
-add(methods, "AudioTextToSpeech", {
-	LoadAsync = function()
-		local s = CURRENT
-		s.values.__loaded = true
-		return Enum.AssetFetchStatus.Success
-	end,
-	Unload = function()
-		local s = CURRENT
-		s.values.__loaded = false
+		local t = from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0)
+		local len = tonumber(self.TimeLength) or 0
+		if len > 0 then
+			if self.Looping then
+				local lr = s.values.LoopRegion
+				local a, b = 0, len
+				if typeof(lr) == "NumberRange" and lr.Max > lr.Min then
+					a, b = math.clamp(lr.Min, 0, len), math.clamp(lr.Max, 0, len)
+				end
+				if t > b and b > a then
+					t = a + (t - a) % (b - a)
+				end
+			else
+				t = math.min(t, len)
+			end
+		end
+		return t
+	end
+
+	local function region_end(self, s)
+		local len = tonumber(self.TimeLength) or 0
+		if len <= 0 then
+			return 0
+		end
+		local pr = s.values.PlaybackRegion
+		if typeof(pr) == "NumberRange" and pr.Max > pr.Min then
+			return math.min(pr.Max, len)
+		end
+		return len
+	end
+
+	local function audio_finish(self, s)
 		s.values.__playing = false
+		s.values.__from = 0
 		s.values.__gen = (s.values.__gen or 0) + 1
-	end,
-	Pause = function(self)
-		local s = CURRENT
-		if s.values.__playing then
-			s.values.__from = self.TimePosition
-			s.values.__playing = false
-			s.values.__gen = (s.values.__gen or 0) + 1
-		end
-	end,
-	Play = function(self)
-		local s = CURRENT
-		if s.values.__playing then
-			return
-		end
-		s.values.__loaded = true
-		local len = speech_length(self)
-		if (s.values.__from or 0) >= len then
-			s.values.__from = 0
-		end
-		s.values.__at = time()
-		s.values.__playing = true
-		s.values.__gen = (s.values.__gen or 0) + 1
+		L.keep(self, "playlibre.playing", false)
+		L.fire_changed(s.key_id, "IsPlaying")
+		self.Ended:Fire()
+	end
+
+	local function audio_watch(self, s)
 		local gen = s.values.__gen
 		task.spawn(function()
 			while s.values.__gen == gen and s.values.__playing do
-				local speed = math.max(self.PlaybackSpeed, 0.01)
-				local t = s.values.__from + (time() - s.values.__at) * speed
-				if t >= len then
-					if self.Looping then
-						s.values.__from = 0
-						s.values.__at = time()
-						self.Looped:Fire()
-					else
-						s.values.__playing = false
-						s.values.__from = 0
-						self.Ended:Fire()
-						return
-					end
+				local len = region_end(self, s)
+				if len <= 0 then
+					task.wait(0.25)
 				else
-					task.wait((len - t) / speed)
+					local speed = math.max(self.PlaybackSpeed, 0.01)
+					local t = s.values.__from + (time() - s.values.__at) * speed
+					if t >= len then
+						if self.Looping then
+							local lr = s.values.LoopRegion
+							local a = typeof(lr) == "NumberRange" and lr.Max > lr.Min and lr.Min or 0
+							s.values.__from = a
+							s.values.__at = time()
+							self.Looped:Fire()
+						else
+							audio_finish(self, s)
+							return
+						end
+					else
+						task.wait((len - t) / speed)
+					end
 				end
 			end
 		end)
-	end,
-	GetWaveformAsync = function(_, _, samples)
-		return table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
-	end,
-})
-plain_signals("AudioTextToSpeech", { "Ended", "Looped" })
+	end
+
+	local function audio_start(self, s)
+		if s.values.__playing then
+			return
+		end
+		local from = s.values.__from or 0
+		local len = region_end(self, s)
+		if len > 0 and from >= len then
+			from = 0
+		end
+		local pr = s.values.PlaybackRegion
+		if typeof(pr) == "NumberRange" and pr.Max > pr.Min and from < pr.Min then
+			from = pr.Min
+		end
+		s.values.__from = from
+		s.values.__at = time()
+		s.values.__playing = true
+		s.values.__gen = (s.values.__gen or 0) + 1
+		L.keep(self, "playlibre.from", from)
+		L.keep(self, "playlibre.playing", true)
+		L.restart_sound(self)
+		L.fire_changed(s.key_id, "IsPlaying")
+		audio_watch(self, s)
+	end
+
+	local function audio_stop(self, s)
+		if not s.values.__playing then
+			if s.values.__playing == nil then
+				s.values.__playing = false
+				L.keep(self, "playlibre.playing", false)
+			end
+			return
+		end
+		s.values.__from = play_time(self, s)
+		s.values.__playing = false
+		s.values.__gen = (s.values.__gen or 0) + 1
+		L.keep(self, "playlibre.playing", false)
+		L.fire_changed(s.key_id, "IsPlaying")
+	end
+
+	local function is_playing(self, s)
+		if s.values.__playing == nil then
+			local auto = self.AutoPlay and self:IsDescendantOf(game)
+			if auto then
+				s.values.__from = 0
+				s.values.__at = time()
+				s.values.__playing = true
+				s.values.__gen = 1
+				audio_watch(self, s)
+			end
+			return auto
+		end
+		return s.values.__playing
+	end
+
+	local player_members = {
+		IsPlaying = function(self, s)
+			return is_playing(self, s)
+		end,
+		IsReady = function(self)
+			return (self.Asset or "") ~= ""
+		end,
+		TimePosition = function(self, s)
+			is_playing(self, s)
+			return play_time(self, s)
+		end,
+	}
+	add(getters, "AudioPlayer", player_members)
+	add(setters, "AudioPlayer", {
+		TimePosition = function(self, v, s)
+			s.values.__from = math.max(tonumber(v) or 0, 0)
+			s.values.__at = time()
+			s.values.__gen = (s.values.__gen or 0) + 1
+			L.keep(self, "playlibre.from", s.values.__from)
+			if s.values.__playing then
+				L.restart_sound(self)
+				audio_watch(self, s)
+			end
+		end,
+		IsPlaying = function(self, v, s)
+			if v then
+				audio_start(self, s)
+			else
+				audio_stop(self, s)
+			end
+		end,
+	})
+	local function at_time(fn)
+		return function(self, at, ...)
+			local s = CURRENT
+			if type(at) == "number" and at > time() then
+				task.delay(at - time(), fn, self, s)
+			else
+				fn(self, s)
+			end
+			return nil
+		end
+	end
+	add(methods, "AudioPlayer", {
+		Play = at_time(function(self, s)
+			is_playing(self, s)
+			audio_start(self, s)
+		end),
+		Stop = at_time(function(self, s)
+			is_playing(self, s)
+			audio_stop(self, s)
+		end),
+		Cancel = function()
+			return false
+		end,
+		GetWaveformAsync = function(_, _, samples)
+			local out = table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
+			return out
+		end,
+	})
+	plain_signals("AudioPlayer", { "Ended", "Looped" })
+
+	-- The engine heard a player reach its end.
+	function L.audio_ended(self)
+		local s = slot(L.key_of(self))
+		if s.values.__playing and not self.Looping then
+			audio_finish(self, s)
+		end
+	end
+
+	-- Speech: no voice to speak with, so it plays for as long as reading the text would take.
+	local function speech_length(self)
+		local speed = math.max(tonumber(self.Speed) or 1, 0.1)
+		return #tostring(self.Text) * 0.06 / speed
+	end
+	add(getters, "AudioTextToSpeech", {
+		IsPlaying = function(_, s)
+			return s.values.__playing == true
+		end,
+		IsLoaded = function(_, s)
+			return s.values.__loaded == true
+		end,
+		TimeLength = function(self, s)
+			return s.values.__loaded and speech_length(self) or 0
+		end,
+		TimePosition = function(self, s)
+			local from = s.values.__from or 0
+			if not s.values.__playing then
+				return from
+			end
+			return math.min(from + (time() - s.values.__at) * math.max(self.PlaybackSpeed, 0), speech_length(self))
+		end,
+	})
+	add(setters, "AudioTextToSpeech", {
+		TimePosition = function(_, v, s)
+			s.values.__from = math.max(tonumber(v) or 0, 0)
+			s.values.__at = time()
+		end,
+	})
+	add(methods, "AudioTextToSpeech", {
+		LoadAsync = function()
+			local s = CURRENT
+			s.values.__loaded = true
+			return Enum.AssetFetchStatus.Success
+		end,
+		Unload = function()
+			local s = CURRENT
+			s.values.__loaded = false
+			s.values.__playing = false
+			s.values.__gen = (s.values.__gen or 0) + 1
+		end,
+		Pause = function(self)
+			local s = CURRENT
+			if s.values.__playing then
+				s.values.__from = self.TimePosition
+				s.values.__playing = false
+				s.values.__gen = (s.values.__gen or 0) + 1
+			end
+		end,
+		Play = function(self)
+			local s = CURRENT
+			if s.values.__playing then
+				return
+			end
+			s.values.__loaded = true
+			local len = speech_length(self)
+			if (s.values.__from or 0) >= len then
+				s.values.__from = 0
+			end
+			s.values.__at = time()
+			s.values.__playing = true
+			s.values.__gen = (s.values.__gen or 0) + 1
+			local gen = s.values.__gen
+			task.spawn(function()
+				while s.values.__gen == gen and s.values.__playing do
+					local speed = math.max(self.PlaybackSpeed, 0.01)
+					local t = s.values.__from + (time() - s.values.__at) * speed
+					if t >= len then
+						if self.Looping then
+							s.values.__from = 0
+							s.values.__at = time()
+							self.Looped:Fire()
+						else
+							s.values.__playing = false
+							s.values.__from = 0
+							self.Ended:Fire()
+							return
+						end
+					else
+						task.wait((len - t) / speed)
+					end
+				end
+			end)
+		end,
+		GetWaveformAsync = function(_, _, samples)
+			return table.create(math.max(math.floor(tonumber(samples) or 0), 0), 0)
+		end,
+	})
+	plain_signals("AudioTextToSpeech", { "Ended", "Looped" })
+end
 
 -- Emitters and listeners ------------------------------------------------------
 
@@ -2264,305 +2266,307 @@ add(setters, "AudioDeviceOutput", {
 	end,
 })
 
--- Effects and analysis --------------------------------------------------------
+do
+	-- Effects and analysis --------------------------------------------------------
 
-local function db(x)
-	return 20 * math.log10(math.max(x, 1e-9))
-end
+	local function db(x)
+		return 20 * math.log10(math.max(x, 1e-9))
+	end
 
--- The filter's gain in decibels at `f` hertz, from its biquad's response.
-local function filter_gain(self, f)
-	if self.Bypass then
-		return 0
-	end
-	local kind = self.FilterType
-	kind = string.match(tostring(kind), "([%w_]+)$") or ""
-	local sr = 48000
-	local f0 = math.clamp(self.Frequency, 1, sr / 2 - 1)
-	local q = math.max(self.Q, 0.01)
-	local gain = self.Gain
-	local A = 10 ^ (gain / 40)
-	local w0 = 2 * math.pi * f0 / sr
-	local cw, sw = math.cos(w0), math.sin(w0)
-	local alpha = sw / (2 * q)
-	local b0, b1, b2, a0, a1, a2
-	local stages = 1
-	local slope = tonumber(string.match(kind, "(%d+)dB"))
-	if slope then
-		stages = math.max(slope // 12, 1)
-	end
-	if string.find(kind, "^Lowpass") then
-		b0, b1, b2 = (1 - cw) / 2, 1 - cw, (1 - cw) / 2
-		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
-	elseif string.find(kind, "^Highpass") then
-		b0, b1, b2 = (1 + cw) / 2, -(1 + cw), (1 + cw) / 2
-		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
-	elseif kind == "Bandpass" then
-		b0, b1, b2 = alpha, 0, -alpha
-		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
-	elseif kind == "Notch" then
-		b0, b1, b2 = 1, -2 * cw, 1
-		a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
-	elseif kind == "LowShelf" or kind == "HighShelf" then
-		local sa = 2 * math.sqrt(A) * alpha
-		local s = kind == "LowShelf" and 1 or -1
-		b0 = A * ((A + 1) - s * (A - 1) * cw + sa)
-		b1 = s * 2 * A * ((A - 1) - s * (A + 1) * cw)
-		b2 = A * ((A + 1) - s * (A - 1) * cw - sa)
-		a0 = (A + 1) + s * (A - 1) * cw + sa
-		a1 = -s * 2 * ((A - 1) + s * (A + 1) * cw)
-		a2 = (A + 1) + s * (A - 1) * cw - sa
-	else
-		b0, b1, b2 = 1 + alpha * A, -2 * cw, 1 - alpha * A
-		a0, a1, a2 = 1 + alpha / A, -2 * cw, 1 - alpha / A
-	end
-	local w = 2 * math.pi * math.clamp(f, 0, sr / 2) / sr
-	local c1, s1, c2, s2 = math.cos(w), math.sin(w), math.cos(2 * w), math.sin(2 * w)
-	local nr, ni = b0 + b1 * c1 + b2 * c2, -(b1 * s1 + b2 * s2)
-	local dr, di = a0 + a1 * c1 + a2 * c2, -(a1 * s1 + a2 * s2)
-	local mag = math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
-	return db(mag) * stages
-end
-add(setters, "AudioEqualizer", {
-	MidRange = function(self, v, s)
-		s.values.MidRange = v
-		if typeof(v) == "NumberRange" then
-			L.keep(self, "playlibre.mid_range", Vector2.new(v.Min, v.Max))
+	-- The filter's gain in decibels at `f` hertz, from its biquad's response.
+	local function filter_gain(self, f)
+		if self.Bypass then
+			return 0
 		end
-	end,
-})
-add(methods, "AudioFilter", {
-	GetGainAt = function(self, f)
-		return filter_gain(self, tonumber(f) or 0)
-	end,
-})
-
--- How loud what reaches `self` is, from 0 to 1: the players playing into it,
--- through the faders on the way.
-local function level_into(self, seen)
-	seen = seen or {}
-	if seen[self] then
-		return 0
-	end
-	seen[self] = true
-	local total = 0
-	for _, from in ipairs(upstream(self)) do
-		local class = from.ClassName
-		if class == "AudioPlayer" then
-			if from.IsPlaying then
-				total += from.Volume
-			end
-		elseif class == "AudioTextToSpeech" then
-			if from.IsPlaying then
-				total += from.Volume
-			end
-		elseif class == "AudioListener" then
-			for _, e in ipairs(from:GetInteractingEmitters()) do
-				total += level_into(e, seen) * audibility(e, from)
-			end
-		elseif not (class == "AudioFader" or class == "AudioFilter" or class == "AudioEqualizer") or not from.Bypass then
-			local v = level_into(from, seen)
-			if class == "AudioFader" then
-				v *= from.Volume
-			end
-			total += v
+		local kind = self.FilterType
+		kind = string.match(tostring(kind), "([%w_]+)$") or ""
+		local sr = 48000
+		local f0 = math.clamp(self.Frequency, 1, sr / 2 - 1)
+		local q = math.max(self.Q, 0.01)
+		local gain = self.Gain
+		local A = 10 ^ (gain / 40)
+		local w0 = 2 * math.pi * f0 / sr
+		local cw, sw = math.cos(w0), math.sin(w0)
+		local alpha = sw / (2 * q)
+		local b0, b1, b2, a0, a1, a2
+		local stages = 1
+		local slope = tonumber(string.match(kind, "(%d+)dB"))
+		if slope then
+			stages = math.max(slope // 12, 1)
+		end
+		if string.find(kind, "^Lowpass") then
+			b0, b1, b2 = (1 - cw) / 2, 1 - cw, (1 - cw) / 2
+			a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+		elseif string.find(kind, "^Highpass") then
+			b0, b1, b2 = (1 + cw) / 2, -(1 + cw), (1 + cw) / 2
+			a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+		elseif kind == "Bandpass" then
+			b0, b1, b2 = alpha, 0, -alpha
+			a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+		elseif kind == "Notch" then
+			b0, b1, b2 = 1, -2 * cw, 1
+			a0, a1, a2 = 1 + alpha, -2 * cw, 1 - alpha
+		elseif kind == "LowShelf" or kind == "HighShelf" then
+			local sa = 2 * math.sqrt(A) * alpha
+			local s = kind == "LowShelf" and 1 or -1
+			b0 = A * ((A + 1) - s * (A - 1) * cw + sa)
+			b1 = s * 2 * A * ((A - 1) - s * (A + 1) * cw)
+			b2 = A * ((A + 1) - s * (A - 1) * cw - sa)
+			a0 = (A + 1) + s * (A - 1) * cw + sa
+			a1 = -s * 2 * ((A - 1) + s * (A + 1) * cw)
+			a2 = (A + 1) + s * (A - 1) * cw - sa
 		else
-			total += level_into(from, seen)
+			b0, b1, b2 = 1 + alpha * A, -2 * cw, 1 - alpha * A
+			a0, a1, a2 = 1 + alpha / A, -2 * cw, 1 - alpha / A
 		end
+		local w = 2 * math.pi * math.clamp(f, 0, sr / 2) / sr
+		local c1, s1, c2, s2 = math.cos(w), math.sin(w), math.cos(2 * w), math.sin(2 * w)
+		local nr, ni = b0 + b1 * c1 + b2 * c2, -(b1 * s1 + b2 * s2)
+		local dr, di = a0 + a1 * c1 + a2 * c2, -(a1 * s1 + a2 * s2)
+		local mag = math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+		return db(mag) * stages
 	end
-	return total
-end
+	add(setters, "AudioEqualizer", {
+		MidRange = function(self, v, s)
+			s.values.MidRange = v
+			if typeof(v) == "NumberRange" then
+				L.keep(self, "playlibre.mid_range", Vector2.new(v.Min, v.Max))
+			end
+		end,
+	})
+	add(methods, "AudioFilter", {
+		GetGainAt = function(self, f)
+			return filter_gain(self, tonumber(f) or 0)
+		end,
+	})
 
-local function rms_of(self)
-	return math.clamp(level_into(self) * 0.25, 0, 1)
-end
-add(getters, "AudioAnalyzer", {
-	RmsLevel = function(self)
-		return rms_of(self)
-	end,
-	PeakLevel = function(self)
-		return math.clamp(rms_of(self) * math.sqrt(2), 0, 1)
-	end,
-})
-add(methods, "AudioAnalyzer", {
-	GetSpectrum = function(self)
-		if not self.SpectrumEnabled then
-			return {}
+	-- How loud what reaches `self` is, from 0 to 1: the players playing into it,
+	-- through the faders on the way.
+	local function level_into(self, seen)
+		seen = seen or {}
+		if seen[self] then
+			return 0
 		end
-		local size = string.match(tostring(self.WindowSize), "([%w_]+)$")
-		size = ({ Small = 256, Medium = 512, Large = 1024 })[size] or tonumber(string.match(size or "", "%d+")) or 512
-		local n = size // 2
-		local rms = rms_of(self)
-		local out = table.create(n, 0)
-		if rms > 0 then
-			for i = 1, n do
-				out[i] = rms / math.sqrt(i)
+		seen[self] = true
+		local total = 0
+		for _, from in ipairs(upstream(self)) do
+			local class = from.ClassName
+			if class == "AudioPlayer" then
+				if from.IsPlaying then
+					total += from.Volume
+				end
+			elseif class == "AudioTextToSpeech" then
+				if from.IsPlaying then
+					total += from.Volume
+				end
+			elseif class == "AudioListener" then
+				for _, e in ipairs(from:GetInteractingEmitters()) do
+					total += level_into(e, seen) * audibility(e, from)
+				end
+			elseif not (class == "AudioFader" or class == "AudioFilter" or class == "AudioEqualizer") or not from.Bypass then
+				local v = level_into(from, seen)
+				if class == "AudioFader" then
+					v *= from.Volume
+				end
+				total += v
+			else
+				total += level_into(from, seen)
 			end
 		end
-		return out
-	end,
-})
+		return total
+	end
 
-add(methods, "AudioDeviceInput", {
-	GetUserIdAccessList = function()
-		return table.clone(CURRENT.values.__access or {})
-	end,
-	SetUserIdAccessList = function(_, list)
-		local copy = {}
-		for _, id in ipairs(list or {}) do
-			table.insert(copy, tonumber(id))
-		end
-		CURRENT.values.__access = copy
-	end,
-})
-add(getters, "AudioDeviceInput", {
-	IsReady = function()
-		return true
-	end,
-})
-
-add(methods, "AudioRecorder", {
-	CanRecordAsync = function()
-		return false
-	end,
-	RecordAsync = function()
-		error("recording isn't available here", 2)
-	end,
-	Stop = function() end,
-	Clear = function() end,
-	GetTemporaryContent = function()
-		return Content and Content.none or nil
-	end,
-	GetUnrecordableInstancesAsync = function(self)
-		return upstream(self)
-	end,
-})
-add(getters, "AudioRecorder", {
-	IsRecording = function()
-		return false
-	end,
-})
-end
-
-add(props, "Lighting", {
-	OutdoorAmbient = Color3.fromRGB(128, 128, 128),
-	GlobalShadows = true,
-	ShadowSoftness = 0.2,
-	EnvironmentDiffuseScale = 0,
-	EnvironmentSpecularScale = 0,
-	ExposureCompensation = 0,
-	GeographicLatitude = 0,
-	ColorShift_Top = Color3.new(0, 0, 0),
-	ColorShift_Bottom = Color3.new(0, 0, 0),
-	Technology = "Technology.ShadowMap",
-	LightingStyle = NIL,
-	PrioritizeLightingQuality = true,
-})
--- The time of day as "hh:mm:ss" text: another way to read and set ClockTime.
-add(getters, "Lighting", {
-	TimeOfDay = function(self)
-		local seconds = math.floor((self.ClockTime or 14) % 24 * 3600 + 0.5) % 86400
-		return string.format("%02d:%02d:%02d", seconds // 3600, seconds // 60 % 60, seconds % 60)
-	end,
-})
-add(setters, "Lighting", {
-	TimeOfDay = function(self, v)
-		local h, m, sec = string.match(tostring(v), "^%s*(%-?%d+):?(%d*):?(%d*)")
-		if not h then
-			return
-		end
-		local hours = tonumber(h) + (tonumber(m) or 0) / 60 + (tonumber(sec) or 0) / 3600
-		self.ClockTime = hours % 24
-	end,
-})
-add(methods, "Lighting", {
-	GetSunDirection = function(self)
-		local hours = (self.ClockTime or 14) - 6
-		local a = hours / 12 * math.pi
-		return Vector3.new(math.cos(a), math.sin(a), 0.2).Unit
-	end,
-	GetMoonDirection = function(self)
-		return -self:GetSunDirection()
-	end,
-	GetMoonPhase = function()
-		return 0.75
-	end,
-})
-plain_signals("Lighting", { "LightingChanged" })
-add(props, "Camera", {
-	Focus = CFrame.new(),
-	NearPlaneZ = -0.1,
-	HeadLocked = true,
-	HeadScale = 1,
-	VRTiltAndRollEnabled = false,
-})
-local function fov_scale(camera, diagonal)
-	local size = camera.ViewportSize
-	local aspect = size.X / math.max(size.Y, 1)
-	return if diagonal then math.sqrt(1 + aspect * aspect) else math.max(1, aspect)
-end
-local function wider_fov(camera, diagonal)
-	local half = math.tan(math.rad(camera.FieldOfView) / 2) * fov_scale(camera, diagonal)
-	return math.deg(math.atan(half)) * 2
-end
-local function set_wider_fov(camera, v, diagonal)
-	local half = math.tan(math.rad(math.clamp(tonumber(v) or 70, 1, 179)) / 2) / fov_scale(camera, diagonal)
-	camera.FieldOfView = math.deg(math.atan(half)) * 2
-end
-add(getters, "Camera", {
-	DiagonalFieldOfView = function(self)
-		return wider_fov(self, true)
-	end,
-	MaxAxisFieldOfView = function(self)
-		return wider_fov(self, false)
-	end,
-})
-add(setters, "Camera", {
-	DiagonalFieldOfView = function(self, v)
-		set_wider_fov(self, v, true)
-	end,
-	MaxAxisFieldOfView = function(self, v)
-		set_wider_fov(self, v, false)
-	end,
-})
-add(methods, "Camera", {
-	ViewportPointToRay = function(self, x, y, depth)
-		return screen_ray(self, x, y, depth)
-	end,
-	ScreenPointToRay = function(self, x, y, depth)
-		return screen_ray(self, x, y, depth)
-	end,
-	GetRenderCFrame = function(self)
-		return self.CFrame
-	end,
-	Interpolate = function(self, cf, focus, duration)
-		local s = CURRENT
-		local tween = service("TweenService"):Create(self, TweenInfo.new(duration or 1), { CFrame = cf, Focus = focus })
-		tween.Completed:Connect(function(status)
-			if status == Enum.PlaybackState.Completed and s.signals.InterpolationFinished then
-				s.signals.InterpolationFinished:Fire()
+	local function rms_of(self)
+		return math.clamp(level_into(self) * 0.25, 0, 1)
+	end
+	add(getters, "AudioAnalyzer", {
+		RmsLevel = function(self)
+			return rms_of(self)
+		end,
+		PeakLevel = function(self)
+			return math.clamp(rms_of(self) * math.sqrt(2), 0, 1)
+		end,
+	})
+	add(methods, "AudioAnalyzer", {
+		GetSpectrum = function(self)
+			if not self.SpectrumEnabled then
+				return {}
 			end
-		end)
-		tween:Play()
-	end,
-	GetLargestCutoffDistance = function()
-		return 0
-	end,
-})
-plain_signals("Camera", { "InterpolationFinished" })
+			local size = string.match(tostring(self.WindowSize), "([%w_]+)$")
+			size = ({ Small = 256, Medium = 512, Large = 1024 })[size] or tonumber(string.match(size or "", "%d+")) or 512
+			local n = size // 2
+			local rms = rms_of(self)
+			local out = table.create(n, 0)
+			if rms > 0 then
+				for i = 1, n do
+					out[i] = rms / math.sqrt(i)
+				end
+			end
+			return out
+		end,
+	})
 
--- Joints: the turn a motor's animation adds.
-add(props, "Motor6D", { Transform = CFrame.new(), CurrentAngle = 0 })
-add(setters, "Motor6D", {
-	-- The animated offset between C0 and C1: playlibre's joints use it too.
-	Transform = function(self, v, s)
-		s.values.Transform = v
-		local p = v.Position
-		local rx, ry, rz = v:ToOrientation()
-		L.set_joint_transform(self, p.X, p.Y, p.Z, math.deg(rx), math.deg(ry), math.deg(rz))
-	end,
-})
-add(props, "JointInstance", { Active = true })
+	add(methods, "AudioDeviceInput", {
+		GetUserIdAccessList = function()
+			return table.clone(CURRENT.values.__access or {})
+		end,
+		SetUserIdAccessList = function(_, list)
+			local copy = {}
+			for _, id in ipairs(list or {}) do
+				table.insert(copy, tonumber(id))
+			end
+			CURRENT.values.__access = copy
+		end,
+	})
+	add(getters, "AudioDeviceInput", {
+		IsReady = function()
+			return true
+		end,
+	})
+
+	add(methods, "AudioRecorder", {
+		CanRecordAsync = function()
+			return false
+		end,
+		RecordAsync = function()
+			error("recording isn't available here", 2)
+		end,
+		Stop = function() end,
+		Clear = function() end,
+		GetTemporaryContent = function()
+			return Content and Content.none or nil
+		end,
+		GetUnrecordableInstancesAsync = function(self)
+			return upstream(self)
+		end,
+	})
+	add(getters, "AudioRecorder", {
+		IsRecording = function()
+			return false
+		end,
+	})
+	end
+
+	add(props, "Lighting", {
+		OutdoorAmbient = Color3.fromRGB(128, 128, 128),
+		GlobalShadows = true,
+		ShadowSoftness = 0.2,
+		EnvironmentDiffuseScale = 0,
+		EnvironmentSpecularScale = 0,
+		ExposureCompensation = 0,
+		GeographicLatitude = 0,
+		ColorShift_Top = Color3.new(0, 0, 0),
+		ColorShift_Bottom = Color3.new(0, 0, 0),
+		Technology = "Technology.ShadowMap",
+		LightingStyle = NIL,
+		PrioritizeLightingQuality = true,
+	})
+	-- The time of day as "hh:mm:ss" text: another way to read and set ClockTime.
+	add(getters, "Lighting", {
+		TimeOfDay = function(self)
+			local seconds = math.floor((self.ClockTime or 14) % 24 * 3600 + 0.5) % 86400
+			return string.format("%02d:%02d:%02d", seconds // 3600, seconds // 60 % 60, seconds % 60)
+		end,
+	})
+	add(setters, "Lighting", {
+		TimeOfDay = function(self, v)
+			local h, m, sec = string.match(tostring(v), "^%s*(%-?%d+):?(%d*):?(%d*)")
+			if not h then
+				return
+			end
+			local hours = tonumber(h) + (tonumber(m) or 0) / 60 + (tonumber(sec) or 0) / 3600
+			self.ClockTime = hours % 24
+		end,
+	})
+	add(methods, "Lighting", {
+		GetSunDirection = function(self)
+			local hours = (self.ClockTime or 14) - 6
+			local a = hours / 12 * math.pi
+			return Vector3.new(math.cos(a), math.sin(a), 0.2).Unit
+		end,
+		GetMoonDirection = function(self)
+			return -self:GetSunDirection()
+		end,
+		GetMoonPhase = function()
+			return 0.75
+		end,
+	})
+	plain_signals("Lighting", { "LightingChanged" })
+	add(props, "Camera", {
+		Focus = CFrame.new(),
+		NearPlaneZ = -0.1,
+		HeadLocked = true,
+		HeadScale = 1,
+		VRTiltAndRollEnabled = false,
+	})
+	local function fov_scale(camera, diagonal)
+		local size = camera.ViewportSize
+		local aspect = size.X / math.max(size.Y, 1)
+		return if diagonal then math.sqrt(1 + aspect * aspect) else math.max(1, aspect)
+	end
+	local function wider_fov(camera, diagonal)
+		local half = math.tan(math.rad(camera.FieldOfView) / 2) * fov_scale(camera, diagonal)
+		return math.deg(math.atan(half)) * 2
+	end
+	local function set_wider_fov(camera, v, diagonal)
+		local half = math.tan(math.rad(math.clamp(tonumber(v) or 70, 1, 179)) / 2) / fov_scale(camera, diagonal)
+		camera.FieldOfView = math.deg(math.atan(half)) * 2
+	end
+	add(getters, "Camera", {
+		DiagonalFieldOfView = function(self)
+			return wider_fov(self, true)
+		end,
+		MaxAxisFieldOfView = function(self)
+			return wider_fov(self, false)
+		end,
+	})
+	add(setters, "Camera", {
+		DiagonalFieldOfView = function(self, v)
+			set_wider_fov(self, v, true)
+		end,
+		MaxAxisFieldOfView = function(self, v)
+			set_wider_fov(self, v, false)
+		end,
+	})
+	add(methods, "Camera", {
+		ViewportPointToRay = function(self, x, y, depth)
+			return screen_ray(self, x, y, depth)
+		end,
+		ScreenPointToRay = function(self, x, y, depth)
+			return screen_ray(self, x, y, depth)
+		end,
+		GetRenderCFrame = function(self)
+			return self.CFrame
+		end,
+		Interpolate = function(self, cf, focus, duration)
+			local s = CURRENT
+			local tween = service("TweenService"):Create(self, TweenInfo.new(duration or 1), { CFrame = cf, Focus = focus })
+			tween.Completed:Connect(function(status)
+				if status == Enum.PlaybackState.Completed and s.signals.InterpolationFinished then
+					s.signals.InterpolationFinished:Fire()
+				end
+			end)
+			tween:Play()
+		end,
+		GetLargestCutoffDistance = function()
+			return 0
+		end,
+	})
+	plain_signals("Camera", { "InterpolationFinished" })
+
+	-- Joints: the turn a motor's animation adds.
+	add(props, "Motor6D", { Transform = CFrame.new(), CurrentAngle = 0 })
+	add(setters, "Motor6D", {
+		-- The animated offset between C0 and C1: playlibre's joints use it too.
+		Transform = function(self, v, s)
+			s.values.Transform = v
+			local p = v.Position
+			local rx, ry, rz = v:ToOrientation()
+			L.set_joint_transform(self, p.X, p.Y, p.Z, math.deg(rx), math.deg(ry), math.deg(rz))
+		end,
+	})
+	add(props, "JointInstance", { Active = true })
+end
 
 -- Kept-for-scripts classes ---------------------------------------------------
 
@@ -6662,598 +6666,604 @@ SERVICE_EXTRAS.PhysicsService = {
 	},
 }
 
--- Joints from surfaces ------------------------------------------------------
--- MakeJoints joins parts whose faces touch where the surfaces join: Weld
--- and Glue join anything, Studs join Inlet and Universal, and Universal
--- joins Universal.
+do
+	-- Joints from surfaces ------------------------------------------------------
+	-- MakeJoints joins parts whose faces touch where the surfaces join: Weld
+	-- and Glue join anything, Studs join Inlet and Universal, and Universal
+	-- joins Universal.
 
-local FACES = {
-	{ "Top", Vector3.new(0, 1, 0) },
-	{ "Bottom", Vector3.new(0, -1, 0) },
-	{ "Right", Vector3.new(1, 0, 0) },
-	{ "Left", Vector3.new(-1, 0, 0) },
-	{ "Back", Vector3.new(0, 0, 1) },
-	{ "Front", Vector3.new(0, 0, -1) },
-}
+	local FACES = {
+		{ "Top", Vector3.new(0, 1, 0) },
+		{ "Bottom", Vector3.new(0, -1, 0) },
+		{ "Right", Vector3.new(1, 0, 0) },
+		{ "Left", Vector3.new(-1, 0, 0) },
+		{ "Back", Vector3.new(0, 0, 1) },
+		{ "Front", Vector3.new(0, 0, -1) },
+	}
 
-local function surface_of(part, face)
-	local ok, v = pcall(function()
-		return part[face .. "Surface"]
-	end)
-	if not ok or v == nil then
-		return "Smooth"
-	end
-	if typeof(v) == "EnumItem" then
-		return v.Name
-	end
-	return string.match(tostring(v), "([^%.]+)$")
-end
-
-local function surfaces_join(a, b)
-	if a == "Weld" or b == "Weld" or a == "Glue" or b == "Glue" then
-		return true
-	end
-	if a == "Studs" then
-		return b == "Inlet" or b == "Universal"
-	end
-	if b == "Studs" then
-		return a == "Inlet" or a == "Universal"
-	end
-	return a == "Universal" and b == "Universal"
-end
-
-local function face_of(part, i)
-	local n = FACES[i][2]
-	local cf = part.CFrame
-	local half = part.Size / 2
-	local center = cf:PointToWorldSpace(Vector3.new(n.X * half.X, n.Y * half.Y, n.Z * half.Z))
-	local axes = {}
-	for _, ax in ipairs({ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }) do
-		if math.abs(ax:Dot(n)) < 0.5 then
-			table.insert(axes, cf:VectorToWorldSpace(ax) * ax:Dot(half))
+	local function surface_of(part, face)
+		local ok, v = pcall(function()
+			return part[face .. "Surface"]
+		end)
+		if not ok or v == nil then
+			return "Smooth"
 		end
-	end
-	return center, cf:VectorToWorldSpace(n), axes
-end
-
-local function faces_touch(a, i, b, j)
-	local ca, na, aa = face_of(a, i)
-	local cb, nb, ab = face_of(b, j)
-	if na:Dot(nb) > -0.99 then
-		return false
-	end
-	local gap = cb - ca
-	if math.abs(gap:Dot(na)) > 0.05 then
-		return false
-	end
-	for _, axis in ipairs({ aa[1], aa[2], ab[1], ab[2] }) do
-		if axis.Magnitude > 1e-6 then
-			local u = axis.Unit
-			local ra = math.abs(aa[1]:Dot(u)) + math.abs(aa[2]:Dot(u))
-			local rb = math.abs(ab[1]:Dot(u)) + math.abs(ab[2]:Dot(u))
-			if math.abs(gap:Dot(u)) >= ra + rb - 0.01 then
-				return false
-			end
+		if typeof(v) == "EnumItem" then
+			return v.Name
 		end
+		return string.match(tostring(v), "([^%.]+)$")
 	end
-	return true
-end
 
-local JOINT_NAMES = { Weld = "Weld", Glue = "Glue", Studs = "Snap", Inlet = "Snap", Universal = "Snap" }
-
--- The kind of joint `a` and `b` should have, or nil.
-local function surface_joint(a, b)
-	for i = 1, 6 do
-		local sa = surface_of(a, FACES[i][1])
-		if sa ~= "Smooth" and sa ~= "SmoothNoOutlines" then
-			for j = 1, 6 do
-				local sb = surface_of(b, FACES[j][1])
-				if surfaces_join(sa, sb) and faces_touch(a, i, b, j) then
-					return JOINT_NAMES[sa] or JOINT_NAMES[sb] or "Weld"
-				end
-			end
-		else
-			for j = 1, 6 do
-				local sb = surface_of(b, FACES[j][1])
-				if (sb == "Weld" or sb == "Glue") and faces_touch(a, i, b, j) then
-					return JOINT_NAMES[sb]
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function joined(a, b)
-	for _, j in ipairs(joints_of(a)) do
-		local p, q = ends_of(j)
-		if (p == a and q == b) or (p == b and q == a) then
+	local function surfaces_join(a, b)
+		if a == "Weld" or b == "Weld" or a == "Glue" or b == "Glue" then
 			return true
 		end
+		if a == "Studs" then
+			return b == "Inlet" or b == "Universal"
+		end
+		if b == "Studs" then
+			return a == "Inlet" or a == "Universal"
+		end
+		return a == "Universal" and b == "Universal"
 	end
-	return false
-end
 
-local function make_joints(parts)
-	local made = {}
-	for _, a in ipairs(parts) do
-		if a:IsA("BasePart") and not a:IsA("Terrain") then
-			local near = workspace:GetPartBoundsInBox(a.CFrame, a.Size + Vector3.one * 0.2)
-			for _, b in ipairs(near) do
-				if b ~= a and not b:IsA("Terrain") and not joined(a, b) then
-					local kind = surface_joint(a, b)
-					if kind then
-						local w = Instance.new("Weld")
-						w.Name = kind
-						w.Part0 = a
-						w.Part1 = b
-						w.C0 = a.CFrame:Inverse() * b.CFrame
-						w.C1 = CFrame.new()
-						w.Parent = a
-						table.insert(made, w)
+	local function face_of(part, i)
+		local n = FACES[i][2]
+		local cf = part.CFrame
+		local half = part.Size / 2
+		local center = cf:PointToWorldSpace(Vector3.new(n.X * half.X, n.Y * half.Y, n.Z * half.Z))
+		local axes = {}
+		for _, ax in ipairs({ Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }) do
+			if math.abs(ax:Dot(n)) < 0.5 then
+				table.insert(axes, cf:VectorToWorldSpace(ax) * ax:Dot(half))
+			end
+		end
+		return center, cf:VectorToWorldSpace(n), axes
+	end
+
+	local function faces_touch(a, i, b, j)
+		local ca, na, aa = face_of(a, i)
+		local cb, nb, ab = face_of(b, j)
+		if na:Dot(nb) > -0.99 then
+			return false
+		end
+		local gap = cb - ca
+		if math.abs(gap:Dot(na)) > 0.05 then
+			return false
+		end
+		for _, axis in ipairs({ aa[1], aa[2], ab[1], ab[2] }) do
+			if axis.Magnitude > 1e-6 then
+				local u = axis.Unit
+				local ra = math.abs(aa[1]:Dot(u)) + math.abs(aa[2]:Dot(u))
+				local rb = math.abs(ab[1]:Dot(u)) + math.abs(ab[2]:Dot(u))
+				if math.abs(gap:Dot(u)) >= ra + rb - 0.01 then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
+	local JOINT_NAMES = { Weld = "Weld", Glue = "Glue", Studs = "Snap", Inlet = "Snap", Universal = "Snap" }
+
+	-- The kind of joint `a` and `b` should have, or nil.
+	local function surface_joint(a, b)
+		for i = 1, 6 do
+			local sa = surface_of(a, FACES[i][1])
+			if sa ~= "Smooth" and sa ~= "SmoothNoOutlines" then
+				for j = 1, 6 do
+					local sb = surface_of(b, FACES[j][1])
+					if surfaces_join(sa, sb) and faces_touch(a, i, b, j) then
+						return JOINT_NAMES[sa] or JOINT_NAMES[sb] or "Weld"
+					end
+				end
+			else
+				for j = 1, 6 do
+					local sb = surface_of(b, FACES[j][1])
+					if (sb == "Weld" or sb == "Glue") and faces_touch(a, i, b, j) then
+						return JOINT_NAMES[sb]
 					end
 				end
 			end
 		end
+		return nil
 	end
-	return made
-end
 
-add(methods, "BasePart", {
-	MakeJoints = function(self)
-		make_joints({ self })
-	end,
-	GetVelocityAtPosition = function(self, at)
-		local root = root_of(self)
-		local w = root.AssemblyAngularVelocity
-		return velocity(root) + w:Cross(at - root.Position)
-	end,
-})
-add(methods, "Model", {
-	MakeJoints = function(self)
-		local parts = {}
-		for _, d in ipairs(self:GetDescendants()) do
-			if d:IsA("BasePart") then
-				table.insert(parts, d)
+	local function joined(a, b)
+		for _, j in ipairs(joints_of(a)) do
+			local p, q = ends_of(j)
+			if (p == a and q == b) or (p == b and q == a) then
+				return true
 			end
 		end
-		make_joints(parts)
-	end,
-	ResetOrientationToIdentity = function(self)
-		self:PivotTo(CFrame.new(self:GetPivot().Position))
-	end,
-})
-local function extents(cf, size)
-	local x, y, z = cf.XVector, cf.YVector, cf.ZVector
-	local h = size / 2
-	return Vector3.new(
-		math.abs(x.X) * h.X + math.abs(y.X) * h.Y + math.abs(z.X) * h.Z,
-		math.abs(x.Y) * h.X + math.abs(y.Y) * h.Y + math.abs(z.Y) * h.Z,
-		math.abs(x.Z) * h.X + math.abs(y.Z) * h.Y + math.abs(z.Z) * h.Z
-	) * 2
-end
-add(getters, "BasePart", {
-	AssemblyCenterOfMass = function(self)
-		local sum, total = Vector3.zero, 0
-		for _, p in ipairs(assembly(self, true)) do
-			local m = p:GetMass()
-			sum += p.Position * m
-			total += m
-		end
-		if total <= 0 then
-			return self.Position
-		end
-		return sum / total
-	end,
-	ExtentsSize = function(self)
-		return extents(self.CFrame, self.Size)
-	end,
-})
-
--- Localization tables ---------------------------------------------------------
-
-local function entry_matches(e, key, source, context)
-	if key ~= nil and key ~= "" then
-		return e.Key == key
+		return false
 	end
-	return e.Source == source and (e.Context or "") == (context or "")
-end
 
-local function find_entry(list, key, source, context)
-	for i, e in ipairs(list) do
-		if entry_matches(e, key, source, context) then
-			return e, i
-		end
-	end
-	return nil
-end
-
-local function copy_entry(e)
-	local values = {}
-	for k, v in pairs(type(e.Values) == "table" and e.Values or {}) do
-		values[tostring(k)] = tostring(v)
-	end
-	return {
-		Key = e.Key and tostring(e.Key) or "",
-		Source = e.Source and tostring(e.Source) or "",
-		Context = e.Context and tostring(e.Context) or "",
-		Example = e.Example and tostring(e.Example) or "",
-		Values = values,
-	}
-end
-
-local function entry_list(s)
-	s.values.__entries = s.values.__entries or {}
-	return s.values.__entries
-end
-
-local function value_for(e, locale)
-	locale = string.lower(locale)
-	local lang = string.match(locale, "^(%a+)")
-	local near
-	for k, v in pairs(e.Values) do
-		local l = string.lower(k)
-		if l == locale then
-			return v
-		end
-		if not near and string.match(l, "^(%a+)") == lang then
-			near = v
-		end
-	end
-	return near
-end
-
-local function new_translator(locale, tables)
-	locale = tostring(locale or "en-us")
-	local function entries()
-		local out = {}
-		for _, t in ipairs(tables()) do
-			for _, e in ipairs(t:GetEntries()) do
-				table.insert(out, e)
-			end
-		end
-		return out
-	end
-	local tr = { LocaleId = locale }
-	function tr.Translate(_, context, text)
-		text = tostring(text)
-		local path = typeof(context) == "Instance" and context:GetFullName() or ""
-		local any
-		for _, e in ipairs(entries()) do
-			if e.Source == text then
-				local v = value_for(e, locale)
-				if v then
-					if e.Context ~= "" and string.find(path, e.Context, 1, true) then
-						return v
-					end
-					if e.Context == "" or not any then
-						any = v
+	local function make_joints(parts)
+		local made = {}
+		for _, a in ipairs(parts) do
+			if a:IsA("BasePart") and not a:IsA("Terrain") then
+				local near = workspace:GetPartBoundsInBox(a.CFrame, a.Size + Vector3.one * 0.2)
+				for _, b in ipairs(near) do
+					if b ~= a and not b:IsA("Terrain") and not joined(a, b) then
+						local kind = surface_joint(a, b)
+						if kind then
+							local w = Instance.new("Weld")
+							w.Name = kind
+							w.Part0 = a
+							w.Part1 = b
+							w.C0 = a.CFrame:Inverse() * b.CFrame
+							w.C1 = CFrame.new()
+							w.Parent = a
+							table.insert(made, w)
+						end
 					end
 				end
 			end
 		end
-		return any or text
+		return made
 	end
-	local function format(text, args)
-		args = args or {}
-		return (string.gsub(text, "{([^{}]+)}", function(name)
-			name = string.match(name, "^([^:]+)")
-			local v = args[tonumber(name) or name]
-			if v == nil then
-				return nil
+
+	add(methods, "BasePart", {
+		MakeJoints = function(self)
+			make_joints({ self })
+		end,
+		GetVelocityAtPosition = function(self, at)
+			local root = root_of(self)
+			local w = root.AssemblyAngularVelocity
+			return velocity(root) + w:Cross(at - root.Position)
+		end,
+	})
+	add(methods, "Model", {
+		MakeJoints = function(self)
+			local parts = {}
+			for _, d in ipairs(self:GetDescendants()) do
+				if d:IsA("BasePart") then
+					table.insert(parts, d)
+				end
 			end
-			return tostring(v)
-		end))
+			make_joints(parts)
+		end,
+		ResetOrientationToIdentity = function(self)
+			self:PivotTo(CFrame.new(self:GetPivot().Position))
+		end,
+	})
+	local function extents(cf, size)
+		local x, y, z = cf.XVector, cf.YVector, cf.ZVector
+		local h = size / 2
+		return Vector3.new(
+			math.abs(x.X) * h.X + math.abs(y.X) * h.Y + math.abs(z.X) * h.Z,
+			math.abs(x.Y) * h.X + math.abs(y.Y) * h.Y + math.abs(z.Y) * h.Z,
+			math.abs(x.Z) * h.X + math.abs(y.Z) * h.Y + math.abs(z.Z) * h.Z
+		) * 2
 	end
-	function tr.FormatByKey(_, key, args)
-		for _, e in ipairs(entries()) do
-			if e.Key == key then
-				return format(value_for(e, locale) or e.Source, args)
+	add(getters, "BasePart", {
+		AssemblyCenterOfMass = function(self)
+			local sum, total = Vector3.zero, 0
+			for _, p in ipairs(assembly(self, true)) do
+				local m = p:GetMass()
+				sum += p.Position * m
+				total += m
 			end
-		end
-		error("no localization entry with the key " .. tostring(key), 2)
-	end
-	function tr.RobloxOnlyTranslate(self, context, text)
-		return self:Translate(context, text)
-	end
-	return tr
+			if total <= 0 then
+				return self.Position
+			end
+			return sum / total
+		end,
+		ExtentsSize = function(self)
+			return extents(self.CFrame, self.Size)
+		end,
+	})
 end
 
-local function all_tables()
-	local out = {}
-	for _, d in ipairs(game:GetDescendants()) do
-		if d.ClassName == "LocalizationTable" then
-			table.insert(out, d)
-		end
-	end
-	return out
-end
+do
+	-- Localization tables ---------------------------------------------------------
 
-add(methods, "LocalizationTable", {
-	GetEntries = function()
-		local out = {}
-		for _, e in ipairs(entry_list(CURRENT)) do
-			table.insert(out, copy_entry(e))
+	local function entry_matches(e, key, source, context)
+		if key ~= nil and key ~= "" then
+			return e.Key == key
 		end
-		return out
-	end,
-	SetEntries = function(_, entries)
-		if type(entries) ~= "table" then
-			error("SetEntries expects a list of entries", 2)
+		return e.Source == source and (e.Context or "") == (context or "")
+	end
+
+	local function find_entry(list, key, source, context)
+		for i, e in ipairs(list) do
+			if entry_matches(e, key, source, context) then
+				return e, i
+			end
 		end
-		local list = {}
-		for _, e in ipairs(entries) do
-			table.insert(list, copy_entry(e))
+		return nil
+	end
+
+	local function copy_entry(e)
+		local values = {}
+		for k, v in pairs(type(e.Values) == "table" and e.Values or {}) do
+			values[tostring(k)] = tostring(v)
 		end
-		CURRENT.values.__entries = list
-	end,
-	GetContents = function()
-		return service("HttpService"):JSONEncode(entry_list(CURRENT))
-	end,
-	SetContents = function(_, json)
-		local list = {}
-		for _, e in ipairs(service("HttpService"):JSONDecode(json)) do
-			table.insert(list, copy_entry(e))
+		return {
+			Key = e.Key and tostring(e.Key) or "",
+			Source = e.Source and tostring(e.Source) or "",
+			Context = e.Context and tostring(e.Context) or "",
+			Example = e.Example and tostring(e.Example) or "",
+			Values = values,
+		}
+	end
+
+	local function entry_list(s)
+		s.values.__entries = s.values.__entries or {}
+		return s.values.__entries
+	end
+
+	local function value_for(e, locale)
+		locale = string.lower(locale)
+		local lang = string.match(locale, "^(%a+)")
+		local near
+		for k, v in pairs(e.Values) do
+			local l = string.lower(k)
+			if l == locale then
+				return v
+			end
+			if not near and string.match(l, "^(%a+)") == lang then
+				near = v
+			end
 		end
-		CURRENT.values.__entries = list
-	end,
-	GetEntry = function(_, key)
-		local e = find_entry(entry_list(CURRENT), key)
-		return e and copy_entry(e)
-	end,
-	SetEntryValue = function(_, key, source, context, locale, text)
-		local list = entry_list(CURRENT)
-		local e = find_entry(list, key, source, context)
-		if not e then
-			e = copy_entry({ Key = key, Source = source, Context = context })
-			table.insert(list, e)
-		end
-		e.Values[tostring(locale)] = tostring(text)
-	end,
-	RemoveEntry = function(_, key, source, context)
-		local list = entry_list(CURRENT)
-		local _, i = find_entry(list, key, source, context)
-		if i then
-			table.remove(list, i)
-		end
-	end,
-	RemoveEntryValue = function(_, key, source, context, locale)
-		local e = find_entry(entry_list(CURRENT), key, source, context)
-		if e then
-			e.Values[tostring(locale)] = nil
-		end
-	end,
-	SetEntryKey = function(_, key, source, context, new)
-		local e = find_entry(entry_list(CURRENT), key, source, context)
-		if e then
-			e.Key = tostring(new)
-		end
-	end,
-	SetEntrySource = function(_, key, source, context, new)
-		local e = find_entry(entry_list(CURRENT), key, source, context)
-		if e then
-			e.Source = tostring(new)
-		end
-	end,
-	SetEntryContext = function(_, key, source, context, new)
-		local e = find_entry(entry_list(CURRENT), key, source, context)
-		if e then
-			e.Context = tostring(new)
-		end
-	end,
-	SetEntryExample = function(_, key, source, context, example)
-		local e = find_entry(entry_list(CURRENT), key, source, context)
-		if e then
-			e.Example = tostring(example)
-		end
-	end,
-	GetTranslator = function(self, locale)
-		return new_translator(locale, function()
-			return { self }
-		end)
-	end,
-})
-add(props, "LocalizationTable", { SourceLocaleId = "en-us" })
-SERVICES.LocalizationService.methods = {
-	GetTranslatorForPlayerAsync = function(_, player)
-		return new_translator(player and player.LocaleId or "en-us", all_tables)
-	end,
-	GetTranslatorForPlayer = function(_, player)
-		return new_translator(player and player.LocaleId or "en-us", all_tables)
-	end,
-	GetTranslatorForLocaleAsync = function(_, locale)
-		return new_translator(locale, all_tables)
-	end,
-	GetCountryRegionForPlayerAsync = function()
-		return "US"
-	end,
-	GetTableEntries = function(_, within)
-		local out = {}
-		for _, t in ipairs(all_tables()) do
-			if typeof(within) ~= "Instance" or t == within or t:IsDescendantOf(within) then
+		return near
+	end
+
+	local function new_translator(locale, tables)
+		locale = tostring(locale or "en-us")
+		local function entries()
+			local out = {}
+			for _, t in ipairs(tables()) do
 				for _, e in ipairs(t:GetEntries()) do
 					table.insert(out, e)
 				end
 			end
+			return out
+		end
+		local tr = { LocaleId = locale }
+		function tr.Translate(_, context, text)
+			text = tostring(text)
+			local path = typeof(context) == "Instance" and context:GetFullName() or ""
+			local any
+			for _, e in ipairs(entries()) do
+				if e.Source == text then
+					local v = value_for(e, locale)
+					if v then
+						if e.Context ~= "" and string.find(path, e.Context, 1, true) then
+							return v
+						end
+						if e.Context == "" or not any then
+							any = v
+						end
+					end
+				end
+			end
+			return any or text
+		end
+		local function format(text, args)
+			args = args or {}
+			return (string.gsub(text, "{([^{}]+)}", function(name)
+				name = string.match(name, "^([^:]+)")
+				local v = args[tonumber(name) or name]
+				if v == nil then
+					return nil
+				end
+				return tostring(v)
+			end))
+		end
+		function tr.FormatByKey(_, key, args)
+			for _, e in ipairs(entries()) do
+				if e.Key == key then
+					return format(value_for(e, locale) or e.Source, args)
+				end
+			end
+			error("no localization entry with the key " .. tostring(key), 2)
+		end
+		function tr.RobloxOnlyTranslate(self, context, text)
+			return self:Translate(context, text)
+		end
+		return tr
+	end
+
+	local function all_tables()
+		local out = {}
+		for _, d in ipairs(game:GetDescendants()) do
+			if d.ClassName == "LocalizationTable" then
+				table.insert(out, d)
+			end
 		end
 		return out
-	end,
-	GetCorescriptLocalizations = function()
-		return {}
-	end,
-}
+	end
 
--- Worlds of their own ---------------------------------------------------------
--- A WorldModel's parts aren't in the workspace's physics: queries on it go
--- over its parts' boxes here.
-
-local function obb_overlap(ca, sa, cb, sb)
-	local A = { ca.XVector, ca.YVector, ca.ZVector }
-	local B = { cb.XVector, cb.YVector, cb.ZVector }
-	local ea = { sa.X / 2, sa.Y / 2, sa.Z / 2 }
-	local eb = { sb.X / 2, sb.Y / 2, sb.Z / 2 }
-	local t = cb.Position - ca.Position
-	local axes = { A[1], A[2], A[3], B[1], B[2], B[3] }
-	for i = 1, 3 do
-		for j = 1, 3 do
-			local c = A[i]:Cross(B[j])
-			if c.Magnitude > 1e-6 then
-				table.insert(axes, c.Unit)
+	add(methods, "LocalizationTable", {
+		GetEntries = function()
+			local out = {}
+			for _, e in ipairs(entry_list(CURRENT)) do
+				table.insert(out, copy_entry(e))
 			end
-		end
-	end
-	for _, l in ipairs(axes) do
-		local ra = ea[1] * math.abs(A[1]:Dot(l)) + ea[2] * math.abs(A[2]:Dot(l)) + ea[3] * math.abs(A[3]:Dot(l))
-		local rb = eb[1] * math.abs(B[1]:Dot(l)) + eb[2] * math.abs(B[2]:Dot(l)) + eb[3] * math.abs(B[3]:Dot(l))
-		if math.abs(t:Dot(l)) > ra + rb then
-			return false
-		end
-	end
-	return true
-end
-
--- Where a ray from `origin` along `dir` enters `part`'s box, as a share of
--- `dir`, and the face's normal.
-local function ray_box(origin, dir, part)
-	local cf = part.CFrame
-	local o = cf:PointToObjectSpace(origin)
-	local d = cf:VectorToObjectSpace(dir)
-	local h = part.Size / 2
-	local near, far, normal = -math.huge, math.huge, nil
-	local units = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
-	for _, ax in ipairs({ "X", "Y", "Z" }) do
-		local oo, dd, hh = o[ax], d[ax], h[ax]
-		if math.abs(dd) < 1e-12 then
-			if oo < -hh or oo > hh then
-				return nil
+			return out
+		end,
+		SetEntries = function(_, entries)
+			if type(entries) ~= "table" then
+				error("SetEntries expects a list of entries", 2)
 			end
-		else
-			local t1, t2 = (-hh - oo) / dd, (hh - oo) / dd
-			if t1 > t2 then
-				t1, t2 = t2, t1
+			local list = {}
+			for _, e in ipairs(entries) do
+				table.insert(list, copy_entry(e))
 			end
-			if t1 > near then
-				near = t1
-				normal = units[ax] * (dd > 0 and -1 or 1)
+			CURRENT.values.__entries = list
+		end,
+		GetContents = function()
+			return service("HttpService"):JSONEncode(entry_list(CURRENT))
+		end,
+		SetContents = function(_, json)
+			local list = {}
+			for _, e in ipairs(service("HttpService"):JSONDecode(json)) do
+				table.insert(list, copy_entry(e))
 			end
-			far = math.min(far, t2)
-			if near > far then
-				return nil
+			CURRENT.values.__entries = list
+		end,
+		GetEntry = function(_, key)
+			local e = find_entry(entry_list(CURRENT), key)
+			return e and copy_entry(e)
+		end,
+		SetEntryValue = function(_, key, source, context, locale, text)
+			local list = entry_list(CURRENT)
+			local e = find_entry(list, key, source, context)
+			if not e then
+				e = copy_entry({ Key = key, Source = source, Context = context })
+				table.insert(list, e)
 			end
-		end
-	end
-	if near < 0 or near > 1 or not normal then
-		return nil
-	end
-	return near, cf:VectorToWorldSpace(normal)
-end
-
-local function listed(part, list)
-	for _, f in ipairs(list) do
-		if part == f or part:IsDescendantOf(f) then
-			return true
-		end
-	end
-	return false
-end
-
-local function world_parts(model, params)
-	local list = params and params.FilterDescendantsInstances or {}
-	local include = params and params.FilterType == Enum.RaycastFilterType.Include
-	local out = {}
-	for _, d in ipairs(model:GetDescendants()) do
-		if d:IsA("BasePart") and d.CanQuery ~= false and listed(d, list) == (include == true) then
-			table.insert(out, d)
-		end
-	end
-	return out
-end
-
-local function world_raycast(model, origin, dir, params)
-	local best, best_t, best_n
-	for _, p in ipairs(world_parts(model, params)) do
-		local t, n = ray_box(origin, dir, p)
-		if t and (not best_t or t < best_t) then
-			best, best_t, best_n = p, t, n
-		end
-	end
-	if not best then
-		return nil
-	end
-	return {
-		Instance = best,
-		Position = origin + dir * best_t,
-		Normal = best_n,
-		Distance = dir.Magnitude * best_t,
-		Material = best.Material,
+			e.Values[tostring(locale)] = tostring(text)
+		end,
+		RemoveEntry = function(_, key, source, context)
+			local list = entry_list(CURRENT)
+			local _, i = find_entry(list, key, source, context)
+			if i then
+				table.remove(list, i)
+			end
+		end,
+		RemoveEntryValue = function(_, key, source, context, locale)
+			local e = find_entry(entry_list(CURRENT), key, source, context)
+			if e then
+				e.Values[tostring(locale)] = nil
+			end
+		end,
+		SetEntryKey = function(_, key, source, context, new)
+			local e = find_entry(entry_list(CURRENT), key, source, context)
+			if e then
+				e.Key = tostring(new)
+			end
+		end,
+		SetEntrySource = function(_, key, source, context, new)
+			local e = find_entry(entry_list(CURRENT), key, source, context)
+			if e then
+				e.Source = tostring(new)
+			end
+		end,
+		SetEntryContext = function(_, key, source, context, new)
+			local e = find_entry(entry_list(CURRENT), key, source, context)
+			if e then
+				e.Context = tostring(new)
+			end
+		end,
+		SetEntryExample = function(_, key, source, context, example)
+			local e = find_entry(entry_list(CURRENT), key, source, context)
+			if e then
+				e.Example = tostring(example)
+			end
+		end,
+		GetTranslator = function(self, locale)
+			return new_translator(locale, function()
+				return { self }
+			end)
+		end,
+	})
+	add(props, "LocalizationTable", { SourceLocaleId = "en-us" })
+	SERVICES.LocalizationService.methods = {
+		GetTranslatorForPlayerAsync = function(_, player)
+			return new_translator(player and player.LocaleId or "en-us", all_tables)
+		end,
+		GetTranslatorForPlayer = function(_, player)
+			return new_translator(player and player.LocaleId or "en-us", all_tables)
+		end,
+		GetTranslatorForLocaleAsync = function(_, locale)
+			return new_translator(locale, all_tables)
+		end,
+		GetCountryRegionForPlayerAsync = function()
+			return "US"
+		end,
+		GetTableEntries = function(_, within)
+			local out = {}
+			for _, t in ipairs(all_tables()) do
+				if typeof(within) ~= "Instance" or t == within or t:IsDescendantOf(within) then
+					for _, e in ipairs(t:GetEntries()) do
+						table.insert(out, e)
+					end
+				end
+			end
+			return out
+		end,
+		GetCorescriptLocalizations = function()
+			return {}
+		end,
 	}
 end
 
-local function world_overlap(model, cf, size, params, skip)
-	local out = {}
-	for _, p in ipairs(world_parts(model, params)) do
-		if p ~= skip and obb_overlap(cf, size, p.CFrame, p.Size) then
-			table.insert(out, p)
-		end
-	end
-	return out
-end
+do
+	-- Worlds of their own ---------------------------------------------------------
+	-- A WorldModel's parts aren't in the workspace's physics: queries on it go
+	-- over its parts' boxes here.
 
-local function world_sweep(model, cf, size, dir, params)
-	local length = dir.Magnitude
-	if length < 1e-6 then
-		return nil
-	end
-	local unit = dir / length
-	local steps = math.clamp(math.ceil(length / math.max(math.min(size.X, size.Y, size.Z), 0.5)), 1, 64)
-	for i = 1, steps do
-		local at = cf + unit * (length * i / steps)
-		local hit = world_overlap(model, at, size, params)[1]
-		if hit then
-			return {
-				Instance = hit,
-				Position = at.Position,
-				Normal = -unit,
-				Distance = length * i / steps,
-				Material = hit.Material,
-			}
+	local function obb_overlap(ca, sa, cb, sb)
+		local A = { ca.XVector, ca.YVector, ca.ZVector }
+		local B = { cb.XVector, cb.YVector, cb.ZVector }
+		local ea = { sa.X / 2, sa.Y / 2, sa.Z / 2 }
+		local eb = { sb.X / 2, sb.Y / 2, sb.Z / 2 }
+		local t = cb.Position - ca.Position
+		local axes = { A[1], A[2], A[3], B[1], B[2], B[3] }
+		for i = 1, 3 do
+			for j = 1, 3 do
+				local c = A[i]:Cross(B[j])
+				if c.Magnitude > 1e-6 then
+					table.insert(axes, c.Unit)
+				end
+			end
 		end
+		for _, l in ipairs(axes) do
+			local ra = ea[1] * math.abs(A[1]:Dot(l)) + ea[2] * math.abs(A[2]:Dot(l)) + ea[3] * math.abs(A[3]:Dot(l))
+			local rb = eb[1] * math.abs(B[1]:Dot(l)) + eb[2] * math.abs(B[2]:Dot(l)) + eb[3] * math.abs(B[3]:Dot(l))
+			if math.abs(t:Dot(l)) > ra + rb then
+				return false
+			end
+		end
+		return true
 	end
-	return nil
-end
 
-add(methods, "WorldModel", {
-	Raycast = function(self, origin, dir, params)
-		return world_raycast(self, origin, dir, params)
-	end,
-	Blockcast = function(self, cf, size, dir, params)
-		return world_sweep(self, cf, size, dir, params)
-	end,
-	Spherecast = function(self, at, radius, dir, params)
-		return world_sweep(self, CFrame.new(at), Vector3.one * (radius * 2), dir, params)
-	end,
-	Shapecast = function(self, part, dir, params)
-		return world_sweep(self, part.CFrame, part.Size, dir, params)
-	end,
-	GetPartBoundsInBox = function(self, cf, size, params)
-		return world_overlap(self, cf, size, params)
-	end,
-	GetPartBoundsInRadius = function(self, at, radius, params)
+	-- Where a ray from `origin` along `dir` enters `part`'s box, as a share of
+	-- `dir`, and the face's normal.
+	local function ray_box(origin, dir, part)
+		local cf = part.CFrame
+		local o = cf:PointToObjectSpace(origin)
+		local d = cf:VectorToObjectSpace(dir)
+		local h = part.Size / 2
+		local near, far, normal = -math.huge, math.huge, nil
+		local units = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
+		for _, ax in ipairs({ "X", "Y", "Z" }) do
+			local oo, dd, hh = o[ax], d[ax], h[ax]
+			if math.abs(dd) < 1e-12 then
+				if oo < -hh or oo > hh then
+					return nil
+				end
+			else
+				local t1, t2 = (-hh - oo) / dd, (hh - oo) / dd
+				if t1 > t2 then
+					t1, t2 = t2, t1
+				end
+				if t1 > near then
+					near = t1
+					normal = units[ax] * (dd > 0 and -1 or 1)
+				end
+				far = math.min(far, t2)
+				if near > far then
+					return nil
+				end
+			end
+		end
+		if near < 0 or near > 1 or not normal then
+			return nil
+		end
+		return near, cf:VectorToWorldSpace(normal)
+	end
+
+	local function listed(part, list)
+		for _, f in ipairs(list) do
+			if part == f or part:IsDescendantOf(f) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function world_parts(model, params)
+		local list = params and params.FilterDescendantsInstances or {}
+		local include = params and params.FilterType == Enum.RaycastFilterType.Include
 		local out = {}
-		for _, p in ipairs(world_parts(self, params)) do
-			local o = p.CFrame:PointToObjectSpace(at)
-			local h = p.Size / 2
-			local near = Vector3.new(math.clamp(o.X, -h.X, h.X), math.clamp(o.Y, -h.Y, h.Y), math.clamp(o.Z, -h.Z, h.Z))
-			if (near - o).Magnitude <= radius then
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("BasePart") and d.CanQuery ~= false and listed(d, list) == (include == true) then
+				table.insert(out, d)
+			end
+		end
+		return out
+	end
+
+	local function world_raycast(model, origin, dir, params)
+		local best, best_t, best_n
+		for _, p in ipairs(world_parts(model, params)) do
+			local t, n = ray_box(origin, dir, p)
+			if t and (not best_t or t < best_t) then
+				best, best_t, best_n = p, t, n
+			end
+		end
+		if not best then
+			return nil
+		end
+		return {
+			Instance = best,
+			Position = origin + dir * best_t,
+			Normal = best_n,
+			Distance = dir.Magnitude * best_t,
+			Material = best.Material,
+		}
+	end
+
+	local function world_overlap(model, cf, size, params, skip)
+		local out = {}
+		for _, p in ipairs(world_parts(model, params)) do
+			if p ~= skip and obb_overlap(cf, size, p.CFrame, p.Size) then
 				table.insert(out, p)
 			end
 		end
 		return out
-	end,
-	GetPartsInPart = function(self, part, params)
-		return world_overlap(self, part.CFrame, part.Size, params, part)
-	end,
-})
+	end
+
+	local function world_sweep(model, cf, size, dir, params)
+		local length = dir.Magnitude
+		if length < 1e-6 then
+			return nil
+		end
+		local unit = dir / length
+		local steps = math.clamp(math.ceil(length / math.max(math.min(size.X, size.Y, size.Z), 0.5)), 1, 64)
+		for i = 1, steps do
+			local at = cf + unit * (length * i / steps)
+			local hit = world_overlap(model, at, size, params)[1]
+			if hit then
+				return {
+					Instance = hit,
+					Position = at.Position,
+					Normal = -unit,
+					Distance = length * i / steps,
+					Material = hit.Material,
+				}
+			end
+		end
+		return nil
+	end
+
+	add(methods, "WorldModel", {
+		Raycast = function(self, origin, dir, params)
+			return world_raycast(self, origin, dir, params)
+		end,
+		Blockcast = function(self, cf, size, dir, params)
+			return world_sweep(self, cf, size, dir, params)
+		end,
+		Spherecast = function(self, at, radius, dir, params)
+			return world_sweep(self, CFrame.new(at), Vector3.one * (radius * 2), dir, params)
+		end,
+		Shapecast = function(self, part, dir, params)
+			return world_sweep(self, part.CFrame, part.Size, dir, params)
+		end,
+		GetPartBoundsInBox = function(self, cf, size, params)
+			return world_overlap(self, cf, size, params)
+		end,
+		GetPartBoundsInRadius = function(self, at, radius, params)
+			local out = {}
+			for _, p in ipairs(world_parts(self, params)) do
+				local o = p.CFrame:PointToObjectSpace(at)
+				local h = p.Size / 2
+				local near = Vector3.new(math.clamp(o.X, -h.X, h.X), math.clamp(o.Y, -h.Y, h.Y), math.clamp(o.Z, -h.Z, h.Z))
+				if (near - o).Magnitude <= radius then
+					table.insert(out, p)
+				end
+			end
+			return out
+		end,
+		GetPartsInPart = function(self, part, params)
+			return world_overlap(self, part.CFrame, part.Size, params, part)
+		end,
+	})
+end
 
 -- Cameras ---------------------------------------------------------------------
 
@@ -7322,160 +7332,162 @@ add(methods, "Camera", {
 	end,
 })
 
--- Page layouts ----------------------------------------------------------------
+do
+	-- Page layouts ----------------------------------------------------------------
 
-local function pages_of(layout)
-	local parent = layout.Parent
-	local list = {}
-	if not parent then
+	local function pages_of(layout)
+		local parent = layout.Parent
+		local list = {}
+		if not parent then
+			return list
+		end
+		for _, c in ipairs(parent:GetChildren()) do
+			if c:IsA("GuiObject") then
+				table.insert(list, c)
+			end
+		end
+		local by_name = tostring(layout.SortOrder) == "Enum.SortOrder.Name"
+		table.sort(list, function(a, b)
+			if not by_name and a.LayoutOrder ~= b.LayoutOrder then
+				return a.LayoutOrder < b.LayoutOrder
+			end
+			return a.Name < b.Name
+		end)
 		return list
 	end
-	for _, c in ipairs(parent:GetChildren()) do
-		if c:IsA("GuiObject") then
-			table.insert(list, c)
-		end
-	end
-	local by_name = tostring(layout.SortOrder) == "Enum.SortOrder.Name"
-	table.sort(list, function(a, b)
-		if not by_name and a.LayoutOrder ~= b.LayoutOrder then
-			return a.LayoutOrder < b.LayoutOrder
-		end
-		return a.Name < b.Name
-	end)
-	return list
-end
 
-local function show_page(layout, s, index)
-	local list = pages_of(layout)
-	if #list == 0 then
-		return
-	end
-	local circular = layout.Circular == true
-	if circular then
-		index = (index - 1) % #list + 1
-	else
-		index = math.clamp(index, 1, #list)
-	end
-	local old_index = s.values.__page and table.find(list, s.values.__page)
-	local old = old_index and list[old_index]
-	local new = list[index]
-	s.values.__page = new
-	s.values.__turn = (s.values.__turn or 0) + 1
-	local turn = s.values.__turn
-	local from = s.values.__at or (old_index or 1) - 1
-	local to = index - 1
-	local time = tonumber(layout.TweenTime) or 1
-	if layout.Animated == false or time <= 0 or from == to then
-		s.values.__at = to
-		L.set_page_at(layout, to)
-	else
-		local style = Enum.EasingStyle[string.match(tostring(layout.EasingStyle), "[^.]+$")] or Enum.EasingStyle.Back
-		local direction = Enum.EasingDirection[string.match(tostring(layout.EasingDirection), "[^.]+$")]
-			or Enum.EasingDirection.Out
-		local tweens = game:GetService("TweenService")
-		task.spawn(function()
-			local elapsed = 0
-			while s.values.__turn == turn do
-				local t = math.min(elapsed / time, 1)
-				local at = from + (to - from) * tweens:GetValue(t, style, direction)
-				s.values.__at = at
-				L.set_page_at(layout, at)
-				if t >= 1 then
-					break
+	local function show_page(layout, s, index)
+		local list = pages_of(layout)
+		if #list == 0 then
+			return
+		end
+		local circular = layout.Circular == true
+		if circular then
+			index = (index - 1) % #list + 1
+		else
+			index = math.clamp(index, 1, #list)
+		end
+		local old_index = s.values.__page and table.find(list, s.values.__page)
+		local old = old_index and list[old_index]
+		local new = list[index]
+		s.values.__page = new
+		s.values.__turn = (s.values.__turn or 0) + 1
+		local turn = s.values.__turn
+		local from = s.values.__at or (old_index or 1) - 1
+		local to = index - 1
+		local time = tonumber(layout.TweenTime) or 1
+		if layout.Animated == false or time <= 0 or from == to then
+			s.values.__at = to
+			L.set_page_at(layout, to)
+		else
+			local style = Enum.EasingStyle[string.match(tostring(layout.EasingStyle), "[^.]+$")] or Enum.EasingStyle.Back
+			local direction = Enum.EasingDirection[string.match(tostring(layout.EasingDirection), "[^.]+$")]
+				or Enum.EasingDirection.Out
+			local tweens = game:GetService("TweenService")
+			task.spawn(function()
+				local elapsed = 0
+				while s.values.__turn == turn do
+					local t = math.min(elapsed / time, 1)
+					local at = from + (to - from) * tweens:GetValue(t, style, direction)
+					s.values.__at = at
+					L.set_page_at(layout, at)
+					if t >= 1 then
+						break
+					end
+					elapsed += task.wait()
 				end
-				elapsed += task.wait()
+			end)
+		end
+		if old ~= new then
+			local sig = s.signals
+			if old and sig.PageLeave then
+				sig.PageLeave:Fire(old)
 			end
-		end)
-	end
-	if old ~= new then
-		local sig = s.signals
-		if old and sig.PageLeave then
-			sig.PageLeave:Fire(old)
-		end
-		if sig.PageEnter then
-			sig.PageEnter:Fire(new)
-		end
-		if sig.Stopped then
-			sig.Stopped:Fire(new)
-		end
-		L.fire_changed(s.key_id, "CurrentPage")
-	end
-end
-
-local function page_index(layout, s)
-	local list = pages_of(layout)
-	return table.find(list, s.values.__page) or 1, list
-end
-
-add(props, "UIPageLayout", {
-	Animated = true,
-	Circular = false,
-	EasingDirection = "EasingDirection.Out",
-	EasingStyle = "EasingStyle.Back",
-	Padding = UDim.new(0, 0),
-	TweenTime = 1,
-	GamepadInputEnabled = true,
-	ScrollWheelInputEnabled = true,
-	TouchInputEnabled = true,
-})
-add(getters, "UIPageLayout", {
-	CurrentPage = function(self, s)
-		local i, list = page_index(self, s)
-		return list[i]
-	end,
-})
-add(methods, "UIPageLayout", {
-	Next = function(self)
-		local s = CURRENT
-		show_page(self, s, page_index(self, s) + 1)
-	end,
-	Previous = function(self)
-		local s = CURRENT
-		show_page(self, s, page_index(self, s) - 1)
-	end,
-	JumpTo = function(self, page)
-		local s = CURRENT
-		local i = table.find(pages_of(self), page)
-		if i then
-			show_page(self, s, i)
-		end
-	end,
-	JumpToIndex = function(self, index)
-		show_page(self, CURRENT, index + 1)
-	end,
-})
-
-add(getters, "UIGridLayout", {
-	AbsoluteCellSize = function(self)
-		local parent = self.Parent
-		local within = parent and parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
-		local cell = self.CellSize
-		return Vector2.new(cell.X.Scale * within.X + cell.X.Offset, cell.Y.Scale * within.Y + cell.Y.Offset)
-	end,
-	AbsoluteCellCount = function(self)
-		local parent = self.Parent
-		if not parent then
-			return Vector2.zero
-		end
-		local n = 0
-		for _, c in ipairs(parent:GetChildren()) do
-			if c:IsA("GuiObject") and c.Visible then
-				n += 1
+			if sig.PageEnter then
+				sig.PageEnter:Fire(new)
 			end
+			if sig.Stopped then
+				sig.Stopped:Fire(new)
+			end
+			L.fire_changed(s.key_id, "CurrentPage")
 		end
-		local within = parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
-		local cell = self.AbsoluteCellSize
-		local pad = self.CellPadding
-		local gap = pad.X.Scale * within.X + pad.X.Offset
-		local columns = math.max(1, math.floor((within.X + gap) / math.max(cell.X + gap, 1)))
-		local most = self.FillDirectionMaxCells
-		if most and most > 0 then
-			columns = math.min(columns, most)
-		end
-		columns = math.min(columns, math.max(n, 1))
-		return Vector2.new(columns, math.ceil(n / columns))
-	end,
-})
+	end
+
+	local function page_index(layout, s)
+		local list = pages_of(layout)
+		return table.find(list, s.values.__page) or 1, list
+	end
+
+	add(props, "UIPageLayout", {
+		Animated = true,
+		Circular = false,
+		EasingDirection = "EasingDirection.Out",
+		EasingStyle = "EasingStyle.Back",
+		Padding = UDim.new(0, 0),
+		TweenTime = 1,
+		GamepadInputEnabled = true,
+		ScrollWheelInputEnabled = true,
+		TouchInputEnabled = true,
+	})
+	add(getters, "UIPageLayout", {
+		CurrentPage = function(self, s)
+			local i, list = page_index(self, s)
+			return list[i]
+		end,
+	})
+	add(methods, "UIPageLayout", {
+		Next = function(self)
+			local s = CURRENT
+			show_page(self, s, page_index(self, s) + 1)
+		end,
+		Previous = function(self)
+			local s = CURRENT
+			show_page(self, s, page_index(self, s) - 1)
+		end,
+		JumpTo = function(self, page)
+			local s = CURRENT
+			local i = table.find(pages_of(self), page)
+			if i then
+				show_page(self, s, i)
+			end
+		end,
+		JumpToIndex = function(self, index)
+			show_page(self, CURRENT, index + 1)
+		end,
+	})
+
+	add(getters, "UIGridLayout", {
+		AbsoluteCellSize = function(self)
+			local parent = self.Parent
+			local within = parent and parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
+			local cell = self.CellSize
+			return Vector2.new(cell.X.Scale * within.X + cell.X.Offset, cell.Y.Scale * within.Y + cell.Y.Offset)
+		end,
+		AbsoluteCellCount = function(self)
+			local parent = self.Parent
+			if not parent then
+				return Vector2.zero
+			end
+			local n = 0
+			for _, c in ipairs(parent:GetChildren()) do
+				if c:IsA("GuiObject") and c.Visible then
+					n += 1
+				end
+			end
+			local within = parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
+			local cell = self.AbsoluteCellSize
+			local pad = self.CellPadding
+			local gap = pad.X.Scale * within.X + pad.X.Offset
+			local columns = math.max(1, math.floor((within.X + gap) / math.max(cell.X + gap, 1)))
+			local most = self.FillDirectionMaxCells
+			if most and most > 0 then
+				columns = math.min(columns, most)
+			end
+			columns = math.min(columns, math.max(n, 1))
+			return Vector2.new(columns, math.ceil(n / columns))
+		end,
+	})
+end
 
 -- Paths -----------------------------------------------------------------------
 
@@ -7494,1786 +7506,1790 @@ add(methods, "Path", {
 	end,
 })
 
--- Styles ----------------------------------------------------------------------
+do
+	-- Styles ----------------------------------------------------------------------
 
-;(function()
-	local STYLE_PROPS, STYLE_MOVES, QUERY = "\1style:", "\1style~:", "\1query:"
-	local rule_order = {}
-	local gui_states = {}
-	local styled = {}
-	local phantoms = {}
-	local styled_watch = {}
-	local class_defaults = {}
-	local selectors = {}
-	local isa_cache = {}
+	(function()
+		local STYLE_PROPS, STYLE_MOVES, QUERY = "\1style:", "\1style~:", "\1query:"
+		local rule_order = {}
+		local gui_states = {}
+		local styled = {}
+		local phantoms = {}
+		local styled_watch = {}
+		local class_defaults = {}
+		local selectors = {}
+		local isa_cache = {}
 
-	local function isa(class, obj, other)
-		local c = isa_cache[class]
-		if not c then
-			c = {}
-			isa_cache[class] = c
-		end
-		local v = c[other]
-		if v == nil then
-			v = obj:IsA(other)
-			c[other] = v
-		end
-		return v
-	end
-
-	local function default_of(class, prop)
-		local d = class_defaults[class]
-		if not d then
-			d = {}
-			class_defaults[class] = d
-			local ok, made = pcall(Instance.new, class)
-			d[NIL] = ok and made or false
-		end
-		local v = d[prop]
-		if v == nil then
-			v = NIL
-			local made = d[NIL]
-			if made then
-				local ok, got = pcall(function()
-					return made[prop]
-				end)
-				if ok and got ~= nil then
-					v = got
-				end
+		local function isa(class, obj, other)
+			local c = isa_cache[class]
+			if not c then
+				c = {}
+				isa_cache[class] = c
 			end
-			d[prop] = v
+			local v = c[other]
+			if v == nil then
+				v = obj:IsA(other)
+				c[other] = v
+			end
+			return v
 		end
-		if v == NIL then
-			return nil
-		end
-		return v
-	end
 
-	local function word(text, i)
-		local s, e = string.find(text, "^[%w_%-]+", i)
-		if not s then
-			return nil, i
-		end
-		return string.sub(text, s, e), e + 1
-	end
-
-	local function parse_selector(text)
-		local chains = {}
-		local chain, compound = {}, nil
-		local comb = nil
-		local i, n = 1, #text
-		local function start()
-			if not compound or compound.phantom_open then
-				compound = { tags = {}, states = {}, queries = {} }
-				table.insert(chain, { comb = comb, c = compound })
-				comb = nil
+		local function default_of(class, prop)
+			local d = class_defaults[class]
+			if not d then
+				d = {}
+				class_defaults[class] = d
+				local ok, made = pcall(Instance.new, class)
+				d[NIL] = ok and made or false
 			end
-			return compound
-		end
-		local function finish()
-			if #chain == 0 then
-				error("empty selector")
-			end
-			if comb then
-				error("selector ends with " .. comb)
-			end
-			table.insert(chains, chain)
-			chain, compound, comb = {}, nil, nil
-		end
-		while i <= n do
-			local ch = string.sub(text, i, i)
-			if string.match(ch, "%s") then
-				i += 1
-				if compound and not chain.phantom then
-					local rest = string.match(text, "^%s*(.)", i)
-					if rest and rest ~= ">" and rest ~= "," then
-						comb = comb or ">>"
-						compound = nil
+			local v = d[prop]
+			if v == nil then
+				v = NIL
+				local made = d[NIL]
+				if made then
+					local ok, got = pcall(function()
+						return made[prop]
+					end)
+					if ok and got ~= nil then
+						v = got
 					end
 				end
-			elseif string.sub(text, i, i + 1) == ">>" then
-				if chain.phantom then
-					error("nothing can follow ::" .. chain.phantom.class)
+				d[prop] = v
+			end
+			if v == NIL then
+				return nil
+			end
+			return v
+		end
+
+		local function word(text, i)
+			local s, e = string.find(text, "^[%w_%-]+", i)
+			if not s then
+				return nil, i
+			end
+			return string.sub(text, s, e), e + 1
+		end
+
+		local function parse_selector(text)
+			local chains = {}
+			local chain, compound = {}, nil
+			local comb = nil
+			local i, n = 1, #text
+			local function start()
+				if not compound or compound.phantom_open then
+					compound = { tags = {}, states = {}, queries = {} }
+					table.insert(chain, { comb = comb, c = compound })
+					comb = nil
 				end
-				comb, compound = ">>", nil
-				i += 2
-			elseif ch == ">" then
-				if chain.phantom then
-					error("nothing can follow ::" .. chain.phantom.class)
-				end
-				comb, compound = ">", nil
-				i += 1
-			elseif ch == "," then
-				finish()
-				i += 1
-			elseif string.sub(text, i, i + 1) == "::" then
-				if chain.phantom then
-					error("only one :: per selector")
-				end
-				local class
-				class, i = word(text, i + 2)
-				if not class then
-					error("expected a class after ::")
-				end
+				return compound
+			end
+			local function finish()
 				if #chain == 0 then
+					error("empty selector")
+				end
+				if comb then
+					error("selector ends with " .. comb)
+				end
+				table.insert(chains, chain)
+				chain, compound, comb = {}, nil, nil
+			end
+			while i <= n do
+				local ch = string.sub(text, i, i)
+				if string.match(ch, "%s") then
+					i += 1
+					if compound and not chain.phantom then
+						local rest = string.match(text, "^%s*(.)", i)
+						if rest and rest ~= ">" and rest ~= "," then
+							comb = comb or ">>"
+							compound = nil
+						end
+					end
+				elseif string.sub(text, i, i + 1) == ">>" then
+					if chain.phantom then
+						error("nothing can follow ::" .. chain.phantom.class)
+					end
+					comb, compound = ">>", nil
+					i += 2
+				elseif ch == ">" then
+					if chain.phantom then
+						error("nothing can follow ::" .. chain.phantom.class)
+					end
+					comb, compound = ">", nil
+					i += 1
+				elseif ch == "," then
+					finish()
+					i += 1
+				elseif string.sub(text, i, i + 1) == "::" then
+					if chain.phantom then
+						error("only one :: per selector")
+					end
+					local class
+					class, i = word(text, i + 2)
+					if not class then
+						error("expected a class after ::")
+					end
+					if #chain == 0 then
+						start()
+					end
+					chain.phantom = { class = class, tags = {}, states = {}, queries = {} }
+					compound = chain.phantom
+					comb = nil
+				elseif ch == "." or ch == "#" or ch == ":" or ch == "@" then
+					local name
+					name, i = word(text, i + 1)
+					if not name then
+						error("expected a name after " .. ch)
+					end
+					local c = compound or start()
+					if ch == "." then
+						table.insert(c.tags, name)
+					elseif ch == "#" then
+						c.name = name
+					elseif ch == ":" then
+						table.insert(c.states, name)
+					else
+						table.insert(c.queries, name)
+					end
+				elseif ch == "*" then
 					start()
-				end
-				chain.phantom = { class = class, tags = {}, states = {}, queries = {} }
-				compound = chain.phantom
-				comb = nil
-			elseif ch == "." or ch == "#" or ch == ":" or ch == "@" then
-				local name
-				name, i = word(text, i + 1)
-				if not name then
-					error("expected a name after " .. ch)
-				end
-				local c = compound or start()
-				if ch == "." then
-					table.insert(c.tags, name)
-				elseif ch == "#" then
-					c.name = name
-				elseif ch == ":" then
-					table.insert(c.states, name)
+					i += 1
 				else
-					table.insert(c.queries, name)
+					local name
+					name, i = word(text, i)
+					if not name then
+						error("unexpected " .. ch)
+					end
+					if compound and compound.class then
+						error("unexpected " .. name)
+					end
+					local c = compound or start()
+					if chain.phantom and c == chain.phantom then
+						error("unexpected " .. name)
+					end
+					c.class = name
 				end
-			elseif ch == "*" then
-				start()
-				i += 1
-			else
-				local name
-				name, i = word(text, i)
-				if not name then
-					error("unexpected " .. ch)
-				end
-				if compound and compound.class then
-					error("unexpected " .. name)
-				end
-				local c = compound or start()
-				if chain.phantom and c == chain.phantom then
-					error("unexpected " .. name)
-				end
-				c.class = name
 			end
+			finish()
+			return chains
 		end
-		finish()
-		return chains
-	end
 
-	local function selector(text)
-		local got = selectors[text]
-		if got == nil then
-			local ok, chains = pcall(parse_selector, text)
-			if ok then
-				got = chains
-			else
-				got = tostring(chains):gsub("^.-:%d+: ", "")
-			end
-			selectors[text] = got
-		end
-		return got
-	end
-
-	local function split_list(text)
-		local out = {}
-		for part in string.gmatch(text, "[^,]+") do
-			part = string.match(part, "^%s*(.-)%s*$")
-			if part ~= "" then
-				table.insert(out, part)
-			end
-		end
-		return out
-	end
-
-	local function nest(parent, child)
-		if parent == nil or parent == "" then
-			return child
-		end
-		local out = {}
-		for _, p in ipairs(split_list(parent)) do
-			for _, c in ipairs(split_list(child)) do
-				if string.find(c, "&", 1, true) then
-					table.insert(out, (string.gsub(c, "&", function()
-						return p
-					end)))
-				elseif string.match(c, "^[>]") then
-					table.insert(out, p .. " " .. c)
-				elseif string.match(c, "^[:%.#@]") then
-					table.insert(out, p .. c)
+		local function selector(text)
+			local got = selectors[text]
+			if got == nil then
+				local ok, chains = pcall(parse_selector, text)
+				if ok then
+					got = chains
 				else
-					table.insert(out, p .. " >> " .. c)
+					got = tostring(chains):gsub("^.-:%d+: ", "")
+				end
+				selectors[text] = got
+			end
+			return got
+		end
+
+		local function split_list(text)
+			local out = {}
+			for part in string.gmatch(text, "[^,]+") do
+				part = string.match(part, "^%s*(.-)%s*$")
+				if part ~= "" then
+					table.insert(out, part)
 				end
 			end
+			return out
 		end
-		return table.concat(out, ", ")
-	end
 
-	local function input_kind()
-		local uis = service("UserInputService")
-		if uis.GamepadEnabled and not uis.KeyboardEnabled and not uis.TouchEnabled then
-			return "Gamepad"
-		elseif uis.TouchEnabled and not uis.KeyboardEnabled then
-			return "Touch"
+		local function nest(parent, child)
+			if parent == nil or parent == "" then
+				return child
+			end
+			local out = {}
+			for _, p in ipairs(split_list(parent)) do
+				for _, c in ipairs(split_list(child)) do
+					if string.find(c, "&", 1, true) then
+						table.insert(out, (string.gsub(c, "&", function()
+							return p
+						end)))
+					elseif string.match(c, "^[>]") then
+						table.insert(out, p .. " " .. c)
+					elseif string.match(c, "^[:%.#@]") then
+						table.insert(out, p .. c)
+					else
+						table.insert(out, p .. " >> " .. c)
+					end
+				end
+			end
+			return table.concat(out, ", ")
 		end
-		return "KeyboardAndMouse"
-	end
 
-	local function display_size()
-		local v = viewport()
-		local short = math.min(v.X, v.Y)
-		if short < 500 then
-			return "Small"
-		elseif short < 900 then
-			return "Medium"
+		local function input_kind()
+			local uis = service("UserInputService")
+			if uis.GamepadEnabled and not uis.KeyboardEnabled and not uis.TouchEnabled then
+				return "Gamepad"
+			elseif uis.TouchEnabled and not uis.KeyboardEnabled then
+				return "Touch"
+			end
+			return "KeyboardAndMouse"
 		end
-		return "Large"
-	end
 
-	local function item_name(v)
-		if typeof(v) == "EnumItem" then
-			return v.Name
+		local function display_size()
+			local v = viewport()
+			local short = math.min(v.X, v.Y)
+			if short < 500 then
+				return "Small"
+			elseif short < 900 then
+				return "Medium"
+			end
+			return "Large"
 		end
-		return tostring(v)
-	end
 
-	local BUILT_IN_QUERIES = {
-		ReducedMotionEnabledFalse = function()
+		local function item_name(v)
+			if typeof(v) == "EnumItem" then
+				return v.Name
+			end
+			return tostring(v)
+		end
+
+		local BUILT_IN_QUERIES = {
+			ReducedMotionEnabledFalse = function()
+				return true
+			end,
+			ReducedMotionEnabledTrue = function()
+				return false
+			end,
+			PreferredTextSizeMedium = function()
+				return true
+			end,
+			PreferredTextSizeLarge = function()
+				return false
+			end,
+			PreferredTextSizeLarger = function()
+				return false
+			end,
+			PreferredTextSizeLargest = function()
+				return false
+			end,
+		}
+		for _, kind in ipairs({ "Gamepad", "KeyboardAndMouse", "Touch" }) do
+			BUILT_IN_QUERIES["PreferredInput" .. kind] = function()
+				return input_kind() == kind
+			end
+		end
+		for _, size in ipairs({ "Small", "Medium", "Large" }) do
+			BUILT_IN_QUERIES["ViewportDisplaySize" .. size] = function()
+				return display_size() == size
+			end
+		end
+
+		local function query_active(q)
+			local conditions = L.style_values(q, QUERY)
+			local parent = q.Parent
+			local size
+			local function parent_size()
+				if size == nil then
+					local ok, s = pcall(function()
+						return parent.AbsoluteSize
+					end)
+					size = ok and typeof(s) == "Vector2" and s or viewport()
+				end
+				return size
+			end
+			for name, v in pairs(conditions) do
+				if name == "MinSize" then
+					local s = parent_size()
+					if s.X < v.X or s.Y < v.Y then
+						return false
+					end
+				elseif name == "MaxSize" then
+					local s = parent_size()
+					if s.X >= v.X or s.Y >= v.Y then
+						return false
+					end
+				elseif name == "AspectRatioRange" then
+					local s = parent_size()
+					local r = s.Y > 0 and s.X / s.Y or 0
+					if r < v.Min or r >= v.Max then
+						return false
+					end
+				elseif name == "PreferredInput" then
+					if item_name(v) ~= input_kind() then
+						return false
+					end
+				elseif name == "ViewportDisplaySize" then
+					if item_name(v) ~= display_size() then
+						return false
+					end
+				elseif name == "PreferredTextSize" then
+					if item_name(v) ~= "Medium" then
+						return false
+					end
+				elseif name == "ReducedMotionEnabled" then
+					if v then
+						return false
+					end
+				end
+			end
 			return true
-		end,
-		ReducedMotionEnabledTrue = function()
+		end
+
+		local QUERY_CONDITIONS = {
+			AspectRatioRange = true,
+			MaxSize = true,
+			MinSize = true,
+			PreferredInput = true,
+			PreferredTextSize = true,
+			ReducedMotionEnabled = true,
+			ViewportDisplaySize = true,
+		}
+
+		local function element(obj)
+			local class = obj.ClassName
+			local tags = {}
+			for _, t in ipairs(obj:GetTags()) do
+				tags[t] = true
+			end
+			return { obj = obj, class = class, name = obj.Name, tags = tags }
+		end
+
+		local function gui_state_name(e)
+			local obj = e.obj
+			if not isa(e.class, obj, "GuiObject") then
+				return nil
+			end
+			local ok, on = pcall(function()
+				return obj.Interactable
+			end)
+			if ok and on == false then
+				return "NonInteractable"
+			end
+			return gui_states[obj] or "Idle"
+		end
+
+		local function has_query(e, name)
+			local q = BUILT_IN_QUERIES[name]
+			if q then
+				return q()
+			end
+			for _, child in ipairs(e.obj:GetChildren()) do
+				if child.Name == name and child.ClassName == "StyleQuery" then
+					return query_active(child)
+				end
+			end
 			return false
-		end,
-		PreferredTextSizeMedium = function()
+		end
+
+		local function compound_matches(c, e)
+			if c.class and not isa(e.class, e.obj, c.class) then
+				return false
+			end
+			if c.name and e.name ~= c.name then
+				return false
+			end
+			for _, t in ipairs(c.tags) do
+				if not e.tags[t] then
+					return false
+				end
+			end
+			for _, s in ipairs(c.states) do
+				if gui_state_name(e) ~= s then
+					return false
+				end
+			end
+			for _, q in ipairs(c.queries) do
+				if not has_query(e, q) then
+					return false
+				end
+			end
 			return true
-		end,
-		PreferredTextSizeLarge = function()
-			return false
-		end,
-		PreferredTextSizeLarger = function()
-			return false
-		end,
-		PreferredTextSizeLargest = function()
-			return false
-		end,
-	}
-	for _, kind in ipairs({ "Gamepad", "KeyboardAndMouse", "Touch" }) do
-		BUILT_IN_QUERIES["PreferredInput" .. kind] = function()
-			return input_kind() == kind
 		end
-	end
-	for _, size in ipairs({ "Small", "Medium", "Large" }) do
-		BUILT_IN_QUERIES["ViewportDisplaySize" .. size] = function()
-			return display_size() == size
-		end
-	end
 
-	local function query_active(q)
-		local conditions = L.style_values(q, QUERY)
-		local parent = q.Parent
-		local size
-		local function parent_size()
-			if size == nil then
-				local ok, s = pcall(function()
-					return parent.AbsoluteSize
-				end)
-				size = ok and typeof(s) == "Vector2" and s or viewport()
+		local function chain_matches(chain, n, path, depth)
+			if depth < 1 or not compound_matches(chain[n].c, path[depth]) then
+				return false
 			end
-			return size
-		end
-		for name, v in pairs(conditions) do
-			if name == "MinSize" then
-				local s = parent_size()
-				if s.X < v.X or s.Y < v.Y then
-					return false
-				end
-			elseif name == "MaxSize" then
-				local s = parent_size()
-				if s.X >= v.X or s.Y >= v.Y then
-					return false
-				end
-			elseif name == "AspectRatioRange" then
-				local s = parent_size()
-				local r = s.Y > 0 and s.X / s.Y or 0
-				if r < v.Min or r >= v.Max then
-					return false
-				end
-			elseif name == "PreferredInput" then
-				if item_name(v) ~= input_kind() then
-					return false
-				end
-			elseif name == "ViewportDisplaySize" then
-				if item_name(v) ~= display_size() then
-					return false
-				end
-			elseif name == "PreferredTextSize" then
-				if item_name(v) ~= "Medium" then
-					return false
-				end
-			elseif name == "ReducedMotionEnabled" then
-				if v then
-					return false
+			if n == 1 then
+				return true
+			end
+			if chain[n].comb == ">" then
+				return chain_matches(chain, n - 1, path, depth - 1)
+			end
+			for d = depth - 1, 1, -1 do
+				if chain_matches(chain, n - 1, path, d) then
+					return true
 				end
 			end
+			return false
 		end
-		return true
-	end
 
-	local QUERY_CONDITIONS = {
-		AspectRatioRange = true,
-		MaxSize = true,
-		MinSize = true,
-		PreferredInput = true,
-		PreferredTextSize = true,
-		ReducedMotionEnabled = true,
-		ViewportDisplaySize = true,
-	}
-
-	local function element(obj)
-		local class = obj.ClassName
-		local tags = {}
-		for _, t in ipairs(obj:GetTags()) do
-			tags[t] = true
+		local function rule_list(base)
+			local list = {}
+			for i, child in ipairs(base:GetChildren()) do
+				if child.ClassName == "StyleRule" then
+					table.insert(list, { rule = child, at = rule_order[child] or (1e6 + i) })
+				end
+			end
+			table.sort(list, function(a, b)
+				return a.at < b.at
+			end)
+			for i, r in ipairs(list) do
+				list[i] = r.rule
+			end
+			return list
 		end
-		return { obj = obj, class = class, name = obj.Name, tags = tags }
-	end
 
-	local function gui_state_name(e)
-		local obj = e.obj
-		if not isa(e.class, obj, "GuiObject") then
+		local function derives_of(sheet)
+			local list = {}
+			for i, child in ipairs(sheet:GetChildren()) do
+				if child.ClassName == "StyleDerive" then
+					table.insert(list, { d = child, p = tonumber(child.Priority) or 0, i = i })
+				end
+			end
+			table.sort(list, function(a, b)
+				if a.p == b.p then
+					return a.i < b.i
+				end
+				return a.p < b.p
+			end)
+			return list
+		end
+
+		local function collect_rules(base, parent_selector, chain, out, sheet)
+			for _, rule in ipairs(rule_list(base)) do
+				local text = nest(parent_selector, tostring(rule.Selector or ""))
+				local ancestry = table.clone(chain)
+				table.insert(ancestry, 1, rule)
+				local chains = selector(text)
+				if type(chains) == "table" then
+					table.insert(out, {
+						rule = rule,
+						chains = chains,
+						priority = tonumber(rule.Priority) or 0,
+						order = #out,
+						props = L.style_values(rule, STYLE_PROPS),
+						moves = L.style_values(rule, STYLE_MOVES),
+						ancestry = ancestry,
+						sheet = sheet,
+					})
+				end
+				collect_rules(rule, text, ancestry, out, sheet)
+			end
+		end
+
+		local function sheet_chain(sheet, list, seen)
+			if seen[sheet] then
+				return
+			end
+			seen[sheet] = true
+			local derives = derives_of(sheet)
+			for _, d in ipairs(derives) do
+				local other = d.d.StyleSheet
+				if other then
+					sheet_chain(other, list, seen)
+				end
+			end
+			table.insert(list, sheet)
+		end
+
+		local function sheet_rules(sheet)
+			local sheets = {}
+			sheet_chain(sheet, sheets, {})
+			local rules = {}
+			for _, s in ipairs(sheets) do
+				collect_rules(s, nil, {}, rules, s)
+			end
+			table.sort(rules, function(a, b)
+				if a.priority == b.priority then
+					return a.order < b.order
+				end
+				return a.priority < b.priority
+			end)
+			local token_sheets = {}
+			for i = #sheets, 1, -1 do
+				table.insert(token_sheets, sheets[i])
+			end
+			return rules, token_sheets
+		end
+
+		local function token(name, ancestry, sheets, depth)
+			for _, holder in ipairs(ancestry) do
+				local v = holder:GetAttribute(name)
+				if v ~= nil then
+					return v
+				end
+			end
+			for _, s in ipairs(sheets) do
+				local v = s:GetAttribute(name)
+				if v ~= nil then
+					return v
+				end
+			end
 			return nil
 		end
-		local ok, on = pcall(function()
-			return obj.Interactable
-		end)
-		if ok and on == false then
-			return "NonInteractable"
-		end
-		return gui_states[obj] or "Idle"
-	end
 
-	local function has_query(e, name)
-		local q = BUILT_IN_QUERIES[name]
-		if q then
-			return q()
+		local function resolve_token(v, ancestry, sheets)
+			local depth = 0
+			while type(v) == "string" and string.sub(v, 1, 1) == "$" and depth < 16 do
+				v = token(string.sub(v, 2), ancestry, sheets)
+				depth += 1
+			end
+			return v
 		end
-		for _, child in ipairs(e.obj:GetChildren()) do
-			if child.Name == name and child.ClassName == "StyleQuery" then
-				return query_active(child)
+
+		local function tween_info(v, ancestry, sheets)
+			v = resolve_token(v, ancestry, sheets)
+			if typeof(v) == "TweenInfo" then
+				return v
+			end
+			return nil
+		end
+
+		local function get(obj, prop)
+			local ok, v = pcall(function()
+				return obj[prop]
+			end)
+			if ok then
+				return v
+			end
+			return nil
+		end
+
+		local function set(obj, prop, v)
+			pcall(function()
+				obj[prop] = v
+			end)
+		end
+
+		local function fire_styled(obj, prop)
+			local w = styled_watch[obj]
+			if w then
+				if w[prop] then
+					w[prop]:Fire()
+				end
+				if w["*"] then
+					w["*"]:Fire()
+				end
+			end
+		end
+
+		local function apply(obj, class, wanted, prev, now_styled)
+			local now = {}
+			for prop, e in pairs(wanted) do
+				local v = resolve_token(e.value, e.rule.ancestry, e.sheets)
+				if v ~= nil then
+					local cur = get(obj, prop)
+					local last = prev and prev[prop]
+					local ours = (last ~= nil and (cur == last.value or last.moving)) or cur == default_of(class, prop)
+					if ours then
+						local base = last and last.base
+						if base == nil then
+							base = cur
+						end
+						local entry = { value = v, base = base }
+						if last == nil or last.value ~= v or (cur ~= v and not last.moving) then
+							local move = e.rule.moves[prop] or e.rule.moves["*"]
+							local info = move and last ~= nil and tween_info(move, e.rule.ancestry, e.sheets)
+							if info and cur ~= v then
+								local ok = pcall(function()
+									service("TweenService"):Create(obj, info, { [prop] = v }):Play()
+								end)
+								entry.moving = ok
+								if not ok then
+									set(obj, prop, v)
+								end
+							else
+								set(obj, prop, v)
+							end
+							if last == nil or last.value ~= v then
+								fire_styled(obj, prop)
+							end
+						elseif last.moving and cur ~= v then
+							entry.moving = true
+						end
+						now[prop] = entry
+					end
+				end
+			end
+			if prev then
+				for prop, last in pairs(prev) do
+					if now[prop] == nil then
+						if get(obj, prop) == last.value or last.moving then
+							set(obj, prop, last.base)
+						end
+						fire_styled(obj, prop)
+					end
+				end
+			end
+			if next(now) then
+				now_styled[obj] = now
+			end
+		end
+
+		local function make_phantom(obj, key, p, made_now)
+			local list = phantoms[obj]
+			local made = list and list[key]
+			if made and made.Parent ~= obj then
+				made = nil
+			end
+			if not made then
+				local ok, inst = pcall(Instance.new, p.class)
+				if not ok then
+					return nil
+				end
+				made = inst
+				made.Name = p.name or p.class
+				pcall(function()
+					made.Archivable = false
+				end)
+				made.Parent = obj
+			end
+			made_now[obj] = made_now[obj] or {}
+			made_now[obj][key] = made
+			return made
+		end
+
+		local function style_tree(root, rules, sheets, now_styled, made_now, seen)
+			local path = {}
+			local function visit(obj, depth)
+				if seen[obj] then
+					return
+				end
+				seen[obj] = true
+				local e = element(obj)
+				path[depth] = e
+				local wanted = {}
+				local phantom_wanted = {}
+				for _, r in ipairs(rules) do
+					for _, chain in ipairs(r.chains) do
+						if chain_matches(chain, #chain, path, depth) then
+							local p = chain.phantom
+							local target = wanted
+							if p then
+								local key = p.class .. "#" .. (p.name or "")
+								local pw = phantom_wanted[key]
+								if not pw then
+									pw = { p = p, wanted = {} }
+									phantom_wanted[key] = pw
+								end
+								target = pw.wanted
+							end
+							for prop, v in pairs(r.props) do
+								target[prop] = { value = v, rule = r, sheets = sheets }
+							end
+						end
+					end
+				end
+				for key, pw in pairs(phantom_wanted) do
+					local made = make_phantom(obj, key, pw.p, made_now)
+					if made then
+						seen[made] = true
+						if made.ClassName == "StyleQuery" then
+							for prop, entry in pairs(pw.wanted) do
+								if QUERY_CONDITIONS[prop] then
+									local v = resolve_token(entry.value, entry.rule.ancestry, sheets)
+									local was = L.style_values(made, QUERY)[prop]
+									if was ~= v then
+										L.style_set(made, QUERY, prop, v)
+									end
+								end
+							end
+						else
+							apply(made, made.ClassName, pw.wanted, styled[made], now_styled)
+						end
+					end
+				end
+				apply(obj, e.class, wanted, styled[obj], now_styled)
+				for _, child in ipairs(obj:GetChildren()) do
+					if not string.match(child.ClassName, "^Style") then
+						visit(child, depth + 1)
+					end
+				end
+				path[depth] = nil
+			end
+			visit(root, 1)
+		end
+
+		function L.style_step()
+			isa_cache = {}
+			local now_styled, made_now, seen = {}, {}, {}
+			for _, link in ipairs(L.style_links()) do
+				local sheet = link.StyleSheet
+				local root = link.Parent
+				if sheet and root and sheet:IsDescendantOf(game) then
+					local rules, sheets = sheet_rules(sheet)
+					style_tree(root, rules, sheets, now_styled, made_now, seen)
+				end
+			end
+			for obj, prev in pairs(styled) do
+				if not now_styled[obj] then
+					for prop, last in pairs(prev) do
+						if obj.Parent ~= nil and (get(obj, prop) == last.value or last.moving) then
+							set(obj, prop, last.base)
+						end
+						fire_styled(obj, prop)
+					end
+				end
+			end
+			for obj, list in pairs(phantoms) do
+				for key, made in pairs(list) do
+					if not (made_now[obj] and made_now[obj][key] == made) then
+						made:Destroy()
+					end
+				end
+			end
+			styled = now_styled
+			phantoms = made_now
+			for obj, w in pairs(styled_watch) do
+				if obj.Parent == nil and not styled[obj] then
+					styled_watch[obj] = nil
+				end
+			end
+			for obj in pairs(gui_states) do
+				if obj.Parent == nil then
+					gui_states[obj] = nil
+				end
+			end
+		end
+
+		function L.set_gui_state(obj, state)
+			gui_states[obj] = state ~= "Idle" and state or nil
+		end
+
+		add(methods, "Instance", {
+			GetStyled = function(self, prop)
+				local s = styled[self]
+				if s and s[prop] then
+					return s[prop].value
+				end
+				return self[prop]
+			end,
+			GetStyledPropertyChangedSignal = function(self, prop)
+				local w = styled_watch[self]
+				if not w then
+					w = {}
+					styled_watch[self] = w
+				end
+				if not w[prop] then
+					w[prop] = new_signal()
+				end
+				return w[prop]
+			end,
+			IsPropertyModified = function(self, prop)
+				local cur = self[prop]
+				local s = styled[self]
+				if s and s[prop] and cur == s[prop].value then
+					return false
+				end
+				return cur ~= default_of(self.ClassName, prop)
+			end,
+			ResetPropertyToDefault = function(self, prop)
+				local _ = self[prop]
+				self[prop] = default_of(self.ClassName, prop)
+				local s = styled[self]
+				if s and s[prop] then
+					s[prop].value = self[prop]
+				end
+				L.style_touch()
+			end,
+			QueryDescendants = function(self, text)
+				local chains = selector(tostring(text))
+				if type(chains) ~= "table" then
+					error("bad selector: " .. chains, 2)
+				end
+				local found, path = {}, { element(self) }
+				local function visit(obj, depth)
+					for _, child in ipairs(obj:GetChildren()) do
+						path[depth] = element(child)
+						for _, chain in ipairs(chains) do
+							if not chain.phantom and chain_matches(chain, #chain, path, depth) then
+								table.insert(found, child)
+								break
+							end
+						end
+						visit(child, depth + 1)
+						path[depth] = nil
+					end
+				end
+				visit(self, 2)
+				return found
+			end,
+		})
+		add(signals, "Instance", {
+			StyledPropertiesChanged = function(self, sig)
+				local w = styled_watch[self]
+				if not w then
+					w = {}
+					styled_watch[self] = w
+				end
+				w["*"] = sig
+			end,
+		})
+
+		add(getters, "GuiObject", {
+			GuiState = function(self)
+				local e = { obj = self, class = self.ClassName }
+				return Enum.GuiState[gui_state_name(e)]
+			end,
+		})
+
+		local function rules_changed(base)
+			L.style_touch()
+			local ok, sig = pcall(function()
+				return base.StyleRulesChanged
+			end)
+			if ok and sig then
+				sig:Fire()
+			end
+		end
+
+		local function place_rules(base, list)
+			for i, rule in ipairs(list) do
+				rule_order[rule] = i
+				if rule.Parent ~= base then
+					rule.Parent = base
+				end
+			end
+		end
+
+		add(methods, "StyleBase", {
+			GetStyleRules = function(self)
+				return rule_list(self)
+			end,
+			InsertStyleRule = function(self, rule, priority)
+				local list = rule_list(self)
+				local at = table.find(list, rule)
+				if at then
+					table.remove(list, at)
+				end
+				priority = tonumber(priority)
+				if priority == nil then
+					table.insert(list, rule)
+				else
+					table.insert(list, math.clamp(math.floor(priority) + 1, 1, #list + 1), rule)
+				end
+				place_rules(self, list)
+				rules_changed(self)
+			end,
+			SetStyleRules = function(self, rules)
+				for _, old in ipairs(rule_list(self)) do
+					if not table.find(rules, old) then
+						old.Parent = nil
+						rule_order[old] = nil
+					end
+				end
+				place_rules(self, rules)
+				rules_changed(self)
+			end,
+		})
+		plain_signals("StyleBase", { "StyleRulesChanged" })
+
+		local function set_all(self, prefix, values)
+			for name in pairs(L.style_values(self, prefix)) do
+				L.style_set(self, prefix, name, nil)
+			end
+			for name, v in pairs(values or {}) do
+				if v ~= nil then
+					L.style_set(self, prefix, name, v)
+				end
+			end
+		end
+
+		add(methods, "StyleRule", {
+			SetProperty = function(self, name, value)
+				L.style_set(self, STYLE_PROPS, name, value)
+			end,
+			SetProperties = function(self, values)
+				set_all(self, STYLE_PROPS, values)
+			end,
+			GetProperty = function(self, name)
+				return L.style_values(self, STYLE_PROPS)[name]
+			end,
+			GetProperties = function(self)
+				return L.style_values(self, STYLE_PROPS)
+			end,
+			SetPropertyTransition = function(self, name, info)
+				L.style_set(self, STYLE_MOVES, name, info)
+			end,
+			SetPropertyTransitions = function(self, values)
+				local default = L.style_values(self, STYLE_MOVES)["*"]
+				set_all(self, STYLE_MOVES, values)
+				if default ~= nil and (values == nil or values["*"] == nil) then
+					L.style_set(self, STYLE_MOVES, "*", default)
+				end
+			end,
+			GetPropertyTransitions = function(self)
+				local all = L.style_values(self, STYLE_MOVES)
+				all["*"] = nil
+				return all
+			end,
+			SetDefaultPropertyTransition = function(self, info)
+				L.style_set(self, STYLE_MOVES, "*", info)
+			end,
+			GetDefaultPropertyTransition = function(self)
+				return L.style_values(self, STYLE_MOVES)["*"]
+			end,
+		})
+		add(getters, "StyleRule", {
+			SelectorError = function(self)
+				local got = selector(tostring(self.Selector or ""))
+				if type(got) == "string" then
+					return got
+				end
+				return ""
+			end,
+		})
+
+		add(methods, "StyleSheet", {
+			GetDerives = function(self)
+				local out = {}
+				for _, d in ipairs(derives_of(self)) do
+					local sheet = d.d.StyleSheet
+					if sheet then
+						table.insert(out, sheet)
+					end
+				end
+				return out
+			end,
+			SetDerives = function(self, sheets)
+				for _, child in ipairs(self:GetChildren()) do
+					if child.ClassName == "StyleDerive" then
+						child:Destroy()
+					end
+				end
+				for i, sheet in ipairs(sheets) do
+					local d = Instance.new("StyleDerive")
+					d.StyleSheet = sheet
+					d.Priority = i - 1
+					d.Parent = self
+				end
+				L.style_touch()
+			end,
+		})
+
+		add(methods, "StyleQuery", {
+			GetCondition = function(self, name)
+				return L.style_values(self, QUERY)[name]
+			end,
+			GetConditions = function(self)
+				return L.style_values(self, QUERY)
+			end,
+			SetCondition = function(self, name, value)
+				if QUERY_CONDITIONS[name] then
+					L.style_set(self, QUERY, name, value)
+				end
+			end,
+			SetConditions = function(self, values)
+				for name in pairs(L.style_values(self, QUERY)) do
+					L.style_set(self, QUERY, name, nil)
+				end
+				for name, v in pairs(values or {}) do
+					if QUERY_CONDITIONS[name] then
+						L.style_set(self, QUERY, name, v)
+					end
+				end
+			end,
+		})
+		add(getters, "StyleQuery", {
+			IsActive = function(self)
+				return query_active(self)
+			end,
+		})
+	end)()
+
+	-- Members' older spellings (mostly lower-case) that scripts written long
+	-- ago still use, and the names they go by now. Only asked once nothing
+	-- else answers, so a class's own member of that name always wins.
+	local OLDER_NAMES = {
+		-- Every instance
+		children = "GetChildren",
+		getChildren = "GetChildren",
+		clone = "Clone",
+		destroy = "Destroy",
+		remove = "Remove",
+		findFirstChild = "FindFirstChild",
+		isA = "IsA",
+		isDescendantOf = "IsDescendantOf",
+		childAdded = "ChildAdded",
+		changed = "Changed",
+		-- The game and its services
+		service = "GetService",
+		getService = "GetService",
+		getPlayers = "GetPlayers",
+		players = "GetPlayers",
+		playerFromCharacter = "GetPlayerFromCharacter",
+		getMinutesAfterMidnight = "GetMinutesAfterMidnight",
+		setMinutesAfterMidnight = "SetMinutesAfterMidnight",
+		findPartOnRay = "FindPartOnRay",
+		findPartsInRegion3 = "FindPartsInRegion3",
+		-- Parts, models and characters
+		breakJoints = "BreakJoints",
+		makeJoints = "MakeJoints",
+		resize = "Resize",
+		getMass = "GetMass",
+		takeDamage = "TakeDamage",
+		loadAnimation = "LoadAnimation",
+		lastForce = "GetLastForce",
+		-- Sounds, tools and click detectors
+		play = "Play",
+		stop = "Stop",
+		pause = "Pause",
+		equipped = "Equipped",
+		unequipped = "Unequipped",
+		mouseClick = "MouseClick",
+		keyDown = "KeyDown",
+	}
+
+	-- (found, value) for member `key` of `obj`, whose groups are `groups`.
+	function L.index(key_id, obj, key, groups)
+		local s = slot(key_id)
+		for _, group in ipairs(groups) do
+			local get = getters[group] and getters[group][key]
+			if get then
+				return true, get(obj, s)
+			end
+		end
+		local v = s.values[key]
+		if v ~= nil then
+			if v == NIL then
+				return true, nil
+			end
+			return true, v
+		end
+		for _, group in ipairs(groups) do
+			local p = props[group] and props[group][key]
+			if p ~= nil then
+				if p == NIL then
+					return true, nil
+				end
+				if enum_default[p] then
+					return true, resolve(p)
+				end
+				return true, p
+			end
+		end
+		local sig = s.signals[key]
+		if sig then
+			return true, sig
+		end
+		for _, group in ipairs(groups) do
+			local link = signals[group] and signals[group][key]
+			if link then
+				sig = new_signal()
+				s.signals[key] = sig
+				if type(link) == "function" then
+					link(obj, sig, s)
+				end
+				return true, sig
+			end
+		end
+		for _, group in ipairs(groups) do
+			local m = methods[group] and methods[group][key]
+			if m then
+				return true, function(self, ...)
+					CURRENT = s
+					return m(self, ...)
+				end
+			end
+		end
+		local plain = async_base(key)
+		if plain then
+			local ok, v = pcall(function()
+				return obj[plain]
+			end)
+			if ok and type(v) == "function" then
+				return true, v
+			end
+		end
+		-- An older spelling of a member: answer with today's.
+		local newer = OLDER_NAMES[key]
+		if newer then
+			local ok, v = pcall(function()
+				return obj[newer]
+			end)
+			if ok and v ~= nil then
+				return true, v
 			end
 		end
 		return false
 	end
 
-	local function compound_matches(c, e)
-		if c.class and not isa(e.class, e.obj, c.class) then
-			return false
-		end
-		if c.name and e.name ~= c.name then
-			return false
-		end
-		for _, t in ipairs(c.tags) do
-			if not e.tags[t] then
-				return false
+	-- `allowed`: the class database knows `key`, so it may be stored even
+	-- when the layer has nothing for it.
+	function L.new_index(key_id, obj, key, value, groups, allowed)
+		layer_writes += 1
+		local s = slot(key_id)
+		for _, group in ipairs(groups) do
+			local set = setters[group] and setters[group][key]
+			if set then
+				set(obj, value, s)
+				L.fire_changed(key_id, key)
+				return true
 			end
 		end
-		for _, s in ipairs(c.states) do
-			if gui_state_name(e) ~= s then
-				return false
+		local known = s.values[key] ~= nil or allowed
+		if not known then
+			for _, group in ipairs(groups) do
+				if (props[group] and props[group][key] ~= nil) or (getters[group] and getters[group][key]) then
+					known = true
+					break
+				end
 			end
 		end
-		for _, q in ipairs(c.queries) do
-			if not has_query(e, q) then
-				return false
+		if known then
+			local before = s.values[key]
+			s.values[key] = value == nil and NIL or value
+			if before ~= s.values[key] then
+				L.fire_changed(key_id, key)
 			end
-		end
-		return true
-	end
-
-	local function chain_matches(chain, n, path, depth)
-		if depth < 1 or not compound_matches(chain[n].c, path[depth]) then
-			return false
-		end
-		if n == 1 then
 			return true
 		end
-		if chain[n].comb == ">" then
-			return chain_matches(chain, n - 1, path, depth - 1)
-		end
-		for d = depth - 1, 1, -1 do
-			if chain_matches(chain, n - 1, path, d) then
+		return false
+	end
+
+	-- Whether the layer handles setting `key` itself for these groups.
+	function L.has_setter(groups, key)
+		for _, group in ipairs(groups) do
+			if setters[group] and setters[group][key] then
 				return true
 			end
 		end
 		return false
 	end
 
-	local function rule_list(base)
-		local list = {}
-		for i, child in ipairs(base:GetChildren()) do
-			if child.ClassName == "StyleRule" then
-				table.insert(list, { rule = child, at = rule_order[child] or (1e6 + i) })
-			end
-		end
-		table.sort(list, function(a, b)
-			return a.at < b.at
-		end)
-		for i, r in ipairs(list) do
-			list[i] = r.rule
-		end
-		return list
+	function L.signal()
+		return new_signal()
 	end
 
-	local function derives_of(sheet)
-		local list = {}
-		for i, child in ipairs(sheet:GetChildren()) do
-			if child.ClassName == "StyleDerive" then
-				table.insert(list, { d = child, p = tonumber(child.Priority) or 0, i = i })
-			end
-		end
-		table.sort(list, function(a, b)
-			if a.p == b.p then
-				return a.i < b.i
-			end
-			return a.p < b.p
-		end)
-		return list
-	end
-
-	local function collect_rules(base, parent_selector, chain, out, sheet)
-		for _, rule in ipairs(rule_list(base)) do
-			local text = nest(parent_selector, tostring(rule.Selector or ""))
-			local ancestry = table.clone(chain)
-			table.insert(ancestry, 1, rule)
-			local chains = selector(text)
-			if type(chains) == "table" then
-				table.insert(out, {
-					rule = rule,
-					chains = chains,
-					priority = tonumber(rule.Priority) or 0,
-					order = #out,
-					props = L.style_values(rule, STYLE_PROPS),
-					moves = L.style_values(rule, STYLE_MOVES),
-					ancestry = ancestry,
-					sheet = sheet,
-				})
-			end
-			collect_rules(rule, text, ancestry, out, sheet)
-		end
-	end
-
-	local function sheet_chain(sheet, list, seen)
-		if seen[sheet] then
+	-- Fires an object's event `key` with where the mouse is, if a script made it.
+	function L.fire_mouse(key_id, key)
+		local s = store[key_id]
+		local sig = s and s.signals[key]
+		if not sig then
 			return
 		end
-		seen[sheet] = true
-		local derives = derives_of(sheet)
-		for _, d in ipairs(derives) do
-			local other = d.d.StyleSheet
-			if other then
-				sheet_chain(other, list, seen)
-			end
+		local player = game:GetService("Players").LocalPlayer
+		local x, y = 0, 0
+		if player then
+			local m = player:GetMouse()
+			x, y = m.X, m.Y
 		end
-		table.insert(list, sheet)
+		sig:Fire(x, y)
 	end
 
-	local function sheet_rules(sheet)
-		local sheets = {}
-		sheet_chain(sheet, sheets, {})
-		local rules = {}
-		for _, s in ipairs(sheets) do
-			collect_rules(s, nil, {}, rules, s)
-		end
-		table.sort(rules, function(a, b)
-			if a.priority == b.priority then
-				return a.order < b.order
-			end
-			return a.priority < b.priority
-		end)
-		local token_sheets = {}
-		for i = #sheets, 1, -1 do
-			table.insert(token_sheets, sheets[i])
-		end
-		return rules, token_sheets
-	end
-
-	local function token(name, ancestry, sheets, depth)
-		for _, holder in ipairs(ancestry) do
-			local v = holder:GetAttribute(name)
-			if v ~= nil then
-				return v
-			end
-		end
-		for _, s in ipairs(sheets) do
-			local v = s:GetAttribute(name)
-			if v ~= nil then
-				return v
-			end
-		end
-		return nil
-	end
-
-	local function resolve_token(v, ancestry, sheets)
-		local depth = 0
-		while type(v) == "string" and string.sub(v, 1, 1) == "$" and depth < 16 do
-			v = token(string.sub(v, 2), ancestry, sheets)
-			depth += 1
-		end
-		return v
-	end
-
-	local function tween_info(v, ancestry, sheets)
-		v = resolve_token(v, ancestry, sheets)
-		if typeof(v) == "TweenInfo" then
-			return v
-		end
-		return nil
-	end
-
-	local function get(obj, prop)
-		local ok, v = pcall(function()
-			return obj[prop]
-		end)
-		if ok then
-			return v
-		end
-		return nil
-	end
-
-	local function set(obj, prop, v)
-		pcall(function()
-			obj[prop] = v
-		end)
-	end
-
-	local function fire_styled(obj, prop)
-		local w = styled_watch[obj]
-		if w then
-			if w[prop] then
-				w[prop]:Fire()
-			end
-			if w["*"] then
-				w["*"]:Fire()
-			end
+	function L.fire_event(key_id, key, ...)
+		local s = store[key_id]
+		local sig = s and s.signals[key]
+		if sig then
+			sig:Fire(...)
 		end
 	end
 
-	local function apply(obj, class, wanted, prev, now_styled)
-		local now = {}
-		for prop, e in pairs(wanted) do
-			local v = resolve_token(e.value, e.rule.ancestry, e.sheets)
-			if v ~= nil then
-				local cur = get(obj, prop)
-				local last = prev and prev[prop]
-				local ours = (last ~= nil and (cur == last.value or last.moving)) or cur == default_of(class, prop)
-				if ours then
-					local base = last and last.base
-					if base == nil then
-						base = cur
-					end
-					local entry = { value = v, base = base }
-					if last == nil or last.value ~= v or (cur ~= v and not last.moving) then
-						local move = e.rule.moves[prop] or e.rule.moves["*"]
-						local info = move and last ~= nil and tween_info(move, e.rule.ancestry, e.sheets)
-						if info and cur ~= v then
-							local ok = pcall(function()
-								service("TweenService"):Create(obj, info, { [prop] = v }):Play()
-							end)
-							entry.moving = ok
-							if not ok then
-								set(obj, prop, v)
-							end
-						else
-							set(obj, prop, v)
-						end
-						if last == nil or last.value ~= v then
-							fire_styled(obj, prop)
-						end
-					elseif last.moving and cur ~= v then
-						entry.moving = true
-					end
-					now[prop] = entry
-				end
-			end
+	-- The event for changes to member `key` of an object, made when first asked.
+	function L.changed_signal(key_id, key)
+		local s = slot(key_id)
+		s.changed = s.changed or {}
+		local sig = s.changed[key]
+		if not sig then
+			sig = new_signal()
+			s.changed[key] = sig
 		end
-		if prev then
-			for prop, last in pairs(prev) do
-				if now[prop] == nil then
-					if get(obj, prop) == last.value or last.moving then
-						set(obj, prop, last.base)
-					end
-					fire_styled(obj, prop)
-				end
-			end
-		end
-		if next(now) then
-			now_styled[obj] = now
-		end
+		return sig
 	end
 
-	local function make_phantom(obj, key, p, made_now)
-		local list = phantoms[obj]
-		local made = list and list[key]
-		if made and made.Parent ~= obj then
-			made = nil
-		end
-		if not made then
-			local ok, inst = pcall(Instance.new, p.class)
-			if not ok then
-				return nil
-			end
-			made = inst
-			made.Name = p.name or p.class
-			pcall(function()
-				made.Archivable = false
-			end)
-			made.Parent = obj
-		end
-		made_now[obj] = made_now[obj] or {}
-		made_now[obj][key] = made
-		return made
-	end
-
-	local function style_tree(root, rules, sheets, now_styled, made_now, seen)
-		local path = {}
-		local function visit(obj, depth)
-			if seen[obj] then
-				return
-			end
-			seen[obj] = true
-			local e = element(obj)
-			path[depth] = e
-			local wanted = {}
-			local phantom_wanted = {}
-			for _, r in ipairs(rules) do
-				for _, chain in ipairs(r.chains) do
-					if chain_matches(chain, #chain, path, depth) then
-						local p = chain.phantom
-						local target = wanted
-						if p then
-							local key = p.class .. "#" .. (p.name or "")
-							local pw = phantom_wanted[key]
-							if not pw then
-								pw = { p = p, wanted = {} }
-								phantom_wanted[key] = pw
-							end
-							target = pw.wanted
-						end
-						for prop, v in pairs(r.props) do
-							target[prop] = { value = v, rule = r, sheets = sheets }
-						end
-					end
-				end
-			end
-			for key, pw in pairs(phantom_wanted) do
-				local made = make_phantom(obj, key, pw.p, made_now)
-				if made then
-					seen[made] = true
-					if made.ClassName == "StyleQuery" then
-						for prop, entry in pairs(pw.wanted) do
-							if QUERY_CONDITIONS[prop] then
-								local v = resolve_token(entry.value, entry.rule.ancestry, sheets)
-								local was = L.style_values(made, QUERY)[prop]
-								if was ~= v then
-									L.style_set(made, QUERY, prop, v)
-								end
-							end
-						end
-					else
-						apply(made, made.ClassName, pw.wanted, styled[made], now_styled)
-					end
-				end
-			end
-			apply(obj, e.class, wanted, styled[obj], now_styled)
-			for _, child in ipairs(obj:GetChildren()) do
-				if not string.match(child.ClassName, "^Style") then
-					visit(child, depth + 1)
-				end
-			end
-			path[depth] = nil
-		end
-		visit(root, 1)
-	end
-
-	function L.style_step()
-		isa_cache = {}
-		local now_styled, made_now, seen = {}, {}, {}
-		for _, link in ipairs(L.style_links()) do
-			local sheet = link.StyleSheet
-			local root = link.Parent
-			if sheet and root and sheet:IsDescendantOf(game) then
-				local rules, sheets = sheet_rules(sheet)
-				style_tree(root, rules, sheets, now_styled, made_now, seen)
-			end
-		end
-		for obj, prev in pairs(styled) do
-			if not now_styled[obj] then
-				for prop, last in pairs(prev) do
-					if obj.Parent ~= nil and (get(obj, prop) == last.value or last.moving) then
-						set(obj, prop, last.base)
-					end
-					fire_styled(obj, prop)
-				end
-			end
-		end
-		for obj, list in pairs(phantoms) do
-			for key, made in pairs(list) do
-				if not (made_now[obj] and made_now[obj][key] == made) then
-					made:Destroy()
-				end
-			end
-		end
-		styled = now_styled
-		phantoms = made_now
-		for obj, w in pairs(styled_watch) do
-			if obj.Parent == nil and not styled[obj] then
-				styled_watch[obj] = nil
-			end
-		end
-		for obj in pairs(gui_states) do
-			if obj.Parent == nil then
-				gui_states[obj] = nil
-			end
-		end
-	end
-
-	function L.set_gui_state(obj, state)
-		gui_states[obj] = state ~= "Idle" and state or nil
-	end
-
-	add(methods, "Instance", {
-		GetStyled = function(self, prop)
-			local s = styled[self]
-			if s and s[prop] then
-				return s[prop].value
-			end
-			return self[prop]
-		end,
-		GetStyledPropertyChangedSignal = function(self, prop)
-			local w = styled_watch[self]
-			if not w then
-				w = {}
-				styled_watch[self] = w
-			end
-			if not w[prop] then
-				w[prop] = new_signal()
-			end
-			return w[prop]
-		end,
-		IsPropertyModified = function(self, prop)
-			local cur = self[prop]
-			local s = styled[self]
-			if s and s[prop] and cur == s[prop].value then
-				return false
-			end
-			return cur ~= default_of(self.ClassName, prop)
-		end,
-		ResetPropertyToDefault = function(self, prop)
-			local _ = self[prop]
-			self[prop] = default_of(self.ClassName, prop)
-			local s = styled[self]
-			if s and s[prop] then
-				s[prop].value = self[prop]
-			end
-			L.style_touch()
-		end,
-		QueryDescendants = function(self, text)
-			local chains = selector(tostring(text))
-			if type(chains) ~= "table" then
-				error("bad selector: " .. chains, 2)
-			end
-			local found, path = {}, { element(self) }
-			local function visit(obj, depth)
-				for _, child in ipairs(obj:GetChildren()) do
-					path[depth] = element(child)
-					for _, chain in ipairs(chains) do
-						if not chain.phantom and chain_matches(chain, #chain, path, depth) then
-							table.insert(found, child)
-							break
-						end
-					end
-					visit(child, depth + 1)
-					path[depth] = nil
-				end
-			end
-			visit(self, 2)
-			return found
-		end,
-	})
-	add(signals, "Instance", {
-		StyledPropertiesChanged = function(self, sig)
-			local w = styled_watch[self]
-			if not w then
-				w = {}
-				styled_watch[self] = w
-			end
-			w["*"] = sig
-		end,
-	})
-
-	add(getters, "GuiObject", {
-		GuiState = function(self)
-			local e = { obj = self, class = self.ClassName }
-			return Enum.GuiState[gui_state_name(e)]
-		end,
-	})
-
-	local function rules_changed(base)
-		L.style_touch()
-		local ok, sig = pcall(function()
-			return base.StyleRulesChanged
-		end)
-		if ok and sig then
+	function L.fire_changed(key_id, key)
+		L.input_actions_changed()
+		local s = store[key_id]
+		local sig = s and s.changed and s.changed[key]
+		if sig then
 			sig:Fire()
 		end
-	end
-
-	local function place_rules(base, list)
-		for i, rule in ipairs(list) do
-			rule_order[rule] = i
-			if rule.Parent ~= base then
-				rule.Parent = base
-			end
+		local any = s and s.signals.Changed
+		if any then
+			any:Fire(key)
 		end
 	end
 
-	add(methods, "StyleBase", {
-		GetStyleRules = function(self)
-			return rule_list(self)
+	-- Members every instance has, for objects that only stand in for one
+	-- (services and settings playlibre makes in Lua): (found, value).
+	local COMMON = {
+		GetPropertyChangedSignal = function(key_id, _, _, key)
+			return L.changed_signal(key_id, key)
 		end,
-		InsertStyleRule = function(self, rule, priority)
-			local list = rule_list(self)
-			local at = table.find(list, rule)
-			if at then
-				table.remove(list, at)
-			end
-			priority = tonumber(priority)
-			if priority == nil then
-				table.insert(list, rule)
-			else
-				table.insert(list, math.clamp(math.floor(priority) + 1, 1, #list + 1), rule)
-			end
-			place_rules(self, list)
-			rules_changed(self)
+		GetAttribute = function(key_id, _, _, key)
+			local a = slot(key_id).attributes
+			return a and a[key]
 		end,
-		SetStyleRules = function(self, rules)
-			for _, old in ipairs(rule_list(self)) do
-				if not table.find(rules, old) then
-					old.Parent = nil
-					rule_order[old] = nil
-				end
+		SetAttribute = function(key_id, _, _, key, value)
+			local s = slot(key_id)
+			s.attributes = s.attributes or {}
+			s.attributes[key] = value
+			L.fire_changed(key_id, "@" .. key)
+			local sig = s.signals.AttributeChanged
+			if sig then
+				sig:Fire(key)
 			end
-			place_rules(self, rules)
-			rules_changed(self)
 		end,
-	})
-	plain_signals("StyleBase", { "StyleRulesChanged" })
+		GetAttributes = function(key_id)
+			return table.clone(slot(key_id).attributes or {})
+		end,
+		GetAttributeChangedSignal = function(key_id, _, _, key)
+			return L.changed_signal(key_id, "@" .. key)
+		end,
+		IsA = function(_, name, _, other)
+			return other == name or other == "Instance"
+		end,
+		GetFullName = function(_, name)
+			return name
+		end,
+		FindFirstChild = function() end,
+		FindFirstChildOfClass = function() end,
+		FindFirstChildWhichIsA = function() end,
+		FindFirstAncestor = function() end,
+		FindFirstAncestorOfClass = function() end,
+		FindFirstAncestorWhichIsA = function() end,
+		FindFirstDescendant = function() end,
+		WaitForChild = function() end,
+		GetChildren = function()
+			return {}
+		end,
+		GetDescendants = function()
+			return {}
+		end,
+		IsDescendantOf = function(_, _, _, other)
+			return other == game
+		end,
+		IsAncestorOf = function()
+			return false
+		end,
+		Destroy = function() end,
+		ClearAllChildren = function() end,
+		GetTags = function()
+			return {}
+		end,
+		HasTag = function()
+			return false
+		end,
+		AddTag = function() end,
+		RemoveTag = function() end,
+	}
+	local COMMON_SIGNALS =
+		{ "Changed", "AttributeChanged", "ChildAdded", "ChildRemoved", "DescendantAdded", "DescendantRemoving", "AncestryChanged", "Destroying" }
 
-	local function set_all(self, prefix, values)
-		for name in pairs(L.style_values(self, prefix)) do
-			L.style_set(self, prefix, name, nil)
+	function L.common(key_id, name, key)
+		local m = COMMON[key]
+		if m then
+			return true, function(_, ...)
+				return m(key_id, name, nil, ...)
+			end
 		end
-		for name, v in pairs(values or {}) do
-			if v ~= nil then
-				L.style_set(self, prefix, name, v)
-			end
-		end
-	end
-
-	add(methods, "StyleRule", {
-		SetProperty = function(self, name, value)
-			L.style_set(self, STYLE_PROPS, name, value)
-		end,
-		SetProperties = function(self, values)
-			set_all(self, STYLE_PROPS, values)
-		end,
-		GetProperty = function(self, name)
-			return L.style_values(self, STYLE_PROPS)[name]
-		end,
-		GetProperties = function(self)
-			return L.style_values(self, STYLE_PROPS)
-		end,
-		SetPropertyTransition = function(self, name, info)
-			L.style_set(self, STYLE_MOVES, name, info)
-		end,
-		SetPropertyTransitions = function(self, values)
-			local default = L.style_values(self, STYLE_MOVES)["*"]
-			set_all(self, STYLE_MOVES, values)
-			if default ~= nil and (values == nil or values["*"] == nil) then
-				L.style_set(self, STYLE_MOVES, "*", default)
-			end
-		end,
-		GetPropertyTransitions = function(self)
-			local all = L.style_values(self, STYLE_MOVES)
-			all["*"] = nil
-			return all
-		end,
-		SetDefaultPropertyTransition = function(self, info)
-			L.style_set(self, STYLE_MOVES, "*", info)
-		end,
-		GetDefaultPropertyTransition = function(self)
-			return L.style_values(self, STYLE_MOVES)["*"]
-		end,
-	})
-	add(getters, "StyleRule", {
-		SelectorError = function(self)
-			local got = selector(tostring(self.Selector or ""))
-			if type(got) == "string" then
-				return got
-			end
-			return ""
-		end,
-	})
-
-	add(methods, "StyleSheet", {
-		GetDerives = function(self)
-			local out = {}
-			for _, d in ipairs(derives_of(self)) do
-				local sheet = d.d.StyleSheet
-				if sheet then
-					table.insert(out, sheet)
-				end
-			end
-			return out
-		end,
-		SetDerives = function(self, sheets)
-			for _, child in ipairs(self:GetChildren()) do
-				if child.ClassName == "StyleDerive" then
-					child:Destroy()
-				end
-			end
-			for i, sheet in ipairs(sheets) do
-				local d = Instance.new("StyleDerive")
-				d.StyleSheet = sheet
-				d.Priority = i - 1
-				d.Parent = self
-			end
-			L.style_touch()
-		end,
-	})
-
-	add(methods, "StyleQuery", {
-		GetCondition = function(self, name)
-			return L.style_values(self, QUERY)[name]
-		end,
-		GetConditions = function(self)
-			return L.style_values(self, QUERY)
-		end,
-		SetCondition = function(self, name, value)
-			if QUERY_CONDITIONS[name] then
-				L.style_set(self, QUERY, name, value)
-			end
-		end,
-		SetConditions = function(self, values)
-			for name in pairs(L.style_values(self, QUERY)) do
-				L.style_set(self, QUERY, name, nil)
-			end
-			for name, v in pairs(values or {}) do
-				if QUERY_CONDITIONS[name] then
-					L.style_set(self, QUERY, name, v)
-				end
-			end
-		end,
-	})
-	add(getters, "StyleQuery", {
-		IsActive = function(self)
-			return query_active(self)
-		end,
-	})
-end)()
-
--- Members' older spellings (mostly lower-case) that scripts written long
--- ago still use, and the names they go by now. Only asked once nothing
--- else answers, so a class's own member of that name always wins.
-local OLDER_NAMES = {
-	-- Every instance
-	children = "GetChildren",
-	getChildren = "GetChildren",
-	clone = "Clone",
-	destroy = "Destroy",
-	remove = "Remove",
-	findFirstChild = "FindFirstChild",
-	isA = "IsA",
-	isDescendantOf = "IsDescendantOf",
-	childAdded = "ChildAdded",
-	changed = "Changed",
-	-- The game and its services
-	service = "GetService",
-	getService = "GetService",
-	getPlayers = "GetPlayers",
-	players = "GetPlayers",
-	playerFromCharacter = "GetPlayerFromCharacter",
-	getMinutesAfterMidnight = "GetMinutesAfterMidnight",
-	setMinutesAfterMidnight = "SetMinutesAfterMidnight",
-	findPartOnRay = "FindPartOnRay",
-	findPartsInRegion3 = "FindPartsInRegion3",
-	-- Parts, models and characters
-	breakJoints = "BreakJoints",
-	makeJoints = "MakeJoints",
-	resize = "Resize",
-	getMass = "GetMass",
-	takeDamage = "TakeDamage",
-	loadAnimation = "LoadAnimation",
-	lastForce = "GetLastForce",
-	-- Sounds, tools and click detectors
-	play = "Play",
-	stop = "Stop",
-	pause = "Pause",
-	equipped = "Equipped",
-	unequipped = "Unequipped",
-	mouseClick = "MouseClick",
-	keyDown = "KeyDown",
-}
-
--- (found, value) for member `key` of `obj`, whose groups are `groups`.
-function L.index(key_id, obj, key, groups)
-	local s = slot(key_id)
-	for _, group in ipairs(groups) do
-		local get = getters[group] and getters[group][key]
-		if get then
-			return true, get(obj, s)
-		end
-	end
-	local v = s.values[key]
-	if v ~= nil then
-		if v == NIL then
-			return true, nil
-		end
-		return true, v
-	end
-	for _, group in ipairs(groups) do
-		local p = props[group] and props[group][key]
-		if p ~= nil then
-			if p == NIL then
-				return true, nil
-			end
-			if enum_default[p] then
-				return true, resolve(p)
-			end
-			return true, p
-		end
-	end
-	local sig = s.signals[key]
-	if sig then
-		return true, sig
-	end
-	for _, group in ipairs(groups) do
-		local link = signals[group] and signals[group][key]
-		if link then
-			sig = new_signal()
-			s.signals[key] = sig
-			if type(link) == "function" then
-				link(obj, sig, s)
+		if table.find(COMMON_SIGNALS, key) then
+			local s = slot(key_id)
+			local sig = s.signals[key]
+			if not sig then
+				sig = new_signal()
+				s.signals[key] = sig
 			end
 			return true, sig
 		end
-	end
-	for _, group in ipairs(groups) do
-		local m = methods[group] and methods[group][key]
-		if m then
-			return true, function(self, ...)
-				CURRENT = s
-				return m(self, ...)
-			end
+		if key == "Parent" then
+			return true, game
+		elseif key == "Archivable" then
+			return true, true
+		elseif key == "ClassName" or key == "Name" then
+			return true, name
 		end
-	end
-	local plain = async_base(key)
-	if plain then
-		local ok, v = pcall(function()
-			return obj[plain]
-		end)
-		if ok and type(v) == "function" then
-			return true, v
-		end
-	end
-	-- An older spelling of a member: answer with today's.
-	local newer = OLDER_NAMES[key]
-	if newer then
-		local ok, v = pcall(function()
-			return obj[newer]
-		end)
-		if ok and v ~= nil then
-			return true, v
-		end
-	end
-	return false
-end
-
--- `allowed`: the class database knows `key`, so it may be stored even
--- when the layer has nothing for it.
-function L.new_index(key_id, obj, key, value, groups, allowed)
-	layer_writes += 1
-	local s = slot(key_id)
-	for _, group in ipairs(groups) do
-		local set = setters[group] and setters[group][key]
-		if set then
-			set(obj, value, s)
-			L.fire_changed(key_id, key)
-			return true
-		end
-	end
-	local known = s.values[key] ~= nil or allowed
-	if not known then
-		for _, group in ipairs(groups) do
-			if (props[group] and props[group][key] ~= nil) or (getters[group] and getters[group][key]) then
-				known = true
-				break
-			end
-		end
-	end
-	if known then
-		local before = s.values[key]
-		s.values[key] = value == nil and NIL or value
-		if before ~= s.values[key] then
-			L.fire_changed(key_id, key)
-		end
-		return true
-	end
-	return false
-end
-
--- Whether the layer handles setting `key` itself for these groups.
-function L.has_setter(groups, key)
-	for _, group in ipairs(groups) do
-		if setters[group] and setters[group][key] then
-			return true
-		end
-	end
-	return false
-end
-
-function L.signal()
-	return new_signal()
-end
-
--- Fires an object's event `key` with where the mouse is, if a script made it.
-function L.fire_mouse(key_id, key)
-	local s = store[key_id]
-	local sig = s and s.signals[key]
-	if not sig then
-		return
-	end
-	local player = game:GetService("Players").LocalPlayer
-	local x, y = 0, 0
-	if player then
-		local m = player:GetMouse()
-		x, y = m.X, m.Y
-	end
-	sig:Fire(x, y)
-end
-
-function L.fire_event(key_id, key, ...)
-	local s = store[key_id]
-	local sig = s and s.signals[key]
-	if sig then
-		sig:Fire(...)
-	end
-end
-
--- The event for changes to member `key` of an object, made when first asked.
-function L.changed_signal(key_id, key)
-	local s = slot(key_id)
-	s.changed = s.changed or {}
-	local sig = s.changed[key]
-	if not sig then
-		sig = new_signal()
-		s.changed[key] = sig
-	end
-	return sig
-end
-
-function L.fire_changed(key_id, key)
-	L.input_actions_changed()
-	local s = store[key_id]
-	local sig = s and s.changed and s.changed[key]
-	if sig then
-		sig:Fire()
-	end
-	local any = s and s.signals.Changed
-	if any then
-		any:Fire(key)
-	end
-end
-
--- Members every instance has, for objects that only stand in for one
--- (services and settings playlibre makes in Lua): (found, value).
-local COMMON = {
-	GetPropertyChangedSignal = function(key_id, _, _, key)
-		return L.changed_signal(key_id, key)
-	end,
-	GetAttribute = function(key_id, _, _, key)
-		local a = slot(key_id).attributes
-		return a and a[key]
-	end,
-	SetAttribute = function(key_id, _, _, key, value)
-		local s = slot(key_id)
-		s.attributes = s.attributes or {}
-		s.attributes[key] = value
-		L.fire_changed(key_id, "@" .. key)
-		local sig = s.signals.AttributeChanged
-		if sig then
-			sig:Fire(key)
-		end
-	end,
-	GetAttributes = function(key_id)
-		return table.clone(slot(key_id).attributes or {})
-	end,
-	GetAttributeChangedSignal = function(key_id, _, _, key)
-		return L.changed_signal(key_id, "@" .. key)
-	end,
-	IsA = function(_, name, _, other)
-		return other == name or other == "Instance"
-	end,
-	GetFullName = function(_, name)
-		return name
-	end,
-	FindFirstChild = function() end,
-	FindFirstChildOfClass = function() end,
-	FindFirstChildWhichIsA = function() end,
-	FindFirstAncestor = function() end,
-	FindFirstAncestorOfClass = function() end,
-	FindFirstAncestorWhichIsA = function() end,
-	FindFirstDescendant = function() end,
-	WaitForChild = function() end,
-	GetChildren = function()
-		return {}
-	end,
-	GetDescendants = function()
-		return {}
-	end,
-	IsDescendantOf = function(_, _, _, other)
-		return other == game
-	end,
-	IsAncestorOf = function()
 		return false
-	end,
-	Destroy = function() end,
-	ClearAllChildren = function() end,
-	GetTags = function()
-		return {}
-	end,
-	HasTag = function()
-		return false
-	end,
-	AddTag = function() end,
-	RemoveTag = function() end,
-}
-local COMMON_SIGNALS =
-	{ "Changed", "AttributeChanged", "ChildAdded", "ChildRemoved", "DescendantAdded", "DescendantRemoving", "AncestryChanged", "Destroying" }
+	end
 
-function L.common(key_id, name, key)
-	local m = COMMON[key]
-	if m then
-		return true, function(_, ...)
-			return m(key_id, name, nil, ...)
+	function L.forget(keys)
+		for _, key_id in ipairs(keys) do
+			L.forget_input_action(key_id)
+			store[key_id] = nil
 		end
 	end
-	if table.find(COMMON_SIGNALS, key) then
-		local s = slot(key_id)
-		local sig = s.signals[key]
-		if not sig then
-			sig = new_signal()
-			s.signals[key] = sig
-		end
-		return true, sig
-	end
-	if key == "Parent" then
-		return true, game
-	elseif key == "Archivable" then
-		return true, true
-	elseif key == "ClassName" or key == "Name" then
-		return true, name
-	end
-	return false
-end
 
-function L.forget(keys)
-	for _, key_id in ipairs(keys) do
-		L.forget_input_action(key_id)
-		store[key_id] = nil
-	end
-end
+	------------------------------------------------------------------------------
+	-- Globals
+	------------------------------------------------------------------------------
 
-------------------------------------------------------------------------------
--- Globals
-------------------------------------------------------------------------------
-
-function L.globals()
-	State = Enum.HumanoidStateType
-	-- (task.synchronize and task.desynchronize are in bindings.rs.)
-	-- Profiler labels and memory categories: nothing to record them in.
-	local dbg = g.debug
-	dbg.profilebegin = function() end
-	dbg.profileend = function() end
-	dbg.setmemorycategory = function() end
-	dbg.resetmemorycategory = function() end
-	dbg.dumpcodesize = function() end
-	local NORMALS = {
-		Top = Vector3.new(0, 1, 0),
-		Bottom = Vector3.new(0, -1, 0),
-		Right = Vector3.new(1, 0, 0),
-		Left = Vector3.new(-1, 0, 0),
-		Back = Vector3.new(0, 0, 1),
-		Front = Vector3.new(0, 0, -1),
-	}
-	g.Vector3.FromNormalId = function(id)
-		return NORMALS[typeof(id) == "string" and id or id.Name] or Vector3.zero
-	end
-	g.Color3.toHSV = function(c)
-		return c:ToHSV()
-	end
-	g.ElapsedTime = function()
-		return elapsedTime()
-	end
-	g.PathWaypoint = table.freeze({
-		new = function(position, action, label)
-			return table.freeze({
-				Position = position or Vector3.zero,
-				Action = action or Enum.PathWaypointAction.Walk,
-				Label = label or "",
-			})
-		end,
-	})
-	g.Vector3.FromAxis = function(axis)
-		local n = typeof(axis) == "string" and axis or axis.Name
-		return n == "X" and Vector3.xAxis or n == "Y" and Vector3.yAxis or Vector3.zAxis
-	end
-	-- The newer lower-case spellings of the two above.
-	g.Vector3.fromNormalId = g.Vector3.FromNormalId
-	g.Vector3.fromAxis = g.Vector3.FromAxis
-	-- A new object like `existing`, with its properties but none of its children.
-	g.Instance.fromExisting = function(existing)
-		if typeof(existing) ~= "Instance" then
-			error("Instance.fromExisting expects an Instance", 2)
-		end
-		local archivable = existing.Archivable
-		existing.Archivable = true
-		local copy = existing:Clone()
-		existing.Archivable = archivable
-		copy:ClearAllChildren()
-		copy.Archivable = archivable
-		return copy
-	end
-	-- Content: a picture by address, or one a script draws (an EditableImage).
-	local function content(kind, uri, object)
-		return table.freeze({ SourceType = kind, Uri = uri, Object = object })
-	end
-	g.Content = table.freeze({
-		none = content("None", nil, nil),
-		fromUri = function(uri)
-			return content("Uri", tostring(uri), nil)
-		end,
-		fromAssetId = function(id)
-			return content("Uri", "rbxassetid://" .. tostring(id), nil)
-		end,
-		fromObject = function(obj)
-			if obj == nil then
-				error("Content.fromObject expects an EditableImage or EditableMesh", 2)
-			end
-			return content("Object", nil, obj)
-		end,
-	})
-	-- (SharedTable is in shared_table.rs.)
-	local shared_table = {}
-	g.shared = shared_table
-	g._G = shared_table
-	g.Game = game
-	g.Workspace = workspace
-	g.ypcall = pcall
-	g.Wait = g.wait
-	g.Spawn = g.spawn
-	g.Delay = g.delay
-	g.version = function()
-		return "0.1.0"
-	end
-	g.printidentity = function(prefix)
-		print((prefix or "Current identity is") .. " 2")
-	end
-
-	local function box(min, max)
-		return { CFrame = CFrame.new((min + max) / 2), Size = max - min, Min = min, Max = max }
-	end
-	local Region3Meta = {}
-	Region3Meta.__index = Region3Meta
-	Region3Meta.__tostring = function(r)
-		return tostring(r.CFrame.Position) .. "; " .. tostring(r.Size)
-	end
-	function Region3Meta:ExpandToGrid(resolution)
-		local half = self.Size / 2
-		local lo, hi = self.CFrame.Position - half, self.CFrame.Position + half
-		local function down(v)
-			return math.floor(v / resolution) * resolution
-		end
-		local function up(v)
-			return math.ceil(v / resolution) * resolution
-		end
-		return setmetatable(
-			box(Vector3.new(down(lo.X), down(lo.Y), down(lo.Z)), Vector3.new(up(hi.X), up(hi.Y), up(hi.Z))),
-			Region3Meta
-		)
-	end
-	g.Region3 = table.freeze({
-		new = function(min, max)
-			min, max = min or Vector3.zero, max or Vector3.zero
-			return setmetatable(box(min, max), Region3Meta)
-		end,
-	})
-	g.Region3int16 = g.Region3
-	local function int16(x, y, z)
-		return Vector3.new(math.floor(x or 0), math.floor(y or 0), math.floor(z or 0))
-	end
-	g.Vector3int16 = table.freeze({ new = int16 })
-	g.Vector2int16 = table.freeze({
-		new = function(x, y)
-			return Vector2.new(math.floor(x or 0), math.floor(y or 0))
-		end,
-	})
-
-	local RectMeta = {}
-	RectMeta.__index = function(r, k)
-		if k == "Width" then
-			return r.Max.X - r.Min.X
-		elseif k == "Height" then
-			return r.Max.Y - r.Min.Y
-		end
-	end
-	RectMeta.__tostring = function(r)
-		return tostring(r.Min) .. ", " .. tostring(r.Max)
-	end
-	g.Rect = table.freeze({
-		new = function(a, b, c, d)
-			if typeof(a) == "Vector2" then
-				return setmetatable({ Min = a, Max = b }, RectMeta)
-			end
-			return setmetatable({ Min = Vector2.new(a or 0, b or 0), Max = Vector2.new(c or 0, d or 0) }, RectMeta)
-		end,
-	})
-
-	local function flags(names)
-		return function(...)
-			local t = {}
-			for _, n in ipairs(names) do
-				t[n] = false
-			end
-			for _, v in ipairs({ ... }) do
-				local n = typeof(v) == "string" and v or v.Name
-				t[n] = true
-			end
-			return t
-		end
-	end
-	g.Faces = table.freeze({ new = flags({ "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
-	g.Axes = table.freeze({ new = flags({ "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
-
-	local FontMeta = {}
-	FontMeta.__index = FontMeta
-	FontMeta.__eq = function(a, b)
-		return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
-	end
-	FontMeta.__tostring = function(f)
-		return "Font { Family = " .. f.Family .. " }"
-	end
-	local ENUM_WEIGHTS = {
-		{ "Semibold", "SemiBold" }, { "Bold", "Bold" }, { "Black", "Heavy" }, { "Medium", "Medium" },
-		{ "Light", "Light" }, { "Italic", nil },
-	}
-	local function font(family, weight, style)
-		local f = setmetatable({
-			Family = family,
-			Weight = weight or Enum.FontWeight.Regular,
-			Style = style or Enum.FontStyle.Normal,
-		}, FontMeta)
-		f.Bold = f.Weight.Value >= 600
-		return f
-	end
-	g.Font = table.freeze({
-		new = font,
-		fromEnum = function(e)
-			local name = e and e.Name
-			if type(name) ~= "string" then
-				error("Font.fromEnum expects a Font", 2)
-			end
-			for _, w in ipairs(ENUM_WEIGHTS) do
-				local base = string.match(name, "^(.-)" .. w[1] .. "$")
-				if base and base ~= "" then
-					local style = w[1] == "Italic" and Enum.FontStyle.Italic or nil
-					local weight = w[2] and Enum.FontWeight[w[2]] or nil
-					return font("playlibre://fonts/" .. base, weight, style)
-				end
-			end
-			return font("playlibre://fonts/" .. name)
-		end,
-		fromName = function(name, weight, style)
-			return font("playlibre://fonts/" .. name, weight, style)
-		end,
-		fromId = function(id, weight, style)
-			return font("playlibre://fonts/" .. tostring(id), weight, style)
-		end,
-	})
-
-	local function section(name, props)
-		return stand_in(name, { props = props }, "settings:" .. name)
-	end
-	local settings_tree = {
-		Rendering = section(
-			"RenderSettings",
-			{ QualityLevel = "QualityLevel.Automatic", MeshPartDetailLevel = "MeshPartDetailLevel.DistanceBased", EditQualityLevel = "QualityLevel.Automatic" }
-		),
-		Physics = section("PhysicsSettings", { AllowSleep = true, PhysicsEnvironmentalThrottle = NIL, AreOwnersShown = false }),
-		Network = section("NetworkSettings", { IncomingReplicationLag = 0 }),
-		Diagnostics = section("DebugSettings", {}),
-	}
-	g.settings = function()
-		return settings_tree
-	end
-	local user_game_settings = stand_in("UserGameSettings", {
-		props = {
-			MasterVolume = 1,
-			SavedQualityLevel = "SavedQualitySetting.Automatic",
-			ComputerMovementMode = "ComputerMovementMode.UserChoice",
-			ComputerCameraMovementMode = "ComputerCameraMovementMode.UserChoice",
-			TouchMovementMode = "TouchMovementMode.UserChoice",
-			MouseSensitivity = 1,
-			RotationType = "RotationType.MovementRelative",
-			GamepadCameraSensitivity = 1,
-			Fullscreen = false,
-			GraphicsQualityLevel = 0,
-		},
-		signals = { "FullscreenChanged", "StudioModeChanged" },
-		methods = {
-			GetCameraYInvertValue = function()
-				return 1
-			end,
-			SetCameraYInvertVisible = function() end,
-			InFullScreen = function()
-				return false
-			end,
-			InStudioMode = function()
-				return false
-			end,
-		},
-	}, "settings:UserGameSettings")
-	local user_settings = stand_in("UserSettings", {
-		props = { GameSettings = user_game_settings },
-		methods = {
-			GetService = function(_, name)
-				if name == "UserGameSettings" then
-					return user_game_settings
-				end
-				error(tostring(name) .. " is not a valid service name", 0)
-			end,
-			IsUserFeatureEnabled = function()
-				return false
-			end,
-		},
-	}, "settings:UserSettings")
-	g.UserSettings = function()
-		return user_settings
-	end
-end
-
--- Touches ---------------------------------------------------------------
--- The app passes every finger on the screen here; scripts hear of them as
--- on the reference platform: TouchStarted, TouchMoved and TouchEnded with one InputObject
--- per finger (the same one from start to end, as the reference platform gives), InputBegan,
--- InputChanged and InputEnded with it too, and the gestures made of them:
--- TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchPinch,
--- TouchRotate and TouchSwipe.
-
-local UIS = "service:UserInputService"
--- How far a finger may wander and still be tapping (pixels), how long a
--- long press is, and how fast and far a swipe goes.
-local SLOP, LONG_PRESS, SWIPE_TIME, SWIPE_DISTANCE = 10, 0.5, 0.4, 50
-
-local fingers = {} -- id -> { obj, start, at, began, moved, gui }
-local order = {} -- ids, first finger first
-local gesture = { most = 0 } -- what the fingers on the screen are doing
-
-local function uis_event(name, ...)
-	L.fire_event(UIS, name, ...)
-end
-
-local function positions()
-	local out = {}
-	for _, id in order do
-		local f = fingers[id]
-		table.insert(out, Vector2.new(f.at.X, f.at.Y))
-	end
-	return out
-end
-
-local function two()
-	local a, b = fingers[order[1]], fingers[order[2]]
-	if a and b and not order[3] then
-		return a.at, b.at
-	end
-	return nil
-end
-
--- Ends whichever gestures are going on, as the reference platform does when a finger lifts.
-local function end_two(processed)
-	if gesture.pinch then
-		uis_event("TouchPinch", positions(), gesture.scale or 1, 0, Enum.UserInputState.End, processed)
-		gesture.pinch = nil
-	end
-	if gesture.rotate then
-		uis_event("TouchRotate", positions(), gesture.rotation or 0, 0, Enum.UserInputState.End, processed)
-		gesture.rotate = nil
-	end
-end
-
-function L.touch_event(id, phase, x, y, processed, t)
-	local at = Vector2.new(x, y)
-	local f = fingers[id]
-	if phase == "began" then
-		local obj = {
-			UserInputType = Enum.UserInputType.Touch,
-			UserInputState = Enum.UserInputState.Begin,
-			KeyCode = Enum.KeyCode.Unknown,
-			Position = Vector3.new(x, y - GUI_INSET, 0),
-			Delta = Vector3.zero,
+	function L.globals()
+		State = Enum.HumanoidStateType
+		-- (task.synchronize and task.desynchronize are in bindings.rs.)
+		-- Profiler labels and memory categories: nothing to record them in.
+		local dbg = g.debug
+		dbg.profilebegin = function() end
+		dbg.profileend = function() end
+		dbg.setmemorycategory = function() end
+		dbg.resetmemorycategory = function() end
+		dbg.dumpcodesize = function() end
+		local NORMALS = {
+			Top = Vector3.new(0, 1, 0),
+			Bottom = Vector3.new(0, -1, 0),
+			Right = Vector3.new(1, 0, 0),
+			Left = Vector3.new(-1, 0, 0),
+			Back = Vector3.new(0, 0, 1),
+			Front = Vector3.new(0, 0, -1),
 		}
-		function obj:IsA(class)
-			return class == "InputObject" or class == "Instance"
+		g.Vector3.FromNormalId = function(id)
+			return NORMALS[typeof(id) == "string" and id or id.Name] or Vector3.zero
 		end
-		function obj:IsModifierKeyDown()
-			return false
+		g.Color3.toHSV = function(c)
+			return c:ToHSV()
+		end
+		g.ElapsedTime = function()
+			return elapsedTime()
+		end
+		g.PathWaypoint = table.freeze({
+			new = function(position, action, label)
+				return table.freeze({
+					Position = position or Vector3.zero,
+					Action = action or Enum.PathWaypointAction.Walk,
+					Label = label or "",
+				})
+			end,
+		})
+		g.Vector3.FromAxis = function(axis)
+			local n = typeof(axis) == "string" and axis or axis.Name
+			return n == "X" and Vector3.xAxis or n == "Y" and Vector3.yAxis or Vector3.zAxis
+		end
+		-- The newer lower-case spellings of the two above.
+		g.Vector3.fromNormalId = g.Vector3.FromNormalId
+		g.Vector3.fromAxis = g.Vector3.FromAxis
+		-- A new object like `existing`, with its properties but none of its children.
+		g.Instance.fromExisting = function(existing)
+			if typeof(existing) ~= "Instance" then
+				error("Instance.fromExisting expects an Instance", 2)
+			end
+			local archivable = existing.Archivable
+			existing.Archivable = true
+			local copy = existing:Clone()
+			existing.Archivable = archivable
+			copy:ClearAllChildren()
+			copy.Archivable = archivable
+			return copy
+		end
+		-- Content: a picture by address, or one a script draws (an EditableImage).
+		local function content(kind, uri, object)
+			return table.freeze({ SourceType = kind, Uri = uri, Object = object })
+		end
+		g.Content = table.freeze({
+			none = content("None", nil, nil),
+			fromUri = function(uri)
+				return content("Uri", tostring(uri), nil)
+			end,
+			fromAssetId = function(id)
+				return content("Uri", "rbxassetid://" .. tostring(id), nil)
+			end,
+			fromObject = function(obj)
+				if obj == nil then
+					error("Content.fromObject expects an EditableImage or EditableMesh", 2)
+				end
+				return content("Object", nil, obj)
+			end,
+		})
+		-- (SharedTable is in shared_table.rs.)
+		local shared_table = {}
+		g.shared = shared_table
+		g._G = shared_table
+		g.Game = game
+		g.Workspace = workspace
+		g.ypcall = pcall
+		g.Wait = g.wait
+		g.Spawn = g.spawn
+		g.Delay = g.delay
+		g.version = function()
+			return "0.1.0"
+		end
+		g.printidentity = function(prefix)
+			print((prefix or "Current identity is") .. " 2")
+		end
+
+		local function box(min, max)
+			return { CFrame = CFrame.new((min + max) / 2), Size = max - min, Min = min, Max = max }
+		end
+		local Region3Meta = {}
+		Region3Meta.__index = Region3Meta
+		Region3Meta.__tostring = function(r)
+			return tostring(r.CFrame.Position) .. "; " .. tostring(r.Size)
+		end
+		function Region3Meta:ExpandToGrid(resolution)
+			local half = self.Size / 2
+			local lo, hi = self.CFrame.Position - half, self.CFrame.Position + half
+			local function down(v)
+				return math.floor(v / resolution) * resolution
+			end
+			local function up(v)
+				return math.ceil(v / resolution) * resolution
+			end
+			return setmetatable(
+				box(Vector3.new(down(lo.X), down(lo.Y), down(lo.Z)), Vector3.new(up(hi.X), up(hi.Y), up(hi.Z))),
+				Region3Meta
+			)
+		end
+		g.Region3 = table.freeze({
+			new = function(min, max)
+				min, max = min or Vector3.zero, max or Vector3.zero
+				return setmetatable(box(min, max), Region3Meta)
+			end,
+		})
+		g.Region3int16 = g.Region3
+		local function int16(x, y, z)
+			return Vector3.new(math.floor(x or 0), math.floor(y or 0), math.floor(z or 0))
+		end
+		g.Vector3int16 = table.freeze({ new = int16 })
+		g.Vector2int16 = table.freeze({
+			new = function(x, y)
+				return Vector2.new(math.floor(x or 0), math.floor(y or 0))
+			end,
+		})
+
+		local RectMeta = {}
+		RectMeta.__index = function(r, k)
+			if k == "Width" then
+				return r.Max.X - r.Min.X
+			elseif k == "Height" then
+				return r.Max.Y - r.Min.Y
+			end
+		end
+		RectMeta.__tostring = function(r)
+			return tostring(r.Min) .. ", " .. tostring(r.Max)
+		end
+		g.Rect = table.freeze({
+			new = function(a, b, c, d)
+				if typeof(a) == "Vector2" then
+					return setmetatable({ Min = a, Max = b }, RectMeta)
+				end
+				return setmetatable({ Min = Vector2.new(a or 0, b or 0), Max = Vector2.new(c or 0, d or 0) }, RectMeta)
+			end,
+		})
+
+		local function flags(names)
+			return function(...)
+				local t = {}
+				for _, n in ipairs(names) do
+					t[n] = false
+				end
+				for _, v in ipairs({ ... }) do
+					local n = typeof(v) == "string" and v or v.Name
+					t[n] = true
+				end
+				return t
+			end
+		end
+		g.Faces = table.freeze({ new = flags({ "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+		g.Axes = table.freeze({ new = flags({ "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+
+		local FontMeta = {}
+		FontMeta.__index = FontMeta
+		FontMeta.__eq = function(a, b)
+			return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
+		end
+		FontMeta.__tostring = function(f)
+			return "Font { Family = " .. f.Family .. " }"
+		end
+		local ENUM_WEIGHTS = {
+			{ "Semibold", "SemiBold" }, { "Bold", "Bold" }, { "Black", "Heavy" }, { "Medium", "Medium" },
+			{ "Light", "Light" }, { "Italic", nil },
+		}
+		local function font(family, weight, style)
+			local f = setmetatable({
+				Family = family,
+				Weight = weight or Enum.FontWeight.Regular,
+				Style = style or Enum.FontStyle.Normal,
+			}, FontMeta)
+			f.Bold = f.Weight.Value >= 600
+			return f
+		end
+		g.Font = table.freeze({
+			new = font,
+			fromEnum = function(e)
+				local name = e and e.Name
+				if type(name) ~= "string" then
+					error("Font.fromEnum expects a Font", 2)
+				end
+				for _, w in ipairs(ENUM_WEIGHTS) do
+					local base = string.match(name, "^(.-)" .. w[1] .. "$")
+					if base and base ~= "" then
+						local style = w[1] == "Italic" and Enum.FontStyle.Italic or nil
+						local weight = w[2] and Enum.FontWeight[w[2]] or nil
+						return font("playlibre://fonts/" .. base, weight, style)
+					end
+				end
+				return font("playlibre://fonts/" .. name)
+			end,
+			fromName = function(name, weight, style)
+				return font("playlibre://fonts/" .. name, weight, style)
+			end,
+			fromId = function(id, weight, style)
+				return font("playlibre://fonts/" .. tostring(id), weight, style)
+			end,
+		})
+
+		local function section(name, props)
+			return stand_in(name, { props = props }, "settings:" .. name)
+		end
+		local settings_tree = {
+			Rendering = section(
+				"RenderSettings",
+				{ QualityLevel = "QualityLevel.Automatic", MeshPartDetailLevel = "MeshPartDetailLevel.DistanceBased", EditQualityLevel = "QualityLevel.Automatic" }
+			),
+			Physics = section("PhysicsSettings", { AllowSleep = true, PhysicsEnvironmentalThrottle = NIL, AreOwnersShown = false }),
+			Network = section("NetworkSettings", { IncomingReplicationLag = 0 }),
+			Diagnostics = section("DebugSettings", {}),
+		}
+		g.settings = function()
+			return settings_tree
+		end
+		local user_game_settings = stand_in("UserGameSettings", {
+			props = {
+				MasterVolume = 1,
+				SavedQualityLevel = "SavedQualitySetting.Automatic",
+				ComputerMovementMode = "ComputerMovementMode.UserChoice",
+				ComputerCameraMovementMode = "ComputerCameraMovementMode.UserChoice",
+				TouchMovementMode = "TouchMovementMode.UserChoice",
+				MouseSensitivity = 1,
+				RotationType = "RotationType.MovementRelative",
+				GamepadCameraSensitivity = 1,
+				Fullscreen = false,
+				GraphicsQualityLevel = 0,
+			},
+			signals = { "FullscreenChanged", "StudioModeChanged" },
+			methods = {
+				GetCameraYInvertValue = function()
+					return 1
+				end,
+				SetCameraYInvertVisible = function() end,
+				InFullScreen = function()
+					return false
+				end,
+				InStudioMode = function()
+					return false
+				end,
+			},
+		}, "settings:UserGameSettings")
+		local user_settings = stand_in("UserSettings", {
+			props = { GameSettings = user_game_settings },
+			methods = {
+				GetService = function(_, name)
+					if name == "UserGameSettings" then
+						return user_game_settings
+					end
+					error(tostring(name) .. " is not a valid service name", 0)
+				end,
+				IsUserFeatureEnabled = function()
+					return false
+				end,
+			},
+		}, "settings:UserSettings")
+		g.UserSettings = function()
+			return user_settings
+		end
+	end
+end
+
+do
+	-- Touches ---------------------------------------------------------------
+	-- The app passes every finger on the screen here; scripts hear of them as
+	-- on the reference platform: TouchStarted, TouchMoved and TouchEnded with one InputObject
+	-- per finger (the same one from start to end, as the reference platform gives), InputBegan,
+	-- InputChanged and InputEnded with it too, and the gestures made of them:
+	-- TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchPinch,
+	-- TouchRotate and TouchSwipe.
+
+	local UIS = "service:UserInputService"
+	-- How far a finger may wander and still be tapping (pixels), how long a
+	-- long press is, and how fast and far a swipe goes.
+	local SLOP, LONG_PRESS, SWIPE_TIME, SWIPE_DISTANCE = 10, 0.5, 0.4, 50
+
+	local fingers = {} -- id -> { obj, start, at, began, moved, gui }
+	local order = {} -- ids, first finger first
+	local gesture = { most = 0 } -- what the fingers on the screen are doing
+
+	local function uis_event(name, ...)
+		L.fire_event(UIS, name, ...)
+	end
+
+	local function positions()
+		local out = {}
+		for _, id in order do
+			local f = fingers[id]
+			table.insert(out, Vector2.new(f.at.X, f.at.Y))
+		end
+		return out
+	end
+
+	local function two()
+		local a, b = fingers[order[1]], fingers[order[2]]
+		if a and b and not order[3] then
+			return a.at, b.at
+		end
+		return nil
+	end
+
+	-- Ends whichever gestures are going on, as the reference platform does when a finger lifts.
+	local function end_two(processed)
+		if gesture.pinch then
+			uis_event("TouchPinch", positions(), gesture.scale or 1, 0, Enum.UserInputState.End, processed)
+			gesture.pinch = nil
+		end
+		if gesture.rotate then
+			uis_event("TouchRotate", positions(), gesture.rotation or 0, 0, Enum.UserInputState.End, processed)
+			gesture.rotate = nil
+		end
+	end
+
+	function L.touch_event(id, phase, x, y, processed, t)
+		local at = Vector2.new(x, y)
+		local f = fingers[id]
+		if phase == "began" then
+			local obj = {
+				UserInputType = Enum.UserInputType.Touch,
+				UserInputState = Enum.UserInputState.Begin,
+				KeyCode = Enum.KeyCode.Unknown,
+				Position = Vector3.new(x, y - GUI_INSET, 0),
+				Delta = Vector3.zero,
+			}
+			function obj:IsA(class)
+				return class == "InputObject" or class == "Instance"
+			end
+			function obj:IsModifierKeyDown()
+				return false
+			end
+			end_two(processed)
+			f = { obj = obj, start = at, at = at, began = t, last = t, moved = false, gui = processed }
+			fingers[id] = f
+			table.insert(order, id)
+			gesture.most = math.max(gesture.most, #order)
+			if #order == 2 then
+				local a, b = two()
+				gesture.width = (a - b).Magnitude
+				gesture.angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
+			end
+			L.fire_input("began", obj, processed)
+			uis_event("TouchStarted", obj, processed)
+			return
+		end
+		if not f then
+			return
+		end
+		local obj = f.obj
+		if phase == "moved" then
+			local dt = math.max(t - f.last, 1 / 240)
+			local moved = at - f.at
+			f.at, f.last = at, t
+			obj.Delta = Vector3.new(moved.X, moved.Y, 0)
+			obj.Position = Vector3.new(x, y - GUI_INSET, 0)
+			obj.UserInputState = Enum.UserInputState.Change
+			uis_event("InputChanged", obj, processed)
+			uis_event("TouchMoved", obj, processed)
+			if not f.moved and (at - f.start).Magnitude > SLOP then
+				f.moved = true
+				if f.pressed then
+					uis_event("TouchLongPress", positions(), Enum.UserInputState.End, processed)
+					f.pressed = nil
+				end
+			end
+			if f.moved and id == order[1] then
+				local state = gesture.pan and Enum.UserInputState.Change or Enum.UserInputState.Begin
+				gesture.pan = true
+				uis_event("TouchPan", positions(), at - f.start, moved / dt, state, processed)
+			end
+			local a, b = two()
+			if a and gesture.width and gesture.width > 0 then
+				local scale = (a - b).Magnitude / gesture.width
+				local state = gesture.pinch and Enum.UserInputState.Change or Enum.UserInputState.Begin
+				local speed = (scale - (gesture.scale or 1)) / dt
+				gesture.pinch, gesture.scale = true, scale
+				uis_event("TouchPinch", positions(), scale, speed, state, processed)
+				local angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
+				local rotation = (angle - gesture.angle + 180) % 360 - 180
+				state = gesture.rotate and Enum.UserInputState.Change or Enum.UserInputState.Begin
+				speed = (rotation - (gesture.rotation or 0)) / dt
+				gesture.rotate, gesture.rotation = true, rotation
+				uis_event("TouchRotate", positions(), rotation, speed, state, processed)
+			end
+			return
+		end
+		-- The finger lifted.
+		obj.Position = Vector3.new(x, y - GUI_INSET, 0)
+		obj.Delta = Vector3.zero
+		obj.UserInputState = Enum.UserInputState.End
+		f.at = at
+		local held = t - f.began
+		local travelled = at - f.start
+		if f.pressed then
+			uis_event("TouchLongPress", positions(), Enum.UserInputState.End, processed)
+			L.gui_touch(x, y, "TouchLongPress", positions(), Enum.UserInputState.End)
+		elseif not f.moved and #order == 1 then
+			uis_event("TouchTap", { at }, processed)
+			L.gui_touch(x, y, "TouchTap", { at })
+			uis_event("TouchTapInWorld", at, processed)
+		elseif f.moved and held <= SWIPE_TIME and travelled.Magnitude >= SWIPE_DISTANCE then
+			local direction
+			if math.abs(travelled.X) > math.abs(travelled.Y) then
+				direction = travelled.X > 0 and Enum.SwipeDirection.Right or Enum.SwipeDirection.Left
+			else
+				direction = travelled.Y > 0 and Enum.SwipeDirection.Down or Enum.SwipeDirection.Up
+			end
+			uis_event("TouchSwipe", direction, gesture.most, processed)
 		end
 		end_two(processed)
-		f = { obj = obj, start = at, at = at, began = t, last = t, moved = false, gui = processed }
-		fingers[id] = f
-		table.insert(order, id)
-		gesture.most = math.max(gesture.most, #order)
-		if #order == 2 then
+		if id == order[1] and gesture.pan then
+			uis_event("TouchPan", positions(), travelled, Vector2.zero, Enum.UserInputState.End, processed)
+			gesture.pan = nil
+		end
+		L.fire_input("ended", obj, processed)
+		uis_event("TouchEnded", obj, processed)
+		fingers[id] = nil
+		table.remove(order, table.find(order, id))
+		if #order == 0 then
+			gesture = { most = 0 }
+		elseif #order == 2 then
 			local a, b = two()
 			gesture.width = (a - b).Magnitude
 			gesture.angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
 		end
-		L.fire_input("began", obj, processed)
-		uis_event("TouchStarted", obj, processed)
-		return
 	end
-	if not f then
-		return
-	end
-	local obj = f.obj
-	if phase == "moved" then
-		local dt = math.max(t - f.last, 1 / 240)
-		local moved = at - f.at
-		f.at, f.last = at, t
-		obj.Delta = Vector3.new(moved.X, moved.Y, 0)
-		obj.Position = Vector3.new(x, y - GUI_INSET, 0)
-		obj.UserInputState = Enum.UserInputState.Change
-		uis_event("InputChanged", obj, processed)
-		uis_event("TouchMoved", obj, processed)
-		if not f.moved and (at - f.start).Magnitude > SLOP then
-			f.moved = true
-			if f.pressed then
-				uis_event("TouchLongPress", positions(), Enum.UserInputState.End, processed)
-				f.pressed = nil
-			end
-		end
-		if f.moved and id == order[1] then
-			local state = gesture.pan and Enum.UserInputState.Change or Enum.UserInputState.Begin
-			gesture.pan = true
-			uis_event("TouchPan", positions(), at - f.start, moved / dt, state, processed)
-		end
-		local a, b = two()
-		if a and gesture.width and gesture.width > 0 then
-			local scale = (a - b).Magnitude / gesture.width
-			local state = gesture.pinch and Enum.UserInputState.Change or Enum.UserInputState.Begin
-			local speed = (scale - (gesture.scale or 1)) / dt
-			gesture.pinch, gesture.scale = true, scale
-			uis_event("TouchPinch", positions(), scale, speed, state, processed)
-			local angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
-			local rotation = (angle - gesture.angle + 180) % 360 - 180
-			state = gesture.rotate and Enum.UserInputState.Change or Enum.UserInputState.Begin
-			speed = (rotation - (gesture.rotation or 0)) / dt
-			gesture.rotate, gesture.rotation = true, rotation
-			uis_event("TouchRotate", positions(), rotation, speed, state, processed)
-		end
-		return
-	end
-	-- The finger lifted.
-	obj.Position = Vector3.new(x, y - GUI_INSET, 0)
-	obj.Delta = Vector3.zero
-	obj.UserInputState = Enum.UserInputState.End
-	f.at = at
-	local held = t - f.began
-	local travelled = at - f.start
-	if f.pressed then
-		uis_event("TouchLongPress", positions(), Enum.UserInputState.End, processed)
-		L.gui_touch(x, y, "TouchLongPress", positions(), Enum.UserInputState.End)
-	elseif not f.moved and #order == 1 then
-		uis_event("TouchTap", { at }, processed)
-		L.gui_touch(x, y, "TouchTap", { at })
-		uis_event("TouchTapInWorld", at, processed)
-	elseif f.moved and held <= SWIPE_TIME and travelled.Magnitude >= SWIPE_DISTANCE then
-		local direction
-		if math.abs(travelled.X) > math.abs(travelled.Y) then
-			direction = travelled.X > 0 and Enum.SwipeDirection.Right or Enum.SwipeDirection.Left
-		else
-			direction = travelled.Y > 0 and Enum.SwipeDirection.Down or Enum.SwipeDirection.Up
-		end
-		uis_event("TouchSwipe", direction, gesture.most, processed)
-	end
-	end_two(processed)
-	if id == order[1] and gesture.pan then
-		uis_event("TouchPan", positions(), travelled, Vector2.zero, Enum.UserInputState.End, processed)
-		gesture.pan = nil
-	end
-	L.fire_input("ended", obj, processed)
-	uis_event("TouchEnded", obj, processed)
-	fingers[id] = nil
-	table.remove(order, table.find(order, id))
-	if #order == 0 then
-		gesture = { most = 0 }
-	elseif #order == 2 then
-		local a, b = two()
-		gesture.width = (a - b).Magnitude
-		gesture.angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
-	end
-end
 
--- A finger held still for a while is a long press.
-function L.touch_tick(t)
-	if #order ~= 1 then
-		return
+	-- A finger held still for a while is a long press.
+	function L.touch_tick(t)
+		if #order ~= 1 then
+			return
+		end
+		local f = fingers[order[1]]
+		if not f.moved and not f.pressed and t - f.began >= LONG_PRESS then
+			f.pressed = true
+			uis_event("TouchLongPress", positions(), Enum.UserInputState.Begin, f.gui)
+			L.gui_touch(f.at.X, f.at.Y, "TouchLongPress", positions(), Enum.UserInputState.Begin)
+		end
 	end
-	local f = fingers[order[1]]
-	if not f.moved and not f.pressed and t - f.began >= LONG_PRESS then
-		f.pressed = true
-		uis_event("TouchLongPress", positions(), Enum.UserInputState.Begin, f.gui)
-		L.gui_touch(f.at.X, f.at.Y, "TouchLongPress", positions(), Enum.UserInputState.Begin)
-	end
-end
 
--- Whether the game wants the stick and jump button on screen: not when a
--- script set UserInputService.ModalEnabled, turned GuiService's
--- TouchControlsEnabled off, or moves the character itself
--- (DevTouchMovementMode Scriptable).
-function L.touch_controls_shown()
-	local uis = store[UIS]
-	if uis and uis.values.ModalEnabled == true then
-		return false
+	-- Whether the game wants the stick and jump button on screen: not when a
+	-- script set UserInputService.ModalEnabled, turned GuiService's
+	-- TouchControlsEnabled off, or moves the character itself
+	-- (DevTouchMovementMode Scriptable).
+	function L.touch_controls_shown()
+		local uis = store[UIS]
+		if uis and uis.values.ModalEnabled == true then
+			return false
+		end
+		local gui = store["service:GuiService"]
+		if gui and gui.values.TouchControlsEnabled == false then
+			return false
+		end
+		local ok, mode = pcall(function()
+			return game:GetService("Players").LocalPlayer.DevTouchMovementMode
+		end)
+		if ok and typeof(mode) == "EnumItem" and mode.Name == "Scriptable" then
+			return false
+		end
+		return true
 	end
-	local gui = store["service:GuiService"]
-	if gui and gui.values.TouchControlsEnabled == false then
-		return false
-	end
-	local ok, mode = pcall(function()
-		return game:GetService("Players").LocalPlayer.DevTouchMovementMode
-	end)
-	if ok and typeof(mode) == "EnumItem" and mode.Name == "Scriptable" then
-		return false
-	end
-	return true
-end
 
-function L.mouse_behavior()
-	local uis = store[UIS]
-	local v = uis and uis.values.MouseBehavior
-	local name = v ~= nil and string.match(tostring(v), "([^%.]+)$") or "Default"
-	return name, not (uis and uis.values.MouseIconEnabled == false)
+	function L.mouse_behavior()
+		local uis = store[UIS]
+		local v = uis and uis.values.MouseBehavior
+		local name = v ~= nil and string.match(tostring(v), "([^%.]+)$") or "Default"
+		return name, not (uis and uis.values.MouseIconEnabled == false)
+	end
 end
 
 -- The player's own controls, as the reference platform's PlayerModule hands
