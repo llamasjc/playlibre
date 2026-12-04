@@ -93,6 +93,19 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         })?,
     )?;
     layer.set(
+        "key_of",
+        lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,
+    )?;
+    layer.set(
+        "restart_sound",
+        lua.create_function(|lua, obj: Value| {
+            if let Some(id) = crate::bindings::as_instance(&obj) {
+                crate::bindings::host(lua).world.borrow_mut().sound_restarts.push(id);
+            }
+            Ok(())
+        })?,
+    )?;
+    layer.set(
         "keep",
         lua.create_function(|lua, (obj, key, value): (Value, String, Value)| {
             let Some(id) = crate::bindings::as_instance(&obj) else { return Ok(()) };
@@ -900,6 +913,12 @@ pub(crate) fn prompt_shown(lua: &Lua, prompt: InstanceId, shown: bool) -> Vec<cr
             .push(crate::ScriptError { script: "ProximityPrompt".to_owned(), message: err.to_string() });
     }
     crate::bindings::take_errors(lua)
+}
+
+/// The engine heard an audio player reach its end.
+pub(crate) fn audio_ended(lua: &Lua, id: InstanceId) -> mlua::Result<()> {
+    let obj = crate::bindings::push_instance(lua, id)?;
+    layer(lua)?.get::<Function>("audio_ended")?.call::<()>(obj)
 }
 
 pub(crate) fn fire_event(lua: &Lua, id: InstanceId, key: &str, args: MultiValue) -> mlua::Result<()> {

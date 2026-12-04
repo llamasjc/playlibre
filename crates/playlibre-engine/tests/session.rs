@@ -1371,3 +1371,64 @@ fn a_scripts_joint_transform_shows_in_the_final_pose() {
         - tree.get_vec3(character.root, Property::Position).unwrap().y;
     assert!(up > 1.5, "the arm is at {up}");
 }
+
+#[test]
+fn wired_audio_players_are_heard() {
+    let mut tree = world();
+    script(
+        &mut tree,
+        "Wire",
+        r#"
+        local function wire(a, b)
+            local w = Instance.new("Wire", a)
+            w.SourceInstance = a
+            w.TargetInstance = b
+        end
+        local horn = Instance.new("Part", workspace)
+        horn.Name = "Horn"
+        horn.Anchored = true
+        horn.Position = Vector3.new(0, 5, 0)
+        local p = Instance.new("AudioPlayer", horn)
+        p.Name = "Honk"
+        p.Asset = "playlibre://chime"
+        p.Volume = 2
+        local fader = Instance.new("AudioFader", horn)
+        fader.Volume = 0.5
+        local echo = Instance.new("AudioEcho", horn)
+        local emitter = Instance.new("AudioEmitter", horn)
+        local listener = Instance.new("AudioListener", workspace.CurrentCamera)
+        local out = Instance.new("AudioDeviceOutput", workspace)
+        wire(p, fader)
+        wire(fader, echo)
+        wire(echo, emitter)
+        wire(listener, out)
+        local idle = Instance.new("AudioPlayer", workspace)
+        idle.Asset = "playlibre://coin"
+        p:Play()
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let shared = session.runtime().tree().clone();
+    session.step(DT, CharacterInput::default());
+    let honk = {
+        let tree = shared.borrow();
+        let horn = tree.find_first_child(tree.workspace(), "Horn").unwrap().unwrap();
+        tree.find_first_child(horn, "Honk").unwrap().unwrap()
+    };
+    assert!(session.take_sound_restarts().contains(&honk));
+    let heard = playlibre_engine::sounds::audible_sounds(
+        &shared.borrow(),
+        Some(bevy::math::Vec3::new(0.0, 5.0, 40.0)),
+    );
+    assert_eq!(heard.len(), 1, "only the wired player");
+    let (id, sound) = &heard[0];
+    assert_eq!(*id, honk);
+    assert!(sound.playing && sound.name == "playlibre://chime");
+    assert!((sound.volume - 2.0 * 0.5 * 0.25).abs() < 1e-4, "{}", sound.volume);
+    assert_eq!(sound.position, Some(bevy::math::Vec3::new(0.0, 5.0, 0.0)));
+    assert!(matches!(sound.effects[..], [playlibre_engine::sound_effects::Effect::Echo { .. }]));
+
+    session.sound_ended(honk);
+    let heard = playlibre_engine::sounds::audible_sounds(&shared.borrow(), Some(bevy::math::Vec3::ZERO));
+    assert!(!heard[0].1.playing);
+}
