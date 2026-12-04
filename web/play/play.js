@@ -149,7 +149,7 @@ async function main() {
   }
   $('title').textContent = title;
   document.title = `${title} · Play in browser · PlayLibre`;
-  const name = me?.name || 'Player';
+  const name = me?.name || `Player${1000 + Math.floor(Math.random() * 9000)}`;
   say(me ? `Playing as ${name}.` : 'Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
