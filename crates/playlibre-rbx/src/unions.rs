@@ -393,8 +393,8 @@ fn decode(bytes: &[u8]) -> Option<Option<Triangles>> {
 /// same union elsewhere keeps the parts it was made from.
 #[derive(Default)]
 pub struct Copies {
-    by_number: HashMap<String, (usize, rbx_dom_weak::types::Ref)>,
-    by_mass: HashMap<String, (usize, rbx_dom_weak::types::Ref)>,
+    by_number: HashMap<String, (u64, rbx_dom_weak::types::Ref)>,
+    by_mass: HashMap<String, (u64, rbx_dom_weak::types::Ref)>,
 }
 
 /// A union's size and mass, which only the same shape shares.
@@ -416,18 +416,18 @@ impl Copies {
         let mut copies = Self::default();
         for inst in dom.descendants().filter(|i| is_union(i)) {
             let score = if graphics(inst).is_some() {
-                3 << 32
+                3u64 << 32
             } else if child_bytes(inst).is_some() {
                 2 << 32
             } else {
                 physics_bytes(inst)
                     .filter(|b| meshes::union_pieces(b).is_some())
-                    .map_or(0, |b| (1 << 32) + b.len())
+                    .map_or(0, |b| (1 << 32) + b.len() as u64)
             };
             if score == 0 {
                 continue;
             }
-            let keep = |map: &mut HashMap<String, (usize, rbx_dom_weak::types::Ref)>, key: String| {
+            let keep = |map: &mut HashMap<String, (u64, rbx_dom_weak::types::Ref)>, key: String| {
                 let entry = map.entry(key).or_insert((score, inst.referent()));
                 if score > entry.0 {
                     *entry = (score, inst.referent());

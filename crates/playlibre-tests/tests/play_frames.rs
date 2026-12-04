@@ -66,7 +66,7 @@ fn flat_share(image: &Image) -> f32 {
     let Some(data) = image.data.as_ref() else { return 0.0 };
     let mut counts = std::collections::HashMap::<[u8; 3], u32>::new();
     let mut n = 0u32;
-    for px in data.chunks_exact(4).step_by(7) {
+    for px in data.as_chunks::<4>().0.iter().step_by(7) {
         *counts.entry([px[0] / 8, px[1] / 8, px[2] / 8]).or_default() += 1;
         n += 1;
     }
@@ -79,7 +79,7 @@ fn blink_share(a: &Image, b: &Image, c: &Image) -> f32 {
     let diff = |x: &[u8], y: &[u8]| (0..3).map(|i| x[i].abs_diff(y[i]) as u32).sum::<u32>();
     let mut n = 0u32;
     let mut blinked = 0u32;
-    for ((pa, pb), pc) in a.chunks_exact(4).zip(b.chunks_exact(4)).zip(c.chunks_exact(4)) {
+    for ((pa, pb), pc) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).zip(c.as_chunks::<4>().0) {
         n += 1;
         if diff(pa, pb) > 90 && diff(pa, pc) < 15 {
             blinked += 1;

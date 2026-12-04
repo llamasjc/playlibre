@@ -376,8 +376,8 @@ impl Model {
             )
         };
         let mut looks: HashMap<(IVec3, i32, IVec2), Vec3> = HashMap::new();
-        for i in 0..self.positions.len() {
-            *looks.entry(key(i)).or_insert(Vec3::ZERO) += Vec3::from(self.normals[i]);
+        for (i, n) in self.normals.iter().enumerate().take(self.positions.len()) {
+            *looks.entry(key(i)).or_insert(Vec3::ZERO) += Vec3::from(*n);
         }
         let mut far = Model { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), size: self.size };
         for t in 0..triangles {
