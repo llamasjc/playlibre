@@ -22,6 +22,7 @@ pub mod net;
 pub mod npc;
 pub mod physics;
 pub mod pictures;
+mod ready;
 mod rep;
 mod rigid;
 pub mod seat;

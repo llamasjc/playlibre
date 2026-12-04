@@ -434,13 +434,28 @@ pub(crate) struct TerrainDrawn {
     materials: HashMap<Material, Handle<StandardMaterial>>,
     /// How far water's ripples have drifted (in texture repeats, 0 to 5).
     flowed: f32,
+    frame: u32,
+    /// Redrawn chunks wait hidden until the graphics card has their meshes,
+    /// then replace the old ones in one frame, so no hole shows between.
+    swap: Option<TerrainSwap>,
 }
+
+struct TerrainSwap {
+    old: Vec<Entity>,
+    new: Vec<Entity>,
+    waiting: Vec<(Entity, AssetId<Mesh>)>,
+    at: u32,
+}
+
+/// Frames redrawn chunks wait for their meshes at most.
+const SWAP_FRAMES: u32 = 30;
 
 /// How fast water's ripples drift by default (the terrain's WaterWaveSpeed).
 const WATER_WAVE_SPEED: f32 = 10.0;
 /// Texture repeats a second the ripples drift, for each unit of WaterWaveSpeed.
 const WATER_FLOW: f32 = 0.004;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_terrain(
     engine: NonSend<EngineState>,
     mut commands: Commands,
@@ -449,8 +464,27 @@ pub(crate) fn sync_terrain(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut drawn: Local<TerrainDrawn>,
     time: Res<Time>,
+    ready: Res<crate::ready::MeshesReady>,
 ) {
     let Some(textures) = textures else { return };
+    drawn.frame = drawn.frame.wrapping_add(1);
+    let frame = drawn.frame;
+    if let Some(mut swap) = drawn.swap.take() {
+        swap.waiting.retain(|(_, mesh)| !ready.take(*mesh));
+        if !swap.waiting.is_empty() && frame < swap.at {
+            drawn.swap = Some(swap);
+        } else {
+            for (_, mesh) in swap.waiting {
+                ready.forget(mesh);
+            }
+            for e in swap.old {
+                commands.entity(e).despawn();
+            }
+            for e in swap.new {
+                commands.entity(e).insert(Visibility::Inherited);
+            }
+        }
+    }
     let tree = engine.tree.borrow();
     let terrain = tree.terrain();
     // Water flows: its ripples drift along at the terrain's WaterWaveSpeed.
@@ -528,6 +562,14 @@ pub(crate) fn sync_terrain(
                 commands.entity(e).despawn();
             }
         }
+        if let Some(swap) = drawn.swap.take() {
+            for e in swap.old {
+                commands.entity(e).despawn();
+            }
+            for (_, mesh) in swap.waiting {
+                ready.forget(mesh);
+            }
+        }
     }
     drawn.terrain = terrain;
     drawn.version = version;
@@ -548,10 +590,24 @@ pub(crate) fn sync_terrain(
             redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
         }
     }
+    let mut swap = drawn.swap.take().unwrap_or(TerrainSwap {
+        old: Vec::new(),
+        new: Vec::new(),
+        waiting: Vec::new(),
+        at: frame + SWAP_FRAMES,
+    });
     for chunk in &redraw {
         if let Some((_, entities)) = drawn.chunks.remove(chunk) {
             for e in entities {
-                commands.entity(e).despawn();
+                if let Some(at) = swap.new.iter().position(|n| *n == e) {
+                    swap.new.swap_remove(at);
+                    if let Some(at) = swap.waiting.iter().position(|(n, _)| *n == e) {
+                        ready.forget(swap.waiting.swap_remove(at).1);
+                    }
+                    commands.entity(e).despawn();
+                } else {
+                    swap.old.push(e);
+                }
             }
         }
     }
@@ -565,14 +621,19 @@ pub(crate) fn sync_terrain(
                 .entry(material)
                 .or_insert_with(|| materials.add(material_for(&look(material), &textures)))
                 .clone();
-            entities.push(
-                commands
-                    .spawn((Mesh3d(meshes.add(mesh_of(faces))), MeshMaterial3d(handle), Transform::IDENTITY))
-                    .id(),
-            );
+            let mesh = meshes.add(mesh_of(faces));
+            ready.ask(mesh.id());
+            let id = mesh.id();
+            let e = commands
+                .spawn((Mesh3d(mesh), MeshMaterial3d(handle), Transform::IDENTITY, Visibility::Hidden))
+                .id();
+            swap.new.push(e);
+            swap.waiting.push((e, id));
+            entities.push(e);
         }
         drawn.chunks.insert(chunk, (fingerprint, entities));
     }
+    drawn.swap = Some(swap);
 }
 
 #[cfg(test)]

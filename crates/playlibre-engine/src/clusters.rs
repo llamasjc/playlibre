@@ -36,9 +36,11 @@ const MIN_MEMBERS: usize = 3;
 /// At most this many parts are merged in one check, so a big map clusters
 /// over a few frames instead of in one long one.
 const BUDGET: usize = 6000;
-/// Frames a new cluster is drawn before its parts (or the cluster it
-/// replaces) are hidden. The GPU needs a few frames before a new mesh
-/// draws, and hiding the parts at once made whole areas blink out.
+/// A new cluster stays hidden, its parts (or the cluster it replaces)
+/// drawn instead, until the graphics card has its mesh, then takes over in
+/// one frame: hiding the parts at once made whole areas blink out, and
+/// drawing both made them flicker as the two fought. It takes over after
+/// this many frames however things stand.
 const SWAP_FRAMES: u32 = 30;
 
 static COUNTS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
@@ -96,6 +98,7 @@ pub(crate) struct Clusters {
 
 struct Swap {
     cluster: Entity,
+    mesh: AssetId<Mesh>,
     old: Option<Entity>,
     at: u32,
 }
@@ -143,6 +146,8 @@ pub(crate) fn cluster_parts(
     mut parts: Query<PartView, With<PartLink>>,
     moved: Query<Entity, (With<PartLink>, Changes)>,
     clusters: Query<&Cluster>,
+    mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
+    ready: Res<crate::ready::MeshesReady>,
 ) {
     let _timed = crate::view::TimedSync(web_time::Instant::now());
     let state = &mut *state;
@@ -174,15 +179,20 @@ pub(crate) fn cluster_parts(
     broken.sort_unstable();
     broken.dedup();
     for cluster in broken {
-        dissolve(&mut commands, state, &mut parts, &clusters, cluster);
+        dissolve(&mut commands, state, &mut parts, &clusters, &ready, cluster);
     }
 
     let due: Vec<Swap> = {
-        let (due, waiting) = std::mem::take(&mut state.swaps).into_iter().partition(|s| frame >= s.at);
+        let (due, waiting) =
+            std::mem::take(&mut state.swaps).into_iter().partition(|s| ready.take(s.mesh) || frame >= s.at);
         state.swaps = waiting;
         due
     };
     for swap in due {
+        ready.forget(swap.mesh);
+        if let Ok(mut visibility) = shown.get_mut(swap.cluster) {
+            *visibility = Visibility::Visible;
+        }
         if let Ok(cluster) = clusters.get(swap.cluster) {
             for member in &cluster.members {
                 if state.member_of.get(member) == Some(&swap.cluster)
@@ -274,11 +284,14 @@ pub(crate) fn cluster_parts(
                 materials.add(material)
             })
             .clone();
+        let mesh = meshes.add(mesh);
+        ready.ask(mesh.id());
+        let mesh_id = mesh.id();
         let mut cluster = commands.spawn((
-            Mesh3d(meshes.add(mesh)),
+            Mesh3d(mesh),
             MeshMaterial3d(material),
             Transform::IDENTITY,
-            Visibility::Visible,
+            Visibility::Hidden,
             aabb,
         ));
         if !surface.2 {
@@ -290,7 +303,7 @@ pub(crate) fn cluster_parts(
         }
         commands.entity(cluster).insert(Cluster { key, members });
         state.by_key.insert(key, cluster);
-        state.swaps.push(Swap { cluster, old, at: frame + SWAP_FRAMES });
+        state.swaps.push(Swap { cluster, mesh: mesh_id, old, at: frame + SWAP_FRAMES });
         CHURN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     use std::sync::atomic::Ordering::Relaxed;
@@ -305,16 +318,19 @@ fn dissolve(
     state: &mut Clusters,
     parts: &mut Query<PartView, With<PartLink>>,
     clusters: &Query<&Cluster>,
+    ready: &crate::ready::MeshesReady,
     cluster: Entity,
 ) {
     let Ok(found) = clusters.get(cluster) else {
         return;
     };
     CHURN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(at) = state.swaps.iter().position(|s| s.cluster == cluster)
-        && let Some(old) = state.swaps.remove(at).old
-    {
-        commands.entity(old).despawn();
+    if let Some(at) = state.swaps.iter().position(|s| s.cluster == cluster) {
+        let swap = state.swaps.remove(at);
+        ready.forget(swap.mesh);
+        if let Some(old) = swap.old {
+            commands.entity(old).despawn();
+        }
     }
     if state.by_key.get(&found.key) == Some(&cluster) {
         state.by_key.remove(&found.key);
