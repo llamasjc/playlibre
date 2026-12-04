@@ -81,7 +81,7 @@ pub(crate) struct HostLanes {
     /// The main VM's: the lanes.
     pool: RefCell<Vec<Lua>>,
     /// The main VM's: which lane (from 1) each Actor's scripts run in.
-    actor_lane: RefCell<HashMap<InstanceId, usize>>,
+    actor_lane: RefCell<foldhash::HashMap<InstanceId, usize>>,
     /// Work for the next parallel phase.
     pub(crate) parallel: RefCell<Vec<Job>>,
     /// Threads that synchronized during the phase.
