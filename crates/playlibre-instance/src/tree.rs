@@ -1438,9 +1438,24 @@ impl InstanceTree {
         std::mem::take(&mut self.changes)
     }
 
+    /// Moves every change recorded since the last call into `into` (emptied
+    /// first), keeping both buffers' room.
+    pub fn take_changes(&mut self, into: &mut Vec<Change>) {
+        if into.capacity() > 1 << 14 {
+            *into = Vec::new();
+        }
+        into.clear();
+        std::mem::swap(&mut self.changes, into);
+    }
+
+    /// Forgets every change recorded since the last call.
+    pub fn clear_changes(&mut self) {
+        self.changes.clear();
+    }
+
     /// Number of live slots (destroyed but unpurged instances included).
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.data.is_some()).count()
+        self.held()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -185,7 +185,7 @@ pub(crate) fn mesh_look(tree: &InstanceTree, part: InstanceId) -> Option<MeshLoo
     let child = children.iter().copied().find(|c| match tree.class(*c) {
         Ok(ClassKind::SpecialMesh) => true,
         Ok(ClassKind::Other) => {
-            matches!(tree.get_string(*c, Property::OtherClass).as_deref(), Some("BlockMesh" | "CylinderMesh"))
+            matches!(tree.get_str(*c, Property::OtherClass), Some("BlockMesh" | "CylinderMesh"))
         }
         _ => false,
     })?;
@@ -303,6 +303,8 @@ struct PartSync {
     /// Each surface appearance a drawn part uses, to the part, and back.
     appearance_part: FastMap<InstanceId, InstanceId>,
     part_appearance: FastMap<InstanceId, InstanceId>,
+    work: Vec<InstanceId>,
+    once: FastSet<InstanceId>,
 }
 
 impl PartSync {
@@ -410,9 +412,12 @@ fn blend_moving(
     entities: Res<PartEntities>,
     mut parts: Query<&mut Transform, With<PartLink>>,
     mut blended: Local<FastSet<InstanceId>>,
+    mut now: Local<FastSet<InstanceId>>,
+    mut members: Local<FastMap<InstanceId, Vec<InstanceId>>>,
+    mut group: Local<Vec<InstanceId>>,
 ) {
     let tree = engine.tree.borrow();
-    let mut now: FastSet<InstanceId> = FastSet::default();
+    now.clear();
     let pose = |id: InstanceId| {
         let pos = tree.get_vec3(id, Property::Position)?;
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
@@ -420,7 +425,11 @@ fn blend_moving(
     };
     if let Some(physics) = engine.session.as_ref().filter(|_| engine.is_playing()).map(|s| s.physics()) {
         let a = physics.blend_amount();
-        let mut members: FastMap<InstanceId, Vec<InstanceId>> = FastMap::default();
+        members.retain(|_, parts| {
+            let used = !parts.is_empty();
+            parts.clear();
+            used
+        });
         for (member, root) in physics.welded_to() {
             members.entry(root).or_default().push(member);
         }
@@ -431,7 +440,8 @@ fn blend_moving(
             }
             let (shown, turn) = blend.at(a);
             let (shown, after) = (to_bevy(shown), to_bevy(blend.after.0));
-            let mut group = vec![id];
+            group.clear();
+            group.push(id);
             group.extend(members.get(&id).into_iter().flatten().copied());
             if tree.name(id) == Ok(playlibre_script::names::character::ROOT_PART)
                 && let Some(model) = tree.parent(id).ok().flatten()
@@ -440,7 +450,7 @@ fn blend_moving(
                     tree.descendants_of_class(model, ClassKind::Part).into_iter().filter(|p| *p != id),
                 );
             }
-            for part in group {
+            for &part in group.iter() {
                 if !now.insert(part) {
                     continue;
                 }
@@ -466,7 +476,7 @@ fn blend_moving(
             t.rotation = rotation;
         }
     }
-    *blended = now;
+    std::mem::swap(&mut *blended, &mut *now);
 }
 
 /// How long the last frame's game step (scripts and physics) took, in seconds.
@@ -548,7 +558,7 @@ fn sync_parts(
     let mut tree = engine.tree.borrow_mut();
     // While playing, the session reads the change journal (for Changed events).
     if !engine.is_playing() {
-        tree.drain_changes();
+        tree.clear_changes();
     }
     // Nothing of the 3D view shows behind a loading screen: keep up only now
     // and then (so the world is there when it goes), leaving the frames to
@@ -601,7 +611,10 @@ fn sync_parts(
     let incremental =
         scan && !full && !periodic && moved_epoch == sync.moved_epoch && came_or_went.len() < 20_000;
 
-    let mut work: Vec<InstanceId> = Vec::new();
+    let mut work = std::mem::take(&mut sync.work);
+    let mut once = std::mem::take(&mut sync.once);
+    work.clear();
+    once.clear();
     // Surfaces that changed without their part changing.
     let mut resurfaced = Vec::new();
     let every_surface = sync.surface_changes(&tree, tree_ptr, &mut resurfaced);
@@ -622,7 +635,6 @@ fn sync_parts(
     } else {
         let (_, touched) = tree.touched_since(sync.read);
         let PartEntities(spawned, seen) = &*entities;
-        let mut once = FastSet::default();
         for id in touched {
             if spawned.contains_key(id)
                 && once.insert(*id)
@@ -671,7 +683,7 @@ fn sync_parts(
     if incremental {
         sync.structure = tree.workspace_structure();
         let PartEntities(spawned, seen) = &mut *entities;
-        let mut once = FastSet::default();
+        once.clear();
         let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
         for id in came_or_went {
             if !once.insert(*id) {
@@ -786,7 +798,7 @@ fn sync_parts(
     VIEW_FILLING.store(sync.pending, std::sync::atomic::Ordering::Relaxed);
     let PartEntities(spawned, seen) = &mut *entities;
 
-    for id in work {
+    for id in work.drain(..) {
         let revision = tree.revision(id).unwrap_or(0);
         let (Some(pos), Some(size)) =
             (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Size))
@@ -808,9 +820,9 @@ fn sync_parts(
             _ => Material::Plastic,
         };
         let mesh_file =
-            PartMeshFile(tree.get_string(id, Property::MeshId).unwrap_or_default().trim().to_owned());
+            PartMeshFile(tree.get_str(id, Property::MeshId).unwrap_or_default().trim().to_owned());
         let mesh_texture =
-            PartMeshTexture(tree.get_string(id, Property::MeshTexture).unwrap_or_default().trim().to_owned());
+            PartMeshTexture(tree.get_str(id, Property::MeshTexture).unwrap_or_default().trim().to_owned());
         // A model is stretched over the part's whole box.
         let mut shape = if mesh_file.0.is_empty() { part_shape(&tree, id) } else { PartShape::Block };
         let drawn = drawn_size(&tree, id, size);
@@ -910,6 +922,8 @@ fn sync_parts(
             None => {} // spawned this frame; commands not applied yet
         }
     }
+    sync.work = work;
+    sync.once = once;
 }
 
 // ---------------------------------------------------------------------------

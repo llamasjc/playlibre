@@ -265,6 +265,7 @@ pub(crate) struct Conn {
     magic_seen: bool,
     /// Bytes from the wire not yet decrypted.
     wire_in: Vec<u8>,
+    read_buf: Vec<u8>,
     /// Decrypted bytes not yet split into messages.
     received: Vec<u8>,
     /// Messages waiting to be encrypted (until the keys are agreed).
@@ -400,6 +401,7 @@ impl Conn {
             since: Instant::now(),
             magic_seen: false,
             wire_in: Vec::new(),
+            read_buf: Vec::new(),
             received: Vec::new(),
             plain_out: Vec::new(),
             unsent: Vec::new(),
@@ -695,7 +697,8 @@ impl Conn {
     /// [`receive`](Self::receive), with `rep` messages as operations on a
     /// typed connection.
     pub(crate) fn receive_all(&mut self) -> Vec<Incoming> {
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = std::mem::take(&mut self.read_buf);
+        buf.resize(256 * 1024, 0);
         let mut taken = 0;
         // Messages still waiting from last time come first: no more is read
         // until they're down to one step's worth.
@@ -713,6 +716,7 @@ impl Conn {
                 Err(_) => self.closed = true,
             }
         }
+        self.read_buf = buf;
         self.open_frames();
         if !self.ready() && self.since.elapsed() > HANDSHAKE_TIMEOUT {
             // Not PlayLibre, or an older or newer one that can't agree keys.
@@ -4306,9 +4310,11 @@ impl PlaySession {
         joined.glide(&mut tree.borrow_mut());
 
         let at = Instant::now();
-        let changes = tree.borrow_mut().drain_changes();
+        let mut changes = std::mem::take(&mut self.changes);
+        tree.borrow_mut().take_changes(&mut changes);
         let errors = self.runtime.fire_changes(&changes);
         self.collect(errors);
+        self.changes = changes;
         let mut change_events = at.elapsed().as_secs_f64();
         let at = Instant::now();
         let errors = self.runtime.advance(dt as f64);
