@@ -1440,7 +1440,8 @@ pub struct GraphicsQuality {
     since_drop: f32,
     /// Automatic turned edge smoothing off; it stays off until a manual pick.
     smoothing_dropped: bool,
-    applied: Option<u8>,
+    look: Option<u8>,
+    applied: Option<(u8, u8)>,
     /// A phone or tablet: see [`GraphicsQuality::phone`].
     phone: bool,
     /// Drawing on the processor, without a graphics driver.
@@ -1477,6 +1478,7 @@ impl GraphicsQuality {
             fast_for: 0.0,
             since_drop: 0.0,
             smoothing_dropped: false,
+            look: None,
             applied: None,
             phone: false,
             software: false,
@@ -1639,7 +1641,7 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.level < if self.phone { 8 } else { 7 } {
+        if self.look() < if self.phone { 8 } else { 7 } {
             bevy::light::ShadowFilteringMethod::Hardware2x2
         } else {
             bevy::light::ShadowFilteringMethod::Gaussian
@@ -1681,10 +1683,14 @@ impl GraphicsQuality {
         self.level >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
     }
 
+    fn look(&self) -> u8 {
+        self.look.unwrap_or(self.level)
+    }
+
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; below level 8 they are smoothed after drawing (FXAA) instead.
     pub fn msaa(&self) -> bool {
-        self.smoothing() && self.level >= 8
+        self.look() >= 8 && !self.smoothing_dropped
     }
 
     /// Whether the graphics card skips whatever is hidden behind nearer
@@ -1698,11 +1704,11 @@ impl GraphicsQuality {
     }
 
     pub fn bloom(&self) -> bool {
-        self.level >= if self.phone { 8 } else { 6 }
+        self.look() >= if self.phone { 8 } else { 6 }
     }
 
     pub fn neon_bloom(&self) -> bool {
-        self.level >= if self.phone { 6 } else { 4 }
+        self.look() >= if self.phone { 6 } else { 4 }
     }
 
     /// How many point and spot lights are drawn (the nearest ones).
@@ -1781,13 +1787,17 @@ fn auto_quality(
     } else {
         quality.frame((time.delta_secs() - step.0).max(0.0));
     }
-    if quality.applied == Some(quality.level) {
+    if !quality.auto || busy || quality.look.is_none() {
+        quality.look = Some(quality.level);
+    }
+    let look = quality.look();
+    if quality.applied == Some((quality.level, look)) {
         return;
     }
-    if quality.auto && quality.level < 4 {
+    if quality.auto && look < 4 {
         quality.smoothing_dropped = true;
     }
-    quality.applied = Some(quality.level);
+    quality.applied = Some((quality.level, look));
     let msaa = if quality.msaa() { Msaa::Sample4 } else { Msaa::Off };
     let fxaa = bevy::anti_alias::fxaa::Fxaa { enabled: quality.smoothing() && !quality.msaa(), ..default() };
     for (entity, mut projection, mut samples) in &mut cameras {
