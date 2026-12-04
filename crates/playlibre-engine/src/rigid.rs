@@ -75,7 +75,6 @@ pub(crate) struct Spec {
     pub id: InstanceId,
     pub role: Role,
     pub pos: Vec3,
-    pub rot: Quat,
     /// The orientation as the tree has it (degrees), to notice when it changes.
     pub orientation: Vec3,
     pub size: Vec3,
@@ -101,6 +100,12 @@ struct Key {
     can_collide: bool,
     density: u32,
     elasticity: u32,
+}
+
+impl Spec {
+    fn rot(&self) -> Quat {
+        crate::physics::orientation_quat(self.orientation)
+    }
 }
 
 impl Key {
@@ -498,7 +503,7 @@ impl Rigid {
                 continue;
             }
             let Some(entry) = self.parts.get(&spec.id) else { continue };
-            let (under, middle) = submerged(voxels, spec.pos, spec.rot, spec.size);
+            let (under, middle) = submerged(voxels, spec.pos, spec.rot(), spec.size);
             if under <= 0.0 {
                 continue;
             }
@@ -557,7 +562,7 @@ impl Rigid {
             if self.parts.get(&spec.id).is_some_and(|e| e.key != key) {
                 self.remove_entry(spec.id);
             }
-            let pose = pose_of(spec.pos, spec.rot);
+            let pose = || pose_of(spec.pos, spec.rot());
             if !self.parts.contains_key(&spec.id) {
                 let builder = match spec.role {
                     Role::Fixed => RigidBodyBuilder::fixed(),
@@ -567,7 +572,7 @@ impl Rigid {
                         .angvel(rv(spins.get(&spec.id).copied().unwrap_or_default()))
                         .soft_ccd_prediction(SOFT_CCD),
                 };
-                let body = self.world.insert_body(builder.pose(pose).user_data(id_bits(spec.id)));
+                let body = self.world.insert_body(builder.pose(pose()).user_data(id_bits(spec.id)));
                 let bodies = &mut self.world.bodies;
                 let collider =
                     self.world.colliders.insert_with_parent(collider_for(spec, Pose::IDENTITY), body, bodies);
@@ -599,10 +604,11 @@ impl Rigid {
             match spec.role {
                 Role::Fixed => {
                     if moved {
-                        body.set_position(pose, true);
+                        body.set_position(pose(), true);
                     }
                 }
                 Role::Kinematic => {
+                    let pose = pose();
                     let from = *body.position();
                     let far = (lv(from.translation) - spec.pos).length() > 20.0;
                     if far {
@@ -613,7 +619,7 @@ impl Rigid {
                 _ => {
                     // Moved by a script since the last step: put it there.
                     if moved {
-                        body.set_position(pose, true);
+                        body.set_position(pose(), true);
                     }
                     let v = rv(velocities.get(&spec.id).copied().unwrap_or_default());
                     let w = rv(spins.get(&spec.id).copied().unwrap_or_default());
