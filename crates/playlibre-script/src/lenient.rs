@@ -509,6 +509,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         })?,
     )?;
     crate::bus::add_to_layer(lua, &layer)?;
+    crate::styles::add_to_layer(lua, &layer)?;
     lua.set_named_registry_value(LAYER_KEY, layer)?;
     lua.set_named_registry_value(GROUPS_KEY, lua.create_table()?)
 }
@@ -524,6 +525,10 @@ pub(crate) fn after_sandbox(lua: &Lua) -> mlua::Result<()> {
 
 fn layer(lua: &Lua) -> mlua::Result<Table> {
     lua.named_registry_value(LAYER_KEY)
+}
+
+pub(crate) fn call(lua: &Lua, name: &str, args: impl mlua::IntoLuaMulti) -> mlua::Result<()> {
+    layer(lua)?.get::<Function>(name)?.call(args)
 }
 
 /// What requiring one of the engine's own modules (`PlayerModule` and its

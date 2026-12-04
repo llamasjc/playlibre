@@ -1119,28 +1119,19 @@ impl<'a> Importer<'a> {
             }
             ("Attributes", Variant::Attributes(attributes)) => {
                 for (key, raw) in attributes.iter() {
-                    let v = match raw {
-                        Variant::Bool(b) => Some(PropertyValue::Bool(*b)),
-                        Variant::Float32(n) => Some(PropertyValue::Number(f64::from(*n))),
-                        Variant::Float64(n) => Some(PropertyValue::Number(*n)),
-                        Variant::Int32(n) => Some(PropertyValue::Number(f64::from(*n))),
-                        Variant::String(s) => Some(PropertyValue::String(s.clone())),
-                        Variant::BinaryString(b) => String::from_utf8(AsRef::<[u8]>::as_ref(b).to_vec())
-                            .ok()
-                            .map(PropertyValue::String),
-                        Variant::BrickColor(b) => {
-                            let c = b.to_color3uint8();
-                            Some(PropertyValue::Color3(Color3::from_rgb8(c.r, c.g, c.b)))
-                        }
-                        Variant::Vector3(v) => Some(PropertyValue::Vec3(Vec3::new(v.x, v.y, v.z))),
-                        Variant::Vector2(v) => Some(PropertyValue::Vec2(Vec2::new(v.x, v.y))),
-                        Variant::Color3(c) => Some(PropertyValue::Color3(Color3::new(c.r, c.g, c.b))),
-                        Variant::UDim2(u) => Some(PropertyValue::UDim2(udim2(u))),
-                        Variant::UDim(u) => Some(PropertyValue::UDim(UDim::new(u.scale, u.offset as f32))),
-                        other => rich_value(self.db, other).map(PropertyValue::String),
-                    };
+                    let v = attribute_value(self.db, raw);
                     if !v.is_some_and(|v| tree.set_attribute(id, key, Some(v)).is_ok()) {
                         self.report.skip("Attribute", key);
+                    }
+                }
+                true
+            }
+            ("Properties", Variant::Attributes(properties)) => {
+                for (key, raw) in properties.iter() {
+                    let v = attribute_value(self.db, raw);
+                    let key = format!("{}{key}", playlibre_instance::STYLE_PROPERTY);
+                    if v.is_some_and(|v| tree.set_extra(id, &key, Some(v)).is_ok()) {
+                        self.report.properties += 1;
                     }
                 }
                 true
@@ -1500,4 +1491,27 @@ fn cframe(cf: &rbx_dom_weak::types::CFrame) -> (Vec3, Vec3) {
         z: Vec3::new(m.x.z, m.y.z, m.z.z),
     };
     (Vec3::new(p.x, p.y, p.z), turn.to_orientation())
+}
+
+fn attribute_value(db: &rbx_reflection::ReflectionDatabase<'_>, raw: &Variant) -> Option<PropertyValue> {
+    match raw {
+        Variant::Bool(b) => Some(PropertyValue::Bool(*b)),
+        Variant::Float32(n) => Some(PropertyValue::Number(f64::from(*n))),
+        Variant::Float64(n) => Some(PropertyValue::Number(*n)),
+        Variant::Int32(n) => Some(PropertyValue::Number(f64::from(*n))),
+        Variant::String(s) => Some(PropertyValue::String(s.clone())),
+        Variant::BinaryString(b) => {
+            String::from_utf8(AsRef::<[u8]>::as_ref(b).to_vec()).ok().map(PropertyValue::String)
+        }
+        Variant::BrickColor(b) => {
+            let c = b.to_color3uint8();
+            Some(PropertyValue::Color3(Color3::from_rgb8(c.r, c.g, c.b)))
+        }
+        Variant::Vector3(v) => Some(PropertyValue::Vec3(Vec3::new(v.x, v.y, v.z))),
+        Variant::Vector2(v) => Some(PropertyValue::Vec2(Vec2::new(v.x, v.y))),
+        Variant::Color3(c) => Some(PropertyValue::Color3(Color3::new(c.r, c.g, c.b))),
+        Variant::UDim2(u) => Some(PropertyValue::UDim2(udim2(u))),
+        Variant::UDim(u) => Some(PropertyValue::UDim(UDim::new(u.scale, u.offset as f32))),
+        other => rich_value(db, other).map(PropertyValue::String),
+    }
 }
