@@ -2641,7 +2641,7 @@ fn prelude() -> String {
         end
         -- Each module runs once per side (the server's scripts and the
         -- player's local scripts each get their own copy, as on the reference platform, where
-        -- they run on different computers); later requires get the same
+        -- they run on different computers) and once per Actor; later requires get the same
         -- value back.
         local by_side = {{}}
         local require = function(module)
@@ -3018,24 +3018,37 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     )?;
     // What an Actor's SendMessage starts (see `Waiting::parallel`).
     task_lib.set(
-        "__parallel_defer",
-        lua.create_function(|lua, (func, args): (Function, Variadic<Value>)| {
-            let thread = lua.create_thread(func)?;
+        "__who",
+        lua.create_function(|lua, ()| {
             let host = host(lua);
-            let now = host.clock.get();
-            let script = host.current_script.borrow().clone();
-            host.waiting.borrow_mut().push(Waiting {
-                thread: thread.clone(),
-                resume_at: now,
-                since: now,
-                args: Some(args.into_iter().collect()),
-                script,
-                owner: host.current_owner.get(),
-                parallel: true,
-                in_parallel: crate::parallel::active(),
-            });
-            Ok(thread)
+            let owner = host.current_owner.get().map(|id| push_instance(lua, id)).transpose()?;
+            Ok((host.current_script.borrow().to_string(), owner))
         })?,
+    )?;
+    task_lib.set(
+        "__parallel_defer",
+        lua.create_function(
+            |lua, (func, name, owner, args): (Function, Option<String>, Value, Variadic<Value>)| {
+                let thread = lua.create_thread(func)?;
+                let host = host(lua);
+                let now = host.clock.get();
+                let (script, owner) = match name {
+                    Some(name) => (Rc::from(name), as_instance(&owner)),
+                    None => (host.current_script.borrow().clone(), host.current_owner.get()),
+                };
+                host.waiting.borrow_mut().push(Waiting {
+                    thread: thread.clone(),
+                    resume_at: now,
+                    since: now,
+                    args: Some(args.into_iter().collect()),
+                    script,
+                    owner,
+                    parallel: true,
+                    in_parallel: crate::parallel::active(),
+                });
+                Ok(thread)
+            },
+        )?,
     )?;
     task_lib.set(
         names::task::CANCEL,
@@ -3080,9 +3093,19 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             task_lib.clone(),
             load_module,
             lua.create_function(|lua, ()| {
-                Ok(match running_side(lua) {
+                let side = match running_side(lua) {
                     Some(Side::Client) => "client",
                     _ => "server",
+                };
+                let host = host(lua);
+                let actor = if host.lanes.is_lane() {
+                    host.current_owner.get().and_then(|id| crate::lanes::actor_of(&host.tree.borrow(), id))
+                } else {
+                    None
+                };
+                Ok(match actor {
+                    Some(actor) => format!("{side}{}", actor.to_bits()),
+                    None => side.to_owned(),
                 })
             })?,
             wait_mark(),
