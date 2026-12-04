@@ -1955,6 +1955,35 @@ mod tests {
     }
 
     #[test]
+    fn grids_sort_by_name_start_in_a_corner_and_cap_rows() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
+        let grid = gui(&mut tree, ClassKind::UIGridLayout, frame, "UIGridLayout");
+        set(&mut tree, grid, Property::CellSize, PropertyValue::UDim2(UDim2::new(0.0, 10.0, 0.0, 10.0)));
+        set(&mut tree, grid, Property::CellPadding, PropertyValue::UDim2(UDim2::new(0.0, 0.0, 0.0, 0.0)));
+        let b = gui(&mut tree, ClassKind::Frame, frame, "B");
+        let a = gui(&mut tree, ClassKind::Frame, frame, "A");
+        let c = gui(&mut tree, ClassKind::Frame, frame, "C");
+        tree.set_extra(grid, "SortOrder", Some(PropertyValue::Number(0.0))).unwrap();
+        tree.set_extra(grid, "FillDirectionMaxCells", Some(PropertyValue::Number(2.0))).unwrap();
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let at = |tree: &InstanceTree, id| {
+            arrange(tree, frame, area).iter().find(|(x, _, _)| *x == id).unwrap().2.min
+        };
+        assert_eq!(at(&tree, a), Pos2::new(0.0, 0.0));
+        assert_eq!(at(&tree, b), Pos2::new(10.0, 0.0));
+        assert_eq!(at(&tree, c), Pos2::new(0.0, 10.0), "two to a row");
+        tree.set_extra(grid, "StartCorner", Some(PropertyValue::Number(3.0))).unwrap();
+        assert_eq!(at(&tree, a), Pos2::new(10.0, 10.0));
+        assert_eq!(at(&tree, c), Pos2::new(10.0, 0.0));
+        tree.set_extra(grid, "StartCorner", None).unwrap();
+        tree.set_extra(grid, "HorizontalAlignment", Some(PropertyValue::Number(2.0))).unwrap();
+        assert_eq!(at(&tree, a), Pos2::new(80.0, 0.0), "the block sits on the right");
+    }
+
+    #[test]
     fn automatic_size_and_list_alignment_work_like_the_docs() {
         let mut tree = InstanceTree::new();
         let root = tree.root();

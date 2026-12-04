@@ -572,3 +572,23 @@ pub fn apply(tree: &InstanceTree, welds: &Welds, physics: &mut Physics, dt: f32)
     }
     joints
 }
+
+#[cfg(test)]
+mod winch_tests {
+    use super::*;
+
+    #[test]
+    fn a_winch_winds_towards_its_target() {
+        let mut tree = InstanceTree::new();
+        let rope = tree.create(ClassKind::RopeConstraint, "Rope").unwrap();
+        tree.set(rope, Property::Length, PropertyValue::Number(10.0)).unwrap();
+        let mut winches = Winches::default();
+        assert_eq!(winches.length(&tree, rope, 1.0), 10.0);
+        tree.set_extra(rope, "WinchEnabled", Some(PropertyValue::Bool(true))).unwrap();
+        tree.set_extra(rope, "WinchTarget", Some(PropertyValue::Number(4.0))).unwrap();
+        tree.set_extra(rope, "WinchSpeed", Some(PropertyValue::Number(3.0))).unwrap();
+        assert_eq!(winches.length(&tree, rope, 1.0), 7.0);
+        assert_eq!(winches.length(&tree, rope, 1.0), 4.0);
+        assert_eq!(winches.length(&tree, rope, 1.0), 4.0);
+    }
+}
