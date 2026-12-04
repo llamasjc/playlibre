@@ -584,7 +584,8 @@ pub fn run() {
     )
     .add_systems(EguiPrimaryContextPass, ui::editor_ui)
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
-    .add_systems(Update, (update_title, toggle_fullscreen, remember_window));
+    .add_systems(Update, (update_title, toggle_fullscreen, remember_window))
+    .add_systems(Last, stop_on_exit);
     if !MOBILE {
         app.add_systems(Last, pace_menus);
     }
@@ -753,6 +754,16 @@ fn remember_window(
                 editor.prefs.window = Some(size);
             }
         }
+    }
+}
+
+fn stop_on_exit(
+    mut exits: MessageReader<AppExit>,
+    mut engine: NonSendMut<EngineState>,
+    editor: NonSend<Editor>,
+) {
+    if exits.read().next().is_some() {
+        ui::end_session(&mut engine, &editor);
     }
 }
 
