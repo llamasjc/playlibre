@@ -3649,7 +3649,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
 /// so what a handler marks there is put right before the frame is drawn.
 pub(crate) fn render_step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     fire(lua, SignalKind::RenderStepped, || Ok(std::iter::once(Value::Number(dt)).collect()));
-    crate::styles::step(lua, now);
+    crate::styles::step(lua, host(lua).clock.get());
     // Last, so pictures drawn in this frame's Heartbeat or RenderStepped
     // show this frame, together with the moves and turns of the labels
     // around them made in the same handlers. (Sent before those events,
