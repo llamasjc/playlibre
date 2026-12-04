@@ -28,6 +28,8 @@ mod gui;
 mod images;
 #[path = "../../playlibre/src/loading.rs"]
 mod loading;
+#[path = "../../playlibre/src/render_scale.rs"]
+mod render_scale;
 #[path = "../../playlibre/src/rich_text.rs"]
 mod rich_text;
 #[path = "../../playlibre/src/theme.rs"]
@@ -41,7 +43,7 @@ use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
-use playlibre_engine::view::{EnginePlugin, EngineState, RenderPlugin};
+use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
@@ -84,6 +86,18 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
         ..default()
     }))
     .add_plugins(EguiPlugin::default())
+    .insert_resource(if touch_screen() {
+        GraphicsQuality::default().phone()
+    } else {
+        GraphicsQuality::default()
+    })
+    .init_resource::<render_scale::RenderScale>()
+    .add_systems(
+        PostUpdate,
+        render_scale::apply
+            .before(bevy_egui::EguiPostUpdateSet::EndPass)
+            .before(bevy::camera::CameraUpdateSystems),
+    )
     .insert_non_send(engine)
     .insert_non_send(web)
     .add_plugins((EnginePlugin, RenderPlugin))
@@ -92,6 +106,12 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
     .add_systems(Last, forward_log)
     .run();
     Ok(())
+}
+
+fn touch_screen() -> bool {
+    web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|m| m.matches())
 }
 
 /// The game's output goes to the browser's console.
@@ -112,6 +132,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
     commands.spawn((
         PrimaryEguiContext,
         Camera2d,
+        Msaa::Off,
         RenderLayers::none(),
         Camera {
             order: 1,

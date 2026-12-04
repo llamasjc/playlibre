@@ -77,7 +77,8 @@ strip = true
 [profile.web]
 inherits = "release"
 strip = true
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 
 [profile.ci]
 inherits = "release"

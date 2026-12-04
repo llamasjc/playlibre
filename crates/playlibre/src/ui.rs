@@ -656,12 +656,12 @@ pub fn editor_ui(
         .show(&mut root, |ui| {
             if let Some(picture) = world_picture {
                 let whole = ctx.viewport_rect();
-                let rect = ui.max_rect();
+                let rect = full_bleed(ui.max_rect(), ctx.content_rect(), whole);
                 let uv = egui::Rect::from_min_max(
                     egui::pos2(rect.min.x / whole.width(), rect.min.y / whole.height()),
                     egui::pos2(rect.max.x / whole.width(), rect.max.y / whole.height()),
                 );
-                ui.painter().image(picture, rect, uv, Color32::WHITE);
+                ui.painter().with_clip_rect(whole).image(picture, rect, uv, Color32::WHITE);
             }
             if let Ok((cam, gt, _, _)) = cameras.single() {
                 gizmo_hot = viewport::gizmo(
@@ -1155,11 +1155,10 @@ pub fn editor_ui(
             (window.physical_width() as f32 * share).ceil() as u32,
             (window.physical_height() as f32 * share).ceil() as u32,
         );
-        let min = UVec2::new((central.min.x * scale) as u32, (central.min.y * scale) as u32);
-        let max = UVec2::new(
-            ((central.max.x * scale) as u32).min(width),
-            ((central.max.y * scale) as u32).min(height),
-        );
+        let view = full_bleed(central, ctx.content_rect(), ctx.viewport_rect());
+        let min = UVec2::new((view.min.x * scale) as u32, (view.min.y * scale) as u32);
+        let max =
+            UVec2::new(((view.max.x * scale) as u32).min(width), ((view.max.y * scale) as u32).min(height));
         if max.x > min.x + 8 && max.y > min.y + 8 {
             cam.viewport = Some(Viewport { physical_position: min, physical_size: max - min, ..default() });
         }
@@ -5899,6 +5898,20 @@ struct SpeedReport {
 const REPORT_EVERY: f32 = 5.0;
 
 /// Where the speed report goes.
+fn full_bleed(central: egui::Rect, safe: egui::Rect, screen: egui::Rect) -> egui::Rect {
+    let out = |v: f32, edge: f32, to: f32| if (v - edge).abs() < 1.0 { to } else { v };
+    egui::Rect::from_min_max(
+        egui::pos2(
+            out(central.min.x, safe.min.x, screen.min.x),
+            out(central.min.y, safe.min.y, screen.min.y),
+        ),
+        egui::pos2(
+            out(central.max.x, safe.max.x, screen.max.x),
+            out(central.max.y, safe.max.y, screen.max.y),
+        ),
+    )
+}
+
 pub fn speed_report_path() -> std::path::PathBuf {
     crate::debugging::logs_dir().join("speed.txt")
 }
@@ -6090,6 +6103,18 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_3d_view_reaches_past_a_cut_out() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 390.0));
+        let safe = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(850.0, 390.0));
+        assert_eq!(full_bleed(safe, safe, screen), screen);
+        let beside_panel = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(600.0, 390.0));
+        assert_eq!(
+            full_bleed(beside_panel, safe, screen),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 390.0))
+        );
+    }
 
     #[test]
     fn players_are_listed_by_team_then_best_first() {

@@ -7260,6 +7260,7 @@ name = "playlibre-web"
 version = "0.1.35"
 dependencies = [
  "bevy",
+ "bevy_ecs",
  "bevy_egui",
  "data-encoding",
  "egui-phosphor",
