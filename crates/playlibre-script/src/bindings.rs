@@ -411,6 +411,7 @@ pub(crate) struct Host {
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
     compiled: RefCell<std::collections::HashMap<u64, (String, String, Function)>>,
+    to_compile: RefCell<std::collections::VecDeque<Function>>,
     /// How long each waiting thread ran the last time it was resumed from a
     /// wait (by its pointer), to tell heavy background work from the rest.
     thread_cost: RefCell<std::collections::HashMap<usize, Duration>>,
@@ -2759,6 +2760,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         spare_threads: RefCell::new(Vec::new()),
         fast: Default::default(),
         compiled: RefCell::new(std::collections::HashMap::new()),
+        to_compile: RefCell::new(std::collections::VecDeque::new()),
         thread_cost: RefCell::new(std::collections::HashMap::new()),
         script_cost: RefCell::new(Default::default()),
         heavy_debt: Cell::new(Duration::ZERO),
@@ -3023,7 +3025,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             )));
         }
         let env = script_env(lua, Some(id))?;
-        load_script(lua, &name, &source.unwrap_or_default(), env)
+        load_script(lua, &name, &source.unwrap_or_default(), env, true)
     })?;
     let (wait, wait_for_child, require, signal_wait): (Function, Function, Function, Function) =
         lua.load(prelude()).set_name("=playlibre").call((
@@ -3120,7 +3122,7 @@ fn script_env(lua: &Lua, script_instance: Option<InstanceId>) -> mlua::Result<Ta
 /// each one, and turning it into machine code, was most of their start.
 /// The copy shares the compiled code but has its own environment, so it
 /// runs exactly as a freshly compiled one would.
-fn load_script(lua: &Lua, name: &str, source: &str, env: Table) -> mlua::Result<Function> {
+fn load_script(lua: &Lua, name: &str, source: &str, env: Table, module: bool) -> mlua::Result<Function> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (name, source).hash(&mut hasher);
@@ -3136,16 +3138,51 @@ fn load_script(lua: &Lua, name: &str, source: &str, env: Table) -> mlua::Result<
         func.set_environment(env)?;
         return Ok(func);
     }
-    let func = lua.load(source).set_name(format!("={name}")).set_environment(env).into_function()?;
+    let later = JIT && module && !wants_native(source);
+    if later {
+        lua.enable_jit(false);
+    }
+    let func = lua.load(source).set_name(format!("={name}")).set_environment(env).into_function();
+    if later {
+        lua.enable_jit(true);
+    }
+    let func = func?;
     // The kept copy never runs, so its environment doesn't matter.
     let template = func.deep_clone()?;
     let host = host(lua);
+    if later {
+        host.to_compile.borrow_mut().push_back(template.clone());
+    }
     let mut compiled = host.compiled.borrow_mut();
-    if compiled.len() >= 512 {
+    if compiled.len() >= 4096 {
         compiled.clear();
     }
     compiled.insert(key, (name.to_owned(), source.to_owned(), template));
     Ok(func)
+}
+
+const JIT: bool = cfg!(not(any(target_arch = "arm", target_arch = "wasm32", target_os = "ios")));
+
+fn compile_some(lua: &Lua) {
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
+    {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(1) {
+            let Some(f) = host(lua).to_compile.borrow_mut().pop_front() else { break };
+            f.compile_native();
+        }
+    }
+    #[cfg(any(target_arch = "arm", target_arch = "wasm32"))]
+    let _ = lua;
+}
+
+fn wants_native(source: &str) -> bool {
+    source.contains("@native")
+        || source
+            .lines()
+            .map(str::trim)
+            .take_while(|l| l.is_empty() || l.starts_with("--"))
+            .any(|l| l.strip_prefix("--!").is_some_and(|d| d.trim_end() == "native"))
 }
 
 /// Runs a chunk as a new thread in its own environment. Errors raised before
@@ -3164,7 +3201,7 @@ pub(crate) fn run_chunk(
         return run_chunk(&lane, script_name, source, script_instance);
     }
     let env = script_env(lua, script_instance).map_err(fail)?;
-    let func = load_script(lua, script_name, source, env).map_err(fail)?;
+    let func = load_script(lua, script_name, source, env, false).map_err(fail)?;
     let thread = lua.create_thread(func).map_err(fail)?;
     if let Some(id) = script_instance {
         host(lua).running_scripts.borrow_mut().insert(id);
@@ -3526,6 +3563,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         host.waiting.borrow_mut().extract_if(.., |w| w.resume_at <= now).collect()
     };
     due.sort_by(|a, b| a.resume_at.total_cmp(&b.resume_at));
+    compile_some(lua);
     stop_destroyed_scripts(lua);
     let started = start_enabled_scripts(lua);
     host(lua).errors.borrow_mut().extend(started);
