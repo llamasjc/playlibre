@@ -341,10 +341,30 @@ fn terrain_meshes_and_old_style_meshes_come_across() {
 }
 
 #[test]
-fn expanded_terrain_is_named_as_left_out() {
-    let (_, report) = playlibre_rbx::open(&file("expanded-terrain-binary.rbxm")).unwrap();
-    assert_eq!(report.terrain_cells, 0);
-    assert!(report.summary().iter().any(|l| l.contains("expanded terrain")), "{:?}", report.summary());
+fn expanded_terrain_is_read() {
+    for name in ["expanded-terrain-binary.rbxm", "expanded-terrain-xml.rbxmx"] {
+        let (tree, report) = playlibre_rbx::open(&file(name)).unwrap();
+        assert_eq!(report.terrain_cells, 32, "{name}");
+        let voxels = tree.voxels(tree.terrain().unwrap()).unwrap();
+        assert_eq!(voxels.get(-2, 0, -2), Some(Material::Grass));
+        assert_eq!(voxels.get(1, 1, 1), Some(Material::Grass));
+        assert_eq!(voxels.get(2, 0, 0), None);
+    }
+}
+
+#[test]
+fn expanded_terrain_matches_the_old_format() {
+    let blob = std::fs::read(file("expanded-terrain-sample.bin")).unwrap();
+    let voxels = playlibre_rbx::terrain::decode_expanded(&blob, &Default::default()).unwrap();
+    let full = |v: &playlibre_rbx::terrain::Voxel| (v.material, (v.solid * 255.0).round() as u8);
+    assert_eq!(full(&voxels[&(0, 0, 0)]), (2, 255));
+    assert_eq!(voxels[&(50, 0, 0)].water, 1.0);
+    assert_eq!(full(&voxels[&(100, 0, 0)]), (8, 255));
+    assert_eq!(full(&voxels[&(98, -2, -1)]), (8, 209));
+    assert_eq!(full(&voxels[&(97, -2, -1)]), (8, 11));
+    assert_eq!(voxels.len(), 138);
+    let (cells, _) = playlibre_rbx::terrain::cells(&voxels);
+    assert_eq!(cells.len(), 58);
 }
 
 #[test]

@@ -384,7 +384,7 @@ is never changed. The Output panel lists what came across and what didn't.
 | Parts, spawn locations, seats | Position and rotation, size, colour, material, transparency, anchoring, collisions, shape. Wedge parts are wedges and corner wedges get their own model. |
 | Unions | Their real carved shape, read from the file. A published union keeps its drawn shape online, so it shows its collision shape instead, which is close. |
 | Mesh parts and special meshes | The mesh, when you put the mesh file in an `assets` folder (see below). Special meshes set to a sphere, cylinder or wedge change their part's shape. |
-| Terrain | Every voxel of the place's terrain, as PlayLibre terrain. Each 4-stud voxel becomes one 4-stud cell, filled when it is at least half full. |
+| Terrain | Every voxel of the place's terrain, including expanded terrain saved from Studio, as PlayLibre terrain. Each 4-stud voxel becomes one 4-stud cell, filled when it is at least half full. |
 | Scripts | Scripts, local scripts and module scripts, with their source. A script set to run on the client becomes a local script. |
 | Containers | Models (with their primary part), actors, folders, every service PlayLibre has, and StarterPlayerScripts and StarterCharacterScripts. SoundService's sounds are kept in ReplicatedStorage. |
 | GUIs | Screen, billboard and surface GUIs, frames, labels, buttons, text boxes, images, scrolling frames, and the UI layout, corner, stroke, padding, gradient and constraint objects. Viewport frames, canvas groups and video frames show as plain frames. |
@@ -413,7 +413,7 @@ as before: a mesh part as a box, a picture as nothing, a sound silent.
 | What's still different | |
 | --- | --- |
 | Shapes | Unions, mesh parts and trusses collide with their real shape (a union's own collision pieces, a model's separate pieces, a truss as a solid box). Union and subtraction made by a script while playing (`UnionAsync`, `SubtractAsync`) can't carve: a union becomes one part over all of them and a subtraction keeps the part. A special mesh's file is stretched to its part's size, ignoring its `Scale`. |
-| Terrain | Terrain saved in Studio's newer separate-asset format (expanded terrain) can't be read: the open-source readers leave that data out, so it's left out and the Output panel says so. Cells are either filled or empty, so a voxel's occupancy is rounded to full or empty. |
+| Terrain | Expanded terrain in a published place is kept online, so it's left out and the Output panel says so. Cells are either filled or empty, so a voxel's occupancy is rounded to full or empty. |
 | Animations | Animations kept online (`rbxassetid://`) can't be fetched, so their tracks play silently for a second (scripts that play, wait for and stop them still run). PlayLibre's built-in `playlibre://` ones move the character. |
 | Other classes | API classes PlayLibre has no engine side for (animation controllers, handle adornments, localization tables and so on) keep their class name and every property, so scripts read and set them as on the reference platform. Dialogs show a "Talk" prompt and their conversation. |
 | Online things | Purchases, badges, teleports, other players' avatars and `InsertService:LoadAsset` need the reference platform's servers, so they answer as if nothing was bought or found. |
