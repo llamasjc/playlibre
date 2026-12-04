@@ -491,5 +491,7 @@
  "Game": "Juego",
  "New game": "Juego nuevo",
  "Open recent": "Abrir reciente",
- "Publish over {game}?": "¿Publicar sobre {game}?"
+ "Publish over {game}?": "¿Publicar sobre {game}?",
+ "Can't reach the Hub. Showing saved games.": "No se puede conectar con el Hub. Mostrando juegos guardados.",
+ "No internet. Showing saved games.": "Sin internet. Mostrando juegos guardados."
 }
