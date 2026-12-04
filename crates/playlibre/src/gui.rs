@@ -486,6 +486,40 @@ impl Flow {
 /// A GUI object's size after its UI scale, size constraint and aspect
 /// ratio constraint.
 fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
+    let key = (id, [size.x.to_bits(), size.y.to_bits(), k.to_bits()]);
+    if let Some(s) = SIZES.with_borrow(|m| m.as_ref().and_then(|m| m.get(&key).copied())) {
+        return s;
+    }
+    let s = constrained_now(tree, id, size, k);
+    SIZES.with_borrow_mut(|m| {
+        if let Some(m) = m {
+            m.insert(key, s);
+        }
+    });
+    s
+}
+
+type Sizes = std::collections::HashMap<(InstanceId, [u32; 3]), Vec2>;
+
+thread_local! {
+    static SIZES: std::cell::RefCell<Option<Sizes>> =
+        const { std::cell::RefCell::new(None) };
+    static FITS: std::cell::RefCell<std::collections::HashMap<u64, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn sizes_on() {
+    SIZES.with_borrow_mut(|m| match m {
+        Some(m) => m.clear(),
+        None => *m = Some(std::collections::HashMap::new()),
+    });
+}
+
+fn sizes_off() {
+    SIZES.with_borrow_mut(|m| *m = None);
+}
+
+fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
     let mut size = automatic(tree, id, size, k);
     if let Some(limits) = child_of_class(tree, id, ClassKind::UISizeConstraint) {
         let lo = vec2(tree, limits, Property::MinSize);
@@ -694,6 +728,7 @@ pub fn draw(
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
     COVER.set((area, false));
+    sizes_on();
     // Offsets, text sizes and the top bar are in the game's pixels.
     let px = gui_px(ui.ctx());
     for screen in screens {
@@ -704,6 +739,7 @@ pub fn draw(
         }
         draw_children(&painter, tree, screen, screen_area, k, pointer, selected, &mut hit, boxes);
     }
+    sizes_off();
     playlibre_engine::view::VIEW_COVERED.store(COVER.get().1, std::sync::atomic::Ordering::Relaxed);
     // The reference platform measures AbsolutePosition from just below the top bar.
     // Scripts get them in the game's pixels.
@@ -871,17 +907,36 @@ fn draw_text(
         None => (1.0, 100.0),
     };
     let galley = if scaled {
-        // The biggest whole size that fits, found by halving the gap.
-        let (mut lo, mut hi) = (least.round().max(1.0), most.round().max(1.0) + 1.0);
-        while hi - lo > 1.0 {
-            let mid = ((lo + hi) / 2.0).floor();
-            let g = lay(mid);
-            if g.size().x <= rect.width() + 0.5 && g.size().y <= rect.height() + 0.5 {
-                lo = mid;
-            } else {
-                hi = mid;
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            for v in [rect.width(), rect.height(), least, most, scale] {
+                v.to_bits().hash(&mut h);
             }
-        }
+            (rich, wrapped).hash(&mut h);
+            h.finish()
+        };
+        let lo = FITS.with_borrow(|f| f.get(&key).copied()).unwrap_or_else(|| {
+            // The biggest whole size that fits, found by halving the gap.
+            let (mut lo, mut hi) = (least.round().max(1.0), most.round().max(1.0) + 1.0);
+            while hi - lo > 1.0 {
+                let mid = ((lo + hi) / 2.0).floor();
+                let g = lay(mid);
+                if g.size().x <= rect.width() + 0.5 && g.size().y <= rect.height() + 0.5 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            FITS.with_borrow_mut(|f| {
+                if f.len() > 4096 {
+                    f.clear();
+                }
+                f.insert(key, lo);
+            });
+            lo
+        });
         lay(lo)
     } else {
         lay(size.max(least).min(most.max(least)))
@@ -1061,78 +1116,101 @@ fn draw_children(
             }
         }
 
-        let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
-        // A solid frame over the whole screen hides the 3D view (see `COVER`).
-        if alpha >= 0.999
-            && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
-            && r.expand(1.0).contains_rect(COVER.get().0)
-            && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
-        {
-            COVER.set((COVER.get().0, true));
-        }
-        let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
-        if class.is_button() && hovered {
-            background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
-        }
-        if alpha > 0.0 {
-            match gradient_of(tree, child) {
-                Some(g) => fill_gradient(painter, r, round, background, alpha, &g),
-                None => {
-                    painter.rect_filled(r, round, color(background, alpha));
-                }
-            }
-        }
         let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
-        if border > 0.0 && alpha > 0.0 {
-            let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
-            painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), StrokeKind::Outside);
-        }
         let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
-        if let Some((c, width)) = stroke.filter(|_| !is_text(class)) {
-            painter.rect_stroke(r, round, Stroke::new(width, c), StrokeKind::Outside);
-        }
-        if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
-            crate::viewport_frame::draw(painter, tree, child, r);
-        }
-        if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) {
-            draw_image(
-                painter,
-                tree,
-                child,
-                padded(tree, child, r, k),
-                round,
-                class == ClassKind::ImageButton && hovered,
-                class == ClassKind::ImageButton && hovered,
-            );
-        }
-        let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
-        let text_color = tree.get_color(child, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
-        let mut text = tree.get_string(child, Property::Text).unwrap_or_default().to_owned();
-        let mut text_alpha = 1.0 - tree.get_number(child, Property::TextTransparency).unwrap_or(0.0) as f32;
+        let turned =
+            matches!(tree.get_extra(child, "Rotation"), Ok(Some(PropertyValue::Number(n))) if n != 0.0);
+        let reach = if turned {
+            Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
+        } else {
+            r.expand(border.max(0.0) + stroke.map_or(0.0, |s| s.1.max(0.0)) + 2.0)
+        };
         if class == ClassKind::TextBox {
             boxes.found.push((child, r));
-            if boxes.typing == Some(child) {
-                text.clear();
-            } else if text.is_empty() {
-                text = tree.get_string(child, Property::PlaceholderText).unwrap_or_default().to_owned();
-                text_alpha *= 0.45;
+        }
+        if reach.intersects(painter.clip_rect()) {
+            let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
+            // A solid frame over the whole screen hides the 3D view (see `COVER`).
+            if alpha >= 0.999
+                && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
+                && r.expand(1.0).contains_rect(COVER.get().0)
+                && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
+            {
+                COVER.set((COVER.get().0, true));
             }
-        }
-        let inner = padded(tree, child, r, k);
-        if !text.is_empty() && text_alpha > 0.0 {
-            let clipped = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-            let outline = stroke.filter(|_| is_text(class)).or_else(|| {
-                text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
-            });
-            draw_text(&clipped, tree, child, inner, text, size, color(text_color, text_alpha), outline, k);
-        }
-        if selected == Some(child) {
-            painter.rect_stroke(
-                r,
-                round,
-                Stroke::new(2.0, Color32::from_rgb(80, 170, 255)),
-                StrokeKind::Outside,
-            );
+            let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
+            if class.is_button() && hovered {
+                background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
+            }
+            if alpha > 0.0 {
+                match gradient_of(tree, child) {
+                    Some(g) => fill_gradient(painter, r, round, background, alpha, &g),
+                    None => {
+                        painter.rect_filled(r, round, color(background, alpha));
+                    }
+                }
+            }
+            if border > 0.0 && alpha > 0.0 {
+                let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
+                painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), StrokeKind::Outside);
+            }
+            if let Some((c, width)) = stroke.filter(|_| !is_text(class)) {
+                painter.rect_stroke(r, round, Stroke::new(width, c), StrokeKind::Outside);
+            }
+            if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
+                crate::viewport_frame::draw(painter, tree, child, r);
+            }
+            if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) {
+                draw_image(
+                    painter,
+                    tree,
+                    child,
+                    padded(tree, child, r, k),
+                    round,
+                    class == ClassKind::ImageButton && hovered,
+                    class == ClassKind::ImageButton && hovered,
+                );
+            }
+            let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
+            let text_color =
+                tree.get_color(child, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
+            let mut text = tree.get_string(child, Property::Text).unwrap_or_default().to_owned();
+            let mut text_alpha =
+                1.0 - tree.get_number(child, Property::TextTransparency).unwrap_or(0.0) as f32;
+            if class == ClassKind::TextBox {
+                if boxes.typing == Some(child) {
+                    text.clear();
+                } else if text.is_empty() {
+                    text = tree.get_string(child, Property::PlaceholderText).unwrap_or_default().to_owned();
+                    text_alpha *= 0.45;
+                }
+            }
+            let inner = padded(tree, child, r, k);
+            if !text.is_empty() && text_alpha > 0.0 {
+                let clipped = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+                let outline = stroke.filter(|_| is_text(class)).or_else(|| {
+                    text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
+                });
+                draw_text(
+                    &clipped,
+                    tree,
+                    child,
+                    inner,
+                    text,
+                    size,
+                    color(text_color, text_alpha),
+                    outline,
+                    k,
+                );
+            }
+            if selected == Some(child) {
+                painter.rect_stroke(
+                    r,
+                    round,
+                    Stroke::new(2.0, Color32::from_rgb(80, 170, 255)),
+                    StrokeKind::Outside,
+                );
+            }
         }
         if class == ClassKind::ScrollingFrame {
             // The children sit on a canvas that can be bigger than the frame, moved by scrolling.
@@ -1321,6 +1399,7 @@ pub fn billboards(
     let eye = gt.translation();
     let right = gt.right().as_vec3();
     let mut hit = None;
+    sizes_on();
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
         boards.extend(tree.descendants_of_class(root, ClassKind::BillboardGui));
@@ -1349,6 +1428,26 @@ pub fn billboards(
         if distance > tree.get_number(board, Property::MaxDistance).unwrap_or(100.0) as f32 {
             continue;
         }
+        let (Ok(centre), Ok(beside)) =
+            (cam.world_to_viewport(gt, world), cam.world_to_viewport(gt, world + right))
+        else {
+            continue;
+        };
+        let per_stud = (beside - centre).length();
+        let px = gui_px(ui.ctx());
+        let size = udim2(tree, board, Property::GuiSize);
+        let size = egui::vec2(
+            size.x_scale * per_stud + size.x_offset * px,
+            size.y_scale * per_stud + size.y_offset * px,
+        );
+        let shift = match tree.get_extra(board, "SizeOffset") {
+            Ok(Some(PropertyValue::Vec2(v))) => egui::vec2(v.x * size.x, -v.y * size.y),
+            _ => egui::Vec2::ZERO,
+        };
+        let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y) + shift, size);
+        if !rect.intersects(area) {
+            continue;
+        }
         // Hidden behind other parts unless it's always on top.
         if tree.get_bool(board, Property::AlwaysOnTop) != Some(true) {
             // The part's own model (such as the character a name tag is on) doesn't count.
@@ -1368,23 +1467,6 @@ pub fn billboards(
                 continue;
             }
         }
-        let (Ok(centre), Ok(beside)) =
-            (cam.world_to_viewport(gt, world), cam.world_to_viewport(gt, world + right))
-        else {
-            continue;
-        };
-        let per_stud = (beside - centre).length();
-        let px = gui_px(ui.ctx());
-        let size = udim2(tree, board, Property::GuiSize);
-        let size = egui::vec2(
-            size.x_scale * per_stud + size.x_offset * px,
-            size.y_scale * per_stud + size.y_offset * px,
-        );
-        let shift = match tree.get_extra(board, "SizeOffset") {
-            Ok(Some(PropertyValue::Vec2(v))) => egui::vec2(v.x * size.x, -v.y * size.y),
-            _ => egui::Vec2::ZERO,
-        };
-        let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y) + shift, size);
         if selected == Some(board) {
             painter.rect_stroke(
                 rect,
@@ -1405,6 +1487,7 @@ pub fn billboards(
             boxes,
         );
     }
+    sizes_off();
     hit
 }
 
@@ -1492,6 +1575,7 @@ pub fn surfaces(
     let screen = ui.painter().with_clip_rect(area);
     let eye = gt.translation();
     let mut hit = None;
+    sizes_on();
     for board in tree.descendants_of_class(tree.workspace(), ClassKind::SurfaceGui) {
         let Some((face, canvas)) = surface_canvas(tree, board) else { continue };
         let centre = face.translation;
@@ -1592,6 +1676,7 @@ pub fn surfaces(
             }
         }
     }
+    sizes_off();
     hit
 }
 
@@ -2057,5 +2142,117 @@ mod tests {
         assert_eq!(boxes.button_at(Pos2::new(20.0, 10.0)), Some(b));
         assert_eq!(boxes.button_at(Pos2::new(80.0, 10.0)), None, "the text box is on top");
         assert_eq!(boxes.button_at(Pos2::new(300.0, 10.0)), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn gui_frame_time() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
+        let main = gui(&mut tree, ClassKind::Frame, screen, "Main");
+        set(&mut tree, main, Property::GuiSize, u2(0.6, 0.0, 0.8, 0.0));
+        set(&mut tree, main, Property::GuiPosition, u2(0.2, 0.0, 0.1, 0.0));
+        let list = gui(&mut tree, ClassKind::ScrollingFrame, main, "List");
+        set(&mut tree, list, Property::GuiSize, u2(1.0, 0.0, 1.0, 0.0));
+        tree.set_extra(list, "AutomaticCanvasSize", Some(PropertyValue::Number(2.0))).unwrap();
+        gui(&mut tree, ClassKind::UIListLayout, list, "Layout");
+        let mut clock = None;
+        for i in 0..300 {
+            let row = gui(&mut tree, ClassKind::Frame, list, &format!("Row{i}"));
+            set(&mut tree, row, Property::GuiSize, u2(1.0, -10.0, 0.0, 40.0));
+            tree.set_extra(row, "AutomaticSize", Some(PropertyValue::Number(2.0))).unwrap();
+            gui(&mut tree, ClassKind::UIListLayout, row, "Layout");
+            gui(&mut tree, ClassKind::UICorner, row, "Corner");
+            gui(&mut tree, ClassKind::UIStroke, row, "Stroke");
+            let pad = gui(&mut tree, ClassKind::UIPadding, row, "Pad");
+            set(&mut tree, pad, Property::PaddingLeft, PropertyValue::UDim(UDim::new(0.0, 6.0)));
+            let title = gui(&mut tree, ClassKind::TextLabel, row, "Title");
+            set(&mut tree, title, Property::GuiSize, u2(1.0, 0.0, 0.0, 30.0));
+            set(&mut tree, title, Property::TextScaled, PropertyValue::Bool(true));
+            set(&mut tree, title, Property::Text, PropertyValue::String(format!("Item number {i}")));
+            let desc = gui(&mut tree, ClassKind::TextLabel, row, "Desc");
+            set(&mut tree, desc, Property::GuiSize, u2(1.0, 0.0, 0.0, 0.0));
+            set(&mut tree, desc, Property::TextWrapped, PropertyValue::Bool(true));
+            tree.set_extra(desc, "AutomaticSize", Some(PropertyValue::Number(2.0))).unwrap();
+            set(
+                &mut tree,
+                desc,
+                Property::Text,
+                PropertyValue::String(format!(
+                    "A long description of item {i} that has to wrap over a few lines in the shop."
+                )),
+            );
+            let price = gui(&mut tree, ClassKind::TextLabel, row, "Price");
+            set(&mut tree, price, Property::GuiSize, u2(0.0, 0.0, 0.0, 20.0));
+            tree.set_extra(price, "AutomaticSize", Some(PropertyValue::Number(1.0))).unwrap();
+            tree.set_extra(price, "RichText", Some(PropertyValue::Bool(true))).unwrap();
+            tree.set_extra(price, "TextStrokeTransparency", Some(PropertyValue::Number(0.0))).unwrap();
+            set(&mut tree, price, Property::Text, PropertyValue::String(format!("<b>{}</b> coins", i * 10)));
+            let icon = gui(&mut tree, ClassKind::ImageLabel, row, "Icon");
+            set(&mut tree, icon, Property::GuiSize, u2(0.0, 30.0, 0.0, 30.0));
+            let buttons = gui(&mut tree, ClassKind::Frame, row, "Buttons");
+            tree.set_extra(buttons, "AutomaticSize", Some(PropertyValue::Number(3.0))).unwrap();
+            let bl = gui(&mut tree, ClassKind::UIListLayout, buttons, "Layout");
+            set(
+                &mut tree,
+                bl,
+                Property::FillDirection,
+                PropertyValue::Enum(playlibre_instance::EnumValue::FillDirection(
+                    playlibre_instance::FillDirection::Horizontal,
+                )),
+            );
+            for name in ["Buy", "Gift", "Info"] {
+                let b = gui(&mut tree, ClassKind::TextButton, buttons, name);
+                set(&mut tree, b, Property::GuiSize, u2(0.0, 0.0, 0.0, 24.0));
+                tree.set_extra(b, "AutomaticSize", Some(PropertyValue::Number(1.0))).unwrap();
+                set(&mut tree, b, Property::Text, PropertyValue::String(name.to_owned()));
+            }
+            if i == 0 {
+                clock = Some(title);
+            }
+        }
+        for i in 0..60 {
+            let l = gui(&mut tree, ClassKind::TextLabel, screen, &format!("Hud{i}"));
+            set(&mut tree, l, Property::GuiSize, u2(0.0, 120.0, 0.0, 20.0));
+            set(
+                &mut tree,
+                l,
+                Property::GuiPosition,
+                u2(0.0, 10.0 + (i % 10) as f32 * 130.0, 0.0, (i / 10) as f32 * 22.0),
+            );
+            set(&mut tree, l, Property::TextScaled, PropertyValue::Bool(true));
+            set(&mut tree, l, Property::Text, PropertyValue::String(format!("Stat {i}: {}", i * 7)));
+        }
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 900.0))),
+            ..Default::default()
+        };
+        let mut boxes = TextBoxes::default();
+        let mut sum = 0.0f64;
+        let frame = |tree: &InstanceTree, boxes: &mut TextBoxes| {
+            let out = ctx.run_ui(input(), |ui| {
+                *boxes = TextBoxes::default();
+                draw(ui, tree, root, ui.max_rect(), None, boxes);
+            });
+            ctx.tessellate(out.shapes, out.pixels_per_point).len()
+        };
+        for _ in 0..5 {
+            frame(&tree, &mut boxes);
+        }
+        let n = 40;
+        let start = std::time::Instant::now();
+        let mut prims = 0;
+        for f in 0..n {
+            tree.set(clock.unwrap(), Property::Text, PropertyValue::String(format!("Time {f}"))).unwrap();
+            prims = frame(&tree, &mut boxes);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        for (_, r) in &boxes.rects {
+            sum += (r.min.x + 3.0 * r.min.y + 5.0 * r.max.x + 7.0 * r.max.y) as f64;
+        }
+        println!("gui frame {ms:.2} ms, {} rects, {prims} prims, check {sum:.1}", boxes.rects.len());
     }
 }
