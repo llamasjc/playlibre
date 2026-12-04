@@ -106,8 +106,8 @@ pub use web_play::web_play_message;
 mod groups;
 pub use groups::{
     GROUP_COLORS, GroupAction, GroupBadge, GroupChange, GroupChanged, GroupFundEntry, GroupFunds, GroupInfo,
-    GroupJoin, GroupMember, GroupPage, GroupPermission, GroupPost, GroupRole, MAX_TAG, group_color,
-    group_invites_message, group_message, group_view_message, group_wallet, permission_words,
+    GroupJoin, GroupMember, GroupPage, GroupPermission, GroupPost, GroupRole, MAX_TAG, Membership,
+    group_color, group_invites_message, group_message, group_view_message, group_wallet, permission_words,
     valid_group_name, valid_group_tag,
 };
 mod limited;
@@ -125,8 +125,8 @@ pub use manage::{
     manage_message,
 };
 pub use market::{
-    Asset, AssetData, AssetKind, MAX_MODEL, MAX_PLUGIN, NewAsset, PERMISSIONS, Unmarket, asset_message,
-    unmarket_message,
+    Asset, AssetData, AssetKind, BuyAsset, DataSigned, MAX_MODEL, MAX_PLUGIN, NewAsset, PERMISSIONS,
+    Unmarket, asset_message, market_buy_message, market_data_message, unmarket_message,
 };
 pub use media::{
     ICON_SIZE, MAX_SCREENSHOTS, MAX_UPLOAD, MediaChange, MediaRef, SHOT_SIZE, media_message, redraw,
@@ -1286,6 +1286,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/market", get(market::list).post(market::publish).layer(shared))
         .route("/market/{id}", get(market::info).delete(market::remove))
         .route("/market/{id}/data", get(market::data))
+        .route("/market/{id}/buy", post(market::buy))
         .route("/catalog", get(list_items).post(share_item))
         .route("/catalog/{id}", get(item_info).delete(unlist_item))
         .route("/catalog/{id}/wear", post(wear_item))
@@ -1337,6 +1338,9 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/groups", get(groups::list_groups).post(groups::change_group))
         .route("/groups/{id}", get(groups::group_page))
         .route("/groups/invites/{id}", get(groups::group_invites))
+        .route("/groups/number/{n}", get(groups::group_by_number))
+        .route("/accounts/{id}/groups", get(groups::player_groups))
+        .route("/friends/{id}/with/{other}", get(social::are_friends))
         .route("/friends", post(social::change_friend))
         .route("/friends/{id}", get(social::list_friends))
         .route("/presence", post(social::update_presence))
@@ -3461,7 +3465,20 @@ impl HubClient {
         kind: Option<AssetKind>,
         creator: Option<&str>,
     ) -> Result<Vec<Asset>, String> {
+        self.market_for(search, kind, creator, None)
+    }
+
+    pub fn market_for(
+        &self,
+        search: &str,
+        kind: Option<AssetKind>,
+        creator: Option<&str>,
+        viewer: Option<&str>,
+    ) -> Result<Vec<Asset>, String> {
         let mut request = self.agent.get(format!("{}/market", self.base)).query("q", search);
+        if let Some(viewer) = viewer {
+            request = request.query("viewer", viewer);
+        }
         if let Some(kind) = kind {
             request = request.query("kind", kind.word());
         }
@@ -3486,14 +3503,27 @@ impl HubClient {
     }
 
     pub fn market_data(&self, asset_id: &str) -> Result<AssetData, String> {
-        let request = self
-            .slow
-            .get(format!("{}/market/{}/data", self.base, assets::encode(asset_id)))
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .call();
+        self.market_data_as(asset_id, None)
+    }
+
+    pub fn market_data_as(
+        &self,
+        asset_id: &str,
+        signed: Option<(&str, i64, &str)>,
+    ) -> Result<AssetData, String> {
+        let mut request = self.slow.get(format!("{}/market/{}/data", self.base, assets::encode(asset_id)));
+        if let Some((player, time, signature)) = signed {
+            request = request
+                .query("player_id", player)
+                .query("time", time.to_string())
+                .query("signature", signature);
+        }
+        let request = request.config().http_status_as_error(false).build().call();
         self.answer(request)
+    }
+
+    pub fn buy_asset(&self, asset_id: &str, buy: &BuyAsset) -> Result<AssetData, String> {
+        self.post_signed(&format!("/market/{}/buy", assets::encode(asset_id)), buy)
     }
 
     pub fn publish_asset(&self, asset: &NewAsset) -> Result<Asset, String> {
@@ -3755,6 +3785,39 @@ impl HubClient {
     }
 
     /// Sends, accepts, declines or ends a friendship.
+    pub fn player_groups(&self, player_id: &str) -> Result<Vec<Membership>, String> {
+        let request = self
+            .agent
+            .get(format!("{}/accounts/{}/groups", self.base, assets::encode(player_id)))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        self.answer(request)
+    }
+
+    pub fn group_by_number(&self, number: i64) -> Result<GroupPage, String> {
+        let request = self
+            .agent
+            .get(format!("{}/groups/number/{number}", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        self.answer(request)
+    }
+
+    pub fn are_friends(&self, a: &str, b: &str) -> Result<bool, String> {
+        let request = self
+            .agent
+            .get(format!("{}/friends/{}/with/{}", self.base, assets::encode(a), assets::encode(b)))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        self.answer(request)
+    }
+
     pub fn change_friend(&self, change: &FriendChange) -> Result<FriendState, String> {
         self.agent
             .post(format!("{}/friends", self.base))

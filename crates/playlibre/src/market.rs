@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use bevy_egui::egui::{self, RichText};
-use playlibre_hub::{Asset, AssetData, AssetKind, HubClient, NewAsset, Report, Unmarket};
+use playlibre_hub::{Asset, AssetData, AssetKind, BuyAsset, HubClient, NewAsset, Report, Unmarket};
 use playlibre_instance::InstanceId;
 
 use crate::plugins::{self, Plugin, permission_words};
@@ -26,6 +26,7 @@ pub struct PublishForm {
     pub name: String,
     pub about: String,
     pub permissions: [bool; 3],
+    pub price: u32,
 }
 
 impl PublishForm {
@@ -80,9 +81,10 @@ impl Market {
         self.searched = Some((search.clone(), tab));
         let out = self.found.clone();
         std::thread::spawn(move || {
+            let me = crate::identity().ok().map(|me| me.player_id());
             let result = match tab {
-                Tab::Models => client.market(&search, Some(AssetKind::Model), None),
-                Tab::Plugins => client.market(&search, Some(AssetKind::Plugin), None),
+                Tab::Models => client.market_for(&search, Some(AssetKind::Model), None, me.as_deref()),
+                Tab::Plugins => client.market_for(&search, Some(AssetKind::Plugin), None, me.as_deref()),
                 Tab::Mine => {
                     crate::identity().and_then(|me| client.market(&search, None, Some(&me.player_id())))
                 }
@@ -96,7 +98,32 @@ impl Market {
         self.busy = true;
         let out = self.got.clone();
         std::thread::spawn(move || {
-            let result = client.market_data(&asset.asset_id).map(|data| (asset, data));
+            let result = if asset.price == 0 {
+                client.market_data(&asset.asset_id)
+            } else {
+                crate::identity().and_then(|me| {
+                    let player_id = me.player_id();
+                    if asset.owned {
+                        let time = now();
+                        let signature =
+                            me.sign(&playlibre_hub::market_data_message(&player_id, &asset.asset_id, time));
+                        client.market_data_as(&asset.asset_id, Some((&player_id, time, &signature)))
+                    } else {
+                        let time = playlibre_hub::hub_now_ms();
+                        let signature = me.sign(&playlibre_hub::market_buy_message(
+                            &player_id,
+                            &asset.asset_id,
+                            asset.price,
+                            time,
+                        ));
+                        client.buy_asset(
+                            &asset.asset_id,
+                            &BuyAsset { player_id, price: asset.price, time, signature },
+                        )
+                    }
+                })
+            }
+            .map(|data| (asset, data));
             *out.lock().unwrap() = Some(result);
         });
     }
@@ -145,12 +172,13 @@ impl Market {
     pub fn publish(&mut self, client: HubClient, form: &PublishForm, data: String) {
         self.busy = true;
         self.status = None;
-        let (asset_id, kind, name, about, permissions) = (
+        let (asset_id, kind, name, about, permissions, price) = (
             form.asset_id.clone(),
             form.kind,
             form.name.trim().to_owned(),
             form.about.trim().to_owned(),
             form.permissions(),
+            form.price,
         );
         let out = self.said.clone();
         std::thread::spawn(move || {
@@ -170,7 +198,7 @@ impl Market {
                     &about,
                     &data,
                     &permissions,
-                    0,
+                    price,
                     time,
                 );
                 let done = client.publish_asset(&NewAsset {
@@ -181,7 +209,7 @@ impl Market {
                     about,
                     data,
                     permissions,
-                    price: 0,
+                    price,
                     time,
                     signature: me.sign(&message),
                 })?;
@@ -219,6 +247,9 @@ impl Market {
             }
         };
         self.busy = false;
+        if asset.price > 0 && !asset.owned {
+            self.searched = None;
+        }
         match data.kind {
             AssetKind::Model => {
                 self.status = Some(Ok(format!("Added {}.", asset.name)));
@@ -339,8 +370,11 @@ impl Market {
                     ui.label(RichText::new(&asset.name).strong());
                     ui.label(
                         RichText::new(format!(
-                            "by {} · {} uses · v{}",
-                            asset.creator, asset.installs, asset.version
+                            "by {} · {} uses · v{}{}",
+                            asset.creator,
+                            asset.installs,
+                            asset.version,
+                            price_words(asset)
                         ))
                         .color(theme::MUTED),
                     );
@@ -366,9 +400,12 @@ impl Market {
                         report = Some(asset.clone());
                     }
                     let label = match (asset.kind, installed.iter().find(|(id, _)| *id == asset.asset_id)) {
-                        (AssetKind::Model, _) => Some("Insert"),
-                        (_, None) => Some("Install"),
-                        (_, Some((_, v))) if *v < asset.version => Some("Update"),
+                        _ if asset.price > 0 && !asset.owned => {
+                            Some(format!("Buy for {} {}", crate::theme::icon::COIN, asset.price))
+                        }
+                        (AssetKind::Model, _) => Some("Insert".to_owned()),
+                        (_, None) => Some("Install".to_owned()),
+                        (_, Some((_, v))) if *v < asset.version => Some("Update".to_owned()),
                         _ => None,
                     };
                     match label {
@@ -463,6 +500,7 @@ impl Market {
             about: asset.map(|a| a.about.clone()).unwrap_or_default(),
             permissions: playlibre_hub::PERMISSIONS
                 .map(|p| asset.is_some_and(|a| a.permissions.iter().any(|q| q == p))),
+            price: asset.map_or(0, |a| a.price),
         };
         ui.add_enabled_ui(selection.is_some(), |ui| {
             ui.horizontal(|ui| {
@@ -486,10 +524,11 @@ impl Market {
                     ui.label(RichText::new(&asset.name).strong());
                     ui.label(
                         RichText::new(format!(
-                            "{} · {} uses · v{}",
+                            "{} · {} uses · v{}{}",
                             if asset.kind == AssetKind::Model { "Model" } else { "Plugin" },
                             asset.installs,
-                            asset.version
+                            asset.version,
+                            price_words(asset)
                         ))
                         .color(theme::MUTED),
                     );
@@ -539,6 +578,17 @@ impl Market {
                 ui.checkbox(on, permission_words(p));
             }
         }
+        ui.horizontal(|ui| {
+            ui.label("Price");
+            ui.add(
+                egui::DragValue::new(&mut form.price)
+                    .range(0..=playlibre_hub::MAX_PRICE)
+                    .prefix(format!("{} ", crate::theme::icon::COIN)),
+            );
+            if form.price == 0 {
+                ui.label(RichText::new("Free").color(theme::MUTED));
+            }
+        });
         let mut todo = None;
         let mut cancel = false;
         ui.horizontal(|ui| {
@@ -552,4 +602,8 @@ impl Market {
         }
         todo
     }
+}
+
+fn price_words(asset: &Asset) -> String {
+    if asset.price == 0 { String::new() } else { format!(" · {} {}", crate::theme::icon::COIN, asset.price) }
 }

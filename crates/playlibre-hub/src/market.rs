@@ -106,6 +106,29 @@ pub fn asset_message(
     .into_bytes()
 }
 
+pub fn market_buy_message(player_id: &str, asset_id: &str, price: u32, time: i64) -> Vec<u8> {
+    format!("playlibre market buy\n{player_id}\n{asset_id}\n{price}\n{time}").into_bytes()
+}
+
+pub fn market_data_message(player_id: &str, asset_id: &str, time: i64) -> Vec<u8> {
+    format!("playlibre market data\n{player_id}\n{asset_id}\n{time}").into_bytes()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuyAsset {
+    pub player_id: String,
+    pub price: u32,
+    pub time: i64,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DataSigned {
+    pub player_id: Option<String>,
+    pub time: Option<i64>,
+    pub signature: Option<String>,
+}
+
 pub fn unmarket_message(asset_id: &str, time: i64) -> Vec<u8> {
     format!("playlibre unmarket\n{asset_id}\n{time}").into_bytes()
 }
@@ -130,6 +153,8 @@ pub struct Asset {
     pub installs: u32,
     pub size: u64,
     pub updated_secs_ago: i64,
+    #[serde(default)]
+    pub owned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,10 +172,12 @@ pub(crate) struct MarketQuery {
     pub kind: Option<String>,
     pub sort: Option<String>,
     pub creator: Option<String>,
+    pub viewer: Option<String>,
 }
 
 const COLUMNS: &str = "m.asset_id, m.kind, m.name, m.about, COALESCE(a.name, 'Someone'), m.creator_id,
-    m.permissions, m.price, m.version, m.installs, LENGTH(m.data), m.updated";
+    m.permissions, m.price, m.version, m.installs, LENGTH(m.data), m.updated,
+    m.creator_id = ?9 OR EXISTS (SELECT 1 FROM owned o WHERE o.player_id = ?9 AND o.item_id = 'market-' || m.asset_id)";
 
 fn row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<Asset> {
     let kind: String = r.get(1)?;
@@ -168,6 +195,7 @@ fn row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<Asset> {
         installs: r.get::<_, i64>(9)? as u32,
         size: r.get::<_, i64>(10)? as u64,
         updated_secs_ago: now - r.get::<_, i64>(11)?,
+        owned: r.get(12)?,
     })
 }
 
@@ -199,26 +227,33 @@ pub(crate) async fn list(State(db): State<Db>, Query(query): Query<MarketQuery>)
     let rows = db
         .prepare(&sql)
         .and_then(|mut s| {
-            s.query_map(params![pattern, kind, query.creator], |r| row(r, now))
-                .map(|rows| rows.filter_map(Result::ok).collect())
+            let viewer = query.viewer.unwrap_or_default();
+            s.query_map(
+                rusqlite::named_params! { "?1": pattern, "?2": kind, "?3": query.creator, "?9": viewer },
+                |r| row(r, now),
+            )
+            .map(|rows| rows.filter_map(Result::ok).collect())
         })
         .unwrap_or_default();
     Json(rows)
 }
 
-fn find(db: &Connection, id: &str) -> Option<Asset> {
+fn find(db: &Connection, id: &str, viewer: &str) -> Option<Asset> {
     let sql = format!(
         "SELECT {COLUMNS} FROM market m LEFT JOIN accounts a ON a.player_id = m.creator_id
          WHERE m.asset_id = ?1 AND {}",
         listed()
     );
     let now = now();
-    db.query_row(&sql, params![id], |r| row(r, now)).optional().ok().flatten()
+    db.query_row(&sql, rusqlite::named_params! { "?1": id, "?9": viewer }, |r| row(r, now))
+        .optional()
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Asset>, Failure> {
     let db = db.lock().unwrap();
-    find(&db, &id)
+    find(&db, &id, "")
         .map(Json)
         .ok_or((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()))
 }
@@ -228,17 +263,32 @@ pub(crate) async fn data(
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
+    Query(signed): Query<DataSigned>,
 ) -> Result<Json<AssetData>, Failure> {
     if !limits.take(Limit::Download, &caller.0) {
         return Err(too_many("marketplace downloads"));
     }
+    let viewer = match (&signed.player_id, signed.time, &signed.signature) {
+        (Some(player), Some(time), Some(signature))
+            if (time - now()).abs() <= 24 * 60 * 60
+                && verify(player, &market_data_message(player, &id, time), signature) =>
+        {
+            player.clone()
+        }
+        _ => String::new(),
+    };
     let db = db.lock().unwrap();
-    let Some(asset) = find(&db, &id) else {
+    let Some(asset) = find(&db, &id, &viewer) else {
         return Err((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()));
     };
-    if asset.price > 0 {
-        return Err((StatusCode::PAYMENT_REQUIRED, "paid items aren't open yet".into()));
+    if asset.price > 0 && !asset.owned {
+        return Err((StatusCode::PAYMENT_REQUIRED, "buy it first".into()));
     }
+    send(&db, asset)
+}
+
+fn send(db: &Connection, asset: Asset) -> Result<Json<AssetData>, Failure> {
+    let id = asset.asset_id.clone();
     let data: String = db
         .query_row("SELECT data FROM market WHERE asset_id = ?1", params![id], |r| r.get(0))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -250,6 +300,58 @@ pub(crate) async fn data(
         permissions: asset.permissions,
         data,
     }))
+}
+
+pub(crate) async fn buy(
+    State(db): State<Db>,
+    UrlPath(id): UrlPath<String>,
+    Json(b): Json<BuyAsset>,
+) -> Result<Json<AssetData>, Failure> {
+    let db = db.lock().unwrap();
+    crate::wallet::check(
+        &db,
+        &b.player_id,
+        &market_buy_message(&b.player_id, &id, b.price, b.time),
+        &b.signature,
+        b.time,
+    )?;
+    let Some(asset) = find(&db, &id, &b.player_id) else {
+        return Err((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()));
+    };
+    if asset.price == 0 || asset.owned {
+        return send(&db, asset);
+    }
+    if asset.price != b.price {
+        return Err((StatusCode::CONFLICT, "the price changed; look again".into()));
+    }
+    let sale = crate::wallet::Sale {
+        buyer_id: b.player_id.clone(),
+        seller_id: asset.creator_id.clone(),
+        game_id: None,
+        item_id: format!("market-{id}"),
+        kind: "market".into(),
+        amount: asset.price,
+    };
+    crate::wallet::buy(&db, &sale)?;
+    db.execute(
+        "INSERT OR IGNORE INTO owned (player_id, item_id, time) VALUES (?1, ?2, ?3)",
+        params![b.player_id, sale.item_id, now()],
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::follows::notify(
+        &db,
+        &asset.creator_id,
+        "sale",
+        "",
+        &format!(
+            "{} bought your {} {}",
+            crate::follows::name_of(&db, &b.player_id),
+            asset.kind.word(),
+            asset.name
+        ),
+        "/creator",
+    );
+    send(&db, asset)
 }
 
 fn plugin_prints(source: &str) -> HashSet<String> {
@@ -286,8 +388,8 @@ pub(crate) async fn publish(
     if asset.about.chars().count() > MAX_DESCRIPTION {
         return bad("that description is too long");
     }
-    if asset.price > 0 {
-        return bad("paid items aren't open yet, so it has to be free for now");
+    if asset.price > crate::wallet::MAX_PRICE {
+        return bad("that price is too high");
     }
     let mut permissions = asset.permissions.clone();
     permissions.sort();
@@ -352,6 +454,16 @@ pub(crate) async fn publish(
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
     moderate::not_muted(&db, &asset.creator_id)?;
+    if asset.price > 0
+        && db
+            .query_row("SELECT 1 FROM accounts WHERE player_id = ?1", params![asset.creator_id], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return Err((StatusCode::FORBIDDEN, "you need an account to sell things".into()));
+    }
     let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let (id, version) = match asset_id {
         Some(id) => {
@@ -412,7 +524,7 @@ pub(crate) async fn publish(
     )
     .map_err(internal)?;
     copies::keep(&db, &key, &asset.creator_id, &prints).map_err(internal)?;
-    find(&db, &id).map(Json).ok_or((StatusCode::INTERNAL_SERVER_ERROR, "it went missing".into()))
+    find(&db, &id, "").map(Json).ok_or((StatusCode::INTERNAL_SERVER_ERROR, "it went missing".into()))
 }
 
 pub(crate) async fn remove(
