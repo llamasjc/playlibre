@@ -36,6 +36,8 @@ const MIN_MEMBERS: usize = 3;
 /// At most this many parts are merged in one check, so a big map clusters
 /// over a few frames instead of in one long one.
 const BUDGET: usize = 6000;
+/// Merging stops for the frame after this long (the rest goes on next frame).
+const MERGE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
 /// A new cluster stays hidden, its parts (or the cluster it replaces)
 /// drawn instead, until the graphics card has its mesh, then takes over in
 /// one frame: hiding the parts at once made whole areas blink out, and
@@ -94,6 +96,13 @@ pub(crate) struct Clusters {
     /// New clusters still showing alongside their parts, with the cluster
     /// each replaces and the frame they take over.
     swaps: Vec<Swap>,
+    /// The parts being looked over for clusters, and how far it got.
+    looking: Vec<Entity>,
+    look_at: usize,
+    /// Still parts found so far by area and surface.
+    groups: FastMap<Key, Vec<Entity>>,
+    /// Groups found last time round, waiting to be merged.
+    ready: Vec<(Key, Vec<Entity>)>,
 }
 
 struct Swap {
@@ -207,13 +216,23 @@ pub(crate) fn cluster_parts(
         }
     }
 
-    if !frame.is_multiple_of(CHECK_EVERY) {
-        return;
+    if state.look_at >= state.looking.len() {
+        let groups = std::mem::take(&mut state.groups);
+        state.ready.extend(groups);
+        state.looking.clear();
+        state.looking.extend(parts.iter().map(|p| p.0));
+        state.look_at = 0;
     }
-    let mut groups: FastMap<Key, Vec<Entity>> = FastMap::default();
-    for (entity, transform, mesh, _, look, file, texture, visibility) in &parts {
-        if state.member_of.contains_key(&entity)
-            || *visibility == Visibility::Hidden
+    let end = (state.look_at + state.looking.len() / CHECK_EVERY as usize + 1).min(state.looking.len());
+    for i in state.look_at..end {
+        let entity = state.looking[i];
+        if state.member_of.contains_key(&entity) || !calm(state, entity, frame) {
+            continue;
+        }
+        let Ok((_, transform, mesh, _, look, file, texture, visibility)) = parts.get(entity) else {
+            continue;
+        };
+        if *visibility == Visibility::Hidden
             || !file.0.is_empty()
             || !texture.0.is_empty()
             || surfaced.contains(entity)
@@ -223,23 +242,29 @@ pub(crate) fn cluster_parts(
         let Some(surface) = surface(look) else {
             continue;
         };
-        let since = state.calm_since.get(&entity).copied().unwrap_or(0);
-        let wait = CALM_FRAMES * (1 + 4 * state.restless.get(&entity).copied().unwrap_or(0).min(10));
-        if frame.wrapping_sub(since) < wait {
-            continue;
-        }
         if !meshes.get(&mesh.0).is_some_and(|m| m.count_vertices() <= MAX_VERTICES)
             || part_meshes.as_ref().is_some_and(|m| mesh.0 == m.ball_far || mesh.0 == m.cylinder_far)
         {
             continue;
         }
         let cell = (transform.translation / CELL).floor().as_ivec3();
-        groups.entry((cell, surface)).or_default().push(entity);
+        state.groups.entry((cell, surface)).or_default().push(entity);
     }
+    state.look_at = end;
+
+    let began = web_time::Instant::now();
     let mut done = 0;
-    for (key, mut members) in groups {
-        if done >= BUDGET {
+    while done < BUDGET && (done == 0 || began.elapsed() < MERGE_TIME) {
+        let Some((key, mut members)) = state.ready.pop() else {
             break;
+        };
+        members.retain(|m| {
+            !state.member_of.contains_key(m)
+                && calm(state, *m, frame)
+                && parts.get(*m).is_ok_and(|p| *p.7 != Visibility::Hidden)
+        });
+        if members.is_empty() {
+            continue;
         }
         // Parts already merged here are merged again with the newcomers;
         // the old cluster stays until the new one takes over.
@@ -310,6 +335,13 @@ pub(crate) fn cluster_parts(
     COUNTS[0].store(parts.iter().count(), Relaxed);
     COUNTS[1].store(state.member_of.len(), Relaxed);
     COUNTS[2].store(state.by_key.len(), Relaxed);
+}
+
+/// Whether a part kept still long enough to join a cluster.
+fn calm(state: &Clusters, entity: Entity, frame: u32) -> bool {
+    let since = state.calm_since.get(&entity).copied().unwrap_or(0);
+    let wait = CALM_FRAMES * (1 + 4 * state.restless.get(&entity).copied().unwrap_or(0).min(10));
+    frame.wrapping_sub(since) >= wait
 }
 
 /// Breaks a cluster up: its parts draw on their own again.

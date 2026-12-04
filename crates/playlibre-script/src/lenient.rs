@@ -192,11 +192,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let host = crate::bindings::host(lua);
             let tree = host.tree.borrow();
-            let (epoch, _) = tree.touched_since(usize::MAX);
             let viewport = crate::world::viewport(lua);
             Ok((
                 tree.touched_len() as f64,
-                epoch as f64,
+                tree.touched_epoch() as f64,
                 tree.game_structure() as f64,
                 viewport.x,
                 viewport.y,

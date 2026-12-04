@@ -1886,7 +1886,7 @@ impl Replicator {
             self.delta_within(tree, None)
         };
         self.looked = true;
-        self.touched = (epoch, tree.touched_len());
+        self.touched = (tree.touched_epoch(), tree.touched_len());
         (self.structure, self.size) = shape;
         ops
     }
@@ -1984,7 +1984,7 @@ impl Replicator {
             }
             ops
         };
-        self.touched = (epoch, tree.touched_len());
+        self.touched = (tree.touched_epoch(), tree.touched_len());
         self.structure = tree.game_structure();
         if let Some(terrain) = tree.terrain().filter(|t| self.sent.contains_key(t))
             && let Some(op) = self.terrain_chunks(tree, terrain, focus)

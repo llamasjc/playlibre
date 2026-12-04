@@ -251,10 +251,11 @@ pub struct InstanceTree {
     moved_epoch: u64,
     /// Where in the whole history `moved[0]` is (old entries are dropped).
     moved_base: usize,
-    /// Instances whose properties, attributes or tags changed, and how many
-    /// times that log was restarted.
+    /// Instances whose properties, attributes or tags changed.
     touched: Vec<InstanceId>,
     touched_epoch: u64,
+    /// Where in the whole history `touched[0]` is (old entries are dropped).
+    touched_base: usize,
     /// Each tag and the instances that carry it (some may have been
     /// destroyed since), so finding tagged instances doesn't walk the game.
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
@@ -456,6 +457,7 @@ impl InstanceTree {
             moved_base: 0,
             touched: Vec::new(),
             touched_epoch: 0,
+            touched_base: 0,
             changes: Vec::new(),
             tag_index: Default::default(),
             structure: 0,
@@ -1339,25 +1341,34 @@ impl InstanceTree {
     }
 
     fn note_touched(&mut self, id: InstanceId) {
-        // A long log is cheaper to start over (readers look at everything again).
+        // A long log drops its older half, as the moved log does.
         if self.touched.len() >= 1 << 18 {
-            self.touched.clear();
-            self.touched_epoch += 1;
+            let dropped = 1 << 17;
+            self.touched.drain(..dropped);
+            self.touched_base += dropped;
         }
         self.touched.push(id);
     }
 
     /// The log of instances whose properties, attributes or tags changed (a
-    /// mirror like the renderer copies only those): its epoch (which changes
-    /// when the log starts over, so everything must be looked at again) and
-    /// the entries from `from` on.
+    /// mirror like the renderer copies only those): its epoch and the
+    /// entries from `from` on. The epoch comes back different from
+    /// [`touched_epoch`](Self::touched_epoch) when those entries are gone,
+    /// so everything must be looked at again.
     pub fn touched_since(&self, from: usize) -> (u64, &[InstanceId]) {
-        (self.touched_epoch, self.touched.get(from..).unwrap_or(&[]))
+        match from.checked_sub(self.touched_base).and_then(|at| self.touched.get(at..)) {
+            Some(entries) => (self.touched_epoch, entries),
+            None => (self.touched_epoch.wrapping_add(1), &[]),
+        }
+    }
+
+    pub fn touched_epoch(&self) -> u64 {
+        self.touched_epoch
     }
 
     /// How long the touched log is now (where to read from next time).
     pub fn touched_len(&self) -> usize {
-        self.touched.len()
+        self.touched_base + self.touched.len()
     }
 
     /// A number that changes whenever something in the workspace is
@@ -1754,5 +1765,21 @@ mod tests {
         assert!(ClassKind::Workspace.is_a(ClassKind::Model));
         assert!(ClassKind::Part.is_a(ClassKind::Part));
         assert!(!ClassKind::Part.is_a(ClassKind::Model));
+    }
+
+    #[test]
+    fn long_touched_log_keeps_what_readers_have_not_read() {
+        let mut tree = InstanceTree::new();
+        let a = part(&mut tree, "A");
+        let mut read = tree.touched_len();
+        for i in 0..(1 << 19) {
+            tree.set(a, Property::Position, PropertyValue::Vec3(Vec3::new(i as f32 + 1.0, 0.0, 0.0)))
+                .unwrap();
+            let (epoch, touched) = tree.touched_since(read);
+            assert_eq!(epoch, tree.touched_epoch());
+            assert_eq!(touched, &[a]);
+            read = tree.touched_len();
+        }
+        assert_ne!(tree.touched_since(0).0, tree.touched_epoch());
     }
 }
