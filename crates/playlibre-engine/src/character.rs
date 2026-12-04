@@ -361,12 +361,28 @@ pub fn add_joints(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, l
 /// Whether `joint` is one of the joints [`add_joints`] gives a body, still
 /// in its body (the engine poses those itself, not as welds).
 pub fn is_body_joint(tree: &InstanceTree, joint: InstanceId) -> bool {
+    is_body_joint_with(tree, joint, &mut bevy::platform::collections::HashMap::new())
+}
+
+/// [`is_body_joint`], remembering in `bodies` what it found for each model.
+pub fn is_body_joint_with(
+    tree: &InstanceTree,
+    joint: InstanceId,
+    bodies: &mut bevy::platform::collections::HashMap<InstanceId, bool>,
+) -> bool {
     let Ok(name) = tree.name(joint) else { return false };
     if !joints::ALL.contains(&name) {
         return false;
     }
     let model = tree.parent(joint).ok().flatten().and_then(|holder| tree.parent(holder).ok().flatten());
-    let Some(model) = model.filter(|m| find_rig(tree, *m).is_some()) else { return false };
+    let Some(model) = model else { return false };
+    *bodies.entry(model).or_insert_with(|| is_body(tree, model))
+}
+
+fn is_body(tree: &InstanceTree, model: InstanceId) -> bool {
+    if find_rig(tree, model).is_none() {
+        return false;
+    }
     let walks = tree
         .find_first_child(model, names::ROOT_PART)
         .ok()

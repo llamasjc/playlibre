@@ -473,6 +473,29 @@ pub struct StepResult {
     pub fell: Vec<InstanceId>,
 }
 
+#[derive(Debug)]
+struct Index(std::cell::RefCell<playlibre_instance::geometry::PartIndex>);
+
+impl Default for Index {
+    fn default() -> Self {
+        Self(std::cell::RefCell::new(playlibre_instance::geometry::PartIndex::marking(is_truss)))
+    }
+}
+
+impl std::ops::Deref for Index {
+    type Target = std::cell::RefCell<playlibre_instance::geometry::PartIndex>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn is_truss(tree: &InstanceTree, part: InstanceId) -> bool {
+    matches!(
+        tree.extras(part).map(|e| e.get(names::STAND_IN)),
+        Ok(Some(PropertyValue::String(class))) if class == names::TRUSS_PART
+    )
+}
+
 /// Physics state that isn't stored in the tree, such as velocities.
 #[derive(Debug, Default)]
 pub struct Physics {
@@ -495,7 +518,7 @@ pub struct Physics {
     hips: HashMap<InstanceId, f32>,
     /// Where the world's parts are, so a big map's far-off parts are skipped
     /// without looking at each of them every step.
-    index: std::cell::RefCell<playlibre_instance::geometry::PartIndex>,
+    index: Index,
     /// Parts placed from outside for the next step (a character another
     /// computer moves): they stay put but still touch things.
     held: HashSet<InstanceId>,
@@ -827,14 +850,9 @@ impl Physics {
     /// The box (low and high corners) of a climbable part, a truss, that
     /// overlaps the box from `lo` to `hi`, if there is one.
     pub fn climbable_near(&self, tree: &InstanceTree, lo: Vec3, hi: Vec3) -> Option<(Vec3, Vec3)> {
-        let near = self.index.borrow().near_box(lo, hi);
+        let near = self.index.borrow().marked_near(lo, hi);
         near.into_iter()
-            .filter(|part| {
-                matches!(
-                    tree.get_extra(*part, names::STAND_IN),
-                    Ok(Some(PropertyValue::String(class))) if class == names::TRUSS_PART
-                )
-            })
+            .filter(|part| is_truss(tree, *part))
             .filter_map(|part| playlibre_instance::geometry::Region::of_part(tree, part))
             .map(|region| region.bounds())
             .find(|(a, b)| {

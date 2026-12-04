@@ -266,16 +266,13 @@ pub fn sample_keys(keys: &[(f32, Pose)], length: f32, looped: bool, time: f32, e
     if time <= first.0 {
         return first.1;
     }
-    for pair in keys.windows(2) {
-        let ((t0, a), (t1, b)) = (pair[0], pair[1]);
-        if time <= t1 {
-            let t = if t1 > t0 { (time - t0) / (t1 - t0) } else { 1.0 };
-            // Ease in and out, so moves don't start and stop with a jolt.
-            let t = if ease { t * t * (3.0 - 2.0 * t) } else { t };
-            return mix_pose(a, b, t);
-        }
-    }
-    keys.last().map_or(REST, |k| k.1)
+    let i = keys.partition_point(|k| k.0 < time);
+    let (Some(&(t1, b)), true) = (keys.get(i), i > 0) else { return keys.last().map_or(REST, |k| k.1) };
+    let (t0, a) = keys[i - 1];
+    let t = if t1 > t0 { (time - t0) / (t1 - t0) } else { 1.0 };
+    // Ease in and out, so moves don't start and stop with a jolt.
+    let t = if ease { t * t * (3.0 - 2.0 * t) } else { t };
+    mix_pose(a, b, t)
 }
 
 #[cfg(test)]
