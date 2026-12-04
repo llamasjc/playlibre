@@ -491,5 +491,7 @@
  "Game": "Jeu",
  "New game": "Nouveau jeu",
  "Open recent": "Ouvrir un récent",
- "Publish over {game}?": "Publier par-dessus {game} ?"
+ "Publish over {game}?": "Publier par-dessus {game} ?",
+ "Can't reach the Hub. Showing saved games.": "Impossible de joindre le Hub. Jeux enregistrés affichés.",
+ "No internet. Showing saved games.": "Pas d'internet. Jeux enregistrés affichés."
 }
