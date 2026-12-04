@@ -433,16 +433,17 @@ pub(crate) fn after_set(lua: &Lua, id: InstanceId, class: ClassKind, property: P
 /// pixels from the top-left, then depth in studs, and whether it is in view.
 fn project(lua: &Lua, camera: InstanceId, point: Vec3) -> mlua::Result<(Vec3, bool)> {
     let cf = part_cframe(lua, camera)?;
-    let fov = host(lua).tree.borrow().get_number(camera, Property::FieldOfView).unwrap_or(70.0) as f32;
+    let lens = playlibre_instance::lens::Lens::of(&host(lua).tree.borrow(), camera);
     let size = viewport(lua);
     let local = cf.inverse().point_to_world(point);
     let depth = -local.z;
     if depth <= 1e-4 {
         return Ok((Vec3::new(0.0, 0.0, depth), false));
     }
-    let focal = (size.y / 2.0) / (fov.to_radians() / 2.0).tan();
-    let x = size.x / 2.0 + focal * local.x / depth;
-    let y = size.y / 2.0 - focal * local.y / depth;
+    let (w, h) = lens.half_extents(size.x / size.y.max(1.0));
+    let along = if lens.orthographic { 1.0 } else { depth };
+    let x = size.x / 2.0 * (1.0 + local.x / along / w);
+    let y = size.y / 2.0 * (1.0 - local.y / along / h);
     let on_screen = (0.0..=size.x).contains(&x) && (0.0..=size.y).contains(&y);
     Ok((Vec3::new(x, y, depth), on_screen))
 }

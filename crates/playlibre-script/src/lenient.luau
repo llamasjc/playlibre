@@ -560,11 +560,14 @@ end
 local function screen_ray(camera, x, y, depth)
 	local size = camera.ViewportSize
 	local cf = camera.CFrame
-	local tan = math.tan(math.rad(camera.FieldOfView) / 2)
-	local aspect = size.X / math.max(size.Y, 1)
+	local orthographic, w, h = L.camera_lens(camera, size.X / math.max(size.Y, 1))
 	local nx = (x / math.max(size.X, 1)) * 2 - 1
 	local ny = 1 - (y / math.max(size.Y, 1)) * 2
-	local dir = (cf.LookVector + cf.RightVector * (nx * tan * aspect) + cf.UpVector * (ny * tan)).Unit
+	if orthographic then
+		local at = cf.Position + cf.RightVector * (nx * w) + cf.UpVector * (ny * h)
+		return Ray.new(at + cf.LookVector * (depth or 0), cf.LookVector)
+	end
+	local dir = (cf.LookVector + cf.RightVector * (nx * w) + cf.UpVector * (ny * h)).Unit
 	return Ray.new(cf.Position + dir * (depth or 0), dir)
 end
 
@@ -1684,13 +1687,33 @@ add(props, "Camera", {
 	HeadScale = 1,
 	VRTiltAndRollEnabled = false,
 })
+local function fov_scale(camera, diagonal)
+	local size = camera.ViewportSize
+	local aspect = size.X / math.max(size.Y, 1)
+	return if diagonal then math.sqrt(1 + aspect * aspect) else math.max(1, aspect)
+end
+local function wider_fov(camera, diagonal)
+	local half = math.tan(math.rad(camera.FieldOfView) / 2) * fov_scale(camera, diagonal)
+	return math.deg(math.atan(half)) * 2
+end
+local function set_wider_fov(camera, v, diagonal)
+	local half = math.tan(math.rad(math.clamp(tonumber(v) or 70, 1, 179)) / 2) / fov_scale(camera, diagonal)
+	camera.FieldOfView = math.deg(math.atan(half)) * 2
+end
 add(getters, "Camera", {
 	DiagonalFieldOfView = function(self)
-		return self.FieldOfView * 1.6
+		return wider_fov(self, true)
 	end,
 	MaxAxisFieldOfView = function(self)
-		local size = self.ViewportSize
-		return self.FieldOfView * math.max(1, size.X / math.max(size.Y, 1))
+		return wider_fov(self, false)
+	end,
+})
+add(setters, "Camera", {
+	DiagonalFieldOfView = function(self, v)
+		set_wider_fov(self, v, true)
+	end,
+	MaxAxisFieldOfView = function(self, v)
+		set_wider_fov(self, v, false)
 	end,
 })
 add(methods, "Camera", {
