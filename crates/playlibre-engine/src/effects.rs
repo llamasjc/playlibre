@@ -78,6 +78,29 @@ struct Settings {
     origin: (Vec3, Vec3, Quat),
     /// The direction particles leave in.
     up: Vec3,
+    /// How fast it runs against real time (TimeScale, 0 to 1).
+    pace: f32,
+    /// Particles move along with what they came from (LockedToPart).
+    locked: bool,
+}
+
+fn kept_number(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<f32> {
+    match tree.get_extra(id, name) {
+        Ok(Some(playlibre_instance::PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
+        _ => None,
+    }
+}
+
+/// The way out of a part's face (EmissionDirection, numbered as NormalId).
+fn face_dir(face: Option<f32>) -> Vec3 {
+    match face.map(|f| f as i64) {
+        Some(0) => Vec3::X,
+        Some(2) => Vec3::Z,
+        Some(3) => Vec3::NEG_X,
+        Some(4) => Vec3::NEG_Y,
+        Some(5) => Vec3::NEG_Z,
+        _ => Vec3::Y,
+    }
 }
 
 fn range(tree: &InstanceTree, id: InstanceId, p: Property) -> (f32, f32) {
@@ -115,6 +138,16 @@ fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<((Vec3, Vec3, Qu
 fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Settings> {
     let parent = tree.parent(id).ok()??;
     let ((centre, half, rot), up) = origin_of(tree, parent)?;
+    let pace = kept_number(tree, id, "TimeScale").unwrap_or(1.0).clamp(0.0, 1.0);
+    let locked =
+        matches!(tree.get_extra(id, "LockedToPart"), Ok(Some(playlibre_instance::PropertyValue::Bool(true))));
+    let up = if class == ClassKind::ParticleEmitter
+        && tree.get_extra(id, "EmissionDirection").ok().flatten().is_some()
+    {
+        rot * face_dir(kept_number(tree, id, "EmissionDirection"))
+    } else {
+        up
+    };
     Some(match class {
         ClassKind::ParticleEmitter => {
             let spread = tree.get_vec2(id, Property::SpreadAngle).unwrap_or_default();
@@ -138,6 +171,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 },
                 origin: (centre, half, rot),
                 up,
+                pace,
+                locked,
             }
         }
         ClassKind::Fire => {
@@ -161,6 +196,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 },
                 origin: (centre, Vec3::new(half.x, 0.0, half.z) * 0.4, rot),
                 up: Vec3::Y,
+                pace,
+                locked: false,
             }
         }
         ClassKind::Smoke => {
@@ -179,6 +216,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 look: Look { start: c, end: c, alpha: (opacity * 0.8, 0.0), glow: 0.0, cube: false },
                 origin: (centre, Vec3::new(half.x, 0.0, half.z) * 0.3, rot),
                 up: Vec3::Y,
+                pace,
+                locked: false,
             }
         }
         ClassKind::Sparkles => {
@@ -194,6 +233,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 look: Look { start: c, end: Vec3::ONE, alpha: (1.0, 0.3), glow: 1.0, cube: true },
                 origin: (centre, half * 0.8, rot),
                 up: Vec3::Y,
+                pace,
+                locked: false,
             }
         }
         _ => return None,
@@ -217,6 +258,8 @@ struct Emitter {
     look: Option<Look>,
     carry: f32,
     rng: u64,
+    /// Where it emitted from last frame, for particles locked to it.
+    last: Option<(Vec3, Quat)>,
 }
 
 impl Emitter {
@@ -231,6 +274,7 @@ impl Emitter {
             look: None,
             carry: 0.0,
             rng: seed | 1,
+            last: None,
         }
     }
 
@@ -311,6 +355,12 @@ fn update_particles(
                 continue;
             }
             let Some(s) = settings(&tree, id, class) else { continue };
+            let dt = dt * s.pace;
+            let (centre, _, rot) = s.origin;
+            let carried = match emitter.last.replace((centre, rot)) {
+                Some((was, turned)) if s.locked => Some((was, rot * turned.inverse(), centre)),
+                _ => None,
+            };
             let near = eye.is_none_or(|e| e.distance_squared(s.origin.0) < reach * reach);
             let mut count = if near { burst as usize } else { 0 };
             if enabled && near {
@@ -380,6 +430,10 @@ fn update_particles(
             // Move, age and draw what's alive.
             let Emitter { particles, spare, materials: stages, .. } = emitter;
             particles.retain_mut(|p| {
+                if let Some((was, turn, now)) = carried {
+                    p.pos = now + turn * (p.pos - was);
+                    p.vel = turn * p.vel;
+                }
                 p.age += dt;
                 if p.age >= p.life {
                     if let Ok((_, _, mut v)) = drawn.get_mut(p.entity) {
