@@ -23,6 +23,7 @@ mod buy_credits;
 mod command;
 mod debugging;
 mod file_picker;
+mod fling;
 mod game_icons;
 mod game_invites;
 mod game_passes;
@@ -593,6 +594,13 @@ pub fn run() {
         })
         .add_systems(Last, cap_frame_rate);
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    app.add_systems(
+        PreUpdate,
+        fling::apply
+            .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
+            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
+    );
     #[cfg(target_os = "ios")]
     app.add_systems(
         PreUpdate,
