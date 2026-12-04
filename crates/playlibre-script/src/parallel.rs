@@ -310,3 +310,54 @@ pub(crate) struct SendBox<T>(pub(crate) T);
 // lane nor the state it shares (the [`Shared`] guards refuse the worker),
 // so no reference count or borrow flag is ever touched from two threads.
 unsafe impl<T> Send for SendBox<T> {}
+
+type Task = Box<dyn FnOnce() + Send + 'static>;
+
+static WORKERS: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Task>>> = std::sync::Mutex::new(Vec::new());
+
+fn worker(i: usize) -> std::sync::mpsc::Sender<Task> {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    while workers.len() <= i {
+        let (tx, rx) = std::sync::mpsc::channel::<Task>();
+        std::thread::Builder::new()
+            .name("parallel scripts".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })
+            .expect("a thread for parallel scripts");
+        workers.push(tx);
+    }
+    workers[i].clone()
+}
+
+pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec<T> {
+    let Some(last) = jobs.pop() else { return Vec::new() };
+    let n = jobs.len();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, std::thread::Result<T>)>();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let tx = tx.clone();
+        let task: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+            let _ = tx.send((i, std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))));
+        });
+        // SAFETY: every task reports back, even on a panic, and all are
+        // waited for before returning.
+        let task: Task = unsafe { std::mem::transmute(task) };
+        worker(i).send(task).expect("a thread for parallel scripts");
+    }
+    let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(last));
+    let mut theirs: Vec<Option<std::thread::Result<T>>> = (0..n).map(|_| None).collect();
+    for _ in 0..n {
+        let (i, r) = rx.recv().expect("a thread for parallel scripts");
+        theirs[i] = Some(r);
+    }
+    let mut out = Vec::with_capacity(n + 1);
+    for r in theirs.into_iter().flatten().chain(std::iter::once(mine)) {
+        match r {
+            Ok(v) => out.push(v),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    out
+}
