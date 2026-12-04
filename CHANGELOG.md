@@ -3,6 +3,28 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.37 (2026-12-04)
+
+- **Faster:** places load faster and send less over the network, the
+  frame loop reuses its buffers, scripts compile to native code over the
+  first frames, parallel script threads are kept between frames, and
+  recent CSG shapes are remembered.
+- **Graphics:** parts and terrain no longer flicker while walking, and the
+  view reaches as far as the graphics level allows, also when joined.
+- **Scripts:** the audio API (players, wires, emitters, listeners and
+  effects), UI styles, groups and friends, more API methods, events,
+  curves, Path2D and collections, EditableMesh drawing and UIPageLayout
+  page slides.
+- **Properties:** MaxSlopeAngle, FloorMaterial, tool Grip,
+  ManualActivationOnly, grid layout order and alignment, stroke modes,
+  placeholder colour, scroll bar side and insets, global shadows, water
+  colour, particle time scale, emission direction and locking, constraint
+  modes, winches and spring limits.
+- **Marketplace:** models and plugins can be sold.
+- **Play in browser:** guests are named PlayerXXXX.
+- **Bullet Hell:** symbol glyphs, touch positions and number/string
+  properties are fixed.
+
 ## 0.1.36 (2026-12-04)
 
 - **Faster:** script property reads and writes, physics, avatar climb
