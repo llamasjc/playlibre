@@ -17,14 +17,17 @@ impl Vec3 {
     pub const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
     pub const ONE: Vec3 = Vec3::new(1.0, 1.0, 1.0);
 
+    #[inline]
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
 
+    #[inline]
     pub fn dot(self, other: Vec3) -> f32 {
         self.x * other.x + self.y * other.y + self.z * other.z
     }
 
+    #[inline]
     pub fn cross(self, other: Vec3) -> Vec3 {
         Vec3::new(
             self.y * other.z - self.z * other.y,
@@ -33,16 +36,19 @@ impl Vec3 {
         )
     }
 
+    #[inline]
     pub fn length(self) -> f32 {
         self.dot(self).sqrt()
     }
 
     /// The unit vector in the same direction, or zero for a zero vector.
+    #[inline]
     pub fn normalize_or_zero(self) -> Vec3 {
         let len = self.length();
         if len > 0.0 { self / len } else { Vec3::ZERO }
     }
 
+    #[inline]
     pub fn lerp(self, other: Vec3, t: f32) -> Vec3 {
         self + (other - self) * t
     }
@@ -50,6 +56,7 @@ impl Vec3 {
 
 impl Add for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn add(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x + o.x, self.y + o.y, self.z + o.z)
     }
@@ -57,6 +64,7 @@ impl Add for Vec3 {
 
 impl Sub for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn sub(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
@@ -64,6 +72,7 @@ impl Sub for Vec3 {
 
 impl Mul for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn mul(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x * o.x, self.y * o.y, self.z * o.z)
     }
@@ -71,6 +80,7 @@ impl Mul for Vec3 {
 
 impl Mul<f32> for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn mul(self, s: f32) -> Vec3 {
         Vec3::new(self.x * s, self.y * s, self.z * s)
     }
@@ -78,6 +88,7 @@ impl Mul<f32> for Vec3 {
 
 impl Div for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn div(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x / o.x, self.y / o.y, self.z / o.z)
     }
@@ -85,6 +96,7 @@ impl Div for Vec3 {
 
 impl Div<f32> for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn div(self, s: f32) -> Vec3 {
         Vec3::new(self.x / s, self.y / s, self.z / s)
     }
@@ -92,6 +104,7 @@ impl Div<f32> for Vec3 {
 
 impl Neg for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn neg(self) -> Vec3 {
         Vec3::new(-self.x, -self.y, -self.z)
     }
@@ -110,17 +123,20 @@ impl Color3 {
     /// The default colour of a new part: a neutral mid grey.
     pub const MEDIUM_GREY: Color3 = Color3::new(0.64, 0.64, 0.64);
 
+    #[inline]
     pub const fn new(r: f32, g: f32, b: f32) -> Self {
         Self { r, g, b }
     }
 
     /// Builds a colour from 8-bit channels.
+    #[inline]
     pub fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
         Self::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
     }
 }
 
 impl Default for Color3 {
+    #[inline]
     fn default() -> Self {
         Self::WHITE
     }
@@ -136,6 +152,7 @@ pub struct Vec2 {
 impl Vec2 {
     pub const ZERO: Vec2 = Vec2::new(0.0, 0.0);
 
+    #[inline]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
@@ -149,15 +166,18 @@ pub struct UDim {
 }
 
 impl UDim {
+    #[inline]
     pub const fn new(scale: f32, offset: f32) -> Self {
         Self { scale, offset }
     }
 
     /// Resolves to pixels inside a parent `parent` pixels long.
+    #[inline]
     pub fn resolve(self, parent: f32) -> f32 {
         self.scale * parent + self.offset
     }
 
+    #[inline]
     pub fn lerp(self, other: UDim, t: f32) -> UDim {
         UDim::new(self.scale + (other.scale - self.scale) * t, self.offset + (other.offset - self.offset) * t)
     }
@@ -173,11 +193,13 @@ pub struct UDim2 {
 }
 
 impl UDim2 {
+    #[inline]
     pub const fn new(x_scale: f32, x_offset: f32, y_scale: f32, y_offset: f32) -> Self {
         Self { x_scale, x_offset, y_scale, y_offset }
     }
 
     /// Resolves to pixels inside a parent of `parent` pixels.
+    #[inline]
     pub fn resolve(self, parent: Vec2) -> Vec2 {
         Vec2::new(self.x_scale * parent.x + self.x_offset, self.y_scale * parent.y + self.y_offset)
     }
@@ -194,6 +216,7 @@ impl UDim2 {
 }
 
 impl Color3 {
+    #[inline]
     pub fn lerp(self, other: Color3, t: f32) -> Color3 {
         let l = |a: f32, b: f32| a + (b - a) * t;
         Color3::new(l(self.r, other.r), l(self.g, other.g), l(self.b, other.b))
@@ -209,6 +232,7 @@ pub struct Rotation {
 }
 
 impl Default for Rotation {
+    #[inline]
     fn default() -> Self {
         Self::IDENTITY
     }
@@ -218,16 +242,19 @@ impl Rotation {
     pub const IDENTITY: Rotation =
         Rotation { x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0), z: Vec3::new(0.0, 0.0, 1.0) };
 
+    #[inline]
     pub fn about_x(a: f32) -> Rotation {
         let (s, c) = a.sin_cos();
         Rotation { x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, c, s), z: Vec3::new(0.0, -s, c) }
     }
 
+    #[inline]
     pub fn about_y(a: f32) -> Rotation {
         let (s, c) = a.sin_cos();
         Rotation { x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0), z: Vec3::new(s, 0.0, c) }
     }
 
+    #[inline]
     pub fn about_z(a: f32) -> Rotation {
         let (s, c) = a.sin_cos();
         Rotation { x: Vec3::new(c, s, 0.0), y: Vec3::new(-s, c, 0.0), z: Vec3::new(0.0, 0.0, 1.0) }
@@ -247,6 +274,7 @@ impl Rotation {
     }
 
     /// From an orientation in degrees, applied around Y, then X, then Z.
+    #[inline]
     pub fn from_orientation(degrees: Vec3) -> Rotation {
         Rotation::about_y(degrees.y.to_radians())
             * Rotation::about_x(degrees.x.to_radians())
@@ -271,6 +299,7 @@ impl Rotation {
         Vec3::new(round(x), round(y), round(z))
     }
 
+    #[inline]
     pub fn transpose(self) -> Rotation {
         Rotation {
             x: Vec3::new(self.x.x, self.y.x, self.z.x),
@@ -279,6 +308,7 @@ impl Rotation {
         }
     }
 
+    #[inline]
     pub fn apply(self, v: Vec3) -> Vec3 {
         self.x * v.x + self.y * v.y + self.z * v.z
     }
@@ -304,6 +334,7 @@ impl Rotation {
         q.map(|c| c / len)
     }
 
+    #[inline]
     pub fn from_quat(q: [f32; 4]) -> Rotation {
         let [x, y, z, w] = q;
         Rotation {
@@ -344,6 +375,7 @@ impl Rotation {
 
 impl Mul for Rotation {
     type Output = Rotation;
+    #[inline]
     fn mul(self, o: Rotation) -> Rotation {
         Rotation { x: self.apply(o.x), y: self.apply(o.y), z: self.apply(o.z) }
     }
@@ -359,6 +391,7 @@ pub struct CFrame {
 impl CFrame {
     pub const IDENTITY: CFrame = CFrame { pos: Vec3::ZERO, rot: Rotation::IDENTITY };
 
+    #[inline]
     pub fn new(pos: Vec3, rot: Rotation) -> Self {
         Self { pos, rot }
     }
@@ -377,16 +410,19 @@ impl CFrame {
         CFrame::new(pos, Rotation { x: right, y: up, z: -forward })
     }
 
+    #[inline]
     pub fn inverse(self) -> CFrame {
         let rot = self.rot.transpose();
         CFrame::new(-rot.apply(self.pos), rot)
     }
 
     /// A point in this frame's space, in world space.
+    #[inline]
     pub fn point_to_world(self, p: Vec3) -> Vec3 {
         self.pos + self.rot.apply(p)
     }
 
+    #[inline]
     pub fn lerp(self, other: CFrame, t: f32) -> CFrame {
         CFrame::new(self.pos.lerp(other.pos, t), self.rot.slerp(other.rot, t))
     }
@@ -394,6 +430,7 @@ impl CFrame {
 
 impl Mul for CFrame {
     type Output = CFrame;
+    #[inline]
     fn mul(self, o: CFrame) -> CFrame {
         CFrame::new(self.point_to_world(o.pos), self.rot * o.rot)
     }
@@ -417,6 +454,7 @@ mod tests {
         assert_eq!(Vec3::ZERO.normalize_or_zero(), Vec3::ZERO);
     }
 
+    #[inline]
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-3
     }

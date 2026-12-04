@@ -155,14 +155,17 @@ impl InstanceData {
         }
     }
 
+    #[inline]
     fn prop_mut(&mut self, property: Property) -> Option<&mut PropertyValue> {
         self.props.get_mut(prop_slot(self.class, property)?)
     }
 
+    #[inline]
     fn prop(&self, property: Property) -> Option<&PropertyValue> {
         self.props.get(prop_slot(self.class, property)?)
     }
 
+    #[inline]
     fn rare(&self) -> &Rare {
         self.rare.as_deref().unwrap_or(&NONE_RARE)
     }
@@ -533,11 +536,13 @@ impl InstanceTree {
         self.root
     }
 
+    #[inline]
     pub fn workspace(&self) -> InstanceId {
         self.workspace
     }
 
     /// How many instances the tree holds, counting destroyed ones not yet purged.
+    #[inline]
     pub fn held(&self) -> usize {
         self.slots.len() - self.free.len()
     }
@@ -564,6 +569,7 @@ impl InstanceTree {
         id
     }
 
+    #[inline]
     fn data(&self, id: InstanceId) -> Result<&InstanceData> {
         self.slots
             .get(id.index as usize)
@@ -572,6 +578,7 @@ impl InstanceTree {
             .ok_or(TreeError::Dead(id))
     }
 
+    #[inline]
     fn data_mut(&mut self, id: InstanceId) -> Result<&mut InstanceData> {
         self.slots
             .get_mut(id.index as usize)
@@ -591,27 +598,33 @@ impl InstanceTree {
     }
 
     /// Whether `id` still refers to an instance (destroyed or not).
+    #[inline]
     pub fn exists(&self, id: InstanceId) -> bool {
         self.data(id).is_ok()
     }
 
     /// Whether `id` has been destroyed.
+    #[inline]
     pub fn is_destroyed(&self, id: InstanceId) -> Result<bool> {
         Ok(self.data(id)?.destroyed)
     }
 
+    #[inline]
     pub fn class(&self, id: InstanceId) -> Result<ClassKind> {
         Ok(self.data(id)?.class)
     }
 
+    #[inline]
     pub fn name(&self, id: InstanceId) -> Result<&str> {
         Ok(&self.data(id)?.name)
     }
 
+    #[inline]
     pub fn parent(&self, id: InstanceId) -> Result<Option<InstanceId>> {
         Ok(self.data(id)?.parent)
     }
 
+    #[inline]
     pub fn children(&self, id: InstanceId) -> Result<&[InstanceId]> {
         Ok(&self.data(id)?.children)
     }
@@ -671,6 +684,7 @@ impl InstanceTree {
     }
 
     /// Whether `id` is a strict descendant of `ancestor`.
+    #[inline]
     pub fn is_descendant_of(&self, id: InstanceId, ancestor: InstanceId) -> Result<bool> {
         let mut current = self.data(id)?.parent;
         while let Some(parent) = current {
@@ -1144,11 +1158,13 @@ impl InstanceTree {
     }
 
     /// A property's value, borrowed (no copy). `Name` isn't stored here.
+    #[inline]
     pub fn peek(&self, id: InstanceId, property: Property) -> Option<&PropertyValue> {
         self.data(id).ok()?.prop(property)
     }
 
     /// A string property, borrowed.
+    #[inline]
     pub fn get_str(&self, id: InstanceId, property: Property) -> Option<&str> {
         match self.peek(id, property)? {
             PropertyValue::String(v) => Some(v.as_str()),
@@ -1157,6 +1173,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a `Vec3` property.
+    #[inline]
     pub fn get_vec3(&self, id: InstanceId, property: Property) -> Option<Vec3> {
         match self.peek(id, property)? {
             PropertyValue::Vec3(v) => Some(*v),
@@ -1165,6 +1182,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a 2D vector property.
+    #[inline]
     pub fn get_vec2(&self, id: InstanceId, property: Property) -> Option<crate::Vec2> {
         match self.peek(id, property)? {
             PropertyValue::Vec2(v) => Some(*v),
@@ -1173,6 +1191,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a number property.
+    #[inline]
     pub fn get_number(&self, id: InstanceId, property: Property) -> Option<f64> {
         match self.peek(id, property)? {
             PropertyValue::Number(v) => Some(*v),
@@ -1181,6 +1200,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a bool property.
+    #[inline]
     pub fn get_bool(&self, id: InstanceId, property: Property) -> Option<bool> {
         match self.peek(id, property)? {
             PropertyValue::Bool(v) => Some(*v),
@@ -1189,6 +1209,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a colour property.
+    #[inline]
     pub fn get_color(&self, id: InstanceId, property: Property) -> Option<Color3> {
         match self.peek(id, property)? {
             PropertyValue::Color3(v) => Some(*v),
@@ -1197,6 +1218,7 @@ impl InstanceTree {
     }
 
     /// Typed read of an enum property.
+    #[inline]
     pub fn get_enum(&self, id: InstanceId, property: Property) -> Option<EnumValue> {
         match self.peek(id, property)? {
             PropertyValue::Enum(v) => Some(*v),
@@ -1205,6 +1227,7 @@ impl InstanceTree {
     }
 
     /// Typed read of a link property.
+    #[inline]
     pub fn get_ref(&self, id: InstanceId, property: Property) -> Option<InstanceId> {
         match self.peek(id, property)? {
             PropertyValue::Ref(v) => *v,
@@ -1421,6 +1444,7 @@ impl InstanceTree {
     /// from `from` on. The epoch comes back different from
     /// [`moved_epoch`](Self::moved_epoch) when those entries are gone, so
     /// everything must be looked at again.
+    #[inline]
     pub fn moved_since(&self, from: usize) -> (u64, &[InstanceId]) {
         match from.checked_sub(self.moved_base).and_then(|at| self.moved.get(at..)) {
             Some(entries) => (self.moved_epoch, entries),
@@ -1430,11 +1454,13 @@ impl InstanceTree {
     }
 
     /// The moved log's epoch now, to compare [`moved_since`](Self::moved_since)'s with.
+    #[inline]
     pub fn moved_epoch(&self) -> u64 {
         self.moved_epoch
     }
 
     /// How long the moved log is now (where to read from next time).
+    #[inline]
     pub fn moved_len(&self) -> usize {
         self.moved_base + self.moved.len()
     }
