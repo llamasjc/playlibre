@@ -827,7 +827,7 @@ impl Character {
         let floor = if physics.is_in_water(self.root) {
             Material::Water
         } else if physics.is_grounded(self.root) {
-            floor_material(tree, self.model, self.root).unwrap_or(Material::Air)
+            floor_material(tree, physics, self.model, self.root).unwrap_or(Material::Air)
         } else {
             Material::Air
         };
@@ -846,10 +846,15 @@ impl Character {
 
 /// What the character stands on: the material of the part or terrain
 /// right under its root.
-fn floor_material(tree: &InstanceTree, model: InstanceId, root: InstanceId) -> Option<Material> {
+fn floor_material(
+    tree: &InstanceTree,
+    physics: &Physics,
+    model: InstanceId,
+    root: InstanceId,
+) -> Option<Material> {
     let pos = tree.get_vec3(root, Property::Position)?;
     let reach = tree.get_vec3(root, Property::Size).map_or(1.0, |s| s.y * 0.5) + 4.0;
-    let hit = playlibre_instance::geometry::raycast(tree, pos, Vec3::new(0.0, -reach, 0.0), |id| {
+    let hit = physics.raycast(tree, pos, Vec3::new(0.0, -reach, 0.0), |id| {
         id != model && !tree.is_descendant_of(id, model).unwrap_or(false)
     })?;
     if Some(hit.part) == tree.terrain() {

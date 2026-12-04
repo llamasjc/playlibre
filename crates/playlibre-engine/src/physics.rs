@@ -864,6 +864,16 @@ impl Physics {
         }
     }
 
+    pub fn raycast(
+        &self,
+        tree: &InstanceTree,
+        origin: Vec3,
+        direction: Vec3,
+        keep: impl Fn(InstanceId) -> bool,
+    ) -> Option<playlibre_instance::geometry::RayHit> {
+        playlibre_instance::geometry::raycast_indexed(tree, &self.index.borrow(), origin, direction, keep)
+    }
+
     /// The box (low and high corners) of a climbable part, a truss, that
     /// overlaps the box from `lo` to `hi`, if there is one.
     pub fn climbable_near(&self, tree: &InstanceTree, lo: Vec3, hi: Vec3) -> Option<(Vec3, Vec3)> {

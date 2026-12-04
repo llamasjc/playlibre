@@ -99,7 +99,7 @@ unsafe fn key<'a>(state: *mut ffi::lua_State) -> Option<&'a [u8]> {
         }
         let mut len = 0;
         let s = ffi::lua_tolstring(state, 2, &mut len);
-        Some(std::slice::from_raw_parts(s as *const u8, len))
+        Some(std::slice::from_raw_parts(s.cast::<u8>(), len))
     }
 }
 
@@ -186,7 +186,7 @@ unsafe fn incoming(state: *mut ffi::lua_State, property: Property) -> Option<Pro
             ("string", ffi::LUA_TSTRING) => {
                 let mut len = 0;
                 let s = ffi::lua_tolstring(state, 3, &mut len);
-                let bytes = std::slice::from_raw_parts(s as *const u8, len);
+                let bytes = std::slice::from_raw_parts(s.cast::<u8>(), len);
                 PropertyValue::String(String::from_utf8_lossy(bytes).into_owned())
             }
             _ => return None,

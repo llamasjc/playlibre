@@ -307,6 +307,19 @@ pub struct WaitingThread {
     pub seconds: f64,
 }
 
+pub(crate) fn compiler() -> mlua::chunk::Compiler {
+    mlua::chunk::Compiler::new().set_optimization_level(2).set_debug_level(1).set_mutable_globals([
+        "game",
+        "Game",
+        "workspace",
+        "Workspace",
+        "script",
+        "shared",
+        "plugin",
+        "_G",
+    ])
+}
+
 /// Makes a VM: the main one with new game-wide state, or an Actor lane's
 /// with the main VM's.
 pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
@@ -315,18 +328,7 @@ pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
     // into machine code where the computer allows it.
     // Like the reference platform: these globals are instances whose members change, so
     // reads through them (`workspace.CurrentCamera`) are never cached.
-    lua.set_compiler(
-        mlua::chunk::Compiler::new().set_optimization_level(2).set_debug_level(1).set_mutable_globals([
-            "game",
-            "Game",
-            "workspace",
-            "Workspace",
-            "script",
-            "shared",
-            "plugin",
-            "_G",
-        ]),
-    );
+    lua.set_compiler(compiler());
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     bindings::install(&lua, shares)?;
