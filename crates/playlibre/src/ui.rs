@@ -3824,6 +3824,21 @@ pub(crate) fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
     true
 }
 
+pub(crate) fn suspend(engine: &mut EngineState, editor: &mut Editor, now: f64) {
+    let Some(session) = engine.session.as_ref() else { return };
+    if session.is_joined() || session.host_address().is_some() {
+        return;
+    }
+    apply(Action::Stop, engine, editor, now);
+    editor.resume_play = true;
+}
+
+pub(crate) fn resume(engine: &mut EngineState, editor: &mut Editor, now: f64) {
+    if std::mem::take(&mut editor.resume_play) && engine.session.is_none() {
+        apply(Action::Play, engine, editor, now);
+    }
+}
+
 const KEEP_DATA_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn keep_data(engine: &mut EngineState, editor: &mut Editor) {
