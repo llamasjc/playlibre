@@ -249,6 +249,19 @@ pub fn hand_offset(slash: f32) -> (Vec3, f32) {
     (SHOULDER + Rotation::about_x(90f32.to_radians() + slash).apply(GRIP), slash)
 }
 
+/// Where a tool's handle goes for a hand at `at`, turned `orientation`:
+/// moved by the tool's Grip, as the handle is the hand times Grip's inverse.
+pub fn gripped(tree: &InstanceTree, tool: InstanceId, at: Vec3, orientation: Vec3) -> (Vec3, Vec3) {
+    let Some(grip) =
+        tree.get_extra(tool, "Grip").ok().flatten().and_then(|g| playlibre_instance::rich_cframe(&g))
+    else {
+        return (at, orientation);
+    };
+    let hand = CFrame::new(at, Rotation::from_orientation(orientation));
+    let handle = hand * grip.inverse();
+    (handle.pos, handle.rot.to_orientation())
+}
+
 /// How the body is held this frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Pose {
@@ -723,6 +736,17 @@ impl Character {
                     set(tree, humanoid, to, PropertyValue::Number(n));
                 }
             }
+            for (from, to) in [
+                ("CharacterJumpHeight", "JumpHeight"),
+                ("CharacterMaxSlopeAngle", "MaxSlopeAngle"),
+                ("CharacterUseJumpPower", "UseJumpPower"),
+                ("CharacterBreakJointsOnDeath", "BreakJointsOnDeath"),
+                ("AutoJumpEnabled", "AutoJumpEnabled"),
+            ] {
+                if let Ok(Some(v)) = tree.get_extra(starter, from) {
+                    let _ = tree.set_extra(humanoid, to, Some(v));
+                }
+            }
         }
         add_body_colors(tree, model, &look);
         wear(tree, model, &look);
@@ -800,12 +824,41 @@ impl Character {
                 moving.map(|m| PropertyValue::String(m.to_owned())),
             );
         }
+        let floor = if physics.is_in_water(self.root) {
+            Material::Water
+        } else if physics.is_grounded(self.root) {
+            floor_material(tree, self.model, self.root).unwrap_or(Material::Air)
+        } else {
+            Material::Air
+        };
+        let floor = Some(PropertyValue::Enum(EnumValue::Material(floor)));
+        if tree.get_extra(self.humanoid, "FloorMaterial").ok().flatten() != floor {
+            let _ = tree.set_extra(self.humanoid, "FloorMaterial", floor);
+        }
     }
 
     /// Keeps the body on the root, standing straight. Call after
     /// [`Physics::step`]; the session poses it properly later in the frame.
     pub fn follow(&self, tree: &mut InstanceTree) {
         self.pose(tree, Pose { settle: true, ..Pose::default() });
+    }
+}
+
+/// What the character stands on: the material of the part or terrain
+/// right under its root.
+fn floor_material(tree: &InstanceTree, model: InstanceId, root: InstanceId) -> Option<Material> {
+    let pos = tree.get_vec3(root, Property::Position)?;
+    let reach = tree.get_vec3(root, Property::Size).map_or(1.0, |s| s.y * 0.5) + 4.0;
+    let hit = playlibre_instance::geometry::raycast(tree, pos, Vec3::new(0.0, -reach, 0.0), |id| {
+        id != model && !tree.is_descendant_of(id, model).unwrap_or(false)
+    })?;
+    if Some(hit.part) == tree.terrain() {
+        let (x, y, z) = playlibre_instance::voxels::cell_at(hit.position - hit.normal * 0.5);
+        return tree.voxels(hit.part).ok()?.get(x, y, z);
+    }
+    match tree.get_enum(hit.part, Property::Material) {
+        Some(EnumValue::Material(m)) => Some(m),
+        _ => Some(Material::Plastic),
     }
 }
 

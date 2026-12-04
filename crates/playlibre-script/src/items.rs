@@ -182,6 +182,13 @@ pub(crate) fn rich_attribute(
     Ok(PropertyValue::String(format!("{RICH}{key}")))
 }
 
+/// A value with no kind of its own in the tree as its kept text, if it has one.
+pub(crate) fn rich_from_lua(lua: &Lua, value: &Value) -> Option<PropertyValue> {
+    let encode = codec(lua).ok()?.get::<mlua::Function>("encode").ok()?;
+    let text: Option<String> = encode.call(value.clone()).ok()?;
+    Some(PropertyValue::String(format!("{}{}", playlibre_instance::RICH_ATTRIBUTE, text?)))
+}
+
 /// A kept value's text form (see [`playlibre_instance::RICH_ATTRIBUTE`]) as
 /// the value it stands for; None when `text` isn't one.
 pub(crate) fn rich_to_lua(lua: &Lua, text: &str) -> mlua::Result<Option<Value>> {
@@ -349,7 +356,17 @@ pub(crate) fn mouse_button(lua: &Lua, down: bool) {
     let signal = if down { SignalKind::MouseButton1Down } else { SignalKind::MouseButton1Up };
     fire(lua, signal, || Ok(mlua::MultiValue::new()));
     let Some(tool) = held_tool(lua) else { return };
-    activate(lua, tool, down);
+    if !manual_only(lua, tool) {
+        activate(lua, tool, down);
+    }
+}
+
+/// Whether a tool only activates from its scripts (ManualActivationOnly).
+pub(crate) fn manual_only(lua: &Lua, tool: InstanceId) -> bool {
+    matches!(
+        host(lua).tree.borrow().get_extra(tool, "ManualActivationOnly"),
+        Ok(Some(PropertyValue::Bool(true)))
+    )
 }
 
 /// Fires `tool`'s `Activated` or `Deactivated`, unless it is turned off.
