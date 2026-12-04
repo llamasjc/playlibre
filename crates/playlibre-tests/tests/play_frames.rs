@@ -4,7 +4,8 @@
 //! `PF_PLACE=<place file> cargo test --release -p playlibre-tests --test play_frames -- --ignored --nocapture`
 //!
 //! `PF_SECONDS`, `PF_LEVEL`, `PF_SIZE=480x270`, `PF_SPEED` (studs a second),
-//! `PF_SHOTS=<folder>` saves blinking frames, `PF_NO_OCCLUSION=1` draws without occlusion culling.
+//! `PF_SHOTS=<folder>` saves blinking frames, `PF_NO_OCCLUSION=1` draws without occlusion culling,
+//! `PF_NO_SHADOWS=1`, `PF_NO_MSAA=1` and `PF_NO_BLOOM=1` turn those off.
 
 use std::time::{Duration, Instant};
 
@@ -149,6 +150,26 @@ fn no_occlusion(
     }
 }
 
+fn knobs(
+    mut commands: Commands,
+    mut lights: Query<&mut DirectionalLight>,
+    mut cameras: Query<(Entity, &mut Msaa), With<CameraRig>>,
+) {
+    if std::env::var_os("PF_NO_SHADOWS").is_some() {
+        for mut l in &mut lights {
+            l.shadow_maps_enabled = false;
+        }
+    }
+    for (e, mut m) in &mut cameras {
+        if std::env::var_os("PF_NO_MSAA").is_some() {
+            *m = Msaa::Off;
+        }
+        if std::env::var_os("PF_NO_BLOOM").is_some() {
+            commands.entity(e).remove::<bevy::post_process::bloom::Bloom>();
+        }
+    }
+}
+
 fn quality_attr(tree: &InstanceTree, player: Option<playlibre_instance::InstanceId>) -> String {
     let Some(player) = player else { return "-".into() };
     match tree.get_attribute(player, "QualityLevel") {
@@ -190,7 +211,7 @@ fn playing_a_place_stays_smooth() {
     .init_resource::<Frame>()
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, (aim_off_screen, shoot))
-    .add_systems(PostUpdate, no_occlusion);
+    .add_systems(PostUpdate, (no_occlusion, knobs));
     app.finish();
     app.cleanup();
 
@@ -201,6 +222,7 @@ fn playing_a_place_stays_smooth() {
     let mut last_ms = 0.0;
     let mut saved = 0;
     let mut all_blinks = 0;
+    let (mut sum_ms, mut n_ms) = (0.0, 0.0);
     for second in 0..seconds {
         let (mut wall, mut worst, mut step) = (Duration::ZERO, Duration::ZERO, 0.0f64);
         playlibre_engine::view::take_sync_seconds();
@@ -256,6 +278,10 @@ fn playing_a_place_stays_smooth() {
             first_ms.get_or_insert(ms);
             last_ms = ms;
         }
+        if second >= 12 {
+            sum_ms += ms;
+            n_ms += 1.0;
+        }
         if ms > 50.0 {
             slow_seconds += 1;
         }
@@ -278,7 +304,8 @@ fn playing_a_place_stays_smooth() {
         }
     }
     println!(
-        "first {:.1} ms, last {last_ms:.1} ms, {slow_seconds} slow seconds, {all_blinks} blinks",
-        first_ms.unwrap_or_default()
+        "first {:.1} ms, last {last_ms:.1} ms, mean {:.1} ms, {slow_seconds} slow seconds, {all_blinks} blinks",
+        first_ms.unwrap_or_default(),
+        sum_ms / f64::max(n_ms, 1.0)
     );
 }
