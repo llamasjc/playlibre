@@ -1280,11 +1280,11 @@ fn touches_reach_scripts_as_the_docs_describe() {
         "#,
     );
     // A tap.
-    rt.touch(1, Began, 100.0, 50.0, false, 0.0);
-    rt.touch(1, Ended, 102.0, 50.0, false, 0.1);
+    rt.touch(1, Began, 100.0, 100.0, false, 0.0);
+    rt.touch(1, Ended, 102.0, 100.0, false, 0.1);
     assert_eq!(
         printed(&rt),
-        vec!["input began", "started Touch 100 50 false", "tap 1 102 false", "ended End"]
+        vec!["input began", "started Touch 100 42 false", "tap 1 102 false", "ended End"]
     );
     // A finger held still is a long press.
     rt.touch(2, Began, 10.0, 10.0, true, 1.0);
@@ -1985,4 +1985,21 @@ fn gui_buttons_hear_the_right_button_and_the_wheel() {
             "wheel back"
         ]
     );
+}
+
+#[test]
+fn numbers_and_strings_turn_into_each_other_for_properties() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local p = Instance.new("Part")
+        p.Name = 5
+        local l = Instance.new("TextLabel")
+        l.Text = 1.5
+        l.TextSize = "20"
+        print(p.Name, l.Text, l.TextSize)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["5 1.5 20"]);
 }
