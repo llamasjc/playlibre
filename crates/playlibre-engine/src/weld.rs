@@ -107,11 +107,12 @@ pub fn pose_joints_of(
     // Each part's joints with C0 and C1: (joint, other part, this is Part0).
     let mut links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>> = HashMap::new();
     let mut bodies: HashSet<InstanceId> = HashSet::new();
+    let mut rigs = HashMap::new();
     for class in [ClassKind::Weld, ClassKind::Motor6D] {
         for joint in tree.descendants_of_class(ws, class) {
             // A character's own joints: the engine poses its body itself.
             if tree.get_bool(joint, Property::Enabled) != Some(true)
-                || crate::character::is_body_joint(tree, joint)
+                || crate::character::is_body_joint_with(tree, joint, &mut rigs)
             {
                 continue;
             }
@@ -253,8 +254,10 @@ pub fn assemblies(tree: &InstanceTree) -> Vec<Vec<InstanceId>> {
         r
     }
     let welds = JOINT_CLASSES.iter().flat_map(|&c| tree.descendants_of_class(ws, c));
+    let mut rigs = HashMap::new();
     for weld in welds {
-        if tree.get_bool(weld, Property::Enabled) != Some(true) || crate::character::is_body_joint(tree, weld)
+        if tree.get_bool(weld, Property::Enabled) != Some(true)
+            || crate::character::is_body_joint_with(tree, weld, &mut rigs)
         {
             continue;
         }

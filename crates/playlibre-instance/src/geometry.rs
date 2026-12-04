@@ -437,6 +437,9 @@ pub struct PartIndex {
     placed: foldhash::HashMap<InstanceId, Option<CellRange>>,
     /// The parts that aren't anchored (the ones that can move by themselves).
     loose: foldhash::HashSet<InstanceId>,
+    mark: Option<fn(&InstanceTree, InstanceId) -> bool>,
+    /// The parts `mark` picked out.
+    marked: foldhash::HashSet<InstanceId>,
 }
 
 /// A box of grid cells: its lowest and highest corners.
@@ -456,6 +459,37 @@ impl PartIndex {
         Self::default()
     }
 
+    /// An index that also keeps the parts `mark` picks, for [`marked_near`](Self::marked_near).
+    pub fn marking(mark: fn(&InstanceTree, InstanceId) -> bool) -> Self {
+        Self { mark: Some(mark), ..Self::default() }
+    }
+
+    /// The marked parts that might be in the box from `lo` to `hi`.
+    pub fn marked_near(&self, lo: Vec3, hi: Vec3) -> Vec<InstanceId> {
+        if self.marked.is_empty() {
+            return Vec::new();
+        }
+        if self.marked.len() > 64 {
+            let mut near = self.near_box(lo, hi);
+            near.retain(|p| self.marked.contains(p));
+            return near;
+        }
+        let (a, b) = (index_cell(lo), index_cell(hi));
+        let mut out: Vec<InstanceId> = self
+            .marked
+            .iter()
+            .copied()
+            .filter(|p| match self.placed.get(p) {
+                Some(Some((lo, hi))) => {
+                    lo.0 <= b.0 && hi.0 >= a.0 && lo.1 <= b.1 && hi.1 >= a.1 && lo.2 <= b.2 && hi.2 >= a.2
+                }
+                _ => true,
+            })
+            .collect();
+        out.sort_unstable_by_key(|id| id.to_bits());
+        out
+    }
+
     /// Brings the index in line with the tree.
     pub fn refresh(&mut self, tree: &InstanceTree) {
         let (epoch, _) = tree.moved_since(self.read);
@@ -464,6 +498,7 @@ impl PartIndex {
             self.huge.clear();
             self.placed.clear();
             self.loose.clear();
+            self.marked.clear();
             for part in tree.descendants_of_class(tree.workspace(), ClassKind::Part) {
                 self.place(tree, part);
             }
@@ -534,6 +569,7 @@ impl PartIndex {
 
     fn remove(&mut self, id: InstanceId) {
         self.loose.remove(&id);
+        self.marked.remove(&id);
         match self.placed.remove(&id) {
             Some(Some((lo, hi))) => {
                 for x in lo.0..=hi.0 {
@@ -564,6 +600,9 @@ impl PartIndex {
         };
         if tree.get_bool(part, Property::Anchored) == Some(false) {
             self.loose.insert(part);
+        }
+        if self.mark.is_some_and(|mark| mark(tree, part)) {
+            self.marked.insert(part);
         }
         let r = size.length() * 0.5;
         if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && r.is_finite()) {
@@ -617,13 +656,19 @@ impl PartIndex {
             out.extend(self.placed.iter().filter(|(_, p)| p.is_some()).map(|(id, _)| *id));
             return out;
         }
-        let mut seen = foldhash::HashSet::default();
+        let single = a == b;
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
                 for z in a.2..=b.2 {
-                    if let Some(list) = self.cells.get(&(x, y, z)) {
-                        out.extend(list.iter().copied().filter(|p| seen.insert(*p)));
+                    let Some(list) = self.cells.get(&(x, y, z)) else { continue };
+                    if single {
+                        out.extend_from_slice(list);
+                        continue;
                     }
+                    out.extend(list.iter().copied().filter(|p| {
+                        let Some(Some((lo, _))) = self.placed.get(p) else { return true };
+                        (lo.0.max(a.0), lo.1.max(a.1), lo.2.max(a.2)) == (x, y, z)
+                    }));
                 }
             }
         }
