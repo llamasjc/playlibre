@@ -639,6 +639,26 @@ impl Function {
     }
 }
 
+impl Function {
+    /// Compiles this Luau function, and the functions inside it, to native code.
+    #[cfg(any(feature = "luau-jit", doc))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "luau-jit")))]
+    pub fn compile_native(&self) {
+        let lua = self.0.lua.lock();
+        let state = lua.state();
+        unsafe {
+            let _sg = StackGuard::new(state);
+            if ffi::lua_checkstack(state, 1) == 0 {
+                return;
+            }
+            lua.push_ref(&self.0);
+            if ffi::lua_iscfunction(state, -1) == 0 && ffi::luau_codegen_supported() != 0 {
+                ffi::luau_codegen_compile(state, -1);
+            }
+        }
+    }
+}
+
 struct WrappedFunction(pub(crate) Callback);
 
 #[cfg(feature = "async")]
