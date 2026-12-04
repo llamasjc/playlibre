@@ -191,6 +191,7 @@ pub struct Editor {
     /// Coming back to a joined game whose connection dropped.
     pub rejoin: Rejoin,
     pub data_kept: Option<std::time::Instant>,
+    pub resume_play: bool,
     /// Editing this game together with other computers.
     pub coedit: Option<playlibre_engine::coedit::CoEdit>,
     /// While sharing or joining an edit by code: its internet connection.
@@ -338,6 +339,7 @@ impl Default for Editor {
             tunnel: None,
             rejoin: Rejoin::default(),
             data_kept: None,
+            resume_play: false,
             coedit: None,
             edit_tunnel: None,
             platform: browse::Platform::default(),
@@ -596,7 +598,8 @@ pub fn run() {
                 100,
             )),
         })
-        .add_systems(Last, cap_frame_rate);
+        .add_systems(Last, cap_frame_rate)
+        .add_systems(Update, follow_lifecycle);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(
@@ -764,6 +767,22 @@ fn stop_on_exit(
 ) {
     if exits.read().next().is_some() {
         ui::end_session(&mut engine, &editor);
+    }
+}
+
+fn follow_lifecycle(
+    mut events: MessageReader<bevy::window::AppLifecycle>,
+    mut engine: NonSendMut<EngineState>,
+    mut editor: NonSendMut<Editor>,
+    time: Res<Time>,
+) {
+    use bevy::window::AppLifecycle as L;
+    for event in events.read() {
+        match event {
+            L::WillSuspend => ui::suspend(&mut engine, &mut editor, time.elapsed_secs_f64()),
+            L::Running => ui::resume(&mut engine, &mut editor, time.elapsed_secs_f64()),
+            _ => {}
+        }
     }
 }
 
