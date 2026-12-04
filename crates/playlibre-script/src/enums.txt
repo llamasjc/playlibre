@@ -1,0 +1,29 @@
+AccessoryType Unknown=0 Hat=1 Hair=2 Face=3 Neck=4 Shoulder=5 Front=6 Back=7 Waist=8 TShirt=9 Shirt=10 Pants=11 Jacket=12 Sweater=13 Shorts=14 LeftShoe=15 RightShoe=16 DressSkirt=17 Eyebrow=18 Eyelash=19
+AlignType Parallel=0 Perpendicular=1 PrimaryAxisParallel=2 PrimaryAxisPerpendicular=3 PrimaryAxisLookAt=4 AllAxes=5
+AssetType Image=1 TShirt=2 Audio=3 Mesh=4 Lua=5 Hat=8 Place=9 Model=10 Shirt=11 Pants=12 Decal=13 Head=17 Face=18 Gear=19 Badge=21 Animation=24 Torso=27 RightArm=28 LeftArm=29 LeftLeg=30 RightLeg=31 Package=32 GamePass=34 Plugin=38 MeshPart=40 HairAccessory=41 FaceAccessory=42 NeckAccessory=43 ShoulderAccessory=44 FrontAccessory=45 BackAccessory=46 WaistAccessory=47 ClimbAnimation=48 DeathAnimation=49 FallAnimation=50 IdleAnimation=51 JumpAnimation=52 RunAnimation=53 SwimAnimation=54 WalkAnimation=55 PoseAnimation=56 EarAccessory=57 EyeAccessory=58 EmoteAnimation=61 Video=62 TShirtAccessory=64 ShirtAccessory=65 PantsAccessory=66 JacketAccessory=67 SweaterAccessory=68 ShortsAccessory=69 LeftShoeAccessory=70 RightShoeAccessory=71 DressSkirtAccessory=72 FontFamily=73 EyebrowAccessory=76 EyelashAccessory=77 MoodAnimation=78 DynamicHead=79 FaceMakeup=88 LipMakeup=89 EyeMakeup=90 AvatarBackground=92 TextDocument=93 AnimatedImage=95
+AudioSortType Relevance=1 MostUsed=2 Trending=3 RecentlyCreated=4 ShortestToLongest=5 LongestToShortest=6
+AvatarSettingsTouchAndQueryDetectionMode UseParts=0 UseCollider=1 UseHitbox=2
+CollisionFidelity Default=0 Hull=1 Box=2 PreciseConvexDecomposition=3 Tunable=4
+CoreGuiType PlayerList=0 Health=1 Backpack=2 Chat=3 All=4 EmotesMenu=5 SelfView=6 Captures=7 AvatarSwitcher=8 ExperienceShop=9
+DataStoreRequestType GetAsync=0 SetIncrementAsync=1 UpdateAsync=2 GetSortedAsync=3 SetIncrementSortedAsync=4 OnUpdate=5 ListAsync=6 GetVersionAsync=7 RemoveVersionAsync=8 StandardRead=9 StandardWrite=10 StandardList=11 StandardRemove=12 OrderedRead=13 OrderedWrite=14 OrderedList=15 OrderedRemove=16
+DeviceType Unknown=0 Desktop=1 Tablet=2 Phone=3 TV=4
+DomainType Experience=1 Group=2 OAuth=3 Global=4
+FileMode Binary=0 Text=1
+FileSystemWalkMode NonRecursive=0 Recursive=1
+Font Legacy=0 Arial=1 ArialBold=2 SourceSans=3 SourceSansBold=4 SourceSansLight=5 SourceSansItalic=6 Bodoni=7 Garamond=8 Cartoon=9 Code=10 Highway=11 SciFi=12 Arcade=13 Fantasy=14 Antique=15 SourceSansSemibold=16 Gotham=17 GothamMedium=18 GothamBold=19 GothamBlack=20 AmaticSC=21 Bangers=22 Creepster=23 DenkOne=24 Fondamento=25 FredokaOne=26 GrenzeGotisch=27 IndieFlower=28 JosefinSans=29 Jura=30 Kalam=31 LuckiestGuy=32 Merriweather=33 Michroma=34 Nunito=35 Oswald=36 PatrickHand=37 PermanentMarker=38 Roboto=39 RobotoCondensed=40 RobotoMono=41 Sarpanch=42 SpecialElite=43 TitilliumWeb=44 Ubuntu=45 BuilderSans=46 BuilderSansMedium=47 BuilderSansBold=48 BuilderSansExtraBold=49 Arimo=50 ArimoBold=51 Unknown=100
+GuiNavigationDirection None=0 Up=1 Down=2 Left=3 Right=4 Forward=5 Backward=6
+ImageCombineType BlendSourceOver=1 Overwrite=2 Add=3 Multiply=4 AlphaBlend=5 NormalMapBlend=6 Subtract=7 Darken=8 Lighten=9 Screen=10 Overlay=11 SoftLight=12 HardLight=13 Difference=14
+MembershipType None=0 BuildersClub=1 TurboBuildersClub=2 OutrageousBuildersClub=3 Premium=4
+ModelLevelOfDetail Automatic=0 StreamingMesh=1 Disabled=2 SLIM=4
+ModerationResultLabel Profanity=9 HighSeverity=10 Bullying=11 Discrimination=12 Violence=13 RomanticOrSexual=14 Other=100
+OrthographicMode Vertical=0 Horizontal=1 Diagonal=2 MaxAxis=3
+ParticleEmitter2DEmissionMode Point=0 BoundingBox=1
+Platform Windows=0 OSX=1 IOS=2 Android=3 XBoxOne=4 PS4=5 PS3=6 XBox360=7 WiiU=8 NX=9 Ouya=10 AndroidTV=11 Chromecast=12 Linux=13 SteamOS=14 WebOS=15 DOS=16 BeOS=17 UWP=18 PS5=19 MetaOS=20 Web=21 None=22
+PlayerDeviceTrustDecision Accept=0 Reject=1
+PlayerDeviceTrustLevel Pending=0 Unknown=1 None=2 Standard=3 Full=4
+ProjectionType Perspective=0 Orthographic=1
+Technology Legacy=0 Voxel=1 Compatibility=2 ShadowMap=3 Future=4 Unified=5
+TeleportType ToPlace=0 ToInstance=1 ToReservedServer=2 ToVIPServer=3 ToInstanceBack=4
+TestCaseStatus Pass=0 Fail=1 TimedOut=2 Skipped=3
+TestRunStatus Pass=0 Fail=1 NoTests=2 Skipped=3
+TextChatCommandMatchMode StartsWith=0 Exact=1 WholeWord=2

@@ -459,16 +459,18 @@ fn date_lib(lua: &Lua) -> mlua::Result<Table> {
 // PhysicalProperties
 // ---------------------------------------------------------------------------
 
+const ACOUSTIC: f32 = 0.5;
+
 /// What a part is made of (see [`playlibre_instance::physical`]).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LuaPhysicalProperties([f32; 5]);
+pub(crate) struct LuaPhysicalProperties([f32; 5], f32);
 
 /// A part's `CustomPhysicalProperties`, or nil.
 pub(crate) fn custom_physical(lua: &Lua, part: &Value) -> mlua::Result<Option<LuaPhysicalProperties>> {
     let Some(id) = crate::bindings::as_instance(part) else { return Ok(None) };
     let host = host(lua);
     let custom = playlibre_instance::physical::custom(&host.tree.borrow(), id);
-    Ok(custom.map(|p| LuaPhysicalProperties(p.to_array())))
+    Ok(custom.map(|p| LuaPhysicalProperties(p.to_array(), ACOUSTIC)))
 }
 
 /// Sets a part's `CustomPhysicalProperties` (nil goes back to its material's).
@@ -493,6 +495,7 @@ impl UserData for LuaPhysicalProperties {
         {
             fields.add_field_method_get(name, move |_, this| Ok(this.0[i]));
         }
+        fields.add_field_method_get("AcousticAbsorption", |_, this| Ok(this.1));
         fields.add_meta_field(MetaMethod::Type, PHYSICAL_PROPERTIES);
     }
 }
@@ -510,6 +513,7 @@ fn physical_lib(lua: &Lua) -> mlua::Result<Table> {
             {
                 return Ok(LuaPhysicalProperties(
                     playlibre_instance::physical::Physical::of_material(m).to_array(),
+                    ACOUSTIC,
                 ));
             }
             // Plastic, unless given.
@@ -519,7 +523,8 @@ fn physical_lib(lua: &Lua) -> mlua::Result<Table> {
                     *slot = n;
                 }
             }
-            Ok(LuaPhysicalProperties(values))
+            let acoustic = args.get(5).and_then(as_number).unwrap_or(ACOUSTIC).clamp(0.0, 1.0);
+            Ok(LuaPhysicalProperties(values, acoustic))
         })?,
     )?;
     lib.set_readonly(true);

@@ -5612,6 +5612,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7227,19 +7237,27 @@ dependencies = [
 name = "playlibre-script"
 version = "0.1.37"
 dependencies = [
+ "blake2",
+ "blake3",
  "data-encoding",
  "foldhash 0.2.0",
  "full_moon",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
+ "md-5",
  "mlua",
  "playlibre-bus",
  "playlibre-instance",
  "rbx_reflection",
  "rbx_reflection_database",
  "rbx_types",
+ "ruzstd 0.9.1",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
+ "unicode-normalization",
+ "unicode-segmentation",
  "web-time",
 ]
 

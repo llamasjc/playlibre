@@ -271,12 +271,32 @@ end
 
 -- `database`: every enumeration the reference platform has, as name -> { {item, number} }.
 function L.add_enums(lib, database)
+	database = database or {}
 	for name, items in pairs(ENUMS) do
 		if rawget(lib, name) == nil then
+			local known = database[name]
+			if known then
+				local list, seen = table.clone(known), {}
+				for _, pair in ipairs(known) do
+					seen[pair[1]] = true
+				end
+				local value = 0
+				for _, item in ipairs(items) do
+					local n = item
+					if type(item) == "table" then
+						n, value = item[1], item[2]
+					end
+					if not seen[n] then
+						table.insert(list, { n, value })
+					end
+					value += 1
+				end
+				items = list
+			end
 			rawset(lib, name, make_enum(name, items))
 		end
 	end
-	for name, items in pairs(database or {}) do
+	for name, items in pairs(database) do
 		local existing = rawget(lib, name)
 		if existing == nil then
 			rawset(lib, name, make_enum(name, items))
@@ -5080,6 +5100,129 @@ local SERVICES = {
 		end
 		return { methods = quiet }
 	end)(),
+	ControllerService = {},
+	CreatorStoreService = {},
+	FriendService = {},
+	Geometry = {},
+	KeyboardService = {},
+	MouseService = {},
+	VirtualUser = {},
+	AdService = {
+		methods = {
+			CreateAdRewardFromDevProductId = function(_, id)
+				return table.freeze({ RewardType = "DevProduct", DevProductId = id })
+			end,
+			GetAdAvailabilityNowAsync = function()
+				return { AdAvailabilityResult = Enum.AdAvailabilityResult.NoFill }
+			end,
+			GetCampaignEligibilityAsync = function()
+				return { IsEligible = false }
+			end,
+			ShowRewardedVideoAdAsync = function()
+				return Enum.ShowAdResult.AdNotReady
+			end,
+			RegisterAdOpportunityAsync = NOOP,
+			RegisterDisclosureButton = NOOP,
+			RegisterImpressionSource = NOOP,
+			UnregisterAdOpportunity = NOOP,
+			ShowVideoAd = NOOP,
+		},
+		signals = { "VideoAdClosed" },
+	},
+	ExperienceNotificationService = {
+		signals = { "OptInPromptClosed" },
+		methods = {
+			CanPromptOptInAsync = returns(false),
+			PromptOptIn = NOOP,
+		},
+	},
+	GamePassService = {
+		methods = {
+			PlayerHasPass = function(_, player, id)
+				return service("MarketplaceService"):UserOwnsGamePassAsync(player.UserId, id)
+			end,
+		},
+	},
+	GeometryService = (function()
+		local function solid(op)
+			return function(_, part, parts)
+				if typeof(part) ~= "Instance" or not part:IsA("BasePart") then
+					error(op .. " expects a part", 2)
+				end
+				return { part[op](part, parts) }
+			end
+		end
+		local function missing(name)
+			return function()
+				error(name .. " isn't available in playlibre", 2)
+			end
+		end
+		return {
+			methods = {
+				UnionAsync = solid("UnionAsync"),
+				SubtractAsync = solid("SubtractAsync"),
+				IntersectAsync = solid("IntersectAsync"),
+				CalculateConstraintsToPreserve = function()
+					return {}
+				end,
+				SplitApartAsync = missing("SplitApartAsync"),
+				FragmentAsync = missing("FragmentAsync"),
+				GenerateFragmentSites = missing("GenerateFragmentSites"),
+				SweepPartAsync = missing("SweepPartAsync"),
+			},
+		}
+	end)(),
+	MatchmakingService = (function()
+		local attributes = {}
+		return {
+			methods = {
+				GetServerAttribute = function(_, name)
+					if type(name) ~= "string" then
+						return nil, "attribute name must be a string"
+					end
+					return attributes[name], nil
+				end,
+				SetServerAttribute = function(_, name, value)
+					if type(name) ~= "string" then
+						return false, "attribute name must be a string"
+					end
+					attributes[name] = value
+					return true, nil
+				end,
+				InitializeServerAttributesForStudio = function(_, values)
+					for k, v in pairs(type(values) == "table" and values or {}) do
+						attributes[k] = v
+					end
+					return true, nil
+				end,
+			},
+		}
+	end)(),
+	RecommendationService = {
+		methods = {
+			GenerateItemListAsync = function()
+				return empty_pages()
+			end,
+			GetRecommendationItemAsync = function()
+				error("recommendations aren't available in playlibre", 2)
+			end,
+			RegisterItemAsync = function()
+				error("recommendations aren't available in playlibre", 2)
+			end,
+			RemoveItemAsync = NOOP,
+			UpdateItemAsync = NOOP,
+			LogActionEvent = NOOP,
+			LogImpressionEvent = NOOP,
+			LogPreferenceEvent = NOOP,
+		},
+	},
+	VideoService = {
+		methods = {
+			CreateVideoSamplerAsync = function()
+				error("video sampling isn't available in playlibre", 2)
+			end,
+		},
+	},
 	Stats = {
 		props = { DataReceiveKbps = 0, DataSendKbps = 0, HeartbeatTimeMs = 16, PhysicsReceiveKbps = 0, PhysicsSendKbps = 0, InstanceCount = 0, PrimitivesCount = 0 },
 		methods = {
@@ -5127,8 +5270,8 @@ local function resolve(v)
 	if known ~= nil then
 		return known
 	end
-	if type(v) == "string" and v:find("^%u%a+%.%w+$") then
-		local kind, item = v:match("^(%a+)%.(%w+)$")
+	if type(v) == "string" and v:find("^%u%w+%.%w+$") then
+		local kind, item = v:match("^(%w+)%.(%w+)$")
 		local ok, e = pcall(function()
 			return Enum[kind][item]
 		end)
@@ -5599,6 +5742,121 @@ add(methods, "BasePart", {
 	end,
 })
 
+local function player_time(s)
+	local v = s.values
+	local t = v.__time or 0
+	if v.__started then
+		t += (os.clock() - v.__started) * stored(s, "Speed", 1)
+	end
+	return t
+end
+add(props, "AnimationPlayer", { AutoPlay = false, Enabled = true, Loop = false, Speed = 1 })
+add(getters, "AnimationPlayer", {
+	AnimationContent = function(_, s)
+		return stored(s, "__content", Content.none)
+	end,
+	IsPlaying = function(_, s)
+		return s.values.__started ~= nil
+	end,
+	TimePosition = function(_, s)
+		return player_time(s)
+	end,
+})
+add(setters, "AnimationPlayer", {
+	AnimationContent = function(_, value, s)
+		s.values.__content = value
+	end,
+	TimePosition = function(_, value, s)
+		s.values.__time = tonumber(value) or 0
+		if s.values.__started then
+			s.values.__started = os.clock()
+		end
+	end,
+	Speed = function(_, value, s)
+		s.values.__time = player_time(s)
+		if s.values.__started then
+			s.values.__started = os.clock()
+		end
+		s.values.Speed = value
+	end,
+})
+add(methods, "AnimationPlayer", {
+	Play = function()
+		local s = CURRENT
+		if not s.values.__started then
+			s.values.__started = os.clock()
+		end
+	end,
+	Pause = function()
+		local s = CURRENT
+		s.values.__time = player_time(s)
+		s.values.__started = nil
+	end,
+	Stop = function()
+		local s = CURRENT
+		local was = s.values.__started ~= nil
+		s.values.__started = nil
+		s.values.__time = 0
+		if was and s.signals.Stopped then
+			s.signals.Stopped:Fire()
+		end
+	end,
+	GetParameter = function(_, name)
+		local p = CURRENT.values.__parameters
+		return p and p[name]
+	end,
+	SetParameter = function(_, name, value)
+		local s = CURRENT
+		s.values.__parameters = s.values.__parameters or {}
+		s.values.__parameters[name] = value
+	end,
+})
+plain_signals("AnimationPlayer", { "Ended", "Stopped" })
+
+add(props, "ParticleEmitter2D", {
+	Acceleration = Vector2.zero,
+	Blend = 0,
+	Brightness = 1,
+	Color = ColorSequence.new(Color3.new(1, 1, 1)),
+	Drag = 0,
+	EmissionAngle = 0,
+	EmissionMode = "ParticleEmitter2DEmissionMode.Point",
+	EmissionOffset = Vector2.zero,
+	EmissionSpread = Vector2.zero,
+	Enabled = true,
+	FlipbookBlendFrames = false,
+	FlipbookFramerate = NumberRange.new(1),
+	FlipbookLayout = "ParticleFlipbookLayout.None",
+	FlipbookMode = "ParticleFlipbookMode.Loop",
+	FlipbookSizeX = 1,
+	FlipbookSizeY = 1,
+	FlipbookStartRandom = false,
+	Lifetime = NumberRange.new(5, 10),
+	LightInfluence = 0,
+	LockedToParent = false,
+	Rate = 20,
+	Rotation = NumberRange.new(0),
+	RotSpeed = NumberRange.new(0),
+	Size = NumberSequence.new(10),
+	Speed = NumberRange.new(50),
+	SpreadAngle = 0,
+	Squash = NumberSequence.new(0),
+	TimeScale = 1,
+	Transparency = NumberSequence.new(0),
+	ZIndex = 1,
+})
+add(getters, "ParticleEmitter2D", {
+	TextureContent = function(_, s)
+		return stored(s, "__texture", Content.none)
+	end,
+})
+add(setters, "ParticleEmitter2D", {
+	TextureContent = function(_, value, s)
+		s.values.__texture = value
+	end,
+})
+add(methods, "ParticleEmitter2D", { Emit = NOOP, Clear = NOOP })
+
 plain_signals("Dialog", { "DialogChoiceSelected" })
 
 plain_signals("UIPageLayout", { "PageEnter", "PageLeave", "Stopped" })
@@ -5668,7 +5926,7 @@ end
 local enum_default = {}
 for _, group in pairs(props) do
 	for k, v in pairs(group) do
-		if type(v) == "string" and v:find("^%u%a+%.%w+$") then
+		if type(v) == "string" and v:find("^%u%w+%.%w+$") then
 			enum_default[v] = true
 		end
 	end
@@ -8810,6 +9068,98 @@ do
 	-- Globals
 	------------------------------------------------------------------------------
 
+	-- coroutine.finally: callbacks run once a coroutine ends, newest first.
+	function L.coroutine_finally(co_lib, task_lib)
+		local finals = setmetatable({}, { __mode = "k" })
+		local watching = false
+		local function run(co, ...)
+			local list = finals[co]
+			if not list then
+				return
+			end
+			finals[co] = nil
+			for i = #list, 1, -1 do
+				list[i](...)
+			end
+		end
+		local function settle(co, ok, ...)
+			if finals[co] and co_lib.status(co) == "dead" then
+				if ok then
+					run(co, "finished", ...)
+				else
+					run(co, "error", (...))
+				end
+			end
+			return ok, ...
+		end
+		local resume, close = co_lib.resume, co_lib.close
+		co_lib.resume = function(co, ...)
+			return settle(co, resume(co, ...))
+		end
+		co_lib.close = function(co)
+			local dead = co_lib.status(co) == "dead"
+			local ok, e = close(co)
+			if finals[co] then
+				run(co, dead and "finished" or "cancelled")
+			end
+			if not ok then
+				return ok, e
+			end
+			return true
+		end
+		co_lib.wrap = function(f)
+			local co = co_lib.create(f)
+			return function(...)
+				local function out(ok, ...)
+					if not ok then
+						error((...), 0)
+					end
+					return ...
+				end
+				return out(co_lib.resume(co, ...))
+			end
+		end
+		if task_lib then
+			local cancel, spawn = task_lib.cancel, task_lib.spawn
+			task_lib.cancel = function(co)
+				local alive = co_lib.status(co) ~= "dead"
+				cancel(co)
+				if alive then
+					run(co, "cancelled")
+				end
+			end
+			task_lib.spawn = function(f, ...)
+				local co = spawn(f, ...)
+				if finals[co] and co_lib.status(co) == "dead" then
+					run(co, "finished")
+				end
+				return co
+			end
+		end
+		co_lib.finally = function(co, callback)
+			if type(co) ~= "thread" then
+				error("invalid argument #1 to 'finally' (thread expected)", 2)
+			end
+			if type(callback) ~= "function" then
+				error("invalid argument #2 to 'finally' (function expected)", 2)
+			end
+			local list = finals[co] or {}
+			finals[co] = list
+			table.insert(list, callback)
+			if not watching then
+				watching = true
+				game:GetService("RunService").Heartbeat:Connect(function()
+					for c in pairs(finals) do
+						if co_lib.status(c) == "dead" then
+							run(c, "finished")
+						end
+					end
+				end)
+			end
+		end
+	end
+
+
 	function L.globals()
 		State = Enum.HumanoidStateType
 		-- (task.synchronize and task.desynchronize are in bindings.rs.)
@@ -8817,8 +9167,36 @@ do
 		local dbg = g.debug
 		dbg.profilebegin = function() end
 		dbg.profileend = function() end
-		dbg.setmemorycategory = function() end
-		dbg.resetmemorycategory = function() end
+		local categories = setmetatable({}, { __mode = "k" })
+		dbg.setmemorycategory = function(tag)
+			local co = coroutine.running()
+			local was = categories[co] or ""
+			categories[co] = tostring(tag)
+			return was
+		end
+		dbg.resetmemorycategory = function()
+			categories[coroutine.running()] = nil
+		end
+		dbg.getmemorycategory = function()
+			return categories[coroutine.running()] or ""
+		end
+		local buf = g.buffer
+		buf.readvectorf32x2 = function(b, offset)
+			return vector.create(buf.readf32(b, offset), buf.readf32(b, offset + 4), 0)
+		end
+		buf.readvectorf32x3 = function(b, offset)
+			return vector.create(buf.readf32(b, offset), buf.readf32(b, offset + 4), buf.readf32(b, offset + 8))
+		end
+		buf.writevectorf32x2 = function(b, offset, v)
+			buf.writef32(b, offset, v.X)
+			buf.writef32(b, offset + 4, v.Y)
+		end
+		buf.writevectorf32x3 = function(b, offset, v)
+			buf.writef32(b, offset, v.X)
+			buf.writef32(b, offset + 4, v.Y)
+			buf.writef32(b, offset + 8, v.Z)
+		end
+		L.coroutine_finally(g.coroutine, g.task)
 		dbg.dumpcodesize = function() end
 		local NORMALS = {
 			Top = Vector3.new(0, 1, 0),
@@ -8866,6 +9244,150 @@ do
 			copy.Archivable = archivable
 			return copy
 		end
+		local inside = setmetatable({}, { __mode = "k" })
+		local function value_type(name, fields, members, writable)
+			local obj
+			obj = L.typed(name, function(k)
+				local v = fields[k]
+				if v ~= nil then
+					return v
+				end
+				local m = members and members[k]
+				if m ~= nil then
+					return m
+				end
+				error(tostring(k) .. " is not a valid member of " .. name, 3)
+			end, function(k, v)
+				if not writable or fields[k] == nil then
+					error(tostring(k) .. " cannot be assigned to", 3)
+				end
+				fields[k] = v
+			end)
+			inside[obj] = fields
+			return obj
+		end
+		local handle_members = {
+			Get = function(self)
+				return inside[self].__target[1]
+			end,
+			Wait = function(self)
+				return inside[self].__target[1]
+			end,
+		}
+		g.InstanceHandle = table.freeze({
+			new = function(instance)
+				if instance ~= nil and typeof(instance) ~= "Instance" then
+					error("InstanceHandle.new expects an Instance or nil", 2)
+				end
+				local target = setmetatable({ instance }, { __mode = "v" })
+				return value_type("InstanceHandle", { __target = target }, handle_members)
+			end,
+		})
+		local capabilities
+		local function capability_names(...)
+			local out = {}
+			for i = 1, select("#", ...) do
+				local v = select(i, ...)
+				if typeof(v) == "SecurityCapabilities" then
+					for n in pairs(inside[v].__set) do
+						out[n] = true
+					end
+				elseif v ~= nil then
+					local ok, item = pcall(function()
+						return Enum.SecurityCapability[type(v) == "string" and v or v.Name]
+					end)
+					if not ok or item == nil then
+						error("expected SecurityCapability items", 3)
+					end
+					out[item.Name] = true
+				end
+			end
+			return out
+		end
+		local capability_members = {
+			Add = function(self, ...)
+				local set = table.clone(inside[self].__set)
+				for n in pairs(capability_names(...)) do
+					set[n] = true
+				end
+				return capabilities(set)
+			end,
+			Remove = function(self, ...)
+				local set = table.clone(inside[self].__set)
+				for n in pairs(capability_names(...)) do
+					set[n] = nil
+				end
+				return capabilities(set)
+			end,
+			Contains = function(self, ...)
+				local set = inside[self].__set
+				for n in pairs(capability_names(...)) do
+					if not set[n] then
+						return false
+					end
+				end
+				return true
+			end,
+		}
+		capabilities = function(set)
+			return value_type("SecurityCapabilities", { __set = set }, capability_members)
+		end
+		g.SecurityCapabilities = table.freeze({
+			new = function(...)
+				return capabilities(capability_names(...))
+			end,
+			fromCurrent = function()
+				local set = {}
+				for _, item in ipairs(Enum.SecurityCapability:GetEnumItems()) do
+					set[item.Name] = true
+				end
+				return capabilities(set)
+			end,
+		})
+		local user_members = {
+			ToString = function(self)
+				return string.format("%d-%d-%d", self.DomainType.Value, self.DomainId, self.Id)
+			end,
+		}
+		local function user(kind, domain, id)
+			return value_type("User", { Id = id, DomainType = kind, DomainId = domain }, user_members)
+		end
+		g.User = table.freeze({
+			fromId = function(id)
+				if type(id) ~= "number" or id ~= math.floor(id) then
+					error("User.fromId expects a whole number", 2)
+				end
+				return user(Enum.DomainType.Experience, game.GameId, id)
+			end,
+			fromString = function(text)
+				local kind, domain, id = tostring(text):match("^(%d+)%-(%d+)%-(%d+)$")
+				local item = kind and Enum.DomainType:FromValue(tonumber(kind))
+				if not item then
+					error("User.fromString: not a User string", 2)
+				end
+				return user(item, tonumber(domain), tonumber(id))
+			end,
+		})
+		g.CatalogSearchParams = table.freeze({
+			new = function()
+				return value_type("CatalogSearchParams", {
+					SearchKeyword = "",
+					MinPrice = 0,
+					MaxPrice = 2147483647,
+					SortType = Enum.CatalogSortType.Relevance,
+					SortAggregation = Enum.CatalogSortAggregation.AllTime,
+					CategoryFilter = Enum.CatalogCategoryFilter.None,
+					SalesTypeFilter = Enum.SalesTypeFilter.All,
+					BundleTypes = {},
+					AssetTypes = {},
+					IncludeOffSale = false,
+					CreatorName = "",
+					CreatorType = Enum.CreatorTypeFilter.All,
+					CreatorId = 0,
+					Limit = 30,
+				}, nil, true)
+			end,
+		})
 		-- Content: a picture by address, or one a script draws (an EditableImage).
 		local function content(kind, uri, object)
 			return table.freeze({ SourceType = kind, Uri = uri, Object = object })
