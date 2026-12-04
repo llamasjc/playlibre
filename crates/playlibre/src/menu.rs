@@ -358,6 +358,28 @@ fn card(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn offline_banner(ui: &mut egui::Ui, offline: crate::offline::Offline) {
+    let (glyph, text) = match offline {
+        crate::offline::Offline::NoInternet => {
+            (theme::icon::WIFI_SLASH, t("No internet. Showing saved games."))
+        }
+        crate::offline::Offline::NoHub => {
+            (theme::icon::CLOUD_SLASH, t("Can't reach the Hub. Showing saved games."))
+        }
+    };
+    egui::Frame::new().fill(theme::RED).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(glyph).size(22.0).color(Color32::WHITE));
+                ui.label(RichText::new(text).font(theme::display_bold(16.0)).color(Color32::WHITE));
+            });
+        },
+    );
+    ui.add_space(12.0);
+}
+
 impl Menu {
     /// Draws the home screen over the whole window. Returns what was picked.
     pub fn show(&mut self, ctx: &egui::Context, platform: &mut Platform) -> Option<Pick> {
@@ -437,6 +459,9 @@ impl Menu {
                 if platform.needs_birthday() {
                     platform.birthday_page(ui);
                     return;
+                }
+                if let Some(offline) = platform.offline() {
+                    offline_banner(ui, offline);
                 }
                 pick = match self.tab {
                     Tab::Home => {

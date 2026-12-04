@@ -95,6 +95,7 @@ pub struct Platform {
     pub name: String,
     servers: Vec<ServerInfo>,
     error: Option<String>,
+    offline: Option<crate::offline::Offline>,
     fetched: Fetched,
     fetching: bool,
     last_fetch: Option<Instant>,
@@ -238,6 +239,7 @@ impl Default for Platform {
             name: "Player".into(),
             servers: Vec::new(),
             error: None,
+            offline: None,
             fetched: Arc::default(),
             fetching: false,
             last_fetch: None,
@@ -419,12 +421,14 @@ impl Platform {
                 Ok(games) => {
                     self.games = games;
                     self.games_error = None;
+                    self.keep_lists();
                 }
                 Err(e) => self.games_error = Some(e),
             }
         }
         if let Some(Ok(official)) = self.fetched_official.lock().unwrap().take() {
             self.official = official;
+            self.keep_lists();
         }
         if let Some(Ok(items)) = self.fetched_items.lock().unwrap().take() {
             self.items = items;
@@ -621,10 +625,28 @@ impl Platform {
                 Ok(servers) => {
                     self.servers = servers;
                     self.error = None;
+                    self.offline = None;
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    self.offline = Some(crate::offline::Offline::from_error(&e));
+                    self.servers.clear();
+                    self.error = Some(e);
+                }
             }
         }
+    }
+
+    pub fn offline(&self) -> Option<crate::offline::Offline> {
+        self.offline
+    }
+
+    pub(crate) fn keep_lists(&self) {
+        crate::offline::save(&crate::offline::Saved {
+            games: self.games.clone(),
+            official: self.official.clone(),
+            charts: self.social.charts.clone(),
+            for_you: self.social.for_you.clone(),
+        });
     }
 
     /// Looks again when the lists are more than a few seconds old.
@@ -637,6 +659,15 @@ impl Platform {
     pub fn refresh(&mut self) {
         if self.fetching {
             return;
+        }
+        if self.last_fetch.is_none() && self.games.is_empty() && self.official.is_empty() {
+            let saved = crate::offline::load();
+            self.games = saved.games;
+            self.official = saved.official;
+            if self.social.charts.charts.is_empty() {
+                self.social.charts = saved.charts;
+                self.social.for_you = saved.for_you;
+            }
         }
         self.fetching = true;
         self.last_fetch = Some(Instant::now());
@@ -2346,11 +2377,14 @@ impl Platform {
             let result = if cached {
                 Ok(Downloaded { path, host })
             } else {
-                client.download(&id, proof.as_ref()).and_then(|text| {
-                    crate::hub_assets::write(&path, &text)?;
-                    let _ = std::fs::write(&stamp, version.to_string());
-                    Ok(Downloaded { path, host })
-                })
+                match client.download(&id, proof.as_ref()) {
+                    Ok(text) => crate::hub_assets::write(&path, &text).map(|()| {
+                        let _ = std::fs::write(&stamp, version.to_string());
+                        Downloaded { path, host }
+                    }),
+                    Err(_) if path.exists() => Ok(Downloaded { path, host }),
+                    Err(e) => Err(e),
+                }
             };
             *out.lock().unwrap() = Some(result);
         });
@@ -2361,7 +2395,7 @@ impl Platform {
         if self.last_fetch.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             self.refresh();
         }
-        if let Some(error) = &self.games_error {
+        if let Some(error) = self.games_error.as_ref().filter(|_| self.offline.is_none()) {
             crate::report::error(ui, error);
         } else if self.games.is_empty() {
             ui.label(if self.fetching {

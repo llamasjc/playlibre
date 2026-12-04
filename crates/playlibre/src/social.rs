@@ -209,11 +209,13 @@ impl Platform {
                 said
             }));
         }
+        let mut picked = false;
         if let Some(result) = social.picks_slot.lock().unwrap().take() {
             social.picks_busy = false;
             if let Ok((charts, for_you)) = result {
                 social.charts = charts;
                 social.for_you = for_you;
+                picked = true;
             }
         }
         if social.was_playing && !playing {
@@ -221,6 +223,9 @@ impl Platform {
             social.next_game = None;
         }
         social.was_playing = playing;
+        if picked {
+            self.keep_lists();
+        }
         if self.account.is_some()
             && !self.social.friends_busy
             && self.social.friends_at.is_none_or(|at| at.elapsed() > FRIENDS_EVERY)

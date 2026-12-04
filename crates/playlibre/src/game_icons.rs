@@ -37,9 +37,15 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef]) -> Option<egui::
             let (id, m, key2) = (game_id.to_owned(), *m, key.clone());
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
-                let hub = HubClient::new(&playlibre_hub::hub_address());
-                let decoded =
-                    hub.media(&id, &m).ok().and_then(|bytes| playlibre_engine::pictures::decode_png(&bytes));
+                let bytes = crate::offline::icon(&id, m.slot, m.version).or_else(|| {
+                    let bytes = HubClient::new(&playlibre_hub::hub_address()).media(&id, &m).ok()?;
+                    crate::offline::keep_icon(&id, m.slot, m.version, &bytes);
+                    Some(bytes)
+                });
+                let decoded = bytes.and_then(|bytes| playlibre_engine::pictures::decode_png(&bytes));
+                if decoded.is_none() {
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                }
                 let mut all = fetched().lock().unwrap();
                 match decoded {
                     Some((size, rgba)) => {
