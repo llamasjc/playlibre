@@ -24,6 +24,21 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Play in browser:** guests are named PlayerXXXX.
 - **Bullet Hell:** symbol glyphs, touch positions and number/string
   properties are fixed.
+- **More API:** missing services, classes, types, enums and library
+  functions.
+- **Night:** colour corrections stack, a softer tint and no crushed
+  shadows, so nights are no longer blue.
+- **Faster:** shared particle materials, no depth prepass on WebGL2,
+  mimalloc, part CFrame set without going through mlua, modules loaded
+  once per Actor, quicker start, join and frames, faster network
+  compression, a fast hash for script maps, and inlined maths and property
+  reads.
+- **Offline:** downloaded games play offline only when the owner allows it.
+- **Joined players:** parts welded to your character stay on it.
+- **Play:** the game ends when the app closes, and a solo game ends when a
+  phone puts the app in the background. No more view hitches from part
+  sync and clustering.
+- **Builds:** the 32-bit build works again.
 
 ## 0.1.36 (2026-12-04)
 
