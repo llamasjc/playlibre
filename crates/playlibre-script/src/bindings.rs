@@ -3211,10 +3211,12 @@ fn load_script(lua: &Lua, name: &str, source: &str, env: Table, module: bool) ->
         return Ok(func);
     }
     let later = JIT && module && !wants_native(source);
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     if later {
         lua.enable_jit(false);
     }
     let func = lua.load(source).set_name(format!("={name}")).set_environment(env).into_function();
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     if later {
         lua.enable_jit(true);
     }

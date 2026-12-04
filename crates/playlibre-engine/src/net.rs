@@ -840,22 +840,18 @@ fn encode(message: &Json) -> Option<std::sync::Arc<[u8]>> {
 
 /// A message already written out, as it goes on the wire.
 pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
-    encode_line_at(line, flate2::Compression::fast())
-}
-
-fn encode_line_at(line: Vec<u8>, level: flate2::Compression) -> std::sync::Arc<[u8]> {
-    match (line.len() > COMPRESS_OVER).then(|| pack(&line, level)).flatten() {
+    match (line.len() > COMPRESS_OVER).then(|| pack(&line)).flatten() {
         Some(packed) => packed.into(),
         None => line.into(),
     }
 }
 
 /// `line` deflated behind a [`PACKED`] head, if that's shorter.
-fn pack(line: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
+fn pack(line: &[u8]) -> Option<Vec<u8>> {
     use flate2::write::DeflateEncoder;
     let mut packed = Vec::with_capacity(line.len() / 4);
     packed.extend_from_slice(&[PACKED, 0, 0, 0, 0]);
-    let mut encoder = DeflateEncoder::new(packed, level);
+    let mut encoder = DeflateEncoder::new(packed, flate2::Compression::fast());
     encoder.write_all(line).ok()?;
     let mut packed = encoder.finish().ok()?;
     let length = u32::try_from(packed.len() - PACKED_HEAD).ok()?;
@@ -1427,7 +1423,7 @@ pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
 }
 
 fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
-    let line = |ops: &[Op]| encode_line_at(rep_line(ops, ""), flate2::Compression::default());
+    let line = |ops: &[Op]| encode_line(rep_line(ops, ""));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
     if threads < 2 || ops.len() <= share {
@@ -5195,7 +5191,7 @@ mod tests {
         let (mut host, mut guest) = pair(64 * 1024);
         // A few kilobytes that unpack to megabytes.
         let bomb = format!("\"{}\"", "a".repeat(8 * 1024 * 1024));
-        let packed = pack(bomb.as_bytes(), flate2::Compression::fast()).unwrap();
+        let packed = pack(bomb.as_bytes()).unwrap();
         assert!(packed.len() < 64 * 1024);
         guest.send_raw(&packed);
         let got = deliver(&mut host, &mut guest, |c, _| c.closed);

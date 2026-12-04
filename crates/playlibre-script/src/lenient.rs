@@ -3,6 +3,9 @@
 //! stand-ins. The bindings ask it only after every real member, property
 //! and child has said no.
 
+use std::sync::OnceLock;
+
+use mlua::chunk::ChunkMode;
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
 use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec3};
 
@@ -61,6 +64,17 @@ const FAMILIES: &[&str] = &[
     "BodyMover",
 ];
 
+fn load(lua: &Lua, cell: &OnceLock<Vec<u8>>, source: &str, name: &str) -> mlua::Result<Function> {
+    let code = match cell.get() {
+        Some(code) => code,
+        None => {
+            let code = crate::compiler().compile(source)?;
+            cell.get_or_init(|| code)
+        }
+    };
+    lua.load(code.as_slice()).set_mode(ChunkMode::Binary).set_name(name).into_function()
+}
+
 /// Loads the layer: adds the enumerations playlibre lacks to `enum_lib`
 /// (which must still be writable) and the extra globals.
 pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
@@ -69,8 +83,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     // a game took to start. It runs interpreted; game scripts still get the JIT.
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(false);
-    let layer = lua.load(include_str!("lenient.luau")).set_name("=playlibre.lenient").into_function();
-    let more = lua.load(include_str!("api.luau")).set_name("=playlibre.api").into_function();
+    static LAYER: OnceLock<Vec<u8>> = OnceLock::new();
+    static MORE: OnceLock<Vec<u8>> = OnceLock::new();
+    let layer = load(lua, &LAYER, include_str!("lenient.luau"), "=playlibre.lenient");
+    let more = load(lua, &MORE, include_str!("api.luau"), "=playlibre.api");
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
