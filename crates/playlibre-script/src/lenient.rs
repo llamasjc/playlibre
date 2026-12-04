@@ -208,6 +208,22 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,
     )?;
     layer.set(
+        "set_page_at",
+        lua.create_function(|lua, (layout, at): (Value, f64)| {
+            let Some(id) = crate::bindings::as_instance(&layout) else { return Ok(()) };
+            let _ = crate::bindings::host(lua).tree.borrow_mut().set_extra(
+                id,
+                "PageAt",
+                Some(PropertyValue::Number(at)),
+            );
+            Ok(())
+        })?,
+    )?;
+    layer.set(
+        "triangles_id",
+        lua.create_function(|_, corners: Vec<f32>| Ok(playlibre_instance::solid::triangles_id(&corners)))?,
+    )?;
+    layer.set(
         "set_sound_group",
         lua.create_function(|lua, (sound, group): (Value, Value)| {
             let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };

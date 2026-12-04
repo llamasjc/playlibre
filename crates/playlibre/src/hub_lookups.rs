@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use playlibre_engine::{PlaySession, pictures};
-use playlibre_hub::{ASSET_PREFIX, AssetKind, HubClient, asset_hash};
+use playlibre_hub::{ASSET_PREFIX, AssetKind, GroupRole, HubClient, asset_hash};
 use playlibre_instance::serde_json::{Value, json};
 
 type Done = Arc<Mutex<Vec<Answer>>>;
@@ -134,6 +134,53 @@ fn look_up(hub: &HubClient, key: &str, account: Option<String>) -> Option<Value>
             pictures::hub_asset_arrived();
             Some(Value::String(format!("{ASSET_PREFIX}{hash}.png")))
         }
+        "groups" => {
+            let p = hub.profile(rest).ok()??;
+            let groups = hub.player_groups(&p.player_id).ok()?;
+            Some(Value::Array(
+                groups
+                    .into_iter()
+                    .map(|g| {
+                        let (rank, role) = rank_of(g.role);
+                        json!({
+                            "Id": g.number,
+                            "Name": g.name,
+                            "Rank": rank,
+                            "Role": role,
+                            "IsPrimary": g.primary,
+                            "IsInClan": false,
+                            "EmblemId": 0,
+                            "EmblemUrl": "",
+                        })
+                    })
+                    .collect(),
+            ))
+        }
+        "group" => {
+            let page = hub.group_by_number(rest.parse().ok()?).ok()?;
+            let owner = page.members.iter().find(|m| m.role == playlibre_hub::GroupRole::Owner);
+            let roles: Vec<Value> = [GroupRole::Member, GroupRole::Admin, GroupRole::Owner]
+                .into_iter()
+                .map(|r| {
+                    let (rank, name) = rank_of(r);
+                    json!({ "Name": name, "Rank": rank })
+                })
+                .collect();
+            Some(json!({
+                "Id": playlibre_hub::user_id_of(&page.group.group_id),
+                "Name": page.group.name,
+                "Description": page.group.about,
+                "EmblemUrl": "",
+                "Owner": owner.map(|o| json!({ "Id": playlibre_hub::user_id_of(&o.player_id), "Name": o.name })),
+                "Roles": roles,
+            }))
+        }
+        "friend" => {
+            let (a, b) = rest.split_once(':')?;
+            let a = hub.profile(a).ok()??;
+            let b = hub.profile(b).ok()??;
+            Some(Value::Bool(hub.are_friends(&a.player_id, &b.player_id).ok()?))
+        }
         "asset" => {
             let data = hub.market_data(rest).ok()?;
             (data.kind == AssetKind::Model).then_some(Value::String(data.data))
@@ -147,6 +194,14 @@ fn look_up(hub: &HubClient, key: &str, account: Option<String>) -> Option<Value>
             Some(Value::Bool(hub.owns_item(item, &account).unwrap_or(false)))
         }
         _ => None,
+    }
+}
+
+fn rank_of(role: GroupRole) -> (u8, &'static str) {
+    match role {
+        GroupRole::Member => (1, "Member"),
+        GroupRole::Admin => (254, "Admin"),
+        GroupRole::Owner => (255, "Owner"),
     }
 }
 

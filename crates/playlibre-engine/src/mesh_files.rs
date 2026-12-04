@@ -295,6 +295,9 @@ pub fn load(name: &str) -> Option<Model> {
     if name.starts_with(playlibre_instance::solid::PREFIX) {
         return made(name);
     }
+    if let Some(corners) = playlibre_instance::solid::triangles(name) {
+        return fit(corners.as_chunks::<3>().0.iter().map(|c| (Vec3::from_array(*c), None, None)).collect());
+    }
     if let Some(file) = name.strip_suffix(crate::view::NATURAL) {
         return load(file).map(Model::natural);
     }
