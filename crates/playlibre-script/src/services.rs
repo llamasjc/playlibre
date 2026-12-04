@@ -587,6 +587,9 @@ impl UserData for DataStore {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        crate::lenient::add_object_members(methods, data_store::TYPE_NAME, |d: &DataStore| {
+            format!("store:{}", d.0)
+        });
         methods.add_method(data_store::GET_ASYNC, |lua, this, (key, _options): (String, Value)| {
             check_name("key", &key)?;
             this.value_and_info(lua, &key)
@@ -828,6 +831,7 @@ struct Debris;
 
 impl UserData for Debris {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        crate::lenient::add_service_members(methods, "Debris");
         for name in [debris::ADD_ITEM, debris::OLD_ADD_ITEM] {
             methods.add_method(name, |lua, _, (item, lifetime): (Value, Option<f64>)| {
                 let id = as_instance(&item).ok_or_else(|| runtime_err("AddItem expects an Instance"))?;

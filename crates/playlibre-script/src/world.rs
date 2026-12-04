@@ -62,6 +62,7 @@ pub(crate) struct WorldState {
     /// `AddPersistentPlayer` (true) and `RemovePersistentPlayer` (false)
     /// calls: model, player.
     persistent_players: Vec<(InstanceId, InstanceId, bool)>,
+    persistent: Vec<(InstanceId, InstanceId)>,
     /// Seats scripts asked to sit humanoids in, with `Seat:Sit`.
     sits: Vec<(InstanceId, InstanceId)>,
     /// Particle emitters asked to send out particles at once, and how many.
@@ -512,10 +513,25 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             require_class(lua, this.0, ClassKind::Model, method)?;
             let Some(player) = crate::bindings::as_instance(&player) else { return Ok(()) };
             require_class(lua, player, ClassKind::Player, method)?;
-            host(lua).world.borrow_mut().persistent_players.push((this.0, player, add));
+            let mut world = host(lua).world.borrow_mut();
+            world.persistent_players.push((this.0, player, add));
+            world.persistent.retain(|p| *p != (this.0, player));
+            if add {
+                world.persistent.push((this.0, player));
+            }
             Ok(())
         });
     }
+    m.add_method("GetPersistentPlayers", |lua, this, ()| {
+        require_class(lua, this.0, ClassKind::Model, "GetPersistentPlayers")?;
+        let ids: Vec<InstanceId> =
+            host(lua).world.borrow().persistent.iter().filter(|p| p.0 == this.0).map(|p| p.1).collect();
+        let list = lua.create_table()?;
+        for id in ids {
+            list.raw_push(Value::UserData(crate::bindings::push_instance(lua, id)?))?;
+        }
+        Ok(list)
+    });
     m.add_method(methods::GET_TEAMS, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Teams, methods::GET_TEAMS)?;
         let teams: Vec<InstanceId> = {

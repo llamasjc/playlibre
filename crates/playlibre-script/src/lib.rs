@@ -930,6 +930,10 @@ impl ScriptRuntime {
         self.each(|lua| services::prompt(lua, prompt, player, false))
     }
 
+    pub fn prompt_shown(&self, prompt: InstanceId, shown: bool) -> Vec<ScriptError> {
+        self.each(|lua| lenient::prompt_shown(lua, prompt, shown))
+    }
+
     /// Fires a proximity prompt's `TriggerEnded` event when the player lets go.
     pub fn prompt_trigger_ended(&self, prompt: InstanceId, player: InstanceId) -> Vec<ScriptError> {
         self.each(|lua| services::prompt(lua, prompt, player, true))

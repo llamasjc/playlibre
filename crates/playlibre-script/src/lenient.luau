@@ -19,6 +19,10 @@ local store = {} -- per object: what scripts set, and its Lua-made events
 -- Methods read it before they first wait.
 local CURRENT
 
+local function async_base(key)
+	return type(key) == "string" and #key > 5 and string.sub(key, -5) == "Async" and string.sub(key, 1, -6) or nil
+end
+
 local function slot(key)
 	local s = store[key]
 	if not s then
@@ -4524,7 +4528,14 @@ function L.service_extra(name, key)
 			return true, sig
 		end
 	end
-	return L.common(key_id, name, key)
+	local found, v = L.common(key_id, name, key)
+	if not found then
+		local plain = async_base(key)
+		if plain and def and def.methods and def.methods[plain] then
+			return true, def.methods[plain]
+		end
+	end
+	return found, v
 end
 
 -- Sets member `key` of a compat.rs service: true if it's one it has.
@@ -4582,6 +4593,10 @@ local function stand_in(name, def, key_id)
 			local found, common = L.common(key_id, name, k)
 			if found then
 				return common
+			end
+			local plain = async_base(k)
+			if plain and def.methods and def.methods[plain] then
+				return def.methods[plain]
 			end
 			error(tostring(k) .. " is not a valid member of " .. name, 0)
 		end,
@@ -6766,6 +6781,15 @@ function L.index(key_id, obj, key, groups)
 			end
 		end
 	end
+	local plain = async_base(key)
+	if plain then
+		local ok, v = pcall(function()
+			return obj[plain]
+		end)
+		if ok and type(v) == "function" then
+			return true, v
+		end
+	end
 	-- An older spelling of a member: answer with today's.
 	local newer = OLDER_NAMES[key]
 	if newer then
@@ -7504,5 +7528,24 @@ function L.player_module(kind)
 	end
 	return player_modules[kind]
 end
+
+L.parts = {
+	add = add,
+	props = props,
+	getters = getters,
+	setters = setters,
+	methods = methods,
+	signals = signals,
+	plain_signals = plain_signals,
+	new_signal = new_signal,
+	slot = slot,
+	NIL = NIL,
+	SERVICES = SERVICES,
+	SERVICE_EXTRAS = SERVICE_EXTRAS,
+	empty_pages = empty_pages,
+	current = function()
+		return CURRENT
+	end,
+}
 
 return L

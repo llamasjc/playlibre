@@ -160,6 +160,13 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         let max = (xs.end - 1, ys.end - 1, zs.end - 1);
         edit(lua, this.0, |v| v.replace(min, max, from, to))
     });
+    m.add_method("CountCells", |lua, this, ()| {
+        require_class(lua, this.0, ClassKind::Terrain, "CountCells")?;
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        let voxels = tree.voxels(this.0).map_err(tree_err)?;
+        Ok(voxels.chunks().map(|c| voxels.cells_in_chunk(c).len()).sum::<usize>())
+    });
     m.add_method("ReadVoxels", |lua, this, (r, _resolution): (Value, Value)| {
         require_class(lua, this.0, ClassKind::Terrain, "ReadVoxels")?;
         let (lo, hi) = region(&r, "ReadVoxels")?;
