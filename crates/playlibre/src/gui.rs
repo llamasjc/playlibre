@@ -362,6 +362,21 @@ fn arrange_unsorted(
             (c, class, egui::vec2(size.x.max(0.0), size.y.max(0.0)))
         })
         .collect();
+    if matches!(tree.get_extra(list, "ClassName"), Ok(Some(PropertyValue::String(c))) if c == "UIPageLayout")
+    {
+        let at = extra_number(tree, list, "PageAt").unwrap_or(0.0);
+        let step = flow.along(rect.size()) + flow.gap;
+        return sized
+            .into_iter()
+            .enumerate()
+            .map(|(i, (c, class, size))| {
+                let shift = (i as f32 - at) * step;
+                let spot = flow.place(&[size], rect.size())[0]
+                    + if flow.horizontal { egui::vec2(shift, 0.0) } else { egui::vec2(0.0, shift) };
+                (c, class, Rect::from_min_size(rect.min + spot, size))
+            })
+            .collect();
+    }
     let sizes: Vec<egui::Vec2> = sized.iter().map(|(_, _, s)| *s).collect();
     let spots = flow.place(&sizes, rect.size());
     sized

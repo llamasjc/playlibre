@@ -239,7 +239,67 @@ fn page_layouts_turn_pages() {
         print(layout.CurrentPage.Name)
     "##,
     );
-    assert_eq!(printed(&rt), ["enter P2", "P2 false true", "enter P3", "P3", "enter P1", "P1"]);
+    assert_eq!(printed(&rt), ["enter P2", "P2 true true", "enter P3", "P3", "enter P1", "P1"]);
+}
+
+#[test]
+fn page_layouts_slide_to_the_page() {
+    let rt = runtime();
+    run(
+        &rt,
+        r##"
+        local frame = Instance.new("Frame")
+        frame.Name = "Pages"
+        frame.Parent = workspace
+        local layout = Instance.new("UIPageLayout")
+        layout.TweenTime = 1
+        layout.Parent = frame
+        for i = 1, 3 do
+            local page = Instance.new("Frame")
+            page.LayoutOrder = i
+            page.Parent = frame
+        end
+        layout:JumpToIndex(2)
+    "##,
+    );
+    let at = || {
+        let tree = rt.tree().borrow();
+        let frame = tree.find_first_child(tree.workspace(), "Pages").unwrap().unwrap();
+        let layout = tree.children(frame).unwrap()[0];
+        match tree.get_extra(layout, "PageAt") {
+            Ok(Some(playlibre_instance::PropertyValue::Number(n))) => n,
+            other => panic!("{other:?}"),
+        }
+    };
+    steps(&rt, 6);
+    let midway = at();
+    assert!(midway > 0.0 && midway != 2.0, "{midway}");
+    steps(&rt, 40);
+    assert_eq!(at(), 2.0);
+}
+
+#[test]
+fn editable_meshes_draw_as_mesh_parts() {
+    let rt = runtime();
+    run(
+        &rt,
+        r##"
+        local assets = game:GetService("AssetService")
+        local mesh = assets:CreateEditableMesh()
+        local a = mesh:AddVertex(Vector3.new(0, 0, 0))
+        local b = mesh:AddVertex(Vector3.new(4, 0, 0))
+        local c = mesh:AddVertex(Vector3.new(0, 2, 6))
+        mesh:AddTriangle(a, b, c)
+        local part = assets:CreateMeshPartAsync(Content.fromObject(mesh))
+        print(part.ClassName, part.Size, string.sub(part.MeshId, 1, 5))
+        part.Parent = workspace
+        mesh:SetPosition(c, Vector3.new(0, 8, 6))
+        task.wait()
+        print(part.Size)
+    "##,
+    );
+    steps(&rt, 6);
+    assert_eq!(printed(&rt), ["MeshPart 4, 2, 6 tris:", "4, 8, 6"]);
 }
 
 #[test]

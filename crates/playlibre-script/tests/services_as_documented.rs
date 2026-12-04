@@ -843,3 +843,49 @@ fn input_actions_follow_their_bindings_and_contexts() {
         ]
     );
 }
+
+#[test]
+fn groups_and_friends_come_from_the_hub() {
+    use playlibre_instance::{Property, PropertyValue};
+    let rt = runtime();
+    {
+        let mut tree = rt.tree().borrow_mut();
+        let players = tree.service(ClassKind::Players).unwrap();
+        for (name, id) in [("Sam", 7.0), ("Kim", 9.0)] {
+            let player = tree.create(ClassKind::Player, name).unwrap();
+            tree.set(player, Property::UserId, PropertyValue::Number(id)).unwrap();
+            tree.set_parent(player, Some(players)).unwrap();
+        }
+    }
+    rt.set_lookups_on(true);
+    rt.answer_lookup(
+        "groups:7",
+        Some(serde_json::json!([{ "Id": 5, "Name": "Builders", "Rank": 254, "Role": "Admin", "IsPrimary": true }])),
+    );
+    rt.answer_lookup("friend:7:9", Some(serde_json::json!(true)));
+    rt.answer_lookup(
+        "group:5",
+        Some(serde_json::json!({ "Id": 5, "Name": "Builders", "Description": "", "Roles": [] })),
+    );
+    run(
+        &rt,
+        r#"
+        local Players = game:GetService("Players")
+        local sam = Players:FindFirstChild("Sam")
+        task.spawn(function()
+            print("in", sam:IsInGroup(5), sam:IsInGroup(6))
+            print("rank", sam:GetRankInGroup(5), sam:GetRoleInGroup(5), sam:GetRoleInGroup(6))
+            print("groups", #game:GetService("GroupService"):GetGroupsAsync(7))
+            print("group", game:GetService("GroupService"):GetGroupInfoAsync(5).Name)
+            print("friends", sam:IsFriendsWith(9))
+            print("list", #Players:GetFriendsAsync(7):GetCurrentPage(), #sam:GetFriendsOnline())
+        end)
+    "#,
+    );
+    play(&rt, 0.3);
+    let out = printed(&rt);
+    assert_eq!(
+        out,
+        ["in true false", "rank 254 Admin Guest", "groups 1", "group Builders", "friends true", "list 1 1"]
+    );
+}

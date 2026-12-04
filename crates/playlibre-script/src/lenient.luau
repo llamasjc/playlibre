@@ -1954,8 +1954,48 @@ local function empty_pages()
 	function pages.AdvanceToNextPageAsync() end
 	return pages
 end
+local function list_pages(items)
+	local pages = { IsFinished = true }
+	function pages.GetCurrentPage()
+		return items
+	end
+	function pages.AdvanceToNextPageAsync() end
+	return pages
+end
 local function whole(id)
 	return type(id) == "number" and string.format("%d", id) or tostring(id)
+end
+local function user_groups(id)
+	if type(id) ~= "number" or id <= 0 then
+		return {}
+	end
+	local _, groups = L.ask_hub("groups:" .. whole(id))
+	return type(groups) == "table" and groups or {}
+end
+local function group_of(id, group)
+	for _, g in ipairs(user_groups(id)) do
+		if g.Id == group then
+			return g
+		end
+	end
+	return nil
+end
+local function friends_with(a, b)
+	if type(a) ~= "number" or type(b) ~= "number" or a == b or a <= 0 or b <= 0 then
+		return false
+	end
+	local lo, hi = math.min(a, b), math.max(a, b)
+	local _, yes = L.ask_hub("friend:" .. whole(lo) .. ":" .. whole(hi))
+	return yes == true
+end
+local function friends_here(id)
+	local out = {}
+	for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+		if p.UserId ~= id and friends_with(id, p.UserId) then
+			table.insert(out, p)
+		end
+	end
+	return out
 end
 local function hub_user(id)
 	if type(id) ~= "number" then
@@ -2027,8 +2067,12 @@ add(methods, "Players", {
 		end
 		return content, true
 	end,
-	GetFriendsAsync = function()
-		return empty_pages()
+	GetFriendsAsync = function(_, id)
+		local out = {}
+		for _, p in ipairs(friends_here(id)) do
+			table.insert(out, { Id = p.UserId, Username = p.Name, DisplayName = p.DisplayName, IsOnline = true })
+		end
+		return list_pages(out)
 	end,
 	GetCharacterAppearanceInfoAsync = function(_, id)
 		local user = hub_user(id)
@@ -2135,20 +2179,34 @@ add(props, "Player", {
 	PartyId = "",
 })
 add(methods, "Player", {
-	IsFriendsWith = function()
-		return false
+	IsFriendsWith = function(self, id)
+		return friends_with(self.UserId, id)
 	end,
-	GetRankInGroup = function()
-		return 0
+	GetRankInGroup = function(self, group)
+		local g = group_of(self.UserId, group)
+		return g and g.Rank or 0
 	end,
-	GetRoleInGroup = function()
-		return "Guest"
+	GetRoleInGroup = function(self, group)
+		local g = group_of(self.UserId, group)
+		return g and g.Role or "Guest"
 	end,
-	IsInGroup = function()
-		return false
+	IsInGroup = function(self, group)
+		return group_of(self.UserId, group) ~= nil
 	end,
-	GetFriendsOnline = function()
-		return {}
+	GetFriendsOnline = function(self)
+		local out = {}
+		for _, p in ipairs(friends_here(self.UserId)) do
+			table.insert(out, {
+				VisitorId = p.UserId,
+				UserName = p.Name,
+				DisplayName = p.DisplayName,
+				IsOnline = true,
+				LocationType = 4,
+				PlaceId = game.PlaceId,
+				GameId = game.JobId,
+			})
+		end
+		return out
 	end,
 	HasAppearanceLoaded = function(self)
 		return L.appearance_loaded(self)
@@ -3575,6 +3633,28 @@ L.editable_image = editable_image
 local mesh_count = 0
 -- A mesh scripts build vertex by vertex. It keeps what it's given, so
 -- reading it back and the queries on it work.
+local mesh_sources = setmetatable({}, { __mode = "k" })
+local function draw_mesh(part, source)
+	local flat = source.corners()
+	if #flat < 9 then
+		return
+	end
+	local lo = Vector3.new(math.huge, math.huge, math.huge)
+	local hi = -lo
+	for i = 1, #flat, 3 do
+		local v = Vector3.new(flat[i], flat[i + 1], flat[i + 2])
+		lo, hi = lo:Min(v), hi:Max(v)
+	end
+	local id = L.triangles_id(flat)
+	if not id then
+		return
+	end
+	source.parts[part] = true
+	pcall(function()
+		part.MeshId = id
+		part.Size = (hi - lo):Max(Vector3.new(0.05, 0.05, 0.05))
+	end)
+end
 local function editable_mesh()
 	mesh_count += 1
 	local ids = 0
@@ -3632,7 +3712,54 @@ local function editable_mesh()
 	local set_fn, get_fn = face_lists(face_normals)
 	local set_fu, get_fu = face_lists(face_uvs)
 	local set_fc, get_fc = face_lists(face_colors)
-	return L.stand_in("EditableMesh", {
+	local source = { parts = setmetatable({}, { __mode = "k" }) }
+	function source.corners()
+		local out = {}
+		for _, id in ipairs(keys(faces)) do
+			local f = faces[id]
+			local a, b, c = verts[f[1]], verts[f[2]], verts[f[3]]
+			if a and b and c then
+				for _, v in ipairs({ a, b, c }) do
+					table.insert(out, v.X)
+					table.insert(out, v.Y)
+					table.insert(out, v.Z)
+				end
+			end
+		end
+		return out
+	end
+	local pending = false
+	local function changed()
+		if pending or next(source.parts) == nil then
+			return
+		end
+		pending = true
+		task.defer(function()
+			pending = false
+			for part in pairs(source.parts) do
+				draw_mesh(part, source)
+			end
+		end)
+	end
+	local function watched(def)
+		for _, name in ipairs({
+			"AddTriangle",
+			"RemoveFace",
+			"SetPosition",
+			"SetFaceVertices",
+			"RemoveVertex",
+			"RemoveUnused",
+		}) do
+			local f = def.methods[name]
+			def.methods[name] = function(...)
+				local r = f(...)
+				changed()
+				return r
+			end
+		end
+		return def
+	end
+	local obj = L.stand_in("EditableMesh", watched({
 		props = { Name = "EditableMesh", SkinningEnabled = false },
 		methods = {
 			Destroy = NOOP,
@@ -3801,7 +3928,9 @@ local function editable_mesh()
 				return tostring(id)
 			end,
 		},
-	}, "editablemesh:" .. mesh_count)
+	}), "editablemesh:" .. mesh_count)
+	mesh_sources[obj] = source
+	return obj
 end
 
 
@@ -3968,10 +4097,14 @@ local SERVICES = {
 	GroupService = {
 		methods = {
 			GetGroupInfoAsync = function(_, id)
-				return { Id = id, Name = "", Description = "", Roles = {}, Owner = nil }
+				local info = type(id) == "number" and select(2, L.ask_hub("group:" .. whole(id))) or nil
+				if type(info) ~= "table" then
+					error("there is no group " .. tostring(id), 2)
+				end
+				return info
 			end,
-			GetGroupsAsync = function()
-				return {}
+			GetGroupsAsync = function(_, id)
+				return table.clone(user_groups(id))
 			end,
 			GetAlliesAsync = function()
 				return empty_pages()
@@ -3989,6 +4122,16 @@ local SERVICES = {
 					local p = player_with_id(id)
 					if p then
 						table.insert(out, { Id = id, Username = p.Name, DisplayName = p.DisplayName, HasVerifiedBadge = false })
+					else
+						local user = hub_user(id)
+						if user then
+							table.insert(out, {
+								Id = id,
+								Username = user.name,
+								DisplayName = user.name,
+								HasVerifiedBadge = user.verified == true,
+							})
+						end
 					end
 				end
 				return out
@@ -4008,6 +4151,19 @@ local SERVICES = {
 			end,
 			CreateEditableMeshAsync = function()
 				return editable_mesh()
+			end,
+			CreateMeshPartAsync = function(_, c)
+				local part = Instance.new("MeshPart")
+				local obj = type(c) == "table" and c.Object
+				local uri = type(c) == "table" and c.Uri or type(c) == "string" and c
+				if obj and mesh_sources[obj] then
+					draw_mesh(part, mesh_sources[obj])
+				elseif type(uri) == "string" then
+					pcall(function()
+						part.MeshId = uri
+					end)
+				end
+				return part
 			end,
 			GetGamePlacesAsync = function()
 				return empty_pages()
@@ -4038,9 +4194,6 @@ local SERVICES = {
 			end,
 			GetFreeDecals = function()
 				return {}
-			end,
-			CreateMeshPartAsync = function()
-				return Instance.new("Part")
 			end,
 		},
 	},
@@ -6380,12 +6533,37 @@ local function show_page(layout, s, index)
 	else
 		index = math.clamp(index, 1, #list)
 	end
-	local old = s.values.__page and list[table.find(list, s.values.__page) or 0]
+	local old_index = s.values.__page and table.find(list, s.values.__page)
+	local old = old_index and list[old_index]
 	local new = list[index]
-	for _, p in ipairs(list) do
-		p.Visible = p == new
-	end
 	s.values.__page = new
+	s.values.__turn = (s.values.__turn or 0) + 1
+	local turn = s.values.__turn
+	local from = s.values.__at or (old_index or 1) - 1
+	local to = index - 1
+	local time = tonumber(layout.TweenTime) or 1
+	if layout.Animated == false or time <= 0 or from == to then
+		s.values.__at = to
+		L.set_page_at(layout, to)
+	else
+		local style = Enum.EasingStyle[string.match(tostring(layout.EasingStyle), "[^.]+$")] or Enum.EasingStyle.Back
+		local direction = Enum.EasingDirection[string.match(tostring(layout.EasingDirection), "[^.]+$")]
+			or Enum.EasingDirection.Out
+		local tweens = game:GetService("TweenService")
+		task.spawn(function()
+			local elapsed = 0
+			while s.values.__turn == turn do
+				local t = math.min(elapsed / time, 1)
+				local at = from + (to - from) * tweens:GetValue(t, style, direction)
+				s.values.__at = at
+				L.set_page_at(layout, at)
+				if t >= 1 then
+					break
+				end
+				elapsed += task.wait()
+			end
+		end)
+	end
 	if old ~= new then
 		local sig = s.signals
 		if old and sig.PageLeave then

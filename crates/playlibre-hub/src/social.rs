@@ -394,6 +394,24 @@ pub(crate) struct ListSigned {
     signature: String,
 }
 
+pub(crate) async fn are_friends(
+    State(db): State<Db>,
+    UrlPath((a, b)): UrlPath<(String, String)>,
+) -> Json<bool> {
+    let db = db.lock().unwrap();
+    let found = db
+        .query_row(
+            "SELECT 1 FROM friends WHERE accepted = 1 AND ((from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1))",
+            params![a, b],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    Json(found)
+}
+
 pub(crate) async fn list_friends(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,

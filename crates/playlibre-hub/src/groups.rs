@@ -1110,6 +1110,59 @@ pub(crate) async fn list_groups(
     Json(rows)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Membership {
+    pub group_id: String,
+    pub number: i64,
+    pub name: String,
+    pub role: GroupRole,
+    pub primary: bool,
+}
+
+pub(crate) async fn player_groups(
+    State(db): State<Db>,
+    UrlPath(id): UrlPath<String>,
+) -> Json<Vec<Membership>> {
+    let db = db.lock().unwrap();
+    let rows = db
+        .prepare(&format!(
+            "SELECT gr.group_id, gr.name, m.role, m.shown FROM group_members m
+             JOIN groups gr ON gr.group_id = m.group_id
+             WHERE m.player_id = ?1 AND NOT {} ORDER BY m.shown DESC, gr.name COLLATE NOCASE LIMIT 100",
+            hidden_sql("group", "gr.group_id")
+        ))
+        .and_then(|mut s| {
+            s.query_map(params![id], |r| {
+                let group_id: String = r.get(0)?;
+                Ok(Membership {
+                    number: crate::user_id_of(&group_id),
+                    group_id,
+                    name: r.get(1)?,
+                    role: GroupRole::from_rank(r.get(2)?),
+                    primary: r.get(3)?,
+                })
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    Json(rows)
+}
+
+pub(crate) async fn group_by_number(
+    State(db): State<Db>,
+    UrlPath(n): UrlPath<i64>,
+) -> Result<Json<GroupPage>, StatusCode> {
+    let id = {
+        let db = db.lock().unwrap();
+        let ids: Vec<String> = db
+            .prepare("SELECT group_id FROM groups")
+            .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        ids.into_iter().find(|id| crate::user_id_of(id) == n).ok_or(StatusCode::NOT_FOUND)?
+    };
+    group_page(State(db), UrlPath(id), Query(Viewer::default())).await
+}
+
 pub(crate) async fn group_page(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
