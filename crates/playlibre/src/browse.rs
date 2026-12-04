@@ -147,7 +147,7 @@ pub struct Platform {
     account_saved: Slot<String>,
     account_busy: bool,
     pub account: Option<Profile>,
-    pub offline: bool,
+    pub account_offline: bool,
     offline_name: Option<Option<String>>,
     pub account_status: Option<Result<String, String>>,
     /// Accounts saved on this computer to switch between (read again when None).
@@ -279,7 +279,7 @@ impl Default for Platform {
             account_saved: Arc::default(),
             account_busy: false,
             account: None,
-            offline: false,
+            account_offline: false,
             offline_name: None,
             account_status: None,
             password: String::new(),
@@ -364,7 +364,7 @@ impl Platform {
         if let Some(a) = &self.account {
             return Some(a.name.clone());
         }
-        self.offline.then(|| self.offline_name.clone().flatten()).flatten()
+        self.account_offline.then(|| self.offline_name.clone().flatten()).flatten()
     }
 
     /// Starts with the Hub ([`playlibre_hub::hub_address`]).
@@ -464,7 +464,7 @@ impl Platform {
         if let Some(result) = taken {
             self.account_busy = false;
             if result.is_ok() {
-                self.offline = false;
+                self.account_offline = false;
             }
             match result {
                 Ok(Some(mut profile)) => {
@@ -507,8 +507,8 @@ impl Platform {
                 }
                 Err(e) if e == playlibre_hub::SIGNED_OUT => self.signed_out(),
                 Err(e) => {
-                    if !self.offline {
-                        self.offline = true;
+                    if !self.account_offline {
+                        self.account_offline = true;
                         let me = crate::identity().ok().map(|me| me.player_id());
                         self.offline_name = Some(
                             crate::accounts::saved()

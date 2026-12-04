@@ -573,7 +573,8 @@ impl Menu {
         }
         ui.add_space(if phone { 4.0 } else { 10.0 });
         ui.spacing_mut().item_spacing.x = 2.0;
-        let chip = player_chip_width(ui, &self.name, phone) + if platform.offline { 22.0 } else { 0.0 };
+        let chip =
+            player_chip_width(ui, &self.name, phone) + if platform.account_offline { 22.0 } else { 0.0 };
         let credits = platform.balance();
         let update = crate::update::ready();
         let gap = if phone { 4.0 } else { 8.0 };
@@ -680,7 +681,7 @@ impl Menu {
                     });
                 });
             }
-            if platform.offline {
+            if platform.account_offline {
                 ui.label(egui::RichText::new(theme::icon::WIFI_SLASH).size(18.0).color(theme::RED))
                     .on_hover_text(t("Offline"));
             }
