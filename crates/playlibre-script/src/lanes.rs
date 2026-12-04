@@ -300,39 +300,20 @@ fn run_phase(main: &Lua) {
     let mut index = host.part_index.raw();
     index.refresh(&tree);
     let (tree, index): (&InstanceTree, &playlibre_instance::geometry::PartIndex) = (&tree, &index);
-    let last = work.pop();
-    let mut done: Vec<(usize, Lua)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = work
-            .into_iter()
-            .map(|(i, lua)| {
-                let lane = SendBox((i, lua));
-                std::thread::Builder::new()
-                    .name("parallel scripts".into())
-                    .spawn_scoped(scope, move || {
-                        let lane = lane;
-                        // SAFETY: the main thread keeps `tree` and `index`
-                        // borrowed, unchanged, until every worker is joined.
-                        unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lane.0.1)) };
-                        lane
-                    })
-                    .expect("a thread for parallel scripts")
-            })
-            .collect();
-        // The last lane runs here, instead of waiting idle.
-        let mut done = Vec::new();
-        if let Some((i, lua)) = last {
-            // SAFETY: as above; this thread changes nothing until the phase ends.
-            unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lua)) };
-            done.push((i, lua));
-        }
-        for w in workers {
-            match w.join() {
-                Ok(lane) => done.push(lane.0),
-                Err(panic) => std::panic::resume_unwind(panic),
+    let jobs: Vec<_> = work
+        .into_iter()
+        .map(|(i, lua)| {
+            let lane = SendBox((i, lua));
+            move || {
+                let lane = lane;
+                // SAFETY: the main thread keeps `tree` and `index` borrowed,
+                // unchanged, until every lane is done.
+                unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lane.0.1)) };
+                lane
             }
-        }
-        done
-    });
+        })
+        .collect();
+    let mut done: Vec<(usize, Lua)> = crate::parallel::run_all(jobs).into_iter().map(|l| l.0).collect();
     done.extend(idle);
     done.sort_by_key(|(i, _)| *i);
     *host.lanes.pool.borrow_mut() = done.into_iter().map(|(_, l)| l).collect();
