@@ -4243,11 +4243,19 @@ impl PlaySession {
         self.collect(errors);
         let mut change_events = at.elapsed().as_secs_f64();
         let at = Instant::now();
-        let errors = self.runtime.step(dt as f64);
+        let errors = self.runtime.advance(dt as f64);
         self.collect(errors);
-        let scripts = at.elapsed().as_secs_f64();
+        let mut scripts = at.elapsed().as_secs_f64();
         let at = Instant::now();
         self.settle_changes();
+        change_events += at.elapsed().as_secs_f64();
+        let at = Instant::now();
+        let errors = self.runtime.finish_step(dt as f64);
+        self.collect(errors);
+        scripts += at.elapsed().as_secs_f64();
+        let at = Instant::now();
+        self.settle_changes();
+        self.camera_moved = self.runtime.take_camera_set();
         change_events += at.elapsed().as_secs_f64();
         let (held, on_heads) =
             crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));

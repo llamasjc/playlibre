@@ -446,6 +446,15 @@ impl ScriptRuntime {
         lanes::step(&self.lua, dt)
     }
 
+    /// [`Runtime::step`] up to RenderStepped; [`Runtime::finish_step`] does the rest.
+    pub fn advance(&self, dt: f64) -> Vec<ScriptError> {
+        lanes::advance(&self.lua, dt)
+    }
+
+    pub fn finish_step(&self, dt: f64) -> Vec<ScriptError> {
+        lanes::finish(&self.lua, dt)
+    }
+
     /// How the animations playing on `humanoid` turn its character's limbs
     /// now, and whether they move its legs. `None` while none are playing.
     pub fn animation_pose(

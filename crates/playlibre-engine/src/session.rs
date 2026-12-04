@@ -369,7 +369,7 @@ pub struct PlaySession {
     pub(crate) player_answers: Vec<(InstanceId, playlibre_instance::serde_json::Value)>,
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
-    camera_moved: bool,
+    pub(crate) camera_moved: bool,
 }
 
 impl PlaySession {
@@ -1865,7 +1865,6 @@ impl PlaySession {
     /// the reference platform does): a screen that a handler turns straight back on never
     /// shows off for a frame.
     pub(crate) fn settle_changes(&mut self) {
-        self.camera_moved = self.runtime.take_camera_set();
         for _ in 0..4 {
             let changes = self.runtime.tree().borrow_mut().drain_changes();
             if changes.is_empty() {
@@ -1934,9 +1933,13 @@ impl PlaySession {
         self.collect(errors);
         self.notice_deaths(&changes);
         let changed = began.elapsed().as_secs_f64();
-        let errors = self.runtime.step(dt as f64);
+        let errors = self.runtime.advance(dt as f64);
         self.collect(errors);
         self.settle_changes();
+        let errors = self.runtime.finish_step(dt as f64);
+        self.collect(errors);
+        self.settle_changes();
+        self.camera_moved = self.runtime.take_camera_set();
         let scripted = began.elapsed().as_secs_f64();
         let physics_time;
         for index in 0..self.avatars.len() {
