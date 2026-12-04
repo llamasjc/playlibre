@@ -125,11 +125,23 @@ struct Reader<'a> {
     at: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8, GridError> {
         let b = *self.bytes.get(self.at).ok_or(GridError::Truncated)?;
         self.at += 1;
         Ok(b)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], GridError> {
+        let end = self.at.checked_add(n).filter(|e| *e <= self.bytes.len()).ok_or(GridError::Truncated)?;
+        let out = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(out)
+    }
+
+    fn string(&mut self) -> Result<&'a [u8], GridError> {
+        let n = u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| GridError::Truncated)?);
+        self.take(n as usize)
     }
 
     fn done(&self) -> bool {
@@ -195,6 +207,171 @@ pub fn decode(bytes: &[u8]) -> Result<HashMap<(i32, i32, i32), Voxel>, GridError
         }
     }
     Ok(voxels)
+}
+
+/// Every filled voxel in Studio's expanded terrain (the
+/// `VoxelGridAssetContentMap` property): a map of chunk keys to `VXFG`
+/// blobs. Only the finest chunks are read. Materials past [`MATERIALS`]
+/// are named in `names`, and become the material whose name they contain.
+pub fn decode_expanded(
+    bytes: &[u8],
+    names: &HashMap<u8, String>,
+) -> Result<HashMap<(i32, i32, i32), Voxel>, GridError> {
+    let mut r = Reader { bytes, at: 0 };
+    let flags = r.byte()?;
+    let count = u64::from_le_bytes(r.take(8)?.try_into().map_err(|_| GridError::Truncated)?);
+    let mut entries = Vec::new();
+    for _ in 0..count.min(1 << 20) {
+        let key = r.string()?;
+        if flags & 1 != 0 {
+            r.string()?;
+        }
+        if flags & 2 != 0 {
+            entries.push((key, r.string()?));
+        }
+    }
+    let parse = |key: &[u8]| -> Option<(u32, [i32; 3])> {
+        let key = std::str::from_utf8(key).ok()?;
+        let mut parts = key.split(';');
+        let level = parts.next()?.strip_prefix('L')?.parse().ok().filter(|l| *l <= 7)?;
+        let at: Vec<i32> = parts.next()?.split(',').filter_map(|v| v.parse().ok()).collect();
+        Some((level, [*at.first()?, *at.get(1)?, *at.get(2)?]))
+    };
+    let keyed: Vec<_> = entries.iter().filter_map(|(k, d)| Some((parse(k)?, *d))).collect();
+    let Some(finest) = keyed.iter().map(|((level, _), _)| *level).min() else { return Ok(HashMap::new()) };
+    let mut voxels = HashMap::new();
+    for ((level, at), blob) in keyed {
+        if level == finest {
+            grid(blob, 16 << level, at, names, &mut voxels)?;
+        }
+    }
+    Ok(voxels)
+}
+
+/// One channel of a node: a palette of 8-byte entries (one byte for each
+/// voxel of a 2 × 2 × 2 group) and each group's place in it.
+struct Channel<'a> {
+    palette: &'a [u8],
+    bits: u32,
+    index: &'a [u8],
+}
+
+impl Channel<'_> {
+    fn group(&self, g: u32) -> [u8; 8] {
+        let mut at = 0usize;
+        for t in 0..self.bits {
+            let bit = (g * self.bits + t) as usize;
+            at |= usize::from(self.index.get(bit >> 3).is_some_and(|b| b >> (bit & 7) & 1 != 0)) << t;
+        }
+        self.palette.get(at * 8..at * 8 + 8).and_then(|e| e.try_into().ok()).unwrap_or([0; 8])
+    }
+}
+
+fn grid(
+    bytes: &[u8],
+    size: i32,
+    chunk: [i32; 3],
+    names: &HashMap<u8, String>,
+    voxels: &mut HashMap<(i32, i32, i32), Voxel>,
+) -> Result<(), GridError> {
+    let mut r = Reader { bytes, at: 0 };
+    if r.take(4)? != b"VXFG" {
+        return Err(GridError::Header(0, 0));
+    }
+    r.take(9)?;
+    let mut channels = Vec::new();
+    for _ in 0..r.byte()? {
+        let n = r.byte()?;
+        channels.push(r.take(n as usize)?);
+    }
+    let find = |name: &[u8]| channels.iter().position(|c| *c == name);
+    let (Some(material), Some(solid), water) =
+        (find(b"SolidMaterial"), find(b"SolidOccupancy"), find(b"LiquidOccupancy"))
+    else {
+        return Ok(());
+    };
+    let mut leaves = Vec::new();
+    while !r.done() {
+        let key = r.take(4)?;
+        let mut node = Vec::new();
+        for _ in 0..r.byte()? {
+            let head = r.take(4)?;
+            let (bits, entries) = (u32::from(head[2]), usize::from(head[3]));
+            let palette = r.take(entries * 8)?;
+            let index = r.take(bits as usize * 8)?;
+            node.push(Channel { palette, bits: if entries == 0 { 0 } else { bits / 8 }, index });
+        }
+        if key[0] & 0xE0 == 0 {
+            leaves.push((key, node));
+        }
+    }
+    leaves.sort_by_key(|(key, _)| key[0]);
+    for (key, node) in leaves {
+        let level = i32::from(key[0] & 0x1F);
+        if level > 8 || size >> level < 16 {
+            continue;
+        }
+        let side = size >> level;
+        let sub = side / 16;
+        let base = [
+            chunk[0].wrapping_mul(size).wrapping_add(i32::from(key[1]) * side),
+            chunk[1].wrapping_mul(size).wrapping_add(i32::from(key[2]) * side),
+            chunk[2].wrapping_mul(size).wrapping_add(i32::from(key[3]) * side),
+        ];
+        let (Some(m), Some(o)) = (node.get(material), node.get(solid)) else { continue };
+        let w = water.and_then(|i| node.get(i));
+        for g in 0..512u32 {
+            let (gz, gx, gy) = ((g & 7) as i32, (g >> 3 & 7) as i32, (g >> 6 & 7) as i32);
+            let (m, o) = (m.group(g), o.group(g));
+            let w = w.map_or([0; 8], |w| w.group(g));
+            for s in 0..8 {
+                if m[s] == 0 && w[s] == 0 {
+                    continue;
+                }
+                let id = if (m[s] as usize) < MATERIALS.len() { m[s] } else { named(names.get(&m[s])) };
+                let voxel = Voxel {
+                    material: id,
+                    solid: if id == 0 { 0.0 } else { f32::from(o[s]) / 255.0 },
+                    water: f32::from(w[s]) / 255.0,
+                };
+                let (sz, sy, sx) = ((s & 1) as i32, (s >> 1 & 1) as i32, (s >> 2 & 1) as i32);
+                let corner = [
+                    base[0].wrapping_add((gx * 2 + sx) * sub),
+                    base[1].wrapping_add((gy * 2 + sy) * sub),
+                    base[2].wrapping_add((gz * 2 + sz) * sub),
+                ];
+                for dy in 0..sub {
+                    for dz in 0..sub {
+                        for dx in 0..sub {
+                            if voxels.len() >= MAX_VOXELS {
+                                return Ok(());
+                            }
+                            let at = (
+                                corner[0].wrapping_add(dx),
+                                corner[1].wrapping_add(dy),
+                                corner[2].wrapping_add(dz),
+                            );
+                            voxels.insert(at, voxel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The material a named custom material is most like, by the material
+/// name it contains (grass if none).
+fn named(name: Option<&String>) -> u8 {
+    let name = name.map(|n| n.to_lowercase()).unwrap_or_default();
+    MATERIALS
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, m)| name.contains(&m.to_lowercase()))
+        .max_by_key(|(_, m)| m.len())
+        .map_or(2, |(i, _)| i as u8)
 }
 
 /// Cells for decoded voxels, one per voxel: a voxel at least half full

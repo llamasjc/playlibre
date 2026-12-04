@@ -159,7 +159,14 @@ pub fn read_dom_noting(bytes: &[u8], notes: &mut Vec<String>) -> Result<WeakDom,
         if xml_depth(body) > MAX_DEPTH {
             return Err(ImportError::TooDeep);
         }
-        rbx_xml::from_reader_default(body).map_err(|e| ImportError::Xml(e.to_string()))?
+        let mut dom = rbx_xml::from_reader_default(body).map_err(|e| ImportError::Xml(e.to_string()))?;
+        if let Some(map) = xml_content_map(body) {
+            let terrain = dom.descendants().find(|i| i.class == "Terrain").map(|i| i.referent());
+            if let Some(t) = terrain.and_then(|t| dom.get_by_ref_mut(t)) {
+                t.properties.insert("VoxelGridAssetContentMap".into(), Variant::BinaryString(map.into()));
+            }
+        }
+        dom
     } else {
         return Err(ImportError::NotAPlaceFile);
     };
@@ -168,6 +175,54 @@ pub fn read_dom_noting(bytes: &[u8], notes: &mut Vec<String>) -> Result<WeakDom,
         return Err(ImportError::TooDeep);
     }
     Ok(dom)
+}
+
+/// An XML file's expanded terrain, in the binary file's layout.
+fn xml_content_map(body: &[u8]) -> Option<Vec<u8>> {
+    const OPEN: &[u8] = b"<AssetContentMap name=\"VoxelGridAssetContentMap\">";
+    let start = body.windows(OPEN.len()).position(|w| w == OPEN)? + OPEN.len();
+    let len = body[start..].iter().position(|b| *b == b'<')?;
+    let text = std::str::from_utf8(&body[start..start + len]).ok()?;
+    let text = text.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let mut out = vec![2];
+    let mut count = 0u64;
+    let mut body = Vec::new();
+    for e in &entries {
+        let (Some(key), Some(data)) = (e["key"].as_str(), e["data"].as_str()) else { continue };
+        let data = base64(data)?;
+        for part in [key.as_bytes(), &data] {
+            body.extend((part.len() as u32).to_le_bytes());
+            body.extend(part);
+        }
+        count += 1;
+    }
+    out.extend(count.to_le_bytes());
+    out.extend(body);
+    Some(out)
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut n) = (0u32, 0);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((acc >> n) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// How deep instances may be inside one another in a file. Real games stay
@@ -717,19 +772,27 @@ impl<'a> Importer<'a> {
 
     /// Fills the terrain from the file's voxels.
     fn terrain(&mut self, tree: &mut InstanceTree, inst: &Instance, terrain: InstanceId) {
-        let content_map = inst.properties.iter().any(|(k, v)| {
-            k.as_str() == "VoxelGridAssetContentMap"
-                && !matches!(v, Variant::BinaryString(b) if AsRef::<[u8]>::as_ref(b).is_empty())
-        });
-        let Some(Variant::BinaryString(grid)) = inst.properties.get(&"SmoothGrid".into()) else {
-            if content_map {
-                self.report.notes.push(EXPANDED_TERRAIN.to_owned());
-            }
-            return;
+        let expanded = match inst.properties.get(&"VoxelGridAssetContentMap".into()) {
+            Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).to_vec(),
+            _ => Vec::new(),
         };
-        match terrain::decode(AsRef::<[u8]>::as_ref(grid)) {
+        let voxels = match inst.properties.get(&"SmoothGrid".into()) {
+            Some(Variant::BinaryString(grid)) => match terrain::decode(AsRef::<[u8]>::as_ref(grid)) {
+                Ok(v) => Ok(v),
+                Err(terrain::GridError::Header(..)) => Ok(Default::default()),
+                Err(e) => Err(e),
+            },
+            _ => Ok(Default::default()),
+        };
+        let voxels = match voxels {
+            Ok(v) if v.is_empty() && expanded.len() > 9 => {
+                terrain::decode_expanded(&expanded, &self.material_names(inst))
+            }
+            other => other,
+        };
+        match voxels {
             Ok(voxels) => {
-                if voxels.is_empty() && content_map {
+                if voxels.is_empty() && expanded.len() > 9 {
                     self.report.notes.push(EXPANDED_TERRAIN.to_owned());
                 }
                 let (cells, cut) = terrain::cells(&voxels);
@@ -743,12 +806,26 @@ impl<'a> Importer<'a> {
                     ));
                 }
             }
-            // Newer terrain keeps only a header here; its voxels are elsewhere.
-            Err(terrain::GridError::Header(version, _)) if content_map || version > 1 => {
-                self.report.notes.push(EXPANDED_TERRAIN.to_owned())
-            }
             Err(e) => self.report.notes.push(format!("The terrain couldn't be read: {e}.")),
         }
+    }
+
+    /// The names of a terrain's custom materials, by their number.
+    fn material_names(&self, inst: &Instance) -> HashMap<u8, String> {
+        let mut out = HashMap::new();
+        for child in inst.children().iter().filter_map(|r| self.dom.get_by_ref(*r)) {
+            if child.name != "MaterialNames" {
+                continue;
+            }
+            if let Some(Variant::Attributes(a)) = child.properties.get(&"Attributes".into()) {
+                for (k, v) in a.iter() {
+                    if let (Ok(n), Variant::String(name)) = (k.parse::<u8>(), v) {
+                        out.insert(n, name.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The PlayLibre class for a file's instance, and a part shape it implies.
@@ -1184,7 +1261,8 @@ pub const COLLISION_GROUPS: &str = "CollisionGroups";
 /// The folder in server storage animations saved beside a file go in.
 const ANIMATIONS_FOLDER: &str = "Animations from files";
 
-const EXPANDED_TERRAIN: &str = "This place uses Studio's newer expanded terrain, which keeps its voxels outside the place file, so the file has no terrain to bring across.";
+const EXPANDED_TERRAIN: &str =
+    "This place's terrain is kept online, so the file has no terrain to bring across.";
 
 fn is_folder(class: ClassKind) -> bool {
     matches!(class, ClassKind::StarterPlayerScripts | ClassKind::StarterCharacterScripts)
@@ -1229,6 +1307,7 @@ fn ignored(name: &str) -> bool {
             | "CollisionFidelity"
             | "UsePartColor"
             | "SmoothGrid"
+            | "VoxelGridAssetContentMap"
             | "PhysicsGrid"
             | "MaterialColors"
     ) || name.ends_with("Surface")

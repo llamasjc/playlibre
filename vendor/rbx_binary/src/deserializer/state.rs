@@ -385,6 +385,15 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             Err(_) => return Ok(()),
         };
 
+        if binary_type_byte == 0x23 && prop_name == "VoxelGridAssetContentMap" {
+            if let [instance] = &mut self.instances[instances.start..instances.end] {
+                let mut bytes = Vec::new();
+                chunk.read_to_end(&mut bytes)?;
+                instance.builder.add_property("VoxelGridAssetContentMap", Variant::BinaryString(bytes.into()));
+            }
+            return Ok(());
+        }
+
         let binary_type: Type = match binary_type_byte.try_into() {
             Ok(ty) => ty,
             Err(_) => {
