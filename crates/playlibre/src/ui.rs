@@ -3809,7 +3809,7 @@ fn rejoin_now(engine: &mut EngineState) {
     }
 }
 
-fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
+pub(crate) fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
     let Some(mut session) = engine.session.take() else { return false };
     session.stop();
     let lines = session.take_log();
