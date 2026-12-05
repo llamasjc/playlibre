@@ -198,36 +198,33 @@ fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
 }
 
 /// Each class's property positions in [`InstanceData::props`].
+#[inline]
 fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
     use std::sync::OnceLock;
-    static SLOTS: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| {
-        let mut by_class: Vec<Vec<u16>> = Vec::new();
-        for (class, table) in ClassKind::ALL.iter().chain(std::iter::once(&ClassKind::Other)).map(|&class| {
-            let mut table = Vec::new();
+    // One flat table, a row of property positions for each class.
+    static SLOTS: OnceLock<(usize, Vec<u16>)> = OnceLock::new();
+    let (stride, slots) = SLOTS.get_or_init(|| {
+        let classes = ClassKind::ALL.iter().chain(std::iter::once(&ClassKind::Other));
+        let stride = classes.clone().flat_map(|c| c.properties()).map(|p| *p as usize + 1).max().unwrap_or(0);
+        let rows = classes.clone().map(|c| *c as usize + 1).max().unwrap_or(0);
+        let mut slots = vec![u16::MAX; rows * stride];
+        for &class in classes {
             let present = class
                 .properties()
                 .iter()
                 .filter(|p| **p != Property::Name)
                 .filter(|p| class.default_value(**p).is_some());
             for (i, p) in present.enumerate() {
-                let n = *p as usize;
-                if table.len() <= n {
-                    table.resize(n + 1, u16::MAX);
-                }
-                table[n] = i as u16;
+                slots[class as usize * stride + *p as usize] = i as u16;
             }
-            (class, table)
-        }) {
-            let n = class as usize;
-            if by_class.len() <= n {
-                by_class.resize(n + 1, Vec::new());
-            }
-            by_class[n] = table;
         }
-        by_class
+        (stride, slots)
     });
-    let at = *slots.get(class as usize)?.get(property as usize)?;
+    let p = property as usize;
+    if p >= *stride {
+        return None;
+    }
+    let at = *slots.get(class as usize * stride + p)?;
     (at != u16::MAX).then_some(usize::from(at))
 }
 
