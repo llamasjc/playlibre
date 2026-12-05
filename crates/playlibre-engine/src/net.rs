@@ -100,6 +100,14 @@ const GUEST_ACTIONS_PER_SECOND: f32 = 120.0;
 const GUEST_ACTION_BURST: f32 = 240.0;
 /// How many computers may be connected without having said hello yet.
 const MAX_WAITING: usize = 16;
+const MAX_WAITING_PER_IP: usize = 4;
+pub(crate) const MAX_PLAYERS: usize = 100;
+const WARPS_PER_SECOND: f32 = 1.0;
+const WARP_BURST: f32 = 4.0;
+const MAX_COORD: f32 = 1_000_000.0;
+const VOICE_PER_SECOND: f32 = 30.0;
+const VOICE_BURST: f32 = 60.0;
+const MAX_ASKS: usize = 32;
 /// How long a computer may stay connected without saying hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Each side says something at least this often (a `ka`, "keep alive",
@@ -161,12 +169,14 @@ fn shared_with_guests(tree: &InstanceTree, id: InstanceId) -> bool {
 /// streams, anything not streamed to it.
 fn guest_args(tree: &InstanceTree, message: &Json, stream: Option<&Replicator>) -> Json {
     let mut args = message.get("a").cloned().unwrap_or(Json::Array(Vec::new()));
-    map_instances(&mut args, &mut |id| {
-        let streamed = stream
-            .is_none_or(|s| s.sent.contains_key(&id) || SHARED.iter().any(|c| tree.service(*c) == Some(id)));
-        (streamed && shared_with_guests(tree, id)).then_some(id)
-    });
+    map_instances(&mut args, &mut |id| known_to_guest(tree, id, stream).then_some(id));
     args
+}
+
+fn known_to_guest(tree: &InstanceTree, id: InstanceId, stream: Option<&Replicator>) -> bool {
+    let streamed = stream
+        .is_none_or(|s| s.sent.contains_key(&id) || SHARED.iter().any(|c| tree.service(*c) == Some(id)));
+    streamed && shared_with_guests(tree, id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1018,8 @@ struct Peer {
     messages: Allowance,
     actions: Allowance,
     chat: Allowance,
+    voice: Allowance,
+    asks: Vec<(Json, Json)>,
     /// Whether the host has been told they are sending too much.
     warned: bool,
     /// What their computer has been sent, when the game streams.
@@ -1056,6 +1068,8 @@ impl Peer {
             messages: Allowance::new(GUEST_MESSAGES_PER_SECOND, GUEST_MESSAGE_BURST, now),
             actions: Allowance::new(GUEST_ACTIONS_PER_SECOND, GUEST_ACTION_BURST, now),
             chat: Allowance::new(crate::chat::PER_SECOND, crate::chat::BURST, now),
+            voice: Allowance::new(VOICE_PER_SECOND, VOICE_BURST, now),
+            asks: Vec::new(),
             warned: false,
             stream: Replicator { split_motion: true, ..Replicator::default() },
             stream_requests: Vec::new(),
@@ -3362,6 +3376,12 @@ impl PlaySession {
         if let Link::Host(host) = &mut self.link
             && let Some(peer) = host.peers.iter_mut().find(|p| p.player == Some(player))
         {
+            if ask.get("kind").is_some_and(|k| k != "teleport") {
+                if peer.asks.len() >= MAX_ASKS {
+                    peer.asks.remove(0);
+                }
+                peer.asks.push((ask["kind"].clone(), ask.get("id").cloned().unwrap_or_default()));
+            }
             peer.conn.send(&json!({ "t": "ask", "a": ask }));
         }
     }
@@ -3536,7 +3556,14 @@ impl PlaySession {
             // Computers that connect and never say hello are hung up on, and
             // only a few may wait at once, so they can't pile up.
             let waiting = host.peers.iter().filter(|p| p.player.is_none() && !p.conn.closed).count();
-            if waiting >= MAX_WAITING {
+            let same_ip = host
+                .peers
+                .iter()
+                .filter(|p| {
+                    p.player.is_none() && !p.conn.closed && p.from.is_some_and(|f| f.ip() == from.ip())
+                })
+                .count();
+            if waiting >= MAX_WAITING || (same_ip >= MAX_WAITING_PER_IP && !from.ip().is_loopback()) {
                 continue;
             }
             if let Ok(conn) = Conn::with_limit(stream, Side::Hosting, MAX_FROM_GUEST) {
@@ -3595,13 +3622,13 @@ impl PlaySession {
         }
         let mut too_much = Vec::new();
         let tree = self.runtime.tree().clone();
-        let live = |id: InstanceId| {
-            let t = tree.borrow();
-            t.exists(id) && !t.is_destroyed(id).unwrap_or(true)
+        let id_in = |message: &Json, key: &str, stream: Option<&Replicator>| {
+            message.get(key).and_then(Json::as_u64).map(InstanceId::from_bits).filter(|id| {
+                let t = tree.borrow();
+                t.exists(*id) && known_to_guest(&t, *id, stream)
+            })
         };
-        let id_in = |message: &Json, key: &str| {
-            message.get(key).and_then(Json::as_u64).map(InstanceId::from_bits).filter(|id| live(*id))
-        };
+        let mut playing = host.peers.iter().filter(|p| p.player.is_some() && !p.conn.closed).count();
         for peer in &mut host.peers {
             let mut arrived: Vec<(Json, bool)> =
                 peer.conn.receive().into_iter().map(|m| (m, false)).collect();
@@ -3613,7 +3640,18 @@ impl PlaySession {
                 if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire" | "pm")) {
                     continue;
                 }
-                let action = matches!(kind, "fire" | "invoke" | "click" | "prompt" | "tool" | "activate");
+                let action = matches!(
+                    kind,
+                    "fire"
+                        | "invoke"
+                        | "click"
+                        | "prompt"
+                        | "tool"
+                        | "activate"
+                        | "look"
+                        | "reset"
+                        | "answer"
+                );
                 if !peer.messages.spend(1.0, now) || (action && !peer.actions.spend(1.0, now)) {
                     // Too much at once: the rest is dropped, and the host told
                     // once. A call is answered, so the script that made it
@@ -3668,6 +3706,12 @@ impl PlaySession {
                             peer.conn.closed = true;
                             break;
                         }
+                        if playing >= MAX_PLAYERS {
+                            peer.conn.send(&json!({ "t": "refused", "why": "the game is full" }));
+                            peer.conn.flush();
+                            peer.conn.closed = true;
+                            break;
+                        }
                         peer.asked = name.clone();
                         peer.conn.keeps_alive = message.get("ka").and_then(Json::as_bool) == Some(true);
                         // Players with a proved key keep their UserId from server to server.
@@ -3680,6 +3724,7 @@ impl PlaySession {
                         }
                         let player = self.add_player_as(&name, true, user_id);
                         peer.player = Some(player);
+                        playing += 1;
                         let shown = tree.borrow().name(player).unwrap_or("A player").to_owned();
                         match peer.conn.safety_code() {
                             // By address: the host can check the player sees the same digits.
@@ -3745,12 +3790,14 @@ impl PlaySession {
                         self.take_part_moves(player, near, &message);
                     }
                     "fire" => {
-                        if let Some(remote) = id_in(&message, "r") {
+                        let stream = host.streaming.then_some(&peer.stream);
+                        let remote = id_in(&message, "r", stream)
+                            .filter(|r| tree.borrow().class(*r) == Ok(ClassKind::RemoteEvent));
+                        if let Some(remote) = remote {
                             let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
                             if by_datagram && !unreliable {
                                 continue;
                             }
-                            let stream = host.streaming.then_some(&peer.stream);
                             let args = guest_args(&tree.borrow(), &message, stream);
                             if unreliable
                                 && playlibre_script::wire_size(&args) > playlibre_script::UNRELIABLE_LIMIT
@@ -3763,10 +3810,10 @@ impl PlaySession {
                     }
                     "invoke" => {
                         let call = message.get("call").and_then(Json::as_u64).unwrap_or(0);
-                        let remote = id_in(&message, "r")
+                        let stream = host.streaming.then_some(&peer.stream);
+                        let remote = id_in(&message, "r", stream)
                             .filter(|r| tree.borrow().class(*r) == Ok(ClassKind::RemoteFunction));
                         if let Some(remote) = remote {
-                            let stream = host.streaming.then_some(&peer.stream);
                             let args = guest_args(&tree.borrow(), &message, stream);
                             let errors = self.runtime.deliver_invoke(call, remote, player, &args);
                             self.collect(errors);
@@ -3777,12 +3824,12 @@ impl PlaySession {
                         }
                     }
                     "click" => {
-                        if let Some(part) = id_in(&message, "p") {
+                        if let Some(part) = id_in(&message, "p", host.streaming.then_some(&peer.stream)) {
                             self.click_part_for(index, part);
                         }
                     }
                     "prompt" => {
-                        if let Some(prompt) = id_in(&message, "p") {
+                        if let Some(prompt) = id_in(&message, "p", host.streaming.then_some(&peer.stream)) {
                             let ended = message.get("ended").and_then(Json::as_bool).unwrap_or(false);
                             self.remote_prompt(index, prompt, ended);
                         }
@@ -3794,14 +3841,24 @@ impl PlaySession {
                     }
                     "reset" => self.reset_character_for(index),
                     "answer" => {
+                        let asked = |a: &Json| {
+                            let key = (
+                                a.get("kind").cloned().unwrap_or_default(),
+                                a.get("id").cloned().unwrap_or_default(),
+                            );
+                            peer.asks.iter().position(|k| *k == key)
+                        };
                         if let Some(answer) = message.get("a").filter(|a| a.is_object())
+                            && let Some(at) = asked(answer)
                             && self.player_answers.len() < 256
                         {
+                            peer.asks.swap_remove(at);
                             self.player_answers.push((player, answer.clone()));
                         }
                     }
                     "voice" => {
                         if let Some(text) = message.get("d").and_then(Json::as_str)
+                            && peer.voice.spend(1.0, now)
                             && let Some(samples) = crate::voice::from_wire(text)
                         {
                             if self.avatars.iter().any(|a| !a.remote) {
@@ -4641,7 +4698,15 @@ impl PlaySession {
             let jump = t.get_number(c.humanoid, Property::JumpPower).unwrap_or(50.0) as f32;
             (from, MoveLimits::for_character(walk, jump))
         };
-        let warp = message.get("warp").and_then(Json::as_bool) == Some(true);
+        if [pos.x, pos.y, pos.z].iter().any(|v| v.abs() > MAX_COORD) {
+            return None;
+        }
+        let avatar = &mut self.avatars[index];
+        let warp = message.get("warp").and_then(Json::as_bool) == Some(true)
+            && avatar
+                .warps
+                .get_or_insert_with(|| Allowance::new(WARPS_PER_SECOND, WARP_BURST, now))
+                .spend(1.0, now);
         let through_wall = !warp && walls_between(&tree.borrow(), c.model, from, pos);
         let avatar = &mut self.avatars[index];
         let travel = avatar.travel.get_or_insert_with(|| limits.allowance(now));
@@ -5374,6 +5439,19 @@ mod tests {
             args,
             json!([{ "$i": shared.to_bits() }, null, { "list": [null] }, null, { "$i": ws.to_bits() }])
         );
+    }
+
+    #[test]
+    fn guests_cant_reach_remotes_kept_on_the_server() {
+        let mut tree = InstanceTree::new();
+        let shared = tree.create(ClassKind::RemoteEvent, "Hit").unwrap();
+        let rs = tree.service(ClassKind::ReplicatedStorage).unwrap();
+        tree.set_parent(shared, Some(rs)).unwrap();
+        let hidden = tree.create(ClassKind::RemoteEvent, "Give").unwrap();
+        tree.set_parent(hidden, Some(tree.service(ClassKind::ServerStorage).unwrap())).unwrap();
+        assert!(known_to_guest(&tree, shared, None));
+        assert!(!known_to_guest(&tree, hidden, None));
+        assert!(!known_to_guest(&tree, shared, Some(&Replicator::default())));
     }
 
     /// Steps both ends until their keys are agreed.
