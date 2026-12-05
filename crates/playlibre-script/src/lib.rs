@@ -1169,6 +1169,14 @@ impl ScriptRuntime {
         compat::collision_rules(&self.lua)
     }
 
+    pub fn set_network_owners(&self, owners: std::collections::HashMap<InstanceId, InstanceId>) {
+        world::set_network_owners(&self.lua, owners)
+    }
+
+    pub fn take_owner_requests(&self) -> Vec<(InstanceId, Option<Option<InstanceId>>)> {
+        world::take_owner_requests(&self.lua)
+    }
+
     pub fn take_velocity_requests(&self) -> Vec<(InstanceId, VelocityRequest)> {
         world::take_velocity_requests(&self.lua)
     }

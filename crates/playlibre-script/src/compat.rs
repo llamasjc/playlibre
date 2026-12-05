@@ -587,6 +587,23 @@ fn part_mass(lua: &Lua, id: InstanceId) -> f32 {
     playlibre_instance::physical::mass(&host(lua).tree.borrow(), id)
 }
 
+fn owner_call(lua: &Lua, part: InstanceId) -> mlua::Result<()> {
+    if crate::net::role(lua) == crate::net::NetRole::Client {
+        return Err(runtime_err("Network Ownership API can only be called from the server"));
+    }
+    let anchored = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        connected(lua, part).iter().any(|p| tree.get_bool(*p, Property::Anchored) == Some(true))
+    };
+    if anchored {
+        return Err(runtime_err(
+            "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts",
+        ));
+    }
+    Ok(())
+}
+
 /// The parts welded to `part` (and to them), with `part` itself.
 fn connected(lua: &Lua, part: InstanceId) -> Vec<InstanceId> {
     let host = host(lua);
@@ -846,11 +863,35 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         crate::world::request_spin(lua, this.0, spin);
         Ok(())
     });
-    // Ownership is always the one machine running the physics.
-    m.add_method(SET_NETWORK_OWNER, |_, _, _: Value| Ok(()));
-    m.add_method(SET_NETWORK_OWNERSHIP_AUTO, |_, _, ()| Ok(()));
-    m.add_method(GET_NETWORK_OWNER, |_, _, ()| Ok(Value::Nil));
-    m.add_method(CAN_SET_NETWORK_OWNERSHIP, |_, _, ()| Ok(true));
+    m.add_method(SET_NETWORK_OWNER, |lua, this, owner: Value| {
+        owner_call(lua, this.0)?;
+        let owner = match owner {
+            Value::Nil => None,
+            v => Some(
+                as_instance(&v)
+                    .filter(|p| class_of(lua, *p).is_ok_and(|c| c == ClassKind::Player))
+                    .ok_or_else(|| runtime_err("SetNetworkOwner expects a Player or nil"))?,
+            ),
+        };
+        crate::world::request_owner(lua, this.0, Some(owner));
+        Ok(())
+    });
+    m.add_method(SET_NETWORK_OWNERSHIP_AUTO, |lua, this, ()| {
+        owner_call(lua, this.0)?;
+        crate::world::request_owner(lua, this.0, None);
+        Ok(())
+    });
+    m.add_method(GET_NETWORK_OWNER, |lua, this, ()| {
+        owner_call(lua, this.0)?;
+        match crate::world::network_owner(lua, this.0) {
+            Some(player) => Ok(Value::UserData(push_instance(lua, player)?)),
+            None => Ok(Value::Nil),
+        }
+    });
+    m.add_method(CAN_SET_NETWORK_OWNERSHIP, |lua, this, ()| match owner_call(lua, this.0) {
+        Ok(()) => Ok((true, Value::Nil)),
+        Err(e) => Ok((false, Value::String(lua.create_string(e.to_string())?))),
+    });
     m.add_method(GET_CONNECTED_PARTS, |lua, this, _recursive: Option<bool>| {
         let parts = connected(lua, this.0);
         parts
