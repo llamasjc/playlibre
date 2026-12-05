@@ -367,6 +367,7 @@ pub struct PlaySession {
     npcs: crate::npc::Npcs,
     /// Parts that welds hold together.
     pub(crate) welds: crate::weld::Welds,
+    pub(crate) owners: crate::own::Owners,
     /// Parts that hinges let turn.
     hinges: crate::hinge::Hinges,
     /// The network connection, when the game is hosted or joined.
@@ -433,6 +434,7 @@ impl PlaySession {
             camera: None,
             npcs: Default::default(),
             welds: Default::default(),
+            owners: Default::default(),
             hinges: Default::default(),
             link: Default::default(),
             next_user_id: 1,
@@ -2062,6 +2064,9 @@ impl PlaySession {
                 if tree.get_bool(id, Property::Anchored) != Some(false) {
                     continue;
                 }
+                if self.owners.owned.contains_key(&id) {
+                    self.owners.pushed.insert(id);
+                }
                 let v = match request {
                     VelocityRequest::Set(v) => v,
                     VelocityRequest::Add(dv) => self.physics.velocity(id) + dv,
@@ -2094,6 +2099,13 @@ impl PlaySession {
             self.hinges.before_physics(&tree, &mut self.physics, dt, ties);
             for avatar in &self.avatars {
                 avatar.seating.hold(&tree, &mut self.physics, avatar.character);
+            }
+            for (part, owned) in &self.owners.owned {
+                if owned.heard {
+                    self.physics.hold(*part);
+                    self.physics.set_velocity(*part, owned.velocity);
+                    self.physics.set_angular_velocity(*part, owned.spin);
+                }
             }
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);

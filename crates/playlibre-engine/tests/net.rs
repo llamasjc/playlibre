@@ -1472,3 +1472,68 @@ fn a_crown_the_host_welds_to_a_joined_players_head_goes_with_them() {
     let gap = r - h;
     assert!(gap.x.abs() < 0.3 && (gap.y - 1.0).abs() < 0.3 && gap.z.abs() < 0.3, "head {h:?} crown {r:?}");
 }
+
+fn ball_game(script: &str) -> InstanceTree {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0));
+    let ws = tree.workspace();
+    let spawn = add(&mut tree, ClassKind::SpawnLocation, ws, "Spawn");
+    tree.set(spawn, Property::Size, PropertyValue::Vec3(Vec3::new(6.0, 1.0, 6.0))).unwrap();
+    tree.set(spawn, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 0.5, 0.0))).unwrap();
+    let ball = block(&mut tree, "Ball", Vec3::new(8.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    tree.set(ball, Property::Anchored, PropertyValue::Bool(false)).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(&mut tree, ClassKind::Script, sss, "Owner", script);
+    tree
+}
+
+fn ball(session: &PlaySession) -> (Vec3, Option<PropertyValue>) {
+    let t = session.runtime().tree().borrow();
+    let b = t.find_first_child(t.workspace(), "Ball").unwrap().unwrap();
+    (t.get_vec3(b, Property::Position).unwrap(), t.get_attribute(b, "Owner").ok().flatten())
+}
+
+const WATCH_OWNER: &str = r#"
+    while true do
+        task.wait(0.1)
+        local owner = workspace.Ball:GetNetworkOwner()
+        workspace.Ball:SetAttribute("Owner", owner and owner.Name or "server")
+    end
+"#;
+
+#[test]
+fn the_nearest_player_moves_a_loose_part_and_the_host_follows() {
+    let tree = Rc::new(RefCell::new(ball_game(WATCH_OWNER)));
+    let mut host = PlaySession::host(tree, 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |h, _| {
+        ball(h).1 == Some(PropertyValue::String("Bea".into()))
+    });
+    let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..CharacterInput::default() };
+    until(&mut host, &mut guest, walk, |h, g| ball(g).0.x > 12.0 && ball(h).0.x > 12.0);
+    let (on_guest, on_host) = (ball(&guest).0, ball(&host).0);
+    assert!((on_guest - on_host).length() < 6.0, "{on_guest:?} {on_host:?}");
+}
+
+#[test]
+fn a_script_can_keep_a_part_on_the_server() {
+    let script = format!("workspace.Ball:SetNetworkOwner(nil)\n{WATCH_OWNER}");
+    let tree = Rc::new(RefCell::new(ball_game(&script)));
+    let mut host = PlaySession::host(tree, 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |h, g| {
+        g.character().is_some() && ball(h).1.is_some()
+    });
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(ball(&host).1, Some(PropertyValue::String("server".into())));
+}

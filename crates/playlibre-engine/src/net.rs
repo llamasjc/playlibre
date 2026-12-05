@@ -1031,6 +1031,7 @@ struct Peer {
     /// for nothing and is dropped.
     last_move: u64,
     warps: u64,
+    last_parts: u64,
 }
 
 enum Out {
@@ -1065,6 +1066,7 @@ impl Peer {
             fast_in: Vec::new(),
             last_move: 0,
             warps: 0,
+            last_parts: 0,
         }
     }
 
@@ -1225,6 +1227,11 @@ pub(crate) struct Joined {
     /// and the step the `rep` lines being read now were written at: a
     /// move that turns up after a newer one is ignored.
     motion_at: HashMap<InstanceId, u64>,
+    owned: HashSet<u64>,
+    sent_parts: HashMap<InstanceId, [f32; 12]>,
+    part_moves: u64,
+    parts_at: Option<Instant>,
+    parts_full_at: Option<Instant>,
     stream_step: u64,
     /// The host's clock when the `rep` lines being read now were written
     /// (hosts before 0.1.30 don't say).
@@ -1239,7 +1246,7 @@ pub(crate) struct Joined {
 /// what moved, came or went: looking for them among every part each frame
 /// cost a big map's joined computers a pass over all its parts a frame.
 #[derive(Default)]
-struct LooseParts {
+pub(crate) struct LooseParts {
     ready: bool,
     epoch: u64,
     read: usize,
@@ -1247,7 +1254,7 @@ struct LooseParts {
 }
 
 impl LooseParts {
-    fn update(&mut self, t: &InstanceTree) -> &std::collections::HashSet<InstanceId> {
+    pub(crate) fn update(&mut self, t: &InstanceTree) -> &std::collections::HashSet<InstanceId> {
         let ws = t.workspace();
         let (epoch, entries) = t.moved_since(self.read);
         if !self.ready || epoch != self.epoch {
@@ -1331,6 +1338,9 @@ const MOST_DATAGRAMS_IN: usize = 4096;
 
 /// A part put further than this away jumps there.
 const GLIDE_JUMP: f32 = 40.0;
+const PARTS_EVERY: Duration = Duration::from_millis(30);
+const PARTS_FULL_EVERY: Duration = Duration::from_secs(1);
+const PARTS_PER_MESSAGE: usize = 5;
 
 /// Something a joined player did, for the host to act on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2467,8 +2477,11 @@ impl Joined {
                 let _ = tree.set_name(id, name);
             }
             // While we move our character, its parts are where we say.
-            let ours = self.owning
-                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+            let ours = self.owned.contains(&host)
+                || self.owning
+                    && self
+                        .own_model
+                        .is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
             // A newer move already came by datagram: this one is out of date.
             let moves = op.moves();
             let stale = moves && self.motion_at.get(&id).is_some_and(|at| *at > self.stream_step);
@@ -2651,8 +2664,9 @@ impl Joined {
         if !v.iter().all(|v| v.is_finite()) || self.motion_at.get(&id).is_some_and(|at| *at >= step) {
             return;
         }
-        let ours = self.owning
-            && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+        let ours = self.owned.contains(&bits)
+            || self.owning
+                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
         if ours {
             return;
         }
@@ -2664,6 +2678,101 @@ impl Joined {
         self.motion_at.insert(id, step);
         let to = (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
         self.glide_to(tree, id, (from, turn), to, stamp);
+    }
+
+    fn take_own(&mut self, tree: &mut InstanceTree, physics: &mut crate::physics::Physics, message: &Json) {
+        let rows = |key: &str| -> Vec<(u64, Vec<f32>)> {
+            message
+                .get(key)
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let r = r.as_array()?;
+                    let bits = r.first()?.as_u64()?;
+                    let v: Vec<f32> = r[1..]
+                        .iter()
+                        .filter_map(Json::as_f64)
+                        .map(|x| x as f32)
+                        .filter(|x| x.is_finite())
+                        .collect();
+                    Some((bits, v))
+                })
+                .collect()
+        };
+        for (bits, v) in rows("drop") {
+            self.owned.remove(&bits);
+            let Some(id) = self.local(bits) else { continue };
+            self.sent_parts.remove(&id);
+            self.glide.remove(&id);
+            if v.len() >= 6 {
+                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(v[0], v[1], v[2])));
+                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
+            }
+        }
+        for (bits, v) in rows("add") {
+            if self.owned.len() >= crate::own::MOST {
+                break;
+            }
+            self.owned.insert(bits);
+            let Some(id) = self.local(bits) else { continue };
+            self.glide.remove(&id);
+            if v.len() >= 12 {
+                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(v[0], v[1], v[2])));
+                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
+                physics.set_velocity(id, Vec3::new(v[6], v[7], v[8]));
+                physics.set_angular_velocity(id, Vec3::new(v[9], v[10], v[11]));
+            }
+        }
+    }
+
+    fn owned_parts(&self) -> HashSet<InstanceId> {
+        self.owned.iter().filter_map(|b| self.local(*b)).collect()
+    }
+
+    fn report_parts(&mut self, tree: &InstanceTree, physics: &crate::physics::Physics, now: Instant) {
+        if self.owned.is_empty() {
+            self.sent_parts.clear();
+            return;
+        }
+        if self.parts_at.is_some_and(|at| now.saturating_duration_since(at) < PARTS_EVERY) {
+            return;
+        }
+        self.parts_at = Some(now);
+        let full = self.parts_full_at.is_none_or(|at| now.saturating_duration_since(at) >= PARTS_FULL_EVERY);
+        if full {
+            self.parts_full_at = Some(now);
+        }
+        let mut rows = Vec::new();
+        let owned: Vec<u64> = self.owned.iter().copied().collect();
+        for bits in owned {
+            let Some(id) = self.local(bits) else { continue };
+            let (Some(p), Some(o)) =
+                (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
+            else {
+                continue;
+            };
+            let (v, w) = (physics.velocity(id), physics.angular_velocity(id));
+            let row = [p.x, p.y, p.z, o.x, o.y, o.z, v.x, v.y, v.z, w.x, w.y, w.z];
+            let same = self
+                .sent_parts
+                .get(&id)
+                .is_some_and(|was| was.iter().zip(&row).all(|(a, b)| (a - b).abs() < 1e-3));
+            if same && !full {
+                continue;
+            }
+            self.sent_parts.insert(id, row);
+            let mut r = vec![json!(bits)];
+            r.extend(row.iter().map(|x| json!(x)));
+            rows.push(Json::Array(r));
+        }
+        for chunk in rows.chunks(PARTS_PER_MESSAGE) {
+            self.part_moves += 1;
+            let message = json!({ "t": "pm", "n": self.part_moves, "p": chunk });
+            if !self.send_fast(&message, now) {
+                self.conn.send(&message);
+            }
+        }
     }
 
     /// Sends `message` on the datagram lane; `false` when it has to go
@@ -3070,6 +3179,11 @@ impl PlaySession {
             silence: SILENCE_LIMIT,
             udp,
             motion_at: HashMap::new(),
+            owned: HashSet::new(),
+            sent_parts: HashMap::new(),
+            part_moves: 0,
+            parts_at: None,
+            parts_full_at: None,
             stream_step: 0,
             stream_clock: None,
             moves: 0,
@@ -3496,7 +3610,7 @@ impl PlaySession {
                 let kind = message.get("t").and_then(Json::as_str).unwrap_or("");
                 // Only moves and unreliable events come by datagram (and
                 // hellos, which only say the lane works).
-                if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire")) {
+                if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire" | "pm")) {
                     continue;
                 }
                 let action = matches!(kind, "fire" | "invoke" | "click" | "prompt" | "tool" | "activate");
@@ -3617,6 +3731,18 @@ impl PlaySession {
                         if let Some(back) = self.remote_move(index, &message, now) {
                             host.teleports.push(back);
                         }
+                    }
+                    "pm" => {
+                        if let Some(n) = message.get("n").and_then(Json::as_u64) {
+                            if n <= peer.last_parts {
+                                continue;
+                            }
+                            peer.last_parts = n;
+                        }
+                        let near = self.avatars[index]
+                            .character
+                            .and_then(|c| tree.borrow().get_vec3(c.root, Property::Position));
+                        self.take_part_moves(player, near, &message);
                     }
                     "fire" => {
                         if let Some(remote) = id_in(&message, "r") {
@@ -3778,10 +3904,16 @@ impl PlaySession {
             host.clock_told = Some(now);
         }
         let clock = self.runtime.server_time_now();
+        let owner_news = self.assign_owners(&host);
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             if peer.conn.due_keep_alive(now) {
                 peer.send(json!({ "t": "ka" }));
+            }
+            for (to, news) in &owner_news {
+                if *to == player {
+                    peer.send(news.clone());
+                }
             }
             if tell_clock && !peer.fresh {
                 peer.send(json!({ "t": "time", "s": clock }));
@@ -4087,6 +4219,7 @@ impl PlaySession {
                 if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
             match kind {
                 "ka" => joined.conn.keeps_alive = true,
+                "own" => joined.take_own(&mut tree.borrow_mut(), &mut self.physics, &message),
                 // What the host's clock read when it sent this.
                 "time" => {
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
@@ -4351,6 +4484,7 @@ impl PlaySession {
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
         }
+        joined.report_parts(&tree.borrow(), &self.physics, Instant::now());
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
         self.runtime.set_angular_velocities(
             self.physics.angular_velocities().iter().map(|(k, v)| (*k, *v)).collect(),
@@ -4559,13 +4693,203 @@ impl PlaySession {
         found
     }
 
+    fn take_part_moves(&mut self, player: InstanceId, near: Option<Vec3>, message: &Json) {
+        use crate::own::{KEEP, MOST_SPEED, MOST_SPIN};
+        let cap = |v: Vec3, most: f32| {
+            let l = v.length();
+            if l > most { v * (most / l) } else { v }
+        };
+        let tree = self.runtime.tree().clone();
+        let mut t = tree.borrow_mut();
+        for row in message.get("p").and_then(Json::as_array).into_iter().flatten() {
+            let Some(row) = row.as_array().filter(|r| r.len() == 13) else { continue };
+            let Some(part) = row[0].as_u64().map(InstanceId::from_bits) else { continue };
+            let Some(owned) = self.owners.owned.get_mut(&part).filter(|o| o.player == player) else {
+                continue;
+            };
+            let v: Vec<f32> = row[1..]
+                .iter()
+                .filter_map(Json::as_f64)
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+                .collect();
+            if v.len() != 12 {
+                continue;
+            }
+            let pos = Vec3::new(v[0], v[1], v[2]);
+            if near.is_none_or(|n| (n - pos).length() > KEEP * 2.0) {
+                continue;
+            }
+            let _ = t.set(part, Property::Position, PropertyValue::Vec3(pos));
+            let _ = t.set(part, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
+            let (Some(p), Some(o)) =
+                (t.get_vec3(part, Property::Position), t.get_vec3(part, Property::Orientation))
+            else {
+                continue;
+            };
+            owned.placed = (p, o);
+            owned.velocity = cap(Vec3::new(v[6], v[7], v[8]), MOST_SPEED);
+            owned.spin = cap(Vec3::new(v[9], v[10], v[11]), MOST_SPIN);
+            owned.heard = true;
+        }
+    }
+
+    fn assign_owners(&mut self, host: &Hosting) -> Vec<(InstanceId, Json)> {
+        use crate::own::{COOL, Candidate, EVERY, KEEP, MOST, Owned, choose};
+        let tree = self.runtime.tree().clone();
+        let now = Instant::now();
+        for (part, owner) in self.runtime.take_owner_requests() {
+            let root = self.welds.root_for(part);
+            match owner {
+                Some(o) => self.owners.explicit.insert(root, o),
+                None => self.owners.explicit.remove(&root),
+            };
+        }
+        let t = tree.borrow();
+        let ws = t.workspace();
+        let joined: HashSet<InstanceId> =
+            host.peers.iter().filter(|p| !p.fresh && !p.conn.closed).filter_map(|p| p.player).collect();
+        let players: Vec<Candidate> = self
+            .avatars
+            .iter()
+            .filter_map(|a| {
+                let c = a.character.filter(|c| !c.is_dead(&t))?;
+                let at = t.get_vec3(c.root, Property::Position)?;
+                Some(Candidate {
+                    player: a.player,
+                    at,
+                    remote: a.moves_itself(&t) && joined.contains(&a.player),
+                })
+            })
+            .collect();
+        let mut drops: Vec<(InstanceId, InstanceId)> = Vec::new();
+        let mut adds: Vec<(InstanceId, InstanceId)> = Vec::new();
+        let crate::own::Owners { owned, cool, pushed, explicit, frame, loose } = &mut self.owners;
+        let pushed = std::mem::take(pushed);
+        cool.retain(|_, until| *until > now);
+        explicit.retain(|part, _| t.exists(*part) && !t.is_destroyed(*part).unwrap_or(true));
+        owned.retain(|part, o| {
+            let live = t.exists(*part)
+                && !t.is_destroyed(*part).unwrap_or(true)
+                && t.get_bool(*part, Property::Anchored) == Some(false)
+                && t.is_descendant_of(*part, ws).unwrap_or(false)
+                && players.iter().any(|c| c.player == o.player && c.remote);
+            let pose = t.get_vec3(*part, Property::Position).zip(t.get_vec3(*part, Property::Orientation));
+            let moved = o.heard
+                && pose.is_some_and(|(p, r)| {
+                    (p - o.placed.0).length() > 0.01 || (r - o.placed.1).length() > 0.01
+                });
+            if live && !moved && !pushed.contains(part) {
+                return true;
+            }
+            if live {
+                cool.insert(*part, now + COOL);
+            }
+            drops.push((o.player, *part));
+            false
+        });
+        *frame = frame.wrapping_add(1);
+        if (*frame).is_multiple_of(EVERY) && players.iter().any(|c| c.remote) {
+            let roots = self.welds.roots();
+            let jointed = self.physics.jointed();
+            let mut count: HashMap<InstanceId, usize> = HashMap::new();
+            for o in owned.values() {
+                *count.entry(o.player).or_default() += 1;
+            }
+            let loose: Vec<InstanceId> = loose.update(&t).iter().copied().collect();
+            for part in loose {
+                let current = owned.get(&part).map(|o| o.player);
+                let wanted = explicit.get(&part).copied();
+                let Some(pos) = t.get_vec3(part, Property::Position) else { continue };
+                if current.is_none()
+                    && wanted.is_none()
+                    && !players.iter().any(|c| c.remote && (c.at - pos).length() <= KEEP)
+                {
+                    continue;
+                }
+                let free = !roots.contains(&part)
+                    && !self.welds.is_carried(part)
+                    && !jointed.contains(&part)
+                    && !cool.contains_key(&part)
+                    && crate::own::free_part(&t, part);
+                let want = if free { choose(current, pos, &players, wanted) } else { None };
+                if want == current {
+                    continue;
+                }
+                if let Some(c) = current {
+                    owned.remove(&part);
+                    drops.push((c, part));
+                    *count.entry(c).or_default() -= 1;
+                }
+                let Some(p) = want else { continue };
+                let n = count.entry(p).or_default();
+                if *n >= MOST {
+                    continue;
+                }
+                *n += 1;
+                let turn = t.get_vec3(part, Property::Orientation).unwrap_or_default();
+                owned.insert(
+                    part,
+                    Owned {
+                        player: p,
+                        heard: false,
+                        placed: (pos, turn),
+                        velocity: self.physics.velocity(part),
+                        spin: self.physics.angular_velocity(part),
+                    },
+                );
+                adds.push((p, part));
+            }
+        }
+        if drops.is_empty() && adds.is_empty() {
+            return Vec::new();
+        }
+        let mut news: HashMap<InstanceId, (Vec<Json>, Vec<Json>)> = HashMap::new();
+        for (player, part) in drops {
+            let p = t.get_vec3(part, Property::Position).unwrap_or_default();
+            let o = t.get_vec3(part, Property::Orientation).unwrap_or_default();
+            news.entry(player).or_default().1.push(json!([bits(part), p.x, p.y, p.z, o.x, o.y, o.z]));
+        }
+        for (player, part) in adds {
+            let Some(own) = self.owners.owned.get(&part) else { continue };
+            let (p, o, v, w) = (own.placed.0, own.placed.1, own.velocity, own.spin);
+            news.entry(player).or_default().0.push(json!([
+                bits(part),
+                p.x,
+                p.y,
+                p.z,
+                o.x,
+                o.y,
+                o.z,
+                v.x,
+                v.y,
+                v.z,
+                w.x,
+                w.y,
+                w.z
+            ]));
+        }
+        drop(t);
+        self.runtime.set_network_owners(self.owners.owners());
+        news.into_iter()
+            .map(|(player, (add, drop))| (player, json!({ "t": "own", "add": add, "drop": drop })))
+            .collect()
+    }
+
     /// On a joined computer: walks our own character here, straight away,
     /// and tells the host where it got to. Everything else stays where the
     /// host puts it.
     /// The loose parts the host moves: here they only follow what it sends.
     fn replicated_loose(&self, joined: &mut Joined, t: &InstanceTree) -> HashSet<InstanceId> {
+        let owned = joined.owned_parts();
         let back = &joined.back;
-        joined.loose.update(t).iter().copied().filter(|p| back.contains_key(p)).collect()
+        joined
+            .loose
+            .update(t)
+            .iter()
+            .copied()
+            .filter(|p| back.contains_key(p) && !owned.contains(p))
+            .collect()
     }
 
     /// Scripts' pushes on the parts this computer moves: its own character
@@ -4573,6 +4897,7 @@ impl PlaySession {
     fn push_local_parts(&mut self, joined: &Joined, t: &InstanceTree, own: Option<InstanceId>, dt: f32) {
         for (id, request) in self.runtime.take_velocity_requests() {
             let ours = !joined.back.contains_key(&id)
+                || joined.back.get(&id).is_some_and(|b| joined.owned.contains(b))
                 || own.is_some_and(|m| t.is_descendant_of(id, m).unwrap_or(false));
             if !ours || t.get_bool(id, Property::Anchored) != Some(false) {
                 continue;

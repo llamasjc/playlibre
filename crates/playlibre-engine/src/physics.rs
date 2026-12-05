@@ -799,6 +799,10 @@ impl Physics {
         self.welded = welded;
     }
 
+    pub fn jointed(&self) -> HashSet<InstanceId> {
+        self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect()
+    }
+
     /// Sets the joints (hinges, ropes, springs) between parts.
     pub fn set_joints(&mut self, joints: Vec<JointSpec>) {
         self.joints = joints;

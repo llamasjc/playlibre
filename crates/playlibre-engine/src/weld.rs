@@ -401,6 +401,10 @@ impl Welds {
         self.carried.iter().filter(move |(_, c)| c.root == root).map(|(p, _)| *p)
     }
 
+    pub fn roots(&self) -> HashSet<InstanceId> {
+        self.carried.values().map(|c| c.root).collect()
+    }
+
     /// Whether `part` is carried by a weld rather than moving on its own.
     pub fn is_carried(&self, part: InstanceId) -> bool {
         self.carried.contains_key(&part)

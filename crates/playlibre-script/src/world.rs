@@ -33,6 +33,8 @@ pub(crate) struct WorldState {
     /// How fast every spinning part spins, as of the last physics step.
     spins: HashMap<InstanceId, Vec3>,
     requests: Vec<(InstanceId, VelocityRequest)>,
+    owners: HashMap<InstanceId, InstanceId>,
+    owner_requests: Vec<(InstanceId, Option<Option<InstanceId>>)>,
     /// The text box the player is typing into.
     focused: Option<InstanceId>,
     /// The 3D view's size in pixels.
@@ -886,6 +888,28 @@ pub(crate) fn set_velocities(lua: &Lua, velocities: HashMap<InstanceId, Vec3>) {
 
 pub(crate) fn set_angular_velocities(lua: &Lua, spins: HashMap<InstanceId, Vec3>) {
     host(lua).world.borrow_mut().spins = spins;
+}
+
+pub(crate) fn set_network_owners(lua: &Lua, owners: HashMap<InstanceId, InstanceId>) {
+    host(lua).world.borrow_mut().owners = owners;
+}
+
+pub(crate) fn network_owner(lua: &Lua, part: InstanceId) -> Option<InstanceId> {
+    host(lua).world.borrow().owners.get(&part).copied()
+}
+
+pub(crate) fn request_owner(lua: &Lua, part: InstanceId, owner: Option<Option<InstanceId>>) {
+    let mut world = host(lua).world.borrow_mut();
+    if let Some(Some(player)) = owner {
+        world.owners.insert(part, player);
+    } else {
+        world.owners.remove(&part);
+    }
+    world.owner_requests.push((part, owner));
+}
+
+pub(crate) fn take_owner_requests(lua: &Lua) -> Vec<(InstanceId, Option<Option<InstanceId>>)> {
+    std::mem::take(&mut host(lua).world.borrow_mut().owner_requests)
 }
 
 pub(crate) fn take_velocity_requests(lua: &Lua) -> Vec<(InstanceId, VelocityRequest)> {
