@@ -5,6 +5,7 @@
 //! a window. The [`view`] module plugs them into Bevy: it mirrors parts onto
 //! entities, draws them, and provides the play and fly cameras.
 
+pub mod animate;
 pub mod audio;
 pub mod camera;
 pub mod character;

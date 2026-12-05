@@ -471,6 +471,27 @@ impl ScriptRuntime {
         animation::pose_for(&self.lua, humanoid)
     }
 
+    /// The animations playing on `humanoid` over `base`. `None` while none are playing.
+    pub fn animation_pose_over(
+        &self,
+        humanoid: InstanceId,
+        base: playlibre_instance::animation::Pose,
+    ) -> Option<playlibre_instance::animation::Pose> {
+        animation::pose_over(&self.lua, humanoid, base)
+    }
+
+    /// The animation `id` names (built in or registered) `time` seconds in,
+    /// over `base` where it moves, and its length. `None` for one playlibre
+    /// can't play.
+    pub fn sample_animation(
+        &self,
+        id: &str,
+        time: f32,
+        base: playlibre_instance::animation::Pose,
+    ) -> Option<(playlibre_instance::animation::Pose, f32)> {
+        animation::sample(&self.lua, id, time, base)
+    }
+
     /// Makes animations whose `AnimationId` is `id` (such as
     /// `rbxassetid://123`; other spellings of the same asset match too)
     /// play the keyframe sequence `sequence`, as it is now. This is how an

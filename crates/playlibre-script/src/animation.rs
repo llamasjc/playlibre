@@ -16,7 +16,7 @@ use playlibre_instance::animation::{Clip, Pose, clip};
 use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue};
 
 use crate::bindings::{Signal, SignalKind, as_instance, fire, host, push_instance, require_class};
-use crate::keyframes::{CORE, Motion, enum_number, from_sequence, id_key, mix_moving};
+use crate::keyframes::{CORE, Layer, Motion, blend, enum_number, from_sequence, id_key};
 use crate::names::animation as names;
 
 fn runtime_err(message: impl Into<String>) -> mlua::Error {
@@ -479,7 +479,7 @@ fn motion_for(lua: &Lua, animation: InstanceId) -> mlua::Result<Rc<Motion>> {
     // A built-in name that isn't one is a mistake worth saying.
     if playlibre_instance::animation::built_in_name(&id).is_some() {
         return Err(runtime_err(format!(
-            "there is no animation {id:?}; built-in ones are playlibre://wave, cheer, point, nod, shake, jacks, dance, jump, fall, climb, hold and laugh"
+            "there is no animation {id:?}; built-in ones are playlibre://wave, cheer, point, nod, shake, jacks, dance, jump, fall, climb, hold, laugh, idle, walk, run, sit, swim and swimidle"
         )));
     }
     if let Some((_, motion)) = host.animations.borrow().sequences.get(&id_key(&id)) {
@@ -632,24 +632,52 @@ fn reached_since(t: &mut Track, now: f64, out: &mut Vec<(u64, Reached)>) {
     }
 }
 
-/// How the animations playing on `humanoid` turn its limbs now, and
-/// whether they move the legs. `None` while none are playing.
-pub(crate) fn pose_for(lua: &Lua, humanoid: InstanceId) -> Option<(Pose, bool)> {
+fn layers(lua: &Lua, humanoid: InstanceId) -> Vec<Layer> {
     let host = host(lua);
     let now = host.clock.get();
     let tracks = host.animations.borrow();
-    let mut pose: Option<(Pose, bool)> = None;
-    let mut playing: Vec<&Track> = tracks.tracks.iter().filter(|t| t.humanoid == humanoid).collect();
-    // Lower priorities first, so higher ones play over them where they move.
-    playing.sort_by_key(|t| rank(t.priority));
-    for t in playing {
-        let strength = t.strength(now);
-        if strength <= 0.0 || t.clip.is_still() {
-            continue;
-        }
-        let sampled = t.clip.sample(if t.looped { t.time(now) } else { t.time(now).min(t.clip.length) });
-        let (base, legs) = pose.unwrap_or_default();
-        pose = Some((mix_moving(base, sampled, strength, &t.clip.moves), legs || t.clip.legs()));
+    tracks
+        .tracks
+        .iter()
+        .filter(|t| t.humanoid == humanoid && !t.clip.is_still())
+        .filter_map(|t| {
+            let weight = t.strength(now);
+            (weight > 0.0).then(|| Layer {
+                rank: rank(t.priority),
+                weight,
+                pose: t.clip.sample(if t.looped { t.time(now) } else { t.time(now).min(t.clip.length) }),
+                moves: t.clip.moves,
+            })
+        })
+        .collect()
+}
+
+/// How the animations playing on `humanoid` turn its limbs now, and
+/// whether they move the legs. `None` while none are playing.
+pub(crate) fn pose_for(lua: &Lua, humanoid: InstanceId) -> Option<(Pose, bool)> {
+    let mut layers = layers(lua, humanoid);
+    if layers.is_empty() {
+        return None;
     }
-    pose
+    let legs = layers.iter().any(Layer::legs);
+    Some((blend(Pose::default(), &mut layers), legs))
+}
+
+/// The animations playing on `humanoid` over `base`. `None` while none are playing.
+pub(crate) fn pose_over(lua: &Lua, humanoid: InstanceId, base: Pose) -> Option<Pose> {
+    let mut layers = layers(lua, humanoid);
+    (!layers.is_empty()).then(|| blend(base, &mut layers))
+}
+
+/// See [`crate::ScriptRuntime::sample_animation`].
+pub(crate) fn sample(lua: &Lua, id: &str, time: f32, base: Pose) -> Option<(Pose, f32)> {
+    let motion = match clip(id) {
+        Some(c) => Rc::new(Motion::built_in(c)),
+        None => host(lua).animations.borrow().sequences.get(&id_key(id))?.1.clone(),
+    };
+    if motion.is_still() {
+        return None;
+    }
+    let mut layer = [Layer { rank: 0, weight: 1.0, pose: motion.sample(time), moves: motion.moves }];
+    Some((blend(base, &mut layer), motion.length))
 }

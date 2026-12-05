@@ -200,6 +200,7 @@ pub(crate) struct Avatar {
     pub(crate) seating: crate::seat::Seating,
     /// How far through a stride the character's walk is, in radians.
     pub(crate) stride: f32,
+    pub(crate) moves: crate::animate::Moves,
     /// Seconds left of swinging their tool.
     pub(crate) slash: f32,
     /// Whether their character stood on something, and was in water, last step.
@@ -248,6 +249,7 @@ impl Avatar {
             shown: Vec::new(),
             seating: Default::default(),
             stride: 0.0,
+            moves: Default::default(),
             slash: 0.0,
             was_grounded: false,
             was_wet: false,
@@ -799,6 +801,12 @@ impl PlaySession {
         let copies = {
             let mut t = tree.borrow_mut();
             let from = t.starter_scripts(ClassKind::StarterCharacterScripts);
+            let mine = from.and_then(|f| t.find_first_child(f, crate::animate::SCRIPT).ok().flatten());
+            if mine.is_some()
+                && let Ok(Some(old)) = t.find_first_child(model, crate::animate::SCRIPT)
+            {
+                let _ = t.destroy(old);
+            }
             copy_children(&mut t, from, model)
         };
         let remote = self.avatars[index].remote;
@@ -956,6 +964,7 @@ impl PlaySession {
         let (grounded, wet) =
             (self.physics.is_grounded(character.root), self.physics.is_in_water(character.root));
         let rising = self.physics.velocity(character.root).y > 10.0;
+        let jumped = avatar.was_grounded && !grounded && rising;
         let mut sounds = Vec::new();
         avatar.jump_quiet = (avatar.jump_quiet - dt).max(0.0);
         if avatar.was_grounded && !grounded && rising && avatar.jump_quiet <= 0.0 {
@@ -1006,7 +1015,19 @@ impl PlaySession {
         }
         let slash = if avatar.slash > 0.0 { crate::character::slash_angle(avatar.slash) } else { 0.0 };
         avatar.slash = (avatar.slash - dt).max(0.0);
-        let anim = self.runtime.animation_pose(character.humanoid);
+        avatar.moves.step(crate::animate::Frame {
+            grounded,
+            jumped,
+            climbing: self.physics.is_climbing(character.root),
+            wet,
+            sitting,
+            speed,
+            rise: v.y,
+            dt,
+        });
+        let base = crate::character::walk_pose(swing, sitting);
+        let base = avatar.moves.pose(&tree, &self.runtime, character.model, base, tool.is_some());
+        let anim = Some(self.runtime.animation_pose_over(character.humanoid, base).unwrap_or(base));
         let pose =
             crate::character::Pose { swing, sitting, holding: tool.is_some(), slash, anim, settle: false };
         character.pose(&mut tree, pose);
@@ -2116,7 +2137,7 @@ impl PlaySession {
                 }
             }
             let runtime = &self.runtime;
-            let anim = |humanoid| runtime.animation_pose(humanoid);
+            let anim = |humanoid, base| runtime.animation_pose_over(humanoid, base);
             let (ended, died) = self.npcs.after_physics(&mut tree, &poses, dt, &anim);
             self.welds.after_physics(&mut tree);
             self.hinges.after_physics(&mut tree);
