@@ -638,6 +638,26 @@ pub struct Physics {
     heard: Option<HashSet<InstanceId>>,
     /// Parts heard from this step on: what they already touch doesn't fire.
     newly_heard: HashSet<InstanceId>,
+    /// Sleeping parts by cell, rebuilt only when a part falls asleep somewhere
+    /// new (parts woken since are still listed, and skipped).
+    sleep_grid: SleepGrid,
+}
+
+type Sleeper = (InstanceId, Vec3, Vec3);
+
+#[derive(Debug, Default)]
+struct SleepGrid {
+    cells: FastMap<(i32, i32, i32), Vec<Sleeper>>,
+    /// Ones too big for cells (a script can make a part endlessly big),
+    /// looked at by every moved part instead.
+    huge: Vec<Sleeper>,
+    dirty: bool,
+}
+
+const SLEEP_CELL: f32 = 16.0;
+
+fn sleep_cell(v: Vec3) -> (i32, i32, i32) {
+    (floor_i32(v.x / SLEEP_CELL), floor_i32(v.y / SLEEP_CELL), floor_i32(v.z / SLEEP_CELL))
 }
 
 /// Where a part the last tick moved was before that tick and after it
@@ -672,6 +692,8 @@ struct Rest {
     grounded: bool,
     /// The terrain round it when it fell asleep.
     terrain: u64,
+    /// In [`Physics::sleep_grid`] where it is now.
+    listed: bool,
 }
 
 /// Steps a part must stand still before it falls asleep.
@@ -1128,8 +1150,29 @@ impl Physics {
                 let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
                 Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
             };
-            let mut index = self.index.borrow_mut();
-            index.refresh(tree);
+            if self.sleep_grid.dirty {
+                let grid = &mut self.sleep_grid;
+                grid.cells.clear();
+                grid.huge.clear();
+                grid.dirty = false;
+                for (id, r) in self.rest.iter_mut().filter(|(_, r)| r.still >= SLEEP_STEPS) {
+                    r.listed = true;
+                    let Some((lo, hi)) = bounds(*id, 0.0) else { continue };
+                    let (a, b) = (sleep_cell(lo), sleep_cell(hi));
+                    if cells_between(a, b) > 512 {
+                        grid.huge.push((*id, lo, hi));
+                        continue;
+                    }
+                    for x in a.0..=b.0 {
+                        for y in a.1..=b.1 {
+                            for z in a.2..=b.2 {
+                                grid.cells.entry((x, y, z)).or_default().push((*id, lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+            let grid = &self.sleep_grid;
             let mut seen = HashSet::new();
             for id in moved {
                 if !seen.insert(*id) {
@@ -1158,19 +1201,31 @@ impl Physics {
                     continue;
                 }
                 let Some((lo, hi)) = bounds(*id, 1.0) else { continue };
-                for s in index.near_box(lo, hi) {
-                    if s != *id
-                        && self.asleep(s)
-                        && bounds(s, 0.0).is_some_and(|(slo, shi)| {
-                            slo.x <= hi.x
-                                && lo.x <= shi.x
-                                && slo.y <= hi.y
-                                && lo.y <= shi.y
-                                && slo.z <= hi.z
-                                && lo.z <= shi.z
-                        })
-                    {
-                        woken.push(s);
+                let meets = |(s, slo, shi): &&Sleeper| {
+                    *s != *id
+                        && slo.x <= hi.x
+                        && lo.x <= shi.x
+                        && slo.y <= hi.y
+                        && lo.y <= shi.y
+                        && slo.z <= hi.z
+                        && lo.z <= shi.z
+                };
+                woken.extend(grid.huge.iter().filter(meets).map(|(s, ..)| *s));
+                let (a, b) = (sleep_cell(lo), sleep_cell(hi));
+                if cells_between(a, b) > 512 {
+                    // Something huge moved or went: each sleeping part is looked at.
+                    for list in grid.cells.values() {
+                        woken.extend(list.iter().filter(meets).map(|(s, ..)| *s));
+                    }
+                    continue;
+                }
+                for x in a.0..=b.0 {
+                    for y in a.1..=b.1 {
+                        for z in a.2..=b.2 {
+                            if let Some(list) = grid.cells.get(&(x, y, z)) {
+                                woken.extend(list.iter().filter(meets).map(|(s, ..)| *s));
+                            }
+                        }
                     }
                 }
             }
@@ -1208,6 +1263,7 @@ impl Physics {
                 })
             {
                 r.still = 0;
+                r.listed = false;
                 r.pos = pos;
                 r.orientation = orientation;
                 wake.push(*id);
@@ -1279,17 +1335,24 @@ impl Physics {
             let fast = self.velocity(body.id).length() > REST_SPEED
                 || self.spins.get(&body.id).is_some_and(|v| v.length() > REST_SPEED);
             let grounded = self.grounded.contains(&body.id);
-            let r =
-                self.rest.entry(body.id).or_insert(Rest { pos, orientation, still: 0, grounded, terrain: 0 });
+            let r = self.rest.entry(body.id).or_insert(Rest {
+                pos,
+                orientation,
+                still: 0,
+                grounded,
+                terrain: 0,
+                listed: false,
+            });
             r.grounded = grounded;
             if fast
                 || (pos - r.pos).length() > STILL_MOVE
                 || (orientation - r.orientation).length() > STILL_TURN
             {
-                *r = Rest { pos, orientation, still: 0, grounded, terrain: 0 };
+                *r = Rest { pos, orientation, still: 0, grounded, terrain: 0, listed: false };
             } else {
                 r.still = (r.still + 1).min(SLEEP_STEPS);
                 if r.still == SLEEP_STEPS {
+                    self.sleep_grid.dirty |= !r.listed;
                     self.velocities.remove(&body.id);
                     self.spins.remove(&body.id);
                     let size = tree.get_vec3(body.id, Property::Size).unwrap_or_default();
