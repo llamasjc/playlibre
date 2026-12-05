@@ -13,6 +13,7 @@
 local Enum, g = ...
 
 local L = {}
+local player_modules
 local NIL = {} -- a default of nil
 local store = {} -- per object: what scripts set, and its Lua-made events
 -- The object a method is running on, for methods that remember things.
@@ -9827,6 +9828,9 @@ do
 		if ok and typeof(mode) == "EnumItem" and mode.Name == "Scriptable" then
 			return false
 		end
+		if player_modules and not player_modules.PlayerModule.GetControls().enabled then
+			return false
+		end
 		return true
 	end
 
@@ -9841,7 +9845,6 @@ end
 -- The player's own controls, as the reference platform's PlayerModule hands
 -- them to local scripts: the ControlModule turns them off and on and says
 -- where they point. The CameraModule is there for scripts that look for it.
-local player_modules
 function L.player_module(kind)
 	if not player_modules then
 		local controls = { enabled = true }
