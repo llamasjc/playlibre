@@ -171,6 +171,7 @@ pub use recovery::{
 pub mod scrub;
 mod seal;
 mod security;
+mod serve;
 mod shop;
 mod social;
 mod stats;
@@ -2548,12 +2549,10 @@ pub fn start_with(
         .spawn(move || {
             runtime.block_on(async move {
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
-                let app = router_with(db, options).into_make_service_with_connect_info::<SocketAddr>();
-                let _ = axum::serve(listener, app)
-                    .with_graceful_shutdown(async {
-                        let _ = stopped.await;
-                    })
-                    .await;
+                serve::serve(listener, router_with(db, options), async {
+                    let _ = stopped.await;
+                })
+                .await;
             });
         })
         .map_err(|e| e.to_string())?;
@@ -2605,13 +2604,12 @@ pub fn run(addr: SocketAddr, db_path: &Path, options: HubOptions) -> Result<(), 
             _ => println!("No mail settings (PLAYLIBRE_SMTP_HOST): emails are kept, but no codes are sent."),
         }
         println!("Try it from an app on this computer with PLAYLIBRE_HUB=http://127.0.0.1:{}", addr.port());
-        axum::serve(listener, router_with(db, options).into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-                println!("Hub stopped.");
-            })
-            .await
-            .map_err(|e| e.to_string())
+        serve::serve(listener, router_with(db, options), async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("Hub stopped.");
+        })
+        .await;
+        Ok(())
     })
 }
 

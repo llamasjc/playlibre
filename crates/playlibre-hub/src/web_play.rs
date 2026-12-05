@@ -33,7 +33,42 @@ const SIGNED_WITHIN: i64 = 300;
 /// (the game itself takes at most 4 MiB in one message from a player).
 const MAX_FROM_BROWSER: usize = 4 * 1024 * 1024;
 
+/// The most at once from one address.
+const MAX_FROM_ONE: usize = 8;
+
 static BRIDGES: AtomicUsize = AtomicUsize::new(0);
+
+fn from_one() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static FROM: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    FROM.get_or_init(Default::default)
+}
+
+struct FromOne(String);
+
+impl FromOne {
+    fn take(who: &str) -> Option<Self> {
+        let mut from = from_one().lock().unwrap();
+        let n = from.entry(who.to_owned()).or_insert(0);
+        if *n >= MAX_FROM_ONE {
+            return None;
+        }
+        *n += 1;
+        Some(Self(who.to_owned()))
+    }
+}
+
+impl Drop for FromOne {
+    fn drop(&mut self) {
+        let mut from = from_one().lock().unwrap();
+        if let Some(n) = from.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                from.remove(&self.0);
+            }
+        }
+    }
+}
 
 /// What a signed-in player signs to play in a web browser on `server_id`.
 pub fn web_play_message(player_id: &str, server_id: &str, time: i64) -> Vec<u8> {
@@ -53,13 +88,29 @@ pub(crate) async fn web_play(
     State(fleet): State<Option<Arc<Fleet>>>,
     UrlPath(server_id): UrlPath<String>,
     Query(signed): Query<WebPlay>,
+    caller: Option<axum::Extension<crate::limits::Caller>>,
 ) -> Response {
     let found = door_for(&db, fleet.as_deref(), &server_id, signed);
     if found.is_ok() && BRIDGES.load(Ordering::Relaxed) >= MAX_BRIDGES {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many players in web browsers right now")
             .into_response();
     }
+    let who = caller.map_or_else(
+        || "unknown".to_owned(),
+        |c| c.0.0.parse().map_or_else(|_| c.0.0.clone(), |ip| crate::serve::ip_key(ip).to_string()),
+    );
+    let slot = match &found {
+        Ok(_) => match FromOne::take(&who) {
+            Some(slot) => Some(slot),
+            None => {
+                return (StatusCode::TOO_MANY_REQUESTS, "too many players in web browsers from here")
+                    .into_response();
+            }
+        },
+        Err(_) => None,
+    };
     upgrade.max_message_size(MAX_FROM_BROWSER).on_upgrade(move |socket| async move {
+        let _slot = slot;
         match found {
             Ok((door, player)) => bridge(socket, door, player).await,
             Err(why) => close(socket, why).await,
@@ -158,4 +209,18 @@ async fn bridge(socket: WebSocket, (port, password): (u16, String), player: Opti
     }
     let _ = game.shutdown().await;
     BRIDGES.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_address_has_only_so_many_web_players() {
+        let slots: Vec<_> = (0..MAX_FROM_ONE).map(|_| FromOne::take("198.51.100.20").unwrap()).collect();
+        assert!(FromOne::take("198.51.100.20").is_none());
+        assert!(FromOne::take("198.51.100.21").is_some());
+        drop(slots);
+        assert!(FromOne::take("198.51.100.20").is_some());
+    }
 }

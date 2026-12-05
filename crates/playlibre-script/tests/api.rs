@@ -314,6 +314,25 @@ fn endless_loops_are_stopped() {
 }
 
 #[test]
+fn caught_endless_loops_are_still_stopped() {
+    let rt = runtime();
+    let started = std::time::Instant::now();
+    let err = rt.run("spin", "while true do pcall(function() while true do end end) end").unwrap_err();
+    assert!(err.message.contains("without waiting"), "{}", err.message);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let started = std::time::Instant::now();
+    let src = "local function f() while true do end end while true do xpcall(f, function() while true do end end) end";
+    assert!(rt.run("spin2", src).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let started = std::time::Instant::now();
+    let src = "while true do coroutine.resume(coroutine.create(function() while true do end end)) end";
+    assert!(rt.run("spin3", src).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    run(&rt, "print('alive')");
+    assert_eq!(printed(&rt), vec!["alive"]);
+}
+
+#[test]
 fn enums_set_shapes_and_materials() {
     let rt = runtime();
     run(

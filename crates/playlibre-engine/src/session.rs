@@ -234,6 +234,7 @@ pub(crate) struct Avatar {
     /// For a player on another computer: how much further it may say its
     /// character went.
     pub(crate) travel: Option<crate::net::Allowance>,
+    /// How many more moves its own scripts may make that skip those checks.
     pub(crate) warps: Option<crate::net::Allowance>,
     pub(crate) held_prompts: Vec<InstanceId>,
 }

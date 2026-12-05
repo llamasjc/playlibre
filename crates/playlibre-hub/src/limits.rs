@@ -98,11 +98,8 @@ impl Limits {
         if windows.len() > 50_000 {
             windows.retain(|(limit, _), w| now.duration_since(w.start) < limit.rule().1);
         }
-        let window = windows.entry((limit, who.to_ascii_lowercase())).or_insert(Window {
-            start: now,
-            count: 0,
-            noted: false,
-        });
+        let window =
+            windows.entry((limit, key(who))).or_insert(Window { start: now, count: 0, noted: false });
         if now.duration_since(window.start) >= every {
             *window = Window { start: now, count: 0, noted: false };
         }
@@ -118,7 +115,7 @@ impl Limits {
             return true;
         }
         let mut windows = self.windows.lock().unwrap();
-        if let Some(window) = windows.get_mut(&(limit, who.to_ascii_lowercase()))
+        if let Some(window) = windows.get_mut(&(limit, key(who)))
             && !window.noted
         {
             window.noted = true;
@@ -147,9 +144,15 @@ impl Limits {
         }
         let (most, every) = limit.rule();
         let windows = self.windows.lock().unwrap();
-        windows
-            .get(&(limit, who.to_ascii_lowercase()))
-            .is_some_and(|w| w.start.elapsed() < every && w.count >= most)
+        windows.get(&(limit, key(who))).is_some_and(|w| w.start.elapsed() < every && w.count >= most)
+    }
+}
+
+/// An address counts with the rest of its IPv6 network.
+fn key(who: &str) -> String {
+    match who.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::serve::ip_key(ip).to_string(),
+        Err(_) => who.to_ascii_lowercase(),
     }
 }
 
@@ -231,6 +234,10 @@ mod tests {
         }
         assert!(!limits.take_logged(Limit::Download, "9.9.9.9"));
         assert!(!limits.take_logged(Limit::Download, "9.9.9.9"));
+        for i in 0..5 {
+            assert!(limits.take(Limit::NewAccount, &format!("2001:db8::{i}")));
+        }
+        assert!(!limits.take(Limit::NewAccount, "2001:db8::ffff"));
     }
 
     #[test]

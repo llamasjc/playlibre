@@ -108,6 +108,7 @@ const MAX_COORD: f32 = 1_000_000.0;
 const VOICE_PER_SECOND: f32 = 30.0;
 const VOICE_BURST: f32 = 60.0;
 const MAX_ASKS: usize = 32;
+const MOST_ACCEPTS: usize = 64;
 /// How long a computer may stay connected without saying hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Each side says something at least this often (a `ka`, "keep alive",
@@ -3547,7 +3548,8 @@ impl PlaySession {
         // command, say); catch it before the player's moves overwrite it.
         host.teleports.extend(self.find_teleports());
         let now = Instant::now();
-        while let Ok((stream, from)) = host.listener.accept() {
+        for _ in 0..MOST_ACCEPTS {
+            let Ok((stream, from)) = host.listener.accept() else { break };
             // With a tunnel, everyone comes through it (and so has a proved
             // id and needs the code), unless the host asked otherwise.
             if host.who.is_some() && !host.network_joins && !from.ip().is_loopback() {
@@ -4709,7 +4711,6 @@ impl PlaySession {
                 .get_or_insert_with(|| Allowance::new(WARPS_PER_SECOND, WARP_BURST, now))
                 .spend(1.0, now);
         let through_wall = !warp && walls_between(&tree.borrow(), c.model, from, pos);
-        let avatar = &mut self.avatars[index];
         let travel = avatar.travel.get_or_insert_with(|| limits.allowance(now));
         travel.per_second = limits.speed;
         travel.most = limits.burst;

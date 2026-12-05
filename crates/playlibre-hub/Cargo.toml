@@ -31,6 +31,9 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
 # So web pages (such as the playlibre.net site) can call the Hub.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "decompression-gzip"] }
 flate2 = "1"
 # Email codes, sent by SMTP (any mail provider: Resend, Brevo, Postmark, your own).

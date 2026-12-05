@@ -582,7 +582,7 @@ fn resume_returning(
     let previous = host.current_script.replace(script.clone());
     let previous_owner = host.current_owner.replace(owner);
     let began = Instant::now();
-    let due = began + RUN_LIMIT;
+    let due = host.deadline.get().map_or(began + RUN_LIMIT, |outer| outer.min(began + RUN_LIMIT));
     let previous_deadline = host.deadline.replace(Some(due));
     host.watchdog.set_deadline(Some(due));
     let result = if crate::parallel::active() {
@@ -2798,9 +2798,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     lua.set_interrupt_flag(Some(watchdog.overdue_flag()));
     let watched = watchdog.clone();
     lua.set_interrupt(move |_| {
+        // The deadline stays: a script that catches this with pcall is
+        // stopped again at its next turn.
         if check.get().is_some_and(|d| Instant::now() > d) {
-            check.set(None);
-            watched.set_deadline(None);
             return Err(mlua::Error::runtime(format!(
                 "script ran for more than {} seconds without waiting; add task.wait() inside long loops",
                 RUN_LIMIT.as_secs()

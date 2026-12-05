@@ -265,6 +265,44 @@ struct Status {
     /// address it connects from, and the player id the other computer
     /// proved by its key.
     guests: Mutex<std::collections::HashMap<SocketAddr, String>>,
+    /// Connections open through the tunnel, by the other computer's id.
+    open: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Connections open through a host's tunnel at once, from everyone.
+const MOST_TUNNELED: usize = 512;
+/// The same from one computer.
+const MOST_FROM_ONE: usize = 4;
+
+/// A connection counted in [`Status::open`] until dropped.
+struct Opened(Arc<Status>, String);
+
+impl Status {
+    fn open(self: &Arc<Self>, id: String) -> Option<Opened> {
+        let mut open = self.open.lock().unwrap();
+        let total: usize = open.values().sum();
+        let n = open.entry(id.clone()).or_insert(0);
+        if total >= MOST_TUNNELED || *n >= MOST_FROM_ONE {
+            if *n == 0 {
+                open.remove(&id);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(Opened(self.clone(), id))
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let mut open = self.0.open.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
 }
 
 impl Status {
@@ -449,6 +487,10 @@ impl HostTunnel {
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else { return };
+                    let Some(_opened) = shared.open(connection.remote_id().to_string()) else {
+                        connection.close(2u32.into(), b"too many connections");
+                        return;
+                    };
                     if connection.alpn() == PING_ALPN {
                         return answer_pings(connection).await;
                     }
@@ -849,5 +891,27 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         assert!(Identity::load_or_create(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    #[test]
+    fn one_computer_has_only_so_many_connections() {
+        let status = Arc::new(Status::default());
+        let mine: Vec<_> = (0..MOST_FROM_ONE).map(|_| status.open("a".into()).unwrap()).collect();
+        assert!(status.open("a".into()).is_none());
+        let theirs: Vec<_> = (0..MOST_FROM_ONE).map(|_| status.open("b".into()).unwrap()).collect();
+        drop(mine);
+        assert!(status.open("a".into()).is_some());
+        drop(theirs);
+        assert!(status.open.lock().unwrap().is_empty());
+        let many: Vec<_> =
+            (0..MOST_TUNNELED).map(|i| status.open(format!("{}", i / MOST_FROM_ONE)).unwrap()).collect();
+        assert!(status.open("new".into()).is_none());
+        assert!(!status.open.lock().unwrap().contains_key("new"));
+        drop(many);
     }
 }
