@@ -40,6 +40,9 @@ blake3 = { version = "1", default-features = false }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(not(any(target_arch = "arm", target_arch = "wasm32")))'.dependencies]
 mlua = { workspace = true, features = ["luau-jit"] }
 
