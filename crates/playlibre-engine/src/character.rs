@@ -273,9 +273,8 @@ pub struct Pose {
     /// While holding a tool: how much further up the arm is, in radians
     /// (see [`slash_angle`]).
     pub slash: f32,
-    /// What the animations playing on it say, and whether they move the
-    /// legs too (if not, the legs walk as usual).
-    pub anim: Option<(playlibre_instance::animation::Pose, bool)>,
+    /// The whole pose, walk and animations together. Without one the body walks by `swing`.
+    pub anim: Option<playlibre_instance::animation::Pose>,
     /// Only keeps the body on the root: scripts' joint Transforms stay for
     /// the frame's real pose.
     pub settle: bool,
@@ -512,38 +511,31 @@ pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, lim
     let Some(at) = tree.get_vec3(root, Property::Position) else { return };
     let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
     let turn = Rotation::about_y(yaw.to_radians());
-    let (anim, anim_legs) = match pose.anim {
-        Some((a, legs)) => (Some(a), legs),
-        None => (None, false),
+    let anim = pose.anim;
+    let legs_of = |a: &playlibre_instance::animation::Pose| {
+        let (l, r) = (a.left_leg.swing.to_radians(), a.right_leg.swing.to_radians());
+        if l * r < 0.0 { l.abs().min(r.abs()) } else { 0.0 }
     };
     // Walking, the hips drop as the legs spread, so both feet stay down.
-    let walking = !pose.sitting && !anim_legs;
-    let drop = if walking { LEG_SIZE.y * (1.0 - pose.swing.cos()) } else { 0.0 };
+    let spread = match &anim {
+        _ if pose.sitting => 0.0,
+        Some(a) => legs_of(a),
+        None => pose.swing,
+    };
+    let drop = LEG_SIZE.y * (1.0 - spread.cos());
     let at = at + Vec3::new(0.0, anim.map_or(0.0, |a| a.bob) - drop, 0.0);
     // A limb swung forward by `tilt` and out to the side by `roll` (radians).
     let limb = |tilt: f32, roll: f32| Rotation::about_x(tilt) * Rotation::about_z(roll);
-    let (legs, arms) =
-        if pose.sitting { (90f32.to_radians(), 20f32.to_radians()) } else { (pose.swing, pose.swing * 0.7) };
-    let (left_leg, right_leg) = if pose.sitting { (legs, legs) } else { (legs, -legs) };
-    let (left_arm, right_arm) = if pose.sitting { (arms, arms) } else { (-arms, arms) };
-    let mut left_arm = limb(left_arm, 0.0);
-    let mut right_arm = limb(right_arm, 0.0);
-    let mut left_leg = limb(left_leg, 0.0);
-    let mut right_leg = limb(right_leg, 0.0);
-    let mut neck = Rotation::IDENTITY;
-    if let Some(a) = anim {
-        let deg = f32::to_radians;
-        // Out to the side is +Z turn for the right side, -Z for the left.
-        left_arm = limb(deg(a.left_arm.swing), -deg(a.left_arm.out));
-        right_arm = limb(deg(a.right_arm.swing), deg(a.right_arm.out));
-        if anim_legs && !pose.sitting {
-            left_leg = limb(deg(a.left_leg.swing), -deg(a.left_leg.out));
-            right_leg = limb(deg(a.right_leg.swing), deg(a.right_leg.out));
-        }
-        // A nod tips the head forward, which is back about X for a part above its pivot.
-        neck = Rotation::about_y(deg(a.turn)) * Rotation::about_x(-deg(a.nod));
-    }
-    if pose.holding {
+    let a = anim.unwrap_or_else(|| walk_pose(pose.swing, pose.sitting));
+    let deg = f32::to_radians;
+    // Out to the side is +Z turn for the right side, -Z for the left.
+    let left_arm = limb(deg(a.left_arm.swing), -deg(a.left_arm.out));
+    let mut right_arm = limb(deg(a.right_arm.swing), deg(a.right_arm.out));
+    let left_leg = limb(deg(a.left_leg.swing), -deg(a.left_leg.out));
+    let right_leg = limb(deg(a.right_leg.swing), deg(a.right_leg.out));
+    // A nod tips the head forward, which is back about X for a part above its pivot.
+    let neck = Rotation::about_y(deg(a.turn)) * Rotation::about_x(-deg(a.nod));
+    if pose.holding && (anim.is_none() || pose.slash > 0.0) {
         right_arm = limb(90f32.to_radians() + pose.slash, 0.0);
     }
     // The torso hangs on the root by its RootJoint, the head and limbs on
@@ -605,6 +597,30 @@ pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<Instance
         }
     }
     on_head
+}
+
+/// The walk (or sitting) as an animation pose, `swing` radians into a stride.
+pub fn walk_pose(swing: f32, sitting: bool) -> playlibre_instance::animation::Pose {
+    use playlibre_instance::animation::{Limb, Pose};
+    let limb = |swing: f32, out: f32| Limb { swing: swing.to_degrees(), out: out.to_degrees() };
+    if sitting {
+        let (legs, arms) = (90f32.to_radians(), 20f32.to_radians());
+        return Pose {
+            left_arm: limb(arms, 0.0),
+            right_arm: limb(arms, 0.0),
+            left_leg: limb(legs, 0.0),
+            right_leg: limb(legs, 0.0),
+            ..Pose::default()
+        };
+    }
+    let arms = swing * 0.7;
+    Pose {
+        left_arm: limb(-arms, 0.0),
+        right_arm: limb(arms, 0.0),
+        left_leg: limb(swing, 0.0),
+        right_leg: limb(-swing, 0.0),
+        ..Pose::default()
+    }
 }
 
 /// Radians of stride per stud walked.
@@ -724,6 +740,7 @@ impl Character {
         }
         let humanoid = make(tree, ClassKind::Humanoid, names::HUMANOID, model);
         make(tree, ClassKind::Animator, playlibre_script::names::animation::ANIMATOR, humanoid);
+        crate::animate::add_script(tree, model);
         // The body is an R6 one (scripts check this to know which joints to look for).
         let _ = tree.set_extra(humanoid, "RigType", Some(PropertyValue::Number(0.0)));
         // New characters start with the starter player's walk speed and jump power.

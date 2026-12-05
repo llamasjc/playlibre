@@ -10,7 +10,7 @@
 //! doesn't have (elbows, hands, the upper torso) are skipped.
 
 use mlua::{Lua, ObjectLike, Value};
-use playlibre_instance::animation::{Clip, Limb, Pose, mix_pose, sample_keys};
+use playlibre_instance::animation::{Clip, Limb, Pose, sample_keys};
 use playlibre_instance::{InstanceId, Rotation, Vec3};
 
 use crate::bindings::{host, push_instance};
@@ -70,10 +70,6 @@ impl Motion {
         }
     }
 
-    pub(crate) fn legs(&self) -> bool {
-        self.moves[Channel::LeftLeg as usize] || self.moves[Channel::RightLeg as usize]
-    }
-
     pub(crate) fn is_still(&self) -> bool {
         self.keys.is_empty()
     }
@@ -83,19 +79,95 @@ impl Motion {
     }
 }
 
-/// Blends `top` over `base` by `t`, only where `moves` says it moves.
-pub(crate) fn mix_moving(base: Pose, top: Pose, t: f32, moves: &Moves) -> Pose {
-    let mixed = mix_pose(base, top, t);
-    let pick = |c: Channel| moves[c as usize];
+const SLOTS: [Channel; 11] = [
+    Channel::LeftArm,
+    Channel::LeftArm,
+    Channel::RightArm,
+    Channel::RightArm,
+    Channel::LeftLeg,
+    Channel::LeftLeg,
+    Channel::RightLeg,
+    Channel::RightLeg,
+    Channel::Head,
+    Channel::Head,
+    Channel::Bob,
+];
+
+fn slots(p: &Pose) -> [f32; 11] {
+    [
+        p.left_arm.swing,
+        p.left_arm.out,
+        p.right_arm.swing,
+        p.right_arm.out,
+        p.left_leg.swing,
+        p.left_leg.out,
+        p.right_leg.swing,
+        p.right_leg.out,
+        p.nod,
+        p.turn,
+        p.bob,
+    ]
+}
+
+fn from_slots(v: [f32; 11]) -> Pose {
     Pose {
-        left_arm: if pick(Channel::LeftArm) { mixed.left_arm } else { base.left_arm },
-        right_arm: if pick(Channel::RightArm) { mixed.right_arm } else { base.right_arm },
-        left_leg: if pick(Channel::LeftLeg) { mixed.left_leg } else { base.left_leg },
-        right_leg: if pick(Channel::RightLeg) { mixed.right_leg } else { base.right_leg },
-        nod: if pick(Channel::Head) { mixed.nod } else { base.nod },
-        turn: if pick(Channel::Head) { mixed.turn } else { base.turn },
-        bob: if pick(Channel::Bob) { mixed.bob } else { base.bob },
+        left_arm: Limb { swing: v[0], out: v[1] },
+        right_arm: Limb { swing: v[2], out: v[3] },
+        left_leg: Limb { swing: v[4], out: v[5] },
+        right_leg: Limb { swing: v[6], out: v[7] },
+        nod: v[8],
+        turn: v[9],
+        bob: v[10],
     }
+}
+
+/// One playing track's part of a pose: its rank, how much of it shows,
+/// its pose now and what it moves.
+pub(crate) struct Layer {
+    pub rank: i64,
+    pub weight: f32,
+    pub pose: Pose,
+    pub moves: Moves,
+}
+
+impl Layer {
+    pub(crate) fn legs(&self) -> bool {
+        self.moves[Channel::LeftLeg as usize] || self.moves[Channel::RightLeg as usize]
+    }
+}
+
+/// Tracks over `base`, joint by joint: tracks of one priority share by
+/// weight, and what they leave (when their weights add up to under one)
+/// goes to lower priorities and then to `base`.
+pub(crate) fn blend(base: Pose, layers: &mut [Layer]) -> Pose {
+    layers.sort_by_key(|l| std::cmp::Reverse(l.rank));
+    let base = slots(&base);
+    let poses: Vec<[f32; 11]> = layers.iter().map(|l| slots(&l.pose)).collect();
+    let mut out = [0.0; 11];
+    for (i, channel) in SLOTS.iter().enumerate() {
+        let mut left = 1.0f32;
+        let mut sum = 0.0;
+        let mut start = 0;
+        while start < layers.len() && left > 0.0 {
+            let rank = layers[start].rank;
+            let end = start + layers[start..].iter().take_while(|l| l.rank == rank).count();
+            let (mut total, mut acc) = (0.0f32, 0.0f32);
+            for (l, p) in layers[start..end].iter().zip(&poses[start..end]) {
+                if l.moves[*channel as usize] && l.weight > 0.0 {
+                    total += l.weight;
+                    acc += p[i] * l.weight;
+                }
+            }
+            if total > 0.0 {
+                let take = left * total.min(1.0);
+                sum += acc / total * take;
+                left -= take;
+            }
+            start = end;
+        }
+        out[i] = sum + base[i] * left.max(0.0);
+    }
+    from_slots(out)
 }
 
 /// The joint a pose named `name` turns, and how that joint rests in the
@@ -322,6 +394,20 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn tracks_share_by_weight_and_leave_the_rest_below() {
+        let arm = |swing| Pose { right_arm: Limb { swing, out: 0.0 }, ..Pose::default() };
+        let all = [true; CHANNELS];
+        let layer = |rank, weight, swing| Layer { rank, weight, pose: arm(swing), moves: all };
+        let base = arm(10.0);
+        let even = blend(base, &mut [layer(1, 1.0, 90.0), layer(1, 1.0, 30.0)]);
+        assert!(close(even.right_arm.swing, 60.0), "{even:?}");
+        let half = blend(base, &mut [layer(1, 1.0, 90.0), layer(2, 0.5, 30.0)]);
+        assert!(close(half.right_arm.swing, 60.0), "{half:?}");
+        let light = blend(base, &mut [layer(1, 0.25, 90.0)]);
+        assert!(close(light.right_arm.swing, 30.0), "{light:?}");
     }
 
     #[test]

@@ -126,6 +126,59 @@ const CLIMB_B: Pose = Pose {
     bob: 0.0,
 };
 const HOLD: Pose = arms(limb(0.0, 0.0), limb(90.0, 0.0));
+const IDLE_IN: Pose = Pose { nod: 2.0, ..arms(limb(-3.0, 3.0), limb(-3.0, 3.0)) };
+const STRIDE: f32 = 34.0;
+const STEP_A: Pose = Pose {
+    left_arm: limb(-0.7 * STRIDE, 0.0),
+    right_arm: limb(0.7 * STRIDE, 0.0),
+    left_leg: limb(STRIDE, 0.0),
+    right_leg: limb(-STRIDE, 0.0),
+    nod: 0.0,
+    turn: 0.0,
+    bob: 0.0,
+};
+const STEP_B: Pose = Pose {
+    left_arm: STEP_A.right_arm,
+    right_arm: STEP_A.left_arm,
+    left_leg: STEP_A.right_leg,
+    right_leg: STEP_A.left_leg,
+    ..STEP_A
+};
+const SIT: Pose =
+    Pose { left_leg: limb(90.0, 0.0), right_leg: limb(90.0, 0.0), ..arms(limb(20.0, 0.0), limb(20.0, 0.0)) };
+const SWIM_A: Pose = Pose {
+    left_arm: limb(170.0, 0.0),
+    right_arm: limb(-20.0, 0.0),
+    left_leg: limb(15.0, 0.0),
+    right_leg: limb(-15.0, 0.0),
+    nod: -10.0,
+    turn: 0.0,
+    bob: 0.0,
+};
+const SWIM_B: Pose = Pose {
+    left_arm: SWIM_A.right_arm,
+    right_arm: SWIM_A.left_arm,
+    left_leg: SWIM_A.right_leg,
+    right_leg: SWIM_A.left_leg,
+    ..SWIM_A
+};
+const TREAD_A: Pose = Pose {
+    left_arm: limb(10.0, 45.0),
+    right_arm: limb(10.0, 45.0),
+    left_leg: limb(10.0, 5.0),
+    right_leg: limb(-10.0, 5.0),
+    nod: 0.0,
+    turn: 0.0,
+    bob: 0.1,
+};
+const TREAD_B: Pose = Pose {
+    left_arm: limb(-10.0, 30.0),
+    right_arm: limb(-10.0, 30.0),
+    left_leg: TREAD_A.right_leg,
+    right_leg: TREAD_A.left_leg,
+    bob: 0.0,
+    ..TREAD_A
+};
 const LAUGH_BACK: Pose = Pose { nod: -18.0, bob: 0.1, ..arms(limb(10.0, 10.0), limb(10.0, 10.0)) };
 
 /// Every built-in animation.
@@ -199,10 +252,10 @@ pub const CLIPS: &[Clip] = &[
         name: "jump",
         length: 0.3,
         looped: false,
-        legs: false,
+        legs: true,
         keys: &[(0.0, REST), (0.15, JUMP_UP), (0.3, JUMP_UP)],
     },
-    Clip { name: "fall", length: 0.3, looped: false, legs: false, keys: &[(0.0, JUMP_UP), (0.3, FALL)] },
+    Clip { name: "fall", length: 0.3, looped: false, legs: true, keys: &[(0.0, JUMP_UP), (0.3, FALL)] },
     // Hand over hand, a knee up on each reach.
     Clip {
         name: "climb",
@@ -219,6 +272,42 @@ pub const CLIPS: &[Clip] = &[
         looped: false,
         legs: false,
         keys: &[(0.0, REST), (0.3, LAUGH_BACK), (0.5, REST), (0.8, LAUGH_BACK), (1.2, REST)],
+    },
+    Clip {
+        name: "idle",
+        length: 4.0,
+        looped: true,
+        legs: false,
+        keys: &[(0.0, REST), (2.0, IDLE_IN), (4.0, REST)],
+    },
+    Clip {
+        name: "walk",
+        length: 1.0,
+        looped: true,
+        legs: true,
+        keys: &[(0.0, REST), (0.25, STEP_A), (0.5, REST), (0.75, STEP_B), (1.0, REST)],
+    },
+    Clip {
+        name: "run",
+        length: 0.8,
+        looped: true,
+        legs: true,
+        keys: &[(0.0, REST), (0.2, STEP_A), (0.4, REST), (0.6, STEP_B), (0.8, REST)],
+    },
+    Clip { name: "sit", length: 1.0, looped: true, legs: true, keys: &[(0.0, SIT), (1.0, SIT)] },
+    Clip {
+        name: "swim",
+        length: 1.2,
+        looped: true,
+        legs: true,
+        keys: &[(0.0, SWIM_A), (0.6, SWIM_B), (1.2, SWIM_A)],
+    },
+    Clip {
+        name: "swimidle",
+        length: 2.0,
+        looped: true,
+        legs: true,
+        keys: &[(0.0, TREAD_A), (1.0, TREAD_B), (2.0, TREAD_A)],
     },
 ];
 

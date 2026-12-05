@@ -44,7 +44,8 @@ pub struct Npcs {
 }
 
 /// How the animations playing on a humanoid turn its limbs, if any play.
-pub type AnimationPose<'a> = dyn Fn(InstanceId) -> Option<(playlibre_instance::animation::Pose, bool)> + 'a;
+pub type AnimationPose<'a> = dyn Fn(InstanceId, playlibre_instance::animation::Pose) -> Option<playlibre_instance::animation::Pose>
+    + 'a;
 
 /// The direction across the ground from `from` to `to`, and how far.
 fn toward(from: Vec3, to: Vec3) -> (Vec3, f32) {
@@ -173,12 +174,13 @@ impl Npcs {
                 let stride = self.strides.entry(pose.humanoid).or_insert(0.0);
                 *stride = crate::character::stride_after(*stride, moved, dt);
                 let swing = crate::character::swing_for(*stride);
+                let walk = crate::character::walk_pose(swing, false);
                 crate::character::pose_rig(
                     tree,
                     pose.root,
                     head,
                     &limbs,
-                    crate::character::Pose { swing, anim: anim(pose.humanoid), ..Default::default() },
+                    crate::character::Pose { swing, anim: anim(pose.humanoid, walk), ..Default::default() },
                 );
             }
             let posed: Vec<InstanceId> = rig
