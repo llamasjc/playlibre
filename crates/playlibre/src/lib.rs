@@ -49,6 +49,8 @@ mod my_games;
 mod offline;
 mod open;
 mod party_games;
+#[cfg(target_os = "android")]
+mod perf_hint;
 mod plugins;
 mod prefs;
 mod render_scale;
@@ -630,6 +632,8 @@ pub fn run() {
                 .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
                 .before(bevy_egui::EguiPreUpdateSet::BeginPass),
         );
+    #[cfg(target_os = "android")]
+    perf_hint::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
     report::run(&mut app);
