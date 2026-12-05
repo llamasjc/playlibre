@@ -845,7 +845,8 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
     // Scripts that lay things out by hand listen for these.
     for (id, r) in &new {
         let before = old.get(id);
-        if before.is_some_and(|b| b[2] != r[2] || b[3] != r[3]) {
+        let board = || host(lua).tree.borrow().class(*id) == Ok(ClassKind::BillboardGui);
+        if before.map_or_else(board, |b| b[2] != r[2] || b[3] != r[3]) {
             let _ = crate::lenient::fire_changed(lua, *id, "AbsoluteSize");
         }
         if before.is_some_and(|b| b[0] != r[0] || b[1] != r[1]) {

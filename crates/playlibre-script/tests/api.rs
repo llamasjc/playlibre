@@ -2003,3 +2003,35 @@ fn numbers_and_strings_turn_into_each_other_for_properties() {
     );
     assert_eq!(printed(&rt), vec!["5 1.5 20"]);
 }
+
+#[test]
+fn billboards_report_their_size_on_screen() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local board = Instance.new("BillboardGui")
+        board.Name = "Hint"
+        board.Size = UDim2.fromScale(2, 2)
+        board.Parent = workspace
+        local holder = Instance.new("Frame")
+        holder.Size = UDim2.fromScale(1, 1)
+        holder.Parent = board
+        print(board.AbsoluteSize.X, holder.AbsoluteSize.X)
+        board:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+            print("drawn", board.AbsoluteSize.X)
+        end)
+        "#,
+    );
+    let id = {
+        let tree = rt.tree().borrow();
+        tree.descendants(tree.workspace())
+            .unwrap()
+            .into_iter()
+            .find(|id| tree.name(*id).ok() == Some("Hint"))
+            .unwrap()
+    };
+    rt.set_gui_rects(vec![(id, [100.0, 100.0, 48.0, 48.0])]);
+    rt.set_gui_rects(vec![(id, [100.0, 100.0, 48.0, 48.0])]);
+    assert_eq!(printed(&rt), vec!["0 0", "drawn 48"]);
+}

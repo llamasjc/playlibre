@@ -771,7 +771,6 @@ pub fn draw(
         _ => 0.0,
     };
     screens.sort_by(|a, b| order(*a).total_cmp(&order(*b)));
-    boxes.rects.clear();
     boxes.under.clear();
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
@@ -1559,6 +1558,7 @@ pub fn billboards(
                 continue;
             }
         }
+        boxes.rects.push((board, rect));
         if selected == Some(board) {
             painter.rect_stroke(
                 rect,
