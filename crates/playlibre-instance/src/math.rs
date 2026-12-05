@@ -5,6 +5,13 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+/// `x.floor() as i32` without the libm call (kept for targets without SSE4.1).
+#[inline]
+pub fn floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i.saturating_sub(1) } else { i }
+}
+
 /// A 3D vector of `f32`s.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {

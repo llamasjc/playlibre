@@ -20,7 +20,7 @@ use bevy::platform::collections::HashMap as FastMap;
 
 use bevy::math::{EulerRot, Mat3, Quat, Vec3 as GVec3};
 use playlibre_instance::{
-    ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Vec3,
+    ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Vec3, floor_i32,
 };
 use playlibre_script::names;
 
@@ -382,7 +382,7 @@ type Cells = FastMap<(i32, i32, i32), Vec<usize>>;
 
 /// The cells a box covers at `size`, and how many.
 fn span(lo: Vec3, hi: Vec3, size: f32) -> ((i32, i32, i32), (i32, i32, i32), i64) {
-    let of = |v: f32| (v / size).floor() as i32;
+    let of = |v: f32| floor_i32(v / size);
     let (a, b) = ((of(lo.x), of(lo.y), of(lo.z)), (of(hi.x), of(hi.y), of(hi.z)));
     (a, b, cells_between(a, b))
 }
@@ -679,9 +679,14 @@ const SLEEP_STEPS: u32 = 20;
 /// How far a part may drift (studs, degrees) and still count as still.
 const STILL_MOVE: f32 = 0.01;
 const STILL_TURN: f32 = 0.2;
+/// Below this speed (studs or radians a second) a part on something is
+/// settling: the solver leaves resting parts a little speed it never uses.
+const REST_SPEED: f32 = 0.5;
 /// Every so many steps each sleeping part wakes for a moment, in case what
 /// it rested on went away without moving (made CanCollide false).
 const WAKE_ALL_STEPS: u32 = 600;
+/// How many steps a part woken by that round stays awake if nothing moves it.
+const PEEK_STEPS: u32 = 4;
 
 /// Where physics steps spent their time (seconds, summed over `steps`), and
 /// how much they had to do: for the speed report.
@@ -1114,83 +1119,58 @@ impl Physics {
         // A few each step, in turn, so they don't all wake at once.
         self.since_wake_all = (self.since_wake_all + 1) % WAKE_ALL_STEPS;
         let turn = self.since_wake_all;
-        // Near something that moved, turned up or went away (a platform
-        // sliding under it, the floor it lay on destroyed): awake.
         let (epoch, moved) = tree.moved_since(self.moved_read.1);
-        let mut near: HashSet<InstanceId> = HashSet::new();
-        let mut all = false;
-        if epoch != self.moved_read.0 || moved.len() > 4096 {
-            all = true;
-        } else if self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
-            // The sleeping parts by 16-stud cell, so each moved part looks
-            // only at the few sleeping near it.
-            const CELL: f32 = 16.0;
-            let cell = |v: Vec3| {
-                ((v.x / CELL).floor() as i32, (v.y / CELL).floor() as i32, (v.z / CELL).floor() as i32)
-            };
+        let all = epoch != self.moved_read.0 || moved.len() > 4096;
+        let mut woken = Vec::new();
+        if !all && self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
             let bounds = |id: InstanceId, grow: f32| {
                 let pos = tree.get_vec3(id, Property::Position)?;
                 let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
                 Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
             };
-            type Sleeper = (InstanceId, Vec3, Vec3);
-            let mut sleeping: HashMap<(i32, i32, i32), Vec<Sleeper>> = HashMap::new();
-            // Ones too big for cells (a script can make a part endlessly
-            // big), looked at by every moved part instead.
-            let mut huge: Vec<Sleeper> = Vec::new();
-            for (id, _) in self.rest.iter().filter(|(_, r)| r.still >= SLEEP_STEPS) {
-                let Some((lo, hi)) = bounds(*id, 0.0) else { continue };
-                let (a, b) = (cell(lo), cell(hi));
-                if cells_between(a, b) > 512 {
-                    huge.push((*id, lo, hi));
-                    continue;
-                }
-                for x in a.0..=b.0 {
-                    for y in a.1..=b.1 {
-                        for z in a.2..=b.2 {
-                            sleeping.entry((x, y, z)).or_default().push((*id, lo, hi));
-                        }
-                    }
-                }
-            }
-            // (A loose part settling, moved a hair by the solver, wakes nothing.)
-            let settling = |id: InstanceId| {
-                self.rest.contains_key(&id)
-                    && self.velocity(id).length() < 0.1
-                    && self.spins.get(&id).is_none_or(|v| v.length() < 0.1)
-            };
+            let mut index = self.index.borrow_mut();
+            index.refresh(tree);
             let mut seen = HashSet::new();
             for id in moved {
-                if !seen.insert(*id) || settling(*id) {
+                if !seen.insert(*id) {
+                    continue;
+                }
+                // Moved, turned, resized, unanchored or destroyed by
+                // something else: it wakes, and so does what is round it.
+                if let Some(r) = self.rest.get(id).filter(|r| r.still >= SLEEP_STEPS) {
+                    let changed = tree.is_destroyed(*id).unwrap_or(true)
+                        || tree.get_bool(*id, Property::Anchored) != Some(false)
+                        || tree
+                            .get_vec3(*id, Property::Position)
+                            .is_none_or(|p| (p - r.pos).length() > STILL_MOVE)
+                        || tree
+                            .get_vec3(*id, Property::Orientation)
+                            .is_none_or(|o| (o - r.orientation).length() > STILL_TURN);
+                    if !changed {
+                        continue;
+                    }
+                    woken.push(*id);
+                } else if self.rest.contains_key(id)
+                    && self.velocity(*id).length() < REST_SPEED
+                    && self.spins.get(id).is_none_or(|v| v.length() < REST_SPEED)
+                {
+                    // (A loose part settling, moved a hair by the solver, wakes nothing.)
                     continue;
                 }
                 let Some((lo, hi)) = bounds(*id, 1.0) else { continue };
-                let (a, b) = (cell(lo), cell(hi));
-                let meets = |slo: &Vec3, shi: &Vec3| {
-                    slo.x <= hi.x
-                        && lo.x <= shi.x
-                        && slo.y <= hi.y
-                        && lo.y <= shi.y
-                        && slo.z <= hi.z
-                        && lo.z <= shi.z
-                };
-                near.extend(huge.iter().filter(|(_, slo, shi)| meets(slo, shi)).map(|(s, ..)| *s));
-                if cells_between(a, b) > 512 {
-                    // Something huge moved or went: each sleeping part is looked at.
-                    for list in sleeping.values() {
-                        near.extend(list.iter().filter(|(_, slo, shi)| meets(slo, shi)).map(|(s, ..)| *s));
-                    }
-                    continue;
-                }
-                for x in a.0..=b.0 {
-                    for y in a.1..=b.1 {
-                        for z in a.2..=b.2 {
-                            for (s, slo, shi) in sleeping.get(&(x, y, z)).into_iter().flatten() {
-                                if meets(slo, shi) {
-                                    near.insert(*s);
-                                }
-                            }
-                        }
+                for s in index.near_box(lo, hi) {
+                    if s != *id
+                        && self.asleep(s)
+                        && bounds(s, 0.0).is_some_and(|(slo, shi)| {
+                            slo.x <= hi.x
+                                && lo.x <= shi.x
+                                && slo.y <= hi.y
+                                && lo.y <= shi.y
+                                && slo.z <= hi.z
+                                && lo.z <= shi.z
+                        })
+                    {
+                        woken.push(s);
                     }
                 }
             }
@@ -1201,43 +1181,43 @@ impl Physics {
         let version = voxels.map_or(0, |v| v.version());
         let terrain_changed = version != self.terrain_version;
         self.terrain_version = version;
-        let (velocities, spins, held) = (&self.velocities, &self.spins, &self.held);
-        let jointed: HashSet<InstanceId> = self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect();
-        let mut woken = Vec::new();
+        woken.extend(self.held.iter().copied());
+        woken.extend(self.joints.iter().flat_map(|j| [j.part0, j.part1]));
+        let woken: HashSet<InstanceId> = woken.into_iter().collect();
+        let mut wake = Vec::new();
         self.rest.retain(|id, r| {
             if r.still < SLEEP_STEPS {
                 return tree.exists(*id) && !tree.is_destroyed(*id).unwrap_or(true);
             }
-            let (Some(pos), Some(orientation)) =
-                (tree.get_vec3(*id, Property::Position), tree.get_vec3(*id, Property::Orientation))
-            else {
-                return false;
+            let check = all || terrain_changed;
+            let (pos, orientation) = if check || woken.contains(id) {
+                let (Some(pos), Some(orientation)) =
+                    (tree.get_vec3(*id, Property::Position), tree.get_vec3(*id, Property::Orientation))
+                else {
+                    return false;
+                };
+                (pos, orientation)
+            } else {
+                (r.pos, r.orientation)
             };
-            let pushed = velocities.get(id).is_some_and(|v| v.length() > 0.05)
-                || spins.get(id).is_some_and(|v| v.length() > 0.05);
-            if all
-                || (id.to_bits() % u64::from(WAKE_ALL_STEPS)) as u32 == turn
-                || near.contains(id)
+            if woken.contains(id)
+                || all
                 || (terrain_changed && {
                     let size = tree.get_vec3(*id, Property::Size).unwrap_or_default();
                     Self::terrain_print(voxels, pos, size.length() * 0.5) != r.terrain
                 })
-                || pushed
-                || held.contains(id)
-                || jointed.contains(id)
-                || tree.get_bool(*id, Property::Anchored) != Some(false)
-                || (pos - r.pos).length() > STILL_MOVE
-                || (orientation - r.orientation).length() > STILL_TURN
             {
                 r.still = 0;
                 r.pos = pos;
                 r.orientation = orientation;
-                woken.push(*id);
+                wake.push(*id);
+            } else if (id.to_bits() % u64::from(WAKE_ALL_STEPS)) as u32 == turn {
+                r.still = SLEEP_STEPS - PEEK_STEPS;
             }
             true
         });
         // (A part of a welded group wakes the whole group.)
-        for id in woken {
+        for id in wake {
             self.wake(id);
         }
     }
@@ -1296,8 +1276,8 @@ impl Physics {
             else {
                 continue;
             };
-            let fast = self.velocity(body.id).length() > 0.1
-                || self.spins.get(&body.id).is_some_and(|v| v.length() > 0.1);
+            let fast = self.velocity(body.id).length() > REST_SPEED
+                || self.spins.get(&body.id).is_some_and(|v| v.length() > REST_SPEED);
             let grounded = self.grounded.contains(&body.id);
             let r =
                 self.rest.entry(body.id).or_insert(Rest { pos, orientation, still: 0, grounded, terrain: 0 });
@@ -1310,6 +1290,8 @@ impl Physics {
             } else {
                 r.still = (r.still + 1).min(SLEEP_STEPS);
                 if r.still == SLEEP_STEPS {
+                    self.velocities.remove(&body.id);
+                    self.spins.remove(&body.id);
                     let size = tree.get_vec3(body.id, Property::Size).unwrap_or_default();
                     r.terrain = Self::terrain_print(voxels, pos, size.length() * 0.5);
                 }
@@ -2224,6 +2206,46 @@ mod tests {
         use playlibre_instance::Material;
         let (ice, concrete) = (slide_on(Material::Ice), slide_on(Material::Concrete));
         assert!(ice > concrete * 2.0, "ice {ice}, concrete {concrete}");
+    }
+
+    #[test]
+    fn stacked_parts_fall_asleep_and_wake_when_their_support_goes() {
+        let mut tree = InstanceTree::new();
+        add_part(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(60.0, 1.0, 60.0), true);
+        let mut stacks = Vec::new();
+        for i in 0..16 {
+            let (x, z) = ((i % 4) as f32 * 4.0 - 6.0, (i / 4) as f32 * 4.0 - 6.0);
+            let stack: Vec<_> = (0..3)
+                .map(|h| {
+                    add_part(
+                        &mut tree,
+                        "Crate",
+                        Vec3::new(x, 1.0 + h as f32 * 2.0, z),
+                        Vec3::new(2.0, 2.0, 2.0),
+                        false,
+                    )
+                })
+                .collect();
+            stacks.push(stack);
+        }
+        let mut physics = Physics::default();
+        for _ in 0..240 {
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        physics.take_timing();
+        for _ in 0..60 {
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        let t = physics.take_timing();
+        assert!(t.movers < u64::from(t.steps), "{} moving in {} steps", t.movers, t.steps);
+        let top = stacks[5][2];
+        let before = tree.get_vec3(top, Property::Position).unwrap();
+        tree.destroy(stacks[5][0]).unwrap();
+        for _ in 0..60 {
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        let after = tree.get_vec3(top, Property::Position).unwrap();
+        assert!(before.y - after.y > 1.5, "fell from {before:?} to {after:?}");
     }
 
     #[test]

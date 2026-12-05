@@ -80,7 +80,7 @@ fn names_default_group() -> String {
     DEFAULT_COLLISION_GROUP.to_owned()
 }
 
-pub use math::{CFrame, Color3, Rotation, UDim, UDim2, Vec2, Vec3};
+pub use math::{CFrame, Color3, Rotation, UDim, UDim2, Vec2, Vec3, floor_i32};
 pub use property::{Property, PropertyValue};
 pub use serde_json;
 pub use tree::{Change, InstanceId, InstanceTree, MOST_INSTANCES, TreeError};

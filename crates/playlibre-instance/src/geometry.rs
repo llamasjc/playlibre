@@ -450,7 +450,7 @@ const INDEX_CELL: f32 = 16.0;
 const INDEX_MAX_CELLS: i64 = 512;
 
 fn index_cell(v: Vec3) -> (i32, i32, i32) {
-    let c = |x: f32| (x / INDEX_CELL).floor().clamp(-1.0e9, 1.0e9) as i32;
+    let c = |x: f32| crate::math::floor_i32((x / INDEX_CELL).clamp(-1.0e9, 1.0e9));
     (c(v.x), c(v.y), c(v.z))
 }
 
