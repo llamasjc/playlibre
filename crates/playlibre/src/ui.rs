@@ -5799,6 +5799,9 @@ pub struct Stats {
     report: SpeedReport,
     /// Whether the game had its 3D view off (a loading screen) last frame.
     loading: bool,
+    ui_mark: f64,
+    scripts_mark: std::collections::HashMap<String, (f64, u64)>,
+    logging: bool,
 }
 
 /// What `speed.txt` sums up: the last few seconds of play.
@@ -5810,6 +5813,8 @@ struct SpeedReport {
     slow: u32,
     /// Seconds spent building the UI (the editor and the game's screens).
     ui_seconds: f64,
+    sync_seconds: f64,
+    render_seconds: f64,
     step: playlibre_engine::FrameTimes,
     scripts_before: std::collections::HashMap<String, (f64, u64)>,
 }
@@ -5854,6 +5859,7 @@ impl Stats {
                 let _ = session.take_frame_times();
                 let _ = session.physics_mut().take_timing();
                 let _ = playlibre_engine::view::take_sync_seconds();
+                let _ = crate::profiler::take_render_ms();
                 self.frames = 0;
                 self.seconds = 0.0;
             } else {
@@ -5877,6 +5883,13 @@ impl Stats {
         let per = |s: f64| if t.frames > 0 { s * 1000.0 / f64::from(t.frames) } else { 0.0 };
         let fps = self.frames as f32 / self.seconds;
         let step = per(t.step_seconds());
+        let frames = f64::from(self.frames.max(1));
+        let sync = playlibre_engine::view::take_sync_seconds();
+        r.sync_seconds += sync;
+        let render = crate::profiler::take_render_ms();
+        r.render_seconds += render / 1000.0 * frames;
+        let ui_ms = (r.ui_seconds - self.ui_mark) * 1000.0 / frames;
+        self.ui_mark = r.ui_seconds;
         self.text = format!(
             "{fps:.0} FPS ({:.1} ms a frame)\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\ndrawing and the rest {:.1} ms",
             1000.0 / fps.max(0.01),
@@ -5893,11 +5906,99 @@ impl Stats {
                 per(t.apply)
             ));
         }
+        self.text.push_str(&format!(
+            "\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms, render thread {render:.1} ms",
+            sync * 1000.0 / frames
+        ));
+        let passes = crate::profiler::passes();
+        let gpu: f64 = passes.iter().filter_map(|p| p.gpu).sum();
+        let top: Vec<String> = passes
+            .iter()
+            .take(5)
+            .map(|p| {
+                format!("{} {:.1}", p.name.rsplit('/').next().unwrap_or(&p.name), p.gpu.unwrap_or(p.cpu))
+            })
+            .collect();
+        if !top.is_empty() {
+            let head = if gpu > 0.0 { format!("GPU {gpu:.1} ms") } else { "passes".to_owned() };
+            self.text.push_str(&format!("\n{head}: {}", top.join(", ")));
+        }
+        let now: std::collections::HashMap<String, (f64, u64)> =
+            session.runtime().script_times().into_iter().map(|(name, secs, n)| (name, (secs, n))).collect();
+        let mut spent: Vec<(&String, f64)> = now
+            .iter()
+            .map(|(name, (secs, n))| {
+                let s0 = self
+                    .scripts_mark
+                    .get(name)
+                    .filter(|&&(s0, n0)| n0 <= *n && s0 <= *secs)
+                    .map_or(0.0, |&(s0, _)| s0);
+                (name, secs - s0)
+            })
+            .filter(|(_, secs)| *secs > 0.0)
+            .collect();
+        spent.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let scripts: Vec<String> = spent
+            .iter()
+            .take(3)
+            .map(|(name, secs)| format!("{name} {:.1}", secs * 1000.0 / frames))
+            .collect();
+        if !scripts.is_empty() {
+            self.text.push_str(&format!("\nscripts: {}", scripts.join(", ")));
+        }
+        self.scripts_mark = now;
+        if self.shown {
+            self.log_line(fps, step, &t, per, ui_ms, sync * 1000.0 / frames, render, gpu, &top, &scripts);
+        } else {
+            self.logging = false;
+        }
         self.frames = 0;
         self.seconds = 0.0;
-        if r.seconds >= REPORT_EVERY && !self.loading {
+        if self.report.seconds >= REPORT_EVERY && !self.loading {
             self.write_report(session, about(), false);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_line(
+        &mut self,
+        fps: f32,
+        step: f64,
+        t: &playlibre_engine::FrameTimes,
+        per: impl Fn(f64) -> f64,
+        ui_ms: f64,
+        sync_ms: f64,
+        render_ms: f64,
+        gpu_ms: f64,
+        passes: &[String],
+        scripts: &[String],
+    ) {
+        use std::io::Write as _;
+        let path = crate::debugging::logs_dir().join("profile.csv");
+        let _ = std::fs::create_dir_all(crate::debugging::logs_dir());
+        let new = !self.logging || !path.exists();
+        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+        if new {
+            let _ = writeln!(
+                file,
+                "time,fps,frame_ms,step_ms,scripts_ms,events_ms,physics_ms,other_ms,ui_ms,sync_ms,render_thread_ms,gpu_ms,passes,top_scripts"
+            );
+        }
+        self.logging = true;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let _ = writeln!(
+            file,
+            "{secs:.1},{fps:.1},{:.2},{step:.2},{:.2},{:.2},{:.2},{:.2},{ui_ms:.2},{sync_ms:.2},{render_ms:.2},{gpu_ms:.2},\"{}\",\"{}\"",
+            1000.0 / fps.max(0.01),
+            per(t.scripts),
+            per(t.change_events),
+            per(t.physics),
+            per(t.other),
+            passes.join("; "),
+            scripts.join("; ").replace('"', "'"),
+        );
     }
 
     /// Writes `speed.txt` (or, for a loading screen, `loading-speed.txt`)
@@ -5955,10 +6056,17 @@ impl Stats {
         let frames = f64::from(r.frames.max(1));
         let _ = writeln!(
             out,
-            "  of which: copying parts to the 3D view {:.1} ms, building the screen's UI {:.1} ms",
-            playlibre_engine::view::take_sync_seconds() * 1000.0 / frames,
+            "  of which: copying parts to the 3D view {:.1} ms, building the screen's UI {:.1} ms, render thread {:.1} ms",
+            (r.sync_seconds + playlibre_engine::view::take_sync_seconds()) * 1000.0 / frames,
             r.ui_seconds * 1000.0 / frames,
+            r.render_seconds * 1000.0 / frames,
         );
+        for p in crate::profiler::passes().iter().take(8) {
+            let _ = match p.gpu {
+                Some(gpu) => writeln!(out, "    {}: GPU {gpu:.2} ms, processor {:.2} ms", p.name, p.cpu),
+                None => writeln!(out, "    {}: processor {:.2} ms", p.name, p.cpu),
+            };
+        }
         let (shown, merged, clusters) = playlibre_engine::view::cluster_counts();
         let _ = writeln!(
             out,
@@ -6015,7 +6123,13 @@ impl Stats {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, &out);
+        let _ = std::fs::write(&path, &out);
+        if let Ok(mut log) =
+            std::fs::OpenOptions::new().create(true).append(true).open(path.with_file_name("speed-log.txt"))
+        {
+            use std::io::Write as _;
+            let _ = writeln!(log, "{out}\n");
+        }
         out
     }
 }

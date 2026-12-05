@@ -54,6 +54,7 @@ mod party_games;
 mod perf_hint;
 mod plugins;
 mod prefs;
+mod profiler;
 mod render_scale;
 mod report;
 mod rich_text;
@@ -635,6 +636,7 @@ pub fn run() {
         );
     #[cfg(target_os = "android")]
     perf_hint::add(&mut app);
+    profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
     report::run(&mut app);
