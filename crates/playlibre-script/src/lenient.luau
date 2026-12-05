@@ -517,6 +517,8 @@ function abs_size_now(obj)
 	local within
 	if parent and parent:IsA("GuiObject") then
 		within = abs_size(parent)
+	elseif parent and parent:IsA("BillboardGui") then
+		within = parent.AbsoluteSize
 	else
 		local _, area = screen_rect(layer_of(obj))
 		within = area
@@ -1489,12 +1491,27 @@ add(props, "LayerCollector", {
 	Adornee = NIL,
 	MaxDistance = 0,
 })
+local function board_size(board)
+	local _, _, w, h = L.drawn_rect(board)
+	if w then
+		return Vector2.new(w, h)
+	end
+	local size = board.Size
+	return Vector2.new(size.X.Offset, size.Y.Offset)
+end
 add(getters, "LayerCollector", {
 	AbsoluteSize = function(self)
+		if self:IsA("BillboardGui") then
+			return board_size(self)
+		end
 		local _, size = screen_rect(self)
 		return size
 	end,
 	AbsolutePosition = function(self)
+		local x, y = L.drawn_rect(self)
+		if x then
+			return Vector2.new(x, y)
+		end
 		local origin = screen_rect(self)
 		return origin
 	end,
