@@ -36,6 +36,8 @@ pub struct Web {
     pub(crate) chatting: bool,
     pub(crate) me: Option<InstanceId>,
     pub socket: Option<crate::socket::Watch>,
+    pub join: Option<(String, String, String)>,
+    pub(crate) frames: u32,
     pub(crate) shown: bool,
 }
 
@@ -50,6 +52,15 @@ pub fn play_ui(
     render_scale: Res<crate::render_scale::RenderScale>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
+    web.frames += 1;
+    if web.frames > 3
+        && let Some((url, title, name)) = web.join.take()
+    {
+        match join(&mut engine, &url, &title, &name) {
+            Ok(watch) => web.socket = Some(watch),
+            Err(why) => web_sys::console::error_1(&why.into()),
+        }
+    }
     if !crate::theme::install(&ctx) {
         ctx.request_repaint();
         return Ok(());
@@ -71,7 +82,13 @@ pub fn play_ui(
         web.loading.start(now, web.title.clone(), None);
     }
     let Some(session) = engine.session.as_mut() else {
-        ended(&ctx, "The game has ended.");
+        if web.join.is_some() {
+            return Ok(());
+        }
+        ended(
+            &ctx,
+            if web.socket.is_some() { "The game has ended." } else { "Couldn't reach the game server." },
+        );
         capture.pointer = true;
         capture.keyboard = true;
         return Ok(());
@@ -316,6 +333,19 @@ pub fn play_ui(
         }
     }
     Ok(())
+}
+
+fn join(
+    engine: &mut EngineState,
+    url: &str,
+    title: &str,
+    name: &str,
+) -> Result<crate::socket::Watch, String> {
+    let socket = crate::socket::Socket::connect(url)?;
+    let watch = socket.watch();
+    engine.session =
+        Some(playlibre_engine::PlaySession::join_over(engine.tree.clone(), Box::new(socket), title, name)?);
+    Ok(watch)
 }
 
 /// The part a ray from the camera hits first, as clicking picks it.

@@ -107,23 +107,15 @@ async function download(path) {
   const response = await fetch(path);
   if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
   const total = Number(response.headers.get('Content-Length')) || 0;
-  const reader = response.body.getReader();
-  const chunks = [];
   let got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    got += value.length;
-    say(total ? `Loading the game… ${Math.floor((got / total) * 100)}%` : `Loading the game… ${(got / 1048576).toFixed(0)} MB`);
-  }
-  const bytes = new Uint8Array(got);
-  let at = 0;
-  for (const c of chunks) {
-    bytes.set(c, at);
-    at += c.length;
-  }
-  return bytes;
+  const counted = response.body.pipeThrough(new TransformStream({
+    transform(chunk, out) {
+      got += chunk.length;
+      say(total ? `Loading the game… ${Math.min(99, Math.floor((got / total) * 100))}%` : `Loading the game… ${(got / 1048576).toFixed(0)} MB`);
+      out.enqueue(chunk);
+    },
+  }));
+  return new Response(counted, { headers: { 'Content-Type': 'application/wasm' } });
 }
 
 async function main() {
@@ -158,10 +150,11 @@ async function main() {
       say('Finding a server…');
       const serverId = await findServer(gameId, me);
       say('Loading the game…');
-      const [player, url, chat, wasm] = await Promise.all([
-        import('/player/playlibre_web.js'), socketUrl(serverId, me), mayChat(me), download('/player/playlibre_web_bg.wasm'),
+      const [player, chat, wasm] = await Promise.all([
+        import('/player/playlibre_web.js'), mayChat(me), download('/player/playlibre_web_bg.wasm'),
       ]);
       await player.default({ module_or_path: wasm });
+      const url = await socketUrl(serverId, me);
       say('Starting…');
       $('game').focus();
       player.play(HUB, url, name, title, chat);
