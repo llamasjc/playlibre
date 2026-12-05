@@ -891,6 +891,10 @@ impl Platform {
         self.wallet.as_ref().map(|w| (w.balance, w.currency.clone()))
     }
 
+    pub fn is_admin(&self) -> bool {
+        self.account.as_ref().is_some_and(|p| p.admin)
+    }
+
     /// Whether this account may put hats in the catalog: for now only
     /// Hat-Makers (the Hub's owners give it out, and are ones themselves).
     pub fn may_make_items(&self) -> bool {

@@ -108,6 +108,7 @@
  "For joining by address on your network. It isn't shown here, so it stays off streams.": "Para entrar pelo endereço na sua rede. Não aparece aqui, então fica fora das transmissões.",
  "Forget what this game's data stores saved in earlier play tests": "Esquecer o que os armazenamentos de dados deste jogo salvaram em testes anteriores",
  "Frame rate and where each frame's time goes, while playing (Shift+F1)": "Taxa de quadros e para onde vai o tempo de cada quadro, durante o jogo (Shift+F1)",
+ "Frame stats": "Estatísticas de quadros",
  "Free": "Livre",
  "Friends": "Amigos",
  "Friends ({n})": "Amigos ({n})",

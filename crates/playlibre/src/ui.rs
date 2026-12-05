@@ -2000,6 +2000,10 @@ fn pause_settings(
             ui.add_space(10.0);
         }
         crate::voice::toggle(ui);
+        if editor.platform.is_admin() {
+            ui.add_space(8.0);
+            ui.checkbox(&mut editor.stats.shown, t("Frame stats"));
+        }
         if session.is_some_and(|s| s.host_address().is_some() || s.is_joined()) {
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| session_status(ui, editor, session, actions));

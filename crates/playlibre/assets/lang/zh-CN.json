@@ -108,6 +108,7 @@
  "For joining by address on your network. It isn't shown here, so it stays off streams.": "用于在你的网络中按地址加入。这里不会显示它，所以不会出现在直播中。",
  "Forget what this game's data stores saved in earlier play tests": "清除此游戏的数据存储在之前测试中保存的内容",
  "Frame rate and where each frame's time goes, while playing (Shift+F1)": "游玩时显示帧率及每帧时间的去向（Shift+F1）",
+ "Frame stats": "帧数据",
  "Free": "自由",
  "Friends": "好友",
  "Friends ({n})": "好友（{n}）",
