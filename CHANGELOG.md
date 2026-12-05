@@ -3,6 +3,19 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.38 (2026-12-05)
+
+- **Phones:** parallel scripts run on the fast cores, Android gets
+  performance hints, and phone controls, pause menu buttons and highlight
+  lag are fixed.
+- **Physics:** loose parts are simulated by the nearest player's computer.
+- **Avatars:** jump, fall, climb, swim and idle moves play from an Animate
+  script, and tracks blend by priority and weight.
+- **Servers:** the host checks more of what guests send.
+- **Play in browser:** web players connect once the renderer is running.
+- **Graphics:** automatic quality changes more slowly, and billboards get
+  their drawn size.
+
 ## 0.1.37 (2026-12-04)
 
 - **Faster:** places load faster and send less over the network, the
