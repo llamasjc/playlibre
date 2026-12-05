@@ -26,10 +26,10 @@ into it, so nothing else needs to sit next to it.
    `[workspace.dependencies]` (search for the old number). Run `cargo check`
    so `Cargo.lock` follows, add a section to `CHANGELOG.md`, commit, and
    push to `main`.
-2. That's all. **Auto release** (`.github/workflows/auto-release.yml`) sees
-   a version in `Cargo.toml` with no `v…` tag yet, tags the commit and starts
-   the Release run on that tag. It only does that for a version newer than
-   every release so far, and does nothing when the tag is already there.
+2. That's all. The **Release** run of that push sees a version in
+   `Cargo.toml` with no `v…` tag yet, tags the commit and builds and
+   publishes it. It only does that for a version newer than every release so
+   far, and builds nothing when the tag is already there.
 
    Pushing a tag by hand still works the same way, for example to release a
    commit without changing `Cargo.toml`:
@@ -61,10 +61,9 @@ official Hub server usually builds itself from `main` instead (see
 A full release compiles the whole engine (Bevy, physics, Luau) for Linux,
 Windows and macOS (for Apple silicon and Intel, built side by side and joined into one app), with every
 optimisation on. Already-built libraries are cached, but GitHub only lets a
-tag's run use caches saved on `main`, not ones an earlier tag saved. So
-**Release** also runs on every push to `main`, without publishing, to keep
-those caches warm: a release tagged soon after a push to `main` then mostly
-rebuilds only PlayLibre's own code.
+run use caches saved on `main`, not ones a tag saved, so releases from a
+version change on `main` restore and save the cache, while a tag pushed by
+hand only restores it.
 
 To try the builds without publishing anything, open **Actions → Release → Run
 workflow**. The files are attached to that run as downloadable artifacts.
