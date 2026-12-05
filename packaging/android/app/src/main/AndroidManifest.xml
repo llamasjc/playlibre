@@ -28,6 +28,7 @@
         android:appCategory="game"
         android:enableOnBackInvokedCallback="false"
         android:hasCode="true">
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

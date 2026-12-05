@@ -1162,6 +1162,10 @@ pub static VIEW_FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// in bigger pieces a frame.
 pub static LOADING_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The most frames a second the app draws, when it holds back to save
+/// power; 0 when it doesn't.
+pub static FPS_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Set by the app while its menus cover the whole window.
 pub static MENU_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1331,7 +1335,7 @@ fn make_texture(shade: impl Fn(f32, f32) -> f32) -> Image {
         TextureDimension::D2,
         data[..first].to_vec(),
         TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
+        RenderAssetUsages::RENDER_WORLD,
     );
     // The smaller levels follow the full-size one in the same data.
     image.texture_descriptor.mip_level_count = levels;
@@ -1977,7 +1981,9 @@ fn auto_quality(
     mut commands: Commands,
 ) {
     if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
-        quality.set_target(hz as f32 / 1000.0);
+        let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
+        let fps = hz as f32 / 1000.0;
+        quality.set_target(if cap > 0 { fps.min(cap as f32) } else { fps });
     }
     let busy = view_hidden()
         || LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed)

@@ -96,6 +96,8 @@ mod perf_hint;
 #[cfg(feature = "app")]
 mod plugins;
 #[cfg(feature = "app")]
+mod power;
+#[cfg(feature = "app")]
 mod prefs;
 #[cfg(feature = "app")]
 mod private_join;
@@ -736,9 +738,9 @@ fn open(args: Vec<String>) {
         (update_title, toggle_fullscreen, fit_window, remember_window, game_menu::apply_access),
     )
     .add_systems(Last, stop_on_exit);
-    if !MOBILE {
-        app.add_systems(Last, pace_menus);
-    }
+    app.add_systems(Last, pace_menus);
+    #[cfg(target_os = "android")]
+    power::start();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     app.add_plugins(shader_cache::ShaderCachePlugin);
     if MOBILE {
@@ -793,19 +795,16 @@ fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut last: Local<Option<std::time::Instant>>,
 ) {
+    let saving = power::saving();
+    playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     let hz = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).unwrap_or(60_000);
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.
     let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
-    if hz >= 110_000 && !scrolling {
-        // Two of the screen's frames, less a little for the sleep running
-        // over: waiting a full 16 ms would sometimes miss the second one and
-        // show this frame one screen frame late, which judders.
-        let frame = std::time::Duration::from_micros(2_000_000_000 / hz as u64)
-            .saturating_sub(std::time::Duration::from_micros(1_500));
-        if let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed())) {
-            std::thread::sleep(rest);
-        }
+    if let Some(frame) = power::frame_time(saving, hz, scrolling)
+        && let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed()))
+    {
+        std::thread::sleep(rest);
     }
     *last = Some(std::time::Instant::now());
 }
@@ -927,6 +926,8 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
             UpdateMode::reactive(std::time::Duration::from_millis(100)),
             UpdateMode::reactive_low_power(std::time::Duration::from_millis(500)),
         )
+    } else if MOBILE {
+        (UpdateMode::Continuous, UpdateMode::reactive_low_power(std::time::Duration::from_millis(100)))
     } else {
         (UpdateMode::Continuous, bevy::winit::WinitSettings::game().unfocused_mode)
     };
