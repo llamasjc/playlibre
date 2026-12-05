@@ -220,6 +220,34 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    layer.set(
+        "gui_touch_input",
+        lua.create_function(|lua, (x, y, obj, ended): (f32, f32, Value, Option<Table>)| {
+            let list = lua.create_table()?;
+            if let Some(ended) = ended {
+                for item in ended.sequence_values::<Value>() {
+                    if let Some(id) = crate::bindings::as_instance(&item?) {
+                        fire_event(lua, id, "InputEnded", std::iter::once(obj.clone()).collect())?;
+                    }
+                }
+                return Ok(list);
+            }
+            for id in crate::world::gui_stack(lua, x, y) {
+                let sinks = {
+                    let host = crate::bindings::host(lua);
+                    let tree = host.tree.borrow();
+                    tree.class(id).is_ok_and(|c| c.is_button() || c == ClassKind::TextBox)
+                        || matches!(tree.get_extra(id, "Active"), Ok(Some(PropertyValue::Bool(true))))
+                };
+                list.raw_push(Value::UserData(crate::bindings::push_instance(lua, id)?))?;
+                fire_event(lua, id, "InputBegan", std::iter::once(obj.clone()).collect())?;
+                if sinks {
+                    break;
+                }
+            }
+            Ok(list)
+        })?,
+    )?;
     // A part's CustomPhysicalProperties, kept in the part (so the physics
     // uses it, and it saves and replicates).
     layer.set(

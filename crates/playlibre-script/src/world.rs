@@ -809,6 +809,22 @@ pub(crate) fn gui_under(lua: &Lua, x: f32, y: f32) -> Vec<InstanceId> {
         .collect()
 }
 
+pub(crate) fn gui_stack(lua: &Lua, x: f32, y: f32) -> Vec<InstanceId> {
+    let world = host(lua).world.borrow();
+    world
+        .gui_order
+        .iter()
+        .rev()
+        .copied()
+        .filter(|id| {
+            world
+                .gui_rects
+                .get(id)
+                .is_some_and(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3])
+        })
+        .collect()
+}
+
 /// The GUI objects inside `container` drawn over a point, topmost first,
 /// leaving out those cut off there by a frame that clips them.
 pub(crate) fn gui_at(lua: &Lua, container: InstanceId, x: f32, y: f32) -> Vec<InstanceId> {

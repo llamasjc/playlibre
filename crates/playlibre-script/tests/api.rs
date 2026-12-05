@@ -1548,6 +1548,68 @@ fn tapping_a_gui_object_fires_its_touch_tap() {
 }
 
 #[test]
+fn touching_a_gui_button_fires_its_input_began_with_the_touch() {
+    use playlibre_script::TouchPhase::{Began, Ended};
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local uis = game:GetService("UserInputService")
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = workspace
+        local back = Instance.new("Frame")
+        back.Name = "Back"
+        back.Parent = gui
+        local button = Instance.new("TextButton")
+        button.Name = "Bomb"
+        button.Parent = gui
+        local held = {}
+        back.InputBegan:Connect(function() print("back") end)
+        button.InputBegan:Connect(function(input)
+            held[input] = true
+            print("began", input.UserInputType.Name)
+        end)
+        button.InputEnded:Connect(function(input)
+            print("ended", input.UserInputType.Name)
+        end)
+        uis.TouchStarted:Connect(function(input)
+            print("started", held[input] == true)
+        end)
+        uis.TouchEnded:Connect(function(input)
+            print("lifted", held[input] == true)
+            held[input] = nil
+        end)
+        "#,
+    );
+    let find = |name: &str| {
+        let tree = rt.tree().borrow();
+        tree.descendants(tree.workspace())
+            .unwrap()
+            .into_iter()
+            .find(|id| tree.name(*id).ok() == Some(name))
+            .unwrap()
+    };
+    let (back, bomb) = (find("Back"), find("Bomb"));
+    rt.set_gui_rects(vec![(back, [0.0, 0.0, 400.0, 400.0]), (bomb, [0.0, 0.0, 100.0, 50.0])]);
+    rt.touch(1, Began, 10.0, 20.0, true, 0.0);
+    rt.touch(1, Ended, 10.0, 20.0, true, 0.1);
+    rt.touch(2, Began, 300.0, 300.0, false, 1.0);
+    rt.touch(2, Ended, 300.0, 300.0, false, 1.1);
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "began Touch",
+            "started true",
+            "ended Touch",
+            "lifted true",
+            "back",
+            "started false",
+            "lifted false"
+        ]
+    );
+}
+
+#[test]
 fn player_gui_finds_the_objects_at_a_point() {
     let rt = runtime();
     let ids = {

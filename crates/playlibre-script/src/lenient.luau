@@ -9711,6 +9711,7 @@ do
 				gesture.width = (a - b).Magnitude
 				gesture.angle = math.deg(math.atan2(b.Y - a.Y, b.X - a.X))
 			end
+			f.objects = L.gui_touch_input(x, y, obj)
 			L.fire_input("began", obj, processed)
 			uis_event("TouchStarted", obj, processed)
 			return
@@ -9784,6 +9785,7 @@ do
 			uis_event("TouchPan", positions(), travelled, Vector2.zero, Enum.UserInputState.End, processed)
 			gesture.pan = nil
 		end
+		L.gui_touch_input(x, y, obj, f.objects)
 		L.fire_input("ended", obj, processed)
 		uis_event("TouchEnded", obj, processed)
 		fingers[id] = nil
