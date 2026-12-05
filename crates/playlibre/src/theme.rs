@@ -974,6 +974,13 @@ pub fn wide_button(ui: &mut egui::Ui, kind: Kind, glyph: &str, label: &str, heig
     block_button_sized(ui, kind, glyph, label, height, Some(width))
 }
 
+/// How wide a [`wide_button`] has to be to fit its text.
+pub fn wide_button_fit(ui: &egui::Ui, glyph: &str, label: &str, height: f32) -> f32 {
+    let font = display((height * 0.4).max(13.0));
+    let text = if glyph.is_empty() { label.to_owned() } else { format!("{glyph}  {label}") };
+    ui.painter().layout_no_wrap(text, font, Color32::WHITE).size().x + height.max(24.0) * 0.95
+}
+
 fn block_button_sized(
     ui: &mut egui::Ui,
     kind: Kind,

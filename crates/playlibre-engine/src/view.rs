@@ -2941,10 +2941,11 @@ fn forward_keys(
     touch: Res<crate::devices::VirtualInput>,
     mut screen: ResMut<crate::devices::ScreenTouches>,
     time: Res<Time>,
-    mut last: Local<playlibre_instance::UserInputType>,
+    mut last: Local<Option<playlibre_instance::UserInputType>>,
     mut vibrating: Local<bool>,
 ) {
     use playlibre_instance::UserInputType;
+    let phone = cfg!(any(target_os = "android", target_os = "ios"));
     let engine = &mut *engine;
     let Some(session) = engine.session.as_mut() else {
         screen.touches.clear();
@@ -2957,6 +2958,11 @@ fn forward_keys(
         }
         return;
     };
+    let last = last.get_or_insert(if phone || touch.touched {
+        UserInputType::Touch
+    } else {
+        UserInputType::Keyboard
+    });
     for (name, pressed) in std::mem::take(&mut screen.presses) {
         session.press_touch_button(&name, pressed);
     }
@@ -3010,7 +3016,6 @@ fn forward_keys(
     }
     // Phones and tablets have neither a keyboard nor a mouse (unless one is
     // plugged in, which scripts then see once it's used).
-    let phone = cfg!(any(target_os = "android", target_os = "ios"));
     session.set_devices(playlibre_script::Devices {
         touch: touch.touched,
         gamepad: !gamepads.is_empty(),

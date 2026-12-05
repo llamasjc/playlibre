@@ -47,6 +47,16 @@ thread_local! {
 }
 
 thread_local! {
+    static NEXT_DEVICES: std::cell::Cell<Option<playlibre_script::Devices>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the player plays with, for the next session this thread starts,
+/// so scripts see it from their first line. It is used once.
+pub fn set_next_devices(devices: Option<playlibre_script::Devices>) {
+    NEXT_DEVICES.with(|n| n.set(devices));
+}
+
+thread_local! {
     static NEXT_IDENTITY: std::cell::RefCell<Option<playlibre_script::GameIdentity>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -398,6 +408,9 @@ impl PlaySession {
     pub(crate) fn empty(tree: SharedTree, role: NetRole) -> Result<Self, String> {
         let runtime = ScriptRuntime::new(tree.clone()).map_err(|e| format!("could not start Luau: {e}"))?;
         runtime.set_net_role(role);
+        if let Some(devices) = NEXT_DEVICES.with(|n| n.take()) {
+            runtime.set_devices(devices);
+        }
         let mut session = Self {
             frame_times: FrameTimes::default(),
             runtime,

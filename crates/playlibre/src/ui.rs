@@ -1783,19 +1783,6 @@ fn game_menu(
                     }
                 });
                 ui.separator();
-                let chrome =
-                    height + 4.0 + 2.0 * margin as f32 + 40.0 + 60.0 + if touch { 0.0 } else { 16.0 };
-                let room = (view.height() - chrome).clamp(60.0, 340.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("game-menu-page")
-                    .max_height(room)
-                    .min_scrolled_height(room)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| match editor.menu_tab {
-                        MenuTab::Players => menu_players(ui, editor, session),
-                        MenuTab::Settings => pause_settings(ui, editor, session, actions, quality),
-                    });
-                ui.separator();
                 let mut buttons = Vec::new();
                 if can_reset {
                     buttons.push((
@@ -1808,7 +1795,34 @@ fn game_menu(
                 }
                 buttons.push((theme::Kind::Danger, icon::SIGN_OUT, t("Leave"), "L", Some(Confirm::Leave)));
                 buttons.push((theme::Kind::Primary, icon::PLAY, t("Resume"), "Esc", None));
-                let narrow = phone && width < 420.0;
+                let gap = ui.spacing().item_spacing.x;
+                let column = (width - gap * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+                let fits = |glyphs: bool| {
+                    buttons.iter().all(|(_, glyph, label, _, _)| {
+                        theme::wide_button_fit(ui, if glyphs { glyph } else { "" }, label, height) <= column
+                    })
+                };
+                let glyphs = fits(true);
+                let narrow = !glyphs && !fits(false);
+                let stacked = if narrow { (buttons.len() as f32 - 1.0) * (height + 10.0) } else { 0.0 };
+                let chrome = height
+                    + 4.0
+                    + 2.0 * margin as f32
+                    + 40.0
+                    + 60.0
+                    + stacked
+                    + if touch { 0.0 } else { 16.0 };
+                let room = (view.height() - chrome).clamp(60.0, 340.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("game-menu-page")
+                    .max_height(room)
+                    .min_scrolled_height(room)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match editor.menu_tab {
+                        MenuTab::Players => menu_players(ui, editor, session),
+                        MenuTab::Settings => pause_settings(ui, editor, session, actions, quality),
+                    });
+                ui.separator();
                 let mut press = |ui: &mut egui::Ui,
                                  (kind, glyph, label, key, ask): (
                     theme::Kind,
@@ -1817,7 +1831,7 @@ fn game_menu(
                     &str,
                     Option<Confirm>,
                 )| {
-                    let glyph = if narrow { "" } else { glyph };
+                    let glyph = if glyphs { glyph } else { "" };
                     if theme::wide_button(ui, kind, glyph, label, height).clicked() {
                         match ask {
                             Some(ask) => editor.confirm = Some(ask),
@@ -4435,6 +4449,16 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             if !matches!(action, Action::Join { .. }) {
                 playlibre_engine::session::set_next_game_identity(Some(playlibre_script::GameIdentity {
                     private_server_id: server_id(&data_path(editor)),
+                    ..Default::default()
+                }));
+            }
+            if editor.touch.seen {
+                playlibre_engine::session::set_next_devices(Some(playlibre_script::Devices {
+                    touch: true,
+                    keyboard: !crate::MOBILE,
+                    mouse: !crate::MOBILE,
+                    last: playlibre_instance::UserInputType::Touch,
+                    vibration: cfg!(target_os = "android"),
                     ..Default::default()
                 }));
             }

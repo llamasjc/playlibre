@@ -541,6 +541,9 @@ struct HighlightState {
     print: u64,
     fill_entity: Option<Entity>,
     outline_entity: Option<Entity>,
+    /// A highlight of a few parts (a character) is drawn part by part, the
+    /// fill and outline of each moved with its part every frame.
+    pieces: Vec<(PartShape, Entity, Entity)>,
 }
 
 impl HighlightState {
@@ -548,7 +551,15 @@ impl HighlightState {
         for e in [self.fill_entity.take(), self.outline_entity.take()].into_iter().flatten() {
             commands.entity(e).despawn();
         }
+        self.clear_pieces(commands);
         self.print = 0;
+    }
+
+    fn clear_pieces(&mut self, commands: &mut Commands) {
+        for (_, fill, outline) in self.pieces.drain(..) {
+            commands.entity(fill).despawn();
+            commands.entity(outline).despawn();
+        }
     }
 }
 
@@ -732,6 +743,7 @@ fn sync_highlights(
                 print: 0,
                 fill_entity: None,
                 outline_entity: None,
+                pieces: Vec::new(),
             }
         });
         if state.look != look {
@@ -763,6 +775,43 @@ fn sync_highlights(
                 })
             })
             .collect();
+        if outlined {
+            for e in [state.fill_entity.take(), state.outline_entity.take()].into_iter().flatten() {
+                commands.entity(e).despawn();
+            }
+            state.print = 0;
+            if state.pieces.len() != pieces.len()
+                || state.pieces.iter().zip(&pieces).any(|((shape, _, _), p)| *shape != p.shape)
+            {
+                state.clear_pieces(&mut commands);
+                for p in &pieces {
+                    let mut spawn = |material: &Handle<StandardMaterial>| {
+                        commands
+                            .spawn((
+                                Mesh3d(part_meshes.get(p.shape)),
+                                MeshMaterial3d(material.clone()),
+                                Transform::IDENTITY,
+                                bevy::light::NotShadowCaster,
+                            ))
+                            .id()
+                    };
+                    let fill = spawn(&state.fill);
+                    let outline = spawn(&state.outline);
+                    state.pieces.push((p.shape, fill, outline));
+                }
+            }
+            for ((_, fill, outline), p) in state.pieces.iter().zip(&pieces) {
+                let at = |grow: f32| {
+                    Transform::from_translation(p.pos)
+                        .with_rotation(p.rot)
+                        .with_scale(p.size + Vec3::splat(grow))
+                };
+                commands.entity(*fill).insert(at(fill_grow));
+                commands.entity(*outline).insert(at(OUTLINE));
+            }
+            continue;
+        }
+        state.clear_pieces(&mut commands);
         let print = print_of(&pieces, outlined);
         if print == state.print {
             continue;
