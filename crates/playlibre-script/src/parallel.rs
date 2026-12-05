@@ -315,6 +315,14 @@ type Task = Box<dyn FnOnce() + Send + 'static>;
 
 static WORKERS: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Task>>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(target_os = "android")]
+static WORKER_TIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "android")]
+pub fn worker_tids() -> Vec<i32> {
+    WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn worker(i: usize) -> std::sync::mpsc::Sender<Task> {
     let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     while workers.len() <= i {
@@ -322,6 +330,9 @@ fn worker(i: usize) -> std::sync::mpsc::Sender<Task> {
         std::thread::Builder::new()
             .name("parallel scripts".into())
             .spawn(move || {
+                crate::cores::stay_fast();
+                #[cfg(target_os = "android")]
+                WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::cores::tid());
                 while let Ok(task) = rx.recv() {
                     task();
                 }
