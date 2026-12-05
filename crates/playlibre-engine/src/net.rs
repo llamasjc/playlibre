@@ -4538,6 +4538,7 @@ impl PlaySession {
             others.extend(held.iter().copied());
             self.physics.set_assemblies(others, []);
             self.push_local_parts(&joined, &t, None, dt);
+            self.physics.hear_touches([]);
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
         }
@@ -5026,6 +5027,7 @@ impl PlaySession {
                 self.push_local_parts(joined, &t, Some(c.model), dt);
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
+                self.physics.hear_touches([]);
                 self.physics.step(&mut t, dt);
                 c.follow(&mut t);
             }

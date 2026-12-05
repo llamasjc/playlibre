@@ -375,6 +375,64 @@ fn penetration(mover: &Body, obstacle: &Body, margin: f32) -> Option<(GVec3, f32
     best
 }
 
+/// Up to this many movers are compared with every box instead of put in cells.
+const FEW_MOVERS: usize = 8;
+
+type Cells = FastMap<(i32, i32, i32), Vec<usize>>;
+
+/// The cells a box covers at `size`, and how many.
+fn span(lo: Vec3, hi: Vec3, size: f32) -> ((i32, i32, i32), (i32, i32, i32), i64) {
+    let of = |v: f32| (v / size).floor() as i32;
+    let (a, b) = ((of(lo.x), of(lo.y), of(lo.z)), (of(hi.x), of(hi.y), of(hi.z)));
+    (a, b, cells_between(a, b))
+}
+
+/// Movers by cell, for the broad phase: small ones in fine cells, big ones
+/// in coarse cells as well, and the ones too big even for those apart.
+/// (A fast hash: these maps are rebuilt twice a frame.)
+#[derive(Default)]
+struct Grid {
+    movers: Vec<usize>,
+    fine: Cells,
+    coarse: Cells,
+    big: Vec<usize>,
+    giant: Vec<usize>,
+}
+
+impl Grid {
+    fn of(grown: &[(Vec3, Vec3)], movers: impl Iterator<Item = usize>) -> Self {
+        let add = |grid: &mut Cells, a: (i32, i32, i32), b: (i32, i32, i32), i| {
+            for x in a.0..=b.0 {
+                for y in a.1..=b.1 {
+                    for z in a.2..=b.2 {
+                        grid.entry((x, y, z)).or_default().push(i);
+                    }
+                }
+            }
+        };
+        let mut grid = Grid { movers: movers.collect(), ..Grid::default() };
+        if grid.movers.len() <= FEW_MOVERS {
+            return grid;
+        }
+        for &i in &grid.movers {
+            let (lo, hi) = grown[i];
+            let (a, b, cells) = span(lo, hi, COARSE_CELL);
+            if cells > MAX_CELLS {
+                grid.giant.push(i);
+                continue;
+            }
+            add(&mut grid.coarse, a, b, i);
+            let (a, b, cells) = span(lo, hi, CELL);
+            if cells > MAX_CELLS {
+                grid.big.push(i);
+            } else {
+                add(&mut grid.fine, a, b, i);
+            }
+        }
+        grid
+    }
+}
+
 fn touching(a: &Body, b: &Body) -> bool {
     if !overlaps(a, b, TOUCH_MARGIN) {
         return false;
@@ -576,6 +634,10 @@ pub struct Physics {
     /// Where each part the last tick moved was before it and after it, so
     /// frames between ticks can draw it part of the way along.
     blends: HashMap<InstanceId, Blend>,
+    /// The parts whose touches anything hears; `None` for every part.
+    heard: Option<HashSet<InstanceId>>,
+    /// Parts heard from this step on: what they already touch doesn't fire.
+    newly_heard: HashSet<InstanceId>,
 }
 
 /// Where a part the last tick moved was before that tick and after it
@@ -760,6 +822,18 @@ impl Physics {
     /// Every moving part's velocity.
     pub fn velocities(&self) -> &HashMap<InstanceId, Vec3> {
         &self.velocities
+    }
+
+    /// Only touches of these parts are looked for from the next step on
+    /// (both parts of a pair must be out of it to skip the pair). Without
+    /// this every touch is found, which costs most of a step when many
+    /// loose parts rest on each other and nothing listens.
+    pub fn hear_touches(&mut self, parts: impl IntoIterator<Item = InstanceId>) {
+        let parts: HashSet<InstanceId> = parts.into_iter().collect();
+        if let Some(old) = &self.heard {
+            self.newly_heard.extend(parts.difference(old).copied());
+        }
+        self.heard = Some(parts);
     }
 
     /// Sets which parts are carried by welds (they act as anchored during a
@@ -1529,7 +1603,7 @@ impl Physics {
         // Characters first, against the world as it stands.
         lap();
         // (Only walking characters use this: loose parts go to the solver.)
-        let near = self.broadphase(&bodies, dt, gravity, true);
+        let near = self.broadphase(&bodies, dt, gravity, true, None);
         let mut broadphase = lap();
         let ground =
             tree.terrain().and_then(|t| Some((t, tree.voxels(t).ok()?))).filter(|(_, v)| !v.is_empty());
@@ -1601,22 +1675,32 @@ impl Physics {
 
         // Touch detection, where everything is now: only pairs where something can move.
         lap();
-        let bodies = self.recollect_bodies(tree, bodies, dt, gravity);
+        let heard = |id: InstanceId| self.heard.as_ref().is_none_or(|h| h.contains(&id));
+        let bodies = if self.heard.as_ref().is_some_and(|h| h.is_empty()) {
+            let mut bodies = bodies;
+            bodies.retain(|b| !b.anchored);
+            bodies
+        } else {
+            self.recollect_bodies(tree, bodies, dt, gravity)
+        };
         gather += lap();
-        let near = self.broadphase(&bodies, dt, gravity, false);
-        broadphase += lap();
         let mut current = HashSet::new();
-        for (i, a) in bodies.iter().enumerate() {
-            if a.anchored {
-                continue;
-            }
-            for &j in &near[i] {
-                let b = &bodies[j];
-                if (j < i && !b.anchored) || self.ignores(a.id, b.id) {
-                    continue; // a moving pair is checked once, from the lower index
+        if self.heard.as_ref().is_none_or(|h| !h.is_empty()) {
+            let near = self.broadphase(&bodies, dt, gravity, false, self.heard.as_ref());
+            broadphase += lap();
+            for (i, a) in bodies.iter().enumerate() {
+                if a.anchored {
+                    continue;
                 }
-                if touching(a, b) {
-                    current.insert(ordered(a.id, b.id));
+                let a_heard = heard(a.id);
+                for &j in &near[i] {
+                    let b = &bodies[j];
+                    if (j < i && !b.anchored) || !(a_heard || heard(b.id)) || self.ignores(a.id, b.id) {
+                        continue; // a moving pair is checked once, from the lower index
+                    }
+                    if touching(a, b) {
+                        current.insert(ordered(a.id, b.id));
+                    }
                 }
             }
         }
@@ -1630,7 +1714,12 @@ impl Physics {
         t.touches += touch_time;
         t.bodies += bodies.len() as u64;
         t.movers += bodies.iter().filter(|b| !b.anchored).count() as u64;
-        let mut touches: Vec<_> = current.difference(&self.contacts).copied().collect();
+        let mut touches: Vec<_> = current
+            .difference(&self.contacts)
+            .filter(|(a, b)| !self.newly_heard.contains(a) && !self.newly_heard.contains(b))
+            .copied()
+            .collect();
+        self.newly_heard.clear();
         touches.sort();
         result.touches = touches;
         // Pairs nothing looked at this step (a sleeping part on the floor)
@@ -1663,7 +1752,14 @@ impl Physics {
     /// For each mover, the bodies whose boxes could meet it this step
     /// (empty for anchored bodies). With `walkers_only`, only walking
     /// characters get theirs; other movers' lists are left empty.
-    fn broadphase(&self, bodies: &[Body], dt: f32, gravity: f32, walkers_only: bool) -> Vec<Vec<usize>> {
+    fn broadphase(
+        &self,
+        bodies: &[Body],
+        dt: f32,
+        gravity: f32,
+        walkers_only: bool,
+        heard: Option<&HashSet<InstanceId>>,
+    ) -> Vec<Vec<usize>> {
         let n = bodies.len();
         if n <= BROADPHASE_MIN {
             return (0..n)
@@ -1693,48 +1789,16 @@ impl Physics {
         // up the movers in its own cells. Most boxes are anchored and never
         // need a cell of their own, and a map with hundreds of big floor
         // parts doesn't compare every mover with every one of them.
-        let cell_of = |v: f32| (v / CELL).floor() as i32;
-        let coarse_of = |v: f32| (v / COARSE_CELL).floor() as i32;
-        let span = |lo: Vec3, hi: Vec3, of: &dyn Fn(f32) -> i32| {
-            let (a, b) = ((of(lo.x), of(lo.y), of(lo.z)), (of(hi.x), of(hi.y), of(hi.z)));
-            (a, b, cells_between(a, b))
-        };
-        // (A fast hash: these maps are rebuilt twice a frame.)
-        let mut fine: FastMap<(i32, i32, i32), Vec<usize>> = FastMap::default();
-        let mut coarse: FastMap<(i32, i32, i32), Vec<usize>> = FastMap::default();
-        // Movers too big for fine cells, and ones too big even for coarse cells.
-        let (mut big_movers, mut giant_movers) = (Vec::new(), Vec::new());
-        let add =
-            |grid: &mut FastMap<(i32, i32, i32), Vec<usize>>, a: (i32, i32, i32), b: (i32, i32, i32), i| {
-                for x in a.0..=b.0 {
-                    for y in a.1..=b.1 {
-                        for z in a.2..=b.2 {
-                            grid.entry((x, y, z)).or_default().push(i);
-                        }
-                    }
-                }
-            };
         let movers: Vec<usize> = (0..n)
             .filter(|i| !bodies[*i].anchored && !(walkers_only && (bodies[*i].sim || bodies[*i].held)))
             .collect();
         if movers.is_empty() {
             return vec![Vec::new(); n];
         }
-        for &i in &movers {
-            let (lo, hi) = grown[i];
-            let (a, b, cells) = span(lo, hi, &coarse_of);
-            if cells > MAX_CELLS {
-                giant_movers.push(i);
-                continue;
-            }
-            add(&mut coarse, a, b, i);
-            let (a, b, cells) = span(lo, hi, &cell_of);
-            if cells > MAX_CELLS {
-                big_movers.push(i);
-            } else {
-                add(&mut fine, a, b, i);
-            }
-        }
+        let is_heard = |i: usize| heard.is_none_or(|h| h.contains(&bodies[i].id));
+        let all = Grid::of(&grown, movers.iter().copied());
+        // A box nothing hears only needs the movers that are heard.
+        let some = heard.map(|_| Grid::of(&grown, movers.iter().copied().filter(|&m| is_heard(m))));
         let meet = |a: &(Vec3, Vec3), b: &(Vec3, Vec3)| {
             a.0.x <= b.1.x
                 && b.0.x <= a.1.x
@@ -1749,30 +1813,43 @@ impl Physics {
         // cells is looked at once (cheaper than sorting the finds).
         let mut seen = vec![usize::MAX; n];
         for j in 0..n {
+            let grid = match &some {
+                Some(some) if !is_heard(j) => some,
+                _ => &all,
+            };
+            if grid.movers.len() <= FEW_MOVERS {
+                // (Cheaper than the cells for a walking character or two.)
+                for &m in &grid.movers {
+                    if m != j && meet(&grown[m], &grown[j]) {
+                        near[m].push(j);
+                    }
+                }
+                continue;
+            }
             let (lo, hi) = grown[j];
             found.clear();
-            found.extend_from_slice(&giant_movers);
-            let (a, b, cells) = span(lo, hi, &cell_of);
-            let (grid, a, b) = if cells <= MAX_CELLS {
-                found.extend_from_slice(&big_movers);
-                (&fine, a, b)
+            found.extend_from_slice(&grid.giant);
+            let (a, b, cells) = span(lo, hi, CELL);
+            let (cells_of, a, b) = if cells <= MAX_CELLS {
+                found.extend_from_slice(&grid.big);
+                (&grid.fine, a, b)
             } else {
-                let (a, b, cells) = span(lo, hi, &coarse_of);
+                let (a, b, cells) = span(lo, hi, COARSE_CELL);
                 if cells > MAX_CELLS {
                     // A giant box (a baseplate): every mover is a candidate.
-                    for &m in movers.iter().filter(|m| **m != j) {
+                    for &m in grid.movers.iter().filter(|m| **m != j) {
                         if meet(&grown[m], &grown[j]) {
                             near[m].push(j);
                         }
                     }
                     continue;
                 }
-                (&coarse, a, b)
+                (&grid.coarse, a, b)
             };
             for x in a.0..=b.0 {
                 for y in a.1..=b.1 {
                     for z in a.2..=b.2 {
-                        if let Some(list) = grid.get(&(x, y, z)) {
+                        if let Some(list) = cells_of.get(&(x, y, z)) {
                             found.extend_from_slice(list);
                         }
                     }

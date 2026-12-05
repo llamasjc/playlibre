@@ -717,6 +717,13 @@ impl ScriptRuntime {
         }
     }
 
+    /// Adds the parts with a `Touched` or `TouchEnded` connection to `out`.
+    pub fn touch_listeners(&self, out: &mut Vec<InstanceId>) {
+        for lua in self.vms().iter() {
+            bindings::touch_listeners(lua, out);
+        }
+    }
+
     pub fn take_watched_moved(&self) -> bool {
         let host = bindings::host(&self.lua);
         let (part, moved) = host.watched.get();

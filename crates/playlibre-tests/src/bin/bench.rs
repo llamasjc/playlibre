@@ -103,6 +103,11 @@ const WORKLOADS: &[Workload] = &[
         run: Run::One(physics_falling_parts),
     },
     Workload {
+        name: "physics_heard_parts",
+        about: "1,000 loose parts falling onto a floor, 50 of them with Touched",
+        run: Run::One(physics_heard_parts),
+    },
+    Workload {
         name: "place_save_load",
         about: "saving and loading a 40,000 part place",
         run: Run::One(place_save_load),
@@ -405,6 +410,28 @@ fn add_loose_parts(tree: &mut InstanceTree, count: usize) {
 fn physics_falling_parts() -> Duration {
     let mut tree = baseplate();
     add_loose_parts(&mut tree, 1000);
+    let mut session = start(tree);
+    session.step(DT, CharacterInput::default());
+    let began = Instant::now();
+    for _ in 0..300 {
+        session.step(DT, CharacterInput::default());
+    }
+    began.elapsed()
+}
+
+fn physics_heard_parts() -> Duration {
+    let mut tree = baseplate();
+    add_loose_parts(&mut tree, 1000);
+    let script = tree.create(ClassKind::Script, "Coins").unwrap();
+    let source = r#"
+        local hits = 0
+        for i = 0, 999, 20 do
+            workspace["Loose" .. i].Touched:Connect(function() hits += 1 end)
+        end
+    "#;
+    tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let ws = tree.workspace();
+    tree.set_parent(script, Some(ws)).unwrap();
     let mut session = start(tree);
     session.step(DT, CharacterInput::default());
     let began = Instant::now();

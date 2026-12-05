@@ -2150,6 +2150,10 @@ impl PlaySession {
                     self.physics.set_angular_velocity(*part, owned.spin);
                 }
             }
+            let mut heard = Vec::new();
+            self.runtime.touch_listeners(&mut heard);
+            heard.extend(self.avatars.iter().filter_map(|a| a.character.map(|c| c.root)));
+            self.physics.hear_touches(heard);
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();

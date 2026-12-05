@@ -161,6 +161,8 @@ pub(crate) struct Connections {
     owners: foldhash::HashMap<InstanceId, usize>,
     /// How many connections each instance's signals have.
     targets: foldhash::HashMap<InstanceId, usize>,
+    /// How many `Touched` and `TouchEnded` connections each part has.
+    touch: foldhash::HashMap<InstanceId, usize>,
     tags: usize,
     tools: usize,
 }
@@ -190,6 +192,13 @@ impl Connections {
             }
         }
         match signal {
+            SignalKind::Touched(id) | SignalKind::TouchEnded(id) => {
+                let n = self.touch.entry(id).or_default();
+                bump(n);
+                if *n == 0 {
+                    self.touch.remove(&id);
+                }
+            }
             SignalKind::TagAdded(_) | SignalKind::TagRemoved(_) => bump(&mut self.tags),
             SignalKind::ToolEquipped(_) | SignalKind::ToolUnequipped(_) => bump(&mut self.tools),
             _ => {}
@@ -4153,6 +4162,11 @@ pub(crate) fn fire_touch_ended(lua: &Lua, part: InstanceId, other: InstanceId) -
 }
 
 /// Fires `part.Touched(other)`.
+/// Adds the parts with a `Touched` or `TouchEnded` connection to `out`.
+pub(crate) fn touch_listeners(lua: &Lua, out: &mut Vec<InstanceId>) {
+    out.extend(host(lua).connections.borrow().touch.keys().copied());
+}
+
 pub(crate) fn fire_touched(lua: &Lua, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
     fire(lua, SignalKind::Touched(part), || {
         Ok(std::iter::once(Value::UserData(push_instance(lua, other)?)).collect())
