@@ -69,8 +69,14 @@ done
 java=$(sed -n 's/.*games-activity:\([0-9.]*\).*/\1/p' "$gradle")
 lock="$(dirname "$0")/../../Cargo.lock"
 crate=$(grep -A1 '^name = "android-activity"' "$lock" | sed -n 's/version = "\(.*\)"/\1/p')
-header=$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/android-activity-"$crate"/android-games-sdk/game-activity/prefab-src/modules/game-activity/include/game-activity/GameActivity.h | head -1)
-native=$(for part in MAJOR MINOR BUGFIX; do sed -n "s/#define GAMEACTIVITY_${part}_VERSION \([0-9]*\)/\1/p" "$header"; done | paste -sd.)
+path="android-activity-$crate/android-games-sdk/game-activity/prefab-src/modules/game-activity/include/game-activity/GameActivity.h"
+header=$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$path" 2>/dev/null | head -1 || true)
+if [[ -n "$header" ]]; then
+  header=$(cat "$header")
+else
+  header=$(curl -fsSL --retry 3 "https://static.crates.io/crates/android-activity/android-activity-$crate.crate" | tar xzO "$path")
+fi
+native=$(for part in MAJOR MINOR BUGFIX; do sed -n "s/#define GAMEACTIVITY_${part}_VERSION \([0-9]*\)/\1/p" <<< "$header"; done | paste -sd.)
 [[ "$java" == "$native" ]] || fail "games-activity $java in build.gradle.kts, but android-activity $crate is built for $native"
 
 system="$ndk/sysroot/usr/lib/$sysroot_arch/$api"
