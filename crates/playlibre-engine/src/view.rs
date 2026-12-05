@@ -1474,6 +1474,8 @@ pub struct GraphicsQuality {
     slow_for: f32,
     fast_for: f32,
     since_drop: f32,
+    since_climb: Option<f32>,
+    retry: f32,
     /// Automatic turned edge smoothing off; it stays off until a manual pick.
     smoothing_dropped: bool,
     look: Option<u8>,
@@ -1513,6 +1515,8 @@ impl GraphicsQuality {
             slow_for: 0.0,
             fast_for: 0.0,
             since_drop: 0.0,
+            since_climb: None,
+            retry: Self::RETRY,
             smoothing_dropped: false,
             look: None,
             applied: None,
@@ -1524,6 +1528,8 @@ impl GraphicsQuality {
     }
 
     const SETTLE: f32 = 3.0;
+    const RETRY: f32 = 30.0;
+    const RETRY_MAX: f32 = 300.0;
 
     /// Stops counting frames for `seconds`.
     pub fn hold(&mut self, seconds: f32) {
@@ -1606,45 +1612,56 @@ impl GraphicsQuality {
             return false;
         }
         let goal = 1.0 / self.target;
-        self.average += (dt.min(goal * 4.0) - self.average) * 0.1;
+        self.average += (dt.min(goal * 4.0) - self.average) * 0.05;
         self.since_drop += dt;
-        self.slow_for = if self.average > goal * 1.1 { self.slow_for + dt } else { 0.0 };
+        if let Some(t) = &mut self.since_climb {
+            *t += dt;
+        }
+        self.slow_for = if self.average > goal * 1.15 { self.slow_for + dt } else { 0.0 };
         self.fast_for = if self.average < goal * 1.04 { self.fast_for + dt } else { 0.0 };
-        if self.since_drop > 30.0 && self.ceiling < self.top() {
+        if self.since_climb.is_some_and(|t| t > 60.0) {
+            self.retry = Self::RETRY;
+            self.since_climb = None;
+        }
+        if self.since_drop > self.retry && self.ceiling < self.top() {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
-        if self.slow_for > 1.5 && self.level == 1 && self.squeeze > 0.6 {
+        if self.slow_for > 3.0 && self.level == 1 && self.squeeze > 0.6 {
             self.squeeze = (self.squeeze - 0.15).max(0.6);
             self.slow_for = 0.0;
             self.fast_for = 0.0;
             return false;
         }
-        if self.fast_for > 6.0 && self.level == 1 && self.squeeze < 1.0 {
+        if self.fast_for > 12.0 && self.level == 1 && self.squeeze < 1.0 {
             self.squeeze = (self.squeeze + 0.15).min(1.0);
             self.fast_for = 0.0;
             return false;
         }
-        if self.slow_for > 1.5 && self.level > 1 {
+        if self.slow_for > 2.0 && self.level > 1 {
             let step = match self.average / goal {
                 r if r > 2.5 => 3,
                 r if r > 1.6 => 2,
                 _ => 1,
             };
+            if self.since_climb.is_some_and(|t| t < 30.0) {
+                self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
+            }
             self.level = self.level.saturating_sub(step).max(1);
             self.ceiling = self.level;
             self.since_drop = 0.0;
+            self.since_climb = None;
             self.hold(Self::SETTLE);
             return true;
         }
-        if self.fast_for > 4.0 && self.level < self.ceiling {
+        if self.fast_for > 8.0 && self.level < self.ceiling {
             self.level += 1;
+            self.since_climb = Some(0.0);
             self.hold(Self::SETTLE);
             return true;
         }
         false
     }
-
     fn index(&self) -> usize {
         usize::from(self.level.clamp(1, Self::MAX) - 1)
     }
@@ -4221,7 +4238,7 @@ mod tests {
     #[test]
     fn auto_quality_holds_sixty() {
         let mut q = GraphicsQuality::new(true, 10);
-        for _ in 0..600 {
+        for _ in 0..1200 {
             q.frame(1.0 / 30.0);
         }
         assert!(q.level <= 3, "{}", q.level);
@@ -4240,6 +4257,20 @@ mod tests {
         }
         assert_eq!(fixed.level, 1);
         assert!(!fixed.shadows() && !fixed.smoothing() && fixed.lights() == 0);
+    }
+
+    #[test]
+    fn auto_quality_backs_off_from_a_level_it_cannot_hold() {
+        let mut q = GraphicsQuality::new(true, 4).phone();
+        let mut changes = 0;
+        for _ in 0..(600 * 60) {
+            let dt = if q.level > 4 { 1.0 / 40.0 } else { 1.0 / 60.0 };
+            if q.frame(dt) {
+                changes += 1;
+            }
+        }
+        assert!(changes <= 10, "{changes}");
+        assert!(q.level <= 5);
     }
 
     #[test]
