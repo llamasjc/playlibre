@@ -1002,25 +1002,20 @@ pub(crate) fn enum_number(item: EnumValue) -> i64 {
 #[allow(clippy::useless_conversion)]
 pub(crate) fn as_enum(kind: EnumKind, value: &Value) -> Option<EnumValue> {
     match value {
-        Value::UserData(ud) => ud.borrow::<LuaEnumItem>().ok().map(|e| e.0).filter(|e| e.kind() == kind),
+        Value::UserData(ud) => match ud.borrow::<LuaEnumItem>() {
+            Ok(e) => Some(e.0).filter(|e| e.kind() == kind),
+            Err(_) => {
+                let item = ud.borrow::<crate::lenient::LooseItem>().ok()?;
+                if item.enum_name != names::enum_name(kind) {
+                    return None;
+                }
+                names::enum_item_from_name(kind, &item.name).or_else(|| kind.items().first().copied())
+            }
+        },
         Value::String(s) => names::enum_item_from_name(kind, &s.to_string_lossy()),
         Value::Integer(n) => kind.items().iter().copied().find(|i| enum_number(*i) == i64::from(*n)),
         Value::Number(n) if n.fract() == 0.0 => {
             kind.items().iter().copied().find(|i| enum_number(*i) as f64 == *n)
-        }
-        // An item of this enumeration that playlibre doesn't draw differently
-        // (such as ScaleType.Slice): the closest it has, its first.
-        Value::Table(t) => {
-            let of_kind = t
-                .raw_get::<Value>("EnumType")
-                .ok()
-                .and_then(|e| e.to_string().ok())
-                .is_some_and(|e| e == names::enum_name(kind));
-            if !of_kind {
-                return None;
-            }
-            let name: String = t.raw_get("Name").ok()?;
-            names::enum_item_from_name(kind, &name).or_else(|| kind.items().first().copied())
         }
         _ => None,
     }

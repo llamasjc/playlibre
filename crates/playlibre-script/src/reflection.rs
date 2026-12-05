@@ -167,6 +167,11 @@ pub(crate) fn extra_to_lua(
         (Some(rbx_reflection::DataType::Value(rbx_types::VariantType::BrickColor)), P::Number(n)) => {
             call(lua, "BrickColor", "new", *n)
         }
+        (Some(rbx_reflection::DataType::Enum(name)), P::String(text))
+            if let Some(n) = db().enums.get(&**name).and_then(|e| e.items.get(&**text)) =>
+        {
+            to_lua(lua, &Variant::Enum(rbx_types::Enum::from_u32(*n)), Some(name))
+        }
         // A value with no kind of its own in the tree, kept as text.
         (_, P::String(text)) if let Some(v) = crate::items::rich_to_lua(lua, text)? => Ok(v),
         _ => crate::bindings::property_to_lua(lua, value),
@@ -190,10 +195,10 @@ pub(crate) fn extra_from_lua(
             Value::Integer(n) => return Some(Some(P::Number(*n as f64))),
             Value::Number(n) => return Some(Some(P::Number(*n))),
             Value::Table(t) => t.raw_get::<String>("Name").ok()?,
-            Value::UserData(u) => {
-                let e = u.borrow::<crate::bindings::LuaEnumItem>().ok()?;
-                crate::names::enum_item_name(e.0).to_owned()
-            }
+            Value::UserData(u) => match u.borrow::<crate::bindings::LuaEnumItem>() {
+                Ok(e) => crate::names::enum_item_name(e.0).to_owned(),
+                Err(_) => u.borrow::<crate::lenient::LooseItem>().ok()?.name.clone(),
+            },
             _ => return None,
         };
         let number = db().enums.get(name)?.items.get(item.as_str())?;

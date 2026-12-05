@@ -108,15 +108,6 @@ L.new_signal = new_signal
 -- Enumerations playlibre doesn't have
 ------------------------------------------------------------------------------
 
-local ItemMeta = {}
-ItemMeta.__index = ItemMeta
-ItemMeta.__tostring = function(item)
-	return "Enum." .. tostring(item.EnumType) .. "." .. item.Name
-end
-function ItemMeta:IsA(name)
-	return tostring(self.EnumType) == name
-end
-
 local function make_enum(name, items)
 	local by_name, list = {}, {}
 	local enum = setmetatable({}, {
@@ -137,7 +128,7 @@ local function make_enum(name, items)
 		if type(item) == "table" then
 			n, value = item[1], item[2]
 		end
-		local it = setmetatable({ Name = n, Value = value, EnumType = enum }, ItemMeta)
+		local it = L.enum_item(n, value, enum, name)
 		by_name[n] = it
 		table.insert(list, it)
 		value += 1
@@ -311,7 +302,7 @@ function L.add_enums(lib, database)
 			})
 			for _, pair in ipairs(items) do
 				if rawget(existing, pair[1]) == nil then
-					rawset(existing, pair[1], setmetatable({ Name = pair[1], Value = pair[2], EnumType = stand_for }, ItemMeta))
+					rawset(existing, pair[1], L.enum_item(pair[1], pair[2], stand_for, name))
 				end
 			end
 			local own = rawget(existing, "GetEnumItems")
@@ -958,7 +949,10 @@ add(methods, "Model", {
 				end)
 			elseif d:IsA("SpecialMesh") or d:IsA("BlockMesh") or d:IsA("CylinderMesh") then
 				pcall(function()
-					d.Scale *= by
+					local kind = d:IsA("SpecialMesh") and d.MeshType.Name
+					if kind == "FileMesh" or kind == "Head" then
+						d.Scale *= by
+					end
 					d.Offset *= by
 				end)
 			elseif d:IsA("Humanoid") then
@@ -2739,16 +2733,23 @@ add(props, "SpecialMesh", {
 -- mesh's Scale: it is told both whenever either changes.
 local function mesh_look(self, s)
 	local v = s.values
-	local kind, scale, offset = v.MeshType, v.Scale, v.Offset
-	local name = typeof(kind) == "EnumItem" and kind.Name or "Head"
+	local kept, kept_scale = L.mesh_kept(self)
+	local kind, scale, offset = v.MeshType, v.Scale or kept_scale, v.Offset or self.Offset
+	local name = typeof(kind) == "EnumItem" and kind.Name or kept or "Head"
 	if typeof(scale) ~= "Vector3" then
 		scale = Vector3.one
 	end
 	if typeof(offset) ~= "Vector3" then
 		offset = Vector3.zero
 	end
-	L.set_mesh_look(self, name, scale, offset, tostring(v.MeshId or ""), tostring(v.TextureId or ""))
+	L.set_mesh_look(self, name, scale, offset, tostring(v.MeshId or self.MeshId or ""), tostring(v.TextureId or self.TextureId or ""))
 end
+add(getters, "SpecialMesh", {
+	Scale = function(self, s)
+		local _, kept = L.mesh_kept(self)
+		return s.values.Scale or kept or Vector3.one
+	end,
+})
 add(setters, "SpecialMesh", {
 	MeshType = function(self, v, s)
 		if type(v) == "string" then

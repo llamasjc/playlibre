@@ -25,6 +25,26 @@ fn newer_enums_and_items() {
 }
 
 #[test]
+fn every_enum_item_is_an_enum_item() {
+    assert_eq!(
+        output(
+            r#"
+            local s = Enum.MeshType.Sphere
+            print(typeof(s), tostring(s), s.Name, s.Value, s.EnumType == Enum.MeshType, s:IsA("MeshType"))
+            print(Enum.MeshType:FromName("Sphere") == s, Enum.MeshType:FromValue(3) == s)
+            local p = Instance.new("Part")
+            local m = Instance.new("SpecialMesh")
+            m.MeshType = s
+            m.Parent = p
+            p.Parent = workspace
+            print(m.MeshType == s)
+            "#
+        ),
+        ["EnumItem Enum.MeshType.Sphere Sphere 3 true true", "true true", "true"]
+    );
+}
+
+#[test]
 fn encoding_service() {
     assert_eq!(
         output(
@@ -101,5 +121,26 @@ fn services_classes_and_types() {
             "true false",
             "true CatalogSearchParams",
         ]
+    );
+}
+
+#[test]
+fn a_copied_mesh_keeps_its_look() {
+    assert_eq!(
+        output(
+            r#"
+            local p = Instance.new("Part")
+            local m = Instance.new("SpecialMesh")
+            m.MeshType = Enum.MeshType.FileMesh
+            m.MeshId = "rbxassetid://1"
+            m.Scale = Vector3.new(2, 2, 2)
+            m.Parent = p
+            local c = p:Clone():FindFirstChildOfClass("SpecialMesh")
+            print(c.MeshType.Name, c.Scale, c.MeshId)
+            c.Scale *= 2
+            print(c.MeshType.Name, c.Scale, c.MeshId)
+            "#
+        ),
+        ["FileMesh 2, 2, 2 rbxassetid://1", "FileMesh 4, 4, 4 rbxassetid://1"]
     );
 }

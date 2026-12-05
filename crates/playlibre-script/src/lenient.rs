@@ -91,6 +91,12 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
     more?.call::<()>((layer.clone(), lua.globals()))?;
+    layer.set(
+        "enum_item",
+        lua.create_function(|lua, (name, value, enum_type, enum_name): (String, i64, Value, String)| {
+            lua.create_userdata(LooseItem { name, value, enum_type, enum_name })
+        })?,
+    )?;
     layer.get::<Function>("add_enums")?.call::<()>((enum_lib.clone(), crate::reflection::enums(lua)?))?;
     layer.set(
         "typed",
@@ -368,6 +374,22 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
                 );
             }
             Ok(())
+        })?,
+    )?;
+    layer.set(
+        "mesh_kept",
+        lua.create_function(|lua, obj: Value| {
+            let Some(id) = crate::bindings::as_instance(&obj) else { return Ok((None, Value::Nil)) };
+            let tree = crate::bindings::host(lua).tree.borrow();
+            let kind = match tree.get_extra(id, names::MESH_TYPE) {
+                Ok(Some(PropertyValue::String(k))) => Some(k),
+                _ => None,
+            };
+            let scale = match tree.get_extra(id, names::MESH_SCALE) {
+                Ok(Some(PropertyValue::Vec3(v))) => crate::bindings::vector_value(v),
+                _ => Value::Nil,
+            };
+            Ok((kind, scale))
         })?,
     )?;
     // A SpecialMesh's type and scale, for the engine to draw its part by.
@@ -723,8 +745,8 @@ pub(crate) fn new_index(
             let has_setter: bool = layer(lua)?.get::<Function>("has_setter")?.call((groups.clone(), key))?;
             if has_setter {
                 // The layer has its own handling: it owns the value.
-                store(lua, instance_key(id), Value::UserData(obj), key, value, groups, false)?;
                 let _ = host.tree.borrow_mut().set_extra(id, key, None);
+                store(lua, instance_key(id), Value::UserData(obj), key, value, groups, false)?;
             } else {
                 let _ = host.tree.borrow_mut().set_extra(id, key, plain);
                 fire_changed(lua, id, key)?;
@@ -1009,6 +1031,30 @@ pub(crate) fn new_signal(lua: &Lua) -> mlua::Result<Value> {
 /// Pages of `rows` (a list), `size` to a page, like the documented `Pages` objects.
 pub(crate) fn list_pages(lua: &Lua, rows: Table, size: usize) -> mlua::Result<Value> {
     layer(lua)?.get::<Function>("list_pages")?.call((rows, size.max(1)))
+}
+
+pub(crate) struct LooseItem {
+    pub(crate) name: String,
+    value: i64,
+    enum_type: Value,
+    pub(crate) enum_name: String,
+}
+
+impl mlua::UserData for LooseItem {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        use names::enum_item::*;
+        fields.add_field_method_get(NAME, |_, this| Ok(this.name.clone()));
+        fields.add_field_method_get(VALUE, |_, this| Ok(this.value));
+        fields.add_field_method_get(ENUM_TYPE, |_, this| Ok(this.enum_type.clone()));
+        fields.add_meta_field(mlua::MetaMethod::Type, TYPE_NAME);
+    }
+
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method(names::enum_item::IS_A, |_, this, name: String| Ok(this.enum_name == name));
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("Enum.{}.{}", this.enum_name, this.name))
+        });
+    }
 }
 
 const TYPED: [&str; 4] = ["InstanceHandle", "SecurityCapabilities", "User", "CatalogSearchParams"];

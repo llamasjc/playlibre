@@ -4118,6 +4118,7 @@ mod tests {
         assert_eq!(size("Big"), playlibre_avatar::HEAD_SIZE);
         assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
         assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
+        assert_eq!(mesh_look(&tree, part("Ball")).unwrap().kind, "Sphere");
     }
 
     #[test]
