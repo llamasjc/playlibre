@@ -159,6 +159,8 @@ const TIDY_EVERY: u32 = 300;
 /// Seconds after a jump sound before another jump makes one.
 const JUMP_QUIET: f32 = 0.35;
 
+const MAX_HELD_PROMPTS: usize = 16;
+
 /// How fast the `n`th jump sound plays: a little higher or lower each time.
 fn jump_pitch(n: u32) -> f64 {
     let h = n.wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_mul(0x85eb_ca6b);
@@ -232,6 +234,8 @@ pub(crate) struct Avatar {
     /// For a player on another computer: how much further it may say its
     /// character went.
     pub(crate) travel: Option<crate::net::Allowance>,
+    pub(crate) warps: Option<crate::net::Allowance>,
+    pub(crate) held_prompts: Vec<InstanceId>,
 }
 
 impl Avatar {
@@ -263,6 +267,8 @@ impl Avatar {
             look: None,
             appearance_wait: None,
             travel: None,
+            warps: None,
+            held_prompts: Vec::new(),
         }
     }
 
@@ -1192,7 +1198,10 @@ impl PlaySession {
                 return false;
             };
             let reach = tree.get_number(detector, Property::MaxActivationDistance).unwrap_or(32.0) as f32;
-            let from = avatar.character.and_then(|c| tree.get_vec3(c.root, Property::Position));
+            let from = avatar
+                .character
+                .filter(|c| !c.is_dead(&tree))
+                .and_then(|c| tree.get_vec3(c.root, Property::Position));
             let to = tree.get_vec3(part, Property::Position);
             let in_reach = match (from, to) {
                 (Some(a), Some(b)) => (a - b).length() <= reach,
@@ -1338,9 +1347,22 @@ impl PlaySession {
 
     /// The server's check that `player` (on another computer) may use `prompt`.
     pub(crate) fn remote_prompt(&mut self, index: usize, prompt: InstanceId, ended: bool) {
-        if ended || self.in_reach(index, prompt) {
-            self.prompt_fired(index, prompt, ended);
+        let held = &mut self.avatars[index].held_prompts;
+        if ended {
+            let Some(at) = held.iter().position(|p| *p == prompt) else { return };
+            held.swap_remove(at);
+        } else if self.in_reach(index, prompt) {
+            let held = &mut self.avatars[index].held_prompts;
+            if !held.contains(&prompt) {
+                if held.len() >= MAX_HELD_PROMPTS {
+                    held.remove(0);
+                }
+                held.push(prompt);
+            }
+        } else {
+            return;
         }
+        self.prompt_fired(index, prompt, ended);
     }
 
     /// The nearest enabled prompt in reach of the character, if any.
