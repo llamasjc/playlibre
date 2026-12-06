@@ -34,12 +34,9 @@ enum Sign {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let flags = Flags::parse(args, &["--key", "--cookie"])?;
-    let place = flags.rest.first().map(PathBuf::from).ok_or("usage: playlibre shapes <place.rbxl>")?;
+    let place = flags.rest.first().map(PathBuf::from).ok_or("usage: playlibre shapes <place>")?;
     if !playlibre_rbx::is_place_file(&place) {
-        return Err(format!(
-            "{} isn't a place or model file (.rbxl, .rbxlx, .rbxm, .rbxmx)",
-            place.display()
-        ));
+        return Err(format!("{} isn't a place or model file", place.display()));
     }
     let dir = playlibre_rbx::assets_dir(&place).ok_or("the place file has no folder")?;
     let missing = missing(&place)?;

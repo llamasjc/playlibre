@@ -3578,7 +3578,7 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
             Dialog::Join { .. } | Dialog::EditTogether { .. } | Dialog::Publish { .. } => return,
         };
         ui.label(if opening {
-            "File path: a PlayLibre game (.lrx), or a place or model from the reference editor (.rbxl, .rbxlx, .rbxm, .rbxmx):"
+            "File path: a PlayLibre game (.lrx), or a place or model file:"
         } else {
             "File path (places use the .lrx extension):"
         });
@@ -5779,7 +5779,7 @@ fn toolbox(ui: &mut egui::Ui, editor: &mut Editor, playing: bool, actions: &mut 
             }
             theme::label_caps(ui, "From place files");
             ui.label(
-                RichText::new(t("Drop a .rbxm model on the window to add it, or a .rbxl place to open it."))
+                RichText::new(t("Drop a model on the window to add it, or a place file to open it."))
                     .color(theme::MUTED),
             );
         });

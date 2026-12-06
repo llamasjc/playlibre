@@ -1,6 +1,6 @@
 [package]
 name = "playlibre-rbx"
-description = "Opens place and model files from other engines (.rbxl, .rbxlx, .rbxm, .rbxmx) as PlayLibre instance trees."
+description = "Opens existing place and model files as PlayLibre instance trees."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

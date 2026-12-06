@@ -39,10 +39,10 @@ usage:
       --place <n>              host that place of the game (game.PlaceId)
       --access-code <code>     a server of its own: a private or reserved one
       --private-owner <id>     the player whose private server it is
-  playlibre shapes <place.rbxl> save the shapes of the place's unions that the
+  playlibre shapes <place>      save the shapes of the place's unions that the
                                file keeps only online into the assets folder
                                beside it (open the place again after)
-      --key <file>             a file holding an Open Cloud API key that can
+      --key <file>             a file holding an API key that can
                                read the game's assets
       --cookie <file>          or a file holding the editor's sign-in cookie
       --list                   only list the asset numbers that are missing

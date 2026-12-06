@@ -986,7 +986,7 @@ impl Menu {
         ui.horizontal(|ui| {
             let typed = ui.add(
                 egui::TextEdit::singleline(&mut self.path)
-                    .hint_text(t("or open a .lrx, .rbxl or .rbxlx file by its path"))
+                    .hint_text(t("or open a game file by its path"))
                     .desired_width(320.0),
             );
             let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

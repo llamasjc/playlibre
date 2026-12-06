@@ -42,7 +42,7 @@ impl std::fmt::Display for ImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ImportError::Read(e) => write!(f, "could not read the file: {e}"),
-            ImportError::NotAPlaceFile => write!(f, "this isn't a .rbxl, .rbxlx, .rbxm or .rbxmx file"),
+            ImportError::NotAPlaceFile => write!(f, "this isn't a place or model file"),
             ImportError::Binary(e) => write!(f, "could not read the binary file: {e}"),
             ImportError::Xml(e) => write!(f, "could not read the XML file: {e}"),
             ImportError::TooDeep => {

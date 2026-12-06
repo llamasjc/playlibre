@@ -57,12 +57,11 @@ The first build compiles Bevy and takes a while. After that it is quick.
 - **File → Open a starter game → Kart race** loads an arcade kart race
   made only of parts and Luau scripts. Press **Play** (or F5), pick a
   track and press **START RACE**.
-- **Layout:** the editor is laid out the way users of the reference editor know it.
-  Along the top is a **File** menu and a ribbon with **Home**, **Model**,
+- **Layout:** along the top is a **File** menu and a ribbon with **Home**, **Model**,
   **Test** and **View** tabs. The **Toolbox** sits on the left, the
   **Explorer** sits top right with **Properties** under it, and the
-  **Output** runs along the bottom. View shows or hides each panel. The
-  shortcuts match Studio's too: Ctrl+1 to Ctrl+4 for Select, Move, Scale
+  **Output** runs along the bottom. View shows or hides each panel.
+  Shortcuts: Ctrl+1 to Ctrl+4 for Select, Move, Scale
   and Rotate, Ctrl+D to duplicate, Ctrl+G and Ctrl+U to group and ungroup,
   F to look at the selection, F5 to play and Shift+F5 to stop.
 - **Toolbox** (left) holds ready-made parts, models (a character, a go-kart,
@@ -363,7 +362,7 @@ The first build compiles Bevy and takes a while. After that it is quick.
   and dialogs are in English, Chinese (Simplified), Spanish, Portuguese
   (Brazil) and French, following the computer's language until you pick
   one with the 🌐 button on the top bar. Class, property and enum names,
-  and Luau, stay as they are in every language (as in the reference editor), so
+  and Luau, stay as they are in every language, so
   scripts and place files work the same. The help shown for each class is
   translated too, with the code in it left as it is. Chinese uses the computer's own Chinese font
   (Microsoft YaHei, PingFang, Noto Sans CJK or WenQuanYi); without one, it
@@ -380,58 +379,14 @@ The first build compiles Bevy and takes a while. After that it is quick.
   folder, `~/.config/playlibre/` on Linux and macOS). If the app crashes or
   closes first, the next start offers to open the copy. Saving deletes it.
 
-## Bringing in games from the reference editor
+## Opening existing place files
 
-PlayLibre opens your own files from the reference editor: places (`.rbxl` and `.rbxlx`)
-and models (`.rbxm` and `.rbxmx`), saved in either the binary or the XML format.
-
-- **Open a place:** use File > Open, type its path on the Create tab, put it
-  in the games folder so it shows up there, drop it on the window, or run
-  `cargo run -- path/to/place.rbxl`.
-- **Add a model to your game:** drop the model file on the editor window.
-
-When you save, the game is written as a new `.lrx` file, so your original file
-is never changed. The Output panel lists what came across and what didn't.
-
-| What comes across | |
-| --- | --- |
-| Parts, spawn locations, seats | Position and rotation, size, colour, material, transparency, anchoring, collisions, shape. Wedge parts are wedges and corner wedges get their own model. |
-| Unions | Their real carved shape, read from the file. A published union keeps its drawn shape online, so it shows its collision shape instead, which is close. |
-| Mesh parts and special meshes | The mesh, when you put the mesh file in an `assets` folder (see below). Special meshes set to a sphere, cylinder or wedge change their part's shape. |
-| Terrain | Every voxel of the place's terrain, including expanded terrain saved from Studio, as PlayLibre terrain. Each 4-stud voxel becomes one 4-stud cell, filled when it is at least half full. |
-| Scripts | Scripts, local scripts and module scripts, with their source. A script set to run on the client becomes a local script. |
-| Containers | Models (with their primary part), actors, folders, every service PlayLibre has, and StarterPlayerScripts and StarterCharacterScripts. SoundService's sounds are kept in ReplicatedStorage. |
-| GUIs | Screen, billboard and surface GUIs, frames, labels, buttons, text boxes, images, scrolling frames, and the UI layout, corner, stroke, padding, gradient and constraint objects. Viewport frames, canvas groups and video frames show as plain frames. |
-| Look | Lighting (clock time, ambient, fog), sky, atmosphere, bloom, colour correction, sun rays, lights, particles, fire, smoke, sparkles, beams, trails, highlights, decals and textures. |
-| Physics | Welds, motors, weld constraints, hinges, springs, ropes, rods, prismatic and ball-socket joints, attachments, and the body movers and constraint movers. |
-| Data | Values, attributes and CollectionService tags. |
-
-### Your meshes, pictures and sounds
-
-A file from the reference editor names its meshes, pictures and sounds by asset
-number, such as `rbxassetid://1234567`, and the files themselves live online.
-PlayLibre never downloads them. Put your own copies in a folder called `assets`
-next to the place file (or in the games folder), named by their number:
-
-```
-my-game.rbxl
-assets/
-  1234567.mesh     a mesh (a .mesh file from Studio, or an .obj)
-  2345678.png      a picture (.png or .jpg)
-  3456789.ogg      a sound (.ogg, .mp3 or .wav)
-```
-
-A file with no ending, just the number, works too. Anything not found shows
-as before: a mesh part as a box, a picture as nothing, a sound silent.
-
-| What's still different | |
-| --- | --- |
-| Shapes | Unions, mesh parts and trusses collide with their real shape (a union's own collision pieces, a model's separate pieces, a truss as a solid box). Union and subtraction made by a script while playing (`UnionAsync`, `SubtractAsync`) can't carve: a union becomes one part over all of them and a subtraction keeps the part. A special mesh's file is stretched to its part's size, ignoring its `Scale`. |
-| Terrain | Expanded terrain in a published place is kept online, so it's left out and the Output panel says so. Cells are either filled or empty, so a voxel's occupancy is rounded to full or empty. |
-| Animations | Animations kept online (`rbxassetid://`) can't be fetched, so their tracks play silently for a second (scripts that play, wait for and stop them still run). PlayLibre's built-in `playlibre://` ones move the character. |
-| Other classes | API classes PlayLibre has no engine side for (animation controllers, handle adornments, localization tables and so on) keep their class name and every property, so scripts read and set them as on the reference platform. Dialogs show a "Talk" prompt and their conversation. |
-| Online things | Purchases, badges, teleports, other players' avatars and `InsertService:LoadAsset` need the reference platform's servers, so they answer as if nothing was bought or found. |
-| Sound | Sounds play from the `assets` folder; effects such as reverb and equalizers are kept but not heard. |
+File > Open, the Create tab, or dropping a file on the window also opens
+existing place and model files, in binary or XML. Saving writes a new
+`.lrx` file, so the original is never changed. The Output panel lists what
+came across and what didn't. Meshes, pictures and sounds that the file only
+names by asset number are not downloaded: put your own copies, named by
+their number, in an `assets` folder next to the file.
 
 ## Layout
 
@@ -441,7 +396,7 @@ as before: a mesh part as a box, a picture as nothing, a sound silent.
 | [`playlibre-hub`](crates/playlibre-hub) | The Hub: a small self-hostable server (axum and SQLite) that lists live games per game, accounts, friends and who's online, and the client and background announcer the app uses. |
 | [`playlibre-net`](crates/playlibre-net) | Player identity (a keypair) and join codes. Carries a hosted game between computers over iroh, peer to peer with a relay fallback. |
 | [`playlibre-script`](crates/playlibre-script) | The sandboxed Luau runtime (via `mlua`) with a thread scheduler. Every name scripts can see lives in [`names.rs`](crates/playlibre-script/src/names.rs). |
-| [`playlibre-rbx`](crates/playlibre-rbx) | Opens place and model files saved by the reference editor (`.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`) as instance trees, using the open-source rbx-dom readers. |
+| [`playlibre-rbx`](crates/playlibre-rbx) | Opens existing place and model files as instance trees. |
 | [`playlibre-engine`](crates/playlibre-engine) | Play sessions: physics, the player character, touch events, respawning, and the Bevy integration (rendering and cameras). |
 | [`playlibre`](crates/playlibre) | The PlayLibre app: the home screen (Play, Online, Create, Host), the editor, plus `playlibre server`. |
 | [`playlibre-avatar`](crates/playlibre-avatar) | Avatars: how they look, and pictures of them. |
