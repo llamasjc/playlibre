@@ -1,12 +1,12 @@
 --!native
--- Connect 4: drop discs into a 7 by 6 grid and get four in a row across,
+-- Four in a row: drop discs into a 7 by 6 grid and get four in a row across,
 -- up or diagonally. The board is a list of 42 cells, row 1 at the bottom:
 -- cell (column, row) is (row - 1) * 7 + column, holding 0 (empty), 1 or 2.
 
 local Rules = {}
 
 Rules.NAME = "ConnectFour"
-Rules.TITLE = "Connect 4"
+Rules.TITLE = "Four in a Row"
 Rules.MIN_SEATS = 2
 Rules.MAX_SEATS = 2
 Rules.LEVELS = { "Easy", "Medium", "Hard" }

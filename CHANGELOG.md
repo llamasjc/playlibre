@@ -610,8 +610,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   on Windows, macOS and Linux.
 - **ARM builds** for Windows on ARM and 64-bit ARM Linux, with their own
   updates.
-- **Libroxel's own game art and sounds:** the chess, checkers and Connect 4
-  pieces, the cards and table cloth are drawn by Libroxel, and every game
+- **New game art and sounds:** the chess, checkers and four-in-a-row
+  pieces, the cards and table cloth are redrawn, and every game
   sound is made in code, replacing the GPL and AGPL ones. Chess has four
   sound sets (wood, glass, retro, digital), and chess and checkers have
   wooden pieces too. Games using the older sound names still work.
@@ -683,6 +683,6 @@ The first release.
   publishing, server lists, rate limits and the official Hub at
   hub.libroxel.com.
 - The libroxel.com website, where Play opens the app.
-- Starter games: an arcade kart race, chess, checkers, Connect 4, Kings in
+- Starter games: an arcade kart race, chess, checkers, four in a row, Kings in
   the Corner, Tag, Hide and seek and Battle royale.
 - Installers for Windows, macOS and Linux.
