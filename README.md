@@ -6,15 +6,29 @@ PlayLibre is an open-source, multiplayer game-creation platform. Worlds are
 built from blocks and parts, behaviour is written in [Luau](https://luau.org),
 and the engine runs on [Bevy](https://bevy.org).
 
-> **Status: early.** There is an editor where you can build a world, write
-> scripts and press Play to test it with a character, or host it and have
-> friends join from their own computers. Nothing is stable yet.
+> **Status: early.** Play games other people made, join friends online,
+> and build your own in the editor. Runs on Windows, macOS, Linux and
+> Android, and in the browser at [playlibre.net](https://playlibre.net).
+> Nothing is stable yet.
 
 ![The PlayLibre editor](docs/editor.png)
 
 ![Playing a game in PlayLibre](docs/playing.png)
 
-## Getting started
+## Download
+
+Get the app from [playlibre.net/download](https://playlibre.net/download)
+or the [latest release](https://github.com/llamasjc/playlibre/releases/latest):
+
+- **Windows:** `playlibre-…-windows-x86_64-setup.exe` (`-aarch64-` for ARM)
+- **Mac:** `playlibre-…-macos-universal.dmg`
+- **Linux:** `playlibre-…-linux-x86_64.AppImage` or `.deb` (`-aarch64-` for ARM)
+- **Android:** `playlibre-…-android.apk`
+
+The app updates itself. Games can also be played in the browser at
+[playlibre.net](https://playlibre.net).
+
+## Building from source
 
 You need a recent stable Rust toolchain (`rustup update stable`).
 
@@ -430,6 +444,10 @@ as before: a mesh part as a box, a picture as nothing, a sound silent.
 | [`playlibre-rbx`](crates/playlibre-rbx) | Opens place and model files saved by the reference editor (`.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`) as instance trees, using the open-source rbx-dom readers. |
 | [`playlibre-engine`](crates/playlibre-engine) | Play sessions: physics, the player character, touch events, respawning, and the Bevy integration (rendering and cameras). |
 | [`playlibre`](crates/playlibre) | The PlayLibre app: the home screen (Play, Online, Create, Host), the editor, plus `playlibre server`. |
+| [`playlibre-avatar`](crates/playlibre-avatar) | Avatars: how they look, and pictures of them. |
+| [`playlibre-bus`](crates/playlibre-bus) | What the servers of one game share while they run: messages and memory stores. |
+| [`playlibre-web`](crates/playlibre-web) | The browser player. |
+| [`playlibre-tests`](crates/playlibre-tests) | Regression games, soak runs and benchmarks. |
 | [`playlibre-proto`](crates/playlibre-proto) | A minimal player that runs a saved game or a single script. |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit together.
@@ -914,6 +932,11 @@ version 3 only ([LICENSE](LICENSE)).
 
 Games and scripts that creators make with PlayLibre belong to them and
 are not covered by the AGPL.
+
+### Trademark
+
+"PlayLibre" and the PlayLibre logo are not covered by the AGPL. Forks are
+welcome, but must use their own name and logo.
 
 ### Fonts and icons
 

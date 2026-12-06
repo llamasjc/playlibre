@@ -51,7 +51,7 @@ from public information only, and it follows the clean-room rules."*
 
    ```sh
    cargo test --workspace
-   cargo run -p playlibre-proto
+   cargo run -p playlibre
    ```
 
 ## Before you open a pull request
@@ -75,9 +75,8 @@ Also:
 
 ## Project structure
 
-- `crates/playlibre-instance`: the engine-agnostic instance tree.
-- `crates/playlibre-script`: the Luau runtime and the script-facing API.
-- `crates/playlibre-proto`: the Phase 0 Bevy prototype.
+See the crate table in the [README](README.md#layout) and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Reporting bugs and security issues
 
