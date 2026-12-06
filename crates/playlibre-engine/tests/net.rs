@@ -1537,3 +1537,57 @@ fn a_script_can_keep_a_part_on_the_server() {
     }
     assert_eq!(ball(&host).1, Some(PropertyValue::String("server".into())));
 }
+
+#[test]
+fn a_part_the_host_moves_once_is_where_the_host_put_it_for_local_scripts() {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0));
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Build",
+        r#"
+        game.Players.PlayerAdded:Connect(function(player)
+            if player.Name ~= "Bea" then return end
+            task.wait(1)
+            local arm = Instance.new("Part")
+            arm.Name = "Arm"
+            arm.Anchored = true
+            arm.Position = Vector3.new(20, 5, 0)
+            arm.Parent = workspace
+            task.wait(1)
+            arm.Position = Vector3.new(22, 3, 0)
+        end)
+        "#,
+    );
+    let scripts = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        scripts,
+        "Watch",
+        r#"
+        local arm = workspace:WaitForChild("Arm")
+        arm:GetPropertyChangedSignal("Position"):Wait()
+        print(("arm at %.2f %.2f"):format(arm.Position.X, arm.Position.Y))
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..600 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        seen.extend(printed(&mut guest).into_iter().filter(|t| t.starts_with("arm at")));
+        if !seen.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(seen, ["arm at 22.00 3.00"]);
+}

@@ -2621,7 +2621,9 @@ impl Joined {
 
     /// Adds the host's move of `id` to `to` (made at host moment `stamp`)
     /// to the ones it is drawn between; `id` is drawn at `from` now. A
-    /// part put further than [`GLIDE_JUMP`] away jumps there.
+    /// part put further than [`GLIDE_JUMP`] away jumps there, and so does
+    /// an anchored part of no character that wasn't moving: scripts here
+    /// read where the host put it, not a point on the way.
     fn glide_to(
         &mut self,
         tree: &mut InstanceTree,
@@ -2635,7 +2637,9 @@ impl Joined {
         let near = |p: Vec3| (to.0 - p).length() < GLIDE_JUMP;
         match self.glide.get_mut(&id) {
             Some(track) if track.newest().is_none_or(|n| near(n.position)) => track.push(snap),
-            _ if near(from.0) => {
+            _ if near(from.0)
+                && (tree.get_bool(id, Property::Anchored) != Some(true) || in_body(tree, id)) =>
+            {
                 let track = Track::starting(self.timeline.shown(), from.0, from.1, snap);
                 self.glide.insert(id, track);
             }
@@ -2883,6 +2887,18 @@ impl Joined {
     fn to_host(&self, json: &mut Json) {
         map_instances(json, &mut |id| self.back.get(&id).map(|b| InstanceId::from_bits(*b)));
     }
+}
+
+/// Whether `id` is in a model with a humanoid.
+fn in_body(tree: &InstanceTree, id: InstanceId) -> bool {
+    let mut up = tree.parent(id).ok().flatten();
+    while let Some(model) = up.filter(|m| tree.class(*m).is_ok_and(|c| c.is_a(ClassKind::Model))) {
+        if tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten().is_some() {
+            return true;
+        }
+        up = tree.parent(model).ok().flatten();
+    }
+    false
 }
 
 /// Sets the name-less fields of an operation (properties, attributes, cells
