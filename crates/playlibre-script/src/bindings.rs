@@ -441,6 +441,9 @@ pub(crate) struct Host {
     destroys_seen: Cell<Option<u64>>,
     /// Where the workspace's parts are, for raycasts and part queries.
     pub(crate) part_index: Shared<playlibre_instance::geometry::PartIndex>,
+    /// On one computer, the terrain as the server's scripts see it, once a
+    /// LocalScript has changed it.
+    pub(crate) server_voxels: RefCell<Option<playlibre_instance::voxels::Voxels>>,
     /// Parallel Luau (see [`crate::lanes`]): what this VM shares with the
     /// others, its own queues, and (in the main VM) the lanes.
     pub(crate) lanes: crate::lanes::HostLanes,
@@ -474,6 +477,18 @@ fn interned(lua: &Lua, name: &str) -> Option<u32> {
 pub(crate) fn is_character(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> bool {
     tree.class(id) == Ok(ClassKind::Model)
         && tree.find_first_child_of_class(id, ClassKind::Humanoid).ok().flatten().is_some()
+}
+
+/// The terrain as the server's scripts see it on one computer, once a
+/// LocalScript has changed it there.
+pub(crate) fn server_voxels(lua: &Lua) -> Option<std::cell::Ref<'_, playlibre_instance::voxels::Voxels>> {
+    if host(lua).server_voxels.borrow().is_none()
+        || crate::net::role(lua) != crate::net::NetRole::Solo
+        || running_side(lua) != Some(Side::Server)
+    {
+        return None;
+    }
+    std::cell::Ref::filter_map(host(lua).server_voxels.borrow(), Option::as_ref).ok()
 }
 
 pub(crate) fn host(lua: &Lua) -> &Host {
@@ -650,7 +665,7 @@ fn resume_returning(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
+pub(crate) enum Side {
     Server,
     Client,
 }
@@ -658,7 +673,7 @@ enum Side {
 /// Which side the running code belongs to, by the script that started it:
 /// a local script's code (and modules it requires) is the client's, a
 /// script's is the server's. None for code no script started.
-fn running_side(lua: &Lua) -> Option<Side> {
+pub(crate) fn running_side(lua: &Lua) -> Option<Side> {
     let owner = host(lua).current_owner.get()?;
     match host(lua).tree.borrow().class(owner).ok()? {
         ClassKind::LocalScript => Some(Side::Client),
@@ -2820,6 +2835,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         steady: Cell::new(false),
         destroys_seen: Cell::new(None),
         part_index: shares.part_index,
+        server_voxels: RefCell::new(None),
         tweens: RefCell::new(Vec::new()),
         memory_limit: Cell::new(crate::device_memory_limit()),
         tween_drops: Rc::new(RefCell::new(Vec::new())),

@@ -1201,9 +1201,11 @@ fn workspace_raycast(
         }
         Some(_) => return Err(runtime_err("Raycast expects RaycastParams")),
     };
+    let server = crate::bindings::server_voxels(lua);
     let hit = {
         let host = host(lua);
         let tree = host.tree.borrow();
+        let terrain = server.as_ref().and(tree.terrain());
         let listed = |part: InstanceId| {
             params.filter.iter().any(|f| *f == part || tree.is_descendant_of(part, *f).unwrap_or(false))
         };
@@ -1218,13 +1220,28 @@ fn workspace_raycast(
                 && params.more.lets_through(&tree, part)
         };
         let hit = match scope {
-            None => geometry::raycast_indexed(
-                &tree,
-                &crate::bindings::part_index(host, &tree),
-                origin,
-                direction,
-                keep,
-            ),
+            None => {
+                let mut hit = geometry::raycast_indexed(
+                    &tree,
+                    &crate::bindings::part_index(host, &tree),
+                    origin,
+                    direction,
+                    |p| Some(p) != terrain && keep(p),
+                );
+                if let (Some(t), Some(v)) = (terrain.filter(|t| keep(*t)), &server) {
+                    let reach = direction.length();
+                    let dir = direction / reach;
+                    if let Some((d, normal, _)) = v.raycast(origin, dir, hit.map_or(reach, |h| h.distance)) {
+                        hit = Some(geometry::RayHit {
+                            part: t,
+                            position: origin + dir * d,
+                            normal,
+                            distance: d,
+                        });
+                    }
+                }
+                hit
+            }
             Some(scope) => {
                 let reach = direction.length();
                 let dir = if reach > 0.0 { direction / reach } else { direction };
@@ -1244,7 +1261,11 @@ fn workspace_raycast(
             }
         };
         hit.map(|hit| {
-            let material = match tree.voxels(hit.part) {
+            let voxels = match &server {
+                Some(v) if Some(hit.part) == terrain => Ok(&**v),
+                _ => tree.voxels(hit.part),
+            };
+            let material = match voxels {
                 // Terrain: the material of the cell the ray went into.
                 Ok(v) if !v.is_empty() => {
                     let (x, y, z) = playlibre_instance::voxels::cell_at(hit.position - hit.normal * 0.5);

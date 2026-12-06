@@ -90,10 +90,23 @@ fn first_cell(lo: playlibre_instance::Vec3) -> [i32; 3] {
 fn edit(
     lua: &mlua::Lua,
     terrain: playlibre_instance::InstanceId,
-    f: impl FnOnce(&mut playlibre_instance::voxels::Voxels) -> usize,
+    f: impl Fn(&mut playlibre_instance::voxels::Voxels) -> usize,
 ) -> mlua::Result<()> {
+    use crate::bindings::{Side, running_side};
+    let solo = crate::net::role(lua) == crate::net::NetRole::Solo;
+    let side = if solo { running_side(lua) } else { None };
     let host = host(lua);
     let mut tree = host.tree.borrow_mut();
+    if solo && tree.terrain() == Some(terrain) {
+        let mut server = host.server_voxels.borrow_mut();
+        match (side, server.as_mut()) {
+            (Some(Side::Client), None) => *server = Some(tree.voxels(terrain).map_err(tree_err)?.clone()),
+            (Some(Side::Client), Some(_)) | (_, None) => {}
+            (_, Some(v)) => {
+                f(v);
+            }
+        }
+    }
     tree.edit_voxels(terrain, f).map_err(tree_err)?;
     Ok(())
 }
@@ -177,9 +190,13 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         }
         let materials = grid(lua, size)?;
         let occupancy = grid(lua, size)?;
+        let server = crate::bindings::server_voxels(lua);
         let host = host(lua);
         let tree = host.tree.borrow();
-        let voxels = tree.voxels(this.0).map_err(tree_err)?;
+        let voxels = match &server {
+            Some(v) if tree.terrain() == Some(this.0) => v,
+            _ => tree.voxels(this.0).map_err(tree_err)?,
+        };
         let start = first_cell(lo);
         for i in 0..size[0] {
             let (mx, ox) = (lua.create_table()?, lua.create_table()?);
@@ -245,8 +262,8 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             }
             edit(lua, this.0, |v| {
                 let n = cells.len();
-                v.set_cells(cells);
-                for ((x, y, z), level) in water {
+                v.set_cells(cells.iter().copied());
+                for &((x, y, z), level) in &water {
                     v.set_water(x, y, z, level);
                 }
                 n
@@ -336,7 +353,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                     v.set_cells(gone);
                 }
                 let n = cells.len();
-                v.set_cells(cells);
+                v.set_cells(cells.iter().copied());
                 n
             })
         },

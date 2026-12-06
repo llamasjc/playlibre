@@ -425,3 +425,39 @@ fn modules_load_once_for_each_side() {
     assert!(rt.run_local_scripts(gui).is_empty());
     assert_eq!(printed(&rt), ["loading", "Script true true", "loading", "LocalScript false true"]);
 }
+
+#[test]
+fn servers_on_one_computer_miss_terrain_local_scripts_made() {
+    let (mut tree, player) = tree_with_player();
+    tree.service(ClassKind::Workspace).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    let server = tree.create(ClassKind::Script, "S").unwrap();
+    let src = r#"
+        local t = workspace.Terrain
+        t:FillBlock(CFrame.new(0, -40, 0), Vector3.new(8, 4, 8), Enum.Material.Rock)
+        task.wait(1)
+        local p = RaycastParams.new()
+        p.FilterType = Enum.RaycastFilterType.Include
+        p.FilterDescendantsInstances = { t }
+        local r = workspace:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, -100, 0), p)
+        print(r.Material, r.Position.Y)
+    "#;
+    tree.set(server, Property::Source, PropertyValue::String(src.into())).unwrap();
+    tree.set_parent(server, Some(sss)).unwrap();
+    let gui = tree.find_first_child_of_class(player, ClassKind::PlayerGui).unwrap().unwrap();
+    let client = tree.create(ClassKind::LocalScript, "C").unwrap();
+    let src = r#"
+        workspace.Terrain:FillBlock(CFrame.new(0, -20, 0), Vector3.new(8, 4, 8), Enum.Material.Mud)
+        local r = workspace:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, -100, 0))
+        print(r.Material, r.Position.Y)
+    "#;
+    tree.set(client, Property::Source, PropertyValue::String(src.into())).unwrap();
+    tree.set_parent(client, Some(gui)).unwrap();
+    let rt = ScriptRuntime::new_with_tree(tree).unwrap();
+    assert!(rt.run_tree_scripts().is_empty());
+    assert!(rt.run_local_scripts(gui).is_empty());
+    for _ in 0..15 {
+        assert!(rt.step(0.1).is_empty());
+    }
+    assert_eq!(printed(&rt), ["Enum.Material.Mud -16", "Enum.Material.Rock -36"]);
+}
