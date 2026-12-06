@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Draws the pictures the table games use: chess and draughts pieces,
-Connect 4 discs and board tiles, and a deck of cards with its back and a
+four-in-a-row discs and board tiles, and a deck of cards with its back and a
 table cloth. Everything is drawn here from simple shapes, so it is
 PlayLibre's own work, under the same AGPL-3.0 license as the rest.
 
@@ -214,7 +214,7 @@ def draughts_wood(colour, king):
     return piece
 
 
-# --- Draughts and Connect 4 ------------------------------------------------
+# --- Draughts and four in a row -----------------------------------------------
 
 
 def disc(face, rim, edge, stack=1, mark=None, mark_colour=None):
@@ -237,7 +237,7 @@ def disc(face, rim, edge, stack=1, mark=None, mark_colour=None):
 
 
 def counter(colour, shine, ring):
-    """A Connect 4 counter, face on: a domed disc with a ring and a dot."""
+    """A four-in-a-row counter, face on: a domed disc with a ring and a dot."""
     img = canvas(128, 128)
     d = ImageDraw.Draw(img)
     d.ellipse((4 * S, 4 * S, 124 * S, 124 * S), fill=ring)
@@ -251,7 +251,7 @@ def counter(colour, shine, ring):
 
 
 def board_tile(top):
-    """A square of the blue Connect 4 board; the top row has a lighter edge."""
+    """A square of the blue four-in-a-row board; the top row has a lighter edge."""
     img = Image.new("RGBA", (128, 128))
     for y in range(128):
         for x in range(128):

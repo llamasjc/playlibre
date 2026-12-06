@@ -352,7 +352,7 @@ The first build compiles Bevy and takes a while. After that it is quick.
     computer's search (alpha-beta with a transposition table, quiescence,
     null moves and late move reductions) shows its depth, score and best
     line as it thinks, beside a bar for who is winning.
-  - **Checkers**, **Connect 4** and **Kings in the Corner** (the card
+  - **Checkers**, **Four in a Row** and **Kings in the Corner** (the card
     game, for 2 to 4 players) are table games made the same way. They
     share one table server and one screen (`crates/playlibre/src/table_games/`):
     a menu with a big **Play** button against an Easy, Medium or Hard
@@ -480,7 +480,7 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   `smile`, `star`, `arrow` and `checker`, and the table games' pictures:
   chess pieces (`chess-wk` and so on, and wooden ones, `chess-wood-wk`),
   draughts pieces (`draughts-white`, `draughts-wood-white-king` and so on),
-  cards (`card-qh`, `card-back`, `baize`) and Connect 4 tiles (`c4-red`).
+  cards (`card-qh`, `card-back`, `baize`) and four-in-a-row tiles (`c4-red`).
   `ImageColor3` tints it, `ImageTransparency` fades it, and `ScaleType` is
   `Stretch`, `Fit` or `Crop`. Joined computers need the same files.
 - **Terrain:** `workspace.Terrain` is ground made of 4-stud cells, each
@@ -508,7 +508,7 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   starting over when it ends if `Looped`. `Play` and `Stop` go back to the
   start, `Pause` and `Resume` don't, and `Ended` fires when it finishes.
   `playlibre://coin`, `jump`, `boom`, `click`, `splash`, `chime` and `hum`
-  are made by PlayLibre, and so are four sets of game sounds, `wood`, `glass`,
+  are built in, and so are four sets of game sounds, `wood`, `glass`,
   `retro` and `digital`, each with `move`, `capture`, `check`, `notify`,
   `victory`, `defeat`, `draw`, `lowtime`, `confirm`, `challenge` and
   `message` (`playlibre://glass/victory`), and `playlibre://table/drop`, `bad`,
@@ -905,7 +905,3 @@ included with the program:
   `crates/playlibre/assets/fonts/` and `web/fonts/`).
 - [Phosphor](https://phosphoricons.com) icons, under the MIT License, through the
   `egui-phosphor` crate.
-- Everything else is PlayLibre's own, under the same AGPL-3.0
-  license: the chess, checkers and Connect 4 pieces, the cards and table
-  cloth are drawn by `packaging/art/game_art.py`, and every game sound is
-  made in code (`crates/playlibre-engine/src/sounds.rs`).

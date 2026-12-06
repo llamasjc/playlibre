@@ -34,7 +34,7 @@ pub const STARTER_GAMES: &[StarterGame] = &[
         build: checkers,
     },
     StarterGame {
-        name: "Connect 4",
+        name: "Four in a Row",
         symbol: crate::theme::icon::CIRCLES_FOUR,
         about: "Get four in a row",
         build: connect_four,
@@ -67,6 +67,7 @@ pub const STARTER_GAMES: &[StarterGame] = &[
 
 /// Finds a starter game by name.
 pub fn starter(name: &str) -> Option<&'static StarterGame> {
+    let name = if name == "Connect 4" { "Four in a Row" } else { name };
     STARTER_GAMES.iter().find(|game| game.name == name)
 }
 
@@ -191,10 +192,10 @@ pub fn checkers() -> InstanceTree {
     )
 }
 
-/// Connect 4 against three computer players or people.
+/// Four in a row against three computer players or people.
 pub fn connect_four() -> InstanceTree {
     table_game(
-        "ConnectFour",
+        "FourInARow",
         include_str!("table_games/connect4/Rules.luau"),
         include_str!("table_games/connect4/Client.luau"),
     )
@@ -619,7 +620,7 @@ mod tests {
     fn table_games_against_the_computer() {
         for (build, screen) in [
             (checkers as fn() -> InstanceTree, "CheckersScreen"),
-            (connect_four, "ConnectFourScreen"),
+            (connect_four, "FourInARowScreen"),
             (kings_in_the_corner, "KingsInTheCornerScreen"),
         ] {
             let mut session = start_on(build(), true).unwrap();
@@ -636,7 +637,7 @@ mod tests {
             // Make the first move the rules allow and wait for the computer's answer.
             let first = match screen {
                 "CheckersScreen" => "{ 19, 28 }",
-                "ConnectFourScreen" => "4",
+                "FourInARowScreen" => "4",
                 _ => r#"{ kind = "end" }"#,
             };
             fire(&session, &format!(r#""move", {{ table = "1", move = {first} }}"#));
@@ -661,7 +662,7 @@ mod tests {
     fn connect_four_won_against_the_computer_shows_the_result() {
         let mut session = start_on(connect_four(), true).unwrap();
         steps(&mut session, 10);
-        let gui = "game.Players.Player1.PlayerGui.ConnectFourScreen";
+        let gui = "game.Players.Player1.PlayerGui.FourInARowScreen";
         fire(&session, r#""playBot", { level = 1, opponents = 1 }"#);
         steps(&mut session, 5);
         let mut won = false;
@@ -702,7 +703,7 @@ mod tests {
             "Bea",
         )
         .unwrap();
-        let gui = "game.Players.LocalPlayer.PlayerGui:FindFirstChild('ConnectFourScreen')";
+        let gui = "game.Players.LocalPlayer.PlayerGui:FindFirstChild('FourInARowScreen')";
         let until = |host: &mut PlaySession, guest: &mut PlaySession, check: &str, want: &str| {
             for _ in 0..900 {
                 host.step(1.0 / 60.0, CharacterInput::default());

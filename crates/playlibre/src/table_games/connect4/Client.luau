@@ -1,4 +1,4 @@
--- The Connect 4 screen, after GNOME Four-in-a-row: a black board with a
+-- The four-in-a-row screen, after GNOME Four-in-a-row: a black board with a
 -- dashed grid, the "Stars and Rings" marbles and a grey row on top where
 -- your marble waits over the column. Click a column to drop it in.
 
@@ -20,7 +20,7 @@ local TOP_ROW = Color3.fromRGB(67, 67, 67)
 local INK = Color3.fromRGB(46, 52, 54)
 
 local ui = Screen.new(script.Parent, folder, {
-	title = "Connect 4",
+	title = "Four in a Row",
 	levels = Rules.LEVELS,
 	level = 2,
 	look = {

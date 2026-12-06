@@ -10,7 +10,7 @@
 //! built into PlayLibre: `coin`, `smile`, `star`, `arrow`, `checker`, and
 //! chess pieces named `chess-` then `w` or `b` then `k`, `q`, `r`, `b`, `n` or `p`,
 //! cards named `card-` then `a`, `2` to `10`, `j`, `q` or `k` then `c`, `d`,
-//! `h` or `s` (and `card-back`, `baize`), Connect 4 tiles `c4-red`, `c4-green`,
+//! `h` or `s` (and `card-back`, `baize`), four-in-a-row tiles `c4-red`, `c4-green`,
 //! `c4-hole` and `c4-top`, and draughts pieces `draughts-white`,
 //! `draughts-black`, `draughts-white-king` and `draughts-black-king`. The
 //! chess and draughts pieces also come carved in wood: `chess-wood-wk`,
