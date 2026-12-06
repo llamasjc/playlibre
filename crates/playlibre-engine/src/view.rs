@@ -1376,6 +1376,8 @@ pub struct CameraRig {
     pub clear_for: f32,
     /// Follow mode: a script has taken the camera over (`CameraType.Scriptable`).
     pub scripted: bool,
+    /// Follow mode: the position and orientation last given to scripts.
+    pub told: Option<(playlibre_instance::Vec3, playlibre_instance::Vec3)>,
     /// Fly mode: studs per second.
     pub fly_speed: f32,
 }
@@ -1393,6 +1395,7 @@ impl Default for CameraRig {
             following: None,
             clear_for: 0.0,
             scripted: false,
+            told: None,
             fly_speed: 30.0,
         }
     }
@@ -3378,6 +3381,7 @@ fn follow_camera(
         rig.scripted = rig.mode == CameraMode::Follow && scripted;
         if rig.mode != CameraMode::Follow {
             rig.following = None;
+            rig.told = None;
             continue;
         }
         let Some(cam) = camera else {
@@ -3387,48 +3391,56 @@ fn follow_camera(
             continue;
         };
         let mut tree = engine.tree.borrow_mut();
-        let shown = (scripted || session.is_some_and(|s| s.camera_moved())).then(|| {
+        let set = (scripted || session.is_some_and(|s| s.camera_moved())).then(|| {
             let pos = tree.get_vec3(cam, Property::Position).unwrap_or_default();
             let orientation = tree.get_vec3(cam, Property::Orientation).unwrap_or_default();
-            (to_bevy(pos), crate::physics::orientation_quat(orientation))
+            (pos, orientation)
         });
-        if let Some((translation, rotation)) = shown {
-            transform.translation = translation;
-            transform.rotation = rotation;
-            let (yaw, pitch, _) = rotation.to_euler(EulerRot::YXZ);
-            if yaw.is_finite() && pitch.is_finite() {
-                rig.yaw = yaw;
-                rig.pitch = pitch.clamp(-1.4, 1.4);
+        let told = if scripted { None } else { rig.told };
+        let changed = set.filter(|(pos, orientation)| {
+            told.is_none_or(|(p, o)| {
+                (to_bevy(*pos) - to_bevy(p)).length() > 1e-3
+                    || (to_bevy(*orientation) - to_bevy(o)).abs().max_element() > 1e-2
+            })
+        });
+        if let Some((pos, orientation)) = changed {
+            transform.translation = to_bevy(pos);
+            transform.rotation = crate::physics::orientation_quat(orientation);
+            if let Some((_, before)) = told {
+                let turn = (orientation.y - before.y + 180.0).rem_euclid(360.0) - 180.0;
+                let tilt = orientation.x - before.x;
+                if turn.is_finite() && tilt.is_finite() {
+                    rig.yaw += turn.to_radians();
+                    rig.pitch = (rig.pitch + tilt.to_radians()).clamp(-1.4, 1.4);
+                }
+            } else {
+                let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
+                if yaw.is_finite() && pitch.is_finite() {
+                    rig.yaw = yaw;
+                    rig.pitch = pitch.clamp(-1.4, 1.4);
+                }
             }
-            if scripted {
-                continue;
-            }
+        }
+        if scripted {
+            rig.told = None;
+            continue;
         }
         let mut follow = *transform;
         if let Some(f) = &followed {
             place_follow(&mut rig, &mut follow, &tree, f, limits, dt);
         }
-        if shown.is_none() {
+        if changed.is_none() {
             *transform = follow;
         }
         // Tell scripts where the camera is.
         let (y, x, z) = follow.rotation.to_euler(EulerRot::YXZ);
         let round = |r: f32| (r.to_degrees() * 1000.0).round() / 1000.0;
         let t = follow.translation;
-        let _ = tree.set(
-            cam,
-            Property::Position,
-            playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(t.x, t.y, t.z)),
-        );
-        let _ = tree.set(
-            cam,
-            Property::Orientation,
-            playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(
-                round(x),
-                round(y),
-                round(z),
-            )),
-        );
+        let pos = playlibre_instance::Vec3::new(t.x, t.y, t.z);
+        let orientation = playlibre_instance::Vec3::new(round(x), round(y), round(z));
+        let _ = tree.set(cam, Property::Position, playlibre_instance::PropertyValue::Vec3(pos));
+        let _ = tree.set(cam, Property::Orientation, playlibre_instance::PropertyValue::Vec3(orientation));
+        rig.told = Some((pos, orientation));
     }
 }
 
@@ -4119,6 +4131,54 @@ mod tests {
         assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
         assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
         assert_eq!(mesh_look(&tree, part("Ball")).unwrap().kind, "Sphere");
+    }
+
+    #[test]
+    fn the_follow_camera_turns_while_a_script_rewrites_it() {
+        let mut tree = InstanceTree::new();
+        let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+        tree.set_parent(floor, Some(tree.workspace())).unwrap();
+        tree.set(floor, Property::Size, playlibre_instance::PropertyValue::Vec3(V::new(100.0, 1.0, 100.0)))
+            .unwrap();
+        tree.set(floor, Property::Position, playlibre_instance::PropertyValue::Vec3(V::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        tree.set(floor, Property::Anchored, playlibre_instance::PropertyValue::Bool(true)).unwrap();
+        let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+        let script = tree.create(ClassKind::LocalScript, "Shake").unwrap();
+        tree.set_parent(script, Some(starter)).unwrap();
+        let source = r#"
+            game:GetService("RunService"):BindToRenderStep("Shake", Enum.RenderPriority.Camera.Value + 6, function()
+                local cam = workspace.CurrentCamera
+                cam.CFrame = cam.CFrame * CFrame.identity
+            end)
+        "#;
+        tree.set(script, Property::Source, playlibre_instance::PropertyValue::String(source.into())).unwrap();
+        let shared: SharedTree = std::rc::Rc::new(std::cell::RefCell::new(tree));
+        let mut session = PlaySession::start(shared.clone(), true).unwrap();
+        session.load_characters_now();
+        fn step(mut engine: NonSendMut<EngineState>) {
+            engine.session.as_mut().unwrap().step(1.0 / 60.0, CharacterInput::default());
+        }
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_non_send(EngineState { session: Some(session), ..EngineState::new(InstanceTree::new()) })
+            .add_systems(Update, (step, follow_camera).chain());
+        app.world_mut().non_send_mut::<EngineState>().tree = shared;
+        let cam = app
+            .world_mut()
+            .spawn((CameraRig::default(), Transform::default(), Projection::default(), Camera::default()))
+            .id();
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(app.world().non_send::<EngineState>().session.as_ref().unwrap().camera_moved());
+        let before = app.world().get::<CameraRig>(cam).unwrap().yaw;
+        for _ in 0..10 {
+            app.world_mut().get_mut::<CameraRig>(cam).unwrap().yaw += 0.05;
+            app.update();
+        }
+        let after = app.world().get::<CameraRig>(cam).unwrap().yaw;
+        assert!((after - before - 0.5).abs() < 0.01, "{before} {after}");
     }
 
     #[test]
