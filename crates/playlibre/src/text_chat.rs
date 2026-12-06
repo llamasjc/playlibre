@@ -8,6 +8,7 @@ use playlibre_engine::chat::MAX_CHAT;
 use playlibre_hub::{Chat, ChatRule, HubClient, MAX_EVIDENCE, strict_filter};
 use playlibre_instance::InstanceId;
 
+use crate::game_menu::name_colour;
 use crate::i18n::t;
 use crate::theme::{self, icon};
 
@@ -35,21 +36,6 @@ pub struct TextChat {
     muted: HashSet<String>,
     rule: Arc<Mutex<Option<(ChatRule, Instant)>>>,
     asked: Option<Instant>,
-}
-
-pub fn name_colour(name: &str) -> egui::Color32 {
-    const COLOURS: [egui::Color32; 8] = [
-        egui::Color32::from_rgb(86, 170, 255),
-        egui::Color32::from_rgb(110, 214, 92),
-        egui::Color32::from_rgb(255, 168, 64),
-        egui::Color32::from_rgb(255, 112, 160),
-        egui::Color32::from_rgb(178, 132, 255),
-        egui::Color32::from_rgb(64, 210, 200),
-        egui::Color32::from_rgb(244, 208, 70),
-        egui::Color32::from_rgb(255, 104, 92),
-    ];
-    let hash = name.bytes().fold(2_166_136_261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16_777_619));
-    COLOURS[hash as usize % COLOURS.len()]
 }
 
 impl TextChat {

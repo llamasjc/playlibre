@@ -7,17 +7,64 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
-use bevy_egui::egui::{self, Color32, Key, RichText};
-use playlibre_engine::view::{CameraRig, EngineState, InputCapture};
+use bevy_egui::egui::{self, Color32, Key, Modifiers, RichText};
+use playlibre_engine::view::{CameraRig, EngineState, GraphicsQuality, InputCapture};
 use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue, Vec3 as V3,
 };
 use playlibre_script::names;
 
 use crate::gui;
+use crate::theme::{self, icon};
 
-/// Lines of chat kept on screen.
-const CHAT_KEPT: usize = 60;
+const CHAT_KEPT: usize = 100;
+const CHAT_FADE: f64 = 20.0;
+const SHOWN_OPEN: usize = 12;
+const SHOWN_CLOSED: usize = 6;
+const BAR: f32 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatLevel {
+    #[default]
+    Guest,
+    Off,
+    Strict,
+    Standard,
+}
+
+impl From<&str> for ChatLevel {
+    fn from(level: &str) -> Self {
+        match level {
+            "standard" => Self::Standard,
+            "strict" => Self::Strict,
+            "" => Self::Guest,
+            _ => Self::Off,
+        }
+    }
+}
+
+impl ChatLevel {
+    fn may_chat(self) -> bool {
+        matches!(self, Self::Strict | Self::Standard)
+    }
+
+    fn shown(self, text: &str) -> String {
+        if self == Self::Strict { crate::strict::strict_filter(text) } else { text.to_owned() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MenuTab {
+    #[default]
+    Players,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    Leave,
+    Reset,
+}
 
 /// The page's own state.
 #[derive(Default)]
@@ -26,14 +73,22 @@ pub struct Web {
     pub started_loading: bool,
     /// The game's name, for the loading screen.
     pub title: Option<String>,
-    /// Whether this player may chat (signed in, and their account allows it).
-    pub chat_allowed: bool,
+    pub chat: ChatLevel,
+    /// The account's avatar, sent once joined.
+    pub look: Option<playlibre_engine::character::Look>,
     pub(crate) typing: Option<InstanceId>,
     pub(crate) focus_typing: bool,
     pub(crate) pressed_button: Option<InstanceId>,
-    pub(crate) chat: VecDeque<(String, String)>,
+    pub(crate) lines: VecDeque<(String, String, f64)>,
     pub(crate) draft: String,
-    pub(crate) chatting: bool,
+    pub(crate) chat_open: bool,
+    pub(crate) focus_chat: bool,
+    pub(crate) paused: bool,
+    pub(crate) tab: MenuTab,
+    pub(crate) confirm: Option<Confirm>,
+    pub(crate) players_shown: bool,
+    pub(crate) touch: crate::touch::TouchPad,
+    pub(crate) finger_buttons: std::collections::HashMap<u64, InstanceId>,
     pub(crate) me: Option<InstanceId>,
     pub socket: Option<crate::socket::Watch>,
     pub join: Option<(String, String, String)>,
@@ -50,6 +105,9 @@ pub fn play_ui(
     cameras: Query<(&Camera, &GlobalTransform), With<CameraRig>>,
     time: Res<Time>,
     render_scale: Res<crate::render_scale::RenderScale>,
+    mut quality: ResMut<GraphicsQuality>,
+    mut touch_input: ResMut<playlibre_engine::devices::VirtualInput>,
+    mut screen_touches: ResMut<playlibre_engine::devices::ScreenTouches>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
@@ -59,6 +117,9 @@ pub fn play_ui(
         match join(&mut engine, &url, &title, &name) {
             Ok(watch) => web.socket = Some(watch),
             Err(why) => web_sys::console::error_1(&why.into()),
+        }
+        if let (Some(session), Some(look)) = (engine.session.as_mut(), web.look.take()) {
+            session.set_local_look(look);
         }
     }
     if !crate::theme::install(&ctx) {
@@ -111,11 +172,22 @@ pub fn play_ui(
     if !heard.is_empty() {
         let tree = tree_rc.borrow();
         for (from, text) in heard {
-            web.chat.push_back((tree.name(from).unwrap_or("?").to_owned(), text));
+            web.lines.push_back((tree.name(from).unwrap_or("?").to_owned(), text, now));
         }
-        while web.chat.len() > CHAT_KEPT {
-            web.chat.pop_front();
+        while web.lines.len() > CHAT_KEPT {
+            web.lines.pop_front();
         }
+    }
+    if !web.loading.covering() && !ctx.egui_wants_keyboard_input() {
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::Escape) && web.confirm.take().is_none() {
+                web.paused = !web.paused;
+                web.tab = MenuTab::Players;
+            }
+            if !web.paused && i.consume_key(Modifiers::NONE, Key::Tab) {
+                web.players_shown = !web.players_shown;
+            }
+        });
     }
     let gui_root = session.player_gui();
     // A script may have moved the keyboard to another text box, or away.
@@ -198,7 +270,10 @@ pub fn play_ui(
                 }
             }
             if session.runtime().core_gui_enabled("Chat") {
-                chat(ui, web, session);
+                chat(ui, web, session, now);
+            }
+            if !web.paused && web.players_shown && session.runtime().core_gui_enabled("PlayerList") {
+                player_list(ui, &tree_rc.borrow(), web.me);
             }
             ui.max_rect()
         })
@@ -221,6 +296,72 @@ pub fn play_ui(
     }
     playlibre_engine::view::LOADING_SCREEN
         .store(web.loading.covering(), std::sync::atomic::Ordering::Relaxed);
+    if !web.loading.covering() {
+        if web.paused {
+            pause_menu(&ctx, web, session, central, &mut quality);
+        } else {
+            let chat = web.chat.may_chat() && session.online() && session.runtime().core_gui_enabled("Chat");
+            top_bar(&ctx, web, central, chat);
+        }
+    }
+
+    if !web.paused && !web.loading.covering() {
+        web.touch.hidden = screen_touches.controls_hidden;
+        web.touch.actions = crate::touch::lay_out_actions(central, &screen_touches.buttons);
+        let input_rects: Vec<egui::Rect> = boxes.inputs.iter().map(|(_, _, r)| *r).collect();
+        for (id, phase, pos, processed) in web.touch.show(&ctx, central, &input_rects) {
+            let phase = match phase {
+                egui::TouchPhase::Start => playlibre_script::TouchPhase::Began,
+                egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => playlibre_script::TouchPhase::Ended,
+            };
+            let at = pos - central.min;
+            screen_touches.touches.push(playlibre_engine::devices::ScreenTouch {
+                id,
+                phase,
+                x: at.x,
+                y: at.y,
+                processed,
+            });
+        }
+        screen_touches.presses.extend(web.touch.take_presses());
+        let stick = web.touch.stick(central);
+        touch_input.stick = Vec2::new(stick.x, stick.y);
+        touch_input.jump = web.touch.jump();
+        let look = web.touch.take_look();
+        touch_input.look += Vec2::new(look.x, -look.y);
+        touch_input.zoom += web.touch.take_zoom();
+    } else {
+        web.touch.follow_touches(&ctx);
+        web.touch.reset();
+        touch_input.stick = Vec2::ZERO;
+        touch_input.jump = false;
+    }
+    touch_input.touched = web.touch.seen;
+    for (finger, at, tap) in web.touch.take_gui_taps() {
+        let under = boxes.button_at(at).filter(|_| {
+            central.contains(at) && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
+        });
+        match tap {
+            crate::touch::GuiTap::Down => {
+                if let Some(id) = under {
+                    web.finger_buttons.insert(finger, id);
+                    session.press_button(id, true);
+                }
+            }
+            crate::touch::GuiTap::Up => {
+                if let Some(id) = web.finger_buttons.remove(&finger)
+                    && under == Some(id)
+                {
+                    session.press_button(id, false);
+                    session.click_button(id);
+                }
+            }
+            crate::touch::GuiTap::Cancel => {
+                web.finger_buttons.remove(&finger);
+            }
+        }
+    }
 
     // Who gets the mouse and keyboard this frame.
     let pointer = ctx.input(gui::pointer_pos);
@@ -230,6 +371,10 @@ pub fn play_ui(
     let scrolling = boxes.scroll.filter(|_| over_view);
     capture.pointer = !over_view || scrolling.is_some() || web.loading.covering();
     capture.keyboard = ctx.egui_wants_keyboard_input() || web.loading.covering();
+    if web.paused {
+        capture.pointer = true;
+        capture.keyboard = true;
+    }
     if let Some((frame, max)) = scrolling {
         let delta = ctx.input(|i| i.smooth_scroll_delta);
         if delta != egui::Vec2::ZERO {
@@ -307,7 +452,7 @@ pub fn play_ui(
     }
 
     // A click: a tool slot, a prompt, a text box or a part.
-    let clicked = ctx.input(|i| i.pointer.primary_clicked());
+    let clicked = ctx.input(|i| i.pointer.primary_clicked()) && !web.touch.has_pointer();
     let on_prompt = prompt_hits.iter().copied().find(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
     if clicked
         && over_view
@@ -425,62 +570,338 @@ fn text_field(
     None
 }
 
-/// The chat in the top left: what others said, and (for players who may
-/// chat) a line to type in, opened with `/`.
-fn chat(ui: &mut egui::Ui, web: &mut Web, session: &mut playlibre_engine::PlaySession) {
+/// Below the menu button: what was said, and a line to type in, opened
+/// with `/` or the chat button.
+fn chat(ui: &mut egui::Ui, web: &mut Web, session: &mut playlibre_engine::PlaySession, now: f64) {
     if !session.online() {
         return;
     }
-    let rect = ui.max_rect();
+    let view = ui.max_rect();
+    let may = web.chat.may_chat();
+    if may
+        && !web.chat_open
+        && web.typing.is_none()
+        && !web.paused
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(Key::Slash))
+    {
+        web.chat_open = true;
+        web.focus_chat = true;
+        ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/")));
+    }
+    let open = web.chat_open && may;
+    let width = (view.width() - 20.0).clamp(200.0, 360.0);
+    let level = web.chat;
     egui::Area::new(egui::Id::new("chat"))
-        .fixed_pos(rect.min + egui::vec2(12.0, 12.0))
+        .fixed_pos(view.left_top() + egui::vec2(10.0, 10.0 + BAR + 8.0 + 6.0))
         .order(egui::Order::Middle)
         .show(ui.ctx(), |ui| {
-            ui.set_max_width(380.0);
-            egui::Frame::new().fill(Color32::from_black_alpha(90)).corner_radius(6).inner_margin(8).show(
-                ui,
-                |ui| {
-                    for (name, text) in web.chat.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
-                        ui.label(RichText::new(format!("{name}: {text}")).color(Color32::WHITE).size(14.0));
-                    }
-                    if !web.chat_allowed {
-                        if web.chat.is_empty() {
-                            ui.label(
-                                RichText::new("Sign in on playlibre.net to chat")
-                                    .color(Color32::LIGHT_GRAY)
-                                    .size(12.0),
-                            );
+            ui.set_max_width(width);
+            let recent: Vec<(String, String)> = web
+                .lines
+                .iter()
+                .rev()
+                .filter(|(_, _, at)| open || now - at < CHAT_FADE)
+                .take(if open { SHOWN_OPEN } else { SHOWN_CLOSED })
+                .map(|(who, text, _)| (who.clone(), text.clone()))
+                .collect();
+            let hint = level == ChatLevel::Guest && web.lines.is_empty();
+            if !open && recent.is_empty() && !hint {
+                return;
+            }
+            let fill = theme::see_through(20, 24, 30, if open { 190 } else { 140 });
+            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+                ui.set_width(width - 16.0);
+                for (who, text) in recent.into_iter().rev() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{who}:"))
+                                .strong()
+                                .color(crate::game_menu::name_colour(&who)),
+                        );
+                        ui.label(RichText::new(level.shown(&text)).color(Color32::WHITE));
+                    });
+                }
+                if hint {
+                    ui.label(RichText::new("Sign in to chat").color(Color32::LIGHT_GRAY).size(12.0));
+                }
+                if !open {
+                    return;
+                }
+                let field = egui::TextEdit::singleline(&mut web.draft)
+                    .char_limit(playlibre_engine::chat::MAX_CHAT)
+                    .hint_text("Chat")
+                    .desired_width(f32::INFINITY);
+                let response = ui.add(field);
+                if std::mem::take(&mut web.focus_chat) {
+                    response.request_focus();
+                }
+                if response.lost_focus() {
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        let typed = level.shown(&std::mem::take(&mut web.draft));
+                        if let (Some(said), Some(me)) = (session.say(&typed), web.me) {
+                            let name = session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
+                            web.lines.push_back((name, said, now));
                         }
-                        return;
                     }
-                    if !web.chatting {
-                        let open = ui.input(|i| i.key_pressed(Key::Slash)) && web.typing.is_none();
-                        let pressed = ui.button(RichText::new("Chat (/)").size(12.0)).clicked();
-                        if open || pressed {
-                            web.chatting = true;
+                    web.chat_open = false;
+                }
+            });
+        });
+}
+
+/// The menu and chat buttons in the top left.
+fn top_bar(ctx: &egui::Context, web: &mut Web, view: egui::Rect, chat: bool) {
+    let count = 1.0 + f32::from(u8::from(chat));
+    let bar = egui::Rect::from_min_size(
+        view.min + egui::vec2(10.0, 10.0),
+        egui::vec2(BAR * count + 8.0, BAR + 8.0),
+    );
+    egui::Area::new("game-menu-button".into()).fixed_pos(bar.min).show(ctx, |ui| {
+        theme::hud_back(ui.painter(), bar);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink(4.0)), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                if theme::hud_button(ui, icon::LIST, "Menu", false, BAR).clicked() {
+                    web.paused = true;
+                    web.tab = MenuTab::Players;
+                }
+                if chat && theme::hud_button(ui, icon::CHAT_CIRCLE, "Chat", web.chat_open, BAR).clicked() {
+                    web.chat_open = !web.chat_open;
+                    web.focus_chat = web.chat_open;
+                }
+            });
+        });
+    });
+}
+
+/// The menu Esc opens: who is playing, graphics, and resetting or leaving.
+fn pause_menu(
+    ctx: &egui::Context,
+    web: &mut Web,
+    session: &mut playlibre_engine::PlaySession,
+    view: egui::Rect,
+    quality: &mut GraphicsQuality,
+) {
+    let can_reset = session.can_reset();
+    let mut confirmed = false;
+    if !ctx.egui_wants_keyboard_input() {
+        ctx.input_mut(|i| {
+            if web.confirm.is_some() {
+                confirmed = i.consume_key(Modifiers::NONE, Key::Enter);
+            } else if can_reset && i.consume_key(Modifiers::NONE, Key::R) {
+                web.confirm = Some(Confirm::Reset);
+            } else if i.consume_key(Modifiers::NONE, Key::L) {
+                web.confirm = Some(Confirm::Leave);
+            }
+        });
+    }
+    egui::Area::new("game-menu-shade".into()).fixed_pos(view.min).order(egui::Order::Middle).show(
+        ctx,
+        |ui| {
+            let (rect, response) = ui.allocate_exact_size(view.size(), egui::Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 40, 80, 110));
+            if response.clicked() && web.confirm.take().is_none() {
+                web.paused = false;
+            }
+        },
+    );
+    let height = 40.0;
+    let margin = 20;
+    let width =
+        (view.width() - 24.0 - 2.0 * margin as f32).min(if web.confirm.is_some() { 380.0 } else { 560.0 });
+    egui::Area::new("game-menu".into())
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            theme::panel().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
+                ui.set_width(width);
+                if let Some(ask) = web.confirm {
+                    let (question, yes, kind, glyph) = match ask {
+                        Confirm::Leave => ("Leave the game?", "Leave", theme::Kind::Danger, icon::SIGN_OUT),
+                        Confirm::Reset => (
+                            "Reset your character?",
+                            "Reset character",
+                            theme::Kind::Primary,
+                            icon::ARROW_CLOCKWISE,
+                        ),
+                    };
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(question).font(theme::light(24.0)).color(theme::HEADING));
+                    });
+                    ui.add_space(14.0);
+                    ui.columns(2, |c| {
+                        if theme::wide_button(&mut c[0], theme::Kind::Plain, "", "Cancel", height).clicked() {
+                            web.confirm = None;
                         }
-                        return;
+                        if theme::wide_button(&mut c[1], kind, glyph, yes, height).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    for (tab, glyph, label) in [
+                        (MenuTab::Players, icon::USERS, "Players"),
+                        (MenuTab::Settings, icon::GEAR, "Settings"),
+                    ] {
+                        if theme::tab(ui, glyph, label, web.tab == tab).clicked() {
+                            web.tab = tab;
+                        }
                     }
-                    let line = ui.add(
-                        egui::TextEdit::singleline(&mut web.draft)
-                            .hint_text("Say something")
-                            .desired_width(340.0),
-                    );
-                    line.request_focus();
-                    if line.lost_focus() {
-                        if ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let typed = std::mem::take(&mut web.draft);
-                            if let (Some(said), Some(me)) = (session.say(&typed), web.me) {
-                                let name =
-                                    session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
-                                web.chat.push_back((name, said));
+                });
+                ui.separator();
+                let room = (view.height() - height - 2.0 * margin as f32 - 120.0).clamp(60.0, 340.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("game-menu-page")
+                    .max_height(room)
+                    .min_scrolled_height(room)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match web.tab {
+                        MenuTab::Players => menu_players(ui, &session.runtime().tree().borrow(), web.me),
+                        MenuTab::Settings => {
+                            ui.vertical_centered(|ui| crate::game_menu::graphics_picker(ui, quality));
+                        }
+                    });
+                ui.separator();
+                let mut buttons = Vec::new();
+                if can_reset {
+                    buttons.push((
+                        theme::Kind::Plain,
+                        icon::ARROW_CLOCKWISE,
+                        "Reset character",
+                        "R",
+                        Some(Confirm::Reset),
+                    ));
+                }
+                buttons.push((theme::Kind::Danger, icon::SIGN_OUT, "Leave", "L", Some(Confirm::Leave)));
+                buttons.push((theme::Kind::Primary, icon::PLAY, "Resume", "Esc", None));
+                ui.columns(buttons.len(), |c| {
+                    for (ui, (kind, glyph, label, key, ask)) in c.iter_mut().zip(buttons) {
+                        let glyph =
+                            if theme::wide_button_fit(ui, glyph, label, height) <= ui.available_width() {
+                                glyph
+                            } else {
+                                ""
+                            };
+                        if theme::wide_button(ui, kind, glyph, label, height).clicked() {
+                            match ask {
+                                Some(ask) => web.confirm = Some(ask),
+                                None => web.paused = false,
                             }
                         }
-                        web.chatting = false;
+                        ui.vertical_centered(|ui| ui.label(RichText::new(key).small().color(theme::MUTED)));
                     }
-                },
-            );
+                });
+            });
         });
+    if confirmed {
+        match web.confirm.take() {
+            Some(Confirm::Reset) => session.reset_character(),
+            Some(Confirm::Leave) => leave(),
+            None => {}
+        }
+        web.paused = false;
+    }
+}
+
+fn menu_players(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
+    let me = me.and_then(|p| tree.name(p).ok()).map(str::to_owned);
+    let (rows, _) = crate::game_menu::player_rows(tree);
+    for (name, _, team) in &rows {
+        let mine = me.as_deref() == Some(name.as_str());
+        ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            let colour = team
+                .and_then(|t| crate::game_menu::team_colour(tree, t))
+                .unwrap_or_else(|| crate::game_menu::name_colour(name));
+            ui.painter().circle_filled(dot.center(), 12.0, colour);
+            let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            ui.painter().text(
+                dot.center(),
+                egui::Align2::CENTER_CENTER,
+                initial,
+                theme::display_bold(13.0),
+                Color32::WHITE,
+            );
+            let text = RichText::new(name).color(theme::TEXT);
+            ui.label(if mine { text.strong() } else { text });
+            if mine {
+                ui.label(RichText::new("You").small().color(theme::MUTED));
+            }
+        });
+    }
+}
+
+/// Everyone's `leaderstats` in the top right, shown with Tab.
+fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
+    let (rows, columns) = crate::game_menu::player_rows(tree);
+    if rows.is_empty() {
+        return;
+    }
+    let me = me.and_then(|p| tree.name(p).ok());
+    let rect = ui.max_rect();
+    egui::Area::new(egui::Id::new("leaderboard"))
+        .fixed_pos(egui::pos2(rect.right() - 12.0, rect.top() + 12.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).fill(theme::see_through(248, 252, 255, 230)).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(rect.height() * 0.6).show(ui, |ui| {
+                    egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
+                        if !columns.is_empty() {
+                            ui.label("");
+                            for c in &columns {
+                                ui.label(RichText::new(c).strong().color(theme::HEADING));
+                            }
+                            ui.end_row();
+                        }
+                        let mut last_team = None;
+                        for (name, stats, team) in &rows {
+                            if *team != last_team {
+                                last_team = *team;
+                                let (label, color) = match team {
+                                    Some(t) => (
+                                        tree.name(*t).unwrap_or("?").to_owned(),
+                                        crate::game_menu::team_colour(tree, *t).unwrap_or(Color32::WHITE),
+                                    ),
+                                    None => ("Neutral".to_owned(), theme::MUTED),
+                                };
+                                ui.label(RichText::new(label).strong().color(color));
+                                ui.end_row();
+                            }
+                            let mine = me == Some(name.as_str());
+                            let text = RichText::new(name).color(if mine {
+                                theme::ACCENT_DEEP
+                            } else {
+                                theme::TEXT
+                            });
+                            ui.label(if mine { text.strong() } else { text });
+                            for c in &columns {
+                                let v = stats
+                                    .iter()
+                                    .find(|(n, _)| n == c)
+                                    .map(|(_, v)| v.as_str())
+                                    .unwrap_or("-");
+                                ui.label(RichText::new(v).color(theme::AMBER));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        });
+}
+
+/// Back to the game's page on the site.
+fn leave() {
+    let Some(window) = web_sys::window() else { return };
+    let back = window
+        .document()
+        .and_then(|d| d.get_element_by_id("back"))
+        .and_then(|e| e.get_attribute("href"))
+        .unwrap_or_else(|| "/".to_owned());
+    let _ = window.location().set_href(&back);
 }
 
 /// The game is over or the connection went: say so, with a way back in.

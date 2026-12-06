@@ -20,6 +20,8 @@ mod play;
 mod socket;
 mod wasi;
 
+#[path = "../../playlibre/src/game_menu.rs"]
+mod game_menu;
 #[path = "../../playlibre/src/gui.rs"]
 #[allow(dead_code)]
 mod gui;
@@ -32,9 +34,13 @@ mod loading;
 mod render_scale;
 #[path = "../../playlibre/src/rich_text.rs"]
 mod rich_text;
+#[path = "../../playlibre-hub/src/strict.rs"]
+mod strict;
 #[path = "../../playlibre/src/theme.rs"]
 #[allow(dead_code)]
 mod theme;
+#[path = "../../playlibre/src/touch.rs"]
+mod touch;
 #[path = "../../playlibre/src/viewport_frame.rs"]
 mod viewport_frame;
 
@@ -53,9 +59,18 @@ const MOBILE: bool = false;
 /// Joins the game at `socket_url` (a `wss://` address on the Hub) as
 /// `name`, drawing into the page's `<canvas id="game">`. `hub` is where
 /// pictures and other files come from; `title` names the game on the
-/// loading screen; `chat` says whether this player may chat.
+/// loading screen; `chat` is the account's chat level (`standard`,
+/// `strict`, or empty for none); `look` is the account's avatar as JSON
+/// (empty for a guest).
 #[wasm_bindgen]
-pub fn play(hub: String, socket_url: String, name: String, title: String, chat: bool) -> Result<(), JsValue> {
+pub fn play(
+    hub: String,
+    socket_url: String,
+    name: String,
+    title: String,
+    chat: String,
+    look: String,
+) -> Result<(), JsValue> {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
     // First: making the App runs the module's constructors, which Luau
     // needs before anything else (see `wasi`).
@@ -64,7 +79,11 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
     let engine = EngineState::new(InstanceTree::new());
     let web = play::Web {
         title: Some(title.clone()).filter(|t| !t.is_empty()),
-        chat_allowed: chat,
+        chat: play::ChatLevel::from(chat.as_str()),
+        look: playlibre_instance::serde_json::from_str(&look)
+            .ok()
+            .filter(|json: &playlibre_instance::serde_json::Value| json.is_object())
+            .map(|json| playlibre_engine::character::look_of(&json, &name)),
         join: Some((socket_url, title, name)),
         ..Default::default()
     };
@@ -80,11 +99,7 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
         ..default()
     }))
     .add_plugins(EguiPlugin::default())
-    .insert_resource(if touch_screen() {
-        GraphicsQuality::default().phone()
-    } else {
-        GraphicsQuality::default()
-    })
+    .insert_resource(load_graphics())
     .init_resource::<render_scale::RenderScale>()
     .add_systems(
         PostUpdate,
@@ -100,6 +115,27 @@ pub fn play(hub: String, socket_url: String, name: String, title: String, chat: 
     .add_systems(Last, forward_log)
     .run();
     Ok(())
+}
+
+const GRAPHICS: &str = "playlibre.graphics";
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
+fn load_graphics() -> GraphicsQuality {
+    let saved = storage().and_then(|s| s.get_item(GRAPHICS).ok().flatten());
+    let quality = match saved.and_then(|text| text.trim().parse::<u8>().ok()) {
+        Some(level) => GraphicsQuality::new(false, level),
+        None => GraphicsQuality::default(),
+    };
+    if touch_screen() { quality.phone() } else { quality }
+}
+
+pub(crate) fn save_graphics(auto: bool, level: u8) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(GRAPHICS, &if auto { "auto".to_owned() } else { level.to_string() });
+    }
 }
 
 fn touch_screen() -> bool {

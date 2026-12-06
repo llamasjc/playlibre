@@ -23,7 +23,7 @@ egui-phosphor = { version = "0.14", default-features = false, features = ["bold"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Performance", "Window", "Location", "WebSocket", "BinaryType", "CloseEvent", "MessageEvent", "Document", "Element", "Response", "MediaQueryList", "console"] }
+web-sys = { version = "0.3", features = ["Performance", "Window", "Location", "WebSocket", "BinaryType", "CloseEvent", "MessageEvent", "Document", "Element", "Response", "MediaQueryList", "Storage", "console"] }
 sha2 = "0.10"
 data-encoding = "2"
 

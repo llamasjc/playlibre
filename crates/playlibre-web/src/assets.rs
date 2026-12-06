@@ -1,7 +1,7 @@
 //! Pictures, meshes and sounds from the Hub, fetched by the browser and
 //! kept in memory for this visit.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use sha2::{Digest, Sha256};
 use wasm_bindgen::JsCast;
@@ -9,6 +9,7 @@ use wasm_bindgen_futures::JsFuture;
 
 thread_local! {
     static HUB: RefCell<String> = const { RefCell::new(String::new()) };
+    static FETCHING: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Fetches the Hub's files from `hub` from now on.
@@ -20,6 +21,7 @@ pub fn start(hub: &str) {
 
 fn fetch(hash: String) {
     let url = HUB.with_borrow(|hub| format!("{hub}/assets/{hash}"));
+    FETCHING.set(FETCHING.get() + 1);
     wasm_bindgen_futures::spawn_local(async move {
         let bytes = get(&url).await;
         // Only what the hash says: nobody on the way can swap in another file.
@@ -28,7 +30,10 @@ fn fetch(hash: String) {
         {
             playlibre_engine::pictures::keep_hub_asset(&hash, &bytes);
         }
-        playlibre_engine::pictures::hub_asset_arrived();
+        FETCHING.set(FETCHING.get() - 1);
+        if FETCHING.get() == 0 {
+            playlibre_engine::pictures::hub_asset_arrived();
+        }
     });
 }
 

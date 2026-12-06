@@ -2804,11 +2804,13 @@ fn camera_controls(
     gamepads: Query<&Gamepad>,
     mut touch: ResMut<crate::devices::VirtualInput>,
     mut rigs: Query<(&mut CameraRig, &mut Transform)>,
+    mut turning: Local<bool>,
 ) {
     let scripted = engine.is_playing()
         && !capture.keyboard
         && engine.session.as_ref().is_some_and(|s| s.mouse_behavior().lock != MouseLock::Free);
-    let held = scripted || (mouse.pressed(MouseButton::Right) && !capture.pointer);
+    *turning = mouse.pressed(MouseButton::Right) && (*turning || !capture.pointer);
+    let held = scripted || *turning;
     let pad = crate::devices::read_pads(gamepads.iter());
     // Fingers dragging and the right stick look round too.
     let turn = pad.look * crate::devices::LOOK_SPEED * time.delta_secs() + touch.look * 0.006;
@@ -3517,6 +3519,8 @@ fn hide_self_in_first_person(
     }
 }
 
+const WEB: bool = cfg!(target_arch = "wasm32");
+
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera
 /// with the right button held keeps it where it was.
@@ -3544,7 +3548,10 @@ fn lock_cursor(
         if turning && held_at.is_none() {
             *held_at = window.cursor_position();
         }
-        if !turning && let Some(at) = held_at.take() {
+        if !turning
+            && let Some(at) = held_at.take()
+            && !WEB
+        {
             window.set_cursor_position(Some(at));
         }
         if scripted != MouseLock::Here {
@@ -3552,7 +3559,7 @@ fn lock_cursor(
         } else if locked_at.is_none() {
             *locked_at = window.cursor_position();
         }
-        let lock = window.focused && (first || turning || scripted != MouseLock::Free);
+        let lock = window.focused && (first || (turning && !WEB) || scripted != MouseLock::Free);
         let mode =
             if lock { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
         let visible = !playing || (asked.shown && !first && !turning);
@@ -3562,7 +3569,7 @@ fn lock_cursor(
         if cursor.visible != visible {
             cursor.visible = visible;
         }
-        if lock {
+        if lock && !WEB {
             let middle = Vec2::new(window.width(), window.height()) / 2.0;
             let keep = held_at.or(*locked_at).unwrap_or(middle);
             if window.cursor_position().is_some_and(|at| at.distance(keep) > 1.0) {

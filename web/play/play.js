@@ -1,8 +1,8 @@
 // Playing a game in the browser, without the app: asks the Hub for a server
 // with POST /play, as the app does, then starts the player (the app's engine
 // built for WebAssembly, in /player/) on a WebSocket the Hub passes on to
-// that server. Signed in on this site, the player plays as themselves;
-// otherwise as a guest who can't chat.
+// that server. Signed in on this site, the player plays as themselves, with
+// their avatar; otherwise as a guest who can't chat.
 
 import * as crypto from '/vendor/crypto.js';
 
@@ -92,14 +92,22 @@ async function socketUrl(serverId, me) {
   return url.toString();
 }
 
-async function mayChat(me) {
-  if (!me) return false;
+async function chatLevel(me) {
+  if (!me) return '';
   try {
     const rule = await hub(`/accounts/${encodeURIComponent(me.playerId)}/chat`);
-    // Strict chat needs the app's filter; it stays in the app for now.
-    return rule?.chat === 'standard' && !(rule.muted_secs > 0);
+    return rule?.muted_secs > 0 ? 'off' : rule?.chat || 'off';
   } catch {
-    return false;
+    return 'off';
+  }
+}
+
+async function account(me) {
+  if (!me) return null;
+  try {
+    return await hub(`/accounts/${encodeURIComponent(me.playerId)}`);
+  } catch {
+    return null;
   }
 }
 
@@ -150,14 +158,15 @@ async function main() {
       say('Finding a server…');
       const serverId = await findServer(gameId, me);
       say('Loading the game…');
-      const [player, chat, wasm] = await Promise.all([
-        import('/player/playlibre_web.js'), mayChat(me), download('/player/playlibre_web_bg.wasm'),
+      const [player, chat, profile, wasm] = await Promise.all([
+        import('/player/playlibre_web.js'), chatLevel(me), account(me), download('/player/playlibre_web_bg.wasm'),
       ]);
       await player.default({ module_or_path: wasm });
       const url = await socketUrl(serverId, me);
       say('Starting…');
       $('game').focus();
-      player.play(HUB, url, name, title, chat);
+      const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
+      player.play(HUB, url, profile?.name || name, title, chat, look);
     } catch (e) {
       $('start').hidden = false;
       $('go').disabled = false;

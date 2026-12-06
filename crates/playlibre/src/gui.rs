@@ -207,7 +207,7 @@ pub fn gui_px(ctx: &egui::Context) -> f32 {
 
 /// [`gui_px`] for a screen of `pixels_per_point`.
 pub fn points_per_gui_pixel(pixels_per_point: f32) -> f32 {
-    if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android")) {
+    if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")) {
         1.0
     } else {
         1.0 / pixels_per_point.clamp(0.25, 8.0)
@@ -2017,7 +2017,7 @@ mod tests {
         // 100 pixel frame takes 66.7 points, and the game sees the screen as
         // 1.5 times as many pixels as the app has points.
         let px = points_per_gui_pixel(1.5);
-        if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android")) {
+        if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")) {
             assert_eq!(px, 1.0);
         } else {
             assert!((px - 1.0 / 1.5).abs() < 1e-6);

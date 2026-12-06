@@ -11,6 +11,7 @@ use crate::physics::Physics;
 pub use playlibre_avatar::{
     ARM_SIZE, ARM_TOP, Avatar, BodyColors, Clothing, CustomHat, EYE_AT, EYE_SIZE, HEAD_AT, HEAD_SIZE, HIP,
     Hat, HatPart, HatPiece, LEG_SIZE, Look, NECK, SHOULDER, TORSO_AT, TORSO_SIZE, Worn, avatar, color,
+    look_of,
 };
 
 /// The size of the character's collision box.

@@ -88,8 +88,10 @@ mod family;
 pub use family::{
     Birthday, CONSENT_AGE, Chat, ChatRule, Consent, Family, FamilyChange, FamilySettings, Messages,
     ParentEmail, age_on, birthday_message, chat_level, consent_message, family_message, family_read_message,
-    may_message, may_spend, parent_email_message, parse_date, playtime_up, strict_filter,
+    may_message, may_spend, parent_email_message, parse_date, playtime_up,
 };
+mod strict;
+pub use strict::strict_filter;
 mod filter;
 mod fleet;
 mod follows;
