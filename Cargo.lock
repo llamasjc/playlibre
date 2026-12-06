@@ -7110,7 +7110,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playlibre"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -7140,7 +7140,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-avatar"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "flate2",
  "playlibre-instance",
@@ -7148,7 +7148,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-bus"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "serde",
  "serde_json",
@@ -7156,7 +7156,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-engine"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bevy",
  "blake2",
@@ -7176,7 +7176,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-hub"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "argon2",
  "axum",
@@ -7208,7 +7208,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-instance"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "foldhash 0.2.0",
  "ryu",
@@ -7219,7 +7219,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-net"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -7232,7 +7232,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-proto"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bevy",
  "playlibre-engine",
@@ -7241,7 +7241,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-rbx"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "foldhash 0.2.0",
  "playlibre-engine",
@@ -7258,7 +7258,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-script"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "blake2",
  "blake3",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-tests"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bevy",
  "mimalloc",
@@ -7300,7 +7300,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-web"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bevy",
  "bevy_ecs",

@@ -3,6 +3,18 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.39 (2026-12-06)
+
+- **Servers:** scripts, Hub connections and player moves are hardened.
+- **Phones:** taps reach GUI buttons as touches, shaders compile in the
+  background, touches are only looked for where something listens, and
+  admins can turn on frame stats from the pause menu.
+- **Physics:** resting piles fall asleep and property lookups are faster.
+- **Play in browser:** the browser player is brought up to the app.
+- **Fixes:** the follow camera turns while scripts move it, script-made mesh
+  spheres are round, anchored parts moved by the server no longer float, and
+  client terrain stays out of server raycasts in solo play.
+
 ## 0.1.38 (2026-12-05)
 
 - **Phones:** parallel scripts run on the fast cores, Android gets
