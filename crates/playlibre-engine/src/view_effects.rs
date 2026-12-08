@@ -365,18 +365,110 @@ fn draw_handle_adornments(engine: NonSend<EngineState>, mut gizmos: Gizmos) {
 }
 
 #[derive(Component)]
-struct BeamLink(InstanceId, (playlibre_instance::Color3, u32, u32));
+struct BeamLink(InstanceId);
 
-/// Each enabled beam: where it runs from and to, its widths, colour,
-/// transparency and glow.
+/// How a beam's picture repeats along it (TextureMode, numbered as the
+/// public API docs number it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeamTextureMode {
+    /// TextureLength times over the whole beam.
+    Stretch,
+    /// Once every TextureLength studs.
+    Wrap,
+    /// Once every TextureLength studs too (it differs only in where a
+    /// moving beam's picture is pinned).
+    Static,
+}
+
+/// Each enabled beam: where it runs from and to, how it bends, its widths,
+/// colour, transparency, glow and picture.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BeamShape {
     pub id: InstanceId,
     pub from: Vec3,
     pub to: Vec3,
+    /// The curve's middle control points: CurveSize0 studs out along
+    /// Attachment0's X axis, and CurveSize1 studs back along Attachment1's.
+    pub bend0: Vec3,
+    pub bend1: Vec3,
+    /// The middle width, and the width at each end.
     pub width: f32,
+    pub width0: f32,
+    pub width1: f32,
+    /// Straight pieces the curve is drawn with (Segments).
+    pub segments: u32,
     pub colour: playlibre_instance::Color3,
     pub transparency: f32,
     pub glow: f32,
+    pub texture: Option<String>,
+    pub texture_length: f32,
+    pub texture_mode: BeamTextureMode,
+    /// Picture repeats a second, from Attachment0 towards Attachment1.
+    pub texture_speed: f32,
+    /// Studs nearer the camera it's drawn (ZOffset).
+    pub z_offset: f32,
+}
+
+impl BeamShape {
+    /// Whether it bends at all.
+    pub fn curved(&self) -> bool {
+        let straight = |bend: Vec3, end: Vec3, other: Vec3| {
+            let along = other - end;
+            (bend - end).cross(along).length_squared() < 1e-8 * along.length_squared().max(1.0)
+        };
+        !(straight(self.bend0, self.from, self.to) && straight(self.bend1, self.to, self.from))
+    }
+
+    /// The point `t` (0 to 1) along the beam: a cubic curve through its
+    /// four control points, as the public API docs describe.
+    pub fn at(&self, t: f32) -> Vec3 {
+        let u = 1.0 - t;
+        self.from * (u * u * u)
+            + self.bend0 * (3.0 * u * u * t)
+            + self.bend1 * (3.0 * u * t * t)
+            + self.to * (t * t * t)
+    }
+
+    /// Which way the beam runs at `t`.
+    pub fn heading(&self, t: f32) -> Vec3 {
+        let u = 1.0 - t;
+        let d = (self.bend0 - self.from) * (3.0 * u * u)
+            + (self.bend1 - self.bend0) * (6.0 * u * t)
+            + (self.to - self.bend1) * (3.0 * t * t);
+        d.normalize_or(self.to - self.from).normalize_or(Vec3::X)
+    }
+
+    /// The points it's drawn through, from Attachment0 to Attachment1: one
+    /// straight piece unless it bends.
+    pub fn points(&self) -> Vec<(f32, Vec3)> {
+        let pieces = if self.curved() { self.segments.clamp(1, 1000) } else { 1 };
+        (0..=pieces)
+            .map(|i| {
+                let t = i as f32 / pieces as f32;
+                (t, self.at(t))
+            })
+            .collect()
+    }
+
+    /// How many times the picture repeats along `length` studs of beam.
+    pub fn repeats(&self, length: f32) -> f32 {
+        let per = self.texture_length.max(1e-3);
+        match self.texture_mode {
+            BeamTextureMode::Stretch => self.texture_length.max(0.0),
+            BeamTextureMode::Wrap | BeamTextureMode::Static => length / per,
+        }
+    }
+}
+
+/// An attachment's place in the world and its X axis (where a beam bends towards).
+fn attachment_axis(tree: &InstanceTree, attachment: InstanceId) -> Option<(Vec3, Vec3)> {
+    let (point, part) = crate::movers::attachment_world(tree, attachment)?;
+    let turn =
+        crate::physics::orientation_quat(tree.get_vec3(part, Property::Orientation).unwrap_or_default())
+            * crate::physics::orientation_quat(
+                tree.get_vec3(attachment, Property::Orientation).unwrap_or_default(),
+            );
+    Some((to_bevy(point), turn * Vec3::X))
 }
 
 pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
@@ -385,26 +477,88 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
         if tree.get_bool(id, Property::Enabled) == Some(false) {
             continue;
         }
-        let point = |p| {
-            tree.get_ref(id, p)
-                .and_then(|a| crate::movers::attachment_world(tree, a))
-                .map(|(v, _)| to_bevy(v))
-        };
-        let (Some(from), Some(to)) = (point(Property::Attachment0), point(Property::Attachment1)) else {
+        let point = |p| tree.get_ref(id, p).and_then(|a| attachment_axis(tree, a));
+        let (Some((from, axis0)), Some((to, axis1))) =
+            (point(Property::Attachment0), point(Property::Attachment1))
+        else {
             continue;
         };
         let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
+        let kept = |name, d: f32| match tree.get_extra(id, name) {
+            Ok(Some(PropertyValue::Number(v))) if v.is_finite() => v as f32,
+            _ => d,
+        };
+        let (width0, width1) = (n(Property::Width0, 1.0).max(0.0), n(Property::Width1, 1.0).max(0.0));
+        let texture = match tree.get_extra(id, "Texture") {
+            Ok(Some(PropertyValue::String(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+            _ => None,
+        };
         out.push(BeamShape {
             id,
             from,
             to,
-            width: ((n(Property::Width0, 1.0) + n(Property::Width1, 1.0)) / 2.0).max(0.01),
+            bend0: from + axis0 * kept("CurveSize0", 0.0),
+            bend1: to - axis1 * kept("CurveSize1", 0.0),
+            width: ((width0 + width1) / 2.0).max(0.01),
+            width0,
+            width1,
+            segments: kept("Segments", 10.0).round().clamp(1.0, 1000.0) as u32,
             colour: tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE),
             transparency: n(Property::Transparency, 0.0).clamp(0.0, 1.0),
             glow: n(Property::LightEmission, 0.0).clamp(0.0, 1.0),
+            texture,
+            texture_length: kept("TextureLength", 1.0),
+            texture_mode: match kept("TextureMode", 0.0) as i64 {
+                1 => BeamTextureMode::Wrap,
+                2 => BeamTextureMode::Static,
+                _ => BeamTextureMode::Stretch,
+            },
+            texture_speed: kept("TextureSpeed", 1.0),
+            z_offset: kept("ZOffset", 0.0),
         });
     }
     out
+}
+
+/// The strip a beam is drawn as, turned to face `eye`: two corners at
+/// each point along it, its width going from Width0 to Width1, and the
+/// picture's place along it (0 at Attachment0, the number of repeats at
+/// Attachment1) and across it.
+pub fn beam_mesh(beam: &BeamShape, eye: Vec3) -> Mesh {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::{Indices, PrimitiveTopology};
+    let points = beam.points();
+    let mut lengths = vec![0.0f32];
+    for pair in points.windows(2) {
+        lengths.push(lengths.last().copied().unwrap_or(0.0) + pair[0].1.distance(pair[1].1));
+    }
+    let total = lengths.last().copied().unwrap_or(0.0).max(1e-4);
+    let repeats = beam.repeats(total);
+    let mut positions = Vec::with_capacity(points.len() * 2);
+    let mut uvs = Vec::with_capacity(points.len() * 2);
+    let mut indices = Vec::with_capacity(points.len() * 6);
+    for (i, (&(t, at), length)) in points.iter().zip(&lengths).enumerate() {
+        let to_eye = (eye - at).normalize_or(Vec3::Z);
+        let along = beam.heading(t);
+        let side = along.cross(to_eye).normalize_or(along.any_orthonormal_vector());
+        let half = (beam.width0 + (beam.width1 - beam.width0) * t) / 2.0;
+        let at = at + to_eye * beam.z_offset;
+        let u = length / total * repeats;
+        positions.push((at + side * half).to_array());
+        positions.push((at - side * half).to_array());
+        uvs.push([u, 0.0]);
+        uvs.push([u, 1.0]);
+        if i > 0 {
+            let n = (i * 2) as u32;
+            indices.extend([n - 2, n - 1, n + 1, n - 2, n + 1, n]);
+        }
+    }
+    let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32(indices))
 }
 
 fn beam_material(c: playlibre_instance::Color3, transparency: f32, glow: f32) -> StandardMaterial {
@@ -420,56 +574,73 @@ fn beam_material(c: playlibre_instance::Color3, transparency: f32, glow: f32) ->
     }
 }
 
+/// How far a beam's picture has run along it at `seconds`: only the part of
+/// a repeat that shows, so a beam left running for hours stays exact.
+pub fn beam_scroll(speed: f32, seconds: f64) -> f32 {
+    (f64::from(speed) * seconds).rem_euclid(1.0) as f32
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_beams(
     engine: NonSend<EngineState>,
+    time: Res<Time>,
     mut commands: Commands,
-    meshes: Option<Res<PartMeshes>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut pictures: Local<crate::effects::EffectPictures>,
     rigs: Query<&Transform, (With<CameraRig>, Without<BeamLink>)>,
-    mut drawn: Query<(Entity, &mut BeamLink, &mut Transform, &MeshMaterial3d<StandardMaterial>)>,
+    drawn: Query<(Entity, &BeamLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
 ) {
-    let Some(meshes) = meshes else { return };
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
+    let seconds = time.elapsed_secs_f64();
+    pictures.refresh();
     let tree = engine.tree.borrow();
-    let mut wanted: HashMap<InstanceId, (Transform, BeamShape)> = HashMap::new();
+    let mut wanted: HashMap<InstanceId, (Mesh, StandardMaterial)> = HashMap::new();
     for beam in beams(&tree) {
-        let along = beam.to - beam.from;
-        let length = along.length();
-        if length < 1e-3 {
+        if beam.from.distance_squared(beam.to) < 1e-6 && !beam.curved() {
             continue;
         }
-        let x = along / length;
-        let mid = (beam.from + beam.to) / 2.0;
-        // The strip turns about its length to face the camera.
-        let to_eye = (eye - mid).normalize_or(Vec3::Z);
-        let y = x.cross(to_eye).normalize_or(Vec3::Y);
-        let z = x.cross(y);
-        let transform = Transform::from_translation(mid)
-            .with_rotation(Quat::from_mat3(&Mat3::from_cols(x, y, z)))
-            .with_scale(Vec3::new(length, beam.width, 1.0));
-        wanted.insert(beam.id, (transform, beam));
+        let mut material = beam_material(beam.colour, beam.transparency, beam.glow);
+        if let Some(picture) = beam.texture.as_deref().and_then(|t| pictures.get(t, &mut images)) {
+            material.base_color_texture = Some(picture);
+            // Positive speeds run the picture from Attachment0 towards Attachment1.
+            material.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
+                -beam_scroll(beam.texture_speed, seconds),
+                0.0,
+            ));
+        }
+        wanted.insert(beam.id, (beam_mesh(&beam, eye), material));
     }
-    let key = |b: &BeamShape| (b.colour, b.transparency.to_bits(), b.glow.to_bits());
-    for (entity, mut link, mut transform, handle) in &mut drawn {
+    drop(tree);
+    for (entity, link, mesh, material) in &drawn {
         match wanted.remove(&link.0) {
-            Some((t, beam)) => {
-                transform.set_if_neq(t);
-                if link.1 != key(&beam) {
-                    link.1 = key(&beam);
-                    if let Some(mut m) = materials.get_mut(&handle.0) {
-                        *m = beam_material(beam.colour, beam.transparency, beam.glow);
-                    }
+            Some((shape, look)) => {
+                if let Some(mut m) = meshes.get_mut(&mesh.0) {
+                    *m = shape;
+                }
+                if let Some(m) = materials.get(&material.0)
+                    && (m.base_color != look.base_color
+                        || m.emissive != look.emissive
+                        || m.base_color_texture != look.base_color_texture
+                        || m.uv_transform != look.uv_transform)
+                    && let Some(mut m) = materials.get_mut(&material.0)
+                {
+                    *m = look;
                 }
             }
             None => commands.entity(entity).despawn(),
         }
     }
-    for (id, (transform, beam)) in wanted {
+    for (id, (shape, look)) in wanted {
         commands.spawn((
-            BeamLink(id, key(&beam)),
-            Mesh3d(meshes.quad.clone()),
-            MeshMaterial3d(materials.add(beam_material(beam.colour, beam.transparency, beam.glow))),
-            transform,
+            BeamLink(id),
+            Mesh3d(meshes.add(shape)),
+            MeshMaterial3d(materials.add(look)),
+            Transform::IDENTITY,
+            // Its corners move every frame, so where it is isn't worked out once.
+            NoFrustumCulling,
+            bevy::light::NotShadowCaster,
         ));
     }
 }

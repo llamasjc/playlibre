@@ -21,6 +21,7 @@ pub mod mesh_files;
 pub mod movers;
 pub mod net;
 pub mod npc;
+mod on_top;
 mod own;
 pub mod physics;
 pub mod pictures;
