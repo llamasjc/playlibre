@@ -84,43 +84,50 @@ fn child_of_class(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Opti
     tree.find_first_child_of_class(id, class).ok().flatten()
 }
 
+/// A kept property playlibre has no setting for (see
+/// `InstanceTree::get_extra`), borrowed rather than copied: GUI drawing
+/// reads several for every object every frame.
+fn extra<'a>(tree: &'a InstanceTree, id: InstanceId, name: &str) -> Option<&'a PropertyValue> {
+    tree.extras(id).ok()?.get(name)
+}
+
 /// An enumeration kept in an instance's extras, by its number.
 /// Whether a text object reads tags in its text (its RichText is on).
 fn is_rich(tree: &InstanceTree, id: InstanceId) -> bool {
-    matches!(tree.get_extra(id, "RichText"), Ok(Some(PropertyValue::Bool(true))))
+    matches!(extra(tree, id, "RichText"), Some(&PropertyValue::Bool(true)))
 }
 
 fn extra_enum(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<i64> {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n as i64),
+    match extra(tree, id, name) {
+        Some(&PropertyValue::Number(n)) => Some(n as i64),
         _ => None,
     }
 }
 
 fn extra_bool(tree: &InstanceTree, id: InstanceId, name: &str, default: bool) -> bool {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Bool(b))) => b,
+    match extra(tree, id, name) {
+        Some(&PropertyValue::Bool(b)) => b,
         _ => default,
     }
 }
 
 fn extra_vec2(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<Vec2> {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Vec2(v))) => Some(v),
+    match extra(tree, id, name) {
+        Some(&PropertyValue::Vec2(v)) => Some(v),
         _ => None,
     }
 }
 
 fn extra_color(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<Color3> {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Color3(c))) => Some(c),
+    match extra(tree, id, name) {
+        Some(&PropertyValue::Color3(c)) => Some(c),
         _ => None,
     }
 }
 
 fn extra_number(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<f32> {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n as f32),
+    match extra(tree, id, name) {
+        Some(&PropertyValue::Number(n)) => Some(n as f32),
         _ => None,
     }
 }
@@ -177,7 +184,7 @@ pub fn canvas_size(tree: &InstanceTree, id: InstanceId, frame: Rect, k: f32) -> 
         let inner = padded(tree, id, origin, k);
         let pad = origin.max - inner.max;
         let mut extent = egui::vec2(0.0, 0.0);
-        for (_, _, r) in arrange_unsorted(tree, id, origin, k) {
+        for (_, _, r) in arrange_unsorted(tree, id, origin, k).iter() {
             extent.x = extent.x.max(r.max.x + pad.x);
             extent.y = extent.y.max(r.max.y + pad.y);
         }
@@ -217,7 +224,7 @@ pub fn points_per_gui_pixel(pixels_per_point: f32) -> f32 {
 /// Whether a screen GUI covers the top bar too (IgnoreGuiInset, or
 /// ScreenInsets set to None or DeviceSafeInsets).
 pub fn ignores_inset(tree: &InstanceTree, screen: InstanceId) -> bool {
-    matches!(tree.get_extra(screen, "IgnoreGuiInset"), Ok(Some(PropertyValue::Bool(true))))
+    matches!(extra(tree, screen, "IgnoreGuiInset"), Some(&PropertyValue::Bool(true)))
         || matches!(extra_enum(tree, screen, "ScreenInsets"), Some(0 | 1))
 }
 
@@ -248,9 +255,9 @@ fn own_scale(tree: &InstanceTree, id: InstanceId) -> f32 {
 /// A GUI object's size in its parent: its Size, with its SizeConstraint
 /// (RelativeXX and RelativeYY size both axes from one side of the parent).
 fn size_in(tree: &InstanceTree, id: InstanceId, parent: Vec2, k: f32) -> Vec2 {
-    let base = match tree.get_extra(id, "SizeConstraint") {
-        Ok(Some(PropertyValue::Number(n))) if n as i64 == 1 => Vec2::new(parent.x, parent.x),
-        Ok(Some(PropertyValue::Number(n))) if n as i64 == 2 => Vec2::new(parent.y, parent.y),
+    let base = match extra(tree, id, "SizeConstraint") {
+        Some(&PropertyValue::Number(n)) if n as i64 == 1 => Vec2::new(parent.x, parent.x),
+        Some(&PropertyValue::Number(n)) if n as i64 == 2 => Vec2::new(parent.y, parent.y),
         _ => parent,
     };
     res2(udim2(tree, id, Property::GuiSize), base, k)
@@ -294,26 +301,75 @@ fn by_layout_order(tree: &InstanceTree, layout: InstanceId, items: &mut [(Instan
 /// using their positions. Higher ZIndex is drawn later (on top).
 #[cfg(test)]
 fn arrange(tree: &InstanceTree, parent: InstanceId, rect: Rect) -> Vec<(InstanceId, ClassKind, Rect)> {
-    arrange_scaled(tree, parent, rect, 1.0)
+    arrange_scaled(tree, parent, rect, 1.0).iter().collect()
 }
 
 /// [`arrange`] for children under a UI scale of `k` (the parent's own
 /// scale included).
-fn arrange_scaled(
-    tree: &InstanceTree,
-    parent: InstanceId,
-    rect: Rect,
-    k: f32,
-) -> Vec<(InstanceId, ClassKind, Rect)> {
-    let mut out = arrange_unsorted(tree, parent, rect, k);
-    out.sort_by(|a, b| {
-        let z = |id| tree.get_number(id, Property::ZIndex).unwrap_or(1.0);
-        z(a.0).total_cmp(&z(b.0))
-    });
-    out
+fn arrange_scaled(tree: &InstanceTree, parent: InstanceId, rect: Rect, k: f32) -> Arranged {
+    arranged(tree, parent, rect, k, true)
 }
 
-fn arrange_unsorted(
+/// The GUI objects in a parent and their rectangles (see [`arranged`]):
+/// worked out in a box of the parent's size at the origin, and moved to
+/// where the parent is when read, so a list that only moves (scrolls) is
+/// not worked out again.
+struct Arranged {
+    placed: Placed,
+    at: egui::Vec2,
+}
+
+impl Arranged {
+    fn iter(&self) -> impl Iterator<Item = (InstanceId, ClassKind, Rect)> + '_ {
+        self.placed.iter().map(|&(c, class, r)| (c, class, moved(r, self.at)))
+    }
+}
+
+/// The visible GUI objects inside `parent` and their rectangles, in tree
+/// order (or drawing order when `sorted`), kept from earlier passes
+/// while nothing inside `parent` changed (see [`Memo`]).
+fn arranged(tree: &InstanceTree, parent: InstanceId, rect: Rect, k: f32, sorted: bool) -> Arranged {
+    let at = rect.min.to_vec2();
+    let size = rect.size();
+    let origin = Rect::from_min_size(Pos2::ZERO, size);
+    let work = || -> Placed {
+        if !sorted {
+            return arrange_now(tree, parent, origin, k).into();
+        }
+        // The same arrangement in drawing order (a scrolling frame's
+        // canvas has just been measured from it).
+        let mut out = arranged(tree, parent, origin, k, false).placed.to_vec();
+        out.sort_by(|a, b| {
+            let z = |id| tree.get_number(id, Property::ZIndex).unwrap_or(1.0);
+            z(a.0).total_cmp(&z(b.0))
+        });
+        out.into()
+    };
+    let Some(print) = print_of(parent) else { return Arranged { placed: work(), at } };
+    let key = (parent, print, [size.x, size.y, k].map(f32::to_bits), sorted);
+    let found = MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.arranged.get_mut(&key).map(|(p, used)| {
+            *used = pass;
+            p.clone()
+        })
+    });
+    if let Some(placed) = found {
+        return Arranged { placed, at };
+    }
+    let placed = work();
+    MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.arranged.insert(key, (placed.clone(), pass));
+    });
+    Arranged { placed, at }
+}
+
+fn arrange_unsorted(tree: &InstanceTree, parent: InstanceId, rect: Rect, k: f32) -> Arranged {
+    arranged(tree, parent, rect, k, false)
+}
+
+fn arrange_now(
     tree: &InstanceTree,
     parent: InstanceId,
     rect: Rect,
@@ -395,8 +451,7 @@ fn arrange_unsorted(
             (c, class, egui::vec2(size.x.max(0.0), size.y.max(0.0)))
         })
         .collect();
-    if matches!(tree.get_extra(list, "ClassName"), Ok(Some(PropertyValue::String(c))) if c == "UIPageLayout")
-    {
+    if matches!(extra(tree, list, "ClassName"), Some(PropertyValue::String(c)) if c == "UIPageLayout") {
         let at = extra_number(tree, list, "PageAt").unwrap_or(0.0);
         let step = flow.along(rect.size()) + flow.gap;
         return sized
@@ -534,37 +589,188 @@ impl Flow {
 /// A GUI object's size after its UI scale, size constraint and aspect
 /// ratio constraint.
 fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
-    let key = (id, [size.x.to_bits(), size.y.to_bits(), k.to_bits()]);
-    if let Some(s) = SIZES.with_borrow(|m| m.as_ref().and_then(|m| m.get(&key).copied())) {
+    let Some(print) = print_of(id) else { return constrained_now(tree, id, size, k) };
+    let key = (id, print, [size.x.to_bits(), size.y.to_bits(), k.to_bits()]);
+    let found = MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.sizes.get_mut(&key).map(|(s, used)| {
+            *used = pass;
+            *s
+        })
+    });
+    if let Some(s) = found {
         return s;
     }
     let s = constrained_now(tree, id, size, k);
-    SIZES.with_borrow_mut(|m| {
-        if let Some(m) = m {
-            m.insert(key, s);
-        }
+    MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.sizes.insert(key, (s, pass));
     });
     s
 }
 
-type Sizes = std::collections::HashMap<(InstanceId, [u32; 3]), Vec2>;
+/// What one arrangement of a GUI object's children is: each child, its
+/// class and its rectangle.
+type Placed = std::rc::Rc<[(InstanceId, ClassKind, Rect)]>;
 
-thread_local! {
-    static SIZES: std::cell::RefCell<Option<Sizes>> =
-        const { std::cell::RefCell::new(None) };
-    static FITS: std::cell::RefCell<std::collections::HashMap<u64, f32>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+/// What an arrangement is kept under: the object, its print, its size and
+/// UI scale, and whether it is in drawing order.
+type ArrangeKey = (InstanceId, u64, [u32; 3], bool);
+
+/// Layout kept from one frame to the next. Every GUI object drawn gets a
+/// print of itself and everything inside it (which objects are in it and
+/// their properties); a size or arrangement is kept under the print it was
+/// worked out for, so it is used again only while nothing inside that
+/// object has changed. A clock ticking in one label redoes the label and
+/// the frames around it, not the rest.
+///
+/// Prints are kept too: each pass reads the tree's log of changed
+/// instances and prints again only those and what they're in. Anything
+/// reparented or destroyed, another tree, or a log longer than printing
+/// everything again would take, and every print is made afresh.
+#[derive(Default)]
+struct Memo {
+    /// Whether a drawing pass is going on (prints are only made then).
+    on: bool,
+    /// Counts drawing passes, to forget what hasn't been used for a while.
+    pass: u64,
+    prints: foldhash::HashMap<InstanceId, u64>,
+    /// Which tree the prints are of (its address), its structure count
+    /// then and how far into its change log they had read.
+    synced: Option<(usize, u64, usize)>,
+    sizes: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Vec2, u64)>,
+    arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
+    unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
 }
 
-fn sizes_on() {
-    SIZES.with_borrow_mut(|m| match m {
-        Some(m) => m.clear(),
-        None => *m = Some(std::collections::HashMap::new()),
+thread_local! {
+    static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::default());
+    static FITS: std::cell::RefCell<foldhash::HashMap<u64, f32>> =
+        std::cell::RefCell::new(foldhash::HashMap::default());
+    /// Text sizes measured (see [`measure_text`]), by a hash of what was measured.
+    static MEASURED: std::cell::RefCell<foldhash::HashMap<u64, (f32, f32)>> =
+        std::cell::RefCell::new(foldhash::HashMap::default());
+}
+
+thread_local! {
+    /// Which fonts text is measured with (see [`fonts_key`]).
+    static FONTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A number that changes when `ctx`'s fonts are swapped (the app's
+/// language changing, say), so text measured with the old ones is
+/// measured again.
+fn fonts_key(ctx: &egui::Context) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    ctx.fonts(|f| {
+        let mut h = foldhash::fast::FixedState::with_seed(0xf0).build_hasher();
+        for (name, data) in &f.definitions().font_data {
+            name.hash(&mut h);
+            (std::sync::Arc::as_ptr(data) as usize).hash(&mut h);
+        }
+        h.finish()
+    })
+}
+
+/// Starts a drawing pass: layout kept from earlier passes may be used.
+fn sizes_on(tree: &InstanceTree) {
+    MEMO.with_borrow_mut(|m| {
+        m.on = true;
+        m.pass += 1;
+        sync_prints(tree, m);
     });
 }
 
+/// Ends a drawing pass, forgetting layout no pass has used for a while.
 fn sizes_off() {
-    SIZES.with_borrow_mut(|m| *m = None);
+    MEMO.with_borrow_mut(|m| {
+        m.on = false;
+        // Billboards, surfaces and screens each make a pass every frame.
+        const KEEP: u64 = 8;
+        if m.pass % 16 == 0 {
+            let since = m.pass.saturating_sub(KEEP);
+            m.sizes.retain(|_, (_, used)| *used > since);
+            m.arranged.retain(|_, (_, used)| *used > since);
+            m.unseen.retain(|_, (_, used)| *used > since);
+        }
+    });
+}
+
+/// The print of `id` from its own revision and its children's prints,
+/// printing children that have none yet.
+fn print_one(tree: &InstanceTree, id: InstanceId, prints: &mut foldhash::HashMap<InstanceId, u64>) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = foldhash::fast::FixedState::with_seed(0x9e37).build_hasher();
+    h.write_u64(id.to_bits());
+    // A rename changes the revision too (lists can order by name).
+    h.write_u64(tree.revision(id).unwrap_or(0));
+    for &c in tree.children(id).unwrap_or_default() {
+        let child = match prints.get(&c) {
+            Some(p) => *p,
+            None => print_one(tree, c, prints),
+        };
+        h.write_u64(child);
+    }
+    let print = h.finish();
+    prints.insert(id, print);
+    print
+}
+
+/// Brings the kept prints up to date with `tree` (see [`Memo`]).
+fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
+    let at = (tree as *const InstanceTree as usize, tree.game_structure(), tree.touched_len());
+    let fresh = match m.synced {
+        Some((addr, structure, read)) if addr == at.0 && structure == at.1 && read <= at.2 => {
+            let (epoch, touched) = tree.touched_since(read);
+            if epoch != tree.touched_epoch() || touched.len() > 4 * m.prints.len() + 256 {
+                true
+            } else {
+                // Each changed object and everything it's in, innermost first.
+                let mut dirty: Vec<(usize, InstanceId)> = Vec::new();
+                let mut seen = foldhash::HashSet::default();
+                for &t in touched {
+                    let mut cur = Some(t);
+                    while let Some(id) = cur.filter(|id| m.prints.contains_key(id)) {
+                        if !seen.insert(id) {
+                            break;
+                        }
+                        let mut depth = 0;
+                        let mut up = tree.parent(id).ok().flatten();
+                        while let Some(p) = up {
+                            depth += 1;
+                            up = tree.parent(p).ok().flatten();
+                        }
+                        dirty.push((depth, id));
+                        cur = tree.parent(id).ok().flatten();
+                    }
+                }
+                dirty.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
+                for (_, id) in dirty {
+                    print_one(tree, id, &mut m.prints);
+                }
+                false
+            }
+        }
+        _ => true,
+    };
+    if fresh {
+        m.prints.clear();
+    }
+    m.synced = Some(at);
+}
+
+/// Makes sure `root` and everything inside it have prints this pass.
+fn print_tree(tree: &InstanceTree, root: InstanceId) {
+    MEMO.with_borrow_mut(|m| {
+        if m.on && !m.prints.contains_key(&root) {
+            print_one(tree, root, &mut m.prints);
+        }
+    });
+}
+
+/// `id`'s print this pass, if it has one.
+fn print_of(id: InstanceId) -> Option<u64> {
+    MEMO.with_borrow(|m| m.prints.get(&id).copied())
 }
 
 fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
@@ -603,6 +809,19 @@ fn measure_text(text: &str, size: f32, width: f32, rich: Option<f32>) -> (f32, f
     }
     let laid = TEXT_CONTEXT.with_borrow(|ctx| {
         ctx.as_ref().map(|ctx| {
+            // Laying text out (and reading its tags) every frame is most of
+            // what sizing a GUI costs, and the same text measures the same.
+            let key = {
+                use std::hash::{BuildHasher, Hash, Hasher};
+                let mut h = foldhash::fast::FixedState::with_seed(0x51ce).build_hasher();
+                text.hash(&mut h);
+                [size, width, rich.unwrap_or(-1.0), ctx.pixels_per_point()].map(f32::to_bits).hash(&mut h);
+                FONTS.get().hash(&mut h);
+                h.finish()
+            };
+            if let Some(found) = MEASURED.with_borrow(|m| m.get(&key).copied()) {
+                return found;
+            }
             let job = match rich {
                 Some(k) => crate::rich_text::job(text, size, Color32::WHITE, width, k),
                 None => egui::text::LayoutJob::simple(
@@ -613,7 +832,14 @@ fn measure_text(text: &str, size: f32, width: f32, rich: Option<f32>) -> (f32, f
                 ),
             };
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
-            (galley.size().x, galley.size().y)
+            let found = (galley.size().x, galley.size().y);
+            MEASURED.with_borrow_mut(|m| {
+                if m.len() > 8192 {
+                    m.clear();
+                }
+                m.insert(key, found);
+            });
+            found
         })
     });
     laid.unwrap_or_else(|| {
@@ -661,7 +887,7 @@ fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
             extent.y = inner.min.y + content.y + pad_bottom;
         }
         None => {
-            for (_, _, r) in arrange_unsorted(tree, id, origin, k) {
+            for (_, _, r) in arrange_unsorted(tree, id, origin, k).iter() {
                 extent.x = extent.x.max(r.max.x + pad_right);
                 extent.y = extent.y.max(r.max.y + pad_bottom);
             }
@@ -766,16 +992,17 @@ pub fn draw(
             tree.class(*s) == Ok(ClassKind::ScreenGui) && tree.get_bool(*s, Property::Enabled) != Some(false)
         })
         .collect();
-    let order = |s: InstanceId| match tree.get_extra(s, "DisplayOrder") {
-        Ok(Some(PropertyValue::Number(n))) => n,
+    let order = |s: InstanceId| match extra(tree, s, "DisplayOrder") {
+        Some(&PropertyValue::Number(n)) => n,
         _ => 0.0,
     };
     screens.sort_by(|a, b| order(*a).total_cmp(&order(*b)));
     boxes.under.clear();
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
+    FONTS.set(fonts_key(ui.ctx()));
     playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
     COVER.set((area, false));
-    sizes_on();
+    sizes_on(tree);
     // Offsets, text sizes and the top bar are in the game's pixels.
     let px = gui_px(ui.ctx());
     for screen in screens {
@@ -784,6 +1011,7 @@ pub fn draw(
         if !ignores_inset(tree, screen) {
             screen_area.min.y = (area.min.y + GUI_INSET * px).min(area.max.y);
         }
+        print_tree(tree, screen);
         draw_children(&painter, tree, screen, screen_area, k, pointer, selected, &mut hit, boxes);
     }
     sizes_off();
@@ -884,6 +1112,7 @@ pub fn truncated(text: &str, how: Truncate, fits: impl Fn(&str) -> bool) -> Stri
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     painter: &egui::Painter,
+    bounds_rect: Rect,
     tree: &InstanceTree,
     id: InstanceId,
     rect: Rect,
@@ -1000,6 +1229,18 @@ fn draw_text(
         TextYAlignment::Bottom => rect.max.y - bounds.height(),
     };
     let pos = Pos2::new(left, top) - bounds.min.to_vec2();
+    // Text is cut off at its object's edges. Text that is well inside them
+    // keeps the clip of what's around it: every change of clip starts a
+    // new batch for the graphics card, and a screen of labels each with
+    // its own was a draw call per label.
+    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |(_, w)| w.max(0.5)));
+    let clipped;
+    let painter = if bounds_rect.contains_rect(ink) {
+        painter
+    } else {
+        clipped = painter.with_clip_rect(bounds_rect.intersect(painter.clip_rect()));
+        &clipped
+    };
     if let Some((stroke_colour, width)) = stroke {
         let w = width.max(0.5);
         for (dx, dy) in [
@@ -1069,10 +1310,10 @@ fn draw_image(
     let mut name = tree.get_string(id, Property::Image).unwrap_or_default().to_owned();
     // A button shows its HoverImage, when it has one, while pointed at.
     if hovered
-        && let Ok(Some(PropertyValue::String(hover))) = tree.get_extra(id, "HoverImage")
+        && let Some(PropertyValue::String(hover)) = extra(tree, id, "HoverImage")
         && !hover.is_empty()
     {
-        name = hover;
+        name = hover.clone();
     }
     let Some((texture, picture)) = crate::images::texture(painter.ctx(), &name) else { return };
     let scale = match tree.get_enum(id, Property::ScaleType) {
@@ -1093,8 +1334,8 @@ fn draw_image(
     if alpha <= 0.0 {
         return;
     }
-    let rotation = match tree.get_extra(id, "Rotation") {
-        Ok(Some(PropertyValue::Number(r))) => r as f32,
+    let rotation = match extra(tree, id, "Rotation") {
+        Some(&PropertyValue::Number(r)) => r as f32,
         _ => 0.0,
     };
     let painter = painter.with_clip_rect(if rotation == 0.0 {
@@ -1151,6 +1392,28 @@ fn is_text(class: ClassKind) -> bool {
     matches!(class, ClassKind::TextLabel | ClassKind::TextButton | ClassKind::TextBox)
 }
 
+/// What drawing the children of a GUI object that turned out to be all
+/// out of sight left in [`TextBoxes`], to add again next time instead of
+/// going through them all (see [`draw_children`]).
+/// `r` moved by `v`, corner by corner (an empty rectangle stays empty).
+fn moved(r: Rect, v: egui::Vec2) -> Rect {
+    Rect::from_min_max(r.min + v, r.max + v)
+}
+
+struct Unseen {
+    /// Where everything in it could draw (borders and strokes included),
+    /// from the parent's top left corner.
+    reach: Rect,
+    rects: Vec<(InstanceId, Rect)>,
+    inputs: Vec<(InstanceId, ClassKind, Rect)>,
+    found: Vec<(InstanceId, Rect)>,
+}
+
+/// Draws the GUI objects in `parent`. When every one of them (and
+/// everything in them) is out of sight, with nothing drawn and nothing the
+/// pointer could be on, gives back where they could have drawn. Those are
+/// kept: a long list costs one look-up for each row out of sight instead
+/// of a walk through it, scrolled or not, until something in it changes.
 #[allow(clippy::too_many_arguments)]
 fn draw_children(
     painter: &egui::Painter,
@@ -1162,19 +1425,78 @@ fn draw_children(
     selected: Option<InstanceId>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
-) {
-    for (child, class, r) in arrange_scaled(tree, parent, rect, scale) {
+) -> Option<Rect> {
+    let Some(print) = print_of(parent) else {
+        return draw_children_now(painter, tree, parent, rect, scale, pointer, selected, hit, boxes);
+    };
+    let clip = painter.clip_rect();
+    let key = (parent, print, [rect.width(), rect.height(), scale].map(f32::to_bits));
+    let at = rect.min.to_vec2();
+    let kept = MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        let (u, used) = m.unseen.get_mut(&key)?;
+        let reach = moved(u.reach, at);
+        if reach.intersects(clip) {
+            return None;
+        }
+        *used = pass;
+        boxes.rects.extend(u.rects.iter().map(|&(c, r)| (c, moved(r, at))));
+        boxes.inputs.extend(u.inputs.iter().map(|&(c, class, r)| (c, class, moved(r, at))));
+        boxes.found.extend(u.found.iter().map(|&(c, r)| (c, moved(r, at))));
+        Some(reach)
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    let from = (boxes.rects.len(), boxes.inputs.len(), boxes.found.len());
+    let unseen = draw_children_now(painter, tree, parent, rect, scale, pointer, selected, hit, boxes);
+    if let Some(reach) = unseen {
+        let u = Unseen {
+            reach: moved(reach, -at),
+            rects: boxes.rects[from.0..].iter().map(|&(c, r)| (c, moved(r, -at))).collect(),
+            inputs: boxes.inputs[from.1..].iter().map(|&(c, class, r)| (c, class, moved(r, -at))).collect(),
+            found: boxes.found[from.2..].iter().map(|&(c, r)| (c, moved(r, -at))).collect(),
+        };
+        MEMO.with_borrow_mut(|m| {
+            let pass = m.pass;
+            m.unseen.insert(key, (u, pass));
+        });
+    }
+    unseen
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_children_now(
+    painter: &egui::Painter,
+    tree: &InstanceTree,
+    parent: InstanceId,
+    rect: Rect,
+    scale: f32,
+    pointer: Option<Pos2>,
+    selected: Option<InstanceId>,
+    hit: &mut GuiHit,
+    boxes: &mut TextBoxes,
+) -> Option<Rect> {
+    // Whether all of it is out of sight, and where it could draw.
+    let mut unseen = true;
+    let mut reaches = Rect::NOTHING;
+    let mut add = |more: Option<Rect>, reaches: &mut Rect| match more {
+        Some(r) => *reaches = reaches.union(r),
+        None => unseen = false,
+    };
+    for (child, class, r) in arrange_scaled(tree, parent, rect, scale).iter() {
         // The child and what's in it are under its own UI scale too.
         let k = scale * own_scale(tree, child);
         boxes.rects.push((child, r));
-        let round = rounding(tree, child, r, k);
         // Only what shows (inside any clipping frame) can be pointed at.
         let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
         let takes_input = class.is_button()
             || class == ClassKind::TextBox
-            || matches!(tree.get_extra(child, "Active"), Ok(Some(PropertyValue::Bool(true))));
+            || matches!(extra(tree, child, "Active"), Some(&PropertyValue::Bool(true)));
         if takes_input {
-            boxes.inputs.push((child, class, r.intersect(painter.clip_rect())));
+            // Where it shows (nowhere when it's clipped away entirely).
+            let shows = r.intersect(painter.clip_rect());
+            boxes.inputs.push((child, class, if shows.is_positive() { shows } else { Rect::NOTHING }));
         }
         if hovered {
             boxes.under.push(child);
@@ -1186,8 +1508,7 @@ fn draw_children(
 
         let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
         let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
-        let turned =
-            matches!(tree.get_extra(child, "Rotation"), Ok(Some(PropertyValue::Number(n))) if n != 0.0);
+        let turned = matches!(extra(tree, child, "Rotation"), Some(&PropertyValue::Number(n)) if n != 0.0);
         let reach = if turned {
             Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
         } else {
@@ -1196,7 +1517,10 @@ fn draw_children(
         if class == ClassKind::TextBox {
             boxes.found.push((child, r));
         }
+        reaches = reaches.union(reach);
         if reach.intersects(painter.clip_rect()) {
+            add(None, &mut reaches);
+            let round = rounding(tree, child, r, k);
             let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
             // A solid frame over the whole screen hides the 3D view (see `COVER`).
             if alpha >= 0.999
@@ -1261,12 +1585,12 @@ fn draw_children(
             }
             let inner = padded(tree, child, r, k);
             if !text.is_empty() && text_alpha > 0.0 {
-                let clipped = painter.with_clip_rect(r.intersect(painter.clip_rect()));
                 let outline = stroke.filter(|_| on_text).or_else(|| {
                     text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
                 });
                 draw_text(
-                    &clipped,
+                    painter,
+                    r,
                     tree,
                     child,
                     inner,
@@ -1312,7 +1636,7 @@ fn draw_children(
             let clip = painter.with_clip_rect(view.intersect(painter.clip_rect()));
             let canvas_area = egui::vec2(canvas.x - inset_x, canvas.y - inset_y).max(view.size());
             let area = Rect::from_min_size(view.min - at, canvas_area);
-            draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes);
+            add(draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes), &mut reaches);
             // The thumbs take ScrollBarImageColor3 and its transparency.
             let thumb_colour = {
                 let c =
@@ -1340,13 +1664,15 @@ fn draw_children(
             }
             continue;
         }
-        if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
+        let inside = if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
             let clip = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-            draw_children(&clip, tree, child, r, k, pointer, selected, hit, boxes);
+            draw_children(&clip, tree, child, r, k, pointer, selected, hit, boxes)
         } else {
-            draw_children(painter, tree, child, r, k, pointer, selected, hit, boxes);
-        }
+            draw_children(painter, tree, child, r, k, pointer, selected, hit, boxes)
+        };
+        add(inside, &mut reaches);
     }
+    unseen.then_some(reaches)
 }
 
 /// A gradient over a GUI object's background: its two end colours and
@@ -1490,7 +1816,7 @@ pub fn billboards(
     let eye = gt.translation();
     let right = gt.right().as_vec3();
     let mut hit = None;
-    sizes_on();
+    sizes_on(tree);
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
         boards.extend(tree.descendants_of_class(root, ClassKind::BillboardGui));
@@ -1508,8 +1834,8 @@ pub fn billboards(
             Ok(ClassKind::Attachment) => tree.parent(part).ok().flatten().unwrap_or(part),
             _ => part,
         };
-        let world_offset = match tree.get_extra(board, "StudsOffsetWorldSpace") {
-            Ok(Some(PropertyValue::Vec3(v))) => v,
+        let world_offset = match extra(tree, board, "StudsOffsetWorldSpace") {
+            Some(&PropertyValue::Vec3(v)) => v,
             _ => Vec3::default(),
         };
         let offset = tree.get_vec3(board, Property::StudsOffset).unwrap_or_default();
@@ -1531,8 +1857,8 @@ pub fn billboards(
             size.x_scale * per_stud + size.x_offset * px,
             size.y_scale * per_stud + size.y_offset * px,
         );
-        let shift = match tree.get_extra(board, "SizeOffset") {
-            Ok(Some(PropertyValue::Vec2(v))) => egui::vec2(v.x * size.x, -v.y * size.y),
+        let shift = match extra(tree, board, "SizeOffset") {
+            Some(&PropertyValue::Vec2(v)) => egui::vec2(v.x * size.x, -v.y * size.y),
             _ => egui::Vec2::ZERO,
         };
         let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y) + shift, size);
@@ -1567,6 +1893,7 @@ pub fn billboards(
                 StrokeKind::Outside,
             );
         }
+        print_tree(tree, board);
         draw_children(
             &painter,
             tree,
@@ -1667,7 +1994,7 @@ pub fn surfaces(
     let screen = ui.painter().with_clip_rect(area);
     let eye = gt.translation();
     let mut hit = None;
-    sizes_on();
+    sizes_on(tree);
     for board in tree.descendants_of_class(tree.workspace(), ClassKind::SurfaceGui) {
         let Some((face, canvas)) = surface_canvas(tree, board) else { continue };
         let centre = face.translation;
@@ -1717,6 +2044,7 @@ pub fn surfaces(
         let rect = Rect::from_min_size(Pos2::ZERO, canvas);
         let flat = egui::Painter::new(ctx.clone(), layer, rect);
         let mut scratch = TextBoxes::default();
+        print_tree(tree, board);
         draw_children(
             &flat,
             tree,
@@ -2029,7 +2357,7 @@ mod tests {
         let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
         set(&mut tree, frame, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.5, 0.0, 0.0, 150.0)));
         let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        let r = arrange_scaled(&tree, screen, area, 1.0 / 1.5)[0].2;
+        let r = arrange_scaled(&tree, screen, area, 1.0 / 1.5).iter().next().unwrap().2;
         // Scale is a share of the screen whatever its pixels; offsets are pixels.
         assert_eq!(r.width(), 640.0);
         assert!((r.height() - 100.0).abs() < 1e-3);
@@ -2265,9 +2593,11 @@ mod tests {
         assert_eq!(boxes.button_at(Pos2::new(300.0, 10.0)), None);
     }
 
-    #[test]
-    #[ignore]
-    fn gui_frame_time() {
+    /// A shop screen: a scrolling list of 300 rows (each with a title,
+    /// wrapped description, rich-text price, icon and three buttons) and
+    /// 60 HUD labels. Gives back the tree, its root, the first row's title
+    /// (a clock to change every frame) and the list.
+    fn shop_scene() -> (InstanceTree, InstanceId, InstanceId, InstanceId) {
         let mut tree = InstanceTree::new();
         let root = tree.root();
         let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
@@ -2346,6 +2676,28 @@ mod tests {
             set(&mut tree, l, Property::TextScaled, PropertyValue::Bool(true));
             set(&mut tree, l, Property::Text, PropertyValue::String(format!("Stat {i}: {}", i * 7)));
         }
+        (tree, root, clock.unwrap(), list)
+    }
+
+    #[test]
+    #[ignore]
+    fn gui_frame_time() {
+        // GUI_SCROLL=1 also scrolls the list every frame (nothing kept fits).
+        let scrolling = std::env::var_os("GUI_SCROLL").is_some();
+        // GUI_HUD=1 also changes all 60 HUD labels' text every frame.
+        let hud_ticks = std::env::var_os("GUI_HUD").is_some();
+        // GUI_CHURN=1 also makes and destroys a part in the world every
+        // frame, as a game firing bullets does.
+        let churn = std::env::var_os("GUI_CHURN").is_some();
+        let (mut tree, root, clock, list) = shop_scene();
+        let screen = tree.children(root).unwrap()[0];
+        let huds: Vec<InstanceId> = tree
+            .children(screen)
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|c| tree.name(*c).unwrap().starts_with("Hud"))
+            .collect();
         let ctx = egui::Context::default();
         let input = || egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 900.0))),
@@ -2353,27 +2705,284 @@ mod tests {
         };
         let mut boxes = TextBoxes::default();
         let mut sum = 0.0f64;
-        let frame = |tree: &InstanceTree, boxes: &mut TextBoxes| {
+        let mut draw_s = 0.0f64;
+        let mut tess_s = 0.0f64;
+        let mut frame = |tree: &InstanceTree, boxes: &mut TextBoxes| {
+            let t = std::time::Instant::now();
             let out = ctx.run_ui(input(), |ui| {
                 *boxes = TextBoxes::default();
                 draw(ui, tree, root, ui.max_rect(), None, boxes);
             });
-            ctx.tessellate(out.shapes, out.pixels_per_point).len()
+            let t2 = std::time::Instant::now();
+            draw_s += (t2 - t).as_secs_f64();
+            let n = ctx.tessellate(out.shapes, out.pixels_per_point).len();
+            tess_s += t2.elapsed().as_secs_f64();
+            n
         };
         for _ in 0..5 {
             frame(&tree, &mut boxes);
         }
+        // Best of several rounds: the machine is shared and noisy.
         let n = 40;
-        let start = std::time::Instant::now();
+        let mut best = f64::INFINITY;
         let mut prims = 0;
-        for f in 0..n {
-            tree.set(clock.unwrap(), Property::Text, PropertyValue::String(format!("Time {f}"))).unwrap();
-            prims = frame(&tree, &mut boxes);
+        for round in 0..6 {
+            let start = std::time::Instant::now();
+            for f in 0..n {
+                let text = format!("Time {}", round * n + f);
+                tree.set(clock, Property::Text, PropertyValue::String(text)).unwrap();
+                if churn {
+                    let ws = tree.workspace();
+                    let bullet = gui(&mut tree, ClassKind::Part, ws, "Bullet");
+                    tree.destroy(bullet).unwrap();
+                }
+                if hud_ticks {
+                    for (i, h) in huds.iter().enumerate() {
+                        let text = format!("Stat {i}: {}", round * n + f + i);
+                        tree.set(*h, Property::Text, PropertyValue::String(text)).unwrap();
+                    }
+                }
+                if scrolling {
+                    let at = playlibre_instance::Vec2::new(0.0, ((round * n + f) * 7 % 900) as f32);
+                    tree.set(list, Property::CanvasPosition, PropertyValue::Vec2(at)).unwrap();
+                }
+                prims = frame(&tree, &mut boxes);
+            }
+            best = best.min(start.elapsed().as_secs_f64());
         }
-        let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let ms = best * 1000.0 / n as f64;
         for (_, r) in &boxes.rects {
             sum += (r.min.x + 3.0 * r.min.y + 5.0 * r.max.x + 7.0 * r.max.y) as f64;
         }
-        println!("gui frame {ms:.2} ms, {} rects, {prims} prims, check {sum:.1}", boxes.rects.len());
+        drop(frame);
+        println!(
+            "gui frame {ms:.2} ms (gui {:.2} ms, tessellate {:.2} ms), {} rects, {prims} prims, check {sum:.1}",
+            draw_s * 1000.0 / (6 * n + 5) as f64,
+            tess_s * 1000.0 / (6 * n + 5) as f64,
+            boxes.rects.len()
+        );
+    }
+
+    /// Paints egui's triangles into an RGBA picture on the processor, so a
+    /// GUI can be compared pixel for pixel without a graphics card.
+    fn paint(
+        prims: &[egui::ClippedPrimitive],
+        textures: &std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+        w: usize,
+        h: usize,
+    ) -> Vec<[f32; 4]> {
+        let mut px = vec![[0.18f32, 0.2, 0.24, 1.0]; w * h];
+        for p in prims {
+            let egui::epaint::Primitive::Mesh(mesh) = &p.primitive else { continue };
+            let tex = textures.get(&mesh.texture_id);
+            let clip = p.clip_rect;
+            for tri in mesh.indices.chunks(3) {
+                let v = [
+                    &mesh.vertices[tri[0] as usize],
+                    &mesh.vertices[tri[1] as usize],
+                    &mesh.vertices[tri[2] as usize],
+                ];
+                let (x0, x1) = (
+                    v.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min),
+                    v.iter().map(|v| v.pos.x).fold(f32::MIN, f32::max),
+                );
+                let (y0, y1) = (
+                    v.iter().map(|v| v.pos.y).fold(f32::MAX, f32::min),
+                    v.iter().map(|v| v.pos.y).fold(f32::MIN, f32::max),
+                );
+                let xa = x0.max(clip.min.x).max(0.0).floor() as usize;
+                let xb = (x1.min(clip.max.x).min(w as f32).ceil() as usize).min(w);
+                let ya = y0.max(clip.min.y).max(0.0).floor() as usize;
+                let yb = (y1.min(clip.max.y).min(h as f32).ceil() as usize).min(h);
+                let area = (v[1].pos - v[0].pos).x * (v[2].pos - v[0].pos).y
+                    - (v[1].pos - v[0].pos).y * (v[2].pos - v[0].pos).x;
+                if area.abs() < 1e-9 {
+                    continue;
+                }
+                for y in ya..yb {
+                    for x in xa..xb {
+                        let c = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                        if !clip.contains(c) {
+                            continue;
+                        }
+                        let e = |a: Pos2, b: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                        let (w0, w1, w2) = (
+                            e(v[1].pos, v[2].pos) / area,
+                            e(v[2].pos, v[0].pos) / area,
+                            e(v[0].pos, v[1].pos) / area,
+                        );
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                            continue;
+                        }
+                        let mix = |f: &dyn Fn(&egui::epaint::Vertex) -> f32| {
+                            w0 * f(v[0]) + w1 * f(v[1]) + w2 * f(v[2])
+                        };
+                        let mut src = [0.0f32; 4];
+                        for (i, s) in src.iter_mut().enumerate() {
+                            *s = mix(&|vv| vv.color.to_array()[i] as f32 / 255.0);
+                        }
+                        if let Some(t) = tex {
+                            let (u, vv) = (mix(&|vv| vv.uv.x), mix(&|vv| vv.uv.y));
+                            let tx = ((u * t.size[0] as f32) as usize).min(t.size[0] - 1);
+                            let ty = ((vv * t.size[1] as f32) as usize).min(t.size[1] - 1);
+                            let tc = t.pixels[ty * t.size[0] + tx].to_array();
+                            for i in 0..4 {
+                                src[i] *= tc[i] as f32 / 255.0;
+                            }
+                        }
+                        let d = &mut px[y * w + x];
+                        for i in 0..4 {
+                            d[i] = src[i] + d[i] * (1.0 - src[3]);
+                        }
+                    }
+                }
+            }
+        }
+        px
+    }
+
+    /// Draws the shop through a few frames of scrolling, a ticking clock
+    /// and the pointer over a button, and saves the last frame as raw
+    /// RGBA (1600x900) to GUI_SHOT, to compare the drawing before and
+    /// after a change pixel for pixel.
+    #[test]
+    #[ignore]
+    fn gui_picture() {
+        let Some(out) = std::env::var_os("GUI_SHOT") else { return };
+        let (mut tree, root, clock, list) = shop_scene();
+        let ctx = egui::Context::default();
+        let (w, h) = (1600usize, 900usize);
+        let mut textures = std::collections::HashMap::new();
+        let mut last = Vec::new();
+        let scrolls = [0.0, 0.0, 600.0, 600.0, 250.0, 250.0, 250.0];
+        for (f, at) in scrolls.into_iter().enumerate() {
+            tree.set(clock, Property::Text, PropertyValue::String(format!("Time {f}"))).unwrap();
+            tree.set(
+                list,
+                Property::CanvasPosition,
+                PropertyValue::Vec2(playlibre_instance::Vec2::new(0.0, at)),
+            )
+            .unwrap();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(1000.0, 200.0))],
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let mut boxes = TextBoxes::default();
+                draw(ui, &tree, root, ui.max_rect(), None, &mut boxes);
+            });
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    match delta.pos {
+                        None => {
+                            textures.insert(*id, (**img).clone());
+                        }
+                        Some([x, y]) => {
+                            let t: &mut egui::ColorImage = textures.get_mut(id).unwrap();
+                            for row in 0..img.size[1] {
+                                for col in 0..img.size[0] {
+                                    t.pixels[(y + row) * t.size[0] + x + col] =
+                                        img.pixels[row * img.size[0] + col];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            last = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+        let px = paint(&last, &textures, w, h);
+        let bytes: Vec<u8> =
+            px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        std::fs::write(out, bytes).unwrap();
+        println!("{} batches", last.len());
+    }
+
+    /// Layout and drawing kept from earlier frames must come out the same
+    /// as working everything out afresh, whatever changes in between.
+    #[test]
+    fn kept_layout_matches_a_fresh_one() {
+        let (mut tree, root, clock, list) = shop_scene();
+        let ctx = egui::Context::default();
+        let rows: Vec<InstanceId> = tree.children(list).unwrap().iter().copied().skip(1).collect();
+        let layout = tree.find_first_child_of_class(list, ClassKind::UIListLayout).unwrap().unwrap();
+        type Seen = (Vec<(InstanceId, Rect)>, Vec<(InstanceId, ClassKind, Rect)>, Vec<(InstanceId, Rect)>);
+        let run = |tree: &InstanceTree, fresh: bool| -> Seen {
+            if fresh {
+                MEMO.with_borrow_mut(|m| *m = Memo::default());
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                ..Default::default()
+            };
+            let mut boxes = TextBoxes::default();
+            let _ = ctx.run_ui(input, |ui| {
+                draw(ui, tree, root, ui.max_rect(), None, &mut boxes);
+            });
+            (boxes.rects, boxes.inputs, boxes.found)
+        };
+        let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
+        type Step<'a> = Box<dyn Fn(&mut InstanceTree) + 'a>;
+        let steps: Vec<Step> = vec![
+            Box::new(|_| {}),
+            Box::new(|t| {
+                t.set(clock, Property::Text, PropertyValue::String("a much longer title ".repeat(8))).unwrap()
+            }),
+            Box::new(|t| t.set(rows[5], Property::GuiSize, u2(1.0, -10.0, 0.0, 300.0)).unwrap()),
+            Box::new(|t| {
+                t.set(list, Property::CanvasPosition, PropertyValue::Vec2(Vec2::new(0.0, 900.0))).unwrap()
+            }),
+            Box::new(|t| {
+                t.set(list, Property::CanvasPosition, PropertyValue::Vec2(Vec2::new(0.0, 0.0))).unwrap()
+            }),
+            Box::new(|t| t.set(rows[2], Property::Visible, PropertyValue::Bool(false)).unwrap()),
+            Box::new(|t| t.set_extra(layout, "SortOrder", Some(PropertyValue::Number(0.0))).unwrap()),
+            Box::new(|t| t.set_name(rows[0], "Zzz").unwrap()),
+            Box::new(|t| t.set_name(rows[7], "A first").unwrap()),
+            Box::new(|t| {
+                let pad = t.find_first_child_of_class(rows[1], ClassKind::UIPadding).unwrap().unwrap();
+                t.set(pad, Property::PaddingLeft, PropertyValue::UDim(UDim::new(0.0, 40.0))).unwrap();
+            }),
+            Box::new(|t| {
+                let s = t.create(ClassKind::UIScale, "Scale").unwrap();
+                t.set(s, Property::Scale, PropertyValue::Number(1.5)).unwrap();
+                t.set_parent(s, Some(rows[3])).unwrap();
+            }),
+            Box::new(|t| t.set_parent(rows[4], None).unwrap()),
+            Box::new(|t| t.set_parent(rows[4], Some(list)).unwrap()),
+            Box::new(|t| t.destroy(rows[6]).unwrap()),
+            Box::new(|t| {
+                let b = t.find_first_child_of_class(rows[8], ClassKind::Frame).unwrap().unwrap();
+                let first = t.children(b).unwrap()[1];
+                t.set(first, Property::Text, PropertyValue::String("Buy it now".into())).unwrap();
+            }),
+        ];
+        // Kept rectangles are moved to where their parent is now, so they
+        // can be off by a rounding step from ones worked out in place.
+        let near = |a: Rect, b: Rect| {
+            a == b
+                || [a.min.x - b.min.x, a.min.y - b.min.y, a.max.x - b.max.x, a.max.y - b.max.y]
+                    .iter()
+                    .all(|d| d.abs() < 1e-3)
+        };
+        let same = |a: &Seen, b: &Seen| {
+            a.0.len() == b.0.len()
+                && a.1.len() == b.1.len()
+                && a.2.len() == b.2.len()
+                && a.0.iter().zip(&b.0).all(|(x, y)| x.0 == y.0 && near(x.1, y.1))
+                && a.1.iter().zip(&b.1).all(|(x, y)| x.0 == y.0 && x.1 == y.1 && near(x.2, y.2))
+                && a.2.iter().zip(&b.2).all(|(x, y)| x.0 == y.0 && near(x.1, y.1))
+        };
+        run(&tree, true);
+        for (i, step) in steps.iter().enumerate() {
+            step(&mut tree);
+            let kept = run(&tree, false);
+            let again = run(&tree, false);
+            let fresh = run(&tree, true);
+            assert!(same(&kept, &fresh), "step {i}: kept layout differs");
+            assert!(same(&again, &fresh), "step {i}: second frame differs");
+        }
     }
 }

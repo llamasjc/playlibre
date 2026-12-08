@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 playlibre-instance.workspace = true
 playlibre-engine.workspace = true
 playlibre-script.workspace = true
+foldhash.workspace = true
 bevy = { workspace = true, features = ["webgl2"] }
 bevy_ecs = { version = "0.20", default-features = false }
 bevy_egui = { version = "0.43", default-features = false, features = ["render", "default_fonts"] }
