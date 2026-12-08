@@ -4,10 +4,12 @@
 //! character's limbs should be turned.
 //!
 //! A track plays a built-in clip (`playlibre://wave`), a keyframe sequence
-//! a script registered (or the engine supplied for an asset id), or, for
-//! an asset playlibre can't fetch, the built-in clip that the character's
+//! a script registered (or the engine supplied for an asset id), one read
+//! from the game's animation files (see `crate::anim_files`), or, for an
+//! asset playlibre can't fetch, the built-in clip that the character's
 //! animate script means by the animation's name (its wave, jump, climb and
-//! so on), else nothing for a second.
+//! so on), else nothing for a second. A track whose file is still on its
+//! way from the Hub plays that stand-in until the file arrives.
 
 use std::rc::Rc;
 
@@ -48,6 +50,8 @@ struct Track {
     fade_from: f64,
     /// While stopping: it fades out and then is no longer drawn.
     stopping: bool,
+    /// The address key of a file still on its way: `clip` is a stand-in.
+    waiting: Option<String>,
 }
 
 impl Track {
@@ -82,6 +86,8 @@ pub(crate) struct Tracks {
     sequences: std::collections::HashMap<String, (Option<InstanceId>, Rc<Motion>)>,
     /// How many sequences scripts have registered.
     temp: u64,
+    /// Animation files looked for (see `crate::anim_files`).
+    files: crate::anim_files::Files,
 }
 
 /// The order tracks are drawn in: `Core` under everything, then by number.
@@ -361,7 +367,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         let animation =
             as_instance(&animation).ok_or_else(|| runtime_err("LoadAnimation expects an Animation"))?;
         require_class(lua, animation, ClassKind::Animation, names::LOAD_ANIMATION)?;
-        let clip = motion_for(lua, animation)?;
+        let (clip, waiting) = motion_for(lua, animation)?;
         let host = host(lua);
         let now = host.clock.get();
         let mut tracks = host.animations.borrow_mut();
@@ -383,6 +389,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             fade: 0.0,
             fade_from: now,
             stopping: false,
+            waiting,
         });
         Ok(LuaTrack::new(id, &tracks.held))
     })?;
@@ -457,8 +464,9 @@ pub(crate) fn register(lua: &Lua, id: &str, sequence: InstanceId) -> mlua::Resul
     Ok(())
 }
 
-/// What an `Animation` plays: see the top of this file.
-fn motion_for(lua: &Lua, animation: InstanceId) -> mlua::Result<Rc<Motion>> {
+/// What an `Animation` plays (see the top of this file), and the address
+/// key of its file if that is still on its way.
+fn motion_for(lua: &Lua, animation: InstanceId) -> mlua::Result<(Rc<Motion>, Option<String>)> {
     let host = host(lua);
     let (id, own_name, holder_name) = {
         let tree = host.tree.borrow();
@@ -474,7 +482,7 @@ fn motion_for(lua: &Lua, animation: InstanceId) -> mlua::Result<Rc<Motion>> {
         (id, name(animation), holder)
     };
     if let Some(clip) = clip(&id) {
-        return Ok(Rc::new(Motion::built_in(clip)));
+        return Ok((Rc::new(Motion::built_in(clip)), None));
     }
     // A built-in name that isn't one is a mistake worth saying.
     if playlibre_instance::animation::built_in_name(&id).is_some() {
@@ -483,13 +491,86 @@ fn motion_for(lua: &Lua, animation: InstanceId) -> mlua::Result<Rc<Motion>> {
         )));
     }
     if let Some((_, motion)) = host.animations.borrow().sequences.get(&id_key(&id)) {
-        return Ok(motion.clone());
+        return Ok((motion.clone(), None));
     }
+    let waiting = match from_file(lua, &id, false) {
+        Lookup::Motion(motion) => return Ok((motion, None)),
+        Lookup::Waiting => Some(id_key(&id)),
+        Lookup::Missing => None,
+    };
     let by_name = names::BY_NAME
         .iter()
         .find(|(n, _)| *n == own_name || *n == holder_name)
         .and_then(|(_, built_in)| clip(&format!("{}{built_in}", playlibre_instance::animation::BUILT_IN)));
-    Ok(Rc::new(Motion::built_in(by_name.unwrap_or(&SILENT))))
+    Ok((Rc::new(Motion::built_in(by_name.unwrap_or(&SILENT))), waiting))
+}
+
+enum Lookup {
+    Motion(Rc<Motion>),
+    Waiting,
+    Missing,
+}
+
+/// The game's animation file for address `id`, read and registered.
+fn from_file(lua: &Lua, id: &str, again: bool) -> Lookup {
+    use crate::anim_files::Found;
+    if id.trim().is_empty() {
+        return Lookup::Missing;
+    }
+    let host = host(lua);
+    let key = id_key(id);
+    let now = host.clock.get();
+    let found = {
+        let mut tree = host.tree.borrow_mut();
+        host.animations.borrow_mut().files.find(&mut tree, id, &key, now, again)
+    };
+    match found {
+        Found::Sequence(sequence) => match from_sequence(lua, sequence) {
+            Ok(motion) => {
+                let motion = Rc::new(motion);
+                host.animations.borrow_mut().sequences.insert(key, (Some(sequence), motion.clone()));
+                Lookup::Motion(motion)
+            }
+            Err(_) => Lookup::Missing,
+        },
+        Found::Waiting => Lookup::Waiting,
+        Found::Missing => Lookup::Missing,
+    }
+}
+
+/// Looks again for files still on their way, and starts fetching the ones
+/// the workspace lists. Tracks whose file arrived play it from where they
+/// are, rather than their stand-in.
+fn look_for_files(lua: &Lua) {
+    let host = host(lua);
+    let now = host.clock.get();
+    let ids: Vec<String> = {
+        let mut tracks = host.animations.borrow_mut();
+        if !tracks.files.due(now) {
+            return;
+        }
+        let tree = host.tree.borrow();
+        let mut ids = tracks.files.new_listed(&tree);
+        ids.retain(|key| !tracks.sequences.contains_key(key));
+        ids.extend(tracks.files.waiting.values().map(|(id, _)| id.clone()));
+        ids
+    };
+    for id in ids {
+        let Lookup::Motion(motion) = from_file(lua, &id, true) else { continue };
+        let key = id_key(&id);
+        let mut tracks = host.animations.borrow_mut();
+        for t in tracks.tracks.iter_mut().filter(|t| t.waiting.as_deref() == Some(key.as_str())) {
+            // What a script set stays; what came from the stand-in follows the file.
+            if t.looped == t.clip.looped {
+                t.looped = motion.looped;
+            }
+            if t.priority == t.clip.priority {
+                t.priority = motion.priority;
+            }
+            t.clip = motion.clone();
+            t.waiting = None;
+        }
+    }
 }
 
 /// An animator's (or humanoid's) animation methods.
@@ -513,6 +594,7 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
 /// Ends tracks that ran out, firing their `Stopped`, and forgets tracks
 /// whose humanoid is gone or that no script holds and aren't playing.
 pub(crate) fn step(lua: &Lua) {
+    look_for_files(lua);
     let mut forgotten = Vec::new();
     let mut reached = Vec::new();
     let ended: Vec<u64> = {
@@ -673,7 +755,16 @@ pub(crate) fn pose_over(lua: &Lua, humanoid: InstanceId, base: Pose) -> Option<P
 pub(crate) fn sample(lua: &Lua, id: &str, time: f32, base: Pose) -> Option<(Pose, f32)> {
     let motion = match clip(id) {
         Some(c) => Rc::new(Motion::built_in(c)),
-        None => host(lua).animations.borrow().sequences.get(&id_key(id))?.1.clone(),
+        None => {
+            let known = host(lua).animations.borrow().sequences.get(&id_key(id)).map(|s| s.1.clone());
+            match known {
+                Some(motion) => motion,
+                None => match from_file(lua, id, false) {
+                    Lookup::Motion(motion) => motion,
+                    Lookup::Waiting | Lookup::Missing => return None,
+                },
+            }
+        }
     };
     if motion.is_still() {
         return None;

@@ -23,6 +23,8 @@ pub fn dir() -> PathBuf {
 
 pub fn start(hub: &str) {
     start_at(hub, dir());
+    // Animation files saved by the other engine, beside a game.
+    playlibre_script::set_animation_reader(Some(playlibre_rbx::animation_model));
 }
 
 fn start_at(hub: &str, dir: PathBuf) {
@@ -63,11 +65,22 @@ fn work() {
     }
 }
 
+/// Names that stay as they are: animation addresses go through the
+/// workspace's list of animation files instead (see [`animations`]), so
+/// scripts that name an animation by its number still find it.
+fn kept_as_is(key: &str) -> bool {
+    key == playlibre_instance::Property::AnimationId.file_name()
+        || key == playlibre_instance::ANIMATION_ASSET
+        || key == playlibre_instance::ANIMATION_FILES
+}
+
 fn each_name(node: &mut Json, f: &mut dyn FnMut(&mut String)) {
     for key in ["properties", "extras"] {
         if let Some(Json::Object(map)) = node.get_mut(key) {
-            for value in map.values_mut() {
-                if let Json::String(s) = value {
+            for (name, value) in map.iter_mut() {
+                if let Json::String(s) = value
+                    && !kept_as_is(name)
+                {
                     f(s);
                 }
             }
@@ -80,8 +93,113 @@ fn each_name(node: &mut Json, f: &mut dyn FnMut(&mut String)) {
     }
 }
 
+/// Every node holding a keyframe sequence brought in for an animation
+/// address: the address and the node.
+fn each_sequence<'a>(node: &'a Json, out: &mut Vec<(String, &'a Json)>) {
+    if let Some(Json::String(address)) =
+        node.get("extras").and_then(|e| e.get(playlibre_instance::ANIMATION_ASSET))
+    {
+        out.push((address.clone(), node));
+        return;
+    }
+    for child in node.get("children").and_then(Json::as_array).into_iter().flatten() {
+        each_sequence(child, out);
+    }
+}
+
+/// A sequence node on its own, as a model file players' computers read.
+fn sequence_file(node: &Json) -> Vec<u8> {
+    let mut node = node.clone();
+    if let Some(Json::Object(extras)) = node.get_mut("extras") {
+        extras.remove(playlibre_instance::ANIMATION_ASSET);
+        if extras.is_empty() {
+            node.as_object_mut().map(|n| n.remove("extras"));
+        }
+    }
+    let doc = serde_json::json!({
+        "format": playlibre_instance::place::FORMAT,
+        "version": playlibre_instance::place::VERSION,
+        "children": [node],
+    });
+    doc.to_string().into_bytes()
+}
+
+/// The game's own animations, each as a file for the Hub: the sequences
+/// brought in when it was imported or dropped in, then animation files
+/// beside it (`assets/<number>.rbxm`) for numbers only its scripts name.
+/// Returns the files by address key.
+fn animations(doc: &Json) -> HashMap<String, Vec<u8>> {
+    let mut found = Vec::new();
+    each_sequence(doc, &mut found);
+    let mut files: HashMap<String, Vec<u8>> = found
+        .into_iter()
+        .map(|(address, node)| (playlibre_script::animation_key(&address), sequence_file(node)))
+        .collect();
+    for dir in pictures::asset_folders() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let (Some(number), Some(ending)) = (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase),
+            ) else {
+                continue;
+            };
+            if !number.bytes().all(|b| b.is_ascii_digit())
+                || !pictures::ANIMATION_ENDINGS.contains(&ending.as_str())
+                || files.contains_key(number)
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let model = if bytes.first() == Some(&b'{') {
+                Some(bytes)
+            } else {
+                playlibre_rbx::animation_model(&bytes).map(String::into_bytes)
+            };
+            if let Some(model) = model {
+                files.insert(number.to_owned(), model);
+            }
+        }
+    }
+    files
+}
+
+/// Puts the game's animations on the Hub and lists them on the workspace
+/// (see [`playlibre_instance::ANIMATION_FILES`]), so players' computers can
+/// fetch them: the sequences themselves stay in the server's storage.
+fn upload_animations(client: &HubClient, doc: &mut Json) -> Result<(), String> {
+    let files = animations(doc);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let hashes: Vec<String> = files.values().map(|b| asset_hash(b)).collect();
+    let missing = client.missing_assets(&hashes)?;
+    let mut list = serde_json::Map::new();
+    for (key, bytes) in &files {
+        let hash = asset_hash(bytes);
+        if missing.contains(&hash) {
+            client.put_asset(bytes)?;
+        }
+        list.insert(key.clone(), Json::String(format!("{ASSET_PREFIX}{hash}.anim")));
+    }
+    let workspace = playlibre_instance::ClassKind::Workspace.file_name();
+    let node = doc
+        .get_mut("children")
+        .and_then(Json::as_array_mut)
+        .and_then(|c| c.iter_mut().find(|n| n.get("class").and_then(Json::as_str) == Some(workspace)))
+        .and_then(Json::as_object_mut)
+        .ok_or("the game has no workspace")?;
+    let extras = node.entry("extras").or_insert_with(|| Json::Object(Default::default()));
+    if let Json::Object(extras) = extras {
+        let text = Json::Object(list).to_string();
+        extras.insert(playlibre_instance::ANIMATION_FILES.to_owned(), Json::String(text));
+    }
+    Ok(())
+}
+
 pub fn upload(client: &HubClient, place: &str) -> Result<String, String> {
     let mut doc: Json = serde_json::from_str(place).map_err(|e| e.to_string())?;
+    upload_animations(client, &mut doc)?;
     let mut files: HashMap<String, (String, String, Vec<u8>)> = HashMap::new();
     each_name(&mut doc, &mut |name| {
         if !files.contains_key(name.as_str())
@@ -149,6 +267,43 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_games_animations_go_to_the_hub_and_are_listed_for_players() {
+        use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, place};
+        let hub = playlibre_hub::start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let client = HubClient::new(&hub.url());
+        let mut tree = InstanceTree::new();
+        let storage = tree.service(ClassKind::ServerStorage).unwrap();
+        let sequence = tree.create(ClassKind::Folder, "Slash").unwrap();
+        tree.set_parent(sequence, Some(storage)).unwrap();
+        let address = PropertyValue::String("rbxassetid://91".into());
+        tree.set_extra(sequence, playlibre_instance::ANIMATION_ASSET, Some(address.clone())).unwrap();
+        let animation = tree.create(ClassKind::Animation, "Slash").unwrap();
+        tree.set(animation, Property::AnimationId, address).unwrap();
+        tree.set_parent(animation, Some(tree.workspace())).unwrap();
+        let published = upload(&client, &place::save(&tree).unwrap()).unwrap();
+
+        let (back, _) = place::load(&published).unwrap();
+        let ws = back.workspace();
+        let Ok(Some(PropertyValue::String(list))) = back.get_extra(ws, playlibre_instance::ANIMATION_FILES)
+        else {
+            panic!("no list in {published}");
+        };
+        let list: serde_json::Map<String, Json> = serde_json::from_str(&list).unwrap();
+        let name = list["91"].as_str().unwrap();
+        let hash = name.strip_prefix(ASSET_PREFIX).and_then(|n| n.strip_suffix(".anim")).unwrap();
+        // The address itself stays, so scripts naming the number still match.
+        let kept = back.find_first_child(ws, "Slash").unwrap().unwrap();
+        assert_eq!(back.get_string(kept, Property::AnimationId).as_deref(), Some("rbxassetid://91"));
+        // The file is the sequence on its own, without the server's mark.
+        let file = String::from_utf8(client.asset(hash).unwrap()).unwrap();
+        assert!(!file.contains(playlibre_instance::ANIMATION_ASSET), "{file}");
+        let mut player = InstanceTree::new();
+        let at = player.workspace();
+        let (made, _) = place::insert_model(&mut player, &file, at).unwrap();
+        assert_eq!(player.name(made[0]).unwrap(), "Slash");
+    }
 
     #[test]
     fn published_files_go_to_the_hub_and_come_back() {

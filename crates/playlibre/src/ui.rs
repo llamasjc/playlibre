@@ -5332,6 +5332,28 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             let mut tree = tree_rc.borrow_mut();
             editor.history.begin_edit(&tree, now);
             let ws = tree.workspace();
+            match crate::open::add_animation(&mut tree, &path, ws) {
+                Ok(Some((animation, address))) => {
+                    drop(tree);
+                    editor.dirty = true;
+                    editor.selection = Some(animation);
+                    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    log(
+                        engine,
+                        LogLevel::Info,
+                        format!(
+                            "Added the animation {name}. Animations with the address {address} play it, and publishing puts it on the Hub for players."
+                        ),
+                    );
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    drop(tree);
+                    log(engine, LogLevel::Error, format!("Could not add {}: {e}", path.display()));
+                    return;
+                }
+            }
             let done = crate::open::insert_model(&mut tree, &path, ws);
             drop(tree);
             match done {
