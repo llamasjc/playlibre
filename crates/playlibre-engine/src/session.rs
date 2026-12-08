@@ -113,6 +113,9 @@ pub enum LogLevel {
     Error,
 }
 
+/// The most `PlayLocalSound` copies kept waiting to be played.
+const MOST_LOCAL_SOUNDS: usize = 64;
+
 /// A line for the output panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
@@ -368,6 +371,8 @@ pub struct PlaySession {
     pub(crate) emits: Vec<(InstanceId, u32)>,
     /// Sounds that `Play` or `Stop` sent back to their beginning.
     sound_restarts: Vec<InstanceId>,
+    /// Sounds `SoundService:PlayLocalSound` started, not yet playing.
+    local_sounds: Vec<playlibre_script::LocalSound>,
     /// The GUI objects under the pointer, outermost first.
     hovered: Vec<InstanceId>,
     /// The workspace camera the view follows or obeys.
@@ -439,6 +444,7 @@ impl PlaySession {
             blasts: Vec::new(),
             emits: Vec::new(),
             sound_restarts: Vec::new(),
+            local_sounds: Vec::new(),
             hovered: Vec::new(),
             camera: None,
             npcs: Default::default(),
@@ -1507,6 +1513,11 @@ impl PlaySession {
         std::mem::take(&mut self.sound_restarts)
     }
 
+    /// Sounds `SoundService:PlayLocalSound` started since the last call.
+    pub fn take_local_sounds(&mut self) -> Vec<playlibre_script::LocalSound> {
+        std::mem::take(&mut self.local_sounds)
+    }
+
     /// A sound played to its end: it stops and fires `Ended`.
     pub fn sound_ended(&mut self, sound: InstanceId) {
         let errors = self.runtime.sound_ended(sound);
@@ -2078,6 +2089,10 @@ impl PlaySession {
             }
             self.emits.extend(self.runtime.take_emit_requests());
             self.sound_restarts.extend(self.runtime.take_sound_restarts());
+            self.local_sounds.extend(self.runtime.take_local_sounds());
+            // Nothing takes them where nobody listens (a server on its own).
+            let extra = self.local_sounds.len().saturating_sub(MOST_LOCAL_SOUNDS);
+            self.local_sounds.drain(..extra);
             for (seat, humanoid) in self.runtime.take_sit_requests() {
                 for avatar in &mut self.avatars {
                     if let Some(c) = avatar.character.filter(|c| c.humanoid == humanoid && !c.is_dead(&tree))

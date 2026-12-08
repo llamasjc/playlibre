@@ -56,7 +56,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 7: the material service (and the material variants in it) is shared.
 /// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
 ///    binary datagrams (see [`motion_datagrams`]).
-pub const PROTOCOL: u64 = 8;
+/// 9: the sound service (and the sounds and sound groups in it) is shared.
+pub const PROTOCOL: u64 = 9;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -127,7 +128,7 @@ const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
 
 /// The services whose contents every computer sees.
-const SHARED: [ClassKind; 7] = [
+const SHARED: [ClassKind; 8] = [
     ClassKind::Workspace,
     ClassKind::Players,
     ClassKind::ReplicatedStorage,
@@ -135,6 +136,7 @@ const SHARED: [ClassKind; 7] = [
     ClassKind::Lighting,
     ClassKind::Teams,
     ClassKind::MaterialService,
+    ClassKind::SoundService,
 ];
 
 /// Classes that stay on the computer they are on: each has its own camera
@@ -5399,7 +5401,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (8, 11814724894969732238),
+            (9, 5907860378869435476),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

@@ -942,6 +942,90 @@ fn sounds_play_stop_and_end() {
 }
 
 #[test]
+fn sounds_in_the_sound_service_play_everywhere() {
+    let mut tree = world();
+    let service = tree.service(ClassKind::SoundService).unwrap();
+    let music = tree.create(ClassKind::Sound, "Music").unwrap();
+    tree.set(music, Property::SoundId, PropertyValue::String("playlibre://chime".into())).unwrap();
+    tree.set(music, Property::Volume, PropertyValue::Number(1.0)).unwrap();
+    tree.set_parent(music, Some(service)).unwrap();
+    script(
+        &mut tree,
+        "Sounds",
+        r#"
+        local service = game:GetService("SoundService")
+        assert(service == game.SoundService and service.ClassName == "SoundService")
+        assert(service.RolloffScale == 1)
+        service.RolloffScale = 2
+        local music = service.Music
+        local outer = Instance.new("SoundGroup")
+        outer.Name = "All"
+        outer.Volume = 0.5
+        outer.Parent = service
+        local inner = Instance.new("SoundGroup")
+        inner.Name = "Music"
+        inner.Volume = 0.4
+        inner.Parent = outer
+        music.SoundGroup = inner
+        music:Play()
+
+        -- Only sitting in a group isn't being in it.
+        local click = Instance.new("Sound")
+        click.Name = "Click"
+        click.SoundId = "playlibre://chime"
+        click.Volume = 0.8
+        click.Parent = outer
+        click:Play()
+
+        local copy = Instance.new("Sound")
+        copy.SoundId = "playlibre://chime"
+        copy.Volume = 0.3
+        copy.PlaybackSpeed = 2
+        service:PlayLocalSound(copy)
+        assert(not copy.Playing)
+        copy:Destroy()
+        print("group volume", Instance.new("SoundGroup").Volume)
+        print("asked")
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let shared = session.runtime().tree().clone();
+    session.step(DT, CharacterInput::default());
+    let log: Vec<String> = session.take_log().into_iter().map(|e| e.text).collect();
+    assert!(log.contains(&"asked".to_string()), "{log:?}");
+    // What an untouched group does to its sounds' volume, as the engine assumes.
+    assert!(log.contains(&"group volume 0.5".to_string()), "{log:?}");
+
+    // Heard the same however far away the camera is.
+    let heard = playlibre_engine::sounds::audible_sounds(
+        &shared.borrow(),
+        Some(bevy::math::Vec3::new(500.0, 5.0, 500.0)),
+    );
+    let volume = |name: &str| {
+        let tree = shared.borrow();
+        heard
+            .iter()
+            .find(|(id, _)| tree.name(*id).is_ok_and(|n| n == name))
+            .map(|(_, s)| (s.playing, s.position.is_none(), s.volume))
+    };
+    let (playing, flat, music_volume) = volume("Music").expect("music is heard");
+    assert!(playing && flat);
+    assert!((music_volume - 0.2).abs() < 1e-5, "1 x 0.4 x 0.5: {music_volume}");
+    let (playing, flat, click_volume) = volume("Click").expect("the click is heard");
+    assert!(playing && flat);
+    assert!((click_volume - 0.8).abs() < 1e-5, "{click_volume}");
+
+    let service = shared.borrow().service(ClassKind::SoundService).unwrap();
+    assert_eq!(shared.borrow().get_extra(service, "RolloffScale"), Ok(Some(PropertyValue::Number(2.0))));
+
+    let copies = session.take_local_sounds();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(copies[0].sound_id, "playlibre://chime");
+    assert!((copies[0].volume - 0.3).abs() < 1e-6 && (copies[0].speed - 2.0).abs() < 1e-6);
+    assert!(session.take_local_sounds().is_empty());
+}
+
+#[test]
 fn sound_effects_reach_the_renderer() {
     let mut tree = world();
     let bell = part(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));

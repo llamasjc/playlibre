@@ -319,6 +319,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|_, corners: Vec<f32>| Ok(playlibre_instance::solid::triangles_id(&corners)))?,
     )?;
     layer.set(
+        "play_local_sound",
+        lua.create_function(|lua, sound: Value| crate::sound::play_local(lua, sound))?,
+    )?;
+    layer.set(
         "set_sound_group",
         lua.create_function(|lua, (sound, group): (Value, Value)| {
             let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };

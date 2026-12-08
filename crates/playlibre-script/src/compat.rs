@@ -4,10 +4,7 @@
 //! the action service, and services with little or nothing behind them yet
 //! (purchases, teleports) that answer harmlessly instead of failing.
 
-use mlua::{
-    Function, Lua, MetaMethod, MultiValue, ObjectLike, Table, UserData, UserDataFields, UserDataMethods,
-    Value,
-};
+use mlua::{Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
 use playlibre_instance::{
     CFrame, ClassKind, Color3, EnumKind, EnumValue, InstanceId, Property, PropertyValue, Rotation,
     UserInputState, Vec2, Vec3, geometry,
@@ -1014,7 +1011,6 @@ pub(crate) fn get_service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> 
         MARKETPLACE_SERVICE,
         BADGE_SERVICE,
         TELEPORT_SERVICE,
-        SOUND_SERVICE,
         PHYSICS_SERVICE,
         GUI_SERVICE,
         TEXT_SERVICE,
@@ -1509,14 +1505,6 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
         }
         BADGE_SERVICE => badge_service(lua, &t)?,
         TELEPORT_SERVICE => teleport_service(lua, &t)?,
-        SOUND_SERVICE => {
-            method(lua, &t, PLAY_LOCAL_SOUND, |_, sound: Value| {
-                if let Value::UserData(ud) = sound {
-                    ud.call_method::<()>(names::sound::PLAY, ())?;
-                }
-                Ok(())
-            })?;
-        }
         PHYSICS_SERVICE => physics_service(lua, &t)?,
         GUI_SERVICE => {
             method(lua, &t, IS_TEN_FOOT_INTERFACE, |_, ()| Ok(false))?;

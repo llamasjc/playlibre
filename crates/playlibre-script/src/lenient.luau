@@ -5364,24 +5364,6 @@ local SERVICE_EXTRAS = {
 			UnbindActivate = NOOP,
 		},
 	},
-	SoundService = {
-		props = {
-			AmbientReverb = "ReverbType.NoReverb",
-			DistanceFactor = 3.33,
-			DopplerScale = 1,
-			RolloffScale = 1,
-			RespectFilteringEnabled = true,
-		},
-		methods = {
-			GetMixerTime = function()
-				return time()
-			end,
-			SetListener = NOOP,
-			GetListener = function()
-				return Enum.ListenerType.Camera, nil
-			end,
-		},
-	},
 	MarketplaceService = {
 		signals = { "PromptPremiumPurchaseFinished", "ProcessReceiptFinished" },
 		methods = {
@@ -5657,6 +5639,28 @@ add(methods, "MaterialService", {
 	end,
 	SetBaseMaterialOverride = function(self, material, name)
 		L.set_material_override(self, material_name(material), tostring(name or ""))
+	end,
+})
+
+-- The sound service is a real service: what's in it is heard everywhere.
+add(props, "SoundService", {
+	AmbientReverb = "ReverbType.NoReverb",
+	DistanceFactor = 3.33,
+	DopplerScale = 1,
+	RolloffScale = 1,
+	RespectFilteringEnabled = true,
+	VolumetricAudio = "VolumetricAudio.Automatic",
+})
+add(methods, "SoundService", {
+	PlayLocalSound = function(_, sound)
+		L.play_local_sound(sound)
+	end,
+	GetMixerTime = function()
+		return time()
+	end,
+	SetListener = NOOP,
+	GetListener = function()
+		return Enum.ListenerType.Camera, nil
 	end,
 })
 

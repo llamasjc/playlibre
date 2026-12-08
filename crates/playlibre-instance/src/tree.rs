@@ -485,6 +485,7 @@ impl InstanceTree {
                 ClassKind::ServerStorage => "ServerStorage",
                 ClassKind::StarterPlayer => "StarterPlayer",
                 ClassKind::MaterialService => "MaterialService",
+                ClassKind::SoundService => "SoundService",
                 _ => unreachable!("every service has a name"),
             };
             let id = tree.alloc(InstanceData::new(class, name.into()));

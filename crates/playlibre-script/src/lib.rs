@@ -70,6 +70,7 @@ pub use net::{
     NetMessage, NetRole, UNRELIABLE_LIMIT, UNRELIABLE_REMOTE_EVENT, decode as decode_net_value,
     encode as encode_net_value, is_unreliable, map_instances, wire_size,
 };
+pub use sound::LocalSound;
 pub use world::{
     BadgeInfo, GameIdentity, JoinData, PassInfo, ProductInfo, ReceiptInfo, Teleport, VelocityRequest,
 };
@@ -529,6 +530,11 @@ impl ScriptRuntime {
     /// since the last call.
     pub fn take_sound_restarts(&self) -> Vec<InstanceId> {
         sound::take_sound_restarts(&self.lua)
+    }
+
+    /// Takes the sounds `SoundService:PlayLocalSound` started since the last call.
+    pub fn take_local_sounds(&self) -> Vec<LocalSound> {
+        sound::take_local_sounds(&self.lua)
     }
 
     /// A sound played to its end: sets `Playing` to false and fires `Ended`.
