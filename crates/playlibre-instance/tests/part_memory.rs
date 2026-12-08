@@ -1,5 +1,5 @@
 //! How much memory a big map's parts take in the tree: a part should cost
-//! well under a kilobyte, so a 60,000-part map fits on a small tablet.
+//! well under half a kilobyte, so a 60,000-part map fits on a small tablet.
 //! `cargo test --release -p playlibre-instance --test part_memory -- --nocapture`
 //! prints the bytes per part.
 
@@ -41,7 +41,7 @@ fn a_part_takes_little_memory() {
     println!("part memory: {per_part:.0} bytes a part ({parts} parts in {MODELS} models)");
     // (Only where the process's memory can be read.)
     if before > 0.0 {
-        assert!(per_part < 750.0, "{per_part:.0} bytes a part");
+        assert!(per_part < 450.0, "{per_part:.0} bytes a part");
     }
     drop(tree);
 }

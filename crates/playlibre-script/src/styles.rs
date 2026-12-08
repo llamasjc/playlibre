@@ -126,7 +126,7 @@ pub(crate) fn add_to_layer(lua: &Lua, layer: &Table) -> mlua::Result<()> {
                 let tree = host(lua).tree.borrow();
                 let Ok(extras) = tree.extras(id) else { return Ok(out) };
                 extras
-                    .range(prefix.clone()..)
+                    .from_name(&prefix)
                     .take_while(|(k, _)| k.starts_with(&prefix))
                     .map(|(k, v)| (k[prefix.len()..].to_owned(), v.clone()))
                     .collect()

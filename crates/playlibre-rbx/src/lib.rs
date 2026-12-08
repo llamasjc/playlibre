@@ -357,6 +357,7 @@ pub fn open(path: &Path) -> Result<(InstanceTree, Report), ImportError> {
     importer.report.notes = notes;
     let report = importer.place(&mut tree);
     tree.drain_changes();
+    tree.trim();
     // Freeing the file's copy of a big game takes a tenth of a second; no
     // one waits on it (with no thread to be had, it's freed here).
     #[cfg(not(target_arch = "wasm32"))]

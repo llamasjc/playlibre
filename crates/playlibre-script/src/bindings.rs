@@ -2608,9 +2608,13 @@ impl UserData for ConnectionHandle {
     }
 }
 
+/// A handler to run: its script, the instance it belongs to and its function.
+type Handler = (Rc<str>, Option<InstanceId>, mlua::Result<Function>);
+
 pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
-    let handlers: Vec<(Rc<str>, Option<InstanceId>, mlua::Result<Function>)> = {
+    // (Almost every signal has one or two handlers: those need no memory.)
+    let handlers: smallvec::SmallVec<[Handler; 2]> = {
         let host = host(lua);
         let tree = host.tree.borrow();
         host.connections
@@ -2640,8 +2644,13 @@ pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Resul
             return;
         }
     };
-    for (script, owner, handler) in handlers {
-        let result = handler.and_then(|f| spawn_named(lua, f, args.clone(), &script, owner));
+    // The last handler gets the arguments themselves; the others a copy.
+    let mut args = Some(args);
+    let last = handlers.len() - 1;
+    for (i, (script, owner, handler)) in handlers.into_iter().enumerate() {
+        let these =
+            if i == last { args.take().unwrap_or_default() } else { args.clone().unwrap_or_default() };
+        let result = handler.and_then(|f| spawn_named(lua, f, these, &script, owner));
         if let Err(err) = result {
             host(lua)
                 .errors
@@ -3581,8 +3590,8 @@ fn script_homes(
     id: InstanceId,
     role: crate::net::NetRole,
     me: Option<InstanceId>,
-) -> Vec<ClassKind> {
-    let mut homes = Vec::new();
+) -> smallvec::SmallVec<[ClassKind; 2]> {
+    let mut homes = smallvec::SmallVec::new();
     let mut at = tree.parent(id).ok().flatten();
     while let Some(a) = at {
         let Ok(class) = tree.class(a) else { break };
@@ -4045,7 +4054,7 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                     let mut moved = Vec::new();
                     if !left.is_empty() || !arrived.is_empty() {
                         moved.push(*id);
-                        moved.extend(tree.descendants(*id).unwrap_or_default());
+                        let _ = tree.descendants_into(*id, &mut moved);
                     }
                     (moved, left, arrived)
                 };
