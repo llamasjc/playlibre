@@ -125,6 +125,111 @@ fn work_out(source: &str) -> (String, Shielded) {
     (source.to_owned(), Shielded::AsWritten)
 }
 
+/// `source` made as hard to read as this can while it runs the same, for
+/// the copy of a game that hosts get (see [`harden_place`]): on top of what
+/// [`shield`] does, every quoted string is written as byte escapes and
+/// `a.b` becomes `a["\98"]` (but in function names and the start of
+/// global chains such as `game.Workspace`, which Luau looks up in one
+/// step). Each step is checked as [`shield`]'s are (the same bytecode),
+/// dropping the last ones until the check passes. Lines stay where they
+/// were: Luau keeps the line each function starts on even in bytecode
+/// without debug information, so joining lines can't be checked. Hosts' servers run their own copy, so unlike
+/// players they could be sent bytecode, but bytecode from a game's creator
+/// could take over a host's computer just as a host's could a player's.
+/// Returns the code and whether anything beyond [`shield`] stuck.
+pub fn harden(source: &str) -> (String, bool) {
+    if source.trim().is_empty() {
+        return (String::new(), true);
+    }
+    let Some(original) = bytecode(source) else {
+        return (source.to_owned(), false);
+    };
+    let tree = full_moon::parse_fallible(source, full_moon::LuaVersion::luau()).into_result().ok();
+    let renames = tree.as_ref().and_then(local_names);
+    // `a.b` and `a["b"]` read the same field but Luau numbers their
+    // constants differently, so code with fields written as `a["b"]` is
+    // checked against the original written the same way (nothing else
+    // changed), not against the original itself.
+    let tries = [
+        Hard { strings: true, fields: true },
+        Hard { strings: true, fields: false },
+        Hard { strings: false, fields: false },
+    ];
+    for renames in [renames.clone(), None].into_iter().flatten().chain(std::iter::once(HashMap::new())) {
+        // The same locals, keeping their names (which locals there are
+        // decides which chains keep their dots).
+        let same_names: HashMap<usize, String> = renames
+            .keys()
+            .filter_map(|&at| {
+                let name = source.get(at..)?;
+                let len = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(name.len());
+                Some((at, name[..len].to_owned()))
+            })
+            .collect();
+        let fields_only = write_with(source, &same_names, Hard { strings: false, fields: true })
+            .and_then(|code| bytecode(&code));
+        for hard in tries {
+            let want = if hard.fields { fields_only.as_ref() } else { Some(&original) };
+            if let Some(want) = want
+                && let Some(out) = write_with(source, &renames, hard)
+                && bytecode(&out).as_ref() == Some(want)
+            {
+                return (out, true);
+            }
+        }
+    }
+    (shield(source).0.to_string(), false)
+}
+
+/// Every script in a saved place (the `Source` of each script) made hard to
+/// read with [`harden`], on every core. Returns the place and how many
+/// scripts were hardened out of how many.
+pub fn harden_place(tree: &mut playlibre_instance::InstanceTree) -> (usize, usize) {
+    use playlibre_instance::{Property, PropertyValue};
+    let root = tree.root();
+    let scripts: Vec<(playlibre_instance::InstanceId, String)> = tree
+        .descendants(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| match tree.get(id, Property::Source) {
+            Ok(PropertyValue::String(code)) if !code.trim().is_empty() => Some((id, code.to_string())),
+            _ => None,
+        })
+        .collect();
+    let total = scripts.len();
+    let work = Mutex::new(scripts);
+    let done = Mutex::new(Vec::with_capacity(total));
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 16);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let Some((id, code)) = work.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                        break;
+                    };
+                    let (out, hardened) = harden(&code);
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push((id, out, hardened));
+                }
+            });
+        }
+    });
+    let mut hardened = 0;
+    for (id, out, ok) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        hardened += usize::from(ok);
+        let _ = tree.set(id, Property::Source, PropertyValue::String(out));
+    }
+    (hardened, total)
+}
+
+/// How far [`write_with`] goes beyond [`write`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Hard {
+    /// Quoted strings as decimal byte escapes.
+    strings: bool,
+    /// `a.b` as `a["b"]` (written as escapes), outside function names.
+    fields: bool,
+}
+
 /// The code's bytecode with no debug information: only what it does,
 /// nothing about how it was written.
 fn bytecode(source: &str) -> Option<Vec<u8>> {
@@ -136,29 +241,120 @@ fn bytecode(source: &str) -> Option<Vec<u8>> {
 /// space or the line breaks it had, and the tokens at `renames` (by where
 /// they start) given their new names.
 fn write(source: &str, renames: &HashMap<usize, String>) -> Option<String> {
-    use full_moon::tokenizer::{Lexer, LexerResult};
+    write_with(source, renames, Hard::default())
+}
+
+fn write_with(source: &str, renames: &HashMap<usize, String>, hard: Hard) -> Option<String> {
+    use full_moon::tokenizer::{Lexer, LexerResult, Symbol};
     let LexerResult::Ok(tokens) = Lexer::new(source, full_moon::LuaVersion::luau()).collect() else {
         return None;
     };
     let mut out = String::with_capacity(source.len() / 2);
     let mut last_end = 0usize;
-    for token in &tokens {
+    // Inside `function a.b.c` (up to its `(`), where `a["b"]` can't go.
+    let mut naming = false;
+    let significant: Vec<&full_moon::tokenizer::Token> = tokens
+        .iter()
+        .filter(|t| match t.token_type() {
+            TokenType::Whitespace { .. } | TokenType::MultiLineComment { .. } | TokenType::Eof => false,
+            TokenType::SingleLineComment { comment } => comment.starts_with('!'),
+            TokenType::Shebang { .. } => false,
+            _ => true,
+        })
+        .collect();
+    let mut i = 0;
+    while i < significant.len() {
+        let token = significant[i];
         let (start, end) = (token.start_position().bytes(), token.end_position().bytes());
+        let between = source.get(last_end..start)?;
+        gap(&mut out, between);
         match token.token_type() {
-            TokenType::Whitespace { .. } | TokenType::MultiLineComment { .. } | TokenType::Eof => continue,
-            TokenType::SingleLineComment { comment } if !comment.starts_with('!') => continue,
-            TokenType::Shebang { .. } => continue,
+            TokenType::Symbol { symbol: Symbol::Function } => naming = true,
+            TokenType::Symbol { symbol: Symbol::LeftParen | Symbol::LessThan } => naming = false,
             _ => {}
         }
-        gap(&mut out, source.get(last_end..start)?);
-        match renames.get(&start) {
-            Some(name) => out.push_str(name),
-            None => out.push_str(source.get(start..end)?),
+        let field = match (token.token_type(), significant.get(i + 1).map(|t| t.token_type())) {
+            (TokenType::Symbol { symbol: Symbol::Dot }, Some(TokenType::Identifier { identifier })) => {
+                Some(identifier.to_string())
+            }
+            _ => None,
+        };
+        if hard.fields
+            && !naming
+            && !import_path(&significant, i, renames)
+            && let Some(name) = field
+        {
+            out.push('[');
+            escaped(&mut out, &name);
+            out.push(']');
+            last_end = significant[i + 1].end_position().bytes();
+            i += 2;
+            continue;
+        }
+        let text = source.get(start..end)?;
+        match (token.token_type(), renames.get(&start)) {
+            (_, Some(name)) => out.push_str(name),
+            (TokenType::StringLiteral { quote_type, .. }, None)
+                if hard.strings
+                    && matches!(
+                        quote_type,
+                        full_moon::tokenizer::StringLiteralQuoteType::Double
+                            | full_moon::tokenizer::StringLiteralQuoteType::Single
+                    )
+                    && text.len() >= 2
+                    && !text[1..text.len() - 1].contains(['\\', '\n']) =>
+            {
+                escaped(&mut out, &text[1..text.len() - 1]);
+            }
+            _ => out.push_str(text),
         }
         last_end = end;
+        i += 1;
     }
     gap(&mut out, source.get(last_end..)?);
     Some(out)
+}
+
+/// Whether the `.` at `dot` is one of the first two in a chain that starts
+/// at a global (`game.Workspace.Part`): Luau looks such chains up in one
+/// step, which `a["b"]` would undo, so they keep their dots.
+fn import_path(
+    tokens: &[&full_moon::tokenizer::Token],
+    dot: usize,
+    renames: &HashMap<usize, String>,
+) -> bool {
+    use full_moon::tokenizer::Symbol;
+    let is_dot =
+        |t: &full_moon::tokenizer::Token| matches!(t.token_type(), TokenType::Symbol { symbol: Symbol::Dot });
+    let is_name = |t: &full_moon::tokenizer::Token| matches!(t.token_type(), TokenType::Identifier { .. });
+    let mut dots = 0;
+    let mut at = dot;
+    loop {
+        let Some(name) = at.checked_sub(1).map(|n| tokens[n]) else { return false };
+        if !is_name(name) {
+            return false;
+        }
+        match at.checked_sub(2).map(|n| tokens[n]) {
+            Some(before) if is_dot(before) => {
+                dots += 1;
+                at -= 2;
+            }
+            Some(before) if matches!(before.token_type(), TokenType::Symbol { symbol: Symbol::Colon }) => {
+                return false;
+            }
+            _ => return dots < 2 && !renames.contains_key(&name.start_position().bytes()),
+        }
+    }
+}
+
+/// `text` as a quoted string of decimal byte escapes.
+fn escaped(out: &mut String, text: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for byte in text.bytes() {
+        let _ = write!(out, "\\{byte}");
+    }
+    out.push('"');
 }
 
 /// What goes between two tokens: the line breaks there were, else one
@@ -408,6 +604,35 @@ local f = function(x) return function() return x end end
 return f, s, t, p
 "#,
         );
+    }
+
+    fn check_hard(source: &str) -> String {
+        let (out, hardened) = harden(source);
+        assert!(hardened, "not hardened: {out}");
+        out
+    }
+
+    #[test]
+    fn host_copies_hide_strings_fields_and_lines() {
+        let source = "--!strict\nlocal Players = game:GetService(\"Players\")\nlocal secretPrize = 'golden sword'\nlocal function award(player)\n  player.leaderstats.Coins.Value += 100 -- prize\n  print(secretPrize)\nend\nPlayers.PlayerAdded:Connect(award)\n";
+        let out = check_hard(source);
+        assert!(out.starts_with("--!strict\n"), "{out}");
+        for hidden in ["Players\"", "golden", "leaderstats", "Coins", "secretPrize", "award", "prize"] {
+            assert!(!out.contains(hidden), "{hidden} still shows: {out}");
+        }
+    }
+
+    #[test]
+    fn host_copies_keep_function_names_and_still_run() {
+        let source = "local t = {}\nfunction t.add(a, b) return a + b end\nfunction t.inner.deep() end\nlocal s = \"tab\\there\"\nreturn t.add(2, 3), s, t.add\n";
+        let (out, hardened) = harden(source);
+        assert!(hardened && out.contains(".add(") && out.contains(".inner.deep("), "{out}");
+        let runs =
+            "local t = { inner = {} }\nfunction t.add(a, b) return a + b end\nreturn t.add(2, 3) .. 'x'\n";
+        let lua = mlua::Lua::new();
+        let before: String = lua.load(runs).eval().unwrap();
+        let after: String = lua.load(check_hard(runs)).eval().unwrap();
+        assert_eq!(before, after);
     }
 
     #[test]
