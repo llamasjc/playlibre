@@ -14,6 +14,7 @@ use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, Property
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
+    app.init_resource::<crate::sky_pictures::SkyPictures>();
     app.add_systems(
         Update,
         (
@@ -22,6 +23,9 @@ pub(crate) fn build(app: &mut App) {
             draw_handle_adornments,
             sync_beams,
             sync_sky,
+            crate::sky_pictures::sync_skybox,
+            crate::sky_pictures::sync_body_pictures,
+            crate::sky_pictures::sync_clouds,
             sync_trails,
         )
             .after(EngineSet::Sync),
@@ -477,7 +481,7 @@ fn sync_beams(
 /// How far away the sun, moon and stars are drawn: behind anything a map
 /// holds, as the reference platform's sky is. The camera's depth reaches to infinity, so only
 /// culling has to be told to keep them (see [`NoFrustumCulling`]).
-const SKY_DISTANCE: f32 = 60_000.0;
+pub(crate) const SKY_DISTANCE: f32 = 60_000.0;
 
 /// What the sky draws at the current time of day.
 #[derive(Debug, Clone, PartialEq)]
@@ -495,6 +499,12 @@ pub struct SkyLook {
     pub glow: f32,
     /// Which way the sun is, even when it isn't drawn.
     pub sun_dir: Vec3,
+    /// How far into the day it is: 0 at night, 1 by day.
+    pub daylight: f32,
+    /// The game's own pictures of the sun and moon, drawn instead of the
+    /// built-in ones (see [`crate::sky_pictures`]).
+    pub sun_picture: Option<String>,
+    pub moon_picture: Option<String>,
 }
 
 /// The sky the tree asks for: the first Sky in Lighting, or the default
@@ -520,6 +530,11 @@ pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
         horizon: colours.horizon,
         glow: colours.glow,
         sun_dir,
+        daylight: colours.daylight,
+        sun_picture: sky
+            .and_then(|s| crate::sky_pictures::body_picture(tree, s, crate::sky_pictures::Body::Sun)),
+        moon_picture: sky
+            .and_then(|s| crate::sky_pictures::body_picture(tree, s, crate::sky_pictures::Body::Moon)),
     })
 }
 
@@ -646,6 +661,10 @@ impl DomeLook {
             || (self.glow > 0.0 && self.sun.angle_between(other.sun) > 0.02)
     }
 }
+
+/// How far the sky dome is: past every corner of a skybox (see
+/// [`crate::sky_pictures`]), so a game's skybox is drawn over it.
+const DOME_DISTANCE: f32 = SKY_DISTANCE * 2.0;
 
 /// How many rings and slices the sky dome has.
 const DOME_RINGS: u32 = 24;
@@ -838,7 +857,11 @@ fn sync_sky(
         commands.spawn((
             SkyPiece::Stars,
             Mesh3d(mesh.clone()),
-            MeshMaterial3d(materials.add(glow_material(Color::WHITE, 0.0))),
+            // Sorted as far off, so clouds are drawn over the stars.
+            MeshMaterial3d(
+                materials
+                    .add(StandardMaterial { depth_bias: SKY_DISTANCE, ..glow_material(Color::WHITE, 0.0) }),
+            ),
             Transform::from_translation(eye),
             bevy::light::NotShadowCaster,
             NoFrustumCulling,
@@ -861,7 +884,7 @@ fn sync_sky(
                     cull_mode: None,
                     ..default()
                 })),
-                Transform::from_translation(eye).with_scale(Vec3::splat(SKY_DISTANCE * 1.2)),
+                Transform::from_translation(eye).with_scale(Vec3::splat(DOME_DISTANCE)),
                 bevy::light::NotShadowCaster,
                 bevy::light::NotShadowReceiver,
                 NoFrustumCulling,
@@ -885,10 +908,12 @@ fn sync_sky(
                 transform.translation = eye;
                 continue;
             }
-            SkyPiece::Sun => (look.sun, 0, 1.0),
-            SkyPiece::SunGlow => (look.sun, 1, 4.0),
-            SkyPiece::Moon => (look.moon, 2, 1.0),
-            SkyPiece::MoonGlow => (look.moon, 3, 3.5),
+            // A game's own picture of the sun or moon replaces both the
+            // built-in one and its glow.
+            SkyPiece::Sun => (look.sun.filter(|_| look.sun_picture.is_none()), 0, 1.0),
+            SkyPiece::SunGlow => (look.sun.filter(|_| look.sun_picture.is_none()), 1, 4.0),
+            SkyPiece::Moon => (look.moon.filter(|_| look.moon_picture.is_none()), 2, 1.0),
+            SkyPiece::MoonGlow => (look.moon.filter(|_| look.moon_picture.is_none()), 3, 3.5),
             SkyPiece::Stars => {
                 transform.translation = eye;
                 if (state.brightness - look.stars.1).abs() > 0.01 {

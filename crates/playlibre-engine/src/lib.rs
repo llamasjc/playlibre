@@ -29,6 +29,7 @@ mod rep;
 mod rigid;
 pub mod seat;
 pub mod session;
+pub mod sky_pictures;
 mod smooth;
 pub mod sound_effects;
 pub mod sounds;
