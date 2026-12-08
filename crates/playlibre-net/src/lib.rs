@@ -733,7 +733,10 @@ impl Pinger {
 
 /// Connects to a host and returns the fastest of a few round trips.
 async fn ping_once(endpoint: &Endpoint, code: &str) -> PingResult {
-    let host = decode_code(code)?;
+    ping_addr(endpoint, decode_code(code)?).await
+}
+
+async fn ping_addr(endpoint: &Endpoint, host: EndpointAddr) -> PingResult {
     let connection =
         endpoint.connect(host, PING_ALPN).await.map_err(|e| format!("could not reach it: {e}"))?;
     let mut best = None::<Duration>;
@@ -751,6 +754,127 @@ async fn ping_once(endpoint: &Endpoint, code: &str) -> PingResult {
     }
     connection.close(0u32.into(), b"pinged");
     best.ok_or_else(|| "no answer".into())
+}
+
+// ---------------------------------------------------------------------------
+// Checking a host can be reached
+// ---------------------------------------------------------------------------
+
+/// What a host found when it checked players elsewhere can reach it.
+///
+/// A host is reached three ways, all on by default: straight to an address
+/// of its that is on the internet (its router's, mapped for it by UPnP,
+/// NAT-PMP or PCP, or one a relay saw it use), by both sides punching a hole
+/// through their routers at once, or through a relay when neither works.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reachability {
+    /// Its addresses on the internet, if it found any.
+    pub public: Vec<SocketAddr>,
+    /// Whether its code names a relay, the way in when nothing else works.
+    pub relay: bool,
+    /// Whether a connection made from outside its own network's addresses
+    /// (only its public addresses and relay) got an answer.
+    pub answered: bool,
+    /// What went wrong, if it didn't.
+    pub error: Option<String>,
+}
+
+impl Reachability {
+    /// Whether players on other networks can join.
+    pub fn reachable(&self) -> bool {
+        self.answered
+    }
+
+    /// A line for the host to read.
+    pub fn describe(&self) -> String {
+        match (self.answered, self.public.first(), self.relay) {
+            (true, Some(addr), _) => format!(
+                "Players anywhere can reach this server (directly at {addr}, through the router's opened port or hole punching)."
+            ),
+            (true, None, _) => "Players anywhere can reach this server, but only through a relay: the router didn't                                 open a port (turn on UPnP on the router, or forward the UDP port), so it may lag."
+                .to_owned(),
+            (false, _, false) => format!(
+                "Players on other networks can't reach this server: no relay and no public address{}. Check the                  internet connection and firewall, or forward a UDP port on the router and start with --udp-port.",
+                self.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
+            ),
+            (false, _, true) => format!(
+                "Players on other networks couldn't reach this server{}. Check the firewall lets this app use UDP,                  or forward a UDP port on the router and start with --udp-port.",
+                self.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Whether `ip` is an address on the internet rather than on a home or
+/// office network (or this computer).
+fn is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Checks the host behind `code` (normally this computer's own) can be
+/// reached from elsewhere: connects to it with a new identity using only
+/// its public addresses and relay, as a player on another network would.
+/// Takes up to about ten seconds.
+pub fn check_reachable(code: &str) -> Reachability {
+    let addr = match decode_code(code) {
+        Ok(addr) => addr,
+        Err(e) => return Reachability { error: Some(e), ..Default::default() },
+    };
+    let public: Vec<SocketAddr> = addr.ip_addrs().filter(|a| is_public(a.ip())).copied().collect();
+    let relay = addr.relay_urls().next().is_some();
+    let outside = EndpointAddr::from_parts(
+        addr.id,
+        addr.addrs
+            .iter()
+            .filter(|a| match a {
+                iroh::TransportAddr::Ip(ip) => is_public(ip.ip()),
+                _ => true,
+            })
+            .cloned(),
+    );
+    let mut found = Reachability { public, relay, ..Default::default() };
+    if outside.is_empty() {
+        found.error = Some("its join code holds no address players elsewhere could use".into());
+        return found;
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            found.error = Some(e.to_string());
+            return found;
+        }
+    };
+    let result = runtime.block_on(async move {
+        let endpoint = bind(&Identity::generate(), Network::Internet, Vec::new()).await?;
+        let pinged =
+            tokio::time::timeout(PING_TIMEOUT + Duration::from_secs(4), ping_addr(&endpoint, outside))
+                .await
+                .unwrap_or_else(|_| Err("no answer".to_owned()));
+        endpoint.close().await;
+        pinged
+    });
+    match result {
+        Ok(_) => found.answered = true,
+        Err(e) => found.error = Some(e),
+    }
+    found
 }
 
 // ---------------------------------------------------------------------------
