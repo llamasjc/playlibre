@@ -641,34 +641,37 @@ local function state_allowed(s, state)
 	return not e or e[state] ~= false
 end
 
-local function humanoid_state(h, s)
+-- The state from what `L.humanoid_now` says about the humanoid.
+local function state_of(s, health, sit, moving, vy)
 	local forced = s.values.__forced
 	if forced and (s.values.__forced_until or 0) > time() then
 		return forced
 	end
-	if h.Health <= 0 then
+	if health <= 0 then
 		return State.Dead
 	end
-	if h.Sit then
+	if sit then
 		return State.Seated
 	end
-	if h.PlatformStand then
+	if s.values.PlatformStand == true then
 		return State.PlatformStanding
 	end
-	local moving = L.moving(h)
 	if moving and state_allowed(s, State[moving]) then
 		return State[moving]
 	end
-	local root = root_part(h.Parent)
-	if root then
-		local v = velocity(root)
-		if v.Y > 2 and state_allowed(s, State.Jumping) then
+	if vy then
+		if vy > 2 and state_allowed(s, State.Jumping) then
 			return State.Jumping
-		elseif v.Y < -2 and state_allowed(s, State.Freefall) then
+		elseif vy < -2 and state_allowed(s, State.Freefall) then
 			return State.Freefall
 		end
 	end
 	return State.Running
+end
+
+local function humanoid_state(h, s)
+	local _, health, sit, moving, _, vy = L.humanoid_now(h)
+	return state_of(s, health, sit, moving, vy)
 end
 
 -- States that have an event of their own, fired true on the way in and
@@ -682,6 +685,8 @@ local STATE_EVENTS = {
 	Ragdoll = "Ragdoll",
 }
 
+-- Fires the humanoid's state events for this frame. False once it has
+-- left the game.
 local function state_step(h, s)
 	local sig = s.signals
 	local up = s.values.__get_up
@@ -691,7 +696,10 @@ local function state_step(h, s)
 		s.values.__forced = State.GettingUp
 		s.values.__forced_until = time() + 0.5
 	end
-	local now = humanoid_state(h, s)
+	-- One look at the humanoid: this runs every frame for every humanoid
+	-- a script listens to.
+	local parented, health, sit, moving, vx, vy, vz = L.humanoid_now(h)
+	local now = state_of(s, health, sit, moving, vy)
 	local last = s.last_state or now
 	if now ~= last then
 		local steps = { now }
@@ -711,27 +719,64 @@ local function state_step(h, s)
 			end
 			last = step
 		end
+		-- What those events did shows from here on.
+		parented, health, sit, moving, vx, vy, vz = L.humanoid_now(h)
 	end
 	s.last_state = now
-	local root = root_part(h.Parent)
-	local speed = 0
-	if root then
-		local v = velocity(root)
-		speed = Vector3.new(v.X, 0, v.Z).Magnitude
-	end
 	-- Climbing tells how fast it goes up; swimming, how fast it goes.
 	local along = now == State.Climbing and sig.Climbing or now == State.Swimming and sig.Swimming
 	local last_speed = s.last_speed or -1
 	if along then
-		local v = root and velocity(root) or Vector3.zero
-		local rate = now == State.Climbing and v.Y or v.Magnitude
+		local rate = 0
+		if vx then
+			rate = now == State.Climbing and vy or math.sqrt(vx * vx + vy * vy + vz * vz)
+		end
 		if math.abs(rate - last_speed) > 0.1 then
 			s.last_speed = rate
 			along:Fire(rate)
 		end
-	elseif sig.Running and math.abs(speed - last_speed) > 0.1 then
-		s.last_speed = speed
-		sig.Running:Fire(speed)
+	elseif sig.Running then
+		local speed = vx and math.sqrt(vx * vx + vz * vz) or 0
+		if math.abs(speed - last_speed) > 0.1 then
+			s.last_speed = speed
+			sig.Running:Fire(speed)
+		end
+	end
+	return parented
+end
+
+-- Every watched humanoid and its slot, in the order they were first
+-- watched. One Heartbeat handler steps them all.
+local watched = {}
+local watch_conn
+
+local function step_watched()
+	local n = #watched
+	local kept = 0
+	for i = 1, n do
+		local entry = watched[i]
+		local h, s = entry[1], entry[2]
+		local ok, alive = true, h.Parent ~= nil
+		if alive then
+			ok, alive = pcall(state_step, h, s)
+		end
+		if ok and not alive then
+			s.watching = false
+		else
+			if not ok then
+				task.spawn(error, alive, 0)
+			end
+			kept += 1
+			watched[kept] = entry
+		end
+	end
+	-- Humanoids watched by the events just fired were added past `n`.
+	for i = n + 1, #watched do
+		kept += 1
+		watched[kept] = watched[i]
+	end
+	for i = kept + 1, #watched do
+		watched[i] = nil
 	end
 end
 
@@ -742,15 +787,10 @@ local function watch_humanoid(h, s)
 	end
 	s.watching = true
 	s.last_state = humanoid_state(h, s)
-	local conn
-	conn = service("RunService").Heartbeat:Connect(function()
-		if not h.Parent then
-			conn:Disconnect()
-			s.watching = false
-			return
-		end
-		state_step(h, s)
-	end)
+	table.insert(watched, { h, s })
+	if not watch_conn then
+		watch_conn = service("RunService").Heartbeat:Connect(step_watched)
+	end
 end
 
 ------------------------------------------------------------------------------

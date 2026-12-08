@@ -31,7 +31,6 @@ use playlibre_instance::{
 use playlibre_script::names;
 
 use crate::physics::{JointKind, JointSpec, Physics, orientation_quat};
-use crate::weld::assemblies;
 
 /// The engine's view of every hinge.
 #[derive(Debug, Default)]
@@ -137,9 +136,9 @@ impl Hinges {
         physics: &mut Physics,
         dt: f32,
         others: Vec<JointSpec>,
+        groups: &[Vec<InstanceId>],
     ) {
         let ws = tree.workspace();
-        let groups = assemblies(tree);
         let welded = |a: InstanceId, b: InstanceId| groups.iter().any(|g| g.contains(&a) && g.contains(&b));
         let mut joints = others;
         self.working.clear();

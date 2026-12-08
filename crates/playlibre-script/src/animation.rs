@@ -74,6 +74,10 @@ impl Track {
 #[derive(Default)]
 pub(crate) struct Tracks {
     tracks: Vec<Track>,
+    /// Which tracks (by place in `tracks`) belong to each humanoid, so
+    /// posing one of hundreds of characters doesn't look through every
+    /// track. Made again when the list changes (see [`Tracks::of`]).
+    by_humanoid: std::cell::RefCell<ByHumanoid>,
     next: u64,
     /// How many script objects stand for each track.
     held: Held,
@@ -87,6 +91,32 @@ pub(crate) struct Tracks {
 /// The order tracks are drawn in: `Core` under everything, then by number.
 fn rank(priority: u32) -> i64 {
     if priority == CORE { -1 } else { i64::from(priority) }
+}
+
+#[derive(Default)]
+struct ByHumanoid {
+    /// The `tracks` it was made for: their count and the newest id then.
+    made_for: (usize, u64),
+    places: std::collections::HashMap<InstanceId, Vec<usize>>,
+}
+
+impl Tracks {
+    /// The tracks `humanoid` plays.
+    fn of(&self, humanoid: InstanceId) -> impl Iterator<Item = &Track> {
+        let mut index = self.by_humanoid.borrow_mut();
+        // Tracks are only ever added at the end (with a new id) or taken
+        // out (making the list shorter), so these two tell a change.
+        let now = (self.tracks.len(), self.tracks.last().map_or(0, |t| t.id));
+        if index.made_for != now {
+            index.made_for = now;
+            index.places.clear();
+            for (i, t) in self.tracks.iter().enumerate() {
+                index.places.entry(t.humanoid).or_default().push(i);
+            }
+        }
+        let places = index.places.get(&humanoid).cloned().unwrap_or_default();
+        places.into_iter().filter_map(|i| self.tracks.get(i))
+    }
 }
 
 // Behind a lock: a track's object may be collected by its VM while that
@@ -637,9 +667,8 @@ fn layers(lua: &Lua, humanoid: InstanceId) -> Vec<Layer> {
     let now = host.clock.get();
     let tracks = host.animations.borrow();
     tracks
-        .tracks
-        .iter()
-        .filter(|t| t.humanoid == humanoid && !t.clip.is_still())
+        .of(humanoid)
+        .filter(|t| !t.clip.is_still())
         .filter_map(|t| {
             let weight = t.strength(now);
             (weight > 0.0).then(|| Layer {

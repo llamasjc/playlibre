@@ -73,6 +73,24 @@ const NPCS: &str = r#"
         w.Priority = Enum.AnimationPriority.Action
         w:Play()
         model.Humanoid:MoveTo(Vector3.new(-(i % 10) * 8 + 40, 0, 40))
+        if WATCH then
+            -- What a character's animate script listens to.
+            local h = model.Humanoid
+            local walk = animator:LoadAnimation(wave)
+            local state = "Standing"
+            h.Running:Connect(function(speed)
+                if speed > 0.5 then
+                    if not walk.IsPlaying then walk:Play() end
+                elseif walk.IsPlaying then
+                    walk:Stop()
+                end
+            end)
+            h.StateChanged:Connect(function(_, new) state = new.Name end)
+            h.Jumping:Connect(function() state = "Jumping" end)
+            h.FreeFalling:Connect(function() state = "Falling" end)
+            h.Climbing:Connect(function() end)
+            h.Died:Connect(function() end)
+        end
     end
     print("ready")
 "#;
@@ -84,7 +102,11 @@ fn animation_cost() {
     let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
     let id = tree.create(ClassKind::LocalScript, "Npcs").unwrap();
     tree.set_parent(id, Some(starter)).unwrap();
-    tree.set(id, Property::Source, PropertyValue::String(NPCS.into())).unwrap();
+    let count = std::env::var("NPCS").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(80);
+    let watch = std::env::var("WATCH").is_ok_and(|w| w == "1");
+    let source =
+        NPCS.replace("or 80", &format!("or {count}")).replace("if WATCH then", &format!("if {watch} then"));
+    tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     let mut session = start_on(tree, true).unwrap();
     for _ in 0..10 {
         session.step(DT, CharacterInput::default());
@@ -93,12 +115,22 @@ fn animation_cost() {
     eprintln!("{log:?}");
     assert!(log.iter().any(|l| l == "ready"), "{log:?}");
     let frames = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+    session.take_frame_times();
     let began = std::time::Instant::now();
     for _ in 0..frames {
         session.step(DT, CharacterInput::default());
     }
     let took = began.elapsed().as_secs_f64() * 1000.0 / frames as f64;
     eprintln!("frame {took:.3} ms");
+    let t = session.take_frame_times();
+    let per = |s: f64| s * 1000.0 / frames as f64;
+    eprintln!(
+        "events {:.3} ms, scripts {:.3} ms, physics {:.3} ms, other {:.3} ms",
+        per(t.change_events),
+        per(t.scripts),
+        per(t.physics),
+        per(t.other)
+    );
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).filter(|l| !l.is_empty()).collect();
     eprintln!("{:?}", &log[..log.len().min(5)]);
 }

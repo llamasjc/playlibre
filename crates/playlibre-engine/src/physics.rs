@@ -1473,6 +1473,8 @@ impl Physics {
         let mut specs = Vec::with_capacity(bodies.len());
         let mut seen = HashSet::new();
         let terrain = tree.terrain();
+        // Parts a joint holds need a body there, whatever they are.
+        let jointed: HashSet<InstanceId> = self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect();
         for body in bodies {
             let id = body.id;
             // A part with a model is several bodies here, but one part there.
@@ -1500,6 +1502,17 @@ impl Physics {
             } else {
                 rigid::Role::Kinematic
             };
+            // A part that doesn't collide and isn't moved by the solver
+            // (a character's limbs, a decoration) would only be a sensor
+            // there, and nothing reads sensors: touches are found here.
+            // Leaving it out spares the solver moving it every step.
+            if !body.can_collide
+                && body.water.is_none()
+                && matches!(role, rigid::Role::Fixed | rigid::Role::Kinematic)
+                && !jointed.contains(&id)
+            {
+                continue;
+            }
             // What it's made of; characters keep a body that walks the same on anything.
             let made_of = if character {
                 playlibre_instance::physical::Physical::of_material(playlibre_instance::Material::Plastic)

@@ -126,6 +126,40 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             })
         })?,
     )?;
+    // Everything a humanoid's state is worked out from, in one call (it is
+    // asked every frame for every humanoid a script listens to): whether it
+    // is in the game, its health, whether it sits, what the engine says it
+    // is doing (as `moving` does), and its root part's velocity (nil with
+    // no root part).
+    layer.set(
+        "humanoid_now",
+        lua.create_function(|lua, h: Value| {
+            type Now = (bool, f64, bool, Option<String>, Option<f32>, Option<f32>, Option<f32>);
+            let none: Now = (false, 0.0, false, None, None, None, None);
+            let Some(id) = crate::bindings::as_instance(&h) else { return Ok(none) };
+            let (parent, health, sit, moving, root) = {
+                let host = crate::bindings::host(lua);
+                let tree = host.tree.borrow();
+                let Ok(parent) = tree.parent(id) else { return Ok(none) };
+                let health = tree.get_number(id, playlibre_instance::Property::Health).unwrap_or(0.0);
+                let sit = tree.get_bool(id, playlibre_instance::Property::Sit) == Some(true);
+                let moving = match tree.get_extra(id, crate::names::character::MOVING) {
+                    Ok(Some(PropertyValue::String(s))) => Some(s),
+                    _ => None,
+                };
+                let root = parent
+                    .and_then(|p| tree.find_first_child(p, crate::names::character::ROOT_PART).ok().flatten())
+                    .map(|r| (r, tree.class(r).is_ok_and(|c| c.is_physical())));
+                (parent, health, sit, moving, root)
+            };
+            let v = match root {
+                Some((r, true)) => Some(crate::world::velocity_of(lua, r)),
+                Some((_, false)) => Some(Vec3::ZERO),
+                None => None,
+            };
+            Ok((parent.is_some(), health, sit, moving, v.map(|v| v.x), v.map(|v| v.y), v.map(|v| v.z)))
+        })?,
+    )?;
     layer.set(
         "key_of",
         lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,

@@ -82,6 +82,17 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) -> Vec<InstanceId> {
     pose_joints_of(tree, dt, &|_| true).1
 }
 
+/// [`pose_joints`], also giving back the [`assemblies`] it worked out
+/// (posing moves parts but never changes which are welded together, so
+/// the rest of the step can use them rather than look again).
+pub fn pose_joints_and_assemblies(
+    tree: &mut InstanceTree,
+    dt: f32,
+) -> (Vec<InstanceId>, Vec<Vec<InstanceId>>) {
+    let (_, on_heads, groups) = pose_joints_with(tree, dt, &|_| true);
+    (on_heads, groups)
+}
+
 /// [`pose_joints`] for the parts `ours` says this computer moves. Returns
 /// the parts of ours that joints hold (to a part of ours or of someone
 /// else's): those go where the joint puts them, not where physics would.
@@ -91,6 +102,15 @@ pub fn pose_joints_of(
     dt: f32,
     ours: &dyn Fn(InstanceId) -> bool,
 ) -> (Vec<InstanceId>, Vec<InstanceId>) {
+    let (held, on_heads, _) = pose_joints_with(tree, dt, ours);
+    (held, on_heads)
+}
+
+fn pose_joints_with(
+    tree: &mut InstanceTree,
+    dt: f32,
+    ours: &dyn Fn(InstanceId) -> bool,
+) -> (Vec<InstanceId>, Vec<InstanceId>, Vec<Vec<InstanceId>>) {
     let mut held = Vec::new();
     let mut on_heads = Vec::new();
     let ws = tree.workspace();
@@ -135,7 +155,7 @@ pub fn pose_joints_of(
         }
     }
     if links.is_empty() {
-        return (held, on_heads);
+        return (held, on_heads, assemblies_with(tree, &mut rigs));
     }
     // Parts a `WeldConstraint` holds together, both ways: one a weld or
     // motor moves takes the others along, as they sit now (a pickaxe welded
@@ -154,8 +174,10 @@ pub fn pose_joints_of(
             rigid.entry(b).or_default().push(a);
         }
     }
-    for parts in assemblies(tree) {
-        let root = root_of(tree, &parts);
+    let groups = assemblies_with(tree, &mut rigs);
+    for parts in &groups {
+        let parts = parts.as_slice();
+        let root = root_of(tree, parts);
         // Only our own parts are placed: a joined computer places what its
         // scripts made (a tool welded into a player's hand), never what the
         // host sends, but works out from the host's parts all the same.
@@ -230,12 +252,18 @@ pub fn pose_joints_of(
     for model in bodies.into_iter().filter(|m| ours(*m)) {
         on_heads.extend(crate::character::stick_to_head(tree, model));
     }
-    (held, on_heads)
+    (held, on_heads, groups)
 }
 
 /// The groups of parts that enabled welds in the workspace join, each with
 /// two or more parts.
 pub fn assemblies(tree: &InstanceTree) -> Vec<Vec<InstanceId>> {
+    assemblies_with(tree, &mut HashMap::new())
+}
+
+/// [`assemblies`], remembering in `rigs` which models are bodies (see
+/// [`crate::character::is_body_joint_with`]).
+fn assemblies_with(tree: &InstanceTree, rigs: &mut HashMap<InstanceId, bool>) -> Vec<Vec<InstanceId>> {
     let ws = tree.workspace();
     let in_world = |p: InstanceId| {
         tree.class(p).is_ok_and(|c| c.is_physical())
@@ -254,10 +282,9 @@ pub fn assemblies(tree: &InstanceTree) -> Vec<Vec<InstanceId>> {
         r
     }
     let welds = JOINT_CLASSES.iter().flat_map(|&c| tree.descendants_of_class(ws, c));
-    let mut rigs = HashMap::new();
     for weld in welds {
         if tree.get_bool(weld, Property::Enabled) != Some(true)
-            || crate::character::is_body_joint_with(tree, weld, &mut rigs)
+            || crate::character::is_body_joint_with(tree, weld, rigs)
         {
             continue;
         }
@@ -311,10 +338,19 @@ impl Welds {
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.
     pub fn before_physics(&mut self, tree: &InstanceTree, physics: &mut Physics) {
-        let groups = assemblies(tree);
+        self.before_physics_with(tree, physics, &assemblies(tree));
+    }
+
+    /// [`before_physics`](Self::before_physics) with the assemblies already worked out.
+    pub fn before_physics_with(
+        &mut self,
+        tree: &InstanceTree,
+        physics: &mut Physics,
+        groups: &[Vec<InstanceId>],
+    ) {
         let mut carried = HashMap::new();
         let mut together = Vec::new();
-        for parts in &groups {
+        for parts in groups {
             let root = root_of(tree, parts);
             let Some(root_pose) = pose(tree, root) else { continue };
             for &part in parts {
