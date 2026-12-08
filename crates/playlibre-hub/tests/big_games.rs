@@ -19,6 +19,7 @@ fn big_games_publish_and_download() {
             place: place.clone(),
             author_id: Some(player_id_of(&key)),
             author_signature: Some(sign(&key, &publish_message(&secret))),
+            host_place: None,
         })
         .unwrap();
     let proof = DownloadProof::new(&done.game_id, player_id_of(&key), |m| sign(&key, m));

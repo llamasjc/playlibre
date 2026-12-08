@@ -51,6 +51,7 @@ mod analytics;
 pub use analytics::{Creator, DayStats, GameStats, KEEP_DAYS, creator_message, creator_stats, record};
 mod assets;
 mod charts;
+mod community;
 pub use assets::{
     ASSET_PREFIX, MAX_ASSET, OfficialGame, StarterPlace, asset_hash, official, official_from, set_official,
     valid_hash,
@@ -137,6 +138,12 @@ mod messages;
 mod moderate;
 mod old_names;
 pub use cli::{HUB_HELP, cli};
+pub use community::{
+    CommunityServer, GameHost, HOST_TERMS_VERSION, HOST_WARNING, HeartbeatAnswer, HostKeyChange,
+    HostableGame, Hosting, KeyOwner, LINK_PREFIX, LinkedKey, MAX_GAME_HOSTS, MAX_HOST_KEYS, NEW_HOST,
+    SAVES_WARNING, SHUT_BY_CREATOR, SHUTDOWN_HOURS, ServerRef, Uptime, host_key_message, link_code,
+    parse_link_code, server_link_message,
+};
 pub use messages::{
     BlockChange, Conversation, MAX_MESSAGE, Message, Moderation, NewMessage, ReadAll, block_message,
     message_message, read_all_message, read_messages_message,
@@ -342,6 +349,14 @@ pub struct Heartbeat {
     /// [`host_message`] signed with that player's identity key.
     #[serde(default)]
     pub host_signature: Option<String>,
+    /// The version of the published game it runs (see [`GameInfo`]'s
+    /// `version`). Servers players host must run the current one.
+    #[serde(default)]
+    pub game_version: Option<i64>,
+    /// What the server's own check found: whether players elsewhere can
+    /// reach it. `Some(false)` hides it from the list.
+    #[serde(default)]
+    pub reachable: Option<bool>,
 }
 
 /// What a host signs to show a listed server is theirs: its id and its
@@ -417,6 +432,13 @@ pub struct ServerInfo {
     /// Whether the Hub runs it on its own computer (see [`FleetOptions`]).
     #[serde(default)]
     pub hub_server: bool,
+    /// Its host's standing, 0 to 1, as the list ranks servers players host.
+    #[serde(default)]
+    pub standing: f64,
+    /// Whether enough players vouched for its host for that standing to
+    /// count; `false`: a new host, shown unranked.
+    #[serde(default)]
+    pub ranked: bool,
 }
 
 /// What `GET /` answers, so a client can check it reached a Hub.
@@ -450,6 +472,11 @@ pub struct Publish {
     /// [`publish_message`] signed with that player's identity key.
     #[serde(default)]
     pub author_signature: Option<String>,
+    /// The copy players the creator lets host it get: the same place with
+    /// every script's code made as hard to read as it can be while it runs
+    /// the same (the app makes it). Without one, nobody else can host it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_place: Option<String>,
 }
 
 /// What a publisher signs to show a game is theirs: its secret, which only
@@ -725,6 +752,10 @@ pub struct Report {
     pub time: i64,
     /// [`report_message`] signed with the reporter's identity key.
     pub signature: String,
+    /// The server the reporter was on, when they report a player from a
+    /// game, so moderators see where it happened and who hosted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
 }
 
 /// What a reporter signs.
@@ -736,7 +767,24 @@ pub fn report_message(
     evidence: &str,
     time: i64,
 ) -> Vec<u8> {
+    report_message_on(reporter_id, kind, target, reason, evidence, time, None)
+}
+
+/// [`report_message`] for a report made on a server.
+pub fn report_message_on(
+    reporter_id: &str,
+    kind: &str,
+    target: &str,
+    reason: &str,
+    evidence: &str,
+    time: i64,
+    server_id: Option<&str>,
+) -> Vec<u8> {
     let mut out = format!("playlibre report\n{reporter_id}\n{kind}\n{target}\n{reason}\n{time}");
+    if let Some(server) = server_id {
+        out.push_str("\non server ");
+        out.push_str(server);
+    }
     if !evidence.is_empty() {
         out.push('\n');
         out.push_str(evidence);
@@ -1146,6 +1194,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     media::create_tables(&db)?;
     follows::create_tables(&db)?;
     places::create_tables(&db)?;
+    community::create_tables(&db)?;
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
@@ -1229,7 +1278,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
     // Only publishing carries a whole place; everything else is small.
     let big = (
         tower_http::decompression::RequestDecompressionLayer::new(),
-        axum::extract::DefaultBodyLimit::max(MAX_PLACE * 2 + 64 * 1024),
+        axum::extract::DefaultBodyLimit::max(MAX_PLACE * 4 + 64 * 1024),
     );
     let more_places = big.clone();
     let squeezed = tower_http::compression::CompressionLayer::new();
@@ -1245,6 +1294,10 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/servers", get(list_servers))
         .route("/servers/heartbeat", post(heartbeat))
         .route("/servers/{id}", delete(remove_server))
+        .route("/hosting/keys", post(community::change_key))
+        .route("/hosting/keys/{key}", get(community::key_owner))
+        .route("/hosting/{id}", get(community::get_hosting))
+        .route("/games/{id}/hosts", get(community::list_game_hosts))
         .route("/play", post(play))
         .route("/play/web/{server_id}", get(web_play::web_play))
         .route("/games", get(list_games).post(publish).layer(big))
@@ -1584,15 +1637,30 @@ async fn download(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let (place, author_id) =
         game.ok_or((StatusCode::NOT_FOUND, "there is no published game with that id".to_owned()))?;
-    let trusted = download_signer(&headers, &id).is_some_and(|signer| {
-        author_id.as_deref() == Some(signer.as_str())
-            || fleet::runs(&db, &signer, &id)
-            || groups::may_edit(&db, &id, &signer)
+    let signer = download_signer(&headers, &id);
+    let trusted = signer.as_deref().is_some_and(|signer| {
+        author_id.as_deref() == Some(signer)
+            || fleet::runs(&db, signer, &id)
+            || groups::may_edit(&db, &id, signer)
     });
+    // Someone the creator lets host it gets the host copy: the same game
+    // with its code made hard to read (see `community`).
+    if !trusted
+        && let Some(signer) = &signer
+        && let host = community::account_of(&db, signer)
+        && community::granted(&db, &id, &host)
+    {
+        community::may_host(&db, &host, &id).map_err(|why| (StatusCode::FORBIDDEN, why))?;
+        return community::host_place(&db, &id).ok_or((
+            StatusCode::CONFLICT,
+            "the creator has to publish this game again (from PlayLibre 0.1.40 or newer) before others can host it"
+                .into(),
+        ));
+    }
     // A place holds the game's server scripts and storage, which players'
-    // computers never get, so only its creator and the Hub's own servers
-    // may have it, whether or not this Hub runs servers. Everyone else
-    // plays it by joining a server.
+    // computers never get, so only its creator, the Hub's own servers and
+    // players the creator lets host it may have it, whether or not this
+    // Hub runs servers. Everyone else plays it by joining a server.
     if !trusted {
         if !limits.take_logged(Limit::Download, &caller.0) {
             return Err(too_many("games downloaded"));
@@ -1623,8 +1691,15 @@ async fn publish(
     if game.title.trim().is_empty() {
         return bad("a published game needs a title");
     }
-    if game.place.len() > MAX_PLACE {
+    if game.place.len() > MAX_PLACE || game.host_place.as_ref().is_some_and(|p| p.len() > MAX_PLACE) {
         return bad("that game is too big to publish here");
+    }
+    if game
+        .host_place
+        .as_ref()
+        .is_some_and(|p| serde_json::from_str::<HashMap<String, IgnoredAny>>(p).is_err())
+    {
+        return bad("that is not a saved game");
     }
     // Only saved places: a JSON object, as `.lrx` files are.
     if serde_json::from_str::<HashMap<String, IgnoredAny>>(&game.place).is_err() {
@@ -1688,6 +1763,7 @@ async fn publish(
             )
             .map_err(internal)?;
             manage::keep_version(&db, id, version + 1, &title, &game.place, now).map_err(internal)?;
+            manage::keep_host_place(&db, id, version + 1, game.host_place.as_deref()).map_err(internal)?;
             copies::keep(&db, id, &owner, &prints).map_err(internal)?;
             follows::game_published(&db, id, &title, author_id.as_deref(), false);
             Ok(Json(Published { game_id: id.to_owned(), version: version as u32 + 1 }))
@@ -1704,6 +1780,7 @@ async fn publish(
             )
             .map_err(internal)?;
             manage::keep_version(&db, &id, 1, &title, &game.place, now).map_err(internal)?;
+            manage::keep_host_place(&db, &id, 1, game.host_place.as_deref()).map_err(internal)?;
             copies::keep(&db, &id, &owner, &prints).map_err(internal)?;
             follows::game_published(&db, &id, &title, author_id.as_deref(), true);
             Ok(Json(Published { game_id: id, version: 1 }))
@@ -2055,12 +2132,16 @@ async fn report(
         return Err(too_many("reports"));
     }
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
-    if !["game", "item", "market", "comment", "message", "group", "post", "player"]
+    if !["game", "item", "market", "comment", "message", "group", "post", "player", "server", "host"]
         .contains(&report.kind.as_str())
     {
         return bad(
-            "only players, games, items, marketplace items, comments, messages, groups and posts can be reported",
+            "only players, servers, games, items, marketplace items, comments, messages, groups and posts can be reported",
         );
+    }
+    let server_id = report.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if server_id.is_some_and(|s| s.len() > 200) {
+        return bad("that isn't a server");
     }
     if report.reason.trim().is_empty() || report.reason.chars().count() > 300 {
         return bad("a report needs a short reason");
@@ -2068,13 +2149,14 @@ async fn report(
     if report.evidence.chars().count() > MAX_EVIDENCE {
         return bad("that's too much to send with a report");
     }
-    let message = report_message(
+    let message = report_message_on(
         &report.reporter_id,
         &report.kind,
         &report.target,
         &report.reason,
         &report.evidence,
         report.time,
+        report.server_id.as_deref(),
     );
     if !verify(&report.reporter_id, &message, &report.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
@@ -2084,7 +2166,7 @@ async fn report(
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
     let mut target = report.target.trim().to_owned();
-    if report.kind == "player" {
+    if report.kind == "player" || report.kind == "host" {
         target = owner::resolve(&db, &target).map_err(|e| (StatusCode::NOT_FOUND, e))?;
         if target == report.reporter_id {
             return bad("you can't report yourself");
@@ -2098,6 +2180,11 @@ async fn report(
         "group" => "groups WHERE group_id = ?1",
         "post" => "group_posts WHERE post_id = ?1",
         "player" => "accounts WHERE player_id = ?1",
+        "server" => "server_log WHERE server_id = ?1",
+        // A game's creator reporting a bad host of their game.
+        "host" => {
+            "server_log WHERE host_id = ?1 AND game_id IN (SELECT game_id FROM games WHERE author_id = ?2)"
+        }
         _ => "messages WHERE message_id = ?1 AND to_id = ?2",
     };
     let exists: Option<i64> = db
@@ -2112,11 +2199,29 @@ async fn report(
         return Err((StatusCode::NOT_FOUND, "there is nothing with that id".into()));
     }
     let chat = moderate::chat_around(&db, &report.kind, &target, &report.reporter_id);
+    // A report about a server, or made on one, counts against its host.
+    let server_id = if report.kind == "server" { Some(target.as_str()) } else { server_id };
+    let host_id = if report.kind == "host" {
+        Some(target.clone())
+    } else {
+        server_id.and_then(|s| community::host_of_server(&db, s))
+    };
     db.execute(
-        "INSERT INTO reports (kind, target, reporter_id, reason, time, evidence, chat)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(kind, target, reporter_id) DO UPDATE SET reason = ?4, time = ?5, evidence = ?6, chat = ?7",
-        params![report.kind, target, report.reporter_id, report.reason.trim(), now(), report.evidence.trim(), chat],
+        "INSERT INTO reports (kind, target, reporter_id, reason, time, evidence, chat, server_id, host_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(kind, target, reporter_id) DO UPDATE SET reason = ?4, time = ?5, evidence = ?6, chat = ?7,
+             server_id = ?8, host_id = ?9",
+        params![
+            report.kind,
+            target,
+            report.reporter_id,
+            report.reason.trim(),
+            now(),
+            report.evidence.trim(),
+            chat,
+            server_id,
+            host_id
+        ],
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
@@ -2134,6 +2239,8 @@ pub fn reports(db: &Connection) -> Vec<Reported> {
                              WHEN 'comment' THEN (SELECT text FROM game_comments WHERE comment_id = r.target)
                              WHEN 'group' THEN (SELECT name FROM groups WHERE group_id = r.target)
                              WHEN 'post' THEN (SELECT text FROM group_posts WHERE post_id = r.target)
+                             WHEN 'server' THEN (SELECT name || ' (' || game || ')' FROM server_log WHERE server_id = r.target)
+                             WHEN 'host' THEN (SELECT name FROM accounts WHERE player_id = r.target)
                              ELSE (SELECT a.name || ': ' || unseal(m.text) FROM messages m
                                    LEFT JOIN accounts a ON a.player_id = m.from_id WHERE m.message_id = r.target) END
              FROM reports r GROUP BY r.kind, r.target ORDER BY COUNT(*) DESC",
@@ -2174,6 +2281,8 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
         "message" => "DELETE FROM messages WHERE message_id = ?1",
         "post" => "DELETE FROM group_posts WHERE post_id = ?1",
         "group" | "market" => "",
+        "server" => return community::shut_down(db, target, "taken down after reports", 0).map(|_| ()),
+        "host" => return community::ban_host(db, target, "reported by a game's creator", 0),
         _ => return Err(format!("there are no {kind}s on a Hub")),
     };
     let gone = match kind {
@@ -2290,11 +2399,13 @@ async fn unpublish(
 }
 
 /// The columns [`server_row`] reads, from `servers`.
+/// The host is the account a server's key is linked to, when it is one.
 const SERVER_COLUMNS: &str = "server_id, name, game, code, players, max_players, kind, last_seen, game_id,
-    (SELECT a.name FROM accounts a WHERE a.player_id = servers.host_id), host_id,
-    EXISTS (SELECT 1 FROM owners o WHERE o.player_id = servers.host_id),
-    EXISTS (SELECT 1 FROM verified v WHERE v.player_id = servers.host_id),
-    EXISTS (SELECT 1 FROM fleet f WHERE f.server_id = servers.server_id)";
+    (SELECT a.name FROM accounts a WHERE a.player_id = COALESCE(servers.account_id, servers.host_id)),
+    COALESCE(account_id, host_id),
+    EXISTS (SELECT 1 FROM owners o WHERE o.player_id = COALESCE(servers.account_id, servers.host_id)),
+    EXISTS (SELECT 1 FROM verified v WHERE v.player_id = COALESCE(servers.account_id, servers.host_id)),
+    EXISTS (SELECT 1 FROM fleet f WHERE f.server_id = servers.server_id), score, ranked";
 
 fn server_row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<ServerInfo> {
     Ok(ServerInfo {
@@ -2312,6 +2423,8 @@ fn server_row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<ServerInfo> {
         admin_host: r.get(11)?,
         host_verified: r.get::<_, bool>(12)? || r.get::<_, bool>(11)?,
         hub_server: r.get(13)?,
+        standing: r.get(14)?,
+        ranked: r.get(15)?,
     })
 }
 
@@ -2355,14 +2468,26 @@ fn server_list(db: &Connection, query: ListQuery) -> Vec<ServerInfo> {
     let game_id = query.game_id.filter(|g| !g.trim().is_empty());
     let mut statement = db
         .prepare(&format!(
-            "SELECT {SERVER_COLUMNS} FROM servers
-             WHERE (name LIKE ?1 OR game LIKE ?1) AND (?2 IS NULL OR game_id = ?2) AND last_seen >= ?3
-               AND NOT EXISTS (SELECT 1 FROM fleet f WHERE f.server_id = servers.server_id AND f.game_id LIKE '%@%')
-             ORDER BY kind ASC, players DESC, first_seen ASC LIMIT 200"
+            "SELECT {SERVER_COLUMNS} FROM (
+                 SELECT *, score / ROW_NUMBER() OVER (
+                     PARTITION BY COALESCE(account_id, host_id, server_id), game_id
+                     ORDER BY players DESC, first_seen ASC) AS weight
+                 FROM servers
+                 WHERE (name LIKE ?1 OR game LIKE ?1) AND (?2 IS NULL OR game_id = ?2) AND last_seen >= ?3
+                   AND outdated = 0 AND unreachable = 0
+                   AND NOT EXISTS (SELECT 1 FROM fleet f WHERE f.server_id = servers.server_id AND f.game_id LIKE '%@%')
+             ) AS servers
+             ORDER BY CASE WHEN kind = 0 AND weight < ?4 THEN 3 ELSE kind END ASC,
+                 CASE WHEN kind = 2 THEN 0 ELSE weight END DESC, players DESC, first_seen ASC LIMIT 200"
         ))
         .expect("the list query is valid");
+    // Servers players host go first, best host first: a host's second and
+    // later servers of a game count for half, a third, and so on, and a
+    // host few players vouch for sinks below even the Hub's own servers.
     statement
-        .query_map(params![pattern, game_id, now - EXPIRES_AFTER_SECS], |r| server_row(r, now))
+        .query_map(params![pattern, game_id, now - EXPIRES_AFTER_SECS, community::SINK_BELOW], |r| {
+            server_row(r, now)
+        })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
 }
@@ -2370,7 +2495,7 @@ fn server_list(db: &Connection, query: ListQuery) -> Vec<ServerInfo> {
 async fn heartbeat(
     State(db): State<Db>,
     Json(beat): Json<Heartbeat>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<Json<HeartbeatAnswer>, (StatusCode, String)> {
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if beat.server_id.trim().is_empty() || beat.secret.len() < 16 {
         return bad("a heartbeat needs a server_id and a secret of 16 or more characters");
@@ -2412,6 +2537,19 @@ async fn heartbeat(
     if host_id.as_deref().is_some_and(|id| owner::is_banned(&db, id)) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
+    // Who hosts it, whether they may host its game, and whether it runs
+    // the game's current version.
+    let checked = community::check_beat(
+        &db,
+        beat.server_id.trim(),
+        host_id.as_deref(),
+        beat.game_id.as_deref(),
+        beat.game_version,
+        beat.reachable,
+    )?;
+    if checked.account_id.as_deref().is_some_and(|id| owner::is_banned(&db, id)) {
+        return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
+    }
     // Only the Hub's owners (and servers they trust) list Official servers.
     let kind = match beat.kind {
         HostKind::Official
@@ -2421,6 +2559,7 @@ async fn heartbeat(
         }
         kind => kind,
     };
+    let account_id = checked.account_id.clone();
     let name = if beat.name.trim().is_empty() { "Unnamed server".to_owned() } else { clip(&beat.name) };
     let game = if beat.game.trim().is_empty() { "Untitled game".to_owned() } else { clip(&beat.game) };
     db.execute(
@@ -2444,7 +2583,31 @@ async fn heartbeat(
         ],
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(StatusCode::NO_CONTENT)
+    db.execute(
+        "UPDATE servers SET account_id = ?2, outdated = ?3, unreachable = ?4, score = ?5, ranked = ?6
+         WHERE server_id = ?1",
+        params![
+            clip(&beat.server_id),
+            account_id,
+            checked.outdated,
+            checked.unreachable,
+            checked.score,
+            checked.ranked
+        ],
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !fleet::is_fleet(&db, beat.server_id.trim()) {
+        community::log_server(
+            &db,
+            &clip(&beat.server_id),
+            account_id.as_deref(),
+            beat.game_id.as_deref().map(str::trim).filter(|g| !g.is_empty()),
+            &name,
+            &game,
+            beat.players,
+        );
+    }
+    Ok(Json(checked.answer))
 }
 
 /// Play: finds or starts one of the Hub's own servers of a game (see
@@ -2494,7 +2657,10 @@ async fn remove_server(
         params![id, secret.secret],
     ) {
         Ok(0) => StatusCode::NOT_FOUND,
-        Ok(_) => StatusCode::NO_CONTENT,
+        Ok(_) => {
+            community::ended_cleanly(&db, &id);
+            StatusCode::NO_CONTENT
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -2688,12 +2854,54 @@ impl HubClient {
     }
 
     /// Announces a host; repeat every [`HEARTBEAT_EVERY`].
-    pub fn heartbeat(&self, beat: &Heartbeat) -> Result<(), String> {
-        self.agent
+    pub fn heartbeat(&self, beat: &Heartbeat) -> Result<HeartbeatAnswer, String> {
+        self.beat(beat).map_err(|(_, why)| why)
+    }
+
+    /// [`HubClient::heartbeat`], with the answer's status when the Hub
+    /// refused (410: PlayLibre shut the server down).
+    pub fn beat(&self, beat: &Heartbeat) -> Result<HeartbeatAnswer, (u16, String)> {
+        let mut r = self
+            .agent
             .post(format!("{}/servers/heartbeat", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
             .send_json(beat)
-            .map(|_| ())
-            .map_err(|e| format!("the Hub did not take the announcement: {e}"))
+            .map_err(|e| (0, format!("the Hub did not take the announcement: {e}")))?;
+        let status = r.status().as_u16();
+        if r.status().is_success() {
+            // Hubs before community servers answer nothing.
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            Ok(serde_json::from_str(&text).unwrap_or_default())
+        } else {
+            let why = r.body_mut().read_to_string().unwrap_or_default();
+            Err((status, if why.trim().is_empty() { format!("the Hub answered {status}") } else { why }))
+        }
+    }
+
+    /// What a player may host, and the server computers linked to them.
+    pub fn hosting(&self, player_id: &str) -> Result<Hosting, String> {
+        let request = self.agent.get(format!("{}/hosting/{}", self.base, assets::encode(player_id))).call();
+        self.answer(request)
+    }
+
+    /// Links a server computer to an account, or unlinks it.
+    pub fn change_host_key(&self, change: &HostKeyChange) -> Result<(), String> {
+        self.post_raw("/hosting/keys", change).map(|_| ())
+    }
+
+    /// The account a server computer's key is linked to.
+    pub fn key_owner(&self, server_key: &str) -> Result<KeyOwner, String> {
+        let request =
+            self.agent.get(format!("{}/hosting/keys/{}", self.base, assets::encode(server_key))).call();
+        self.answer(request)
+    }
+
+    /// The players a game's creator lets host it.
+    pub fn game_hosts(&self, game_id: &str) -> Result<Vec<GameHost>, String> {
+        let request = self.agent.get(format!("{}/games/{}/hosts", self.base, assets::encode(game_id))).call();
+        self.answer(request)
     }
 
     /// Takes a host off the list straight away.
@@ -4178,6 +4386,10 @@ pub struct Listing {
     pub kind: HostKind,
     /// Which game it is (see [`Heartbeat::game_id`]).
     pub game_id: Option<String>,
+    /// Which version of it (see [`Heartbeat::game_version`]).
+    pub game_version: Option<i64>,
+    /// See [`Heartbeat::reachable`].
+    pub reachable: Option<bool>,
 }
 
 /// Signs a message with a player's identity key, as [`sign`] does.
@@ -4191,12 +4403,17 @@ pub struct HostSigner {
     pub sign: SignWith,
 }
 
+/// What the Hub said to the last heartbeat: its answer, or the error
+/// status and message (410: the server was shut down).
+type BeatResult = Result<HeartbeatAnswer, (u16, String)>;
+
 /// Keeps a hosted game on a Hub's list from a background thread. Update the
 /// shared [`Listing`] as players come and go; dropping the announcer takes
 /// the game off the list.
 pub struct Announcer {
     listing: Arc<Mutex<Listing>>,
     status: Arc<Mutex<Option<String>>>,
+    answer: Arc<Mutex<Option<BeatResult>>>,
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -4218,12 +4435,13 @@ impl Announcer {
     ) -> Self {
         let listing = Arc::new(Mutex::new(listing));
         let status = Arc::new(Mutex::new(None));
+        let answer = Arc::new(Mutex::new(None));
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let shared = (listing.clone(), status.clone());
+        let shared = (listing.clone(), status.clone(), answer.clone());
         let thread = std::thread::Builder::new()
             .name("playlibre-announce".into())
             .spawn(move || {
-                let (listing, status) = shared;
+                let (listing, status, answered) = shared;
                 let secret = new_secret();
                 let host_signature = host.as_ref().map(|h| (h.sign)(&host_message(&server_id, &secret)));
                 let mut sent = false;
@@ -4242,13 +4460,23 @@ impl Announcer {
                             game_id: now.game_id,
                             host_id: host.as_ref().map(|h| h.player_id.clone()),
                             host_signature: host_signature.clone(),
+                            game_version: now.game_version,
+                            reachable: now.reachable,
                         };
-                        let result = hub.heartbeat(&beat);
+                        let result = hub.beat(&beat);
                         sent |= result.is_ok();
-                        *status.lock().unwrap() = Some(match result {
-                            Ok(()) => "Listed on the Hub".to_owned(),
-                            Err(e) => e,
+                        *status.lock().unwrap() = Some(match &result {
+                            Ok(HeartbeatAnswer { hidden: Some(why), .. }) => {
+                                format!("Listed on the Hub, {why}")
+                            }
+                            Ok(_) => "Listed on the Hub".to_owned(),
+                            Err((_, e)) => e.clone(),
                         });
+                        let gone = matches!(result, Err((410, _)));
+                        *answered.lock().unwrap() = Some(result);
+                        if gone {
+                            break;
+                        }
                         HEARTBEAT_EVERY
                     } else {
                         Duration::from_millis(500)
@@ -4263,7 +4491,14 @@ impl Announcer {
                 }
             })
             .ok();
-        Self { listing, status, stop: Some(stop), thread }
+        Self { listing, status, answer, stop: Some(stop), thread }
+    }
+
+    /// What the Hub last answered: its answer, or the status and reason it
+    /// refused with (410: PlayLibre shut the server down, and the
+    /// announcer has stopped).
+    pub fn answer(&self) -> Option<Result<HeartbeatAnswer, (u16, String)>> {
+        self.answer.lock().unwrap().clone()
     }
 
     /// Changes what the list shows; the next heartbeat carries it.

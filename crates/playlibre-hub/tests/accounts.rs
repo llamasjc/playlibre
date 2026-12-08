@@ -229,6 +229,8 @@ fn whoever_runs_the_hub_bans_accounts_and_names_its_owners() {
             host_id: Some(player_id_of(key)),
             host_signature: Some(sign(key, &playlibre_hub::host_message(id, &secret))),
             secret,
+            game_version: None,
+            reachable: None,
         }
     };
     hub.heartbeat(&official(&alice, "mine")).unwrap();

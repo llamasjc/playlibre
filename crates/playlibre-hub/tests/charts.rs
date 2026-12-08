@@ -51,6 +51,7 @@ fn publish(hub: &HubClient, title: &str, about: &str) -> String {
         place: r#"{"version":1,"root":{}}"#.into(),
         author_id: None,
         author_signature: None,
+        host_place: None,
     })
     .unwrap()
     .game_id

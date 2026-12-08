@@ -130,6 +130,7 @@ fn groups_have_roles_a_wall_games_and_badges() {
             place: "{}".into(),
             author_id: Some(alice.id.clone()),
             author_signature: Some(sign(&alice.key, &publish_message(&secret))),
+            host_place: None,
         })
         .unwrap()
         .game_id;
@@ -252,6 +253,7 @@ fn group_games_are_shared_and_funds_pay_members() {
             place: "{}".into(),
             author_id: Some(who.id.clone()),
             author_signature: Some(sign(&who.key, &publish_message(&secret))),
+            host_place: None,
         })
     };
     let game = publish(&alice, None, "Obby").unwrap().game_id;

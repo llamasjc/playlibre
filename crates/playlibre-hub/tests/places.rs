@@ -111,6 +111,7 @@ fn places_and_servers_of_their_own() {
             place: r#"{"start":1}"#.into(),
             author_id: Some(maker_id.clone()),
             author_signature: Some(sign(&maker, &publish_message(&secret))),
+            host_place: None,
         })
         .unwrap()
         .game_id;

@@ -151,6 +151,7 @@ fn friends_message_each_other_and_bad_words_are_masked() {
             evidence: String::new(),
             time,
             signature: sign(&who.key, &report_message(&who.id, "message", target, "rude", "", time)),
+            server_id: None,
         })
     };
     assert!(report(&ana, &rude.message_id).is_err());

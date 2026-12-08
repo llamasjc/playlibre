@@ -17,6 +17,8 @@ fn beat(id: &str, secret: &str, kind: HostKind, players: u32) -> Heartbeat {
         game_id: None,
         host_id: None,
         host_signature: None,
+        game_version: None,
+        reachable: None,
     }
 }
 
@@ -106,6 +108,7 @@ fn games_are_published_found_downloaded_and_updated() {
         place: place.into(),
         author_id: Some(player_id_of(&alice)),
         author_signature: Some(sign(&alice, &publish_message(secret))),
+        host_place: None,
     };
     let proof = |id: &str, key: &[u8; 32]| DownloadProof::new(id, player_id_of(key), |m| sign(key, m));
     let first = client.publish(&game(None, &secret, r#"{"version":1,"root":{}}"#)).unwrap();
@@ -189,6 +192,7 @@ fn players_claim_names_and_their_signed_games_show_them() {
         place: "{}".into(),
         author_id: Some(alice.clone()),
         author_signature: Some(sign(&alice_key, &publish_message(&secret))),
+        host_place: None,
     };
     client.publish(&game).unwrap();
     let listed = &client.games("AliceBuilds").unwrap()[0];
@@ -291,6 +295,7 @@ fn reported_games_drop_off_until_whoever_runs_the_hub_clears_them() {
         place: "{}".into(),
         author_id: None,
         author_signature: None,
+        host_place: None,
     };
     let id = client.publish(&game).unwrap().game_id;
     let report = |key: u8, reason: &str| {
@@ -304,6 +309,7 @@ fn reported_games_drop_off_until_whoever_runs_the_hub_clears_them() {
             reason: reason.into(),
             evidence: String::new(),
             time: 1,
+            server_id: None,
         }
     };
     // The same player reporting twice counts once.

@@ -19,6 +19,7 @@ fn publish(hub: &HubClient, key: &[u8; 32]) -> String {
         description: String::new(),
         place: "{}".into(),
         author_id: Some(player_id_of(key)),
+        host_place: None,
     })
     .unwrap()
     .game_id

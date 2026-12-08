@@ -45,6 +45,19 @@ pub enum Change {
         #[serde(default)]
         tags: Vec<String>,
     },
+    /// Lets a player (by account name or player id) host the game on their
+    /// own computers, or stops them. Letting them needs `warned`: the
+    /// creator was shown [`crate::HOST_WARNING`].
+    Host {
+        player: String,
+        allow: bool,
+        #[serde(default)]
+        warned: bool,
+        /// Whether their servers may save players' data (the creator was
+        /// shown [`crate::SAVES_WARNING`]).
+        #[serde(default)]
+        saves: bool,
+    },
 }
 
 /// The most tags a game can have.
@@ -78,6 +91,9 @@ pub fn manage_message(player_id: &str, game_id: &str, time: i64, change: &Change
         Change::Restore { version } => format!("restore\n{version}"),
         Change::Remove => "remove".into(),
         Change::Details { genre, tags } => format!("details\n{genre}\n{}", tags.join(",")),
+        Change::Host { player, allow, warned, saves } => {
+            format!("host\n{player}\n{}\n{}\n{}", u8::from(*allow), u8::from(*warned), u8::from(*saves))
+        }
     };
     format!("playlibre manage\n{player_id}\n{game_id}\n{time}\n{what}").into_bytes()
 }
@@ -123,7 +139,24 @@ pub(crate) fn keep_version(
     Ok(())
 }
 
+/// Keeps the host copy (see [`crate::Publish::host_place`]) of a version
+/// just kept, and makes it the game's.
+pub(crate) fn keep_host_place(
+    db: &Connection,
+    game_id: &str,
+    version: i64,
+    host_place: Option<&str>,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE game_versions SET host_place = ?3 WHERE game_id = ?1 AND version = ?2",
+        params![game_id, version, host_place],
+    )?;
+    db.execute("UPDATE games SET host_place = ?2 WHERE game_id = ?1", params![game_id, host_place])?;
+    Ok(())
+}
+
 pub(crate) fn forget(db: &Connection, game_id: &str) {
+    crate::community::forget_game(db, game_id);
     let _ = db.execute("DELETE FROM game_versions WHERE game_id = ?1", params![game_id]);
     crate::media::forget(db, game_id);
     crate::places::forget(db, game_id);
@@ -276,15 +309,15 @@ pub(crate) async fn manage(
             .map_err(internal)?;
         }
         Change::Restore { version } => {
-            let old: Option<String> = db
+            let old: Option<(String, Option<String>)> = db
                 .query_row(
-                    "SELECT place FROM game_versions WHERE game_id = ?1 AND version = ?2",
+                    "SELECT place, host_place FROM game_versions WHERE game_id = ?1 AND version = ?2",
                     params![game_id, version],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(internal)?;
-            let Some(place) = old else {
+            let Some((place, host_place)) = old else {
                 return Err((StatusCode::NOT_FOUND, "that version isn't kept".into()));
             };
             let (title, current): (String, i64) = db
@@ -299,6 +332,7 @@ pub(crate) async fn manage(
             )
             .map_err(internal)?;
             keep_version(&db, &game_id, current + 1, &title, &place, now).map_err(internal)?;
+            keep_host_place(&db, &game_id, current + 1, host_place.as_deref()).map_err(internal)?;
             let owner: String = db
                 .query_row(
                     "SELECT COALESCE(author_id, game_id) FROM games WHERE game_id = ?1",
@@ -338,6 +372,9 @@ pub(crate) async fn manage(
                 params![game_id, genre, kept.join(",")],
             )
             .map_err(internal)?;
+        }
+        Change::Host { player, allow, warned, saves } => {
+            crate::community::set_host(&db, &game_id, &ask.player_id, &player, allow, warned, saves)?;
         }
         Change::Remove => {
             db.execute("DELETE FROM games WHERE game_id = ?1", params![game_id]).map_err(internal)?;

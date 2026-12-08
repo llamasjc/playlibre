@@ -359,6 +359,10 @@ pub(crate) async fn update_presence(
     if let Some(game_id) = text(&update.game_id).filter(|_| update.online) {
         let _ = crate::analytics::record(&db, &game_id, &update.player_id, now());
     }
+    // Time on a server someone hosts counts towards their standing.
+    if update.online {
+        crate::community::note_presence(&db, &update.player_id, text(&update.server_id).as_deref());
+    }
     if update.online
         && let (Some(game_id), Some(title)) = (text(&update.game_id), text(&update.game))
     {
