@@ -50,6 +50,18 @@ pub struct BloomLook {
 
 pub const NEON_BLOOM: BloomLook = BloomLook { intensity: 0.25, spread: 0.3, threshold: 1.2, additive: true };
 
+/// How bright a white surface in full sun is before tone mapping, at the
+/// default Lighting.Brightness of 2: the sun's 10,000 lux, spread over the
+/// surface (divided by pi) and scaled by the camera's default exposure
+/// (EV100 9.7). A bloom's Threshold counts in these units, so 1 is sunlit
+/// white and the default of 2 only catches what is twice as bright.
+///
+/// Thresholds used to be 0.6 of the number given, so the default became
+/// 1.2, below every sunlit part: sunny scenes got a soft glow round all
+/// their bright parts, and small parts such as a robot arm looked lifted
+/// off the ground.
+pub const SUNLIT_WHITE: f32 = 3.19;
+
 /// The bloom the tree asks for, if any.
 pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
     let id = effect(tree, ClassKind::BloomEffect)?;
@@ -58,7 +70,7 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
         // A bloom of intensity 1 is a soft glow; 0 is none.
         intensity: (n(Property::BloomIntensity, 1.0) * 0.45).clamp(0.0, 1.0),
         spread: (n(Property::BloomSize, 24.0) / 56.0).clamp(0.0, 0.95),
-        threshold: (n(Property::Threshold, 2.0) * 0.6).max(0.0),
+        threshold: (n(Property::Threshold, 2.0) * SUNLIT_WHITE).max(0.0),
         additive: true,
     })
 }
