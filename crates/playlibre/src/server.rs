@@ -20,7 +20,10 @@ usage:
   playlibre [game.lrx]          open the app (or the editor on that game)
   playlibre server <game.lrx>   host a game with no window
   playlibre server --game <id>  host a published game (or starter:<name>) from
-                               the Hub, with no window
+                               the Hub, with no window, as a community server
+                               (the game's creator must let you host it; the
+                               first time, it prints a link code to paste into
+                               the app under Create > Hosting)
       --port <n>               game port on this network (default 7420)
       --name <text>            name shown in Online (default: the file name)
       --no-hub                 don't list it on the Hub (join codes still work)
@@ -34,7 +37,9 @@ usage:
                                which passes them on to this port (this
                                computer only; the Hub sets it for its servers)
       --udp-port <n>           take players on this UDP port (open it in the
-                               firewall so they connect directly)
+                               firewall so they connect directly; without it
+                               the router is asked to open one by UPnP,
+                               NAT-PMP or PCP, and hole punching is tried)
       --stop-when-empty <s>    stop once nobody has been in it for s seconds
       --place <n>              host that place of the game (game.PlaceId)
       --access-code <code>     a server of its own: a private or reserved one
@@ -158,7 +163,25 @@ fn server(args: &[String]) -> Result<(), String> {
     });
     let place_id: Option<i64> =
         flags.get("--place").map(|p| p.parse()).transpose().map_err(|_| "--place needs a number")?;
+    let stop = AtomicBool::new(false);
+    loop {
+        match serve_once(&flags, &hub, place_id, &stop)? {
+            Ended::Stopped => return Ok(()),
+            Ended::Updated => println!("Starting again with the new version…"),
+        }
+    }
+}
+
+/// Hosts the game once, until it stops or a new version of it is out.
+fn serve_once(
+    flags: &Flags,
+    hub: &HubUse,
+    place_id: Option<i64>,
+    stop: &AtomicBool,
+) -> Result<Ended, String> {
+    let hub = hub.clone();
     let mut game_identity = None;
+    let mut game_version = None;
     let (game, text, key, game_id) = match (flags.rest.first(), flags.get("--game")) {
         (Some(path), _) => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
@@ -172,7 +195,22 @@ fn server(args: &[String]) -> Result<(), String> {
                 flags.get("--key").map_or_else(|| data_dir().join("server-identity.key"), PathBuf::from);
             let identity = Identity::load_or_create(&key)
                 .map_err(|e| format!("could not load {}: {e}", key.display()))?;
-            let (game, text, who) = game_by_id(id, place_id, &hub, &identity)?;
+            // A published game hosted by a player: its server is tied to
+            // their account (the Hub's own servers are its already).
+            if let HubUse::At(address) = &hub
+                && !flags.has("--official")
+                && !id.starts_with("starter:")
+            {
+                let host = crate::hosting::wait_until_linked(
+                    &HubClient::new(address),
+                    &identity,
+                    &mut |line| println!("{line}"),
+                    stop,
+                )?;
+                println!("This server is linked to {host}.");
+            }
+            let (game, text, who, version) = game_by_id(id, place_id, &hub, &identity)?;
+            game_version = version;
             game_identity = Some(playlibre_script::GameIdentity {
                 job_id: identity.player_id(),
                 private_server_id: flags.get("--access-code").unwrap_or_default().to_owned(),
@@ -208,13 +246,23 @@ fn server(args: &[String]) -> Result<(), String> {
             .map_err(|_| "--web-port needs a number")?,
         stop_when_empty: (stop_when_empty > 0).then(|| Duration::from_secs(stop_when_empty)),
         identity: game_identity,
+        game_version,
     };
     if settings.stop_when_empty.is_some() {
         // A server that comes and goes: if the computer runs short of
         // memory, stop one of these before anything else.
         let _ = std::fs::write("/proc/self/oom_score_adj", "500");
     }
-    run(settings, &mut |line| println!("{line}"), &AtomicBool::new(false))
+    run(settings, &mut |line| println!("{line}"), stop)
+}
+
+/// Why a server stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// It was asked to, or nobody played for a while.
+    Stopped,
+    /// A new version of its game is out: start it again with that.
+    Updated,
 }
 
 fn starters() -> Result<(), String> {
@@ -243,7 +291,7 @@ fn game_by_id(
     place: Option<i64>,
     hub: &HubUse,
     identity: &Identity,
-) -> Result<(String, String, playlibre_script::GameIdentity), String> {
+) -> Result<(String, String, playlibre_script::GameIdentity, Option<i64>), String> {
     // From the Hub even when this server isn't listed on it.
     let address = match hub {
         HubUse::At(address) => address.clone(),
@@ -252,11 +300,11 @@ fn game_by_id(
     let client = HubClient::new(&address);
     if let Some(name) = id.strip_prefix("starter:") {
         if let Ok(text) = client.official_place(name) {
-            return Ok((name.to_owned(), text, Default::default()));
+            return Ok((name.to_owned(), text, Default::default(), None));
         }
         let game = crate::starter_games::starter(name).ok_or(format!("there is no starter game {name}"))?;
         let text = place::save(&(game.build)()).map_err(|e| format!("could not save {name}: {e}"))?;
-        return Ok((game.name.to_owned(), text, Default::default()));
+        return Ok((game.name.to_owned(), text, Default::default(), None));
     }
     let info = client.game(id)?;
     let places = client.places(id).unwrap_or_default();
@@ -273,12 +321,12 @@ fn game_by_id(
             let proof =
                 playlibre_hub::DownloadProof::new(&for_id, identity.player_id(), |m| identity.sign(m));
             let text = client.download_place(place, Some(&proof))?;
-            Ok((info.title.clone(), text, who(place)))
+            Ok((info.title.clone(), text, who(place), Some(i64::from(info.version))))
         }
         None => {
             let proof = playlibre_hub::DownloadProof::new(id, identity.player_id(), |m| identity.sign(m));
             let text = client.download(id, Some(&proof))?;
-            Ok((info.title.clone(), text, who(start)))
+            Ok((info.title.clone(), text, who(start), Some(i64::from(info.version))))
         }
     }
 }
@@ -358,10 +406,17 @@ pub struct ServerSettings {
     pub stop_when_empty: Option<Duration>,
     /// Which game, place and server it is, for `game.PlaceId` and the like.
     pub identity: Option<playlibre_script::GameIdentity>,
+    /// The version of the published game it runs; servers players host
+    /// must run the current one, and start again when a new one is out.
+    pub game_version: Option<i64>,
 }
 
 /// Hosts a game with no window until `stop` is set, telling `say` what happens.
-pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicBool) -> Result<(), String> {
+pub fn run(
+    settings: ServerSettings,
+    say: &mut dyn FnMut(String),
+    stop: &AtomicBool,
+) -> Result<Ended, String> {
     let ServerSettings {
         game,
         name,
@@ -376,6 +431,7 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         web_port,
         stop_when_empty,
         identity: game_identity,
+        game_version,
     } = settings;
     let (tree, report) = place::load(&text).map_err(|e| format!("could not load {game}: {e}"))?;
     for warning in report.warnings {
@@ -473,7 +529,17 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         Announcer::start_signed(
             hub,
             identity.player_id(),
-            Listing { name, game, code: None, players: 0, max_players, kind, game_id },
+            Listing {
+                name,
+                game,
+                code: None,
+                players: 0,
+                max_players,
+                kind,
+                game_id,
+                game_version,
+                reachable: None,
+            },
             Some(host),
         )
     });
@@ -483,6 +549,13 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
     let mut announced = false;
     let mut hub_said = None;
     let mut empty_since = Instant::now();
+    let mut ended = Ended::Stopped;
+    // Whether players elsewhere can reach it: checked once it has a code,
+    // and again every so often (routers forget opened ports).
+    let reach: Arc<std::sync::Mutex<Option<playlibre_net::Reachability>>> = Arc::default();
+    let mut reach_checked: Option<Instant> = None;
+    let mut reach_said = None;
+    let mut update_seen: Option<(i64, Instant)> = None;
     while !stop.load(Ordering::Relaxed) {
         // A crash inside one step ends this server tidily (its listing is
         // taken down and the reason said), not with a bare panic.
@@ -515,6 +588,52 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
             } else if let Some(error) = tunnel.error() {
                 say(format!("No join code, so only this network can join: {error}"));
                 announced = true;
+            }
+        }
+        if let Some(code) = tunnel.code()
+            && reach_checked.is_none_or(|at| at.elapsed() > Duration::from_secs(15 * 60))
+        {
+            reach_checked = Some(Instant::now());
+            let reach = reach.clone();
+            std::thread::spawn(move || {
+                let found = playlibre_net::check_reachable(&code);
+                *reach.lock().unwrap() = Some(found);
+            });
+        }
+        let found = reach.lock().unwrap().clone();
+        if let Some(found) = found
+            && reach_said.as_ref() != Some(&found)
+        {
+            say(found.describe());
+            if let Some(announcer) = &announcer {
+                announcer.update(|l| l.reachable = Some(found.reachable()));
+            }
+            reach_said = Some(found);
+        }
+        if let Some(answer) = announcer.as_ref().and_then(Announcer::answer) {
+            match answer {
+                Err((410, why)) => return Err(why),
+                Ok(answer) => {
+                    if let (Some(current), Some(ours)) = (answer.game_version, game_version)
+                        && current > ours
+                    {
+                        let since = match update_seen {
+                            Some((v, at)) if v == current => at,
+                            _ => {
+                                say(format!(
+                                    "Version {current} of the game is out (this server runs {ours}). It is hidden                                      from the list and starts again with it once its players leave, or in 5 minutes."
+                                ));
+                                update_seen = Some((current, Instant::now()));
+                                Instant::now()
+                            }
+                        };
+                        if session.joined_count() == 0 || since.elapsed() > Duration::from_secs(300) {
+                            ended = Ended::Updated;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {}
             }
         }
         if let Some(announcer) = &announcer {
@@ -564,5 +683,5 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         say(format!("Could not save the last data on the Hub: {e}"));
     }
     say("Server stopped.".into());
-    Ok(())
+    Ok(ended)
 }

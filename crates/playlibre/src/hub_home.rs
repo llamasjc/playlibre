@@ -28,7 +28,9 @@ pub enum View {
 /// How the server list is sorted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Sort {
+    /// The Hub's order: servers whose hosts players vouch for first.
     #[default]
+    Best,
     Players,
     Ping,
 }
@@ -552,6 +554,19 @@ fn server_row(ui: &mut egui::Ui, platform: &mut Platform, server: &ServerInfo, k
                         };
                         ui.label(RichText::new(hosted).small().color(theme::TEXT))
                             .on_hover_text(t("The Hub checked this account really hosts it."));
+                        if server.kind == playlibre_hub::HostKind::Community
+                            && !server.hub_server
+                            && !server.ranked
+                        {
+                            ui.label(RichText::new(t("new host")).small().color(theme::MUTED)).on_hover_text(
+                                t("Not enough players have played on this host's servers to rank them yet."),
+                            );
+                        }
+                    }
+                    if !server.hub_server
+                        && ui.small_button(icon::FLAG).on_hover_text(t("Report this server")).clicked()
+                    {
+                        platform.report_server(server);
                     }
                     if !friends.is_empty() {
                         for (name, look) in friends.iter().take(4) {
@@ -1138,6 +1153,14 @@ fn game_page(
                 ui.add_space(14.0);
                 state.ratings.bar(ui, platform, &entry.key);
             }
+            if let Source::Published(game) = &entry.source
+                && platform.account.is_some()
+            {
+                let client = platform.client();
+                if let Some(code) = platform.host.game_ui(ui, &client, &game.game_id, &game.title, name) {
+                    pick = Some(Pick::Join { code, name: name.to_owned() });
+                }
+            }
         });
     });
     if !entry.about.is_empty() {
@@ -1151,6 +1174,7 @@ fn game_page(
         ui.label(RichText::new(t("Servers")).font(theme::display(22.0)).color(theme::TEXT));
         ui.add_space(16.0);
         ui.label(RichText::new(t("Sort by")).color(SOFT));
+        ui.selectable_value(&mut state.sort, Sort::Best, t("Best"));
         ui.selectable_value(&mut state.sort, Sort::Players, t("Players"));
         ui.selectable_value(&mut state.sort, Sort::Ping, t("Ping"));
         ui.add_space(8.0);
@@ -1160,10 +1184,14 @@ fn game_page(
             platform.refresh();
         }
     });
+    if platform.reporting_server() {
+        platform.report_row(ui);
+    }
     ui.add_space(8.0);
     let mut servers: Vec<ServerInfo> =
         entry.servers.iter().filter(|s| !(state.hide_full && full(s))).cloned().collect();
     match state.sort {
+        Sort::Best => {}
         Sort::Players => servers.sort_by_key(|s| std::cmp::Reverse(s.players)),
         Sort::Ping => {
             let mut keyed: Vec<(u32, ServerInfo)> = servers

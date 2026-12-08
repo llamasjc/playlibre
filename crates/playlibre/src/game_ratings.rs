@@ -149,6 +149,7 @@ impl GameRatings {
                 reason,
                 evidence: String::new(),
                 time,
+                server_id: None,
             })
         });
     }

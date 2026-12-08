@@ -85,6 +85,9 @@ pub struct Voice {
     allowed: Arc<Mutex<Option<bool>>>,
     asked: bool,
     open_until: Option<Instant>,
+    /// On a community server: voice passes through the host's computer,
+    /// which could record it, so it stays off there.
+    pub community: bool,
 }
 
 impl Drop for Voice {
@@ -111,8 +114,8 @@ impl Voice {
             }
             return;
         };
-        // Off, or the app is in the background: no listening.
-        if !on() || playlibre_engine::sounds::silent() {
+        // Off, the app is in the background, or a community server: no listening.
+        if !on() || playlibre_engine::sounds::silent() || self.community {
             session.take_heard();
             self.stop();
             self.mic_on = false;

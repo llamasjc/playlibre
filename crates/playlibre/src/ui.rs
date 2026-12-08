@@ -391,6 +391,23 @@ pub fn editor_ui(
         }
         let code = invite_code(editor);
         editor.platform.invites.tick(engine.session.as_mut(), code.as_deref(), account.is_some());
+        // A community server that stopped answering (or shut down): its
+        // players go to one of PlayLibre's own servers of the game.
+        if let Some(session) = engine.session.as_ref()
+            && session.disconnected()
+            && (!session.can_reconnect() || editor.rejoin.tries >= 2)
+            && let Some(server) = editor.platform.social.joined.clone()
+            && server.kind == playlibre_hub::HostKind::Community
+            && !server.hub_server
+            && let Some(game_id) = server.game_id.clone().filter(|g| !g.starts_with("starter:"))
+            && editor.platform.teleport.rescue(&hub, &server.server_id, &game_id, account.is_some())
+        {
+            log(
+                engine,
+                LogLevel::Info,
+                "The community server stopped. Moving you to a PlayLibre server of the game…",
+            );
+        }
         let teleported =
             editor.platform.teleport.tick(engine.session.as_mut(), &hub, game.as_deref(), account.is_some());
         match teleported {
@@ -418,6 +435,12 @@ pub fn editor_ui(
         log(engine, LogLevel::Info, format!("Badge earned: {name}"));
     }
     editor.platform.chats_tick(editor.menu.open && editor.menu.tab == crate::menu::Tab::Messages);
+    editor.voice.community = editor
+        .platform
+        .social
+        .joined
+        .as_ref()
+        .is_some_and(|s| s.kind == playlibre_hub::HostKind::Community && !s.hub_server);
     let hub = editor.platform.client();
     editor.voice.tick(engine.session.as_mut(), || hub);
     let hub = editor.platform.client();

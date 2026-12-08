@@ -87,6 +87,8 @@ pub struct Platform {
     pub buy_credits: crate::buy_credits::BuyCredits,
     /// Teleports scripts send this player on.
     pub teleport: crate::teleport::Teleporter,
+    /// Community servers this player hosts from the app.
+    pub host: crate::hosting::Host,
     /// The Hub's address ([`playlibre_hub::hub_address`]). It isn't
     /// something to change in the app: there is one Hub.
     pub hub_address: String,
@@ -213,6 +215,8 @@ pub struct Platform {
     wallet_time: i64,
     /// What the Hub said about the last report.
     reported: Slot<String>,
+    /// What the last report was about ("server", "player", …).
+    reported_kind: Option<&'static str>,
     pub report_status: Option<Result<String, String>>,
     /// The player, game or item whose ⚑ was pressed: its kind, id, name and what was seen.
     reporting: Option<(&'static str, String, String, String)>,
@@ -332,12 +336,14 @@ impl Default for Platform {
             invites: Default::default(),
             buy_credits: Default::default(),
             teleport: Default::default(),
+            host: Default::default(),
             wallet_found: Arc::default(),
             wallet_busy: false,
             wallet_error: None,
             wallet_fetched: None,
             wallet_time: 0,
             reported: Arc::default(),
+            reported_kind: None,
             report_status: None,
             reporting: None,
             appealing: None,
@@ -392,6 +398,8 @@ impl Platform {
             max_players: 0,
             kind: HostKind::Player,
             game_id,
+            game_version: None,
+            reachable: None,
         };
         // Signed, so the list shows this player's account as the host.
         let host = crate::identity().ok().map(|me| HostSigner {
@@ -732,6 +740,9 @@ impl Platform {
                     return;
                 }
             };
+            // The copy hosts the creator lets host it get: every script made
+            // as hard to read as it can be (see `shield::harden`).
+            let host_place = host_copy(&place);
             let hub = client.url().to_owned();
             let mut known = read_published();
             let secret = target.as_deref().and_then(|id| {
@@ -761,6 +772,7 @@ impl Platform {
                 place,
                 author_id: None,
                 author_signature: None,
+                host_place,
             };
             signed(&mut game, secret.is_none());
             let mut result = client.publish(&game);
@@ -802,13 +814,27 @@ impl Platform {
     /// Reports a game or item (`kind`) to the Hub, signed as this player.
     fn report(&mut self, kind: &'static str, target: String, reason: &'static str, evidence: String) {
         let client = self.client();
+        // A player reported from a game: the server it happened on, so
+        // moderators see where, and who hosted it.
+        let server_id = match kind {
+            "player" => self.social.joined.as_ref().map(|s| s.server_id.clone()),
+            _ => None,
+        };
         let out = self.reported.clone();
+        self.reported_kind = Some(kind);
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
                 let reporter_id = me.player_id();
                 let time = playlibre_hub::hub_now_ms() / 1000;
-                let message =
-                    playlibre_hub::report_message(&reporter_id, kind, &target, reason, &evidence, time);
+                let message = playlibre_hub::report_message_on(
+                    &reporter_id,
+                    kind,
+                    &target,
+                    reason,
+                    &evidence,
+                    time,
+                    server_id.as_deref(),
+                );
                 let report = Report {
                     signature: me.sign(&message),
                     reporter_id,
@@ -817,9 +843,10 @@ impl Platform {
                     reason: reason.into(),
                     evidence,
                     time,
+                    server_id,
                 };
                 client.report(&report)?;
-                Ok(if kind == "player" {
+                Ok(if kind == "player" || kind == "server" {
                     "Thanks, a moderator will look at it.".to_owned()
                 } else {
                     "Thanks, the Hub has your report. Enough reports hide it until someone looks.".to_owned()
@@ -1104,6 +1131,17 @@ impl Platform {
     pub fn report_player(&mut self, name: &str, evidence: String) {
         self.reporting = Some(("player", name.to_owned(), name.to_owned(), evidence));
         self.report_status = None;
+    }
+
+    /// Starts reporting a server on the list.
+    pub fn report_server(&mut self, server: &ServerInfo) {
+        self.reporting = Some(("server", server.server_id.clone(), server.name.clone(), String::new()));
+        self.report_status = None;
+    }
+
+    pub fn reporting_server(&self) -> bool {
+        self.reporting.as_ref().is_some_and(|r| r.0 == "server")
+            || (self.report_status.is_some() && self.reported_kind == Some("server"))
     }
 
     pub fn reporting_player(&self) -> bool {
@@ -2611,6 +2649,16 @@ impl Platform {
         self.open = open && join.is_none();
         join
     }
+}
+
+/// The copy of a saved place that hosts get: the same place with every
+/// script hardened. `None` if it can't be read (then nobody else can host
+/// that version).
+pub(crate) fn host_copy(place_text: &str) -> Option<String> {
+    let (tree, _) = playlibre_instance::place::load(place_text).ok()?;
+    let mut tree = tree;
+    playlibre_script::shield::harden_place(&mut tree);
+    playlibre_instance::place::save(&tree).ok()
 }
 
 /// Where this computer remembers the games it published (and the secrets
