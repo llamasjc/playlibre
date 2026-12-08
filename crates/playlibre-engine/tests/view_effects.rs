@@ -29,7 +29,12 @@ fn bloom_and_colour_correction_come_from_lighting() {
     tree.set(cc, Property::Contrast, PropertyValue::Number(0.5)).unwrap();
     let g = grading(&tree);
     assert_eq!(g.global.post_saturation, 0.0);
-    assert_eq!(g.midtones.contrast, base_grading().midtones.contrast * 1.5);
+    assert_eq!(g.midtones.contrast, 1.5, "more contrast replaces the default's extra");
+    tree.set(cc, Property::Saturation, PropertyValue::Number(0.4)).unwrap();
+    tree.set(cc, Property::Contrast, PropertyValue::Number(-0.5)).unwrap();
+    let g = grading(&tree);
+    assert_eq!(g.global.post_saturation, 1.4, "not stacked on the default's 1.3");
+    assert_eq!(g.midtones.contrast, base_grading().midtones.contrast * 0.5);
     tree.set(cc, Property::TintColor, PropertyValue::Color3(Color3::new(1.0, 0.8, 0.6))).unwrap();
     assert!(grading(&tree).global.temperature > 0.0, "an orange tint warms the picture");
 }
@@ -138,7 +143,7 @@ fn night_is_dark_blue_and_moonlit_not_grey() {
     // The moon lights from above at midnight, not skimming the horizon,
     // and far more dimly than the sun.
     assert!(midnight.light_dir.y > 0.9, "{:?}", midnight.light_dir);
-    assert!(midnight.illuminance > 0.0 && midnight.illuminance < noon.illuminance / 10.0);
+    assert!(midnight.illuminance > 0.0 && midnight.illuminance < noon.illuminance / 5.0);
     let sky = midnight.zenith.to_srgba();
     assert!(sky.blue > sky.red * 2.0 && sky.blue < 0.3, "a deep navy sky: {sky:?}");
     let horizon = midnight.horizon.to_srgba();

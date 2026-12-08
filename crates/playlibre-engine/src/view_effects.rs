@@ -89,24 +89,26 @@ fn effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
 
 /// The colour grading the tree's colour corrections ask for, all of them
 /// stacked (the default when there's none).
+///
+/// The default adds a little colour and contrast of its own. A colour
+/// correction that adds more replaces that extra instead of being stacked on
+/// it: both together pushed bright colours past what the screen can show
+/// (yellow ground drawn orange, leaves pure green). One that takes colour or
+/// contrast away still takes it from the default.
 pub fn grading(tree: &InstanceTree) -> ColorGrading {
     let mut out = base_grading();
-    let clock = tree
-        .service(ClassKind::Lighting)
-        .and_then(|l| tree.get_number(l, Property::ClockTime))
-        .unwrap_or(14.0) as f32;
-    let daylight = crate::view::sky_at(clock, 2.0).daylight;
-    out.global.post_saturation = 1.0 + (out.global.post_saturation - 1.0) * daylight;
     let ids = effects(tree, ClassKind::ColorCorrectionEffect);
     if ids.is_empty() {
         return out;
     }
     let sum = |p| ids.iter().map(|id| tree.get_number(*id, p).unwrap_or(0.0) as f32).sum::<f32>();
+    let blend =
+        |base: f32, more: f32| if more > 0.0 { (1.0 + more).max(base) } else { base * (1.0 + more).max(0.0) };
     out.global.exposure = sum(Property::Brightness) * 2.0;
-    out.global.post_saturation *= (1.0 + sum(Property::Saturation)).max(0.0);
-    let contrast = (1.0 + sum(Property::Contrast)).max(0.0);
+    out.global.post_saturation = blend(out.global.post_saturation, sum(Property::Saturation));
+    let contrast = sum(Property::Contrast);
     for section in [&mut out.midtones, &mut out.highlights] {
-        section.contrast *= contrast;
+        section.contrast = blend(section.contrast, contrast);
     }
     let mut tint = Vec3::ONE;
     for id in &ids {

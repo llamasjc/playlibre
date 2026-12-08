@@ -1901,11 +1901,13 @@ pub fn sun_direction(clock: f32) -> Vec3 {
 const NIGHT_ZENITH: Vec3 = Vec3::new(0.02, 0.035, 0.1);
 /// The night horizon: a little lighter and bluer, as if lit by far towns.
 const NIGHT_HORIZON: Vec3 = Vec3::new(0.1, 0.15, 0.28);
-/// Moonlight: a cool, slightly blue white.
-const MOONLIGHT: Vec3 = Vec3::new(0.8, 0.87, 1.0);
-/// How bright the full moon lights the world, against the sun's 10,000.
-const MOON_LUX: f32 = 900.0;
-const NIGHT_SHADE: Vec3 = Vec3::new(0.88, 0.93, 1.0);
+/// Moonlight: a cool white. Only a hint of blue: games colour their own
+/// nights (Ambient, colour corrections), and a strong blue here on top of
+/// theirs turned every colour navy or grey.
+const MOONLIGHT: Vec3 = Vec3::new(0.9, 0.94, 1.0);
+/// How bright the full moon lights the world, against the sun's 10,000:
+/// enough to see everything by, still clearly night.
+const MOON_LUX: f32 = 1600.0;
 
 /// How the sky and the light look at a time of day (hours, 0 to 24) and
 /// brightness (Lighting.Brightness).
@@ -2056,19 +2058,20 @@ fn update_lighting(
     // is the normal amount; coloured ambient tints the shadows.
     let strongest = tint.r.max(tint.g).max(tint.b);
     let ambient_brightness = 400.0 * strongest * 2.0 * exposure;
-    // By day the sky's blue tints the shadows a little; by night moonlight does.
+    // By day the sky's blue tints the shadows a hint. Only a hint, and none
+    // at night: the ambient colour is the game's, and a stronger sky tint
+    // made shaded sides grey-blue whatever colour they were.
     let sky_tint = look.zenith.to_srgba();
     let sky_top = sky_tint.red.max(sky_tint.green).max(sky_tint.blue).max(0.01);
-    let shade = |s: f32, m: f32| {
-        let day = 0.65 + 0.35 * s / sky_top;
-        let night = 0.3 + 0.7 * m;
-        day + (night - day) * (1.0 - look.daylight)
+    let shade = |s: f32| {
+        let day = 0.88 + 0.12 * s / sky_top;
+        day + (1.0 - day) * (1.0 - look.daylight)
     };
     let ambient_color = if strongest > 0.0 {
         Color::srgb(
-            tint.r / strongest * shade(sky_tint.red, NIGHT_SHADE.x),
-            tint.g / strongest * shade(sky_tint.green, NIGHT_SHADE.y),
-            tint.b / strongest * shade(sky_tint.blue, NIGHT_SHADE.z),
+            tint.r / strongest * shade(sky_tint.red),
+            tint.g / strongest * shade(sky_tint.green),
+            tint.b / strongest * shade(sky_tint.blue),
         )
     } else {
         Color::WHITE
@@ -2084,10 +2087,11 @@ fn update_lighting(
     // with distance.
     let horizon = look.horizon.to_srgba();
     let (fog_colour, falloff) = match haze {
-        // The haze is lit by the sky: grey-white by day, a dark moonlit
-        // blue at night (a bright haze at night washes the world out).
+        // The haze is lit by the sky: grey-white by day, a dim moonlit
+        // grey at night (a bright haze at night washes the world out, a
+        // black one hides everything far off).
         Some((colour, density)) => {
-            let lit = 0.1 + 0.9 * look.daylight;
+            let lit = 0.3 + 0.7 * look.daylight;
             let night = 1.0 - look.daylight;
             let tone = |c: f32, m: f32| c * lit * (1.0 + (m - 1.0) * night);
             let colour = playlibre_instance::Color3::new(
