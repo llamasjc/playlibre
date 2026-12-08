@@ -497,5 +497,8 @@
  "No internet. Showing saved games.": "Sem internet. Mostrando jogos salvos.",
  "On": "Ligado",
  "Offline play": "Jogar offline",
- "This game can't be played offline.": "Este jogo não pode ser jogado offline."
+ "This game can't be played offline.": "Este jogo não pode ser jogado offline.",
+ "Game settings": "Configurações do jogo",
+ "Allow web requests": "Permitir solicitações web",
+ "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "Permite que scripts do servidor usem HttpService para acessar sites, como webhooks e placares externos. Os computadores dos jogadores nunca as enviam, endereços de redes privadas são recusados e cada servidor pode enviar no máximo {limit} por minuto."
 }

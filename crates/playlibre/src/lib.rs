@@ -79,6 +79,7 @@ mod url_handler;
 mod viewport;
 mod viewport_frame;
 mod voice;
+mod web_requests;
 mod wine;
 
 use std::path::PathBuf;

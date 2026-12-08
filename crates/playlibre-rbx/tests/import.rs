@@ -664,3 +664,25 @@ fn fallen_parts_go_at_the_reference_height_when_the_file_leaves_it_out() {
     playlibre_rbx::import_place(&mut tree, &dom);
     assert_eq!(tree.get_number(tree.workspace(), Property::FallenPartsDestroyHeight), Some(-50.0));
 }
+
+/// A place that allows web requests keeps that game setting; one that
+/// doesn't (or says nothing) stays off.
+#[test]
+fn web_request_setting_comes_across() {
+    for allowed in [Some(true), Some(false), None] {
+        let mut http = InstanceBuilder::new("HttpService");
+        if let Some(on) = allowed {
+            http = http.with_property("HttpEnabled", on);
+        }
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Workspace")).with_child(http),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let read = playlibre_rbx::read_dom(&bytes).unwrap();
+        let mut tree = InstanceTree::new();
+        playlibre_rbx::import_place(&mut tree, &read);
+        let kept = tree.get_extra(tree.workspace(), playlibre_script::web::HTTP_ENABLED).unwrap();
+        assert_eq!(kept, allowed.filter(|on| *on).map(PropertyValue::Bool), "{allowed:?}");
+    }
+}

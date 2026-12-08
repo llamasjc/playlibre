@@ -497,5 +497,8 @@
  "No internet. Showing saved games.": "没有网络。正在显示已保存的游戏。",
  "On": "开",
  "Offline play": "离线游玩",
- "This game can't be played offline.": "这个游戏不能离线玩。"
+ "This game can't be played offline.": "这个游戏不能离线玩。",
+ "Game settings": "游戏设置",
+ "Allow web requests": "允许网络请求",
+ "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "让服务器脚本使用 HttpService 访问网站，例如 webhook 和外部排行榜。玩家的电脑从不发送这些请求，私有网络地址会被拒绝，每台服务器每分钟最多发送 {limit} 个。"
 }

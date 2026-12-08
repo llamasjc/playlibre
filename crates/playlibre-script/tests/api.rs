@@ -1453,7 +1453,7 @@ fn joints_worlds_terrain_copies_and_older_names() {
             "1 true true Folder",
             "nil",
             "3 Walk number",
-            "false Http requests are not enabled",
+            "false Http requests are not enabled. Turn on \"Allow web requests\" in the Workspace's game settings",
             "Path",
             "true 1",
         ]

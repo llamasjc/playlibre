@@ -644,8 +644,14 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   `Invoke(...)` is answered by `OnInvoke`. The answer may wait itself, errors
   in it reach the caller, and calling before an answer is set waits for one.
 - **HttpService:** `JSONEncode(table)`, `JSONDecode(text)`,
-  `GenerateGUID(braces?)` and `UrlEncode(text)`. (It doesn't fetch from the
-  web.)
+  `GenerateGUID(braces?)` and `UrlEncode(text)`. Web requests
+  (`GetAsync`, `PostAsync`, `RequestAsync`) are off until the game's creator
+  turns on **Allow web requests** (select the Workspace, then Game settings
+  in Properties; imported places keep their `HttpEnabled`). Only server
+  scripts can send them, at most 500 a minute per server, with bodies up to
+  1 MB out and 4 MB back and 30 seconds per request. Addresses on private
+  networks (this computer, the local network, cloud metadata) and the Hub's
+  own site are refused, redirects included.
 - **More value objects:** `ObjectValue` (a link to an instance),
   `Vector3Value` and `Color3Value`, besides the number, string and boolean
   ones.

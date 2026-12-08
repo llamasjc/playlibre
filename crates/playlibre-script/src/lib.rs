@@ -46,6 +46,7 @@ mod sound;
 mod styles;
 mod terrain;
 mod types;
+pub mod web;
 mod world;
 
 use std::cell::RefCell;
@@ -1424,6 +1425,26 @@ impl ScriptRuntime {
             }
             errors
         })
+    }
+
+    /// From now on the host fetches scripts' web requests: it takes them
+    /// with [`take_web_requests`](Self::take_web_requests) and answers
+    /// with [`answer_web`](Self::answer_web). Until then `HttpService`
+    /// requests fail, as they do where nothing can fetch them.
+    pub fn link_web(&self) {
+        bindings::host(&self.lua).world.borrow_mut().web.link();
+    }
+
+    /// Web requests scripts made since the last call, by ticket. They have
+    /// passed [`web::check_request`]; the host must still refuse addresses
+    /// on private networks.
+    pub fn take_web_requests(&self) -> Vec<(u64, web::WebRequest)> {
+        bindings::host(&self.lua).world.borrow_mut().web.take()
+    }
+
+    /// The answer to web request `ticket`.
+    pub fn answer_web(&self, ticket: u64, answer: web::WebAnswer) {
+        bindings::host(&self.lua).world.borrow_mut().web.answer(ticket, answer);
     }
 
     /// The topics scripts subscribe to (`MessagingService:SubscribeAsync`).

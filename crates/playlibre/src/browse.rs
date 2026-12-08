@@ -82,6 +82,8 @@ pub struct Platform {
     /// Game passes bought inside games.
     pub shop: crate::game_passes::Shop,
     pub lookups: Option<crate::hub_lookups::Lookups>,
+    /// Web requests from server scripts while playing or hosting.
+    pub web: Option<crate::web_requests::WebRequests>,
     /// Game invite prompts (`SocialService:PromptGameInvite`).
     pub invites: crate::game_invites::Invites,
     pub buy_credits: crate::buy_credits::BuyCredits,
@@ -329,6 +331,7 @@ impl Default for Platform {
             wallet: None,
             shop: Default::default(),
             lookups: None,
+            web: None,
             invites: Default::default(),
             buy_credits: Default::default(),
             teleport: Default::default(),

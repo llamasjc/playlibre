@@ -413,6 +413,16 @@ impl Importer<'_> {
                         importer.properties(tree, inst, service);
                         importer.children(tree, inst, service);
                     }
+                    // The place allows web requests: the same game setting here.
+                    None if inst.class == "HttpService" => {
+                        if let Some(Variant::Bool(true)) = inst.properties.get(&"HttpEnabled".into()) {
+                            let _ = tree.set_extra(
+                                tree.workspace(),
+                                playlibre_script::web::HTTP_ENABLED,
+                                Some(PropertyValue::Bool(true)),
+                            );
+                        }
+                    }
                     // Something that isn't a service, left at the top: it goes in the workspace.
                     None if !importer.is_service(inst.class.as_str()) => {
                         let ws = tree.workspace();
