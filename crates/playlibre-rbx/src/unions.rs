@@ -184,8 +184,9 @@ pub fn from_asset(inst: &Instance, asset: &Asset, find: Find) -> Option<Triangle
 #[derive(Default)]
 pub struct Rebuilt {
     shapes: HashMap<u64, Option<Triangles>>,
-    /// The shapes as .obj text, made once for all the copies of a union.
-    texts: HashMap<u64, Option<String>>,
+    /// The shapes as .obj text with their file names, made once for all
+    /// the copies of a union.
+    texts: HashMap<u64, Option<(String, String)>>,
 }
 
 impl Rebuilt {
@@ -235,31 +236,38 @@ impl Rebuilt {
                                 shape
                             }
                         };
-                    done.push((key, shape));
+                    // Its text too, here rather than one by one as the file's instances are made.
+                    let text = shape.as_ref().map(named_obj);
+                    done.push((key, shape, text));
                 }
                 done
             };
             let helpers: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
-            let mut shapes: HashMap<u64, Option<Triangles>> = work().into_iter().collect();
+            let mut done = work();
             for helper in helpers {
                 // A helper that fell over leaves its unions to be rebuilt
                 // one by one when they're asked for.
-                if let Ok(done) = helper.join() {
-                    shapes.extend(done);
+                if let Ok(more) = helper.join() {
+                    done.extend(more);
                 }
             }
-            shapes
+            done
         });
-        Self { shapes, texts: HashMap::new() }
+        let mut rebuilt = Self::default();
+        for (key, shape, text) in shapes {
+            rebuilt.shapes.insert(key, shape);
+            rebuilt.texts.insert(key, text);
+        }
+        rebuilt
     }
 
-    /// [`Rebuilt::shape`] as .obj text.
-    pub fn obj(&mut self, inst: &Instance, find: Find) -> Option<String> {
+    /// [`Rebuilt::shape`] as .obj text, and the file name for it.
+    pub fn obj(&mut self, inst: &Instance, find: Find) -> Option<(String, String)> {
         let key = key(inst)?;
         if let Some(text) = self.texts.get(&key) {
             return text.clone();
         }
-        let text = self.shape(inst, find).map(|s| s.to_obj());
+        let text = self.shape(inst, find).as_ref().map(named_obj);
         self.texts.insert(key, text.clone());
         text
     }
@@ -271,6 +279,82 @@ impl Rebuilt {
             None => from_parts(inst, find),
         }
     }
+}
+
+/// Every drawn shape kept in a file (see [`graphics`]) as .obj text with
+/// its file name, worked out on every core before the file's instances
+/// are made: for a big game's hundreds of unions, reading them and
+/// writing them out as text took most of the time to open it.
+#[derive(Default)]
+pub struct Drawn {
+    /// By where the shape's bytes are in the file, so copies sharing them are done once.
+    made: HashMap<(usize, usize), Option<(String, String)>>,
+}
+
+impl Drawn {
+    pub fn all_in(dom: &WeakDom) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let wanted: Vec<&[u8]> = dom
+            .descendants()
+            .filter(|i| is_union(i))
+            .filter_map(graphics_bytes)
+            .filter(|b| seen.insert((b.as_ptr() as usize, b.len())))
+            .collect();
+        let made = on_every_core(&wanted, |b| meshes::union_graphics(b).as_ref().map(named_obj));
+        Self { made: wanted.iter().map(|b| (b.as_ptr() as usize, b.len())).zip(made).collect() }
+    }
+
+    /// `inst`'s drawn shape as .obj text and the file name for it.
+    pub fn get(&self, inst: &Instance) -> Option<(String, String)> {
+        let b = graphics_bytes(inst)?;
+        match self.made.get(&(b.as_ptr() as usize, b.len())) {
+            Some(made) => made.clone(),
+            None => graphics(inst).as_ref().map(named_obj),
+        }
+    }
+}
+
+/// A union's shape as .obj text, and the file name for it.
+fn named_obj(shape: &Triangles) -> (String, String) {
+    let text = shape.to_obj();
+    let name = meshes::file_name("union", &text);
+    (text, name)
+}
+
+/// `work` done on each of `items`, shared out over the computer's cores,
+/// the answers in the same order. An item whose work fell over is done
+/// again here, so a crash still reaches the caller's guard.
+fn on_every_core<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if workers <= 1 {
+        return items.iter().map(&work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut answers: Vec<Option<R>> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                done.push((i, work(item)));
+            }
+            done
+        };
+        let helpers: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        let mut answers: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+        for (i, r) in worker() {
+            answers[i] = Some(r);
+        }
+        for helper in helpers {
+            if let Ok(done) = helper.join() {
+                for (i, r) in done {
+                    answers[i] = Some(r);
+                }
+            }
+        }
+        answers
+    });
+    answers.iter_mut().zip(items).map(|(a, item)| a.take().unwrap_or_else(|| work(item))).collect()
 }
 
 static SHAPE_CACHE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);

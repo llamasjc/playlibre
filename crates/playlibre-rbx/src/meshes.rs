@@ -33,39 +33,207 @@ impl Triangles {
         self.corners.is_empty()
     }
 
-    /// As .obj text.
+    /// As .obj text. Big games hold hundreds of these, so the numbers are
+    /// written by hand ([`push_number`]) rather than through `write!`,
+    /// which took a quarter of the time to open one; the text is the same
+    /// to the byte (file names come from it).
     pub fn to_obj(&self) -> String {
-        let mut out = String::from("# Made by PlayLibre from an imported file\n");
+        let mut out = String::with_capacity(
+            48 + self.positions.len() * 30
+                + self.normals.len() * 30
+                + self.uvs.len() * 22
+                + self.corners.len() * 12,
+        );
+        out.push_str("# Made by PlayLibre from an imported file\n");
+        let mut numbers = ryu::Buffer::new();
+        let mut line = |out: &mut String, tag: &str, values: &[f32]| {
+            out.push_str(tag);
+            for &v in values {
+                out.push(' ');
+                push_number(out, &mut numbers, v);
+            }
+            out.push('\n');
+        };
         for p in &self.positions {
-            let _ = writeln!(out, "v {} {} {}", p[0], p[1], p[2]);
+            line(&mut out, "v", p);
         }
         let with_normals = self.normals.len() == self.positions.len();
         let with_uvs = self.uvs.len() == self.positions.len();
         if with_normals {
             for n in &self.normals {
-                let _ = writeln!(out, "vn {} {} {}", n[0], n[1], n[2]);
+                line(&mut out, "vn", n);
             }
         }
         if with_uvs {
             for t in &self.uvs {
                 // .obj texture rows count up from the bottom.
-                let _ = writeln!(out, "vt {} {}", t[0], 1.0 - t[1]);
+                line(&mut out, "vt", &[t[0], 1.0 - t[1]]);
             }
         }
+        let mut whole = itoa::Buffer::new();
         for tri in self.corners.as_chunks::<3>().0 {
             out.push('f');
             for &i in tri {
-                let i = i + 1;
-                let _ = match (with_uvs, with_normals) {
-                    (true, true) => write!(out, " {i}/{i}/{i}"),
-                    (false, true) => write!(out, " {i}//{i}"),
-                    (true, false) => write!(out, " {i}/{i}"),
-                    (false, false) => write!(out, " {i}"),
-                };
+                let i = whole.format(u64::from(i) + 1);
+                out.push(' ');
+                out.push_str(i);
+                if with_uvs || with_normals {
+                    out.push('/');
+                    if with_uvs {
+                        out.push_str(i);
+                    }
+                    if with_normals {
+                        out.push('/');
+                        out.push_str(i);
+                    }
+                }
             }
             out.push('\n');
         }
         out
+    }
+}
+
+/// Writes `v` exactly as `{}` would (the shortest digits that read back
+/// as `v`, never with an exponent), but several times faster.
+pub fn push_number(out: &mut String, buffer: &mut ryu::Buffer, v: f32) {
+    if !v.is_finite() {
+        let _ = write!(out, "{v}");
+        return;
+    }
+    let text = buffer.format_finite(v);
+    if !could_be_halfway(v) {
+        // ryu writes `1.0` for `{}`'s `1`, and big and small numbers as `1e-7`.
+        if !text.contains('e') {
+            out.push_str(text.strip_suffix(".0").unwrap_or(text));
+            return;
+        }
+        let negative = text.starts_with('-');
+        let (digits, point) = Digits::of(text.trim_start_matches('-'));
+        push_digits(out, negative, digits.as_bytes(), point);
+        return;
+    }
+    // ryu finds the same shortest digits as `{}`, except when two are as
+    // near as each other: it then takes the even one, `{}` the higher.
+    // That happens only when `v` is exactly halfway, which its exact value
+    // (in f64, where it has room to show all its digits) gives away.
+    let negative = v.is_sign_negative();
+    let v = v.abs();
+    let (mut digits, mut point) = Digits::of(buffer.format_finite(v));
+    let exact = Digits::of(buffer.format_finite(f64::from(v)));
+    if exact.0.len == digits.len + 1 && exact.0.last() == Some(b'5') && exact.1 == point {
+        digits = exact.0;
+        digits.len -= 1;
+        if digits.round_up() {
+            point += 1;
+        }
+    }
+    push_digits(out, negative, digits.as_bytes(), point);
+}
+
+/// Whether `v` could lie exactly halfway between two shortest ways of
+/// writing it. Its exact value is a whole number over 2 to the power of
+/// the binary places it needs, so it has at least that many decimal
+/// places, and at least as many digits as 5 to that power; past 14
+/// places that is more digits than an f32 is ever written with plus one.
+fn could_be_halfway(v: f32) -> bool {
+    let bits = v.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = match exponent {
+        0 => bits & 0x7f_ffff,
+        _ => (bits & 0x7f_ffff) | 0x80_0000,
+    };
+    if mantissa == 0 {
+        return false;
+    }
+    let places = 150 - exponent.max(1) - mantissa.trailing_zeros() as i32;
+    places <= 14
+}
+
+/// Writes `digits` with the point `point` places from their start.
+fn push_digits(out: &mut String, negative: bool, digits: &[u8], point: i32) {
+    if negative {
+        out.push('-');
+    }
+    if digits.is_empty() {
+        out.push('0');
+        return;
+    }
+    fn ascii(d: &[u8]) -> &str {
+        std::str::from_utf8(d).unwrap_or("0")
+    }
+    let n = digits.len() as i32;
+    if point <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-point) as usize));
+        out.push_str(ascii(digits));
+    } else if point >= n {
+        out.push_str(ascii(digits));
+        out.extend(std::iter::repeat_n('0', (point - n) as usize));
+    } else {
+        out.push_str(ascii(&digits[..point as usize]));
+        out.push('.');
+        out.push_str(ascii(&digits[point as usize..]));
+    }
+}
+
+/// A number's significant digits, without leading or trailing zeros.
+#[derive(Clone, Copy)]
+struct Digits {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl Digits {
+    /// The digits of ryu's text for a positive number (`1.0`, `0.001`,
+    /// `1e-7`, `1.5e20`) and where the point goes among them.
+    fn of(text: &str) -> (Self, i32) {
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+            None => (text, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut d = Self { bytes: [0; 40], len: 0 };
+        let mut point = whole.len() as i32 + exponent;
+        for &b in whole.as_bytes().iter().chain(fraction.as_bytes()) {
+            if d.len == 0 && b == b'0' {
+                point -= 1;
+            } else if d.len < d.bytes.len() {
+                d.bytes[d.len] = b;
+                d.len += 1;
+            }
+        }
+        while d.len > 0 && d.bytes[d.len - 1] == b'0' {
+            d.len -= 1;
+        }
+        (d, point)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn last(&self) -> Option<u8> {
+        self.as_bytes().last().copied()
+    }
+
+    /// Adds one in the last place, returning whether that made it a digit
+    /// longer (999 to 1000, kept as 1).
+    fn round_up(&mut self) -> bool {
+        for i in (0..self.len).rev() {
+            if self.bytes[i] == b'9' {
+                self.bytes[i] = b'0';
+            } else {
+                self.bytes[i] += 1;
+                while self.len > 0 && self.bytes[self.len - 1] == b'0' {
+                    self.len -= 1;
+                }
+                return false;
+            }
+        }
+        self.bytes[0] = b'1';
+        self.len = 1;
+        true
     }
 }
 
@@ -164,10 +332,16 @@ pub fn union_collision(bytes: &[u8]) -> Option<String> {
     }
     let mut out =
         String::from("# A union's collision shape, one convex piece per group, made by PlayLibre\n");
+    let mut numbers = ryu::Buffer::new();
     for (i, piece) in pieces.iter().enumerate() {
         let _ = writeln!(out, "o piece{i}");
         for p in piece {
-            let _ = writeln!(out, "v {} {} {}", p[0], p[1], p[2]);
+            out.push('v');
+            for &v in p {
+                out.push(' ');
+                push_number(&mut out, &mut numbers, v);
+            }
+            out.push('\n');
         }
     }
     Some(out)
@@ -260,6 +434,93 @@ mod tests {
         let obj = t.to_obj();
         assert!(obj.contains("v 1 0 0\n"), "{obj}");
         assert!(obj.ends_with("f 1 2 3\n"), "{obj}");
+    }
+
+    #[test]
+    fn numbers_are_written_as_display_writes_them() {
+        let mut buffer = ryu::Buffer::new();
+        let mut check = |v: f32| {
+            let mut ours = String::new();
+            push_number(&mut ours, &mut buffer, v);
+            assert_eq!(ours, format!("{v}"), "bits {:#x}", v.to_bits());
+        };
+        for v in [0.0, -0.0, 1.0, -1.0, 0.5, 1e-7, 1.5e20, 123456.78, f32::MIN_POSITIVE, f32::MAX, f32::MIN] {
+            check(v);
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-45, 3.4028235e38, 0.1, 0.3, 100.0, 1e10] {
+            check(v);
+        }
+        // Every exponent, with a spread of digits (a small random walk over the bits).
+        let mut bits: u32 = 0x1234_5678;
+        for _ in 0..2_000_000 {
+            bits ^= bits << 13;
+            bits ^= bits >> 17;
+            bits ^= bits << 5;
+            check(f32::from_bits(bits));
+        }
+        // Whole numbers and simple fractions, as models are full of.
+        for i in -5000..5000 {
+            check(i as f32);
+            check(i as f32 / 8.0);
+            check(i as f32 / 1000.0);
+        }
+    }
+
+    /// Every f32 there is, on every core: takes some minutes.
+    #[test]
+    #[ignore]
+    fn every_number_is_written_as_display_writes_it() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        let wrong: u64 = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..cores)
+                .map(|first| {
+                    scope.spawn(move || {
+                        let (mut buffer, mut ours, mut theirs) =
+                            (ryu::Buffer::new(), String::new(), String::new());
+                        let mut wrong = 0;
+                        for bits in (first..=u64::from(u32::MAX)).step_by(cores as usize) {
+                            let v = f32::from_bits(bits as u32);
+                            ours.clear();
+                            theirs.clear();
+                            push_number(&mut ours, &mut buffer, v);
+                            let _ = write!(theirs, "{v}");
+                            if ours != theirs {
+                                wrong += 1;
+                            }
+                        }
+                        wrong
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn obj_text_is_the_same_as_before() {
+        // The text written with `write!` before numbers were written by hand:
+        // file names follow it, so it must not change.
+        let mut t = Triangles::default();
+        t.add_indexed(&[[0.1, -2.5, 1e-7], [123.456, 0.0, -0.0], [7.0, 1.5e20, 0.3333]], [[0, 1, 2]]);
+        t.normals = vec![[0.0, 1.0, 0.0], [0.6, 0.8, 0.0], [-1.0, 0.0, 0.0]];
+        t.uvs = vec![[0.25, 0.75], [1.0, 0.0], [0.1, 0.9]];
+        let mut old = String::from("# Made by PlayLibre from an imported file\n");
+        for p in &t.positions {
+            let _ = writeln!(old, "v {} {} {}", p[0], p[1], p[2]);
+        }
+        for n in &t.normals {
+            let _ = writeln!(old, "vn {} {} {}", n[0], n[1], n[2]);
+        }
+        for u in &t.uvs {
+            let _ = writeln!(old, "vt {} {}", u[0], 1.0 - u[1]);
+        }
+        old.push_str("f 1/1/1 2/2/2 3/3/3\n");
+        assert_eq!(t.to_obj(), old);
+        t.uvs.clear();
+        assert!(t.to_obj().ends_with("f 1//1 2//2 3//3\n"));
+        t.normals.clear();
+        assert!(t.to_obj().ends_with("f 1 2 3\n"));
     }
 
     #[test]

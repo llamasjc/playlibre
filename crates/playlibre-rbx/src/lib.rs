@@ -357,6 +357,10 @@ pub fn open(path: &Path) -> Result<(InstanceTree, Report), ImportError> {
     importer.report.notes = notes;
     let report = importer.place(&mut tree);
     tree.drain_changes();
+    // Freeing the file's copy of a big game takes a tenth of a second; no
+    // one waits on it (with no thread to be had, it's freed here).
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = std::thread::Builder::new().name("free place file".into()).spawn(move || drop(dom));
     Ok((tree, report))
 }
 
@@ -464,6 +468,8 @@ struct Importer<'a> {
     /// for the whole file at once when the first union is met (see
     /// [`unions::Rebuilt`]), once [`Importer::assets`] is known.
     rebuilt: Option<unions::Rebuilt>,
+    /// Drawn union shapes kept in the file, as text (see [`unions::Drawn`]).
+    drawn: Option<unions::Drawn>,
     /// The fullest copy of each union shape (see [`unions::Copies`]).
     copies: Option<unions::Copies>,
     file_names: HashSet<String>,
@@ -484,6 +490,7 @@ impl<'a> Importer<'a> {
             animations_read: Default::default(),
             assets: None,
             rebuilt: None,
+            drawn: None,
             copies: None,
             file_names: HashSet::new(),
             asset_files: None,
@@ -582,41 +589,47 @@ impl<'a> Importer<'a> {
                 let rebuilt = self.rebuilt.get_or_insert_with(|| unions::Rebuilt::all_in(dom, &find));
                 let mut physics = unions::physics_bytes(inst).map(<[u8]>::to_vec);
                 // Its drawn shape, its parts, then its saved asset (a
-                // published union keeps only its asset number).
-                let drawn = unions::graphics(inst).map(|mesh| mesh.to_obj());
+                // published union keeps only its asset number). Each as
+                // .obj text and the file name for it.
+                let drawn = self.drawn.get_or_insert_with(|| unions::Drawn::all_in(dom)).get(inst);
                 let key = key.filter(|_| drawn.is_some());
-                let mut text = drawn.or_else(|| rebuilt.obj(inst, &find));
-                if text.is_none()
+                let mut named = drawn.or_else(|| rebuilt.obj(inst, &find));
+                let with_name = |text: String| {
+                    let name = meshes::file_name("union", &text);
+                    (text, name)
+                };
+                if named.is_none()
                     && let Some(asset) = unions::saved_asset(inst, &find)
                 {
                     physics = asset.physics.clone().or(physics);
-                    text = unions::from_asset(inst, &asset, &find).map(|t| t.to_obj());
+                    named = unions::from_asset(inst, &asset, &find).map(|t| with_name(t.to_obj()));
                 }
-                let copy = (text.is_none() || physics.as_deref().and_then(meshes::union_pieces).is_none())
+                let copy = (named.is_none() || physics.as_deref().and_then(meshes::union_pieces).is_none())
                     .then(|| self.copies.get_or_insert_with(|| unions::Copies::all_in(dom)).best(dom, inst))
                     .flatten();
                 if let Some(copy) = copy {
-                    if text.is_none() {
-                        text = match unions::graphics(copy) {
-                            Some(mesh) => Some(mesh.to_obj()),
-                            None => rebuilt.obj(copy, &find),
-                        };
+                    if named.is_none() {
+                        named = self
+                            .drawn
+                            .as_ref()
+                            .and_then(|d| d.get(copy))
+                            .or_else(|| rebuilt.obj(copy, &find));
                     }
                     if physics.as_deref().and_then(meshes::union_pieces).is_none() {
                         physics = unions::physics_bytes(copy).map(<[u8]>::to_vec).or(physics);
                     }
                 }
                 // Last, its collision pieces: near its shape, but rough.
-                let rough = text.is_none();
-                let text =
-                    text.or_else(|| physics.as_deref().and_then(meshes::union_physics).map(|s| s.to_obj()));
+                let rough = named.is_none();
+                let named = named.or_else(|| {
+                    physics.as_deref().and_then(meshes::union_physics).map(|s| with_name(s.to_obj()))
+                });
                 let online = unions::online_number(inst);
                 if rough && online.is_some() {
                     self.report.online_unions += 1;
                 }
-                match text {
-                    Some(text) => {
-                        let name = meshes::file_name("union", &text);
+                match named {
+                    Some((text, name)) => {
                         if let Some(collision) = physics.as_deref().and_then(meshes::union_collision) {
                             let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));
                             self.add_file(file, || collision.into_bytes());
