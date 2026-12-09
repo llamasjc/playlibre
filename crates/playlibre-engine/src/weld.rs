@@ -219,8 +219,7 @@ fn pose_joints_with(
                 let placed = (there.pos, there.rot.to_orientation());
                 let was = pose(tree, other);
                 if ours(other) && was != Some(placed) {
-                    let _ = tree.set(other, Property::Position, PropertyValue::Vec3(placed.0));
-                    let _ = tree.set(other, Property::Orientation, PropertyValue::Vec3(placed.1));
+                    let _ = tree.set_pose(other, placed.0, placed.1);
                 }
                 queue.push_back(other);
                 // What `other` is weld-constrained to moves the same way.
@@ -235,8 +234,7 @@ fn pose_joints_with(
                             let cf = moved * cframe(now);
                             let to = (cf.pos, cf.rot.to_orientation());
                             if to != now {
-                                let _ = tree.set(part, Property::Position, PropertyValue::Vec3(to.0));
-                                let _ = tree.set(part, Property::Orientation, PropertyValue::Vec3(to.1));
+                                let _ = tree.set_pose(part, to.0, to.1);
                             }
                         }
                         stack.push(part);
@@ -396,8 +394,7 @@ impl Welds {
             if pose(tree, part) == Some(carry.placed) {
                 continue;
             }
-            let _ = tree.set(part, Property::Position, PropertyValue::Vec3(carry.placed.0));
-            let _ = tree.set(part, Property::Orientation, PropertyValue::Vec3(carry.placed.1));
+            let _ = tree.set_pose(part, carry.placed.0, carry.placed.1);
         }
     }
 

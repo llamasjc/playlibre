@@ -2999,8 +2999,7 @@ impl Joined {
                 self.glide.insert(id, track);
             }
             _ => {
-                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(to.0));
-                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(to.1));
+                let _ = tree.set_pose(id, to.0, to.1);
                 self.glide.insert(id, Track::at(snap));
             }
         }
@@ -3056,9 +3055,7 @@ impl Joined {
         if ours {
             return;
         }
-        let (Some(from), Some(turn)) =
-            (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
-        else {
+        let Some((from, turn)) = tree.pose(id) else {
             return;
         };
         self.motion_at.insert(id, step);
@@ -3233,9 +3230,7 @@ impl Joined {
             models.extend(up);
         }
         self.glide.retain(|id, track| {
-            let (Some(at), Some(turn)) =
-                (tree.get_vec3(*id, Property::Position), tree.get_vec3(*id, Property::Orientation))
-            else {
+            let Some((at, turn)) = tree.pose(*id) else {
                 return false;
             };
             // A script here moved it since: it's the script's until the
@@ -3244,15 +3239,9 @@ impl Joined {
                 return false;
             }
             let Some((pos, orientation, forget)) = track.sample(moment, delay) else { return false };
-            if pos != at {
-                let _ = tree.set(*id, Property::Position, PropertyValue::Vec3(pos));
-            }
-            if orientation != turn {
-                let _ = tree.set(*id, Property::Orientation, PropertyValue::Vec3(orientation));
-            }
+            let _ = tree.set_pose(*id, pos, orientation);
             // As the tree keeps it (it may round).
-            track.drawn =
-                tree.get_vec3(*id, Property::Position).zip(tree.get_vec3(*id, Property::Orientation));
+            track.drawn = tree.pose(*id);
             !forget
         });
         for model in models {

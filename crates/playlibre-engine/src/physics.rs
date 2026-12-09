@@ -1785,8 +1785,8 @@ impl Physics {
             if self.rigid.is_grounded(m.id) {
                 self.grounded.insert(m.id);
             }
-            let was = (tree.get_vec3(m.id, Property::Position), tree.get_vec3(m.id, Property::Orientation));
-            if let (Some(pos), Some(orientation)) = was
+            let was = tree.pose(m.id);
+            if let Some((pos, orientation)) = was
                 && (pos != m.pos || orientation != m.orientation)
             {
                 self.blends.insert(
@@ -1797,11 +1797,8 @@ impl Physics {
                     },
                 );
             }
-            if was.0 != Some(m.pos) {
-                let _ = tree.set(m.id, Property::Position, PropertyValue::Vec3(m.pos));
-            }
-            if was.1 != Some(m.orientation) {
-                let _ = tree.set(m.id, Property::Orientation, PropertyValue::Vec3(m.orientation));
+            if was.is_some() {
+                let _ = tree.set_pose(m.id, m.pos, m.orientation);
             }
             if m.pos.y < fallen_height {
                 result.fell.push(m.id);

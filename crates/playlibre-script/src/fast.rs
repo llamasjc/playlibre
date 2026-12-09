@@ -549,10 +549,9 @@ fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
     if !class.is_physical() {
         return false;
     }
-    if tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos)).is_err() {
+    if tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_err() {
         return false;
     }
-    let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(cf.rot.to_orientation()));
     drop(tree);
     crate::bindings::note_move(host, id);
     true

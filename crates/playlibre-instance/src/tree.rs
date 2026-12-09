@@ -1334,6 +1334,46 @@ impl InstanceTree {
         self.data(id).ok()?.prop(property)
     }
 
+    /// Position and Orientation together.
+    #[inline]
+    pub fn pose(&self, id: InstanceId) -> Option<(Vec3, Vec3)> {
+        let data = self.data(id).ok()?;
+        match (data.prop(Property::Position)?, data.prop(Property::Orientation)?) {
+            (PropertyValue::Vec3(p), PropertyValue::Vec3(o)) => Some((*p, *o)),
+            _ => None,
+        }
+    }
+
+    /// Sets Position and Orientation together, as two [`set`](Self::set)s would.
+    pub fn set_pose(&mut self, id: InstanceId, pos: Vec3, orientation: Vec3) -> Result<()> {
+        let data = self.data_mut(id)?;
+        let class = data.class;
+        let mut changed = [false; 2];
+        for (at, (property, v)) in
+            [(Property::Position, pos), (Property::Orientation, orientation)].into_iter().enumerate()
+        {
+            let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
+            let start = &starting_props(class)[slot];
+            if !matches!(start, PropertyValue::Vec3(_)) {
+                return Err(TreeError::WrongType { property, expected: "Vec3", got: start.kind_name() });
+            }
+            changed[at] = data.store(slot, PropertyValue::Vec3(v));
+        }
+        if changed == [false; 2] {
+            return Ok(());
+        }
+        data.revision = next_revision();
+        self.note_touched(id);
+        self.note_moved(id);
+        if changed[0] {
+            self.changes.push(Change::PropertyChanged { id, property: Property::Position });
+        }
+        if changed[1] {
+            self.changes.push(Change::PropertyChanged { id, property: Property::Orientation });
+        }
+        Ok(())
+    }
+
     /// A string property, borrowed.
     #[inline]
     pub fn get_str(&self, id: InstanceId, property: Property) -> Option<&str> {

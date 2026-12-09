@@ -1410,8 +1410,7 @@ pub(crate) fn set_part_cframe(lua: &Lua, id: InstanceId, cf: CFrame) -> mlua::Re
     if tree.class(id) == Ok(ClassKind::Camera) && tree.parent(id).ok().flatten() == Some(tree.workspace()) {
         host.camera_set.set(true);
     }
-    tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos)).map_err(tree_err)?;
-    tree.set(id, Property::Orientation, PropertyValue::Vec3(cf.rot.to_orientation())).map_err(tree_err)
+    tree.set_pose(id, cf.pos, cf.rot.to_orientation()).map_err(tree_err)
 }
 
 /// The part a model pivots around: its root part if it has one, else its first part.

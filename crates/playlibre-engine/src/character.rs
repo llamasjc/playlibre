@@ -272,12 +272,7 @@ fn dress(tree: &mut InstanceTree, model: InstanceId, head: InstanceId, limbs: &L
                     let tilt = attribute(names::HEAD_ORIENTATION).unwrap_or_default();
                     let pos = at + turn.apply(offset * k);
                     let orientation = (turn * Rotation::from_orientation(tilt)).to_orientation();
-                    if tree.get_vec3(part, Property::Position) != Some(pos) {
-                        let _ = tree.set(part, Property::Position, PropertyValue::Vec3(pos));
-                    }
-                    if tree.get_vec3(part, Property::Orientation) != Some(orientation) {
-                        let _ = tree.set(part, Property::Orientation, PropertyValue::Vec3(orientation));
-                    }
+                    let _ = tree.set_pose(part, pos, orientation);
                 }
             }
             _ => {}
@@ -486,13 +481,7 @@ fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
 }
 
 fn place_at(tree: &mut InstanceTree, id: InstanceId, cf: CFrame) {
-    let orientation = cf.rot.to_orientation();
-    if tree.get_vec3(id, Property::Position) != Some(cf.pos) {
-        let _ = tree.set(id, Property::Position, PropertyValue::Vec3(cf.pos));
-    }
-    if tree.get_vec3(id, Property::Orientation) != Some(orientation) {
-        let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(orientation));
-    }
+    let _ = tree.set_pose(id, cf.pos, cf.rot.to_orientation());
 }
 
 /// Puts `part1` where the joint `name` in `holder` holds it on a part at
