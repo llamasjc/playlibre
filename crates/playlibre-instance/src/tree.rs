@@ -113,6 +113,8 @@ struct InstanceData {
     rare: Option<Box<Rare>>,
     /// Changes whenever a property does (see [`InstanceTree::revision`]).
     revision: u64,
+    /// Where it was last put in the moved and touched logs.
+    logged: [u64; 2],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -152,6 +154,7 @@ impl InstanceData {
             props,
             rare: None,
             revision: next_revision(),
+            logged: [u64::MAX; 2],
         }
     }
 
@@ -256,6 +259,10 @@ pub struct InstanceTree {
     touched_epoch: u64,
     /// Where in the whole history `touched[0]` is (old entries are dropped).
     touched_base: usize,
+    /// How far into each log (moved, touched) anyone has read: an entry
+    /// past that still waits for every reader, so the same instance needn't
+    /// go in again.
+    read_up_to: [Mark; 2],
     /// Each tag and the instances that carry it (some may have been
     /// destroyed since), so finding tagged instances doesn't walk the game.
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
@@ -308,6 +315,29 @@ impl<T: Clone> Clone for Cache<T> {
 impl<T: fmt::Debug> fmt::Debug for Cache<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.borrow_mut().fmt(f)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Mark(std::sync::atomic::AtomicUsize);
+
+impl Mark {
+    #[inline]
+    fn raise(&self, to: usize) {
+        if self.get() < to {
+            self.0.fetch_max(to, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Clone for Mark {
+    fn clone(&self) -> Self {
+        Mark(std::sync::atomic::AtomicUsize::new(self.get()))
     }
 }
 
@@ -459,6 +489,7 @@ impl InstanceTree {
             touched: Vec::new(),
             touched_epoch: 0,
             touched_base: 0,
+            read_up_to: Default::default(),
             changes: Vec::new(),
             tag_index: Default::default(),
             structure: 0,
@@ -1362,6 +1393,20 @@ impl InstanceTree {
             .collect()
     }
 
+    /// Whether `id` already waits unread in log `log`; if not, notes where
+    /// it goes in (at `at`).
+    #[inline]
+    fn logged(&mut self, log: usize, id: InstanceId, base: usize, at: usize) -> bool {
+        let read = self.read_up_to[log].get();
+        let Ok(data) = self.data_mut(id) else { return false };
+        let last = data.logged[log];
+        if last != u64::MAX && last >= base as u64 && last >= read as u64 {
+            return true;
+        }
+        data.logged[log] = at as u64;
+        false
+    }
+
     fn note_touched(&mut self, id: InstanceId) {
         // A long log drops its older half, as the moved log does.
         if self.touched.len() >= 1 << 18 {
@@ -1369,7 +1414,10 @@ impl InstanceTree {
             self.touched.drain(..dropped);
             self.touched_base += dropped;
         }
-        self.touched.push(id);
+        let (base, at) = (self.touched_base, self.touched_base + self.touched.len());
+        if !self.logged(1, id, base, at) {
+            self.touched.push(id);
+        }
     }
 
     /// The log of instances whose properties, attributes or tags changed (a
@@ -1378,6 +1426,7 @@ impl InstanceTree {
     /// [`touched_epoch`](Self::touched_epoch) when those entries are gone,
     /// so everything must be looked at again.
     pub fn touched_since(&self, from: usize) -> (u64, &[InstanceId]) {
+        self.read_up_to[1].raise(self.touched_base + self.touched.len());
         match from.checked_sub(self.touched_base).and_then(|at| self.touched.get(at..)) {
             Some(entries) => (self.touched_epoch, entries),
             None => (self.touched_epoch.wrapping_add(1), &[]),
@@ -1390,7 +1439,9 @@ impl InstanceTree {
 
     /// How long the touched log is now (where to read from next time).
     pub fn touched_len(&self) -> usize {
-        self.touched_base + self.touched.len()
+        let len = self.touched_base + self.touched.len();
+        self.read_up_to[1].raise(len);
+        len
     }
 
     /// A number that changes whenever something in the workspace is
@@ -1414,7 +1465,10 @@ impl InstanceTree {
             self.moved.drain(..dropped);
             self.moved_base += dropped;
         }
-        self.moved.push(id);
+        let (base, at) = (self.moved_base, self.moved_base + self.moved.len());
+        if !self.logged(0, id, base, at) {
+            self.moved.push(id);
+        }
     }
 
     /// The parts of the workspace that might be along a ray (see
@@ -1461,6 +1515,7 @@ impl InstanceTree {
     /// everything must be looked at again.
     #[inline]
     pub fn moved_since(&self, from: usize) -> (u64, &[InstanceId]) {
+        self.read_up_to[0].raise(self.moved_base + self.moved.len());
         match from.checked_sub(self.moved_base).and_then(|at| self.moved.get(at..)) {
             Some(entries) => (self.moved_epoch, entries),
             // What it wanted was dropped (or it read another tree): start over.
@@ -1477,7 +1532,9 @@ impl InstanceTree {
     /// How long the moved log is now (where to read from next time).
     #[inline]
     pub fn moved_len(&self) -> usize {
-        self.moved_base + self.moved.len()
+        let len = self.moved_base + self.moved.len();
+        self.read_up_to[0].raise(len);
+        len
     }
 
     /// Convenience for renaming.
