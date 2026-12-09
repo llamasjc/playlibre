@@ -102,3 +102,36 @@ fn particle_emitters_send_out_particles_and_bursts() {
     let after = playlibre_engine::effects::particle_count(app.world());
     assert!(after >= steady + 25 + 20, "the burst of 25 came out too: {steady} -> {after}");
 }
+
+#[test]
+fn a_part_moved_into_view_shows_at_once() {
+    let mut app = app_with(
+        r#"
+        for i = 1, 600 do
+            local f = Instance.new("Part")
+            f.Anchored = true
+            f.Position = Vector3.new(i * 4, 0, 50)
+            f.Parent = workspace
+        end
+        local p = Instance.new("Part")
+        p.Name = "Pooled"
+        p.Anchored = true
+        p.Size = Vector3.new(0.2, 0.2, 0.2)
+        p.CFrame = CFrame.new(0, -5000, 0)
+        p.Parent = workspace
+        task.wait(1)
+        workspace:BulkMoveTo({ p }, { CFrame.new(0, 2, -10) })
+        "#,
+    );
+    app.world_mut().spawn((Camera3d::default(), Transform::from_xyz(0.0, 2.0, 0.0)));
+    for _ in 0..30 {
+        app.update();
+    }
+    assert!(position_of(&mut app, "Pooled").is_none());
+    let mut frames = 0;
+    while position_of(&mut app, "Pooled").is_none() && frames < 120 {
+        app.update();
+        frames += 1;
+    }
+    assert!(frames <= 35, "took {frames} frames");
+}

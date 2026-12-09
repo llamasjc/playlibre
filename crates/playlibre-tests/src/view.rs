@@ -78,26 +78,36 @@ pub fn factory() -> (InstanceTree, Riders) {
     }
     let belts = tree.create(ClassKind::Folder, "Items").unwrap();
     tree.set_parent(belts, Some(ws)).unwrap();
-    let items = (0..1600)
-        .map(|i| {
-            let (x, z) = ((i % 40) as f32 * 10.0 - 200.0, (i / 40) as f32 * 10.0 - 200.0 + 8.0);
-            part(&mut tree, belts, v(x, 0.5, z), v(1.0, 1.0, 1.0), None)
-        })
-        .collect();
-    (tree, Riders { items, spinners })
+    let pieces: usize = std::env::var("VC_PIECES").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let mut items = Vec::new();
+    for i in 0..1600 {
+        let (x, z) = ((i % 40) as f32 * 10.0 - 200.0, (i / 40) as f32 * 10.0 - 200.0 + 8.0);
+        if pieces == 1 {
+            items.push(part(&mut tree, belts, v(x, 0.5, z), v(1.0, 1.0, 1.0), None));
+            continue;
+        }
+        for k in 0..pieces {
+            let y = 0.3 + (k / 4) as f32 * 0.3;
+            let dz = (k % 4) as f32 * 0.3;
+            items.push(part(&mut tree, belts, v(x, y, z + dz), v(0.25, 0.25, 0.25), None));
+        }
+    }
+    (tree, Riders { items, spinners, pieces })
 }
 
 #[derive(Resource, Default)]
 pub struct Riders {
     pub items: Vec<InstanceId>,
     pub spinners: Vec<InstanceId>,
+    pub pieces: usize,
 }
 
 /// Slides the belt items along, as a factory's scripts do.
 fn ride(engine: NonSend<EngineState>, riders: Res<Riders>, time: Res<Time>) {
     let mut tree = engine.tree.borrow_mut();
     let t = time.elapsed_secs();
-    for (i, id) in riders.items.iter().enumerate() {
+    for (k, id) in riders.items.iter().enumerate() {
+        let i = k / riders.pieces.max(1);
         let Some(mut p) = tree.get_vec3(*id, Property::Position) else { continue };
         p.x = (i % 40) as f32 * 10.0 - 200.0 + ((t * 4.0 + i as f32) % 10.0);
         let _ = tree.set(*id, Property::Position, PropertyValue::Vec3(p));

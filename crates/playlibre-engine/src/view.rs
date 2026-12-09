@@ -238,6 +238,7 @@ pub fn part_shape(tree: &InstanceTree, id: InstanceId) -> PartShape {
 /// (and at least `DETAIL_MIN` studs away).
 const DETAIL_PER_STUD: f32 = 120.0;
 const DETAIL_MIN: f32 = 300.0;
+const DETAIL_FLOOR: f32 = 600.0;
 
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
@@ -245,6 +246,7 @@ const SPAWN_BUDGET: usize = 1500;
 const ROLL_FRAMES: usize = 30;
 /// How far the camera moves in a frame, in studs, to count as a jump.
 const JUMP: f32 = 64.0;
+const MOVING_FRAMES: u64 = 60;
 
 /// Nanoseconds spent copying parts into the 3D view, for the speed report.
 static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -311,6 +313,7 @@ struct PartSync {
     /// The parts the rolling look goes through, and how far it got.
     roll: Vec<InstanceId>,
     roll_at: usize,
+    moving: FastMap<InstanceId, u64>,
 }
 
 impl PartSync {
@@ -635,36 +638,13 @@ fn sync_parts(
         work.extend(resurfaced.into_iter().filter(|id| entities.0.contains_key(id)));
     }
     if sync.frames.is_multiple_of(120) {
+        let frames = sync.frames;
+        sync.moving.retain(|_, f| frames - *f < MOVING_FRAMES);
         let PartEntities(spawned, _) = &*entities;
         sync.part_appearance.retain(|part, _| spawned.contains_key(part));
         let PartSync { part_appearance, appearance_part, .. } = &mut *sync;
         appearance_part.retain(|_, part| part_appearance.contains_key(part));
     }
-    if full {
-        // Everything spawned is compared with its revision below.
-    } else {
-        let (_, touched) = tree.touched_since(sync.read);
-        let PartEntities(spawned, seen) = &*entities;
-        for id in touched {
-            if spawned.contains_key(id)
-                && once.insert(*id)
-                && seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))
-            {
-                work.push(*id);
-            } else if !spawned.contains_key(id)
-                && tree.class(*id) == Ok(ClassKind::SpecialMesh)
-                && let Ok(Some(part)) = tree.parent(*id)
-                && spawned.contains_key(&part)
-                && once.insert(part)
-            {
-                // A mesh that changes how its part is drawn (see `drawn_size`).
-                work.push(part);
-            }
-        }
-    }
-    sync.tree = tree_ptr;
-    sync.epoch = tree.touched_epoch();
-    sync.read = tree.touched_len();
     // Like the reference platform's streaming: while playing, only parts within the
     // workspace's streaming radius of the camera are drawn, and new parts
     // come in nearest first, a batch a frame, so a big map opens at once
@@ -681,15 +661,52 @@ fn sync_parts(
         };
         let d = (Vec3::new(pos.x, pos.y, pos.z).distance(eye) - size.length() * 0.5).max(0.0);
         let limit = if detail {
-            radius.min(
-                (size.x.max(size.y).max(size.z) * DETAIL_PER_STUD * small).max(DETAIL_MIN * small) * lens,
-            )
+            radius.min({
+                let side = size.x.max(size.y).max(size.z);
+                (side * DETAIL_PER_STUD).max(DETAIL_MIN.min(side * DETAIL_FLOOR)) * small * lens
+            })
         } else {
             radius
         };
         d / limit
     };
 
+    if full {
+        // Everything spawned is compared with its revision below.
+    } else {
+        let (_, touched) = tree.touched_since(sync.read);
+        let PartEntities(spawned, seen) = &*entities;
+        for id in touched {
+            if spawned.contains_key(id)
+                && once.insert(*id)
+                && seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))
+            {
+                work.push(*id);
+                let frame = sync.frames;
+                sync.moving.insert(*id, frame);
+            } else if !spawned.contains_key(id)
+                && limited
+                && tree.class(*id).is_ok_and(|c| c.is_a(ClassKind::Part))
+                && reach(*id) <= 1.0
+                && tree.is_descendant_of(*id, tree.workspace()).unwrap_or(false)
+                && once.insert(*id)
+            {
+                sync.far.remove(id);
+                work.push(*id);
+            } else if !spawned.contains_key(id)
+                && tree.class(*id) == Ok(ClassKind::SpecialMesh)
+                && let Ok(Some(part)) = tree.parent(*id)
+                && spawned.contains_key(&part)
+                && once.insert(part)
+            {
+                // A mesh that changes how its part is drawn (see `drawn_size`).
+                work.push(part);
+            }
+        }
+    }
+    sync.tree = tree_ptr;
+    sync.epoch = tree.touched_epoch();
+    sync.read = tree.touched_len();
     if incremental {
         sync.structure = tree.workspace_structure();
         let PartEntities(spawned, seen) = &mut *entities;
@@ -814,7 +831,8 @@ fn sync_parts(
                 continue;
             }
             if let Some(entity) = spawned.get(&id) {
-                if limited && reach(id) > 1.1 {
+                let moving = sync.moving.get(&id).is_some_and(|f| sync.frames - f < MOVING_FRAMES);
+                if limited && !moving && reach(id) > 1.1 {
                     commands.entity(*entity).despawn();
                     spawned.remove(&id);
                     seen.remove(&id);
