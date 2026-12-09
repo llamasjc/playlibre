@@ -657,6 +657,26 @@ impl Function {
             }
         }
     }
+
+    /// [`compile_native`](Self::compile_native) for a function loaded from
+    /// bytecode with this [`module_id`](crate::luau::module_id): code another
+    /// VM made for it is bound instead of made again.
+    #[cfg(any(feature = "luau-jit", doc))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "luau-jit")))]
+    pub fn compile_native_as(&self, id: &[u8; 16]) {
+        let lua = self.0.lua.lock();
+        let state = lua.state();
+        unsafe {
+            let _sg = StackGuard::new(state);
+            if ffi::lua_checkstack(state, 1) == 0 {
+                return;
+            }
+            lua.push_ref(&self.0);
+            if ffi::lua_iscfunction(state, -1) == 0 && ffi::luau_codegen_supported() != 0 {
+                crate::luau::native::compile(state, -1, id);
+            }
+        }
+    }
 }
 
 struct WrappedFunction(pub(crate) Callback);

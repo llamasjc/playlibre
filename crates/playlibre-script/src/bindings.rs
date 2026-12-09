@@ -423,7 +423,7 @@ pub(crate) struct Host {
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
     compiled: RefCell<foldhash::HashMap<u64, (String, String, Function)>>,
-    to_compile: RefCell<std::collections::VecDeque<Function>>,
+    to_compile: RefCell<std::collections::VecDeque<(Function, [u8; 16])>>,
     /// How long each waiting thread ran the last time it was resumed from a
     /// wait (by its pointer), to tell heavy background work from the rest.
     thread_cost: RefCell<foldhash::HashMap<usize, Duration>>,
@@ -3289,24 +3289,29 @@ fn load_script(
         func.set_environment(env)?;
         return Ok(func);
     }
-    let later = JIT && module && !wants_native(source);
+    #[cfg(not(target_arch = "wasm32"))]
+    let code = crate::precompile::bytecode(source).or_else(|| crate::kept::bytecode(source).map(Into::into));
+    #[cfg(target_arch = "wasm32")]
+    let code = crate::precompile::bytecode(source);
+    let code = code.or_else(|| crate::compiler().compile(source).ok().map(Into::into));
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
+    let id = code.as_deref().map(mlua::luau::module_id);
+    #[cfg(any(target_arch = "arm", target_arch = "wasm32"))]
+    let id: Option<[u8; 16]> = None;
+    #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
+    let ready = id.as_ref().is_some_and(mlua::luau::native_ready);
+    #[cfg(any(target_arch = "arm", target_arch = "wasm32"))]
+    let ready = false;
+    let later = JIT && module && !ready && !wants_native(source);
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     if later {
         lua.enable_jit(false);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let code = crate::kept::bytecode(source);
-    #[cfg(target_arch = "wasm32")]
-    let code: Option<Vec<u8>> = None;
-    let func = match code {
-        Some(code) => lua
-            .load(code)
-            .set_mode(mlua::chunk::ChunkMode::Binary)
-            .set_name(format!("={name}"))
-            .set_environment(env)
-            .into_function(),
-        None => lua.load(source).set_name(format!("={name}")).set_environment(env).into_function(),
+    let chunk = match &code {
+        Some(code) => lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary),
+        None => lua.load(source),
     };
+    let func = chunk.set_name(format!("={name}")).set_environment(env).into_function();
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     if later {
         lua.enable_jit(true);
@@ -3315,8 +3320,8 @@ fn load_script(
     // The kept copy never runs, so its environment doesn't matter.
     let template = func.deep_clone()?;
     let host = host(lua);
-    if later {
-        host.to_compile.borrow_mut().push_back(template.clone());
+    if later && let Some(id) = id {
+        host.to_compile.borrow_mut().push_back((template.clone(), id));
     }
     let mut compiled = host.compiled.borrow_mut();
     if compiled.len() >= 4096 {
@@ -3333,8 +3338,8 @@ fn compile_some(lua: &Lua) {
     {
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(1) {
-            let Some(f) = host(lua).to_compile.borrow_mut().pop_front() else { break };
-            f.compile_native();
+            let Some((f, id)) = host(lua).to_compile.borrow_mut().pop_front() else { break };
+            f.compile_native_as(&id);
         }
     }
     #[cfg(any(target_arch = "arm", target_arch = "wasm32"))]

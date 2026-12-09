@@ -17,6 +17,8 @@ use crate::traits::{FromLuaMulti, IntoLua};
 use crate::types::MaybeSend;
 
 pub use heap_dump::HeapDump;
+#[cfg(feature = "luau-jit")]
+pub use native::{is_ready as native_ready, module_id};
 pub use require::{FsRequirer, NavigateError, Require};
 
 #[cfg(feature = "luau-jit")]
@@ -170,3 +172,5 @@ unsafe extern "C-unwind" fn lua_loadstring(state: *mut ffi::lua_State) -> c_int 
 mod heap_dump;
 mod json;
 mod require;
+#[cfg(feature = "luau-jit")]
+pub(crate) mod native;

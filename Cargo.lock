@@ -5904,7 +5904,9 @@ dependencies = [
 name = "mlua"
 version = "0.12.2"
 dependencies = [
+ "blake3",
  "bstr",
+ "cc",
  "either",
  "libc",
  "mlua-sys",

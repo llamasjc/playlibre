@@ -42,6 +42,7 @@ pub mod names;
 mod net;
 mod parallel;
 mod pathfinding;
+pub mod precompile;
 pub mod reflection;
 mod services;
 mod shared_table;
@@ -57,7 +58,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::Lua;
-use playlibre_instance::{InstanceId, InstanceTree, KeyCode, Vec3};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, KeyCode, Property, PropertyValue, Vec3};
 
 pub use anim_files::{AnimationFile, set_animation_files, set_animation_reader};
 pub use debugger::{Frame, Pause, Step};
@@ -380,13 +381,14 @@ pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
 pub struct ScriptRuntime {
     lua: Lua,
     tree: SharedTree,
+    precompiled: RefCell<Option<precompile::Precompiled>>,
 }
 
 impl ScriptRuntime {
     /// Creates a runtime bound to `tree`.
     pub fn new(tree: SharedTree) -> mlua::Result<Self> {
         let lua = new_vm(bindings::Shares::new(tree.clone()))?;
-        Ok(Self { lua, tree })
+        Ok(Self { lua, tree, precompiled: RefCell::new(None) })
     }
 
     /// Runs an engine snippet (one that fires a service's event) in every
@@ -474,8 +476,34 @@ impl ScriptRuntime {
     /// Starts every enabled `Script` instance in the tree, in tree order,
     /// with `script` bound to the instance. Returns their startup errors.
     pub fn run_tree_scripts(&self) -> Vec<ScriptError> {
+        self.precompile();
         self.register_saved_animations();
         bindings::run_tree_scripts(&self.lua)
+    }
+
+    fn precompile(&self) {
+        let sources = {
+            let tree = self.tree.borrow();
+            let Ok(all) = tree.descendants(tree.root()) else { return };
+            let mut scripts: Vec<(u8, std::sync::Arc<str>)> = all
+                .into_iter()
+                .filter_map(|id| {
+                    let order = match tree.class(id).ok()? {
+                        ClassKind::Script => 0,
+                        ClassKind::ModuleScript => 1,
+                        ClassKind::LocalScript => 2,
+                        _ => return None,
+                    };
+                    match tree.get(id, Property::Source) {
+                        Ok(PropertyValue::String(source)) => Some((order, source.as_str().into())),
+                        _ => None,
+                    }
+                })
+                .collect();
+            scripts.sort_by_key(|s| s.0);
+            scripts.into_iter().map(|s| s.1).collect()
+        };
+        *self.precompiled.borrow_mut() = Some(precompile::precompile(sources));
     }
 
     /// Registers each keyframe sequence a file reader brought in for an
