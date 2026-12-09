@@ -1815,6 +1815,7 @@ fn chat_and_voice(
     egui::Area::new("chat".into())
         .fixed_pos(view.left_top() + at)
         .show(ui.ctx(), |ui| {
+            ui.style_mut().visuals = theme::core_visuals();
             ui.set_max_width(width);
             if button || voice {
                 ui.horizontal_wrapped(|ui| {
@@ -1913,7 +1914,7 @@ fn game_menu(
         ctx,
         |ui| {
             let (rect, response) = ui.allocate_exact_size(view.size(), egui::Sense::click());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 40, 80, 110));
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(130));
             if response.clicked() && editor.confirm.take().is_none() {
                 editor.paused = false;
             }
@@ -1927,7 +1928,8 @@ fn game_menu(
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            theme::panel().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
+            ui.style_mut().visuals = theme::core_visuals();
+            theme::core_panel().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
                 ui.set_width(width);
                 if let Some(ask) = editor.confirm {
                     let (question, yes, kind, glyph) = match ask {
@@ -1945,7 +1947,7 @@ fn game_menu(
                         ui.label(
                             RichText::new(question)
                                 .font(theme::light(if phone { 20.0 } else { 24.0 }))
-                                .color(theme::HEADING),
+                                .color(theme::CORE_TEXT),
                         );
                     });
                     ui.add_space(14.0);
@@ -2042,7 +2044,9 @@ fn game_menu(
                         }
                     }
                     if !touch {
-                        ui.vertical_centered(|ui| ui.label(RichText::new(key).small().color(theme::MUTED)));
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(key).small().color(theme::CORE_MUTED))
+                        });
                     }
                 };
                 if narrow {
@@ -2096,10 +2100,10 @@ fn menu_players(ui: &mut egui::Ui, editor: &mut Editor, session: Option<&PlaySes
             if let Some(badge) = editor.platform.badges.of(|| playlibre_hub::HubClient::new(&address), name) {
                 crate::groups::badge(ui, &badge);
             }
-            let text = RichText::new(name).color(theme::TEXT);
+            let text = RichText::new(name).color(theme::CORE_TEXT);
             ui.label(if mine { text.strong() } else { text });
             if mine {
-                ui.label(RichText::new(t("You")).small().color(theme::MUTED));
+                ui.label(RichText::new(t("You")).small().color(theme::CORE_MUTED));
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3133,7 +3137,8 @@ fn leaderboard(
         .fixed_pos(egui::pos2(rect.right() - 12.0, rect.top() + 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).fill(theme::see_through(248, 252, 255, 230)).show(ui, |ui| {
+            ui.style_mut().visuals = theme::core_visuals();
+            egui::Frame::popup(ui.style()).fill(theme::see_through(25, 27, 29, 180)).show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(rect.height() * 0.6)
                     .min_scrolled_height(rect.height() * 0.6)
@@ -3142,7 +3147,7 @@ fn leaderboard(
                             if !columns.is_empty() {
                                 ui.label("");
                                 for c in &columns {
-                                    ui.label(RichText::new(c).strong().color(theme::HEADING));
+                                    ui.label(RichText::new(c).strong().color(theme::CORE_TEXT));
                                 }
                                 ui.end_row();
                             }
@@ -3155,7 +3160,7 @@ fn leaderboard(
                                             tree.name(*t).unwrap_or("?").to_owned(),
                                             team_colour(tree, *t).unwrap_or(Color32::WHITE),
                                         ),
-                                        None => (t("Neutral").to_owned(), theme::MUTED),
+                                        None => (t("Neutral").to_owned(), theme::CORE_MUTED),
                                     };
                                     ui.label(RichText::new(label).strong().color(color));
                                     ui.end_row();
@@ -3168,11 +3173,7 @@ fn leaderboard(
                                         crate::groups::badge(ui, &badge);
                                     }
                                     let mine = me == Some(name.as_str());
-                                    let text = RichText::new(name).color(if mine {
-                                        theme::ACCENT_DEEP
-                                    } else {
-                                        theme::TEXT
-                                    });
+                                    let text = RichText::new(name).color(theme::CORE_TEXT);
                                     let label = ui.add(
                                         egui::Label::new(if mine { text.strong() } else { text })
                                             .sense(egui::Sense::click()),
@@ -3206,7 +3207,7 @@ fn leaderboard(
                                         .find(|(n, _)| n == c)
                                         .map(|(_, v)| v.as_str())
                                         .unwrap_or("-");
-                                    ui.label(RichText::new(v).color(theme::AMBER));
+                                    ui.label(RichText::new(v).color(theme::CORE_TEXT));
                                 }
                                 ui.end_row();
                             }

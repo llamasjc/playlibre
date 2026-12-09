@@ -261,6 +261,97 @@ pub fn is_phone(screen: Rect) -> bool {
     screen.height() < 500.0 || screen.width() < 700.0
 }
 
+pub const CORE_PANEL: Color32 = Color32::from_rgb(25, 27, 29);
+pub const CORE_TEXT: Color32 = Color32::WHITE;
+pub const CORE_MUTED: Color32 = Color32::from_rgb(189, 190, 190);
+
+pub fn core_visuals() -> egui::Visuals {
+    use egui::style::{Selection, WidgetVisuals, Widgets};
+    let mut v = egui::Visuals::dark();
+    let corner = CornerRadius::same(4);
+    let look = |fill: Color32, text: Color32| WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: Stroke::NONE,
+        corner_radius: corner,
+        fg_stroke: Stroke::new(1.5, text),
+        expansion: 0.0,
+    };
+    v.widgets = Widgets {
+        noninteractive: WidgetVisuals {
+            bg_stroke: Stroke::new(1.0, Color32::from_white_alpha(30)),
+            ..look(CORE_PANEL, CORE_TEXT)
+        },
+        inactive: look(Color32::from_rgb(57, 59, 61), CORE_TEXT),
+        hovered: look(Color32::from_rgb(78, 80, 82), CORE_TEXT),
+        active: look(Color32::from_rgb(98, 100, 102), CORE_TEXT),
+        open: look(Color32::from_rgb(78, 80, 82), CORE_TEXT),
+    };
+    v.selection = Selection { bg_fill: Color32::from_rgb(78, 80, 82), stroke: Stroke::new(1.5, CORE_TEXT) };
+    v.override_text_color = None;
+    v.hyperlink_color = Color32::from_rgb(0, 162, 255);
+    v.window_fill = CORE_PANEL;
+    v.panel_fill = CORE_PANEL;
+    v.extreme_bg_color = Color32::from_rgb(17, 18, 20);
+    v.faint_bg_color = Color32::from_rgb(41, 43, 45);
+    v.window_stroke = Stroke::NONE;
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
+    v
+}
+
+pub fn core_panel() -> egui::Frame {
+    egui::Frame::new()
+        .fill(see_through(25, 27, 29, 235))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn core_button(ui: &mut egui::Ui, kind: Kind, text: String, height: f32, width: Option<f32>) -> Response {
+    let font = display((height * 0.4).max(13.0));
+    let fits =
+        ui.painter().layout_no_wrap(text.clone(), font.clone(), CORE_TEXT).size().x + height.max(24.0) * 0.8;
+    let width = width.map_or(fits, |w| w.max(fits));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height + EDGE), Sense::click());
+    let enabled = ui.is_enabled();
+    let (lit, down) = hover_press(ui, &response, enabled);
+    let face = Rect::from_min_size(rect.min + Vec2::new(0.0, EDGE / 2.0), Vec2::new(width, height));
+    let strong = kind == Kind::Primary;
+    let (fill, ink) = if !enabled {
+        (Color32::from_rgb(41, 43, 45), Color32::from_rgb(110, 112, 114))
+    } else if strong {
+        (lerp(Color32::WHITE, Color32::from_rgb(210, 210, 210), 0.5 * lit + 0.5 * down), CORE_PANEL)
+    } else {
+        (
+            lerp(Color32::from_rgb(57, 59, 61), Color32::from_rgb(98, 100, 102), 0.6 * lit + 0.4 * down),
+            CORE_TEXT,
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(face, CornerRadius::same((height * 0.2).clamp(4.0, 8.0) as u8), fill);
+    let galley = painter.layout_no_wrap(text, font, ink);
+    painter.galley(face.center() - galley.size() / 2.0, galley, ink);
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
+
+fn core_tab(ui: &mut egui::Ui, text: &str, on: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), display(15.0), CORE_TEXT);
+    let size = Vec2::new((galley.size().x + 30.0).max(40.0), 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (lit, _) = hover_press(ui, &response, true);
+    let painter = ui.painter();
+    let colour = if on { CORE_TEXT } else { lerp(CORE_MUTED, CORE_TEXT, lit) };
+    painter.galley(rect.center() - galley.size() / 2.0, galley, colour);
+    if on {
+        let line = Rect::from_min_max(
+            Pos2::new(rect.left() + 6.0, rect.bottom() - 3.0),
+            Pos2::new(rect.right() - 6.0, rect.bottom()),
+        );
+        painter.rect_filled(line, 1.0, CORE_TEXT);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn hud_size(view: Rect) -> f32 {
     (view.width().min(view.height()) / 9.0).clamp(40.0, 52.0)
 }
@@ -1098,6 +1189,11 @@ fn block_button_sized(
     let size = (height * 0.4).max(13.0);
     let font = display(size);
     let text = if glyph.is_empty() { label.to_owned() } else { format!("{glyph}  {label}") };
+    if ui.visuals().dark_mode {
+        let response = core_button(ui, kind, text, height, width);
+        name_for_screen_readers(ui, &response, egui::WidgetType::Button, label, None);
+        return response;
+    }
     let fits = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x
         + height.max(24.0) * 0.95;
     let width = width.map_or(fits, |w| w.max(fits));
@@ -1216,7 +1312,11 @@ pub fn hot_track(painter: &egui::Painter, rect: Rect, strong: bool) {
 /// it's the open one, a faint one under the pointer.
 pub fn tab(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> Response {
     let text = if label.is_empty() { glyph.to_owned() } else { format!("{glyph}  {label}") };
-    let response = tab_with(ui, &text, on, label.is_empty());
+    let response = if ui.visuals().dark_mode {
+        core_tab(ui, &text, on)
+    } else {
+        tab_with(ui, &text, on, label.is_empty())
+    };
     let spoken_name = if label.is_empty() { icon_name(glyph) } else { label };
     name_for_screen_readers(ui, &response, egui::WidgetType::SelectableLabel, spoken_name, Some(on));
     response
@@ -1295,7 +1395,8 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
 pub fn label_caps(ui: &mut egui::Ui, text: &str) -> Response {
     // Shown in the app's language (names from the API stay as they are).
     let text = crate::i18n::t(text);
-    ui.label(RichText::new(text).font(display(13.0)).color(HEADING))
+    let colour = if ui.visuals().dark_mode { CORE_TEXT } else { HEADING };
+    ui.label(RichText::new(text).font(display(13.0)).color(colour))
 }
 
 /// A frosted pane to group things on.
@@ -1454,7 +1555,8 @@ pub fn status(ui: &mut egui::Ui, colour: Color32, text: &str) -> Response {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
         orb(ui.painter(), rect.center(), 5.5, colour);
-        ui.label(RichText::new(text).color(lerp(colour, TEXT, 0.35)))
+        let ink = if ui.visuals().dark_mode { CORE_TEXT } else { TEXT };
+        ui.label(RichText::new(text).color(lerp(colour, ink, 0.35)))
     })
     .inner
 }

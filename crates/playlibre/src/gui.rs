@@ -2382,20 +2382,17 @@ pub fn draw_prompt(
     let object = tree.get_string(prompt, Property::ObjectText).unwrap_or_default();
     let rect = Rect::from_center_size(at, egui::vec2(210.0, 56.0));
     let painter = ui.painter();
-    // A pane of frosted glass with a soft shadow, and the key on a glossy
-    // blue button.
-    theme::soft_shadow(painter, rect, 8.0, 90);
-    theme::glass(painter, rect, 8.0, Color32::from_rgba_unmultiplied(236, 246, 255, 225));
+    painter.rect_filled(rect, 8.0, theme::see_through(25, 27, 29, 200));
     let key_box = Rect::from_center_size(rect.left_center() + egui::vec2(30.0, 0.0), egui::vec2(34.0, 32.0));
-    theme::glass(painter, key_box, 7.0, Color32::from_rgba_unmultiplied(40, 140, 230, 255));
-    painter.text(key_box.center(), Align2::CENTER_CENTER, key, theme::display_bold(17.0), Color32::WHITE);
+    painter.rect_filled(key_box, 6.0, Color32::WHITE);
+    painter.text(key_box.center(), Align2::CENTER_CENTER, key, theme::display_bold(17.0), theme::CORE_PANEL);
     if progress > 0.0 && progress < 1.0 {
         // A bar along the bottom of the bubble fills up while the key is held.
         let bar = Rect::from_min_size(
             rect.left_bottom() + egui::vec2(0.0, -4.0),
             egui::vec2(rect.width() * progress, 4.0),
         );
-        painter.rect_filled(bar, 0.0, theme::AMBER);
+        painter.rect_filled(bar, 0.0, Color32::WHITE);
     }
     let text_x = key_box.right() + 12.0;
     let width = rect.right() - text_x - 8.0;
@@ -2405,7 +2402,7 @@ pub fn draw_prompt(
             egui::pos2(text_x, rect.center().y - 17.0),
             &object.to_uppercase(),
             theme::display(11.0),
-            theme::MUTED,
+            theme::CORE_MUTED,
             width,
         );
     }
@@ -2415,7 +2412,7 @@ pub fn draw_prompt(
         egui::pos2(text_x, rect.center().y + action_y),
         &action,
         theme::display(17.0),
-        theme::TEXT,
+        theme::CORE_TEXT,
         width,
     );
     rect
@@ -2731,44 +2728,24 @@ pub fn hotbar(ui: &egui::Ui, tree: &InstanceTree, tools: &[(InstanceId, bool)]) 
     for (i, (tool, held)) in tools.iter().take(9).enumerate() {
         let rect = Rect::from_min_size(Pos2::new(x, y), egui::vec2(slot, slot));
         x += slot + gap;
-        // Each slot is a pane of glass; the held one lifts and glows blue,
-        // like a taskbar button that's open.
-        let face = if *held { rect.translate(egui::vec2(0.0, -6.0)) } else { rect };
-        theme::soft_shadow(painter, face, 7.0, 80);
+        let face = rect;
+        painter.rect_filled(face, 6.0, theme::see_through(25, 27, 29, 170));
         if *held {
-            let glow = egui::Shadow {
-                offset: [0, 0],
-                blur: 16,
-                spread: 2,
-                color: theme::see_through(90, 190, 255, 200),
-            };
-            painter.add(glow.as_shape(face, 7));
+            painter.rect_stroke(face, 6, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
         }
-        let tint = if *held {
-            Color32::from_rgba_unmultiplied(214, 238, 255, 240)
-        } else {
-            Color32::from_rgba_unmultiplied(236, 244, 252, 205)
-        };
-        theme::glass(painter, face, 7.0, tint);
-        if *held {
-            painter.rect_stroke(face, 7, Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
-        }
-        // The slot's number on a small orb in a corner.
-        let tab = face.left_top() + egui::vec2(10.0, 10.0);
-        theme::orb(painter, tab, 7.0, if *held { theme::ACCENT } else { Color32::from_rgb(150, 170, 192) });
         painter.text(
-            tab,
+            face.left_top() + egui::vec2(8.0, 8.0),
             Align2::CENTER_CENTER,
             (i + 1).to_string(),
-            theme::display_bold(10.0),
+            theme::display_bold(11.0),
             Color32::WHITE,
         );
         let name = tree.name(*tool).unwrap_or("?");
-        let galley = painter.layout(name.to_owned(), theme::display(12.5), theme::TEXT, slot - 8.0);
+        let galley = painter.layout(name.to_owned(), theme::display(12.5), Color32::WHITE, slot - 8.0);
         painter.with_clip_rect(face.shrink(3.0)).galley(
             face.center() + egui::vec2(-galley.size().x / 2.0, 6.0 - galley.size().y / 2.0),
             galley,
-            theme::TEXT,
+            Color32::WHITE,
         );
         rects.push((i, face));
     }

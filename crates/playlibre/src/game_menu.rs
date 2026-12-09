@@ -126,9 +126,9 @@ pub fn graphics_picker(ui: &mut egui::Ui, quality: &mut playlibre_engine::view::
             let (rect, response) = ui.allocate_exact_size(bar, egui::Sense::click());
             let on = level <= quality.level;
             let colour = match (on, quality.auto) {
-                (true, false) => theme::ACCENT,
-                (true, true) => theme::MUTED,
-                _ => theme::LINE,
+                (true, false) => theme::CORE_TEXT,
+                (true, true) => theme::CORE_MUTED,
+                _ => Color32::from_rgb(78, 80, 82),
             };
             let height = bar.y * (0.4 + 0.6 * f32::from(level) / f32::from(GraphicsQuality::MAX));
             let fill =

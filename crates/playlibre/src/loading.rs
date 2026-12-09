@@ -165,8 +165,8 @@ fn draw(
     title: Option<&str>,
     by: Option<&str>,
 ) {
-    let top = Color32::from_rgb(14, 30, 58);
-    let bottom = Color32::from_rgb(6, 12, 26);
+    let top = Color32::from_rgb(36, 38, 40);
+    let bottom = Color32::from_rgb(18, 19, 21);
     let mut back = egui::Mesh::default();
     back.colored_vertex(rect.left_top(), fade_color(top, alpha));
     back.colored_vertex(rect.right_top(), fade_color(top, alpha));
@@ -203,7 +203,7 @@ fn draw(
     ring.edges(
         painter,
         ring_center,
-        Stroke::new(1.5, fade_color(theme::ACCENT, alpha * (0.35 + 0.35 * glow))),
+        Stroke::new(1.5, fade_color(Color32::WHITE, alpha * (0.35 + 0.35 * glow))),
     );
 
     // The little cubes going round: the ones on the far side first, so the
@@ -256,7 +256,7 @@ fn draw(
             pos2((left + w).min(bar.right()), bar.bottom()),
         )
     };
-    painter.rect_filled(shown, 2.0, fade_color(theme::ACCENT, alpha));
+    painter.rect_filled(shown, 2.0, fade_color(Color32::WHITE, alpha));
 }
 
 struct Cube {
@@ -312,7 +312,7 @@ impl Cube {
             let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
             [l[0] / n, l[1] / n, l[2] / n]
         };
-        let base = theme::ACCENT;
+        let base = Color32::from_rgb(160, 162, 164);
         // The faces go in as plain triangles and the edges as separate
         // lines, never as outlined polygons: as the cube turns, a face seen
         // almost side-on is a sliver with needle-sharp corners, and egui
