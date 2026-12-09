@@ -57,7 +57,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 7: the material service (and the material variants in it) is shared.
 /// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
 ///    binary datagrams (see [`motion_datagrams`]).
-pub const PROTOCOL: u64 = 9;
+/// 10: a busy step's moves go on the connection as one binary message.
+pub const PROTOCOL: u64 = 10;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -332,6 +333,8 @@ pub(crate) enum Incoming {
     Message(Json),
     /// A `rep` message's operations (on a [`typed`](Conn::typed) connection).
     Rep(Vec<InOp>),
+    /// A step's moves, as in a datagram (see [`motion_datagrams`]).
+    Moves(Vec<u8>),
 }
 
 /// Eight digits from the key exchange: the same on both ends of one
@@ -697,6 +700,10 @@ impl Conn {
                     parser.pending -= 1;
                     messages.push(Incoming::Rep(ops));
                 }
+                Ok(Some(Unpacked::Moves(body))) => {
+                    parser.pending -= 1;
+                    messages.push(Incoming::Moves(body));
+                }
                 Ok(Some(Unpacked::TooBig)) => {
                     parser.pending -= 1;
                     self.closed = true;
@@ -722,7 +729,7 @@ impl Conn {
             .into_iter()
             .filter_map(|m| match m {
                 Incoming::Message(message) => Some(message),
-                Incoming::Rep(_) => None,
+                Incoming::Rep(_) | Incoming::Moves(_) => None,
             })
             .collect()
     }
@@ -806,6 +813,10 @@ impl Conn {
                     parsed += size;
                     messages.push(Incoming::Rep(ops));
                 }
+                Some(Unpacked::Moves(body)) => {
+                    parsed += body.len();
+                    messages.push(Incoming::Moves(body));
+                }
                 Some(Unpacked::TooBig) => {
                     self.closed = true;
                     break;
@@ -882,6 +893,11 @@ pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
 
 /// `line` deflated behind a [`PACKED`] head, if that's shorter.
 fn pack(line: &[u8]) -> Option<Vec<u8>> {
+    deflate(line).filter(|packed| packed.len() < line.len())
+}
+
+/// `line` deflated behind a [`PACKED`] head.
+fn deflate(line: &[u8]) -> Option<Vec<u8>> {
     use flate2::write::DeflateEncoder;
     let mut packed = Vec::with_capacity(line.len() / 4);
     packed.extend_from_slice(&[PACKED, 0, 0, 0, 0]);
@@ -890,13 +906,14 @@ fn pack(line: &[u8]) -> Option<Vec<u8>> {
     let mut packed = encoder.finish().ok()?;
     let length = u32::try_from(packed.len() - PACKED_HEAD).ok()?;
     packed[1..PACKED_HEAD].copy_from_slice(&length.to_le_bytes());
-    (packed.len() < line.len()).then_some(packed)
+    Some(packed)
 }
 
 enum Unpacked {
     /// The message, and how long it was unpacked.
     Message(Json, usize),
     Rep(Vec<InOp>, usize),
+    Moves(Vec<u8>),
     TooBig,
     Broken,
 }
@@ -910,6 +927,9 @@ fn unpack(deflated: &[u8], limit: usize, typed: bool) -> Unpacked {
     }
     if line.len() > limit {
         return Unpacked::TooBig;
+    }
+    if typed && line.first() == Some(&MOTION_MARK) {
+        return Unpacked::Moves(line);
     }
     if typed && let Some(rep) = rep::read(&line) {
         return rep.map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
@@ -1289,11 +1309,11 @@ pub(crate) struct LooseParts {
     ready: bool,
     epoch: u64,
     read: usize,
-    parts: std::collections::HashSet<InstanceId>,
+    parts: HashSet<InstanceId>,
 }
 
 impl LooseParts {
-    pub(crate) fn update(&mut self, t: &InstanceTree) -> &std::collections::HashSet<InstanceId> {
+    pub(crate) fn update(&mut self, t: &InstanceTree) -> &HashSet<InstanceId> {
         let ws = t.workspace();
         let (epoch, entries) = t.moved_since(self.read);
         if !self.ready || epoch != self.epoch {
@@ -1772,6 +1792,15 @@ fn turn_bits(degrees: f32) -> i16 {
 /// move as the id's index and generation (varints), its position (three
 /// `f32`s) and its orientation (three `i16`s, hundredths of a degree).
 fn motion_datagrams(step: u64, clock: f64, motion: &[Motion]) -> Vec<Vec<u8>> {
+    motion_bodies(step, clock, motion, lane::ROOM)
+}
+
+/// The same as one message of any length, for the connection.
+fn motion_message(step: u64, clock: f64, motion: &[Motion]) -> Vec<u8> {
+    motion_bodies(step, clock, motion, usize::MAX).pop().unwrap_or_default()
+}
+
+fn motion_bodies(step: u64, clock: f64, motion: &[Motion], room: usize) -> Vec<Vec<u8>> {
     let mut head = Vec::with_capacity(MOTION_HEAD);
     head.push(MOTION_MARK);
     head.extend_from_slice(&step.to_le_bytes());
@@ -1795,7 +1824,7 @@ fn motion_datagrams(step: u64, clock: f64, motion: &[Motion]) -> Vec<Vec<u8>> {
         for v in &values[3..] {
             entry.extend_from_slice(&turn_bits(*v).to_le_bytes());
         }
-        if current.len() > MOTION_HEAD && current.len() + entry.len() > lane::ROOM {
+        if current.len() > MOTION_HEAD && current.len() + entry.len() > room {
             out.push(std::mem::replace(&mut current, head.clone()));
         }
         current.extend_from_slice(&entry);
@@ -1837,7 +1866,7 @@ fn read_motion(body: &[u8]) -> Option<(u64, f64, Moves)> {
 
 /// One step's changes for the players, written out once: the operations,
 /// and the moves both as datagrams and, for players the lane doesn't
-/// reach, as operations.
+/// reach, as one message.
 struct StepChanges {
     step: u64,
     clock: f64,
@@ -1845,9 +1874,9 @@ struct StepChanges {
     motion: Vec<Motion>,
     settled: Vec<Op>,
     datagrams: Vec<Vec<u8>>,
-    /// The `rep` line without the moves, and with them.
+    /// The `rep` line without the moves, and the moves as one message.
     fast: Option<Option<std::sync::Arc<[u8]>>>,
-    full: Option<Option<std::sync::Arc<[u8]>>>,
+    moves: Option<Option<std::sync::Arc<[u8]>>>,
 }
 
 impl StepChanges {
@@ -1856,7 +1885,7 @@ impl StepChanges {
         let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
         let datagrams = motion_datagrams(step, clock, &motion);
-        Self { step, clock, ops, motion, settled, datagrams, fast: None, full: None }
+        Self { step, clock, ops, motion, settled, datagrams, fast: None, moves: None }
     }
 
     fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
@@ -1869,26 +1898,31 @@ impl StepChanges {
             .clone()
     }
 
-    fn full_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
-        let (ops, motion, settled) = (&self.ops, &self.motion, &self.settled);
-        self.full.get_or_insert_with(|| full_line(ops, motion, settled)).clone()
+    fn moves_message(&mut self) -> Option<std::sync::Arc<[u8]>> {
+        let (step, clock, motion) = (self.step, self.clock, &self.motion);
+        self.moves
+            .get_or_insert_with(|| deflate(&motion_message(step, clock, motion)).map(Into::into))
+            .clone()
     }
 
     /// Sends the step to `peer`: the moves on its datagram lane when that
-    /// works, with the operations otherwise. Each `rep` line follows an
-    /// `at` with the step's number and the host's clock, so the joined
-    /// computer can tell a move in it from a newer one that came by
-    /// datagram, and when it was made.
+    /// works, on the connection after the operations otherwise. Each `rep`
+    /// line follows an `at` with the step's number and the host's clock, so
+    /// the joined computer can tell a move in it from a newer one that came
+    /// by datagram, and when it was made.
     fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant, near: Option<Vec3>) {
         let step = self.step;
         let kept = near
             .map(|at| self.motion.iter().filter(|m| nearby(step, m, at)).copied().collect::<Vec<_>>())
             .filter(|kept| kept.len() < self.motion.len());
+        let line = self.fast_line();
+        self.send_step(peer, line);
         let Some(motion) = kept else {
             let fast = self.motion.is_empty()
                 || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-            let line = if fast { self.fast_line() } else { self.full_line() };
-            self.send_step(peer, line);
+            if !fast && let Some(moves) = self.moves_message() {
+                peer.send_encoded(moves);
+            }
             if fast {
                 for datagram in &self.datagrams {
                     peer.send_fast(udp, datagram, now);
@@ -1898,8 +1932,9 @@ impl StepChanges {
         };
         let datagrams = motion_datagrams(step, self.clock, &motion);
         let fast = motion.is_empty() || (datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-        let line = if fast { self.fast_line() } else { full_line(&self.ops, &motion, &self.settled) };
-        self.send_step(peer, line);
+        if !fast && let Some(moves) = deflate(&motion_message(step, self.clock, &motion)) {
+            peer.send_encoded(moves.into());
+        }
         if fast {
             for datagram in &datagrams {
                 peer.send_fast(udp, datagram, now);
@@ -1913,14 +1948,6 @@ impl StepChanges {
             peer.send_encoded(line);
         }
     }
-}
-
-fn full_line(ops: &[Op], motion: &[Motion], settled: &[Op]) -> Option<std::sync::Arc<[u8]>> {
-    let mut writer = OpWriter::default();
-    let mut all: Vec<Op> = ops.to_vec();
-    all.extend(motion.iter().filter_map(|m| motion_op(&mut writer, m)));
-    all.extend(settled.iter().cloned());
-    (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
 }
 
 fn nearby(step: u64, m: &Motion, at: Vec3) -> bool {
@@ -4485,6 +4512,12 @@ impl PlaySession {
             let (mut message, mut typed) = match incoming {
                 Incoming::Message(message) => (message, None),
                 Incoming::Rep(ops) => (Json::Null, Some(ops)),
+                Incoming::Moves(body) => {
+                    let at = Instant::now();
+                    joined.take_moves(&mut tree.borrow_mut(), &body);
+                    applying += at.elapsed().as_secs_f64();
+                    continue;
+                }
             };
             let kind =
                 if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
@@ -5627,6 +5660,26 @@ mod tests {
         assert_eq!(seen, 200);
     }
 
+    #[test]
+    fn a_busy_steps_moves_go_as_one_message() {
+        let motion: Vec<Motion> = (0..3000u32)
+            .map(|i| Motion {
+                id: InstanceId::from_bits(u64::from(i)),
+                class: ClassKind::Part,
+                position: Vec3::new(i as f32, 2.0, 0.0),
+                orientation: Vec3::ZERO,
+                shifted: true,
+                turned: true,
+                stop: false,
+            })
+            .collect();
+        let packed = deflate(&motion_message(7, 1.5, &motion)).unwrap();
+        let Some(Unpacked::Moves(body)) = parse_line(&packed, MAX_BACKLOG, true) else { panic!() };
+        let (step, clock, moves) = read_motion(&body).unwrap();
+        assert_eq!((step, clock, moves.len()), (7, 1.5, 3000));
+        assert_eq!(moves[2999], (2999, [2999.0, 2.0, 0.0, 0.0, 0.0, 0.0]));
+    }
+
     /// A host's end of a connection on this machine, taking messages up to
     /// `limit` long, and the joining end, plain.
     fn raw_pair(limit: usize) -> (Conn, TcpStream) {
@@ -5658,7 +5711,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (9, 11069915709385130331),
+            (10, 11069915709385130331),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
