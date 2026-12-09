@@ -327,6 +327,10 @@ fn game_tile(ui: &mut egui::Ui, entry: &Entry, friends: &[&Friend]) -> egui::Res
         n => tf("{game}, {n} playing", &[("game", &t(&entry.title)), ("n", &n)]),
     };
     theme::name_for_screen_readers(ui, &response, egui::WidgetType::Button, &spoken_name, None);
+    // Off screen in a long list: only its place is kept.
+    if !ui.is_rect_visible(rect.expand(20.0)) {
+        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     let painter = ui.painter_at(rect.expand(20.0));
     let hovered = response.hovered();
     let face = rect.translate(egui::vec2(0.0, if hovered { -3.0 } else { 0.0 }));
@@ -801,7 +805,8 @@ pub fn home_tab(
         }
     }
     ui.add_space(6.0);
-    egui::ScrollArea::horizontal().id_salt("friends-row").max_height(136.0).show(ui, |ui| {
+    let row = egui::ScrollArea::horizontal().scroll_source(crate::fling::menu_lists());
+    row.id_salt("friends-row").max_height(136.0).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if add_bubble(ui).clicked() {
@@ -841,7 +846,8 @@ fn here<'a>(friends: &'a [Friend], entry: &Entry) -> Vec<&'a Friend> {
 }
 
 fn tile_row(state: &mut HomeState, ui: &mut egui::Ui, salt: &str, games: &[&Entry], friends: &[Friend]) {
-    egui::ScrollArea::horizontal().id_salt(salt).show(ui, |ui| {
+    let row = egui::ScrollArea::horizontal().scroll_source(crate::fling::menu_lists());
+    let _row = row.id_salt(salt).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             for entry in games {
@@ -851,7 +857,20 @@ fn tile_row(state: &mut HomeState, ui: &mut egui::Ui, salt: &str, games: &[&Entr
             }
         });
     });
+    #[cfg(test)]
+    seen(salt, _row.inner_rect, _row.state.offset);
     ui.add_space(18.0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scroll areas drawn this frame: name, where, and how far scrolled.
+    pub(crate) static SEEN: std::cell::RefCell<Vec<(String, egui::Rect, egui::Vec2)>> = Default::default();
+}
+
+#[cfg(test)]
+pub(crate) fn seen(name: &str, rect: egui::Rect, offset: egui::Vec2) {
+    SEEN.with(|s| s.borrow_mut().push((name.to_owned(), rect, offset)));
 }
 
 fn picks(state: &mut HomeState, ui: &mut egui::Ui, platform: &Platform, list: &[Entry], friends: &[Friend]) {

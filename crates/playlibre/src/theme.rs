@@ -222,7 +222,7 @@ pub fn install(ctx: &egui::Context) -> bool {
     false
 }
 
-fn fingers(ctx: &egui::Context) {
+pub(crate) fn fingers(ctx: &egui::Context) {
     ctx.options_mut(|o| o.input_options.max_click_dist = 16.0);
     ctx.all_styles_mut(|style| {
         let s = &mut style.spacing;
@@ -804,6 +804,97 @@ pub fn glow_text(painter: &egui::Painter, at: Pos2, galley: std::sync::Arc<egui:
         painter.galley_with_override_text_color(at + Vec2::new(dx, dy), galley.clone(), halo);
     }
     painter.galley(at, galley, colour);
+}
+
+/// Paints what `paint` paints over `rect`, working it out only the first
+/// time for this `key` and size: after that the kept shapes are moved to
+/// where `rect` is now. For pictures made of many points (bubbles, the sky,
+/// a game's blocks) that look the same wherever they are, so scrolling a
+/// list of them costs little more than copying them.
+pub fn kept(
+    painter: &egui::Painter,
+    key: impl std::hash::Hash,
+    rect: Rect,
+    paint: impl FnOnce(&egui::Painter, Rect),
+) {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    type Shapes = std::rc::Rc<Vec<(Rect, Shape)>>;
+    struct Kept {
+        shapes: std::collections::HashMap<u64, (Shapes, u64)>,
+        uses: u64,
+    }
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> =
+            std::cell::RefCell::new(Kept { shapes: Default::default(), uses: 0 });
+    }
+    /// About 10 MB at most of kept points.
+    const MOST: usize = 48;
+    if !painter.is_visible() || !painter.clip_rect().intersects(rect.expand(4.0)) {
+        return;
+    }
+    let hash = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one((
+        key,
+        (rect.width() * 4.0).round() as i32,
+        (rect.height() * 4.0).round() as i32,
+    ));
+    let found = KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        k.uses += 1;
+        let uses = k.uses;
+        k.shapes.get_mut(&hash).map(|(shapes, used)| {
+            *used = uses;
+            shapes.clone()
+        })
+    });
+    let shapes = match found {
+        Some(shapes) => shapes,
+        None => {
+            // Painted unclipped and without fading onto the same layer, then
+            // taken off it again: only the kept copy below is drawn.
+            let layer = painter.layer_id();
+            let ctx = painter.ctx();
+            let start = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+            paint(&egui::Painter::new(ctx.clone(), layer, Rect::EVERYTHING), rect);
+            let back = -rect.min.to_vec2();
+            let shapes: Vec<(Rect, Shape)> = ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                let end = list.next_idx().0;
+                let taken: Vec<(Rect, Shape)> = list
+                    .all_entries()
+                    .skip(start)
+                    .map(|c| {
+                        let mut shape = c.shape.clone();
+                        shape.translate(back);
+                        (c.clip_rect.translate(back), shape)
+                    })
+                    .collect();
+                for i in start..end {
+                    list.reset_shape(egui::layers::ShapeIdx(i));
+                }
+                taken
+            });
+            let shapes = std::rc::Rc::new(shapes);
+            KEPT.with(|k| {
+                let mut k = k.borrow_mut();
+                if k.shapes.len() >= MOST
+                    && let Some(oldest) = k.shapes.iter().min_by_key(|(_, (_, used))| *used).map(|(h, _)| *h)
+                {
+                    k.shapes.remove(&oldest);
+                }
+                let uses = k.uses;
+                k.shapes.insert(hash, (shapes.clone(), uses));
+            });
+            shapes
+        }
+    };
+    let to = rect.min.to_vec2();
+    let mut at = painter.clone();
+    for (clip, shape) in shapes.iter() {
+        let mut shape = shape.clone();
+        shape.translate(to);
+        at.set_clip_rect(clip.translate(to).intersect(painter.clip_rect()));
+        at.add(shape);
+    }
 }
 
 /// A soft shadow under `rect`, like a pane floating over the sky.

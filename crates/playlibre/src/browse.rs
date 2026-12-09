@@ -649,6 +649,15 @@ impl Platform {
         });
     }
 
+    /// Made-up lists for tests, with the Hub out of reach.
+    #[cfg(test)]
+    pub(crate) fn fake_lists(&mut self, games: Vec<GameInfo>, official: Vec<OfficialGame>) {
+        self.hub_address = "http://127.0.0.1:9".into();
+        self.games = games;
+        self.official = official;
+        self.last_fetch = Some(Instant::now() + Duration::from_secs(3600));
+    }
+
     /// Looks again when the lists are more than a few seconds old.
     pub fn refresh_if_old(&mut self) {
         if self.last_fetch.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
