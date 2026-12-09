@@ -388,6 +388,9 @@ fn made(name: &str) -> Option<Model> {
 /// How finely [`Model::simplified`] keeps a model's shape: corners closer
 /// than a tenth of its size each way merge.
 const FAR_CELLS: f32 = 10.0;
+/// The same for a model's shadow copy.
+#[cfg(feature = "view")]
+const SHADOW_CELLS: f32 = 6.0;
 
 /// Models with fewer triangles than this are drawn as they are at any
 /// distance (a far copy would save little).
@@ -454,12 +457,58 @@ impl Model {
         }
         (far.positions.len() / 3 * 2 <= triangles && !far.positions.is_empty()).then_some(far)
     }
+
+    /// A much rougher copy, only its shape, for drawing its shadow.
+    #[cfg(feature = "view")]
+    pub fn shadow(&self) -> Option<Mesh> {
+        let triangles = self.positions.len() / 3;
+        if triangles < FAR_MIN_TRIANGLES {
+            return None;
+        }
+        let cell = |p: [f32; 3]| {
+            let c = |x: f32| ((x + 0.5) * SHADOW_CELLS).floor().clamp(0.0, SHADOW_CELLS - 1.0) as i32;
+            IVec3::new(c(p[0]), c(p[1]), c(p[2]))
+        };
+        let mut corners: HashMap<IVec3, (u32, Vec3, f32)> = HashMap::new();
+        let index = |p: [f32; 3], corners: &mut HashMap<IVec3, (u32, Vec3, f32)>| {
+            let next = corners.len() as u32;
+            let c = corners.entry(cell(p)).or_insert((next, Vec3::ZERO, 0.0));
+            c.1 += Vec3::from(p);
+            c.2 += 1.0;
+            c.0
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut indices = Vec::new();
+        for t in self.positions.chunks_exact(3) {
+            let i = [index(t[0], &mut corners), index(t[1], &mut corners), index(t[2], &mut corners)];
+            if i[0] == i[1] || i[1] == i[2] || i[0] == i[2] {
+                continue;
+            }
+            let mut key = i;
+            key.sort_unstable();
+            if seen.insert(key) {
+                indices.extend(i);
+            }
+        }
+        if indices.is_empty() || indices.len() / 3 * 2 > triangles {
+            return None;
+        }
+        let mut positions = vec![[0.0; 3]; corners.len()];
+        for (i, sum, n) in corners.into_values() {
+            positions[i as usize] = (sum / n).to_array();
+        }
+        Some(
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+                .with_inserted_indices(Indices::U32(indices)),
+        )
+    }
 }
 
 /// A model made ready for the graphics card away from the frame: its mesh
 /// and its rough copy, if it has one.
 #[cfg(feature = "view")]
-type Made = Option<(Mesh, Option<Mesh>)>;
+type Made = Option<(Mesh, Option<Mesh>, Option<Mesh>)>;
 
 /// What [`MeshFiles::find`] knows of a model.
 #[cfg(feature = "view")]
@@ -484,6 +533,8 @@ pub(crate) struct MeshFiles {
     /// Each detailed model's rough copy, by the model's mesh, and back.
     far_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
+    /// Each detailed model's shadow copy, by the model's mesh and its rough copy.
+    shadow_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     pending: Option<Handle<Mesh>>,
     seen: crate::pictures::Seen,
     /// Copies with tangents, for models with bump pictures, by name, and
@@ -498,7 +549,7 @@ pub(crate) struct MeshFiles {
 fn make(name: &str) -> Made {
     let model = load(name)?;
     let far = model.simplified().map(|far| far.to_mesh());
-    Some((model.to_mesh(), far))
+    Some((model.to_mesh(), far, model.shadow()))
 }
 
 #[cfg(feature = "view")]
@@ -514,6 +565,7 @@ impl MeshFiles {
                 self.loading.clear();
                 self.far_of.clear();
                 self.near_of.clear();
+                self.shadow_of.clear();
                 self.with_tangents.clear();
                 self.tangents_loading.clear();
             }
@@ -539,19 +591,28 @@ impl MeshFiles {
         if with_tangents.len() != before {
             self.tangent_arrivals += 1;
         }
-        let (loaded, far_of, near_of) = (&mut self.loaded, &mut self.far_of, &mut self.near_of);
+        let (loaded, far_of, near_of, shadow_of) =
+            (&mut self.loaded, &mut self.far_of, &mut self.near_of, &mut self.shadow_of);
         self.loading.retain(|name, task| {
             if !task.is_finished() {
                 return true;
             }
-            let made = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten().map(|(near, far)| {
-                let near = meshes.add(near);
-                if let Some(far) = far.map(|far| meshes.add(far)) {
-                    near_of.insert(far.id(), near.clone());
-                    far_of.insert(near.id(), far);
-                }
-                near
-            });
+            let made =
+                bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten().map(|(near, far, shadow)| {
+                    let near = meshes.add(near);
+                    let shadow = shadow.map(|s| meshes.add(s));
+                    if let Some(shadow) = &shadow {
+                        shadow_of.insert(near.id(), shadow.clone());
+                    }
+                    if let Some(far) = far.map(|far| meshes.add(far)) {
+                        if let Some(shadow) = shadow {
+                            shadow_of.insert(far.id(), shadow);
+                        }
+                        near_of.insert(far.id(), near.clone());
+                        far_of.insert(near.id(), far);
+                    }
+                    near
+                });
             loaded.insert(name.clone(), made);
             arrived = true;
             false
@@ -631,6 +692,10 @@ impl MeshFiles {
 
     /// For a model's mesh (either copy), its full and rough copies, if it
     /// has a rough one.
+    pub(crate) fn shadow(&self, mesh: AssetId<Mesh>) -> Option<Handle<Mesh>> {
+        self.shadow_of.get(&mesh).cloned()
+    }
+
     pub(crate) fn both(&self, mesh: AssetId<Mesh>) -> Option<(Handle<Mesh>, Handle<Mesh>)> {
         if let Some(far) = self.far_of.get(&mesh) {
             let near = self.near_of.get(&far.id())?;

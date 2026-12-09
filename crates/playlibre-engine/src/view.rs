@@ -1040,6 +1040,7 @@ impl Plugin for RenderPlugin {
                     update_meshes,
                     use_mesh_files,
                     model_detail,
+                    shadow_twins,
                     shape_detail,
                     crate::surfaces::use_surfaces,
                     refresh_drawn_images,
@@ -1501,6 +1502,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
     ));
     commands.spawn((
         Sun,
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, SHADOW_LAYER]),
         DirectionalLight { illuminance: 9_000.0, shadow_maps_enabled: true, ..default() },
         // Three shadow cascades instead of four: each one draws every part
         // again, which a big map can't afford.
@@ -2717,6 +2719,7 @@ type ChangedLook<'a> = (
     Has<bevy::light::NotShadowCaster>,
     &'a PartMeshTexture,
     Has<crate::surfaces::SurfaceShown>,
+    Has<ShadowTwin>,
 );
 
 fn update_materials(
@@ -2726,7 +2729,8 @@ fn update_materials(
     mut shared: ResMut<SharedMaterials>,
     mut changed: Query<ChangedLook, Changed<PartAppearance>>,
 ) {
-    for (entity, appearance, mut handle, mut visibility, shadowless, texture, surfaced) in &mut changed {
+    for (entity, appearance, mut handle, mut visibility, shadowless, texture, surfaced, twin) in &mut changed
+    {
         // A part with its own picture has its own material (see
         // use_mesh_textures), as has one with a surface (see use_surfaces).
         if texture.0.is_empty() && !surfaced {
@@ -2736,7 +2740,7 @@ fn update_materials(
             }
         }
         visibility.set_if_neq(visibility_for(appearance));
-        if appearance.shadow == shadowless {
+        if appearance.shadow == shadowless && !twin {
             if appearance.shadow {
                 commands.entity(entity).remove::<bevy::light::NotShadowCaster>();
             } else {
@@ -2842,6 +2846,76 @@ fn model_detail(
         let wanted = if away > switch || (showing_far && away > switch * 0.9) { far } else { near };
         if mesh.0 != wanted {
             mesh.0 = wanted;
+        }
+    }
+}
+
+/// Only the sun sees this layer.
+const SHADOW_LAYER: usize = 1;
+
+/// A copy of a detailed model's part, drawn only into the sun's shadow
+/// with the model's rough copy.
+#[derive(Component)]
+pub(crate) struct ShadowTwin(Entity);
+
+type TwinPart = (
+    Entity,
+    &'static PartMeshFile,
+    &'static PartAppearance,
+    &'static Mesh3d,
+    &'static MeshMaterial3d<StandardMaterial>,
+    Option<&'static ShadowTwin>,
+);
+
+fn shadow_twins(
+    mut commands: Commands,
+    files: Res<crate::mesh_files::MeshFiles>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut plain: Local<Option<Handle<StandardMaterial>>>,
+    parts: Query<TwinPart, With<PartLink>>,
+    mut twins: Query<&mut Mesh3d, (With<ChildOf>, Without<PartLink>)>,
+    mut frame: Local<u32>,
+) {
+    *frame = frame.wrapping_add(1);
+    if !frame.is_multiple_of(10) {
+        return;
+    }
+    for (entity, file, appearance, mesh, material, twin) in &parts {
+        let shadow = (!file.0.is_empty() && appearance.shadow)
+            .then(|| files.shadow(mesh.0.id()))
+            .flatten()
+            .filter(|_| materials.get(&material.0).is_some_and(|m| m.alpha_mode == AlphaMode::Opaque));
+        match (shadow, twin) {
+            (Some(shadow), Some(twin)) => {
+                if let Ok(mut m) = twins.get_mut(twin.0)
+                    && m.0 != shadow
+                {
+                    m.0 = shadow;
+                }
+            }
+            (Some(shadow), None) => {
+                let plain = plain.get_or_insert_with(|| materials.add(StandardMaterial::default())).clone();
+                let child = commands
+                    .spawn((
+                        Mesh3d(shadow),
+                        MeshMaterial3d(plain),
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        bevy::camera::visibility::RenderLayers::layer(SHADOW_LAYER),
+                        ChildOf(entity),
+                    ))
+                    .id();
+                commands.entity(entity).insert((ShadowTwin(child), bevy::light::NotShadowCaster));
+            }
+            (None, Some(twin)) => {
+                commands.entity(twin.0).despawn();
+                let mut e = commands.entity(entity);
+                e.remove::<ShadowTwin>();
+                if appearance.shadow {
+                    e.remove::<bevy::light::NotShadowCaster>();
+                }
+            }
+            (None, None) => {}
         }
     }
 }
