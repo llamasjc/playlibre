@@ -1426,7 +1426,7 @@ pub(crate) fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<Option<C
         (primary, stored_pivot(&tree, model))
     };
     if let Some(part) = primary {
-        return part_cframe(lua, part).map(Some);
+        return Ok(Some(part_cframe(lua, part)? * pivot_offset(lua, part)?));
     }
     if stored.is_some() {
         return Ok(stored);

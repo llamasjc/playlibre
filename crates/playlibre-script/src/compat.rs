@@ -710,6 +710,19 @@ pub(crate) fn model_move_to(lua: &Lua, model: InstanceId, target: Value) -> mlua
     move_model(lua, model, CFrame::new(target - pivot.pos, Rotation::IDENTITY))
 }
 
+fn primary_cframe(lua: &Lua, model: InstanceId) -> mlua::Result<CFrame> {
+    let primary = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        tree.get_ref(model, Property::PrimaryPart)
+            .filter(|p| tree.is_descendant_of(*p, model).unwrap_or(false))
+    };
+    match primary {
+        Some(part) => crate::bindings::part_cframe(lua, part),
+        None => model_pivot(lua, model),
+    }
+}
+
 fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<CFrame> {
     Ok(crate::bindings::model_pivot(lua, model)?.unwrap_or(CFrame::IDENTITY))
 }
@@ -916,12 +929,12 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         require_class(lua, this.0, ClassKind::Model, SET_PRIMARY_PART_CFRAME)?;
         let target =
             as_cframe(&target).ok_or_else(|| runtime_err("SetPrimaryPartCFrame expects a CFrame"))?;
-        let pivot = model_pivot(lua, this.0)?;
+        let pivot = primary_cframe(lua, this.0)?;
         move_model(lua, this.0, target * pivot.inverse())
     });
     m.add_method(GET_PRIMARY_PART_CFRAME, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_PRIMARY_PART_CFRAME)?;
-        Ok(LuaCFrame(model_pivot(lua, this.0)?))
+        Ok(LuaCFrame(primary_cframe(lua, this.0)?))
     });
     m.add_method(GET_BOUNDING_BOX, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_BOUNDING_BOX)?;

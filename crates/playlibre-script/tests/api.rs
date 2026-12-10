@@ -2203,3 +2203,24 @@ fn bones_chain_and_bend_with_their_transform() {
     assert!((bent.rot.to_orientation().z - 90.0).abs() < 0.01);
     assert!(playlibre_instance::skin::layer_lift(&tree, tail).is_some());
 }
+
+#[test]
+fn a_models_pivot_follows_its_primary_parts_pivot_offset() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local m = Instance.new("Model")
+        local p = Instance.new("Part")
+        p.Position = Vector3.new(5, 1, 7)
+        p.PivotOffset = CFrame.new(0, -1, 0) * CFrame.Angles(0, math.pi / 2, 0)
+        p.Parent = m
+        m.PrimaryPart = p
+        m.Parent = workspace
+        print(m:GetPivot().Position)
+        m:PivotTo(CFrame.new(1, 2, 3))
+        print(m:GetPivot().Position, p.Position)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["5, 0, 7", "1, 2, 3 1, 3, 3"]);
+}

@@ -1101,6 +1101,13 @@ impl<'a> Importer<'a> {
                 set(tree, Property::Orientation, PropertyValue::Vec3(turn));
                 true
             }
+            ("WorldPivotData", Variant::OptionalCFrame(Some(cf))) if class == ClassKind::Model => {
+                let (pos, turn) = cframe(cf);
+                let _ = tree.set_extra(id, "WorldPivotPosition", Some(PropertyValue::Vec3(pos)));
+                let _ = tree.set_extra(id, "WorldPivotOrientation", Some(PropertyValue::Vec3(turn)));
+                self.report.properties += 1;
+                true
+            }
             ("C0" | "C1", Variant::CFrame(cf)) => {
                 let (pos, turn) = cframe(cf);
                 let (p, o) = if name == "C0" {
