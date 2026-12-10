@@ -926,10 +926,17 @@ fn worlds_for(
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..count).map(|_| channel()).unzip();
     std::thread::spawn(move || {
         let mut replicator = Replicator::default();
-        let lines = world_lines(&replicator.delta(&tree));
+        let ops = replicator.delta(&tree);
         drop(tree);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        for batch in ops.chunks(CHUNK * threads * 2) {
+            let lines = world_lines(batch);
+            for tx in &senders {
+                let _ = tx.send(lines.clone());
+            }
+        }
         for tx in senders {
-            let _ = tx.send(lines.clone());
+            let _ = tx.send(Vec::new());
         }
         if let Some(primed) = primed {
             let _ = primed.send(replicator);
@@ -1374,9 +1381,11 @@ impl Peer {
                             continue;
                         };
                         match world.try_recv() {
-                            Ok(lines) => {
+                            Ok(lines) if lines.is_empty() => {
                                 self.world = None;
                                 self.queue.pop_front();
+                            }
+                            Ok(lines) => {
                                 for line in lines.into_iter().rev() {
                                     self.queue.push_front(Out::Encoded(line));
                                 }
