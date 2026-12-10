@@ -470,7 +470,58 @@ pub fn bytes_for(name: &str) -> Option<Vec<u8>> {
         allowed.extend(asset_folders());
         return read_absolute(path, &allowed);
     }
-    folders.iter().find_map(|dir| read_in(dir, name))
+    folders.iter().find_map(|dir| read_in(dir, name)).or_else(|| host_file(name))
+}
+
+#[derive(Default)]
+struct HostFiles {
+    on: bool,
+    asked: std::collections::HashSet<String>,
+    wanted: Vec<String>,
+    got: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
+}
+
+static HOST_FILES: Mutex<Option<HostFiles>> = Mutex::new(None);
+
+pub fn use_host_files(on: bool) {
+    let mut files = HOST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    match (on, files.as_mut()) {
+        (true, Some(f)) => f.on = true,
+        (true, None) => *files = Some(HostFiles { on: true, ..HostFiles::default() }),
+        (false, _) => *files = None,
+    }
+}
+
+fn host_file(name: &str) -> Option<Vec<u8>> {
+    let mut files = HOST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let files = files.as_mut().filter(|f| f.on)?;
+    if let Some(bytes) = files.got.get(name) {
+        return Some(bytes.to_vec());
+    }
+    if shared_name(name) && files.asked.insert(name.to_owned()) {
+        files.wanted.push(name.to_owned());
+    }
+    None
+}
+
+pub fn shared_name(name: &str) -> bool {
+    name.len() <= 200 && name.to_ascii_lowercase().ends_with(".obj") && inside_relative(name).is_some()
+}
+
+pub fn take_host_wants() -> Vec<String> {
+    let mut files = HOST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.as_mut().map(|f| std::mem::take(&mut f.wanted)).unwrap_or_default()
+}
+
+pub fn keep_host_file(name: &str, bytes: &[u8]) {
+    let mut files = HOST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = files.as_mut()
+        && f.asked.contains(name)
+    {
+        f.got.insert(name.to_owned(), bytes.into());
+        drop(files);
+        hub_asset_arrived();
+    }
 }
 
 /// The asset number in an address such as `rbxassetid://123` or

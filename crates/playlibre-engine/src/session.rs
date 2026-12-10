@@ -1286,6 +1286,7 @@ impl PlaySession {
     /// games usually save), so call this before throwing the session away.
     pub fn stop(&mut self) {
         if self.runtime.net_role() == NetRole::Client {
+            crate::pictures::use_host_files(false);
             self.link = Default::default();
             return;
         }

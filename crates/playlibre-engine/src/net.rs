@@ -123,6 +123,9 @@ const AIR_GRACE: f32 = 1.0;
 const AIR_SLACK: f32 = 10.0;
 const VOICE_PER_SECOND: f32 = 30.0;
 const VOICE_BURST: f32 = 60.0;
+const FILES_PER_SECOND: f32 = 200.0;
+const FILES_BURST: f32 = 4000.0;
+const MAX_SHARED_FILE: usize = 8 * 1024 * 1024;
 const MAX_ASKS: usize = 32;
 const MOST_ACCEPTS: usize = 64;
 /// How long a computer may stay connected without saying hello.
@@ -1167,6 +1170,7 @@ struct Peer {
     actions: Allowance,
     chat: Allowance,
     voice: Allowance,
+    files: Allowance,
     asks: Vec<(Json, Json)>,
     /// Whether the host has been told they are sending too much.
     warned: bool,
@@ -1220,6 +1224,7 @@ impl Peer {
             actions: Allowance::new(GUEST_ACTIONS_PER_SECOND, GUEST_ACTION_BURST, now),
             chat: Allowance::new(crate::chat::PER_SECOND, crate::chat::BURST, now),
             voice: Allowance::new(VOICE_PER_SECOND, VOICE_BURST, now),
+            files: Allowance::new(FILES_PER_SECOND, FILES_BURST, now),
             asks: Vec::new(),
             warned: false,
             stream: Replicator { split_motion: true, ..Replicator::default() },
@@ -4395,6 +4400,20 @@ impl PlaySession {
                         }
                     }
                     "reset" => self.reset_character_for(index),
+                    "files" => {
+                        for name in message.get("n").and_then(Json::as_array).into_iter().flatten().take(64) {
+                            let Some(name) = name.as_str().filter(|n| crate::pictures::shared_name(n)) else {
+                                continue;
+                            };
+                            if !peer.files.spend(1.0, now) {
+                                break;
+                            }
+                            let text = crate::pictures::local_file(name)
+                                .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+                                .filter(|t| t.len() <= MAX_SHARED_FILE);
+                            peer.send(json!({ "t": "file", "n": name, "s": text }));
+                        }
+                    }
                     "answer" => {
                         let asked = |a: &Json| {
                             let key = (
@@ -5010,6 +5029,13 @@ impl PlaySession {
                         self.chat.hear(from, text);
                     }
                 }
+                "file" => {
+                    if let (Some(name), Some(text)) =
+                        (message.get("n").and_then(Json::as_str), message.get("s").and_then(Json::as_str))
+                    {
+                        crate::pictures::keep_host_file(name, text.as_bytes());
+                    }
+                }
                 "refused" => {
                     let why = message.get("why").and_then(Json::as_str).unwrap_or("no reason given");
                     joined.wrong_version |= why.contains("version");
@@ -5085,6 +5111,7 @@ impl PlaySession {
         let (held, on_heads) =
             crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         self.physics.set_on_heads(on_heads);
+        self.physics.set_collision_rules(self.runtime.collision_rules());
         let mut physics = 0.0;
         let own = self.avatars.iter().position(|a| !a.remote);
         if let Some(index) = own {
@@ -5225,6 +5252,10 @@ impl PlaySession {
             for d in out {
                 joined.conn.send(&json!({ "t": "voice", "d": d }));
             }
+        }
+        crate::pictures::use_host_files(true);
+        for names in crate::pictures::take_host_wants().chunks(64) {
+            joined.conn.send(&json!({ "t": "files", "n": names }));
         }
         let out = std::mem::take(&mut self.chat.out);
         if joined.me.is_some() {
