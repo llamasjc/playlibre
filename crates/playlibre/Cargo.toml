@@ -41,7 +41,7 @@ playlibre-avatar.workspace = true
 playlibre-net.workspace = true
 playlibre-rbx.workspace = true
 playlibre-hub.workspace = true
-bevy = { workspace = true, optional = true }
+bevy = { workspace = true, features = ["3d", "audio"], optional = true }
 bevy_egui = { version = "0.43", default-features = false, features = ["render", "default_fonts"], optional = true }
 transform-gizmo-egui = { version = "0.11", optional = true }
 egui-phosphor = { version = "0.14", default-features = false, features = ["bold"] }

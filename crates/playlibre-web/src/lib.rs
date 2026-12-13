@@ -87,8 +87,7 @@ pub fn play(
         web_sys::console::error_1(&text.as_str().into());
         report_crash(&text);
     }));
-    // First: making the App runs the module's constructors, which Luau
-    // needs before anything else (see `wasi`).
+    wasi::setup();
     let mut app = App::new();
     assets::start(&hub);
     let engine = EngineState::new(InstanceTree::new());

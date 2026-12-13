@@ -14,7 +14,7 @@ playlibre-engine = { workspace = true, features = ["view"] }
 playlibre-instance.workspace = true
 playlibre-script.workspace = true
 serde_json.workspace = true
-bevy.workspace = true
+bevy = { workspace = true, features = ["3d", "audio"] }
 playlibre-rbx.workspace = true
 mimalloc.workspace = true
 

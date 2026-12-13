@@ -110,8 +110,14 @@ extern "C" fn __imported_wasi_snapshot_preview1_fd_seek(
     INVAL
 }
 
-// The C++ parts' setup (Luau fills tables it needs in static constructors)
-// runs with everything else's, once, when the first Bevy `App` is made:
-// Bevy calls the module's constructors then, for its own reasons. So the
-// `App` must exist before Luau is used, and nothing else may run them
-// again (running Luau's twice hangs).
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+/// Runs the C++ parts' static constructors (Luau fills tables in them).
+/// Once only: running Luau's twice hangs.
+pub fn setup() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the linker makes this function, and `DONE` runs it once.
+    DONE.call_once(|| unsafe { __wasm_call_ctors() });
+}
