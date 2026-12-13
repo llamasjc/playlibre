@@ -6,7 +6,8 @@
 //! factory, `VC_FRAMES`, `VC_LEVEL` and `VC_SIZE=1920x1080` set how many frames, the
 //! graphics level and the picture size, `VC_SHOT=view.png` saves the last frame.
 //! `VC_WALL=-30` stands a big wall across the view at that Z (most of the
-//! factory behind it), to see what hidden things cost.
+//! factory behind it), to see what hidden things cost. `VC_NO_OCCLUSION=1`
+//! draws without occlusion culling.
 
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,9 @@ fn a_big_place_plays_smoothly() {
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or(UVec2::new(960, 540));
     let mut app = view::app(tree, riders, size, env("VC_LEVEL", 6));
+    if std::env::var_os("VC_NO_OCCLUSION").is_some() {
+        app.world_mut().resource_mut::<playlibre_engine::occlusion::Occlusion>().on = false;
+    }
 
     let count: usize = env("VC_FRAMES", 600);
     let settle = count / 3;
@@ -118,12 +122,13 @@ fn a_big_place_plays_smoothly() {
     println!(
         "view cost: {:.2} ms a frame (95th {:.2}), game step {step:.2}, view sync {:.2}, the rest {:.2}; \
          {} drawn, {batches} mesh and material pairs, {materials} materials; \
-         {parts} parts, {merged} merged into {clusters} clusters",
+         {parts} parts, {merged} merged into {clusters} clusters, {} hidden behind others",
         mean,
         sorted[sorted.len() * 95 / 100].as_secs_f64() * 1e3,
         sync * 1e3 / settle as f64,
         mean - step - sync * 1e3 / settle as f64,
         drawn.len(),
+        playlibre_engine::occlusion::hidden(),
     );
     if let Some(path) = std::env::var_os("VC_SHOT") {
         let target = app.world().resource::<view::Target>().0.clone();

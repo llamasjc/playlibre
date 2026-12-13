@@ -136,17 +136,9 @@ fn look_over(shots: &mut Shots, saved: &mut u32) -> (usize, usize) {
     (blank, blinks)
 }
 
-fn no_occlusion(
-    mut commands: Commands,
-    cameras: Query<Entity, (With<CameraRig>, With<bevy::render::occlusion_culling::OcclusionCulling>)>,
-) {
+fn no_occlusion(mut occlusion: ResMut<playlibre_engine::occlusion::Occlusion>) {
     if std::env::var_os("PF_NO_OCCLUSION").is_some() {
-        for entity in &cameras {
-            commands.entity(entity).remove::<(
-                bevy::core_pipeline::prepass::DepthPrepass,
-                bevy::render::occlusion_culling::OcclusionCulling,
-            )>();
-        }
+        occlusion.on = false;
     }
 }
 

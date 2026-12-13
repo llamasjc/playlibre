@@ -23,6 +23,7 @@ pub mod mesh_files;
 pub mod movers;
 pub mod net;
 pub mod npc;
+pub mod occlusion;
 mod own;
 pub mod physics;
 pub mod pictures;

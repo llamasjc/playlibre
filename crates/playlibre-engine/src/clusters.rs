@@ -118,6 +118,10 @@ impl Clusters {
     pub(crate) fn keep_apart(&mut self, part: Entity) {
         self.kept_apart.push(part);
     }
+
+    pub(crate) fn merged(&self, part: Entity) -> bool {
+        self.member_of.contains_key(&part)
+    }
 }
 
 /// Any change to how a part is drawn.

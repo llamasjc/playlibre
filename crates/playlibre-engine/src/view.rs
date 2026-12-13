@@ -1013,6 +1013,7 @@ impl Plugin for RenderPlugin {
             .add_systems(Update, auto_quality.after(EngineSet::Sync))
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         crate::view_effects::build(app);
+        crate::occlusion::build(app);
     }
 
     fn finish(&self, app: &mut App) {
