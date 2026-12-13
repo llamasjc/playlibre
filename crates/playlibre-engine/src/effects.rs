@@ -74,6 +74,7 @@ struct Settings {
     size: (f32, f32),
     accel: Vec3,
     drag: f32,
+    wind: Vec3,
     look: Look,
     /// Where particles start: a box (centre, half size, rotation).
     origin: (Vec3, Vec3, Quat),
@@ -136,7 +137,7 @@ fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<((Vec3, Vec3, Qu
     Some(((pos, half, rot), rot * Vec3::Y))
 }
 
-fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Settings> {
+fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -> Option<Settings> {
     let parent = tree.parent(id).ok()??;
     let ((centre, half, rot), up) = origin_of(tree, parent)?;
     let pace = kept_number(tree, id, "TimeScale").unwrap_or(1.0).clamp(0.0, 1.0);
@@ -163,6 +164,10 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 size: (size, size),
                 accel: to_bevy(tree.get_vec3(id, Property::Acceleration).unwrap_or_default()),
                 drag: num(tree, id, Property::Drag, 0.0),
+                wind: match tree.get_extra(id, "WindAffectsDrag") {
+                    Ok(Some(playlibre_instance::PropertyValue::Bool(true))) => wind,
+                    _ => Vec3::ZERO,
+                },
                 look: Look {
                     start: c,
                     end: c,
@@ -188,6 +193,7 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 size: (size * 0.45, size * 0.1),
                 accel: Vec3::Y * heat * 0.4,
                 drag: 0.5,
+                wind,
                 look: Look {
                     start: colour(tree, id, Property::Color),
                     end: colour(tree, id, Property::SecondaryColor),
@@ -214,6 +220,7 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 size: (size * 0.8, size * 2.5),
                 accel: Vec3::ZERO,
                 drag: 0.1,
+                wind,
                 look: Look { start: c, end: c, alpha: (opacity * 0.8, 0.0), glow: 0.0, cube: false },
                 origin: (centre, Vec3::new(half.x, 0.0, half.z) * 0.3, rot),
                 up: Vec3::Y,
@@ -231,6 +238,7 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                 size: (0.3, 0.1),
                 accel: Vec3::ZERO,
                 drag: 1.0,
+                wind: Vec3::ZERO,
                 look: Look { start: c, end: Vec3::ONE, alpha: (1.0, 0.3), glow: 1.0, cube: true },
                 origin: (centre, half * 0.8, rot),
                 up: Vec3::Y,
@@ -383,6 +391,7 @@ fn update_particles(
     let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
     let share = quality.as_ref().map_or(1.0, |q| q.particles());
     let tree = engine.tree.borrow();
+    let wind = to_bevy(crate::wind::global_wind(&tree));
     let mut seen = HashSet::new();
     for class in [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles] {
         for id in tree.descendants_of_class(tree.workspace(), class) {
@@ -396,7 +405,7 @@ fn update_particles(
                 }
                 continue;
             }
-            let Some(s) = settings(&tree, id, class) else { continue };
+            let Some(s) = settings(&tree, id, class, wind) else { continue };
             let dt = dt * s.pace;
             let (centre, _, rot) = s.origin;
             let carried = match emitter.last.replace((centre, rot)) {
@@ -485,7 +494,7 @@ fn update_particles(
                     return false;
                 }
                 p.vel += s.accel * dt;
-                p.vel *= (1.0 - s.drag * dt).max(0.0);
+                p.vel += (s.wind - p.vel) * (s.drag * dt).min(1.0);
                 p.pos += p.vel * dt;
                 let t = p.age / p.life;
                 // Grow or shrink through life, and shrink away at the very end.

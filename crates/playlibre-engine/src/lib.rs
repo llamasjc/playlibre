@@ -43,6 +43,7 @@ pub mod view;
 pub mod view_effects;
 pub mod voice;
 pub mod weld;
+pub mod wind;
 
 pub use character::{Character, CharacterInput};
 pub use session::{Blast, FrameTimes, LogEntry, LogLevel, PlaySession};

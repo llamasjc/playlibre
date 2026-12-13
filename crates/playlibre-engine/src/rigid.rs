@@ -90,6 +90,7 @@ pub(crate) struct Spec {
     pub density: f32,
     pub friction: f32,
     pub elasticity: f32,
+    pub sail: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -187,6 +188,7 @@ pub(crate) struct Rigid {
 pub(crate) const WATER_DENSITY: f32 = 1.0;
 /// How strongly water holds back what moves through it (per second, for
 /// something all the way under).
+const SAIL: f32 = 10.0;
 const WATER_DRAG: f32 = 2.5;
 /// Points sampled along each side of a part to find how much of it is under water.
 const WATER_SAMPLES: usize = 3;
@@ -490,6 +492,37 @@ impl Rigid {
     /// lighter than water floats with as much of it under as it is heavy
     /// (plastic sits seven tenths under), a heavier one sinks slowly, and
     /// a boat rights itself. Water also holds back what moves through it.
+    fn blow(&mut self, specs: &[Spec], wind: Vec3, air: f32) {
+        if wind == Vec3::ZERO || air <= 0.0 {
+            return;
+        }
+        let wind = rv(wind);
+        for spec in specs {
+            if !spec.sail || !matches!(spec.role, Role::Dynamic | Role::Member { .. }) {
+                continue;
+            }
+            let Some(entry) = self.parts.get(&spec.id) else { continue };
+            let Some(body) = self.world.bodies.get_mut(entry.parent) else { continue };
+            if !body.is_dynamic() {
+                continue;
+            }
+            let at = RVec::new(spec.pos.x, spec.pos.y, spec.pos.z);
+            let flow = wind - body.velocity_at_point(at);
+            let speed = flow.length();
+            if speed < 1e-3 {
+                continue;
+            }
+            let along = flow / speed;
+            let rot = spec.rot();
+            let s = spec.size;
+            let area = (rot * GVec3::X).dot(GVec3::new(along.x, along.y, along.z)).abs() * s.y * s.z
+                + (rot * GVec3::Y).dot(GVec3::new(along.x, along.y, along.z)).abs() * s.x * s.z
+                + (rot * GVec3::Z).dot(GVec3::new(along.x, along.y, along.z)).abs() * s.x * s.y;
+            let push = flow * (0.5 * air * SAIL * area * speed);
+            body.add_force_at_point(push, at, true);
+        }
+    }
+
     fn float(&mut self, specs: &[Spec], voxels: Option<&Voxels>, gravity: f32) {
         let Some(voxels) = voxels else {
             self.water_chunks = None;
@@ -560,6 +593,7 @@ impl Rigid {
         voxels: Option<&Voxels>,
         joints: &[JointSpec],
         gravity: f32,
+        (wind, air): (Vec3, f32),
         dt: f32,
     ) -> Vec<Moved> {
         self.setup();
@@ -721,6 +755,7 @@ impl Rigid {
         }
 
         self.float(specs, voxels, gravity);
+        self.blow(specs, wind, air);
         self.sync_joints(joints);
         self.drive_servos(gravity, dt);
 

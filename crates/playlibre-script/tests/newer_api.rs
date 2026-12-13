@@ -144,3 +144,16 @@ fn a_copied_mesh_keeps_its_look() {
         ["FileMesh 2, 2, 2 rbxassetid://1", "FileMesh 4, 4, 4 rbxassetid://1"]
     );
 }
+
+#[test]
+fn global_wind_is_kept() {
+    let rt = ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+    rt.run("test", "workspace.GlobalWind = Vector3.new(10, 0, 5) print(workspace.GlobalWind)").unwrap();
+    let text: Vec<String> = rt.take_output().into_iter().map(|l| l.text).collect();
+    assert_eq!(text, ["10, 0, 5"]);
+    let tree = rt.tree().borrow();
+    assert_eq!(
+        tree.get_extra(tree.workspace(), "GlobalWind").unwrap(),
+        Some(playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(10.0, 0.0, 5.0)))
+    );
+}

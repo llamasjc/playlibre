@@ -1022,6 +1022,7 @@ impl Plugin for RenderPlugin {
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         crate::view_effects::build(app);
         crate::occlusion::build(app);
+        crate::wind::build(app);
     }
 
     fn finish(&self, app: &mut App) {

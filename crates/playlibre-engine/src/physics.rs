@@ -656,6 +656,13 @@ struct SleepGrid {
 
 const SLEEP_CELL: f32 = 16.0;
 
+fn is_sail(tree: &InstanceTree, id: InstanceId) -> bool {
+    matches!(
+        tree.get_enum(id, Property::Material),
+        Some(EnumValue::Material(playlibre_instance::Material::Fabric))
+    )
+}
+
 fn sleep_cell(v: Vec3) -> (i32, i32, i32) {
     (floor_i32(v.x / SLEEP_CELL), floor_i32(v.y / SLEEP_CELL), floor_i32(v.z / SLEEP_CELL))
 }
@@ -1278,6 +1285,17 @@ impl Physics {
         }
     }
 
+    fn wake_sails(&mut self, tree: &InstanceTree) {
+        let sails: Vec<InstanceId> = {
+            let mut index = self.index.borrow_mut();
+            index.refresh(tree);
+            index.loose().filter(|id| self.asleep(*id) && is_sail(tree, *id)).collect()
+        };
+        for id in sails {
+            self.wake(id);
+        }
+    }
+
     /// Wakes sleeping parts that something moving is about to run into, so
     /// they get pushed instead of standing like a wall.
     fn wake_in_the_way(&mut self, tree: &InstanceTree, parts: &[InstanceId]) {
@@ -1549,6 +1567,7 @@ impl Physics {
                     if self.driven.contains(&root) { 0.0 } else { made_of.friction }
                 },
                 elasticity: made_of.elasticity,
+                sail: !character && is_sail(tree, id),
             });
         }
         specs
@@ -1628,6 +1647,10 @@ impl Physics {
         // Which parts are near anything that moves: found once a step (the
         // touch check after the move reuses it; nothing moves far in a step).
         self.wake_moved(tree);
+        let wind = crate::wind::global_wind(tree);
+        if wind != Vec3::ZERO {
+            self.wake_sails(tree);
+        }
         let parts = self.parts_near_movers(tree);
         self.wake_in_the_way(tree, &parts);
         let mut bodies = self.collect_bodies(tree, &parts, dt, gravity, false);
@@ -1667,6 +1690,7 @@ impl Physics {
             voxels,
             &self.joints,
             gravity,
+            (wind, crate::wind::air_density(tree)),
             dt,
         );
 
@@ -2309,6 +2333,29 @@ mod tests {
         }
         let after = tree.get_vec3(top, Property::Position).unwrap();
         assert!(before.y - after.y > 1.5, "fell from {before:?} to {after:?}");
+    }
+
+    #[test]
+    fn wind_blows_loose_cloth() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        tree.set_extra(ws, "GlobalWind", Some(PropertyValue::Vec3(Vec3::new(40.0, 0.0, 0.0)))).unwrap();
+        let cloth = add_part(&mut tree, "Cloth", Vec3::new(0.0, 80.0, 0.0), Vec3::new(4.0, 0.2, 4.0), false);
+        tree.set(
+            cloth,
+            Property::Material,
+            PropertyValue::Enum(EnumValue::Material(playlibre_instance::Material::Fabric)),
+        )
+        .unwrap();
+        let block = add_part(&mut tree, "Block", Vec3::new(20.0, 80.0, 0.0), Vec3::new(4.0, 0.2, 4.0), false);
+        let mut physics = Physics::default();
+        for _ in 0..60 {
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        let cloth = tree.get_vec3(cloth, Property::Position).unwrap();
+        let block = tree.get_vec3(block, Property::Position).unwrap();
+        assert!(cloth.x > 1.0, "cloth at {cloth:?}");
+        assert!((block.x - 20.0).abs() < 0.01, "block at {block:?}");
     }
 
     #[test]
