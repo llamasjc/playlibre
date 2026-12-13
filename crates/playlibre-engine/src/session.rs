@@ -1758,6 +1758,10 @@ impl PlaySession {
         self.runtime.take_vibration()
     }
 
+    pub fn take_rumble(&self) -> Option<[f32; 2]> {
+        self.runtime.take_rumble()
+    }
+
     pub fn mouse_behavior(&self) -> playlibre_script::MouseBehavior {
         self.runtime.mouse_behavior()
     }

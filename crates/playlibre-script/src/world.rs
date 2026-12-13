@@ -48,6 +48,7 @@ pub(crate) struct WorldState {
     /// A strength `HapticService:SetMotor` set the vibration motor to,
     /// waiting for the app to take it.
     pub(crate) vibration: Option<f32>,
+    pub(crate) rumble: Option<[f32; 2]>,
     /// A script turned the player's own controls off (`ControlModule:Disable()`).
     pub(crate) controls_off: bool,
     /// Where the player's own controls point, in world space.

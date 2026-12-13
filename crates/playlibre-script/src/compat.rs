@@ -1560,13 +1560,18 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
             t.set(VR_ENABLED, false)?;
         }
         HAPTIC_SERVICE => {
-            // Phones vibrate for the Touch input type; see the lenient layer's HapticService.
+            // See the lenient layer's HapticService.
             method(lua, &t, IS_VIBRATION_SUPPORTED, |lua, kind: Value| {
-                let touch = matches!(
-                    crate::bindings::as_enum(EnumKind::UserInputType, &kind),
-                    Some(EnumValue::UserInputType(playlibre_instance::UserInputType::Touch))
-                );
-                Ok(touch && host(lua).world.borrow().devices.vibration)
+                let devices = host(lua).world.borrow().devices;
+                Ok(match crate::bindings::as_enum(EnumKind::UserInputType, &kind) {
+                    Some(EnumValue::UserInputType(playlibre_instance::UserInputType::Touch)) => {
+                        devices.vibration
+                    }
+                    Some(EnumValue::UserInputType(playlibre_instance::UserInputType::Gamepad1)) => {
+                        devices.rumble
+                    }
+                    _ => false,
+                })
             })?;
         }
         POLICY_SERVICE => {
@@ -2087,7 +2092,7 @@ fn input_matches(entry: &Table, wanted: EnumValue, is_key: bool) -> mlua::Result
 
 fn wanted_input(input: UserInput) -> (EnumValue, bool) {
     match input {
-        UserInput::Key(k) => (EnumValue::KeyCode(k), true),
+        UserInput::Key(k) | UserInput::Pad(k) => (EnumValue::KeyCode(k), true),
         UserInput::MouseButton1 => {
             (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton1), false)
         }

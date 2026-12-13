@@ -5447,31 +5447,36 @@ local SERVICE_EXTRAS = {
 		},
 	},
 	-- On phones, the Touch motors run the phone's vibration motor (one
-	-- motor, so Large and Small are the same); controllers have none here.
+	-- motor, so Large and Small are the same); a controller's Large and
+	-- Small motors run its two rumble motors.
 	HapticService = {
 		methods = {
 			IsMotorSupported = function(_, kind, motor)
-				return kind == Enum.UserInputType.Touch
-					and L.can_vibrate()
-					and (motor == Enum.VibrationMotor.Large or motor == Enum.VibrationMotor.Small)
+				local supported = (kind == Enum.UserInputType.Touch and L.can_vibrate())
+					or (kind == Enum.UserInputType.Gamepad1 and L.can_rumble())
+				return supported and (motor == Enum.VibrationMotor.Large or motor == Enum.VibrationMotor.Small)
 			end,
 			SetMotor = function(_, kind, motor, value)
-				if kind ~= Enum.UserInputType.Touch then
+				if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.Gamepad1 then
 					return
 				end
 				L.motors = L.motors or {}
-				L.motors[motor] = math.clamp(tonumber(value) or 0, 0, 1)
-				local strongest = 0
-				for _, v in L.motors do
-					strongest = math.max(strongest, v)
+				L.motors[kind] = L.motors[kind] or {}
+				local motors = L.motors[kind]
+				motors[motor] = math.clamp(tonumber(value) or 0, 0, 1)
+				if kind == Enum.UserInputType.Touch then
+					local strongest = 0
+					for _, v in motors do
+						strongest = math.max(strongest, v)
+					end
+					L.set_vibration(strongest)
+				else
+					L.set_rumble(motors[Enum.VibrationMotor.Large] or 0, motors[Enum.VibrationMotor.Small] or 0)
 				end
-				L.set_vibration(strongest)
 			end,
 			GetMotor = function(_, kind, motor)
-				if kind ~= Enum.UserInputType.Touch or not L.motors then
-					return 0
-				end
-				return L.motors[motor] or 0
+				local motors = L.motors and L.motors[kind]
+				return motors and motors[motor] or 0
 			end,
 		},
 	},

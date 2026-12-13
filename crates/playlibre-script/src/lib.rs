@@ -177,6 +177,7 @@ pub enum UserInput {
     MouseButton2,
     /// The middle button (pressing the wheel).
     MouseButton3,
+    Pad(KeyCode),
 }
 
 /// The mouse moving or its wheel turning, which the input service reports
@@ -206,6 +207,7 @@ pub struct Devices {
     pub mouse: bool,
     /// The device can vibrate (phones), for `HapticService`.
     pub vibration: bool,
+    pub rumble: bool,
 }
 
 impl Default for Devices {
@@ -217,6 +219,7 @@ impl Default for Devices {
             keyboard: true,
             mouse: true,
             vibration: false,
+            rumble: false,
         }
     }
 }
@@ -1078,6 +1081,10 @@ impl ScriptRuntime {
     /// to with `HapticService:SetMotor`, if it changed since last asked.
     pub fn take_vibration(&self) -> Option<f32> {
         bindings::host(&self.lua).world.borrow_mut().vibration.take()
+    }
+
+    pub fn take_rumble(&self) -> Option<[f32; 2]> {
+        bindings::host(&self.lua).world.borrow_mut().rumble.take()
     }
 
     /// What the player's own controls may do this step: walk, and jump.

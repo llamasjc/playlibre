@@ -361,6 +361,18 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    layer.set(
+        "can_rumble",
+        lua.create_function(|lua, ()| Ok(crate::bindings::host(lua).world.borrow().devices.rumble))?,
+    )?;
+    layer.set(
+        "set_rumble",
+        lua.create_function(|lua, (large, small): (f32, f32)| {
+            crate::bindings::host(lua).world.borrow_mut().rumble =
+                Some([large.clamp(0.0, 1.0), small.clamp(0.0, 1.0)]);
+            Ok(())
+        })?,
+    )?;
     // Touches' InputBegan and InputEnded, which are the input service's own.
     layer.set(
         "fire_input",

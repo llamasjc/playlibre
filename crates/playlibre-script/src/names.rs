@@ -487,6 +487,12 @@ pub const TOOL_HANDLE: &str = "Handle";
 /// Members of the input service and its input objects.
 pub mod user_input {
     pub const IS_KEY_DOWN: &str = "IsKeyDown";
+    pub const IS_GAMEPAD_BUTTON_DOWN: &str = "IsGamepadButtonDown";
+    pub const GET_CONNECTED_GAMEPADS: &str = "GetConnectedGamepads";
+    pub const GET_NAVIGATION_GAMEPADS: &str = "GetNavigationGamepads";
+    pub const GET_GAMEPAD_CONNECTED: &str = "GetGamepadConnected";
+    pub const GET_SUPPORTED_GAMEPAD_KEY_CODES: &str = "GetSupportedGamepadKeyCodes";
+    pub const GAMEPAD_SUPPORTS: &str = "GamepadSupports";
     pub const IS_MOUSE_BUTTON_PRESSED: &str = "IsMouseButtonPressed";
     pub const GET_KEYS_PRESSED: &str = "GetKeysPressed";
     pub const GET_MOUSE_BUTTONS_PRESSED: &str = "GetMouseButtonsPressed";
@@ -967,6 +973,22 @@ pub fn enum_item_name(value: EnumValue) -> &'static str {
             KeyCode::Left => "Left",
             KeyCode::Right => "Right",
             KeyCode::Slash => "Slash",
+            KeyCode::ButtonA => "ButtonA",
+            KeyCode::ButtonB => "ButtonB",
+            KeyCode::ButtonX => "ButtonX",
+            KeyCode::ButtonY => "ButtonY",
+            KeyCode::ButtonL1 => "ButtonL1",
+            KeyCode::ButtonR1 => "ButtonR1",
+            KeyCode::ButtonL2 => "ButtonL2",
+            KeyCode::ButtonR2 => "ButtonR2",
+            KeyCode::ButtonL3 => "ButtonL3",
+            KeyCode::ButtonR3 => "ButtonR3",
+            KeyCode::ButtonStart => "ButtonStart",
+            KeyCode::ButtonSelect => "ButtonSelect",
+            KeyCode::DPadUp => "DPadUp",
+            KeyCode::DPadDown => "DPadDown",
+            KeyCode::DPadLeft => "DPadLeft",
+            KeyCode::DPadRight => "DPadRight",
             KeyCode::Unknown => "Unknown",
         },
         EnumValue::UserInputType(t) => match t {

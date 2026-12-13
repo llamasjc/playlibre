@@ -98,7 +98,11 @@ impl UserData for UserInputService {
                     .borrow()
                     .iter()
                     .copied()
-                    .filter(|i| matches!(i, UserInput::Key(_)) == keys)
+                    .filter(|i| match i {
+                        UserInput::Key(_) => keys,
+                        UserInput::Pad(_) => false,
+                        _ => !keys,
+                    })
                     .collect();
                 held.sort_by_key(|i| format!("{i:?}"));
                 let list = lua.create_table()?;
@@ -111,6 +115,52 @@ impl UserData for UserInputService {
         methods.add_method(user_input::GET_MOUSE_DELTA, |lua, _, ()| {
             let (dx, dy) = host(lua).mouse_delta.get();
             Ok(crate::types::LuaVector2(playlibre_instance::Vec2::new(dx, dy)))
+        });
+        methods.add_method(user_input::IS_GAMEPAD_BUTTON_DOWN, |lua, _, (pad, key): (Value, Value)| {
+            let first = matches!(
+                as_enum(EnumKind::UserInputType, &pad),
+                Some(EnumValue::UserInputType(UserInputType::Gamepad1))
+            );
+            let Some(EnumValue::KeyCode(key)) = as_enum(EnumKind::KeyCode, &key) else {
+                return Err(runtime_err("IsGamepadButtonDown expects a KeyCode"));
+            };
+            Ok(first && host(lua).inputs_down.borrow().contains(&UserInput::Pad(key)))
+        });
+        for name in [user_input::GET_CONNECTED_GAMEPADS, user_input::GET_NAVIGATION_GAMEPADS] {
+            methods.add_method(name, |lua, _, ()| {
+                let list = lua.create_table()?;
+                if host(lua).world.borrow().devices.gamepad {
+                    list.push(enum_item(lua, EnumValue::UserInputType(UserInputType::Gamepad1))?)?;
+                }
+                Ok(list)
+            });
+        }
+        methods.add_method(user_input::GET_GAMEPAD_CONNECTED, |lua, _, pad: Value| {
+            Ok(matches!(
+                as_enum(EnumKind::UserInputType, &pad),
+                Some(EnumValue::UserInputType(UserInputType::Gamepad1))
+            ) && host(lua).world.borrow().devices.gamepad)
+        });
+        methods.add_method(user_input::GET_SUPPORTED_GAMEPAD_KEY_CODES, |lua, _, pad: Value| {
+            let list = lua.create_table()?;
+            if matches!(
+                as_enum(EnumKind::UserInputType, &pad),
+                Some(EnumValue::UserInputType(UserInputType::Gamepad1))
+            ) && host(lua).world.borrow().devices.gamepad
+            {
+                for key in KeyCode::PAD {
+                    list.push(enum_item(lua, EnumValue::KeyCode(*key))?)?;
+                }
+            }
+            Ok(list)
+        });
+        methods.add_method(user_input::GAMEPAD_SUPPORTS, |lua, _, (pad, key): (Value, Value)| {
+            let first = matches!(
+                as_enum(EnumKind::UserInputType, &pad),
+                Some(EnumValue::UserInputType(UserInputType::Gamepad1))
+            );
+            let pad_key = matches!(as_enum(EnumKind::KeyCode, &key), Some(EnumValue::KeyCode(k)) if KeyCode::PAD.contains(&k));
+            Ok(first && pad_key && host(lua).world.borrow().devices.gamepad)
         });
         methods.add_method(user_input::GET_LAST_INPUT_TYPE, |lua, _, ()| {
             let last = host(lua).world.borrow().devices.last;
@@ -138,7 +188,7 @@ impl UserData for InputObject {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(user_input::KEY_CODE, |lua, this| {
             let key = match this.0 {
-                UserInput::Key(k) => k,
+                UserInput::Key(k) | UserInput::Pad(k) => k,
                 _ => KeyCode::Unknown,
             };
             enum_item(lua, EnumValue::KeyCode(key))
@@ -152,12 +202,13 @@ impl UserData for InputObject {
                 UserInput::MouseButton1 => UserInputType::MouseButton1,
                 UserInput::MouseButton2 => UserInputType::MouseButton2,
                 UserInput::MouseButton3 => UserInputType::MouseButton3,
+                UserInput::Pad(_) => UserInputType::Gamepad1,
             };
             enum_item(lua, EnumValue::UserInputType(kind))
         });
         fields.add_field_method_get(user_input::POSITION, |lua, this| {
             let at = match this.0 {
-                UserInput::Key(_) => None,
+                UserInput::Key(_) | UserInput::Pad(_) => None,
                 _ => host(lua).mouse.get(),
             };
             Ok(LuaVector3(

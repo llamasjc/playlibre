@@ -1526,6 +1526,56 @@ fn phones_vibrate_through_the_haptic_service() {
 }
 
 #[test]
+fn controllers_rumble_through_the_haptic_service() {
+    let rt = runtime();
+    rt.set_devices(playlibre_script::Devices { gamepad: true, rumble: true, ..Default::default() });
+    run(
+        &rt,
+        r#"
+        local haptics = game:GetService("HapticService")
+        local pad, touch = Enum.UserInputType.Gamepad1, Enum.UserInputType.Touch
+        print(haptics:IsVibrationSupported(pad), haptics:IsVibrationSupported(touch))
+        print(haptics:IsMotorSupported(pad, Enum.VibrationMotor.Small))
+        haptics:SetMotor(pad, Enum.VibrationMotor.Large, 0.5)
+        haptics:SetMotor(pad, Enum.VibrationMotor.Small, 0.25)
+        print(haptics:GetMotor(pad, Enum.VibrationMotor.Small), haptics:GetMotor(touch, Enum.VibrationMotor.Small))
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["true false", "true", "0.25 0"]);
+    assert_eq!(rt.take_rumble(), Some([0.5, 0.25]));
+    assert_eq!(rt.take_rumble(), None);
+    assert_eq!(rt.take_vibration(), None);
+}
+
+#[test]
+fn controller_buttons_reach_scripts() {
+    use playlibre_instance::KeyCode;
+    use playlibre_script::UserInput;
+    let rt = runtime();
+    rt.set_devices(playlibre_script::Devices { gamepad: true, ..Default::default() });
+    run(
+        &rt,
+        r#"
+        local uis = game:GetService("UserInputService")
+        local pad = Enum.UserInputType.Gamepad1
+        print(#uis:GetConnectedGamepads(), uis:GetGamepadConnected(pad), uis:GamepadSupports(pad, Enum.KeyCode.ButtonX))
+        uis.InputBegan:Connect(function(input)
+            print("began", input.KeyCode.Name, input.UserInputType.Name, uis:IsGamepadButtonDown(pad, Enum.KeyCode.ButtonX))
+        end)
+        game:GetService("ContextActionService"):BindAction("Reload", function(_, state)
+            print("Reload", state.Name)
+        end, false, Enum.KeyCode.ButtonX)
+        "#,
+    );
+    assert!(rt.input_began(UserInput::Pad(KeyCode::ButtonX), false).is_empty());
+    assert!(rt.input_ended(UserInput::Pad(KeyCode::ButtonX), false).is_empty());
+    assert_eq!(
+        printed(&rt),
+        vec!["1 true true", "began ButtonX Gamepad1 true", "Reload Begin", "Reload End"]
+    );
+}
+
+#[test]
 fn tapping_a_gui_object_fires_its_touch_tap() {
     use playlibre_script::TouchPhase::{Began, Ended};
     let rt = runtime();

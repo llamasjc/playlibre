@@ -56,6 +56,9 @@ pub struct ScreenTouches {
     pub vibration: Option<f32>,
 }
 
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
+pub struct PadsInMenu(pub bool);
+
 /// How far a stick must be pushed before it counts.
 pub const DEAD_ZONE: f32 = 0.15;
 
@@ -124,6 +127,43 @@ pub fn read_pads<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> PadInput {
     }
     out.stick = out.stick.clamp_length_max(1.0);
     out.look = out.look.clamp_length_max(1.0);
+    out
+}
+
+const PAD_KEYS: [(GamepadButton, playlibre_instance::KeyCode); 16] = {
+    use GamepadButton as B;
+    use playlibre_instance::KeyCode as K;
+    [
+        (B::South, K::ButtonA),
+        (B::East, K::ButtonB),
+        (B::West, K::ButtonX),
+        (B::North, K::ButtonY),
+        (B::LeftTrigger, K::ButtonL1),
+        (B::RightTrigger, K::ButtonR1),
+        (B::LeftTrigger2, K::ButtonL2),
+        (B::RightTrigger2, K::ButtonR2),
+        (B::LeftThumb, K::ButtonL3),
+        (B::RightThumb, K::ButtonR3),
+        (B::Start, K::ButtonStart),
+        (B::Select, K::ButtonSelect),
+        (B::DPadUp, K::DPadUp),
+        (B::DPadDown, K::DPadDown),
+        (B::DPadLeft, K::DPadLeft),
+        (B::DPadRight, K::DPadRight),
+    ]
+};
+
+pub fn pad_buttons<'a>(
+    pads: impl IntoIterator<Item = &'a Gamepad>,
+) -> Vec<(playlibre_instance::KeyCode, bool)> {
+    let mut out = Vec::new();
+    for pad in pads {
+        for (button, key) in PAD_KEYS {
+            if let Some(down) = edge(pad, button) {
+                out.push((key, down));
+            }
+        }
+    }
     out
 }
 

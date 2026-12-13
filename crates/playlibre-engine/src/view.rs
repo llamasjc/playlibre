@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use playlibre_instance::lens::Lens;
@@ -979,6 +980,7 @@ impl Plugin for RenderPlugin {
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
+            .init_resource::<crate::devices::PadsInMenu>()
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
@@ -2872,6 +2874,7 @@ fn camera_controls(
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
     gamepads: Query<&Gamepad>,
+    in_menu: Res<crate::devices::PadsInMenu>,
     mut touch: ResMut<crate::devices::VirtualInput>,
     mut rigs: Query<(&mut CameraRig, &mut Transform)>,
     mut turning: Local<bool>,
@@ -2881,7 +2884,7 @@ fn camera_controls(
         && engine.session.as_ref().is_some_and(|s| s.mouse_behavior().lock != MouseLock::Free);
     *turning = mouse.pressed(MouseButton::Right) && (*turning || !capture.pointer);
     let held = scripted || *turning;
-    let pad = crate::devices::read_pads(gamepads.iter());
+    let pad = crate::devices::read_pads(gamepads.iter().filter(|_| !in_menu.0));
     // Fingers dragging and the right stick look round too.
     let turn = pad.look * crate::devices::LOOK_SPEED * time.delta_secs() + touch.look * 0.006;
     let pad_zoom = pad.zoom + std::mem::take(&mut touch.zoom);
@@ -3029,12 +3032,15 @@ fn forward_keys(
     capture: Res<InputCapture>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    gamepads: Query<&Gamepad>,
+    gamepads: Query<(Entity, &Gamepad)>,
+    in_menu: Res<crate::devices::PadsInMenu>,
     touch: Res<crate::devices::VirtualInput>,
     mut screen: ResMut<crate::devices::ScreenTouches>,
     time: Res<Time>,
+    mut rumble: MessageWriter<GamepadRumbleRequest>,
     mut last: Local<Option<playlibre_instance::UserInputType>>,
     mut vibrating: Local<bool>,
+    mut rumbling: Local<bool>,
 ) {
     use playlibre_instance::UserInputType;
     let phone = cfg!(any(target_os = "android", target_os = "ios"));
@@ -3047,6 +3053,11 @@ fn forward_keys(
         // A game that stops leaves the motor off.
         if std::mem::take(&mut *vibrating) {
             screen.vibration = Some(0.0);
+        }
+        if std::mem::take(&mut *rumbling) {
+            for (gamepad, _) in &gamepads {
+                rumble.write(GamepadRumbleRequest::Stop { gamepad });
+            }
         }
         return;
     };
@@ -3063,6 +3074,19 @@ fn forward_keys(
         *vibrating = strength > 0.0;
         screen.vibration = Some(strength);
     }
+    if let Some([strong_motor, weak_motor]) = session.take_rumble() {
+        *rumbling = strong_motor > 0.0 || weak_motor > 0.0;
+        for (gamepad, _) in &gamepads {
+            rumble.write(GamepadRumbleRequest::Stop { gamepad });
+            if *rumbling {
+                rumble.write(GamepadRumbleRequest::Add {
+                    gamepad,
+                    duration: std::time::Duration::from_secs(600),
+                    intensity: GamepadRumbleIntensity { strong_motor, weak_motor },
+                });
+            }
+        }
+    }
     let now = time.elapsed_secs_f64();
     let touches = std::mem::take(&mut screen.touches);
     let touched_now = !touches.is_empty();
@@ -3072,7 +3096,15 @@ fn forward_keys(
     session.touch_tick(now);
     screen.controls_hidden = !session.touch_controls_shown();
     // A controller's buttons stand in for the mouse button and keys.
-    let pad = crate::devices::read_pads(gamepads.iter());
+    let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
+    let pad = crate::devices::read_pads(pads());
+    for (key, down) in crate::devices::pad_buttons(pads()) {
+        if down {
+            session.input_began(playlibre_script::UserInput::Pad(key), false);
+        } else {
+            session.input_ended(playlibre_script::UserInput::Pad(key), false);
+        }
+    }
     if let Some(down) = pad.click {
         if down {
             session.input_began(playlibre_script::UserInput::MouseButton1, false);
@@ -3123,6 +3155,7 @@ fn forward_keys(
                     | UserInputType::MouseMovement
             ),
         vibration: cfg!(target_os = "android"),
+        rumble: !gamepads.is_empty(),
     });
     if !capture.keyboard {
         for key in keys.get_just_pressed().filter_map(|k| script_key(*k)) {
@@ -3143,6 +3176,7 @@ fn play_input(
     keys: Res<ButtonInput<KeyCode>>,
     rigs: Query<(&Transform, &CameraRig)>,
     gamepads: Query<&Gamepad>,
+    in_menu: Res<crate::devices::PadsInMenu>,
     touch: Res<crate::devices::VirtualInput>,
     mut input: ResMut<PlayInput>,
 ) {
@@ -3151,7 +3185,7 @@ fn play_input(
         return;
     }
     // A controller's left stick and the on-screen stick walk (and drive).
-    let pad = crate::devices::read_pads(gamepads.iter());
+    let pad = crate::devices::read_pads(gamepads.iter().filter(|_| !in_menu.0));
     let stick = (pad.stick + touch.stick).clamp_length_max(1.0);
     let look = rigs.iter().next().map(|(t, _)| t.forward().as_vec3()).unwrap_or(Vec3::NEG_Z);
     let walk = crate::devices::walk_direction(stick, look);

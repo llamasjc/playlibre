@@ -50,6 +50,7 @@ mod my_games;
 mod native_crash;
 mod offline;
 mod open;
+mod pad_menu;
 mod party_games;
 #[cfg(target_os = "android")]
 mod perf_hint;
@@ -592,7 +593,14 @@ pub fn run() {
             .before(bevy_egui::EguiPostUpdateSet::EndPass)
             .before(bevy::camera::CameraUpdateSystems),
     )
-    .add_systems(EguiPrimaryContextPass, ui::editor_ui)
+    .add_systems(EguiPrimaryContextPass, (pad_menu::follow_focus, ui::editor_ui).chain())
+    .init_resource::<pad_menu::PadFocus>()
+    .add_systems(
+        PreUpdate,
+        pad_menu::navigate
+            .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
+            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
+    )
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
     .add_systems(Update, (update_title, toggle_fullscreen, remember_window))
     .add_systems(Last, stop_on_exit);
