@@ -1554,6 +1554,12 @@ impl PlaySession {
         self.collect(errors);
     }
 
+    /// Updates what input action labels show.
+    pub fn refresh_action_labels(&mut self) {
+        let errors = self.runtime.refresh_action_labels();
+        self.collect(errors);
+    }
+
     /// Lets scripts' long presses see time pass.
     pub fn touch_tick(&mut self, time: f64) {
         let errors = self.runtime.touch_tick(time);

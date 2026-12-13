@@ -120,6 +120,7 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
         "ManualWeld" | "Snap" | "Glue" => (ClassKind::Weld, None),
         // GUI rectangles PlayLibre draws as plain frames.
         "ViewportFrame" | "CanvasGroup" | "VideoFrame" => (ClassKind::Frame, None),
+        "InputActionLabel" => (ClassKind::TextLabel, None),
         "UIPageLayout" | "UITableLayout" => (ClassKind::UIListLayout, None),
         // Groups that behave as models.
         "Actor" | "WorldModel" => (ClassKind::Model, None),
@@ -511,6 +512,8 @@ pub mod user_input {
     /// Whether there is a keyboard, and a mouse (not on phones and tablets).
     pub const KEYBOARD_ENABLED: &str = "KeyboardEnabled";
     pub const MOUSE_ENABLED: &str = "MouseEnabled";
+    pub const IS_NAVIGATION_GAMEPAD: &str = "IsNavigationGamepad";
+    pub const GET_GAMEPAD_STATE: &str = "GetGamepadState";
 }
 
 /// Members of the saved-data service and its stores.
@@ -989,6 +992,8 @@ pub fn enum_item_name(value: EnumValue) -> &'static str {
             KeyCode::DPadDown => "DPadDown",
             KeyCode::DPadLeft => "DPadLeft",
             KeyCode::DPadRight => "DPadRight",
+            KeyCode::Thumbstick1 => "Thumbstick1",
+            KeyCode::Thumbstick2 => "Thumbstick2",
             KeyCode::Unknown => "Unknown",
         },
         EnumValue::UserInputType(t) => match t {

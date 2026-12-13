@@ -99,14 +99,16 @@ The first build compiles Bevy and takes a while. After that it is quick.
   the camera and you pull it in so you never lose sight of your character.
 - **Controllers and touch screens:** a game controller works as soon as
   it's plugged in: the left stick walks (and drives), the right stick
-  looks round, A jumps, the right trigger clicks (it uses the tool in
-  hand), X uses a prompt, Y takes out the first tool, the shoulder buttons
+  looks round, A jumps, the right trigger uses the tool in hand, X uses a
+  prompt, Y takes out the first tool, the shoulder buttons
   swing the camera and the d-pad zooms. Touch the screen while playing and
   on-screen controls appear: a stick in the bottom left to walk, a jump
   button in the bottom right, drag anywhere else to look, pinch to zoom
   and tap to click (View → Touch controls shows them without touching).
   Scripts see `UserInputService.TouchEnabled`, `GamepadEnabled` and
-  `GetLastInputType()`.
+  `GetLastInputType()`, and every controller button, stick and trigger
+  through `InputBegan`, `InputChanged`, `InputEnded`, `GetGamepadState`
+  and input actions.
 - **Haze, glow and colour:** an `Atmosphere` in Lighting thickens the
   distance into haze (Density, Haze, Color); a `BloomEffect` makes bright
   things glow (Intensity, Size, Threshold); a `ColorCorrectionEffect`

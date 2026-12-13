@@ -5,6 +5,7 @@
 //! bottom button) jumps, the right trigger clicks (it uses the tool in
 //! hand), X (the left button) uses a prompt, Y (the top one) takes out the
 //! first tool, the shoulder buttons swing the camera and the d-pad zooms.
+//! Scripts hear every button, stick and trigger as the first controller's.
 
 #[cfg(feature = "view")]
 use bevy::input::gamepad::{Gamepad, GamepadButton};
@@ -107,6 +108,33 @@ fn edge(pad: &Gamepad, button: GamepadButton) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// The sticks (x right, y up) and triggers (z, 0 to 1), as scripts see them.
+#[cfg(feature = "view")]
+pub fn pad_axes<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> [(playlibre_instance::KeyCode, Vec3); 4] {
+    use playlibre_instance::KeyCode as K;
+    let mut out = [
+        (K::Thumbstick1, Vec3::ZERO),
+        (K::Thumbstick2, Vec3::ZERO),
+        (K::ButtonL2, Vec3::ZERO),
+        (K::ButtonR2, Vec3::ZERO),
+    ];
+    for pad in pads {
+        let sticks = [pad.left_stick(), pad.right_stick()];
+        for (slot, v) in out.iter_mut().zip(sticks) {
+            if v.length() > slot.1.length() {
+                slot.1 = v.clamp_length_max(1.0).extend(0.0);
+            }
+        }
+        for (slot, b) in out[2..].iter_mut().zip([GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2])
+        {
+            let analog = pad.get(b).unwrap_or(0.0);
+            let z = if analog > 0.0 { analog } else { pad.pressed(b) as u8 as f32 };
+            slot.1.z = slot.1.z.max(z.clamp(0.0, 1.0));
+        }
+    }
+    out
 }
 
 /// Reads every connected controller and adds them up.
@@ -212,6 +240,10 @@ mod tests {
         assert_eq!(input.click, Some(true));
         assert_eq!(input.swing, 1.0);
         assert_eq!(input.interact, None);
+        let axes = pad_axes([&p]);
+        assert!((axes[0].1 - Vec3::Y).length() < 1e-5);
+        assert!((axes[1].1 - Vec3::NEG_X).length() < 1e-5);
+        assert_eq!(axes[3].1.z, 1.0);
         // Letting go of the trigger is a release.
         p.digital_mut().clear();
         p.digital_mut().release(GamepadButton::RightTrigger2);

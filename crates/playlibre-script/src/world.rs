@@ -45,6 +45,8 @@ pub(crate) struct WorldState {
     gui_order: Vec<InstanceId>,
     /// What the player plays with.
     pub(crate) devices: crate::Devices,
+    /// Where the controller's sticks and triggers are.
+    pub(crate) pad_axes: HashMap<playlibre_instance::KeyCode, Vec3>,
     /// A strength `HapticService:SetMotor` set the vibration motor to,
     /// waiting for the app to take it.
     pub(crate) vibration: Option<f32>,
@@ -784,6 +786,18 @@ pub(crate) fn focused_text_box(lua: &Lua) -> Option<InstanceId> {
 
 pub(crate) fn set_devices(lua: &Lua, devices: crate::Devices) {
     let before = std::mem::replace(&mut host(lua).world.borrow_mut().devices, devices);
+    if before.gamepad != devices.gamepad {
+        if !devices.gamepad {
+            host(lua).world.borrow_mut().pad_axes.clear();
+            host(lua).inputs_down.borrow_mut().retain(|i| !matches!(i, crate::UserInput::Pad(_)));
+        }
+        let event = if devices.gamepad { "GamepadConnected" } else { "GamepadDisconnected" };
+        let pad = playlibre_instance::EnumValue::UserInputType(playlibre_instance::UserInputType::Gamepad1);
+        let result = crate::bindings::enum_item(lua, pad).and_then(|item| {
+            crate::lenient::fire_service_event(lua, crate::names::services::USER_INPUT_SERVICE, event, item)
+        });
+        crate::services::report(lua, result);
+    }
     if before.last != devices.last {
         let Ok(item) =
             crate::bindings::enum_item(lua, playlibre_instance::EnumValue::UserInputType(devices.last))

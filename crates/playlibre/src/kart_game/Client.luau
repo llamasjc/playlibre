@@ -422,8 +422,8 @@ end
 -- Controls: drift and items go to the server; the seat already takes
 -- the throttle and steering.
 
-local DRIFT_KEYS = { Enum.KeyCode.Space, Enum.KeyCode.LeftShift, Enum.KeyCode.RightShift }
-local ITEM_KEYS = { Enum.KeyCode.E, Enum.KeyCode.F, Enum.KeyCode.LeftControl }
+local DRIFT_KEYS = { Enum.KeyCode.Space, Enum.KeyCode.LeftShift, Enum.KeyCode.RightShift, Enum.KeyCode.ButtonR2 }
+local ITEM_KEYS = { Enum.KeyCode.E, Enum.KeyCode.F, Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonX }
 local function isOneOf(key, keys)
 	return table.find(keys, key) ~= nil
 end
@@ -443,16 +443,13 @@ UserInputService.InputBegan:Connect(function(input, used)
 		setDrift(true)
 	elseif isOneOf(input.KeyCode, ITEM_KEYS) then
 		Control:FireServer("item")
-	elseif input.UserInputType == Enum.UserInputType.MouseButton1 and UserInputService:GetLastInputType() == Enum.UserInputType.Gamepad1 then
-		-- A controller's right trigger.
-		setDrift(true)
 	end
 end)
 UserInputService.InputEnded:Connect(function(input)
-	if isOneOf(input.KeyCode, DRIFT_KEYS) or input.UserInputType == Enum.UserInputType.MouseButton1 then
+	if isOneOf(input.KeyCode, DRIFT_KEYS) then
 		local still = false
 		for _, key in DRIFT_KEYS do
-			if UserInputService:IsKeyDown(key) then
+			if UserInputService:IsKeyDown(key) or UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, key) then
 				still = true
 			end
 		end

@@ -845,6 +845,130 @@ fn input_actions_follow_their_bindings_and_contexts() {
 }
 
 #[test]
+fn controllers_send_buttons_sticks_and_triggers() {
+    use playlibre_instance::{UserInputType, Vec3};
+    use playlibre_script::{Devices, InputChange};
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local UIS = game:GetService("UserInputService")
+        UIS.GamepadConnected:Connect(function(pad) print("connected", pad.Name) end)
+        UIS.InputBegan:Connect(function(i, p) print("began", i.KeyCode.Name, i.UserInputType.Name, p) end)
+        UIS.InputEnded:Connect(function(i) print("ended", i.KeyCode.Name) end)
+        UIS.InputChanged:Connect(function(i)
+            print("changed", i.KeyCode.Name, i.Position.X, i.Position.Y, i.Position.Z)
+        end)
+        game:GetService("ContextActionService"):BindAction("all", function(_, state, i)
+            print("action", state.Name, i.KeyCode.Name)
+        end, false, Enum.UserInputType.Gamepad1)
+        _G.UIS = UIS
+    "#,
+    );
+    let pad = Devices { gamepad: true, last: UserInputType::Gamepad1, ..Default::default() };
+    rt.set_devices(pad);
+    run(
+        &rt,
+        "print(#_G.UIS:GetConnectedGamepads(), _G.UIS:GetGamepadConnected(Enum.UserInputType.Gamepad1))",
+    );
+    rt.input_began(UserInput::Pad(KeyCode::ButtonA), false);
+    run(&rt, "print(_G.UIS:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonA))");
+    rt.input_ended(UserInput::Pad(KeyCode::ButtonA), false);
+    let stick = InputChange::Pad {
+        key: KeyCode::Thumbstick1,
+        position: Vec3::new(0.5, -1.0, 0.0),
+        delta: Vec3::ZERO,
+    };
+    rt.input_changed(stick, false);
+    run(
+        &rt,
+        r#"
+        for _, i in _G.UIS:GetGamepadState(Enum.UserInputType.Gamepad1) do
+            if i.KeyCode == Enum.KeyCode.Thumbstick1 then print("state", i.Position.X, i.Position.Y) end
+        end
+        print(_G.UIS:GamepadSupports(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2), Enum.KeyCode.ButtonX.Value)
+        "#,
+    );
+    assert_eq!(
+        printed(&rt),
+        [
+            "connected Gamepad1",
+            "1 true",
+            "began ButtonA Gamepad1 false",
+            "action Begin ButtonA",
+            "true",
+            "ended ButtonA",
+            "action End ButtonA",
+            "changed Thumbstick1 0.5 -1 0",
+            "action Change Thumbstick1",
+            "state 0.5 -1",
+            "true 1000",
+        ]
+    );
+}
+
+#[test]
+fn input_actions_take_controller_sticks_triggers_and_labels() {
+    use playlibre_instance::{UserInputType, Vec3};
+    use playlibre_script::{Devices, InputChange};
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local function make(parent, class, props)
+            local o = Instance.new(class)
+            for k, v in props do
+                o[k] = v
+            end
+            o.Parent = parent
+            return o
+        end
+        local ctx = make(workspace, "InputContext", {})
+        local move = make(ctx, "InputAction", { Type = Enum.InputActionType.Direction2D })
+        make(move, "InputBinding", { KeyCode = Enum.KeyCode.Thumbstick1, ResponseCurve = 2 })
+        local fire = make(ctx, "InputAction", { Name = "Fire" })
+        make(fire, "InputBinding", { KeyCode = Enum.KeyCode.F })
+        make(fire, "InputBinding", { KeyCode = Enum.KeyCode.ButtonR2 })
+        local jump = make(ctx, "InputAction", {})
+        make(jump, "InputBinding", { KeyCode = Enum.KeyCode.ButtonA })
+        move.StateChanged:Connect(function(v) print("move", math.round(v.X * 1000) / 1000, v.Y) end)
+        fire.StateChanged:Connect(function(v) print("fire", v) end)
+        jump.StateChanged:Connect(function(v) print("jump", v) end)
+        local gui = Instance.new("ScreenGui")
+        local label = make(gui, "InputActionLabel", { InputAction = fire })
+        gui.Parent = workspace
+        print(label.ClassName, label.ResolvedText)
+        _G.label = label
+    "#,
+    );
+    let change = |key, position| InputChange::Pad { key, position, delta: Vec3::ZERO };
+    rt.input_changed(change(KeyCode::Thumbstick1, Vec3::new(0.55, 0.0, 0.0)), false);
+    rt.input_changed(change(KeyCode::Thumbstick1, Vec3::new(0.05, 0.0, 0.0)), false);
+    rt.input_changed(change(KeyCode::ButtonR2, Vec3::new(0.0, 0.0, 0.6)), false);
+    rt.input_changed(change(KeyCode::ButtonR2, Vec3::new(0.0, 0.0, 0.3)), false);
+    rt.input_changed(change(KeyCode::ButtonR2, Vec3::new(0.0, 0.0, 0.1)), false);
+    rt.input_began(UserInput::Pad(KeyCode::ButtonA), false);
+    rt.input_ended(UserInput::Pad(KeyCode::ButtonA), false);
+    rt.set_devices(Devices { gamepad: true, last: UserInputType::Gamepad1, ..Default::default() });
+    let errors = rt.refresh_action_labels();
+    assert!(errors.is_empty(), "{errors:?}");
+    run(&rt, "print(_G.label.Text)");
+    assert_eq!(
+        printed(&rt),
+        [
+            "InputActionLabel F",
+            "move 0.25 0",
+            "move 0 0",
+            "fire true",
+            "fire false",
+            "jump true",
+            "jump false",
+            "R2",
+        ]
+    );
+}
+
+#[test]
 fn groups_and_friends_come_from_the_hub() {
     use playlibre_instance::{Property, PropertyValue};
     let rt = runtime();

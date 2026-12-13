@@ -3146,6 +3146,8 @@ fn forward_keys(
     mut last: Local<Option<playlibre_instance::UserInputType>>,
     mut vibrating: Local<bool>,
     mut rumbling: Local<bool>,
+    mut pad_axes: Local<[Vec3; 4]>,
+    mut labels_at: Local<f64>,
 ) {
     use playlibre_instance::UserInputType;
     let phone = cfg!(any(target_os = "android", target_os = "ios"));
@@ -3229,6 +3231,15 @@ fn forward_keys(
         session.input_began(playlibre_script::UserInput::Key(playlibre_instance::KeyCode::One), false);
         session.input_ended(playlibre_script::UserInput::Key(playlibre_instance::KeyCode::One), false);
     }
+    for (slot, (key, at)) in pad_axes.iter_mut().zip(crate::devices::pad_axes(pads())) {
+        if (at - *slot).length() > 1e-3 || (at == Vec3::ZERO && *slot != Vec3::ZERO) {
+            let delta = at - *slot;
+            *slot = at;
+            let v = |v: Vec3| playlibre_instance::Vec3::new(v.x, v.y, v.z);
+            let change = playlibre_script::InputChange::Pad { key, position: v(at), delta: v(delta) };
+            session.input_changed(change, false);
+        }
+    }
     // What scripts are told the player plays with.
     if pad.used {
         *last = UserInputType::Gamepad1;
@@ -3266,6 +3277,10 @@ fn forward_keys(
         for key in keys.get_just_pressed().filter_map(|k| script_key(*k)) {
             session.input_began(playlibre_script::UserInput::Key(key), false);
         }
+    }
+    if now - *labels_at > 0.25 {
+        *labels_at = now;
+        session.refresh_action_labels();
     }
     // Releases always go through, so nothing is left held down.
     for key in keys.get_just_released().filter_map(|k| script_key(*k)) {

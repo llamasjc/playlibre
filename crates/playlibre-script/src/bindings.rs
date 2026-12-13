@@ -4149,7 +4149,7 @@ pub(crate) fn gui_input_changed(
         crate::InputChange::Movement { .. } => "MouseMoved",
         crate::InputChange::Wheel(notches) if notches > 0.0 => "MouseWheelForward",
         crate::InputChange::Wheel(notches) if notches < 0.0 => "MouseWheelBackward",
-        crate::InputChange::Wheel(_) => return take_errors(lua),
+        crate::InputChange::Wheel(_) | crate::InputChange::Pad { .. } => return take_errors(lua),
     };
     let _ = crate::lenient::fire_mouse(lua, object, key);
     take_errors(lua)

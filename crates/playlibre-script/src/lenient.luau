@@ -3312,24 +3312,6 @@ add(methods, "UserInputService", {
 	GetFocusedTextBox = function()
 		return nil
 	end,
-	GetConnectedGamepads = function()
-		return {}
-	end,
-	GetNavigationGamepads = function()
-		return {}
-	end,
-	GetGamepadConnected = function()
-		return false
-	end,
-	GetGamepadState = function()
-		return {}
-	end,
-	GetSupportedGamepadKeyCodes = function()
-		return {}
-	end,
-	GamepadSupports = function()
-		return false
-	end,
 	GetStringForKeyCode = function(_, key)
 		return key.Name
 	end,
@@ -3342,13 +3324,7 @@ add(methods, "UserInputService", {
 	GetDeviceGravity = function()
 		return nil
 	end,
-	IsNavigationGamepad = function()
-		return false
-	end,
 	SetNavigationGamepad = function() end,
-	IsGamepadButtonDown = function()
-		return false
-	end,
 	IsWindowFocused = function()
 		return true
 	end,
@@ -3394,6 +3370,8 @@ local ia = {
 	order = 0,
 	delta = Vector2.zero,
 	wheel = 0,
+	axes = {},
+	latched = {},
 	buttons = {},
 	watched = {},
 	scripted = {},
@@ -3414,6 +3392,30 @@ local MOUSE_KEYS = {
 }
 local POINTER_KEYS = { MousePosition = true, TouchPosition = true }
 local PAD = { "Button", "DPad", "Thumbstick" }
+local STICKS = { Thumbstick1 = true, Thumbstick2 = true }
+local TRIGGERS = { ButtonL2 = true, ButtonR2 = true }
+local DEAD_ZONE = 0.1
+
+local function is_pad_key(k)
+	if not k then
+		return false
+	end
+	for _, p in ipairs(PAD) do
+		if string.sub(k, 1, #p) == p then
+			return true
+		end
+	end
+	return false
+end
+
+local function stick(key)
+	local v = ia.axes[key] or Vector2.zero
+	local m = v.Magnitude
+	if m < DEAD_ZONE then
+		return Vector2.zero
+	end
+	return v.Unit * math.min((m - DEAD_ZONE) / (1 - DEAD_ZONE), 1)
+end
 
 local function key_name(k)
 	local n = k and k.Name
@@ -3518,7 +3520,20 @@ local function binding_value(b, kind, sunk)
 		end
 	end
 	local v
-	if kind == "Bool" then
+	if kind == "Bool" and (STICKS[key] or TRIGGERS[key] and ia.axes[key] ~= nil) then
+		local amount = STICKS[key] and stick(key).Magnitude or ia.axes[key]
+		local release = b.ReleasedThreshold or 0.2
+		local press = math.max(b.PressedThreshold or 0.5, release)
+		if amount >= press then
+			if not ia.latched[b] then
+				ia.order += 1
+				ia.latched[b] = ia.order
+			end
+		elseif amount <= release then
+			ia.latched[b] = nil
+		end
+		v, at = ia.latched[b] and true or nil, ia.latched[b]
+	elseif kind == "Bool" then
 		v = at and true or nil
 	elseif kind == "ViewportPosition" then
 		if POINTER_KEYS[key] then
@@ -3534,6 +3549,14 @@ local function binding_value(b, kind, sunk)
 			v, at = ia.delta, 0
 		elseif POINTER_KEYS[key] then
 			v, at = pointer(), 0
+		elseif STICKS[key] then
+			v, at = stick(key), 0
+			local curve = math.clamp(b.ResponseCurve or 1, 1, 10)
+			if kind == "Direction2D" and curve ~= 1 and v.Magnitude > 0 then
+				v = v.Unit * v.Magnitude ^ curve
+			end
+		elseif TRIGGERS[key] and ia.axes[key] ~= nil then
+			v, at = ia.axes[key], 0
 		elseif at then
 			v = 1
 		end
@@ -3770,17 +3793,19 @@ function L.input_action_input(input, began, processed)
 end
 
 function L.input_action_changed(input)
-	if not next(ia.actions) then
-		return
-	end
 	local kind = input.UserInputType.Name
-	if kind == "MouseWheel" then
+	if kind == "Gamepad1" then
+		local key, p = input.KeyCode.Name, input.Position
+		ia.axes[key] = STICKS[key] and Vector2.new(p.X, p.Y) or p.Z
+	elseif kind == "MouseWheel" then
 		ia.wheel = input.Position.Z
 	elseif kind == "MouseMovement" then
 		local d = input.Delta
 		ia.delta = Vector2.new(d.X, d.Y)
 	end
-	update()
+	if next(ia.actions) then
+		update()
+	end
 end
 
 local function check_state(kind, v)
@@ -3827,17 +3852,23 @@ add(methods, "InputAction", {
 })
 add(getters, "InputAction", {
 	PreferredBinding = function(self)
+		local last = game:GetService("UserInputService"):GetLastInputType().Name
+		local function fits(b)
+			if last == "Touch" then
+				return b.UIButton ~= nil
+			end
+			local pad = is_pad_key(key_name(b.KeyCode))
+			if not key_name(b.KeyCode) then
+				for _, n in ipairs({ "Up", "Down", "Left", "Right" }) do
+					pad = pad or is_pad_key(key_name(b[n]))
+				end
+			end
+			return pad == (last == "Gamepad1")
+		end
 		local first
 		for _, b in ipairs(bindings_of(self)) do
 			first = first or b
-			local k = key_name(b.KeyCode)
-			local pad = false
-			for _, p in ipairs(PAD) do
-				if k and string.sub(k, 1, #p) == p then
-					pad = true
-				end
-			end
-			if not pad then
+			if fits(b) then
 				return b
 			end
 		end
@@ -3869,6 +3900,14 @@ local function label_binding(self)
 	local action = self.InputAction
 	return action and action.PreferredBinding
 end
+
+local function label_key(b, n)
+	local k = key_name(b[n])
+	if k and string.sub(k, 1, 6) == "Button" then
+		return string.sub(k, 7)
+	end
+	return k
+end
 add(getters, "InputActionLabel", {
 	ResolvedText = function(self)
 		local b = label_binding(self)
@@ -3880,7 +3919,7 @@ add(getters, "InputActionLabel", {
 		end
 		local parts = {}
 		for _, n in ipairs({ "PrimaryModifier", "SecondaryModifier", "KeyCode" }) do
-			local k = key_name(b[n])
+			local k = label_key(b, n)
 			if k then
 				table.insert(parts, k)
 			end
@@ -3888,7 +3927,7 @@ add(getters, "InputActionLabel", {
 		if #parts == 0 or not key_name(b.KeyCode) then
 			local dirs = {}
 			for _, n in ipairs({ "Up", "Left", "Down", "Right", "Forward", "Backward" }) do
-				local k = key_name(b[n])
+				local k = label_key(b, n)
 				if k then
 					table.insert(dirs, k)
 				end
@@ -3904,6 +3943,15 @@ add(getters, "InputActionLabel", {
 		return b and b.DisplayImage or ""
 	end,
 })
+
+function L.refresh_action_labels(labels)
+	for _, label in ipairs(labels) do
+		local text = label.ResolvedText
+		if label.Text ~= text then
+			label.Text = text
+		end
+	end
+end
 
 -- Ordered data stores, kept in one value of an ordinary data store. As
 -- documented, they hold only whole numbers, and sort by value.

@@ -163,6 +163,8 @@ pub enum KeyCode {
     DPadDown,
     DPadLeft,
     DPadRight,
+    Thumbstick1,
+    Thumbstick2,
     /// Not a key: the code an input event has when it came from the mouse.
     Unknown,
 }
@@ -329,6 +331,11 @@ pub enum FillDirection {
 }
 
 impl KeyCode {
+    /// A game controller's button, d-pad or stick.
+    pub fn is_gamepad(self) -> bool {
+        (KeyCode::ButtonA as usize..=KeyCode::Thumbstick2 as usize).contains(&(self as usize))
+    }
+
     pub const ALL: &[KeyCode] = &[
         KeyCode::A,
         KeyCode::B,
@@ -398,6 +405,8 @@ impl KeyCode {
         KeyCode::DPadDown,
         KeyCode::DPadLeft,
         KeyCode::DPadRight,
+        KeyCode::Thumbstick1,
+        KeyCode::Thumbstick2,
         KeyCode::Unknown,
     ];
 
@@ -605,6 +614,8 @@ const KEY_CODES: &[EnumValue] = &[
     EnumValue::KeyCode(KeyCode::DPadDown),
     EnumValue::KeyCode(KeyCode::DPadLeft),
     EnumValue::KeyCode(KeyCode::DPadRight),
+    EnumValue::KeyCode(KeyCode::Thumbstick1),
+    EnumValue::KeyCode(KeyCode::Thumbstick2),
     EnumValue::KeyCode(KeyCode::Unknown),
 ];
 
@@ -970,6 +981,8 @@ impl EnumValue {
                 KeyCode::DPadDown => "dpad_down",
                 KeyCode::DPadLeft => "dpad_left",
                 KeyCode::DPadRight => "dpad_right",
+                KeyCode::Thumbstick1 => "thumbstick1",
+                KeyCode::Thumbstick2 => "thumbstick2",
                 KeyCode::Unknown => "unknown",
             },
             EnumValue::UserInputType(t) => match t {

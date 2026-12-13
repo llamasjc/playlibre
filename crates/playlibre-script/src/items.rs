@@ -361,6 +361,14 @@ pub(crate) fn mouse_button(lua: &Lua, down: bool) {
     }
 }
 
+/// A controller's right trigger uses the tool in hand.
+pub(crate) fn pad_trigger(lua: &Lua, down: bool) {
+    let Some(tool) = held_tool(lua) else { return };
+    if !manual_only(lua, tool) {
+        activate(lua, tool, down);
+    }
+}
+
 /// Whether a tool only activates from its scripts (ManualActivationOnly).
 pub(crate) fn manual_only(lua: &Lua, tool: InstanceId) -> bool {
     matches!(

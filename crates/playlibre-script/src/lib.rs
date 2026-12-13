@@ -177,6 +177,7 @@ pub enum UserInput {
     MouseButton2,
     /// The middle button (pressing the wheel).
     MouseButton3,
+    /// A game controller's button.
     Pad(KeyCode),
 }
 
@@ -190,6 +191,8 @@ pub enum InputChange {
     /// The wheel turned this many notches: positive away from the player
     /// (forward, scrolling up), negative towards them.
     Wheel(f32),
+    /// A controller's stick (x right, y up) or trigger (z, 0 to 1) moved.
+    Pad { key: KeyCode, position: playlibre_instance::Vec3, delta: playlibre_instance::Vec3 },
 }
 
 /// What the player plays with, for scripts' input service.
@@ -979,6 +982,11 @@ impl ScriptRuntime {
     /// Fires a proximity prompt's `Triggered` event with the player who used it.
     pub fn prompt_triggered(&self, prompt: InstanceId, player: InstanceId) -> Vec<ScriptError> {
         self.each(|lua| services::prompt(lua, prompt, player, false))
+    }
+
+    /// Updates what input action labels show, for the player's last input device.
+    pub fn refresh_action_labels(&self) -> Vec<ScriptError> {
+        lenient::refresh_action_labels(&self.lua)
     }
 
     pub fn prompt_shown(&self, prompt: InstanceId, shown: bool) -> Vec<ScriptError> {

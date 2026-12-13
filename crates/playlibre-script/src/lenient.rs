@@ -1143,3 +1143,32 @@ impl<const N: usize> mlua::UserData for Typed<N> {
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok(TYPED[N]));
     }
 }
+
+/// Puts the text of each input action label (drawn as a text label) on it.
+pub(crate) fn refresh_action_labels(lua: &Lua) -> Vec<crate::ScriptError> {
+    let labels: Vec<InstanceId> = {
+        let host = crate::bindings::host(lua);
+        let tree = host.tree.borrow();
+        tree.descendants_of_class(tree.root(), ClassKind::TextLabel)
+            .into_iter()
+            .filter(|id| stand_in_class(&tree, *id).as_deref() == Some("InputActionLabel"))
+            .collect()
+    };
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let fired = (|| -> mlua::Result<()> {
+        let list = lua.create_table()?;
+        for id in labels {
+            list.push(crate::bindings::push_instance(lua, id)?)?;
+        }
+        layer(lua)?.get::<Function>("refresh_action_labels")?.call::<()>(list)
+    })();
+    if let Err(err) = fired {
+        crate::bindings::host(lua)
+            .errors
+            .borrow_mut()
+            .push(crate::ScriptError { script: "InputActionLabel".to_owned(), message: err.to_string() });
+    }
+    crate::bindings::take_errors(lua)
+}

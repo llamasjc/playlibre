@@ -2089,33 +2089,27 @@ fn action_info(lua: &Lua, entry: &Table) -> mlua::Result<Table> {
 }
 
 /// The input each of `entry`'s bindings is for.
-fn input_matches(entry: &Table, wanted: EnumValue, is_key: bool) -> mlua::Result<bool> {
+fn input_matches(entry: &Table, wanted: EnumValue, device: Option<EnumValue>) -> mlua::Result<bool> {
     let keys: Table = entry.get(2)?;
     for key in keys.sequence_values::<Value>() {
         let Value::UserData(ud) = key? else { continue };
         let Ok(item) = ud.borrow::<LuaEnumItem>().map(|i| i.0) else { continue };
-        // Binding the keyboard as a whole takes every key.
-        if item == wanted
-            || (is_key && item == EnumValue::UserInputType(playlibre_instance::UserInputType::Keyboard))
-        {
+        // Binding the keyboard or controller as a whole takes all of it.
+        if item == wanted || Some(item) == device {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn wanted_input(input: UserInput) -> (EnumValue, bool) {
+fn wanted_input(input: UserInput) -> (EnumValue, Option<EnumValue>) {
+    use playlibre_instance::UserInputType as T;
     match input {
-        UserInput::Key(k) | UserInput::Pad(k) => (EnumValue::KeyCode(k), true),
-        UserInput::MouseButton1 => {
-            (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton1), false)
-        }
-        UserInput::MouseButton2 => {
-            (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton2), false)
-        }
-        UserInput::MouseButton3 => {
-            (EnumValue::UserInputType(playlibre_instance::UserInputType::MouseButton3), false)
-        }
+        UserInput::Key(k) => (EnumValue::KeyCode(k), Some(EnumValue::UserInputType(T::Keyboard))),
+        UserInput::Pad(k) => (EnumValue::KeyCode(k), Some(EnumValue::UserInputType(T::Gamepad1))),
+        UserInput::MouseButton1 => (EnumValue::UserInputType(T::MouseButton1), None),
+        UserInput::MouseButton2 => (EnumValue::UserInputType(T::MouseButton2), None),
+        UserInput::MouseButton3 => (EnumValue::UserInputType(T::MouseButton3), None),
     }
 }
 
@@ -2126,8 +2120,8 @@ fn cancel_action(lua: &Lua, name: &str) -> mlua::Result<()> {
     let Value::Table(entry) = bound.get::<Value>(name)? else { return Ok(()) };
     let held: Vec<UserInput> = crate::bindings::host(lua).inputs_down.borrow().iter().copied().collect();
     for input in held {
-        let (wanted, is_key) = wanted_input(input);
-        if input_matches(&entry, wanted, is_key)? {
+        let (wanted, device) = wanted_input(input);
+        if input_matches(&entry, wanted, device)? {
             let object = lua.create_userdata(crate::services::InputObject(input, false))?;
             let args = MultiValue::from_iter([
                 Value::String(lua.create_string(name)?),
@@ -2146,27 +2140,34 @@ fn cancel_action(lua: &Lua, name: &str) -> mlua::Result<()> {
 /// and each handler sinks the input unless it returns
 /// `Enum.ContextActionResult.Pass`.
 pub(crate) fn action_input(lua: &Lua, input: UserInput, began: bool, object: &Value) -> mlua::Result<()> {
-    let (wanted, is_key) = wanted_input(input);
-    run_actions(lua, wanted, is_key, input_state(lua, began)?, object)
+    let (wanted, device) = wanted_input(input);
+    run_actions(lua, wanted, device, input_state(lua, began)?, object)
 }
 
 /// Runs the actions bound to the mouse moving or its wheel turning, with
 /// the state `Change`, as [`action_input`] does for presses.
 pub(crate) fn action_changed(
     lua: &Lua,
-    kind: playlibre_instance::UserInputType,
+    wanted: EnumValue,
+    device: Option<EnumValue>,
     object: &Value,
 ) -> mlua::Result<()> {
     let state = crate::bindings::enum_item(lua, EnumValue::UserInputState(UserInputState::Change))?;
-    run_actions(lua, EnumValue::UserInputType(kind), false, state, object)
+    run_actions(lua, wanted, device, state, object)
 }
 
-fn run_actions(lua: &Lua, wanted: EnumValue, is_key: bool, state: Value, object: &Value) -> mlua::Result<()> {
+fn run_actions(
+    lua: &Lua,
+    wanted: EnumValue,
+    device: Option<EnumValue>,
+    state: Value,
+    object: &Value,
+) -> mlua::Result<()> {
     let Value::Table(bound) = lua.named_registry_value::<Value>(ACTIONS_KEY)? else { return Ok(()) };
     let mut calls = Vec::new();
     for pair in bound.pairs::<String, Table>() {
         let (name, entry) = pair?;
-        if input_matches(&entry, wanted, is_key)? {
+        if input_matches(&entry, wanted, device)? {
             let priority = entry.get::<Option<f64>>(ACTION_PRIORITY)?.unwrap_or(ACTION_DEFAULT_PRIORITY);
             let order = entry.get::<Option<u64>>(ACTION_ORDER)?.unwrap_or(0);
             calls.push((priority, order, name, entry.get::<Function>(1)?));
