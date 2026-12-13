@@ -8,8 +8,8 @@
 //! `cargo test --release -p playlibre-engine --test render_cost -- --ignored --nocapture`
 //!
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
-//! fewer frames, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
-//! as a phone or tablet at level 5 does.
+//! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
+//! as a phone or tablet does (at level 5 unless `RC_LEVEL` says).
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -196,7 +196,11 @@ fn a_decorated_map_draws_cheaply() {
     .insert_non_send(EngineState::new(tree))
     // A fixed level, so slow frames here don't turn things off part way.
     .insert_resource(if std::env::var_os("RC_PHONE").is_some() {
-        playlibre_engine::view::GraphicsQuality::new(false, 5).phone()
+        playlibre_engine::view::GraphicsQuality::new(
+            false,
+            std::env::var("RC_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(5),
+        )
+        .phone()
     } else {
         playlibre_engine::view::GraphicsQuality::new(
             false,
@@ -271,7 +275,11 @@ fn aim_off_screen(
         *transform =
             Transform::from_xyz(-60.0, 40.0, -60.0).looking_at(Vec3::new(120.0, 0.0, 120.0), Vec3::Y);
         if !*done {
-            let image = images.add(Image::new_target_texture(480, 270, TextureFormat::Rgba8UnormSrgb, None));
+            let (w, h) = std::env::var("RC_SIZE")
+                .ok()
+                .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+                .unwrap_or((480, 270));
+            let image = images.add(Image::new_target_texture(w, h, TextureFormat::Rgba8UnormSrgb, None));
             commands.entity(entity).insert(RenderTarget::Image(image.clone().into()));
             commands.insert_resource(Target(image));
             *done = true;
