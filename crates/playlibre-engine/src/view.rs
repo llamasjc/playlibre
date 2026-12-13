@@ -970,7 +970,7 @@ pub struct RenderPlugin;
 
 impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_scene)
+        app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))

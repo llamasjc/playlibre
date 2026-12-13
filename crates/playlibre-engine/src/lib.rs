@@ -16,6 +16,7 @@ pub mod coedit;
 pub mod collision_shapes;
 pub mod devices;
 pub mod effects;
+mod etc;
 pub mod hinge;
 mod lane;
 pub mod mesh_files;

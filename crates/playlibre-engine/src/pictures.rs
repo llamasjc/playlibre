@@ -24,7 +24,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
@@ -604,11 +604,22 @@ pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
 /// makes them. `data` pictures (bumps, roughness: numbers, not colours)
 /// are averaged as they are, not as light, and aren't marked sRGB.
 pub fn view_from_pixels(
+    level: Vec<u8>,
+    width: u32,
+    height: u32,
+    sampler: ImageSampler,
+    data_picture: bool,
+) -> Option<Image> {
+    view_pixels(level, width, height, sampler, data_picture, PACK.load(Ordering::Relaxed))
+}
+
+fn view_pixels(
     mut level: Vec<u8>,
     mut width: u32,
     mut height: u32,
     sampler: ImageSampler,
     data_picture: bool,
+    pack: bool,
 ) -> Option<Image> {
     if level.len() != (width * height * 4) as usize || width == 0 || height == 0 {
         return None;
@@ -617,24 +628,75 @@ pub fn view_from_pixels(
     while width.max(height) > MAX_SIDE {
         (level, width, height) = shrink(&level, width, height);
     }
-    let mut data = level.clone();
-    let mut levels = 1;
-    let (mut w, mut h) = (width, height);
-    while w > 1 || h > 1 {
-        (level, w, h) = shrink(&level, w, h);
-        data.extend_from_slice(&level);
-        levels += 1;
+    let pack = pack && !data_picture && width >= 4 && height >= 4;
+    if pack && !(width.is_multiple_of(4) && height.is_multiple_of(4)) {
+        (level, width, height) = to_blocks(&level, width, height);
     }
+    let solid = level.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let mut data = Vec::new();
+    let mut levels = 0;
+    let (mut w, mut h) = (width, height);
+    loop {
+        if pack {
+            data.extend(crate::etc::encode(&level, w, h, !solid));
+        } else {
+            data.extend_from_slice(&level);
+        }
+        levels += 1;
+        if w == 1 && h == 1 {
+            break;
+        }
+        (level, w, h) = shrink(&level, w, h);
+    }
+    let format = match (pack, solid, data_picture) {
+        (true, true, _) => TextureFormat::Etc2Rgb8UnormSrgb,
+        (true, false, _) => TextureFormat::Etc2Rgba8UnormSrgb,
+        (false, _, true) => TextureFormat::Rgba8Unorm,
+        (false, _, false) => TextureFormat::Rgba8UnormSrgb,
+    };
     let mut image = Image::new_uninit(
         bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
-        if data_picture { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb },
+        format,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.mip_level_count = levels;
     image.data = Some(data);
     image.sampler = sampler;
     Some(image)
+}
+
+static PACK: AtomicBool = AtomicBool::new(false);
+
+pub fn use_gpu_formats(formats: CompressedImageFormats) {
+    let phone = cfg!(any(target_os = "android", target_os = "ios"));
+    PACK.store(phone && formats.contains(CompressedImageFormats::ETC2), Ordering::Relaxed);
+}
+
+pub fn note_gpu_formats(support: Option<bevy::prelude::Res<bevy::image::CompressedImageFormatSupport>>) {
+    use_gpu_formats(support.map_or(CompressedImageFormats::NONE, |s| s.0));
+}
+
+fn to_blocks(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (width / 4 * 4, height / 4 * 4);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let sy = ((y as f32 + 0.5) * height as f32 / h as f32 - 0.5).max(0.0);
+        let (y0, fy) = (sy as u32, sy.fract());
+        let y1 = (y0 + 1).min(height - 1);
+        for x in 0..w {
+            let sx = ((x as f32 + 0.5) * width as f32 / w as f32 - 0.5).max(0.0);
+            let (x0, fx) = (sx as u32, sx.fract());
+            let x1 = (x0 + 1).min(width - 1);
+            let at = |x: u32, y: u32, c: usize| f32::from(pixels[((y * width + x) * 4) as usize + c]);
+            for c in 0..4 {
+                let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * fx;
+                let bottom = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * fx;
+                out.push((top + (bottom - top) * fy).round() as u8);
+            }
+        }
+    }
+    (out, w, h)
 }
 
 /// Brightness of each sRGB byte as light (pictures are averaged as light,
@@ -750,6 +812,34 @@ mod tests {
         let last = &image.data.as_ref().unwrap()[total as usize - 4..];
         assert!(last[3] > 0 && last[3] < 255, "{last:?}");
         assert!(last[0] > last[2], "{last:?}");
+    }
+
+    #[test]
+    fn only_phones_pack_pictures() {
+        use_gpu_formats(CompressedImageFormats::NONE);
+        assert!(!PACK.load(Ordering::Relaxed));
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return;
+        }
+        use_gpu_formats(CompressedImageFormats::ETC2);
+        assert!(!PACK.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn packed_levels_are_whole_blocks() {
+        let pixels = vec![200u8; 162 * 252 * 4];
+        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, true).unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgba8UnormSrgb);
+        assert_eq!((image.width(), image.height()), (160, 252));
+        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+        let blocks: u32 =
+            (0..8).map(|l| (160u32 >> l).max(1).div_ceil(4) * (252u32 >> l).max(1).div_ceil(4)).sum();
+        assert_eq!(image.data.as_ref().map(Vec::len), Some(blocks as usize * 16));
+        let solid = [[90u8, 120, 30, 255]; 64].concat();
+        let image = view_pixels(solid.clone(), 8, 8, ImageSampler::linear(), false, true).unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgb8UnormSrgb);
+        let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, true).unwrap();
+        assert_eq!(bumps.texture_descriptor.format, TextureFormat::Rgba8Unorm);
     }
 
     #[test]
