@@ -35,6 +35,7 @@ rapier3d = { workspace = true, features = ["parallel"] }
 
 [dev-dependencies]
 texture2ddecoder = "0.1"
+binrw = "0.15"
 
 [lints]
 workspace = true

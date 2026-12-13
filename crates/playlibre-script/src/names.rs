@@ -124,6 +124,7 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
         // Groups that behave as models.
         "Actor" | "WorldModel" => (ClassKind::Model, None),
         "Hat" => (ClassKind::Accessory, None),
+        "Bone" => (ClassKind::Attachment, None),
         "BodyThrust" => (ClassKind::BodyForce, None),
         "UnreliableRemoteEvent" => (ClassKind::RemoteEvent, None),
         "IntConstrainedValue" => (ClassKind::IntValue, None),

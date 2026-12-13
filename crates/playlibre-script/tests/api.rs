@@ -2116,3 +2116,40 @@ fn billboards_report_their_size_on_screen() {
     rt.set_gui_rects(vec![(id, [100.0, 100.0, 48.0, 48.0])]);
     assert_eq!(printed(&rt), vec!["0 0", "drawn 48"]);
 }
+
+#[test]
+fn bones_chain_and_bend_with_their_transform() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local p = Instance.new("Part")
+        p.Name = "Tail"
+        p.Position = Vector3.new(5, 0, 0)
+        p.Parent = workspace
+        local a = Instance.new("Bone")
+        a.Name = "A"
+        a.Position = Vector3.new(0, 1, 0)
+        a.Parent = p
+        local b = Instance.new("Bone")
+        b.Position = Vector3.new(0, 1, 0)
+        b.Parent = a
+        print(a.ClassName, a:IsA("Attachment"), b.WorldPosition)
+        a.Transform = CFrame.Angles(0, 0, math.pi / 2)
+        local t = b.TransformedWorldCFrame.Position
+        print(math.round(t.X), math.round(t.Y), b.WorldPosition)
+        local w = Instance.new("WrapLayer")
+        w.Order = 2
+        w.Parent = p
+        print(w.ClassName, w.Order)
+    "#,
+    );
+    assert_eq!(printed(&rt), vec!["Bone true 5, 2, 0", "4 1 5, 2, 0", "WrapLayer 2"]);
+    let tree = rt.tree().borrow();
+    let tail = tree.find_first_child(tree.workspace(), "Tail").unwrap().unwrap();
+    let a = tree.find_first_child(tail, "A").unwrap().unwrap();
+    assert!(playlibre_instance::skin::is_bone(&tree, a));
+    let bent = playlibre_instance::skin::bone_transform(&tree, a);
+    assert!((bent.rot.to_orientation().z - 90.0).abs() < 0.01);
+    assert!(playlibre_instance::skin::layer_lift(&tree, tail).is_some());
+}

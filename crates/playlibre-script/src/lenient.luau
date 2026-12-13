@@ -2598,6 +2598,21 @@ do
 		end,
 	})
 	add(props, "JointInstance", { Active = true })
+
+	add(props, "Bone", { Transform = CFrame.new() })
+	add(setters, "Bone", {
+		Transform = function(self, v, s)
+			s.values.Transform = v
+			local p = v.Position
+			local rx, ry, rz = v:ToOrientation()
+			L.set_joint_transform(self, p.X, p.Y, p.Z, math.deg(rx), math.deg(ry), math.deg(rz))
+		end,
+	})
+	add(getters, "Bone", {
+		TransformedCFrame = function(self, s)
+			return self.CFrame * stored(s, "Transform", CFrame.new())
+		end,
+	})
 end
 
 -- Kept-for-scripts classes ---------------------------------------------------

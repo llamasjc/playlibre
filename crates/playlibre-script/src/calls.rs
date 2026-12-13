@@ -55,6 +55,21 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
         _ if callback_class(key) == Some(class) => {
             return Err(runtime_err(format!("{key} is a callback: it can be set but not read")));
         }
+        names::attachment::WORLD_POSITION | "WorldCFrame" | "WorldOrientation" | "TransformedWorldCFrame"
+            if class == ClassKind::Attachment
+                && playlibre_instance::skin::is_bone(&host(lua).tree.borrow(), id) =>
+        {
+            let world = {
+                let host = host(lua);
+                let tree = host.tree.borrow();
+                playlibre_instance::skin::bone_world(&tree, id, key == "TransformedWorldCFrame")
+            };
+            return Ok(Some(match key {
+                names::attachment::WORLD_POSITION => crate::bindings::vector_value(world.pos),
+                "WorldOrientation" => crate::bindings::vector_value(world.rot.to_orientation()),
+                _ => Value::UserData(lua.create_userdata(crate::types::LuaCFrame(world))?),
+            }));
+        }
         names::attachment::WORLD_POSITION if class == ClassKind::Attachment => {
             let part = host(lua).tree.borrow().parent(id).map_err(tree_err)?;
             let offset = host(lua).tree.borrow().get_vec3(id, Property::Position).unwrap_or_default();

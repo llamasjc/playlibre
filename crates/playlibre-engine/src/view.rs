@@ -378,7 +378,7 @@ impl PartSync {
 
 /// Each part's entity, and the revision of the part it last showed.
 #[derive(Resource, Default)]
-struct PartEntities(FastMap<InstanceId, Entity>, FastMap<InstanceId, u64>);
+pub(crate) struct PartEntities(pub(crate) FastMap<InstanceId, Entity>, pub(crate) FastMap<InstanceId, u64>);
 
 /// Hash maps with a fast hash, for ones looked up thousands of times a frame.
 type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
@@ -985,6 +985,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<SharedMaterials>()
             .init_resource::<crate::surfaces::SurfacePictures>()
             .init_resource::<crate::clusters::Clusters>()
+            .init_resource::<crate::skins::Skins>()
             .add_systems(
                 PostUpdate,
                 (
@@ -996,6 +997,7 @@ impl Plugin for RenderPlugin {
                     shape_detail,
                     crate::surfaces::use_surfaces,
                     use_mesh_textures,
+                    crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
                     forget_unused_materials,
                 )

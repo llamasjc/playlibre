@@ -350,3 +350,74 @@ fn a_hat_leaves_out_hidden_parts_keeps_see_through_ones_and_turns_away_model_fil
     let why = CustomHat::from_parts(&tree, accessory).unwrap_err();
     assert!(why.contains("Feather"), "{why}");
 }
+
+fn smooth_look() -> Look {
+    use playlibre_engine::character::{Body, Clothing};
+    let clothes = |name: &str, sleeves| {
+        Some(std::sync::Arc::new(Clothing {
+            name: name.into(),
+            color: playlibre_instance::Color3::from_rgb8(200, 40, 40),
+            sleeves,
+        }))
+    };
+    Look {
+        body: Body::Smooth,
+        shirt: clothes("Top", true),
+        pants: clothes("Jeans", false),
+        ..Look::for_player(0)
+    }
+}
+
+#[test]
+fn a_smooth_body_wears_its_clothes_as_layers_and_goes_back_to_bricks() {
+    use playlibre_instance::skin;
+    let mut session = start_on(floored(), true).unwrap();
+    session.set_local_look(smooth_look());
+    step(&mut session, 30);
+    {
+        let tree = session.runtime().tree().borrow();
+        let model = tree.find_first_child(tree.workspace(), "Player1").unwrap().unwrap();
+        let body = tree.find_first_child(model, "Body").unwrap().expect("a smooth body");
+        assert_eq!(tree.get_str(body, Property::MeshId), Some(playlibre_avatar::smooth::BODY));
+        assert_eq!(tree.get_bool(body, Property::CanCollide), Some(false));
+        let torso = tree.find_first_child(model, "Torso").unwrap().unwrap();
+        let names: Vec<String> = playlibre_avatar::smooth::BONES.iter().map(|n| n.to_string()).collect();
+        assert_eq!(skin::bind(&tree, body, &names)[0], skin::Follow::Part(torso));
+        let mut lifts: Vec<f32> =
+            tree.descendants(model).unwrap().into_iter().filter_map(|d| skin::layer_lift(&tree, d)).collect();
+        lifts.sort_by(f32::total_cmp);
+        assert_eq!(lifts.len(), 2, "trousers and a shirt");
+        assert!(lifts[0] < lifts[1]);
+        let at = tree.get_vec3(body, Property::Position).unwrap();
+        let torso_at = tree.get_vec3(torso, Property::Position).unwrap();
+        assert!((at - torso_at).length() < 1.0, "{at:?} {torso_at:?}");
+    }
+    session.set_local_look(Look::for_player(0));
+    step(&mut session, 5);
+    let tree = session.runtime().tree().borrow();
+    let model = tree.find_first_child(tree.workspace(), "Player1").unwrap().unwrap();
+    assert!(tree.find_first_child(model, "Body").unwrap().is_none());
+    assert!(tree.descendants(model).unwrap().into_iter().all(|d| skin::layer_lift(&tree, d).is_none()));
+}
+
+#[test]
+fn a_smooth_body_that_dies_leaves_its_limbs_to_fall() {
+    let mut session = start_on(floored(), true).unwrap();
+    session.set_local_look(smooth_look());
+    step(&mut session, 30);
+    session.runtime().run("kill", "workspace.Player1.Humanoid.Health = 0").unwrap();
+    step(&mut session, 60);
+    let tree = session.runtime().tree().borrow();
+    let model = tree.find_first_child(tree.workspace(), "Player1").unwrap().unwrap();
+    let body = tree.find_first_child(model, "Body").unwrap().unwrap();
+    assert_eq!(tree.get_number(body, Property::Transparency), Some(1.0));
+    let torso = tree.find_first_child(model, "Torso").unwrap().unwrap();
+    assert_eq!(tree.get_bool(torso, Property::Anchored), Some(false));
+    for accessory in tree.children(model).unwrap() {
+        if tree.class(*accessory) == Ok(ClassKind::Accessory) {
+            for part in tree.descendants_of_class(*accessory, ClassKind::Part) {
+                assert_eq!(tree.get_number(part, Property::Transparency), Some(1.0));
+            }
+        }
+    }
+}

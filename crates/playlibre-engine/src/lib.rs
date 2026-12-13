@@ -33,6 +33,7 @@ pub mod replay;
 mod rigid;
 pub mod seat;
 pub mod session;
+pub mod skins;
 mod smooth;
 pub mod sound_effects;
 pub mod sounds;

@@ -25,6 +25,7 @@ pub mod pathfind;
 pub mod physical;
 pub mod place;
 mod property;
+pub mod skin;
 pub mod solid;
 pub mod surface;
 mod tree;

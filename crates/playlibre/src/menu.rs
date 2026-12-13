@@ -835,6 +835,15 @@ impl Menu {
                     Part::Body => {
                         theme::label_caps(ui, t("Skin"));
                         swatches(ui, &mut look.colors.skin, "Skin");
+                        ui.add_space(8.0);
+                        theme::label_caps(ui, t("Shape"));
+                        ui.horizontal(|ui| {
+                            for body in playlibre_avatar::Body::ALL {
+                                if ui.selectable_label(look.body == body, t(body.name())).clicked() {
+                                    look.body = body;
+                                }
+                            }
+                        });
                     }
                     Part::Hats => {
                         ui.horizontal_wrapped(|ui| {

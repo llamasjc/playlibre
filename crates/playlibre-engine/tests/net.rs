@@ -303,6 +303,7 @@ fn everyone_sees_how_a_joined_player_chose_to_look() {
         item: None,
         shirt: None,
         pants: None,
+        body: Default::default(),
     };
     guest.set_local_look(look);
     let dressed = |session: &PlaySession| {
@@ -317,6 +318,28 @@ fn everyone_sees_how_a_joined_player_chose_to_look() {
                 .is_some_and(|c| (c.g - green.g).abs() < 0.01)
     };
     until(&mut host, &mut guest, CharacterInput::default(), |h, g| dressed(h) && dressed(g));
+}
+
+#[test]
+fn everyone_sees_a_joined_players_smooth_body() {
+    use playlibre_engine::character::{Body, Look};
+    let tree = Rc::new(RefCell::new(game()));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Dee")
+            .unwrap();
+    guest.set_local_look(Look { body: Body::Smooth, ..Look::for_player(0) });
+    let smooth = |session: &PlaySession| {
+        let tree = session.runtime().tree().borrow();
+        let Some(dee) = tree.find_first_child(tree.workspace(), "Dee").ok().flatten() else { return false };
+        tree.find_first_child(dee, "Body")
+            .ok()
+            .flatten()
+            .and_then(|b| tree.get_str(b, Property::MeshId).map(str::to_owned))
+            .is_some_and(|m| m == playlibre_avatar::smooth::BODY)
+    };
+    until(&mut host, &mut guest, CharacterInput::default(), |h, g| smooth(h) && smooth(g));
 }
 
 /// The account's look can arrive after the game has started (the app
