@@ -1346,6 +1346,49 @@ fn a_scaled_copy_of_the_character_keeps_its_eyes_and_hat_on() {
 }
 
 #[test]
+fn a_built_avatar_is_measured_with_its_hats_off_its_head() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Ship").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local Players = game:GetService("Players")
+        local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
+        local hum = character:WaitForChild("Humanoid")
+        local model = Players:CreateHumanoidModelFromDescription(hum:GetAppliedDescription(), hum.RigType)
+        for _, d in model:GetDescendants() do
+            if d:IsA("BasePart") then d.Anchored = true end
+        end
+        local _, size = model:GetBoundingBox()
+        model:ScaleTo(model:GetScale() * 10 / size.Y)
+        print(string.format("scale %.2f", model:GetScale()))
+        model.Parent = game:GetService("ReplicatedStorage")
+        local clone = model:Clone()
+        local root = clone:FindFirstChild("HumanoidRootPart")
+        for _, d in clone:GetDescendants() do
+            if d:IsA("BasePart") then d.Anchored = d == root end
+        end
+        clone.Parent = workspace
+        root.CFrame = CFrame.new(40, 30, 0)
+        task.wait(0.5)
+        local hat = clone:FindFirstChildOfClass("Accessory"):FindFirstChildWhichIsA("BasePart")
+        print(string.format("hat %.1f", (hat.Position - clone.Head.Position).Magnitude / clone:GetScale()))
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    session.set_local_look(playlibre_engine::character::Look {
+        hat: playlibre_engine::character::Hat::TallHat,
+        ..playlibre_engine::character::Look::for_player(0)
+    });
+    for _ in 0..90 {
+        session.step(DT, CharacterInput::default());
+    }
+    let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(log.iter().any(|l| l == "scale 0.66"), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("hat ") && l[4..].parse::<f32>().unwrap() < 3.0), "{log:?}");
+}
+
+#[test]
 fn a_scripts_joint_transform_shows_in_the_final_pose() {
     let mut tree = world();
     let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
