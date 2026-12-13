@@ -72,11 +72,12 @@ const PACKED_HEAD: usize = 5;
 const MAX_BACKLOG: usize = 64 * 1024 * 1024;
 const MAX_QUEUED: usize = 100_000;
 const SEND_AHEAD: usize = 2 * 1024 * 1024;
-/// A player's connection is behind when more than this much is unsent, or
-/// on the way and not yet taken in, past what it took in over the last
-/// [`RATE_TIME`]: its changes wait and go together once it catches up,
-/// instead of every step's piling up on the way.
+/// A player's connection is behind when more than [`BEHIND`] is unsent, or
+/// more than [`ON_WAY`] is on the way and not yet taken in, past what it
+/// took in over the last [`RATE_TIME`]: its changes wait and go together
+/// once it catches up, instead of every step's piling up on the way.
 const BEHIND: usize = 64 * 1024;
+const ON_WAY: usize = 16 * 1024;
 const RATE_TIME: Duration = Duration::from_secs(1);
 /// How many frames apart a joined computer says how far it has got.
 const GOT_EVERY: u64 = 3;
@@ -1277,7 +1278,7 @@ impl Peer {
     fn behind(&self) -> bool {
         let on_way: usize = self.unheard.iter().map(|(_, n)| n).sum();
         let rate: usize = self.heard.iter().map(|(_, n)| n).sum();
-        !self.queue.is_empty() || self.conn.unsent_len() > BEHIND || on_way > BEHIND.max(rate)
+        !self.queue.is_empty() || self.conn.unsent_len() > BEHIND || on_way > ON_WAY.max(rate)
     }
 
     fn sent_step(&mut self, step: u64, bytes: usize) {
