@@ -71,6 +71,7 @@ impl Socket {
                 if let Ok(buffer) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
                     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
                     state.borrow_mut().incoming.extend(bytes);
+                    crate::wake::nudge();
                 }
             })
         };

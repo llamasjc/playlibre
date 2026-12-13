@@ -18,6 +18,7 @@ mod assets;
 mod i18n;
 mod play;
 mod socket;
+mod wake;
 mod wasi;
 
 #[path = "../../playlibre/src/game_menu.rs"]
@@ -108,26 +109,28 @@ pub fn play(
             fit_canvas_to_parent: true,
             // Keys like Space and the arrows move the player, not the page.
             prevent_default_event_handling: true,
+            visible: false,
             ..default()
         }),
         ..default()
-    }))
-    .add_plugins(EguiPlugin::default())
-    .insert_resource(load_graphics())
-    .init_resource::<render_scale::RenderScale>()
-    .add_systems(
-        PostUpdate,
-        render_scale::apply
-            .before(bevy_egui::EguiPostUpdateSet::EndPass)
-            .before(bevy::camera::CameraUpdateSystems),
-    )
-    .insert_non_send(engine)
-    .insert_non_send(web)
-    .add_plugins((EnginePlugin, RenderPlugin))
-    .add_systems(Startup, setup_ui_camera)
-    .add_systems(EguiPrimaryContextPass, play::play_ui)
-    .add_systems(Last, forward_log)
-    .run();
+    }));
+    wake::setup(&mut app);
+    app.add_plugins(EguiPlugin::default())
+        .insert_resource(load_graphics())
+        .init_resource::<render_scale::RenderScale>()
+        .add_systems(
+            PostUpdate,
+            render_scale::apply
+                .before(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(bevy::camera::CameraUpdateSystems),
+        )
+        .insert_non_send(engine)
+        .insert_non_send(web)
+        .add_plugins((EnginePlugin, RenderPlugin))
+        .add_systems(Startup, setup_ui_camera)
+        .add_systems(EguiPrimaryContextPass, play::play_ui)
+        .add_systems(Last, forward_log)
+        .run();
     Ok(())
 }
 
