@@ -146,6 +146,19 @@ struct Entry {
 /// A terrain chunk's position, in chunks.
 type Chunk = (i32, i32, i32);
 
+#[cfg(not(target_arch = "wasm32"))]
+fn start_workers() {
+    use playlibre_script::cores;
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = rapier3d::rayon::ThreadPoolBuilder::new()
+            .num_threads(cores::fast_count())
+            .thread_name(|i| format!("physics-{i}"))
+            .start_handler(|_| cores::stay_fast())
+            .build_global();
+    });
+}
+
 /// The simulated world.
 #[derive(Default)]
 pub(crate) struct Rigid {
@@ -385,6 +398,8 @@ impl Rigid {
         // Fast things are caught by looking ahead along how they move
         // (soft CCD), not by stopping them dead where they would hit.
         p.max_ccd_substeps = 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        start_workers();
     }
 
     fn remove_entry(&mut self, id: InstanceId) {

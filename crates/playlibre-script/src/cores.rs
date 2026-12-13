@@ -15,7 +15,7 @@ fn cores() -> &'static Cores {
     })
 }
 
-pub(crate) fn fast_count() -> usize {
+pub fn fast_count() -> usize {
     cores().count
 }
 
@@ -81,7 +81,7 @@ fn find_fast() -> Vec<usize> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
-pub(crate) fn stay_fast() {
+pub fn stay_fast() {
     let fast = &cores().fast;
     if fast.is_empty() {
         return;
@@ -98,7 +98,7 @@ pub(crate) fn stay_fast() {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
-pub(crate) fn stay_fast() {
+pub fn stay_fast() {
     // SAFETY: only changes the calling thread's class.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
@@ -106,7 +106,7 @@ pub(crate) fn stay_fast() {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
-pub(crate) fn stay_fast() {}
+pub fn stay_fast() {}
 
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
