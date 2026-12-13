@@ -1,0 +1,93 @@
+name: Phones
+
+on:
+  workflow_dispatch:
+    inputs:
+      devices:
+        description: Test Lab devices
+        default: model=oriole,version=33
+
+concurrency:
+  group: phones
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  phones:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: dist-android-arm64-v8a
+          save-if: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.1.0"
+      - name: Build
+        shell: bash
+        run: |
+          ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$ndk/bin/aarch64-linux-android26-clang" \
+            CXX_aarch64_linux_android="$ndk/bin/aarch64-linux-android26-clang++" \
+            AR_aarch64_linux_android="$ndk/bin/llvm-ar" \
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/bin/aarch64-linux-android26-clang"
+          cargo rustc --locked --profile dist -p playlibre --lib --crate-type cdylib --target aarch64-linux-android \
+            -- -C link-arg=-Wl,-z,max-page-size=16384
+          libs=packaging/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$libs"
+          cp target/aarch64-linux-android/dist/libplaylibre.so "$libs/"
+          cp "$ndk/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$libs/"
+          ANDROID_ABIS=arm64-v8a gradle -p packaging/android --no-daemon assembleDebug
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_KEY }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Test
+        shell: bash
+        env:
+          BUCKET: ${{ vars.TEST_BUCKET }}
+          DEVICES: ${{ inputs.devices }}
+        run: |
+          files=/sdcard/Android/data/net.playlibre.app/files
+          dir=phones/${{ github.run_id }}
+          args=()
+          for d in $DEVICES; do args+=(--device "$d"); done
+          status=0
+          gcloud firebase test android run --type game-loop \
+            --app packaging/android/app/build/outputs/apk/debug/app-debug.apk \
+            "${args[@]}" \
+            --other-files "$files/test.rbxl=gs://$BUCKET/test.rbxl" \
+            --directories-to-pull "$files/logs" \
+            --results-bucket "$BUCKET" --results-dir "$dir" \
+            --timeout 8m || status=$?
+          mkdir -p results
+          gsutil -m cp -r "gs://$BUCKET/$dir" results/ || true
+          {
+            for f in $(find results -name speed.txt -o -name loading-speed.txt -o -name logcat); do
+              echo "### ${f#results/}"
+              echo '```'
+              case "$f" in
+                *logcat) grep -E "smoke:|panicked|FATAL" "$f" | tail -n 20 ;;
+                *) cat "$f" ;;
+              esac
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phones
+          path: results
+          if-no-files-found: ignore

@@ -131,6 +131,8 @@ mod templates;
 #[cfg(feature = "app")]
 mod terrain_tools;
 #[cfg(feature = "app")]
+mod test_loop;
+#[cfg(feature = "app")]
 mod text_chat;
 #[cfg(feature = "app")]
 mod theme;
@@ -574,7 +576,11 @@ pub fn run() {
     report::catch_panics();
     #[cfg(target_os = "ios")]
     use_documents();
-    let args: Vec<String> = if MOBILE { Vec::new() } else { std::env::args().skip(1).collect() };
+    #[cfg(feature = "app")]
+    let phone_args = test_loop::args;
+    #[cfg(not(feature = "app"))]
+    let phone_args = Vec::new;
+    let args: Vec<String> = if MOBILE { phone_args() } else { std::env::args().skip(1).collect() };
     if matches!(
         args.first().map(String::as_str),
         Some("server" | "shapes" | "test" | "help" | "--help" | "-h")
@@ -629,6 +635,8 @@ fn open(args: Vec<String>) {
         editor.use_prefs(prefs::read(&prefs::path()));
     }
     editor.touch.seen = MOBILE;
+    let test = MOBILE && !args.is_empty();
+    editor.resume_play = test;
     editor.players_shown = !MOBILE;
     if !smoke {
         stats::start(editor.crash.as_deref());
@@ -787,6 +795,9 @@ fn open(args: Vec<String>) {
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
+    if test {
+        test_loop::add(&mut app);
+    }
     report::run(&mut app);
 }
 

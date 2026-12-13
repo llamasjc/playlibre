@@ -1,6 +1,7 @@
 package net.playlibre.app;
 
 import android.content.Context;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
@@ -8,6 +9,8 @@ import android.os.Vibrator;
 import android.view.DisplayCutout;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+
+import java.io.File;
 
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -84,6 +87,15 @@ public class MainActivity extends GameActivity {
             }
         }
         return insets;
+    }
+
+    public String getTestPlace() {
+        Intent intent = getIntent();
+        if (intent == null || !"com.google.intent.action.TEST_LOOP".equals(intent.getAction())) {
+            return null;
+        }
+        File place = new File(getExternalFilesDir(null), "test.rbxl");
+        return place.isFile() ? place.getPath() : null;
     }
 
     private void hideSystemBars() {
