@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{
-    Change, DataEdit, DataQuery, DataView, GameInfo, MOST_PLAYERS, ManageGame, Version, creator_message,
-    data_edit_message, manage_message,
+    Change, Creator, DataEdit, DataQuery, DataView, GameInfo, MOST_PLAYERS, ManageGame, Version,
+    creator_message, data_edit_message, manage_message,
 };
 
 use crate::browse::Platform;
@@ -26,6 +26,7 @@ struct Edit {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
+    Numbers,
     Settings,
     Versions,
     Data,
@@ -61,6 +62,22 @@ pub struct MyGames {
     status: Option<Result<String, String>>,
     files: HashMap<String, PathBuf>,
     saved: Saved,
+    numbers: Numbers,
+}
+
+#[derive(Default)]
+struct Numbers {
+    days: i64,
+    stats: Option<Creator>,
+    slot: Slot<Creator>,
+    loading: bool,
+    asked: Option<std::time::Instant>,
+}
+
+impl Numbers {
+    fn days(&self) -> i64 {
+        if self.days == 0 { 7 } else { self.days }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -87,6 +104,13 @@ impl MyGames {
             self.saved.loading = false;
             match result {
                 Ok(view) => self.saved.view = Some(view),
+                Err(e) => self.status = Some(Err(e)),
+            }
+        }
+        if let Some(result) = self.numbers.slot.lock().unwrap().take() {
+            self.numbers.loading = false;
+            match result {
+                Ok(stats) => self.numbers.stats = Some(stats),
                 Err(e) => self.status = Some(Err(e)),
             }
         }
@@ -135,6 +159,25 @@ impl MyGames {
                 let id = me.player_id();
                 let time = now_ms();
                 client.versions(&game_id, &id, time, &me.sign(&creator_message(&id, time)))
+            });
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn load_numbers(&mut self, platform: &Platform) {
+        if self.numbers.loading {
+            return;
+        }
+        self.numbers.loading = true;
+        self.numbers.asked = Some(std::time::Instant::now());
+        let client = platform.client();
+        let out = self.numbers.slot.clone();
+        let days = self.numbers.days();
+        std::thread::spawn(move || {
+            let result = crate::identity().and_then(|me| {
+                let id = me.player_id();
+                let time = now_ms();
+                client.creator(&id, days, time, &me.sign(&creator_message(&id, time)))
             });
             *out.lock().unwrap() = Some(result);
         });
@@ -295,8 +338,12 @@ fn row(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameI
                         Some((game.game_id.clone(), Pane::Settings))
                     };
                 }
-                if theme::tool_button(ui, icon::CHART_LINE, t("Numbers"), false).clicked() {
-                    crate::report::open_url(&format!("https://playlibre.net/creator/{}", game.game_id));
+                if toggle(ui, icon::CHART_LINE, t("Numbers"), Pane::Numbers) {
+                    state.open = if open == Some(Pane::Numbers) {
+                        None
+                    } else {
+                        Some((game.game_id.clone(), Pane::Numbers))
+                    };
                 }
                 if let Some(number) = game.number.filter(|_| !game.private)
                     && theme::tool_button(ui, icon::GLOBE, t("Page"), false).clicked()
@@ -315,6 +362,7 @@ fn row(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameI
             });
         });
         match open {
+            Some(Pane::Numbers) => numbers(state, ui, platform, game),
             Some(Pane::Settings) => settings(state, ui, platform, game),
             Some(Pane::Versions) => versions(state, ui, platform, game),
             Some(Pane::Data) => saved_data(state, ui, platform, game),
@@ -586,4 +634,189 @@ fn size(n: i64) -> String {
     } else {
         format!("{:.1} MB", n as f64 / 1_048_576.0)
     }
+}
+
+fn numbers(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameInfo) {
+    ui.add_space(8.0);
+    if state.numbers.asked.is_none_or(|at| at.elapsed().as_secs() >= 60) {
+        state.load_numbers(platform);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    ui.horizontal(|ui| {
+        let days = state.numbers.days();
+        for (d, label) in [
+            (1, t("Today").to_owned()),
+            (7, tf("{n} days", &[("n", &7)])),
+            (30, tf("{n} days", &[("n", &30)])),
+            (90, tf("{n} days", &[("n", &90)])),
+        ] {
+            if ui.selectable_label(days == d, label).clicked() && days != d {
+                state.numbers.days = d;
+                state.numbers.stats = None;
+                state.numbers.asked = None;
+            }
+        }
+    });
+    let Some(stats) = &state.numbers.stats else {
+        ui.label(RichText::new(t("Loading…")).color(theme::MUTED));
+        return;
+    };
+    let Some(g) = stats.games.iter().find(|g| g.game_id == game.game_id) else {
+        ui.label(RichText::new(t("Loading…")).color(theme::MUTED));
+        return;
+    };
+    let tiles = [
+        (count(g.visits), t("Visits")),
+        (count(g.players), t("Players")),
+        (count(g.playing), t("Playing now")),
+        (count(g.peak), t("Most at once")),
+        (minutes(g.average_playtime_secs), t("Average playtime")),
+        (percent(g.day1_retention), t("Day 1 back")),
+        (percent(g.day7_retention), t("Day 7 back")),
+        (count(g.likes), t("Likes")),
+        (count(g.favorites), t("Favorites")),
+    ];
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (value, label) in tiles {
+            egui::Frame::new()
+                .fill(theme::CARD)
+                .stroke(egui::Stroke::new(1.0, theme::LINE))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(92.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(value).font(theme::display(20.0)).color(theme::HEADING));
+                        ui.label(RichText::new(label).small().color(theme::MUTED));
+                    });
+                });
+        }
+    });
+    let days = state.numbers.days();
+    let every = g.concurrent_every_secs.max(1);
+    let online: Vec<(f64, String)> = g
+        .concurrent
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v as f64, clock(stats.from + i as i64 * every, days == 1)))
+        .collect();
+    graph(ui, t("Players online"), &online, false, |v| count(v as u32));
+    if days > 1 {
+        let daily = |pick: &dyn Fn(&playlibre_hub::DayStats) -> f64| -> Vec<(f64, String)> {
+            g.days.iter().map(|d| (pick(d), clock(d.day * 86_400, false))).collect()
+        };
+        graph(ui, t("Visits"), &daily(&|d| d.visits as f64), true, |v| count(v as u32));
+        graph(ui, t("Players"), &daily(&|d| d.players as f64), true, |v| count(v as u32));
+        graph(ui, t("New players"), &daily(&|d| d.new_players as f64), true, |v| count(v as u32));
+        graph(ui, t("Average playtime"), &daily(&|d| d.playtime_secs as f64), true, |v| minutes(v as u64));
+        graph(ui, t("Likes"), &daily(&|d| d.likes as f64), true, |v| count(v as u32));
+        graph(ui, t("Favorites"), &daily(&|d| d.favorites as f64), true, |v| count(v as u32));
+    }
+}
+
+fn graph(ui: &mut egui::Ui, title: &str, points: &[(f64, String)], bars: bool, show: impl Fn(f64) -> String) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(title).strong().color(theme::HEADING));
+    let width = ui.available_width().clamp(200.0, 720.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 110.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::WELL);
+    if points.is_empty() {
+        return;
+    }
+    let most = points.iter().map(|p| p.0).fold(1.0, f64::max);
+    let plot = rect.shrink2(egui::vec2(6.0, 8.0));
+    let n = points.len();
+    let slot = plot.width() / n as f32;
+    let x = |i: usize| {
+        if bars || n == 1 {
+            plot.left() + slot * (i as f32 + 0.5)
+        } else {
+            plot.left() + plot.width() * i as f32 / (n - 1) as f32
+        }
+    };
+    let y = |v: f64| plot.bottom() - plot.height() * (v / most) as f32;
+    if bars {
+        let w = (slot - 2.0).clamp(1.0, 24.0);
+        for (i, (v, _)) in points.iter().enumerate() {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(x(i) - w / 2.0, y(*v)),
+                egui::pos2(x(i) + w / 2.0, plot.bottom()),
+            );
+            painter.rect_filled(bar, 2.0, theme::ACCENT);
+        }
+    } else {
+        let line: Vec<egui::Pos2> =
+            points.iter().enumerate().map(|(i, (v, _))| egui::pos2(x(i), y(*v))).collect();
+        painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, theme::ACCENT)));
+    }
+    painter.text(
+        plot.left_top(),
+        egui::Align2::LEFT_TOP,
+        show(most),
+        egui::FontId::proportional(11.0),
+        theme::MUTED,
+    );
+    if let Some(at) = response.hover_pos() {
+        let i = if bars || n == 1 {
+            ((at.x - plot.left()) / slot).floor()
+        } else {
+            ((at.x - plot.left()) / plot.width() * (n - 1) as f32).round()
+        }
+        .clamp(0.0, (n - 1) as f32) as usize;
+        painter.line_segment(
+            [egui::pos2(x(i), plot.top()), egui::pos2(x(i), plot.bottom())],
+            egui::Stroke::new(1.0, theme::LINE),
+        );
+        let (v, when) = &points[i];
+        response.on_hover_text_at_pointer(format!("{} · {when}", show(*v)));
+    }
+}
+
+fn clock(secs: i64, hours: bool) -> String {
+    let day = secs.div_euclid(86_400);
+    let (_, m, d) = civil(day);
+    if hours {
+        let h = secs.rem_euclid(86_400) / 3600;
+        let min = secs.rem_euclid(3600) / 60;
+        format!("{h:02}:{min:02} UTC")
+    } else {
+        format!("{d} {}", MONTHS[(m - 1) as usize])
+    }
+}
+
+const MONTHS: [&str; 12] =
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn civil(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn count(n: u32) -> String {
+    match n {
+        ..1000 => n.to_string(),
+        1000..10_000 => format!("{:.1}K", n as f32 / 1000.0),
+        _ => format!("{}K", n / 1000),
+    }
+}
+
+fn minutes(secs: u64) -> String {
+    match secs {
+        ..60 => format!("{secs}s"),
+        60..3600 => format!("{} min", (secs + 30) / 60),
+        _ => format!("{:.1} h", secs as f64 / 3600.0),
+    }
+}
+
+fn percent(v: Option<f64>) -> String {
+    v.map_or_else(|| "–".to_owned(), |v| format!("{:.0}%", v * 100.0))
 }

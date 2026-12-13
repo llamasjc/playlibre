@@ -4085,6 +4085,20 @@ impl HubClient {
         self.answer(request)
     }
 
+    pub fn creator(&self, player_id: &str, days: i64, time: i64, signature: &str) -> Result<Creator, String> {
+        let request = self
+            .agent
+            .get(format!("{}/creator/{}", self.base, assets::encode(player_id)))
+            .query("time", time.to_string())
+            .query("signature", signature)
+            .query("days", days.to_string())
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        self.answer(request)
+    }
+
     pub fn versions(
         &self,
         game_id: &str,

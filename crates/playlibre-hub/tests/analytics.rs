@@ -92,4 +92,10 @@ fn only_the_author_sees_the_numbers() {
     assert_eq!(mine["games"][0]["game_id"], game);
     assert_eq!(mine["games"][0]["days"].as_array().unwrap().len(), 7);
     assert!(get(&[8; 32]).is_err());
+
+    let client = playlibre_hub::HubClient::new(&hub.url());
+    let stats = client.creator(&id, 30, time, &sign(&key, &creator_message(&id, time))).unwrap();
+    assert_eq!(stats.games[0].game_id, game);
+    assert_eq!(stats.games[0].days.len(), 30);
+    assert!(client.creator(&id, 30, time, &sign(&[8; 32], &creator_message(&id, time))).is_err());
 }

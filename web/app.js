@@ -4134,7 +4134,9 @@ function creatorPage() {
       out.push(el('h2', { class: 'section' }, 'Visits'), daily('visits', 'Visits each day'));
       out.push(el('h2', { class: 'section' }, 'Players'), daily('players', 'Players each day'));
       out.push(el('h2', { class: 'section' }, 'New players'), daily('new_players', 'New players each day'));
+      out.push(el('h2', { class: 'section' }, 'Playtime'), chart(g.days.map((d) => ({ v: Math.round(d.playtime_secs / 60), short: dayName(d.day), long: `min · ${dayName(d.day)}` })), { bars: true, label: 'Average playtime each day in minutes' }));
       out.push(el('h2', { class: 'section' }, 'Likes'), daily('likes', 'Likes each day'));
+      out.push(el('h2', { class: 'section' }, 'Favorites'), daily('favorites', 'Favorites each day'));
     }
     return out;
   }
