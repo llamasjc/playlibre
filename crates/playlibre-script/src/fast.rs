@@ -79,11 +79,11 @@ const METHODS: c_int = ffi::lua_upvalueindex(6);
 const TYPES: c_int = ffi::lua_upvalueindex(7);
 const W_TYPES: c_int = ffi::lua_upvalueindex(6);
 
-const CFRAME: i64 = 1;
-const COLOR3: i64 = 2;
-const VECTOR2: i64 = 3;
-const UDIM2: i64 = 4;
-const UDIM: i64 = 5;
+const CFRAME: ffi::lua_Integer = 1;
+const COLOR3: ffi::lua_Integer = 2;
+const VECTOR2: ffi::lua_Integer = 3;
+const UDIM2: ffi::lua_Integer = 4;
+const UDIM: ffi::lua_Integer = 5;
 
 type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
 
@@ -253,7 +253,12 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
 
 #[cold]
 #[inline(never)]
-unsafe fn push_typed<T: 'static>(state: *mut ffi::lua_State, types: c_int, which: i64, value: T) {
+unsafe fn push_typed<T: 'static>(
+    state: *mut ffi::lua_State,
+    types: c_int,
+    which: ffi::lua_Integer,
+    value: T,
+) {
     unsafe {
         ffi::lua_rawgeti(state, types, which);
         let meta = ffi::lua_gettop(state);
