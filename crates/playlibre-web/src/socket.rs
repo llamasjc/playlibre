@@ -10,6 +10,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
+const MOST_BUFFERED: u32 = 16 * 1024;
+
 #[derive(Default)]
 struct State {
     open: bool,
@@ -36,7 +38,8 @@ impl Watch {
 
 /// A WebSocket as a byte stream that never blocks, for
 /// `PlaySession::join_over`: reads give what has arrived so far or
-/// `WouldBlock`, and writes go straight out (the browser queues them).
+/// `WouldBlock`, and writes go out unless the browser holds more than
+/// [`MOST_BUFFERED`] not yet sent.
 pub struct Socket {
     socket: WebSocket,
     state: Rc<RefCell<State>>,
@@ -116,6 +119,9 @@ impl Write for Socket {
         if !state.open {
             state.waiting.extend_from_slice(buf);
             return Ok(buf.len());
+        }
+        if self.socket.buffered_amount() > MOST_BUFFERED {
+            return Err(ErrorKind::WouldBlock.into());
         }
         self.socket.send_with_u8_array(buf).map_err(|_| std::io::Error::from(ErrorKind::BrokenPipe))?;
         Ok(buf.len())

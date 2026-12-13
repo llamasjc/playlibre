@@ -80,6 +80,10 @@ const BEHIND: usize = 64 * 1024;
 const RATE_TIME: Duration = Duration::from_secs(1);
 /// How many frames apart a joined computer says how far it has got.
 const GOT_EVERY: u64 = 3;
+/// Moves that go over the connection: at most one this often, and no more
+/// than this many the host hasn't said it took in.
+const MOVES_EVERY: Duration = Duration::from_millis(50);
+const MOVES_ON_WAY: usize = 6;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
 const APPLY_BUDGET: Duration = Duration::from_millis(8);
@@ -1383,6 +1387,11 @@ pub(crate) struct Joined {
     moves: u64,
     warps: u64,
     pub(crate) watching: bool,
+    /// Moves sent over the connection and not yet taken in by the host
+    /// (once it has said it takes them), and when the last one went.
+    moves_on_way: VecDeque<u64>,
+    moves_heard: bool,
+    move_sent: Option<Instant>,
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -3032,6 +3041,18 @@ impl Joined {
 
     /// Sends `message` on the datagram lane; `false` when it has to go
     /// over the connection instead.
+    fn fast_up(&self, now: Instant) -> bool {
+        self.udp.is_some() && self.conn.lane.as_ref().is_some_and(|l| l.up(now))
+    }
+
+    /// Whether a move may go over the connection now: a slow upload
+    /// otherwise piles moves up ahead of everything else sent.
+    fn move_due(&self, now: Instant) -> bool {
+        self.move_sent.is_none_or(|at| now.saturating_duration_since(at) >= MOVES_EVERY)
+            && (!self.moves_heard || self.moves_on_way.len() < MOVES_ON_WAY)
+            && self.conn.unsent_len() < 2048
+    }
+
     fn send_fast(&mut self, message: &Json, now: Instant) -> bool {
         let (Some(udp), Some(lane)) = (&self.udp, self.conn.lane.as_mut()) else { return false };
         if !lane.up(now) {
@@ -3511,6 +3532,9 @@ impl PlaySession {
             moves: 0,
             warps: 0,
             watching,
+            moves_on_way: VecDeque::new(),
+            moves_heard: false,
+            move_sent: None,
         }));
         if watching {
             return Ok(session);
@@ -3948,6 +3972,7 @@ impl PlaySession {
             let mut arrived: Vec<(Json, bool)> =
                 peer.conn.receive().into_iter().map(|m| (m, false)).collect();
             arrived.extend(std::mem::take(&mut peer.fast_in).into_iter().map(|m| (m, true)));
+            let mut moved = false;
             for (message, by_datagram) in arrived {
                 let kind = message.get("t").and_then(Json::as_str).unwrap_or("");
                 // Only moves and unreliable events come by datagram (and
@@ -4077,6 +4102,7 @@ impl PlaySession {
                         self.set_look(player, look);
                     }
                     "move" => {
+                        moved |= !by_datagram;
                         // Moves are numbered; one older than a move already
                         // taken (a datagram that came late) is out of date.
                         let warp = message.get("warp").and_then(Json::as_bool) == Some(true);
@@ -4218,6 +4244,9 @@ impl PlaySession {
                     }
                     _ => {}
                 }
+            }
+            if moved {
+                peer.send(json!({ "t": "mv", "n": peer.last_move }));
             }
         }
         for player in too_much {
@@ -4637,6 +4666,14 @@ impl PlaySession {
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
                         self.runtime.hear_server_clock(s);
                     }
+                }
+                "mv" => {
+                    let n = message.get("n").and_then(Json::as_u64).unwrap_or(0);
+                    joined.moves_heard = true;
+                    while joined.moves_on_way.front().is_some_and(|m| *m <= n) {
+                        joined.moves_on_way.pop_front();
+                    }
+                    continue;
                 }
                 // The host's step the next `rep` line was written at.
                 "at" => {
@@ -5444,6 +5481,11 @@ impl PlaySession {
         else {
             return;
         };
+        let now = Instant::now();
+        let fast = joined.fast_up(now);
+        if !warped && !fast && !joined.move_due(now) {
+            return;
+        }
         let yaw = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
         let v = self.physics.velocity(c.root);
         joined.moves += 1;
@@ -5462,8 +5504,13 @@ impl PlaySession {
         // Each move is out of date by the next frame, so it goes as a
         // datagram: a lost one isn't sent again, and holds nothing up. A
         // warp (a script moving us) has to arrive, so it goes the sure way.
-        if warped || !joined.send_fast(&message, Instant::now()) {
+        if warped || !joined.send_fast(&message, now) {
             joined.conn.send(&message);
+            joined.move_sent = Some(now);
+            if joined.moves_on_way.len() >= MOVES_ON_WAY * 4 {
+                joined.moves_on_way.pop_front();
+            }
+            joined.moves_on_way.push_back(joined.moves);
         }
     }
 
