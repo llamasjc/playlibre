@@ -662,6 +662,25 @@ pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     view_from_pixels(image.data?, width, height, sampler, false)
 }
 
+#[cfg(feature = "view")]
+pub fn full_side(width: u32, height: u32) -> u32 {
+    let mut side = width.max(height);
+    while side > MAX_SIDE {
+        side /= 2;
+    }
+    side
+}
+
+#[cfg(feature = "view")]
+pub fn decode_for_view_at(bytes: &[u8], sampler: ImageSampler, side: u32) -> Option<(Image, u32)> {
+    let image = decode(bytes, ImageSampler::Default)?;
+    let (width, height) = (image.width(), image.height());
+    let full = full_side(width, height);
+    let image =
+        view_pixels(image.data?, width, height, sampler, false, PACK.load(Ordering::Relaxed), side.max(1))?;
+    Some((image, full))
+}
+
 /// RGBA pixels as a picture for the 3D view, as [`decode_for_view`]
 /// makes them. `data` pictures (bumps, roughness: numbers, not colours)
 /// are averaged as they are, not as light, and aren't marked sRGB.
@@ -673,7 +692,7 @@ pub fn view_from_pixels(
     sampler: ImageSampler,
     data_picture: bool,
 ) -> Option<Image> {
-    view_pixels(level, width, height, sampler, data_picture, PACK.load(Ordering::Relaxed))
+    view_pixels(level, width, height, sampler, data_picture, PACK.load(Ordering::Relaxed), MAX_SIDE)
 }
 
 #[cfg(feature = "view")]
@@ -684,12 +703,13 @@ fn view_pixels(
     sampler: ImageSampler,
     data_picture: bool,
     pack: bool,
+    max: u32,
 ) -> Option<Image> {
     if level.len() != (width * height * 4) as usize || width == 0 || height == 0 {
         return None;
     }
     let shrink = if data_picture { halve_plain } else { halve };
-    while width.max(height) > MAX_SIDE {
+    while width.max(height) > max.min(MAX_SIDE) {
         (level, width, height) = shrink(&level, width, height);
     }
     let pack = pack && !data_picture && width >= 4 && height >= 4;
@@ -888,6 +908,16 @@ mod tests {
     }
 
     #[test]
+    fn pictures_can_start_small() {
+        let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
+        let (image, full) = decode_for_view_at(&bytes, ImageSampler::linear(), 128).unwrap();
+        assert_eq!((image.width(), image.height(), full), (128, 128, 512));
+        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+        let (image, _) = decode_for_view_at(&bytes, ImageSampler::linear(), 4096).unwrap();
+        assert_eq!(image.width(), 512);
+    }
+
+    #[test]
     fn only_phones_pack_pictures() {
         use_gpu_formats(CompressedImageFormats::NONE);
         assert!(!PACK.load(Ordering::Relaxed));
@@ -901,7 +931,7 @@ mod tests {
     #[test]
     fn packed_levels_are_whole_blocks() {
         let pixels = vec![200u8; 162 * 252 * 4];
-        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, true).unwrap();
+        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, true, MAX_SIDE).unwrap();
         assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgba8UnormSrgb);
         assert_eq!((image.width(), image.height()), (160, 252));
         assert_eq!(image.texture_descriptor.mip_level_count, 8);
@@ -909,9 +939,9 @@ mod tests {
             (0..8).map(|l| (160u32 >> l).max(1).div_ceil(4) * (252u32 >> l).max(1).div_ceil(4)).sum();
         assert_eq!(image.data.as_ref().map(Vec::len), Some(blocks as usize * 16));
         let solid = [[90u8, 120, 30, 255]; 64].concat();
-        let image = view_pixels(solid.clone(), 8, 8, ImageSampler::linear(), false, true).unwrap();
+        let image = view_pixels(solid.clone(), 8, 8, ImageSampler::linear(), false, true, MAX_SIDE).unwrap();
         assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgb8UnormSrgb);
-        let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, true).unwrap();
+        let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, true, MAX_SIDE).unwrap();
         assert_eq!(bumps.texture_descriptor.format, TextureFormat::Rgba8Unorm);
     }
 

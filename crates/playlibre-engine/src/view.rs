@@ -1020,6 +1020,7 @@ impl Plugin for RenderPlugin {
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
+            .init_resource::<crate::picture_stream::PictureStream>()
             .init_resource::<DrawnImages>()
             .init_resource::<SharedMaterials>()
             .init_resource::<crate::surfaces::SurfacePictures>()
@@ -1037,6 +1038,7 @@ impl Plugin for RenderPlugin {
                     crate::surfaces::use_surfaces,
                     refresh_drawn_images,
                     use_mesh_textures,
+                    crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
                     forget_unused_materials,
@@ -2822,7 +2824,7 @@ struct MeshTextures {
     loaded: std::collections::HashMap<String, Option<Handle<Image>>>,
     /// Pictures being read and unpacked away from the frame, so a map full
     /// of them doesn't stall while they come in.
-    loading: std::collections::HashMap<String, bevy::tasks::Task<Option<Image>>>,
+    loading: std::collections::HashMap<String, bevy::tasks::Task<Option<(Image, u32)>>>,
     /// One material for each look and picture, shared by every part with
     /// both, so they draw together.
     materials: std::collections::HashMap<(LookKey, String), Handle<StandardMaterial>>,
@@ -2877,9 +2879,11 @@ type TexturedPart = (
 );
 
 /// Wraps a part's picture over its model, in place of its colour.
+#[allow(clippy::too_many_arguments)]
 fn use_mesh_textures(
     textures: Res<MaterialTextures>,
     mut cache: ResMut<MeshTextures>,
+    mut stream: ResMut<crate::picture_stream::PictureStream>,
     mut drawn: ResMut<DrawnImages>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -2907,7 +2911,15 @@ fn use_mesh_textures(
             return true;
         }
         let image = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten();
-        cache.loaded.insert(name.clone(), image.map(|i| images.add(i)));
+        let handle = image.map(|(image, full)| {
+            let sampler = image.sampler.clone();
+            let handle = images.add(image);
+            if let Some(image) = images.get(&handle) {
+                stream.add(handle.id(), name, sampler, image, full);
+            }
+            handle
+        });
+        cache.loaded.insert(name.clone(), handle);
         arrived = true;
         false
     });
@@ -2950,8 +2962,7 @@ fn use_mesh_textures(
                         let pool =
                             bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
                         let task = pool.spawn(async move {
-                            let bytes = crate::pictures::bytes_for(&name)?;
-                            crate::pictures::decode_for_view(&bytes, bevy::image::ImageSampler::linear())
+                            crate::picture_stream::load_start(&name, bevy::image::ImageSampler::linear())
                         });
                         cache.loading.insert(texture.0.clone(), task);
                     }
@@ -4117,6 +4128,7 @@ fn sync_decals(
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<DecalPictures>,
     mut editable: ResMut<DrawnImages>,
+    mut stream: ResMut<crate::picture_stream::PictureStream>,
     mut sync: Local<DecalSync>,
     mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
     own: Res<SelfFade>,
@@ -4239,9 +4251,10 @@ fn sync_decals(
                     } else {
                         ImageSampler::linear()
                     };
-                    let bytes = crate::pictures::bytes_for(&look.picture)?;
-                    let image = crate::pictures::decode_for_view(&bytes, sampler)?;
-                    Some(images.add(image))
+                    let (image, full) = crate::picture_stream::load_start(&look.picture, sampler.clone())?;
+                    let handle = images.add(image);
+                    stream.add(handle.id(), &look.picture, sampler, images.get(&handle)?, full);
+                    Some(handle)
                 })
                 .clone()?
         };

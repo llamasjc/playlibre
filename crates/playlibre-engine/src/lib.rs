@@ -36,6 +36,8 @@ pub mod npc;
 pub mod occlusion;
 mod own;
 pub mod physics;
+#[cfg(feature = "view")]
+pub mod picture_stream;
 pub mod pictures;
 #[cfg(feature = "view")]
 mod ready;

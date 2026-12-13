@@ -12,6 +12,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   by the game's own server, and only those codes start a server.
 - **Regions:** the Hub runs game servers on computers in other regions,
   and Play picks the closest one by ping.
+- **Texture streaming:** pictures on parts load small first, sharpen as
+  you get closer and shrink again far away, within a memory budget.
 
 ## 0.1.39 (2026-12-06)
 
