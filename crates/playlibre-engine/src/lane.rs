@@ -120,6 +120,7 @@ impl Lane {
         let tag = self.seal.encrypt_in_place_detached(&nonce(number), header, body).ok()?;
         out.extend_from_slice(&tag);
         self.said = Some(now);
+        crate::net::count_out(out.len());
         Some(out)
     }
 
@@ -151,6 +152,7 @@ impl Lane {
             self.seen |= 1 << (self.top - number);
         }
         self.heard = Some(now);
+        crate::net::count_in(datagram.len());
         Some((body, newest))
     }
 

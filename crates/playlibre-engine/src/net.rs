@@ -309,6 +309,22 @@ pub(crate) struct Conn {
     pub(crate) lane: Option<Lane>,
 }
 
+static NET_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NET_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn count_in(n: usize) {
+    NET_IN.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn count_out(n: usize) {
+    NET_OUT.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_net_bytes() -> (u64, u64) {
+    let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (take(&NET_IN), take(&NET_OUT))
+}
+
 /// A message that has arrived.
 pub(crate) enum Incoming {
     Message(Json),
@@ -591,6 +607,7 @@ impl Conn {
             match self.stream.write(&self.unsent) {
                 Ok(0) => self.closed = true,
                 Ok(n) => {
+                    count_out(n);
                     self.unsent.drain(..n);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -722,6 +739,7 @@ impl Conn {
                 Ok(n) => {
                     taken += n;
                     self.bytes_read += n as u64;
+                    count_in(n);
                     self.heard = Instant::now();
                     self.wire_in.extend_from_slice(&buf[..n]);
                 }

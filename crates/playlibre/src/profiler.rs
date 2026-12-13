@@ -13,6 +13,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 static RENDER_NANOS: AtomicU64 = AtomicU64::new(0);
 static RENDER_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PASSES: Mutex<Vec<Pass>> = Mutex::new(Vec::new());
+static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pass {
@@ -25,7 +26,7 @@ pub struct Pass {
 struct Began(Option<Instant>);
 
 pub fn add(app: &mut App) {
-    app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, read_passes);
+    app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (read_passes, count_drawn));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.init_resource::<Began>().add_systems(
             Render,
@@ -95,4 +96,17 @@ fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
     if let Ok(mut p) = PASSES.lock() {
         *p = passes;
     }
+}
+
+pub fn drawn() -> u64 {
+    DRAWN.load(Ordering::Relaxed)
+}
+
+fn count_drawn(meshes: Query<&ViewVisibility, With<Mesh3d>>, mut frames: Local<u32>) {
+    *frames += 1;
+    if !(*frames).is_multiple_of(30) {
+        return;
+    }
+    let n = meshes.iter().filter(|v| v.get()).count();
+    DRAWN.store(n as u64, Ordering::Relaxed);
 }

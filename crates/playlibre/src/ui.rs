@@ -2000,7 +2000,10 @@ fn pause_settings(
             ui.add_space(10.0);
         }
         crate::voice::toggle(ui);
-        if editor.platform.is_admin() {
+        if editor.platform.is_admin()
+            || (!editor.player_mode && !editor.joined_from_editor)
+            || editor.platform.playing_mine
+        {
             ui.add_space(8.0);
             ui.checkbox(&mut editor.stats.shown, t("Frame stats"));
         }
@@ -5860,6 +5863,7 @@ impl Stats {
                 let _ = session.physics_mut().take_timing();
                 let _ = playlibre_engine::view::take_sync_seconds();
                 let _ = crate::profiler::take_render_ms();
+                let _ = playlibre_engine::net::take_net_bytes();
                 self.frames = 0;
                 self.seconds = 0.0;
             } else {
@@ -5910,6 +5914,17 @@ impl Stats {
             "\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms, render thread {render:.1} ms",
             sync * 1000.0 / frames
         ));
+        let (shown, _, clusters) = playlibre_engine::view::cluster_counts();
+        self.text.push_str(&format!(
+            "\n{} instances, {shown} parts shown, {clusters} clusters, {} draws",
+            session.runtime().tree().borrow().len(),
+            crate::profiler::drawn(),
+        ));
+        let (net_in, net_out) = playlibre_engine::net::take_net_bytes();
+        if net_in + net_out > 0 {
+            let kb = |b: u64| b as f64 / 1024.0 / f64::from(self.seconds);
+            self.text.push_str(&format!("\nnetwork in {:.1} KB/s, out {:.1} KB/s", kb(net_in), kb(net_out)));
+        }
         let passes = crate::profiler::passes();
         let gpu: f64 = passes.iter().filter_map(|p| p.gpu).sum();
         let top: Vec<String> = passes

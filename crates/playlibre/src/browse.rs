@@ -75,6 +75,10 @@ pub struct Downloaded {
     pub host: bool,
 }
 
+fn is_me(player_id: Option<&str>) -> bool {
+    player_id.is_some_and(|id| crate::identity().is_ok_and(|me| me.player_id() == id))
+}
+
 /// Everything about the Hub the editor keeps between frames.
 pub struct Platform {
     pub badges: crate::groups::Badges,
@@ -111,6 +115,7 @@ pub struct Platform {
     downloading: Option<String>,
     downloaded: Slot<Downloaded>,
     download_error: Option<String>,
+    pub playing_mine: bool,
     /// Play, asking the Hub for one of its own servers: the game's title,
     /// and the join code once there is one (`None`: the Hub runs none).
     finding: Option<String>,
@@ -252,6 +257,7 @@ impl Default for Platform {
             downloading: None,
             downloaded: Arc::default(),
             download_error: None,
+            playing_mine: false,
             finding: None,
             found: Arc::default(),
             stop_finding: Arc::default(),
@@ -889,6 +895,10 @@ impl Platform {
         self.keep_wallet_fresh();
         self.account.as_ref()?;
         self.wallet.as_ref().map(|w| (w.balance, w.currency.clone()))
+    }
+
+    fn is_mine(&self, game_id: &str) -> bool {
+        self.games.iter().any(|g| g.game_id == game_id && is_me(g.author_id.as_deref()))
     }
 
     pub fn is_admin(&self) -> bool {
@@ -2268,6 +2278,7 @@ impl Platform {
             return;
         }
         self.finding = Some(title.to_owned());
+        self.playing_mine = self.is_mine(game_id);
         self.find_error = None;
         *self.found.lock().unwrap() = None;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2342,6 +2353,7 @@ impl Platform {
             return;
         }
         self.downloading = Some(game.name.clone());
+        self.playing_mine = false;
         self.download_error = None;
         let client = self.client();
         let game = game.clone();
@@ -2363,6 +2375,7 @@ impl Platform {
             return;
         }
         self.downloading = Some(game.title.clone());
+        self.playing_mine = is_me(game.author_id.as_deref());
         self.download_error = None;
         let client = self.client();
         let (id, title, version, offline) =
