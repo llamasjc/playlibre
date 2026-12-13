@@ -31,6 +31,7 @@ fn account(hub: &HubClient, outbox: &Outbox, key: &[u8; 32], name: &str, passwor
     hub.update_account(&AccountUpdate {
         work: Some(playlibre_hub::account_work(&id, name)),
         email: Some(format!("{name}@example.com")),
+        under_13: false,
         player_id: id.clone(),
         name: name.into(),
         about: String::new(),

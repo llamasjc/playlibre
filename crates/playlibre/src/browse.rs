@@ -1219,6 +1219,7 @@ impl Platform {
                 client.update_account(&AccountUpdate {
                     work: None,
                     email: None,
+                    under_13: false,
                     signature: me.sign(&message),
                     player_id,
                     name,
@@ -1265,7 +1266,8 @@ impl Platform {
         let client = self.client();
         let (name, about) = (self.account_name.trim().to_owned(), self.account_about.trim().to_owned());
         let new = self.account.is_none();
-        let email = Some(self.account_email.trim().to_owned()).filter(|e| new && !e.is_empty());
+        let under_13 = new && self.family.under_13();
+        let email = Some(self.account_email.trim().to_owned()).filter(|e| new && !under_13 && !e.is_empty());
         let birthday = self.family.ready().filter(|_| new);
         let out = self.account_saved.clone();
         let time = self.signed_time();
@@ -1279,6 +1281,7 @@ impl Platform {
                     // Only a new account needs the bot check worked out.
                     work: new.then(|| playlibre_hub::account_work(&player_id, &name)),
                     email: email.clone(),
+                    under_13,
                     signature: me.sign(&message),
                     player_id,
                     name: name.clone(),
@@ -2148,14 +2151,16 @@ impl Platform {
                 ui.label("Password again");
                 password_box(ui, &mut self.password_again, None);
                 ui.end_row();
-                ui.label("Email");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.account_email)
-                        .char_limit(254)
-                        .hint_text("you@example.com, kept private"),
-                );
-                ui.end_row();
                 self.family.birthday_rows(ui);
+                if !self.family.under_13() {
+                    ui.label("Email");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.account_email)
+                            .char_limit(254)
+                            .hint_text("you@example.com, kept private"),
+                    );
+                    ui.end_row();
+                }
             }
         });
         let name = self.account_name.trim().to_owned();
@@ -2167,7 +2172,7 @@ impl Platform {
             Some(format!("Not yet: {why}."))
         } else if self.password != self.password_again {
             Some("The passwords don't match.".to_owned())
-        } else if !playlibre_hub::valid_email(self.account_email.trim()) {
+        } else if !self.family.under_13() && !playlibre_hub::valid_email(self.account_email.trim()) {
             Some(
                 "Add your email too: the Hub mails it a code to prove it's yours. No one else sees it."
                     .to_owned(),
@@ -2191,6 +2196,16 @@ impl Platform {
                 ui.spinner();
             }
         });
+        if self.account.is_none() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.weak("By making an account you agree to the ");
+                if ui.link("Terms").clicked() {
+                    crate::report::open_url("https://playlibre.net/terms");
+                }
+                ui.weak(".");
+            });
+        }
         if let Some(problem) = problem.filter(|_| !name.is_empty()) {
             ui.colored_label(crate::theme::AMBER, problem);
         }

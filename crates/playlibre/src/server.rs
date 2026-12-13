@@ -44,7 +44,6 @@ usage:
                                beside it (open the place again after)
       --key <file>             a file holding an API key that can
                                read the game's assets
-      --cookie <file>          or a file holding the editor's sign-in cookie
       --list                   only list the asset numbers that are missing
   playlibre test <game>         play a game with no window and show where the
                                time goes (a place file or starter:<name>)

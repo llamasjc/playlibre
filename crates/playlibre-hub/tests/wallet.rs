@@ -17,6 +17,7 @@ fn save_look(hub: &HubClient, key: &[u8; 32], name: &str, look: serde_json::Valu
     hub.update_account(&AccountUpdate {
         work: Some(playlibre_hub::account_work(&id, name)),
         email: Some(format!("{name}@example.com")),
+        under_13: false,
         signature: sign(key, &account_message(&id, name, "", &look, time)),
         player_id: id,
         name: name.into(),

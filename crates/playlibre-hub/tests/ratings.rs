@@ -36,6 +36,7 @@ impl Player {
             signature: sign(&self.key, &account_message(&self.id, name, "", &look, time)),
             work: Some(playlibre_hub::account_work(&self.id, name)),
             email: None,
+            under_13: false,
         })
         .unwrap();
     }

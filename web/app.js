@@ -384,7 +384,7 @@ async function createAccount(name, password, email, onStep, [born, parent]) {
   const about = '';
   const signature = signText(secret, `playlibre account\n${playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
   onStep('Claiming your name…');
-  await api('/accounts', { method: 'POST', body: { player_id: playerId, name, about, look, time, signature, work: nonce, email } });
+  await api('/accounts', { method: 'POST', body: { player_id: playerId, name, about, look, time, signature, work: nonce, email, under_13: !email && Boolean(parent) } });
   lastSigned.account = time;
   onStep('Locking your account with your password…');
   await setPassword(secret, playerId, password);
@@ -1029,7 +1029,7 @@ window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
 function render() {
   route = parseRoute();
   tabs();
-  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, donate: donatePage, credits: creditsPage };
+  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, donate: donatePage, credits: creditsPage };
   // An account that signed in with an easy password sees nothing else until it sets a new one.
   loadFamily();
   const needsBirthday = session && familyInfo && !familyInfo.loading && !familyInfo.error && !familyInfo.has_birthday;
@@ -1057,6 +1057,7 @@ const DESCRIPTIONS = {
   home: 'Play games people make, with your friends. Press Play and PlayLibre opens straight into the game.',
   download: 'Download PlayLibre for Windows, macOS and Linux. Free and open source.',
   privacy: 'What PlayLibre keeps about you, why, and how to have it removed.',
+  terms: 'The rules for using PlayLibre, and how to report copyright problems.',
   donate: 'PlayLibre is free and open source. Donations are highly appreciated.',
   charts: 'The games people play most on PlayLibre, trending, top rated and new.',
   market: 'Hats, clothes, models and plugins on PlayLibre.',
@@ -4217,7 +4218,7 @@ async function familyCall(work, done, after) {
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
-function birthdayFields() {
+function birthdayFields(onChange) {
   const thisYear = new Date().getFullYear();
   const pick = (label, items) => el('select', {}, el('option', { value: '' }, label), items.map(([v, t]) => el('option', { value: v }, t)));
   const month = pick('Month', MONTHS.map((m, i) => [i + 1, m]));
@@ -4229,25 +4230,27 @@ function birthdayFields() {
     const d = new Date(`${date}T00:00:00Z`);
     return d.getUTCDate() === Number(day.value) && d <= new Date() ? date : null;
   };
-  const parent = el('input', { type: 'email', maxlength: 254, placeholder: 'parent@example.com (optional)' });
+  const parent = el('input', { type: 'email', maxlength: 254, placeholder: 'parent@example.com' });
   const parentField = el('label', { class: 'field', style: 'display:none' }, el('span', {}, "Parent's email"), parent);
+  const under13 = () => Boolean(born()) && ageOn(born()) < 13;
   const changed = () => {
     const days = month.value ? new Date(Date.UTC(Number(year.value) || 2000, Number(month.value), 0)).getUTCDate() : 31;
     for (const o of day.options) if (o.value) o.disabled = Number(o.value) > days;
     if (Number(day.value) > days) day.value = String(days);
-    const b = born();
-    parentField.style.display = b && ageOn(b) < 13 ? '' : 'none';
+    parentField.style.display = under13() ? '' : 'none';
+    onChange?.(under13());
   };
   for (const s of [month, day, year]) s.addEventListener('change', changed);
   const check = () => {
     const b = born();
     if (!b) return 'Pick your birthday.';
-    if (ageOn(b) < 13 && parent.value.trim() && !validEmail(parent.value)) return "That parent email doesn't look right.";
+    if (ageOn(b) < 13 && !parent.value.trim()) return "Add a parent's email: we mail them a code to approve.";
+    if (ageOn(b) < 13 && !validEmail(parent.value)) return "That parent email doesn't look right.";
     return null;
   };
-  const value = () => [born(), ageOn(born()) < 13 ? parent.value.trim() : null];
+  const value = () => [born(), under13() ? parent.value.trim() : null];
   const row = el('div', { style: 'display:flex;gap:8px' }, month, day, year);
-  return { nodes: [el('label', { class: 'field' }, el('span', {}, 'Birthday'), row), parentField], check, value };
+  return { nodes: [el('label', { class: 'field' }, el('span', {}, 'Birthday'), row), parentField], check, value, under13 };
 }
 
 function birthdayPage() {
@@ -4276,7 +4279,7 @@ function parentPanel() {
     const pin = pinBox("Parent's new PIN");
     const email = el('input', { type: 'email', maxlength: 254, placeholder: f.parent_email || 'parent@example.com' });
     add(panel, [
-      el('p', { style: 'color:var(--amber)' }, 'Friend requests are off until a parent approves.'),
+      el('p', { style: 'color:var(--amber)' }, 'Chat, messages and friend requests are off until a parent approves.'),
       el('div', { class: 'search' }, code, pin, el('button', { class: 'btn go small', onclick: () => familyCall(() => {
         const time = hubNow();
         const signature = signText(secretKey(), `playlibre consent\n${id}\n${code.value.trim()}\n${pin.value}\n${time}`);
@@ -4556,7 +4559,8 @@ function createPage() {
   if (from?.password) password.value = from.password;
   const again = el('input', { type: 'password', autocomplete: 'new-password' });
   const email = el('input', { type: 'email', autocomplete: 'email', maxlength: 254, placeholder: 'you@example.com' });
-  const birthday = birthdayFields();
+  const emailField = el('label', { class: 'field' }, el('span', {}, "Email (kept private: we mail it a code to prove it's yours)"), email);
+  const birthday = birthdayFields((kid) => { emailField.style.display = kid ? 'none' : ''; });
   const remember = el('input', { type: 'checkbox', checked: true });
   const message = el('div', {}, from && status(`There's no account called ${from.name} yet. Type the password again to make it.`, 'wait'));
   const go = el('button', { class: 'btn go', type: 'submit' }, icon(ICON.userPlus), 'Make my account');
@@ -4564,9 +4568,10 @@ function createPage() {
     el('label', { class: 'field' }, el('span', {}, 'Name (3 to 20 letters, digits or _, with a letter)'), name),
     el('label', { class: 'field' }, el('span', {}, `Password (at least ${MIN_PASSWORD} characters, not a common one, without your name in it)`), password),
     el('label', { class: 'field' }, el('span', {}, 'Password again'), again),
-    el('label', { class: 'field' }, el('span', {}, "Email (kept private: we mail it a code to prove it's yours)"), email),
     ...birthday.nodes,
+    emailField,
     el('label', { class: 'check' }, remember, 'Keep me signed in on this computer'),
+    el('p', { class: 'soft' }, 'By making an account you agree to the ', el('a', { href: '/terms' }, 'Terms'), '.'),
     el('div', { class: 'form-actions' }, go),
     message);
   form.addEventListener('submit', async (e) => {
@@ -4581,18 +4586,19 @@ function createPage() {
     const problem = !/^[A-Za-z0-9_]{3,20}$/.test(n) || !/[A-Za-z]/.test(n)
       ? 'A name is 3 to 20 letters, digits or underscores, with at least one letter.'
       : passwordProblem(password.value, n) || (password.value !== again.value ? "The passwords don't match." : null)
-        || (validEmail(email.value) ? null : 'Type your email: the Hub mails it a code to prove it is yours.')
-        || birthday.check();
+        || birthday.check()
+        || (birthday.under13() || validEmail(email.value) ? null : 'Type your email: the Hub mails it a code to prove it is yours.');
     if (problem) return say(problem, 'error');
     go.disabled = true;
     try {
       say('Checking the name is free…');
       const existing = await accountNamed(n);
       if (existing) throw new Error(`Someone already has the name ${existing.name} (names ignore capitals). If it's yours, sign in instead.`);
-      const made = await createAccount(n, password.value, email.value.trim(), say, birthday.value());
+      const kid = birthday.under13();
+      const made = await createAccount(n, password.value, kid ? null : email.value.trim(), say, birthday.value());
       saveSession(made, remember.checked);
       securityInfo = null;
-      flash = { text: `Welcome, ${n}! We mailed a code to ${email.value.trim()}: type it here to prove the email is yours.` };
+      flash = { text: kid ? `Welcome, ${n}! We mailed your parent a code to approve your account.` : `Welcome, ${n}! We mailed a code to ${email.value.trim()}: type it here to prove the email is yours.` };
       await refresh();
       goTo('/avatar');
     } catch (err) {
@@ -4822,13 +4828,15 @@ function privacy() {
   const mail = el('a', { href: `mailto:${CONTACT}` }, CONTACT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Privacy policy'),
-    p(el('span', { class: 'soft' }, 'Last updated 23 November 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 5 December 2026')),
     p('This policy covers the PlayLibre app, this website and the PlayLibre Hub (hub.playlibre.net), which keeps accounts, friends, games and server lists.'),
     h('What we keep'),
     list(
       'Your account: your name, player number, avatar (colours and hat), the few words about yourself, and when the account was made.',
       'Your password never leaves your device. The Hub keeps only a key made from it and your account key locked with it, so we cannot read your password.',
       'Your email address, if you add one, and whether you proved it. We use it only to send codes and messages about your account.',
+      'Your birthday, and for players under 13, a parent\'s email and their settings.',
+      'Credits you buy, spend and earn. Payments go through Stripe; we never see your card.',
       'Two-step sign-in, if you turn it on: the secret your code app uses.',
       'Your friends and friend requests.',
       'Whether you are online, which game and server you are in, and when you were last online. Your friends see this.',
@@ -4848,11 +4856,43 @@ function privacy() {
     h('Your choices'),
     p('You can change your name, avatar, about, email and password at any time on the Avatar and Profile pages or in the app. To get a copy of your information, or to have your account and everything in it deleted, email ', mail, ' from the address on your account, or tell us your name and player number. We answer within 30 days.'),
     h('Children'),
-    p('PlayLibre is not meant for children under 13. If you believe a child under 13 has an account, email ', mail.cloneNode(true), ' and we will delete it.'),
+    p('Players under 13 need a parent\'s approval. Until a parent approves with the code we email them, chat, messages and friend requests stay off. Parents can change these settings with their PIN, and can email ', mail.cloneNode(true), ' to see, stop or delete their child\'s information.'),
     h('Changes'),
     p('When this policy changes, the new one goes on this page with a new date.'),
     h('Contact'),
     p(mail.cloneNode(true)));
+}
+
+const COPYRIGHT = 'copyright@playlibre.net';
+
+function terms() {
+  const h = (text) => el('h2', { class: 'section' }, text);
+  const p = (...parts) => el('p', {}, ...parts);
+  const list = (...items) => el('ul', {}, items.map((i) => el('li', {}, i)));
+  const mail = () => el('a', { href: `mailto:${COPYRIGHT}` }, COPYRIGHT);
+  return el('div', { class: 'privacy' },
+    el('h1', { class: 'title' }, 'Terms'),
+    p(el('span', { class: 'soft' }, 'Last updated 5 December 2026')),
+    p('These terms cover the PlayLibre app, this website and the PlayLibre Hub. By making an account or using them you agree to them and to the ', el('a', { href: '/privacy' }, 'privacy policy'), '.'),
+    h('Accounts'),
+    p('Players under 13 need a parent\'s approval. Keep your password to yourself; you are responsible for what your account does.'),
+    h('Your content'),
+    p('You keep the rights to what you publish. You let us host, copy and show it so PlayLibre can run. Only publish what you made or have the right to share.'),
+    h('Rules'),
+    list(
+      'No content copied from other games or platforms without permission.',
+      'No harassment, hate, sexual content, scams or cheating.',
+      'No asking players for passwords or personal information.'),
+    p('We can remove content and suspend accounts that break these rules.'),
+    h('Credits'),
+    p('Credits are a licence to use PlayLibre features, not money. They have no cash value, can\'t be refunded except where the law requires, and can change or end. Cash outs, if offered, are at our discretion.'),
+    h('Copyright'),
+    p('To report content that infringes your copyright, email ', mail(), ' with: your contact details, the work, a link to the content, a statement that you believe in good faith the use is not authorised, a statement that the notice is accurate and, under penalty of perjury, that you are the owner or authorised to act for them, and your signature.'),
+    p('If your content was removed by mistake, send a counter notice to the same address with your contact details, the removed content, a statement under penalty of perjury that it was removed by mistake, your consent to the jurisdiction of your local federal court, and your signature. Accounts that repeatedly infringe are closed.'),
+    h('Other'),
+    p('PlayLibre is provided as is, without warranty, and to the extent the law allows we are not liable for losses from using it. When these terms change, the new ones go on this page with a new date.'),
+    h('Contact'),
+    p(el('a', { href: `mailto:${CONTACT}` }, CONTACT)));
 }
 
 // ---------------------------------------------------------------------------

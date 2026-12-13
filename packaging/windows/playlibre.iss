@@ -67,6 +67,7 @@ Source: "{#Source}\playlibre.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icons\playlibre.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Source}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#Source}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\PlayLibre"; Filename: "{app}\playlibre.exe"; IconFilename: "{app}\playlibre.ico"; Comment: "Make and play 3D games with friends"

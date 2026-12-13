@@ -103,7 +103,7 @@ impl FamilyUi {
     pub fn ready(&self) -> Option<(String, Option<String>)> {
         let born = self.born()?;
         let email = self.parent_email.trim().to_owned();
-        if !self.under_13() || email.is_empty() {
+        if !self.under_13() {
             Some((born, None))
         } else {
             playlibre_hub::valid_email(&email).then_some((born, Some(email)))
@@ -113,10 +113,12 @@ impl FamilyUi {
     pub fn problem(&self) -> Option<String> {
         if self.born().is_none() {
             Some("Pick your birthday.".into())
-        } else if self.ready().is_none() {
-            Some("That parent email doesn't look right.".into())
-        } else {
+        } else if self.ready().is_some() {
             None
+        } else if self.parent_email.trim().is_empty() {
+            Some("Add a parent's email: we mail them a code to approve.".into())
+        } else {
+            Some("That parent email doesn't look right.".into())
         }
     }
 
@@ -161,7 +163,7 @@ impl FamilyUi {
             ui.add(
                 egui::TextEdit::singleline(&mut self.parent_email)
                     .char_limit(254)
-                    .hint_text("parent@example.com (optional)"),
+                    .hint_text("parent@example.com"),
             );
             ui.end_row();
         }
@@ -230,7 +232,10 @@ impl FamilyUi {
 
     fn consent_ui(&mut self, ui: &mut egui::Ui, client: HubClient, family: &Family) {
         let to = family.parent_email.as_deref().unwrap_or("parent@example.com");
-        ui.colored_label(crate::theme::AMBER, "Friend requests are off until a parent approves.");
+        ui.colored_label(
+            crate::theme::AMBER,
+            "Chat, messages and friend requests are off until a parent approves.",
+        );
         egui::Grid::new("consent").num_columns(2).show(ui, |ui| {
             ui.label("Code from the mail");
             ui.add(egui::TextEdit::singleline(&mut self.code).char_limit(6).desired_width(70.0));

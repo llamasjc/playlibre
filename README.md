@@ -905,3 +905,6 @@ included with the program:
   `crates/playlibre/assets/fonts/` and `web/fonts/`).
 - [Phosphor](https://phosphoricons.com) icons, under the MIT License, through the
   `egui-phosphor` crate.
+
+Other work PlayLibre includes, and its licenses, is listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

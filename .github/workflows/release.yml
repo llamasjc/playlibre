@@ -166,7 +166,7 @@ jobs:
           for size in 16 24 32 48 64 128 256 512; do
             install -D -m 644 "packaging/icons/playlibre-$size.png" "$deb/usr/share/icons/hicolor/${size}x${size}/apps/playlibre.png"
           done
-          cp README.md LICENSE "$deb/usr/share/doc/playlibre/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$deb/usr/share/doc/playlibre/"
           dpkg-deb --root-owner-group --build "$deb" "$name.deb"
 
           mkdir dist && mv "$name.AppImage" "$name.deb" dist/
@@ -177,7 +177,7 @@ jobs:
         shell: bash
         run: |
           src="target/${{ matrix.target }}/dist"
-          cp README.md LICENSE "$src/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$src/"
           if ! command -v iscc >/dev/null; then
             if [[ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]]; then
               export PATH="$PATH:/c/Program Files (x86)/Inno Setup 6"

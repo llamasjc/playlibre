@@ -485,6 +485,9 @@ pub struct AccountUpdate {
     /// needs one, and mails it a code to prove it ([`EmailCode`]).
     #[serde(default)]
     pub email: Option<String>,
+    /// A new account under 13 gives a parent's email with its birthday instead.
+    #[serde(default)]
+    pub under_13: bool,
 }
 
 /// What a player signs to change their account.
@@ -1828,8 +1831,8 @@ fn save_account(
             format!("{} was someone else's name until recently; it stays theirs for 30 days", account.name),
         ));
     }
-    let email = account.email.as_deref().map(str::trim).filter(|e| !e.is_empty());
-    if old_name.is_none() && mail.sends() && email.is_none() {
+    let email = account.email.as_deref().map(str::trim).filter(|e| !e.is_empty() && !account.under_13);
+    if old_name.is_none() && mail.sends() && email.is_none() && !account.under_13 {
         return bad("a new account needs an email (update PlayLibre if it didn't ask for one)");
     }
     if let Some(email) = email.filter(|_| old_name.is_none())

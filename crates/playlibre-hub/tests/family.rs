@@ -11,12 +11,17 @@ fn ms() -> i64 {
 }
 
 fn claim(hub: &HubClient, key: &[u8; 32], name: &str) {
+    claim_as(hub, key, name, false).unwrap();
+}
+
+fn claim_as(hub: &HubClient, key: &[u8; 32], name: &str, under_13: bool) -> Result<(), String> {
     let id = player_id_of(key);
     let look = serde_json::json!({});
     let time = ms() / 1000;
     hub.update_account(&AccountUpdate {
         work: Some(playlibre_hub::account_work(&id, name)),
-        email: Some(format!("{name}@example.com")),
+        email: (!under_13).then(|| format!("{name}@example.com")),
+        under_13,
         signature: sign(key, &account_message(&id, name, "", &look, time)),
         player_id: id,
         name: name.into(),
@@ -24,7 +29,7 @@ fn claim(hub: &HubClient, key: &[u8; 32], name: &str) {
         look,
         time,
     })
-    .unwrap();
+    .map(|_| ())
 }
 
 fn years_ago(years: i64) -> String {
@@ -75,13 +80,29 @@ fn change(
 }
 
 #[test]
-fn under_13_chats_strictly_and_a_parent_unlocks_the_rest() {
+fn under_13_waits_for_a_parent_to_chat() {
     let outbox = Arc::new(Mutex::new(Vec::new()));
     let options = playlibre_hub::HubOptions { mail: Mail::Outbox(outbox.clone()), ..Default::default() };
     let running = playlibre_hub::start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
     let hub = HubClient::new(&running.url());
     let (kid, teen) = ([71u8; 32], [72u8; 32]);
-    claim(&hub, &kid, "kiddo");
+    let id = player_id_of(&kid);
+    let look = serde_json::json!({});
+    let time = ms() / 1000;
+    let no_email = AccountUpdate {
+        work: Some(playlibre_hub::account_work(&id, "kiddo")),
+        email: None,
+        under_13: false,
+        signature: sign(&kid, &account_message(&id, "kiddo", "", &look, time)),
+        player_id: id,
+        name: "kiddo".into(),
+        about: String::new(),
+        look,
+        time,
+    };
+    assert!(hub.update_account(&no_email).unwrap_err().contains("email"));
+    claim_as(&hub, &kid, "kiddo", true).unwrap();
+    assert!(outbox.lock().unwrap().is_empty());
     claim(&hub, &teen, "teenager");
     outbox.lock().unwrap().clear();
     assert!(!read(&hub, &kid).has_birthday);
@@ -90,9 +111,10 @@ fn under_13_chats_strictly_and_a_parent_unlocks_the_rest() {
     assert!(birthday(&hub, &kid, "2999-01-01", Some("mum@example.com")).is_err());
     let family = birthday(&hub, &kid, &years_ago(9), Some("Mum@Example.com")).unwrap();
     assert!(family.under_13 && !family.consent);
-    assert_eq!(family.settings.chat, Chat::Strict);
-    assert_eq!(family.settings.messages, Messages::Friends);
+    assert_eq!(family.settings.chat, Chat::Off);
+    assert_eq!(family.settings.messages, Messages::Off);
     assert!(!family.settings.friend_requests);
+    assert_eq!(hub.chat_rule(&player_id_of(&kid)).unwrap().chat, Chat::Off);
     assert!(birthday(&hub, &kid, &years_ago(20), None).unwrap_err().contains("already"));
     let (to, code) = outbox.lock().unwrap().pop().unwrap();
     assert_eq!(to, "mum@example.com");

@@ -38,6 +38,7 @@ impl Person {
         let account = AccountUpdate {
             work: Some(playlibre_hub::account_work(&id, self.name)),
             email: None,
+            under_13: false,
             player_id: id,
             name: self.name.into(),
             about: String::new(),

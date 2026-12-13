@@ -5,20 +5,17 @@
 //! unions are drawn from their collision pieces, or as plain blocks.
 //!
 //! The shapes come from the reference platform's asset delivery service,
-//! which only hands them to a signed-in creator: an Open Cloud API key
-//! (with read access to legacy assets) or the editor's sign-in cookie,
-//! each read from a file so it never shows in the terminal's history.
+//! which only hands them to a creator's Open Cloud API key (with read
+//! access to legacy assets), read from a file so it never shows in the
+//! terminal's history.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::server::Flags;
 
-/// Asset delivery for an Open Cloud API key, then for a sign-in cookie.
-/// (The services' real addresses and cookie name, which the requests need.)
+/// Asset delivery for an Open Cloud API key.
 const WITH_KEY: &str = "https://apis.roblox.com/asset-delivery-api/v1/assetId/";
-const WITH_COOKIE: &str = "https://assetdelivery.roblox.com/v1/assetId/";
-const COOKIE_NAME: &str = ".ROBLOSECURITY";
 
 /// The biggest shape file taken.
 const LARGEST: u64 = 64 << 20;
@@ -27,13 +24,8 @@ const LARGEST: u64 = 64 << 20;
 /// are online too, which only show up once it is saved.
 const ROUNDS: usize = 4;
 
-enum Sign {
-    Key(String),
-    Cookie(String),
-}
-
 pub fn run(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(args, &["--key", "--cookie"])?;
+    let flags = Flags::parse(args, &["--key"])?;
     let place = flags.rest.first().map(PathBuf::from).ok_or("usage: playlibre shapes <place>")?;
     if !playlibre_rbx::is_place_file(&place) {
         return Err(format!("{} isn't a place or model file", place.display()));
@@ -51,12 +43,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let sign = match (flags.get("--key"), flags.get("--cookie")) {
-        (Some(file), _) => Sign::Key(secret(file)?),
-        (None, Some(file)) => Sign::Cookie(secret(file)?),
-        (None, None) => {
+    let key = match flags.get("--key") {
+        Some(file) => secret(file)?,
+        None => {
             return Err(format!(
-                "{} union shapes are online only. Fetching them needs --key <file> or --cookie <file> \
+                "{} union shapes are online only. Fetching them needs --key <file> \
                  (see `playlibre help`), or save each as {}/<number>.",
                 missing.len(),
                 dir.display()
@@ -73,7 +64,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if failed.iter().any(|(f, _)| f == id) {
                 continue;
             }
-            match fetch(&agent, &sign, id) {
+            match fetch(&agent, &key, id) {
                 Ok(bytes) => {
                     let path = dir.join(id);
                     std::fs::write(&path, bytes)
@@ -109,14 +100,12 @@ fn missing_after(place: &Path, failed: &[(String, String)]) -> Result<Vec<String
     Ok(missing(place)?.into_iter().filter(|id| !failed.iter().any(|(f, _)| f == id)).collect())
 }
 
-/// The first line of a file, for a key or cookie.
+/// The first line of a file, for a key.
 fn secret(file: &str) -> Result<String, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("couldn't read {file}: {e}"))?;
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).ok_or(format!("{file} is empty"))?;
-    // A cookie copied with its name in front still works.
-    let line = line.strip_prefix(COOKIE_NAME).map_or(line, |l| l.trim_start_matches('=')).trim();
     if line.chars().any(|c| c.is_control()) {
-        return Err(format!("{file} doesn't hold a key or cookie"));
+        return Err(format!("{file} doesn't hold a key"));
     }
     Ok(line.to_owned())
 }
@@ -130,13 +119,8 @@ fn agent() -> ureq::Agent {
 }
 
 /// One union's asset, as served.
-fn fetch(agent: &ureq::Agent, sign: &Sign, id: &str) -> Result<Vec<u8>, String> {
-    let request = || match sign {
-        Sign::Key(key) => agent.get(format!("{WITH_KEY}{id}")).header("x-api-key", key.as_str()),
-        Sign::Cookie(cookie) => {
-            agent.get(format!("{WITH_COOKIE}{id}")).header("Cookie", format!("{COOKIE_NAME}={cookie}"))
-        }
-    };
+fn fetch(agent: &ureq::Agent, key: &str, id: &str) -> Result<Vec<u8>, String> {
+    let request = || agent.get(format!("{WITH_KEY}{id}")).header("x-api-key", key);
     let text = with_retries(|| {
         let mut response = request().call().map_err(|e| (e.to_string(), false))?;
         let status = response.status().as_u16();
@@ -144,9 +128,7 @@ fn fetch(agent: &ureq::Agent, sign: &Sign, id: &str) -> Result<Vec<u8>, String> 
         match status {
             200 => Ok(body),
             429 | 500..=599 => Err((format!("the service said {status}"), true)),
-            401 | 403 => {
-                Err((format!("not allowed ({status}): check the key or cookie can read this asset"), false))
-            }
+            401 | 403 => Err((format!("not allowed ({status}): check the key can read this asset"), false)),
             _ => Err((format!("the service said {status}: {}", short(&body)), false)),
         }
     })?;
@@ -218,11 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_cookies_are_read_from_their_first_line() {
+    fn keys_are_read_from_their_first_line() {
         let dir = std::env::temp_dir().join(format!("playlibre-shapes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("cookie.txt");
-        std::fs::write(&file, format!("\n  {COOKIE_NAME}=_abc123  \nsecond line\n")).unwrap();
+        let file = dir.join("key.txt");
+        std::fs::write(&file, "\n  _abc123  \nsecond line\n").unwrap();
         assert_eq!(secret(file.to_str().unwrap()).unwrap(), "_abc123");
         std::fs::write(&file, "key-value\n").unwrap();
         assert_eq!(secret(file.to_str().unwrap()).unwrap(), "key-value");

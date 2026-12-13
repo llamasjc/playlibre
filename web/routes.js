@@ -24,6 +24,7 @@ export const ROUTES = {
   download: { title: 'Download', params: [] },
   password: { title: 'Password', params: [] },
   privacy: { title: 'Privacy policy', params: [] },
+  terms: { title: 'Terms', params: [] },
   donate: { title: 'Donate', params: [] },
   credits: { title: 'Buy Credits', params: [] },
   moderation: { title: 'Moderation', params: [] },

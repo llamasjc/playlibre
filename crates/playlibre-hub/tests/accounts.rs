@@ -28,6 +28,7 @@ fn claim_with_email(
     hub.update_account(&AccountUpdate {
         work: Some(playlibre_hub::account_work(&id, name)),
         email: email.map(str::to_owned),
+        under_13: false,
         player_id: id,
         name: name.into(),
         about: String::new(),
@@ -320,6 +321,7 @@ fn new_accounts_need_the_bot_check_and_whoever_runs_the_hub_verifies_people() {
         signature: sign(&bot, &account_message(&id, "bot1", "", &look, time())),
         work: None,
         email: None,
+        under_13: false,
     };
     assert!(hub.update_account(&account).unwrap_err().contains("bot check"));
     account.work = Some(playlibre_hub::account_work(&id, "someone_else"));
@@ -480,6 +482,7 @@ fn avatar_pictures_are_drawn_again_when_the_look_changes() {
     hub.update_account(&AccountUpdate {
         work: None,
         email: None,
+        under_13: false,
         player_id: id.clone(),
         name: "Pic".into(),
         about: String::new(),
@@ -521,6 +524,7 @@ fn a_detailed_catalog_hat_can_be_worn_and_drawn() {
     hub.update_account(&AccountUpdate {
         work: None,
         email: None,
+        under_13: false,
         player_id: id.clone(),
         name: "Detail".into(),
         about: String::new(),
