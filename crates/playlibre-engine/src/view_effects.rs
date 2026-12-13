@@ -208,7 +208,7 @@ fn sync_screen_effects(
                     });
                 }
                 None => {
-                    commands.entity(entity).remove::<Bloom>();
+                    commands.entity(entity).remove::<(Bloom, bevy::camera::Hdr)>();
                 }
             }
         }

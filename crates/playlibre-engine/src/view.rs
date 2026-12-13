@@ -1746,10 +1746,16 @@ impl GraphicsQuality {
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
         match (self.phone, self.level) {
-            (true, 0..=7) => far.min(250.0),
+            (true, 0..=7) => far.min(160.0),
             (false, 0..=7) => far.min(350.0),
             _ => far,
         }
+    }
+
+    /// Whether shiny parts reflect the sky. A phone or tablet below level 5
+    /// leaves it out.
+    pub fn sky_reflections(&self) -> bool {
+        !self.phone || self.level >= 5
     }
 
     /// How soon small parts stop being drawn while playing, as a share of
@@ -2271,6 +2277,15 @@ fn update_lighting(
     }
     if (ambient.brightness - ambient_brightness).abs() > 0.5 {
         ambient.brightness = ambient_brightness;
+    }
+    if quality.as_ref().is_some_and(|q| !q.sky_reflections()) {
+        *reflected = Reflection::default();
+        for (rig, map) in &cameras {
+            if map.is_some() {
+                commands.entity(rig).remove::<bevy::light::EnvironmentMapLight>();
+            }
+        }
+        return;
     }
     let shine = ambient_brightness * 1.5 * specular;
     reflected.update(&mut images, &mut commands, &mut cameras, &look, shine);
@@ -4582,6 +4597,8 @@ mod tests {
         assert!(phone.shadow_distance() < computer.shadow_distance());
         assert!(phone.small_part_reach() < 1.0 && computer.small_part_reach() == 1.0);
         assert!(phone.far_model() < computer.far_model());
+        assert!(phone.sky_reflections() && !GraphicsQuality::new(false, 4).phone().sky_reflections());
+        assert!(GraphicsQuality::new(false, 1).sky_reflections());
         // A phone set to the top draws as a computer does.
         let top = GraphicsQuality::new(false, 10).phone();
         assert_eq!(top.shadow_filter(), Filter::Gaussian);
