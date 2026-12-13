@@ -39,6 +39,7 @@ GAME_SERVERS=yes
 MAX_GAME_SERVERS=8
 PLAYERS_PER_SERVER=12
 FIRST_UDP_PORT=7500
+REGION=hub
 [ -f "$conf" ] && . "$conf"
 check=yes
 while [ $# -gt 0 ]; do
@@ -53,6 +54,7 @@ while [ $# -gt 0 ]; do
         --game-servers) GAME_SERVERS=yes; shift ;;
         --max-game-servers) MAX_GAME_SERVERS="$2"; shift 2 ;;
         --players-per-server) PLAYERS_PER_SERVER="$2"; shift 2 ;;
+        --region) REGION="$2"; shift 2 ;;
         -*) echo "unknown option $1"; exit 1 ;;
         *) DOMAIN="$1"; shift ;;
     esac
@@ -92,6 +94,7 @@ GAME_SERVERS="$GAME_SERVERS"
 MAX_GAME_SERVERS="$MAX_GAME_SERVERS"
 PLAYERS_PER_SERVER="$PLAYERS_PER_SERVER"
 FIRST_UDP_PORT="$FIRST_UDP_PORT"
+REGION="$REGION"
 CONF
 umask 022
 
@@ -146,7 +149,7 @@ if [ "$GAME_SERVERS" = yes ]; then
         install -d -o playlibre -g playlibre -m 750 /var/lib/playlibre/game-servers
         game_flags="$game_flags --game-servers /usr/local/bin/playlibre --game-server-dir /var/lib/playlibre/game-servers"
         game_flags="$game_flags --max-game-servers $MAX_GAME_SERVERS --players-per-server $PLAYERS_PER_SERVER"
-        game_flags="$game_flags --first-udp-port $FIRST_UDP_PORT"
+        game_flags="$game_flags --first-udp-port $FIRST_UDP_PORT --region $REGION"
         echo "Up to $MAX_GAME_SERVERS game servers of $PLAYERS_PER_SERVER players each."
     else
         echo "No playlibre app here yet, so no game servers: Play falls back to players hosting."

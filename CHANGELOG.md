@@ -10,6 +10,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   much faster and needs no graphics or sound libraries.
 - **Reserved servers:** codes from `ReserveServer` are reserved on the Hub
   by the game's own server, and only those codes start a server.
+- **Regions:** the Hub runs game servers on computers in other regions,
+  and Play picks the closest one by ping.
 
 ## 0.1.39 (2026-12-06)
 

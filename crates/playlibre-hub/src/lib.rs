@@ -96,7 +96,10 @@ mod filter;
 mod fleet;
 mod follows;
 mod github;
-pub use fleet::{FleetOptions, PlayAnswer, PlayRequest, play_message};
+pub use fleet::{
+    FleetOptions, PlayAnswer, PlayRequest, RegionInfo, RegionOrders, RegionPoll, RegionStart, play_message,
+};
+mod regions;
 pub use follows::{
     FollowChange, FollowKind, Following, MAX_FOLLOWS, Notification, Notifications, NotificationsSeen,
     follow_message, follows_message, notifications_message, notifications_seen_message,
@@ -106,6 +109,7 @@ pub use places::{
     PrivateServerChange, ReserveRequest, place_download_id, place_message, private_server_message,
     private_servers_message, reserve_message,
 };
+pub use regions::{RegionOptions, run_region};
 pub use web_play::web_play_message;
 mod groups;
 pub use groups::{
@@ -1251,6 +1255,9 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/servers/heartbeat", post(heartbeat))
         .route("/servers/{id}", delete(remove_server))
         .route("/play", post(play))
+        .route("/ping", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/regions", get(list_regions))
+        .route("/regions/poll", post(region_poll))
         .route("/play/web/{server_id}", get(web_play::web_play))
         .route("/games", get(list_games).post(publish).layer(big))
         .route("/games/{id}", get(game_info).delete(unpublish))
@@ -2492,6 +2499,22 @@ async fn play(
     })
 }
 
+async fn list_regions(
+    State(fleet): State<Option<Arc<fleet::Fleet>>>,
+) -> Result<Json<Vec<RegionInfo>>, StatusCode> {
+    fleet.map(|f| Json(f.regions())).ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn region_poll(
+    State(db): State<Db>,
+    State(fleet): State<Option<Arc<fleet::Fleet>>>,
+    Json(poll): Json<RegionPoll>,
+) -> Result<Json<RegionOrders>, StatusCode> {
+    let fleet = fleet.ok_or(StatusCode::NOT_FOUND)?;
+    let db = db.lock().unwrap();
+    fleet.poll(&db, &poll).map(Json).ok_or(StatusCode::FORBIDDEN)
+}
+
 async fn remove_server(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
@@ -2633,6 +2656,7 @@ pub struct HubClient {
     agent: ureq::Agent,
     /// For calls that carry a whole game and may take a while.
     slow: ureq::Agent,
+    pings: regions::Pings,
 }
 
 impl HubClient {
@@ -2659,7 +2683,7 @@ impl HubClient {
             }
             ureq::Agent::from(config.build())
         };
-        Self { base, agent: agent(5), slow: agent(120) }
+        Self { base, agent: agent(5), slow: agent(120), pings: Arc::default() }
     }
 
     /// The Hub's address.
@@ -2720,6 +2744,13 @@ impl HubClient {
     /// Asks the Hub for one of its own servers of a game to play on (see
     /// [`PlayAnswer`]). `Ok(None)`: this Hub runs no game servers.
     pub fn play(&self, request: &PlayRequest) -> Result<Option<PlayAnswer>, String> {
+        let with_pings;
+        let request = if request.pings.is_empty() {
+            with_pings = PlayRequest { pings: self.pings(), ..request.clone() };
+            &with_pings
+        } else {
+            request
+        };
         let mut response = self
             .agent
             .post(format!("{}/play", self.base))

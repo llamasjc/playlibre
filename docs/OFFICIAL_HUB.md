@@ -157,6 +157,20 @@ log is in `/var/lib/playlibre/game-servers/<game>.log`; `journalctl -u
 playlibre-hub` says when servers start and stop. If your provider has a
 firewall of its own, open the same UDP ports there too.
 
+#### Regions
+
+Other computers can run game servers for the Hub. Set
+`PLAYLIBRE_REGION_TOKEN=<token>` in `/etc/playlibre/mail.conf` and
+`REGION=<name>` in `hub.conf`, then on each other computer:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/llamasjc/playlibre/main/packaging/hub/setup-region.sh
+sudo bash setup-region.sh --hub https://hub.playlibre.net --name <name> --token <token>
+```
+
+The app pings every region and Play sends the player to the closest one
+with room.
+
 The game server is the app built without graphics, sound or windows:
 
 ```sh

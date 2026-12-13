@@ -23,7 +23,7 @@
 //! Players can still host a server themselves; this only decides where
 //! Play sends them by default.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -55,6 +55,8 @@ pub struct FleetOptions {
     /// The address servers announce themselves to: this Hub, as seen from
     /// its own computer. Filled in when the Hub starts listening.
     pub hub_url: String,
+    pub region: String,
+    pub region_token: Option<String>,
 }
 
 impl FleetOptions {
@@ -68,6 +70,8 @@ impl FleetOptions {
             first_udp_port: 7500,
             stop_when_empty: Duration::from_secs(120),
             hub_url: String::new(),
+            region: "hub".into(),
+            region_token: None,
         }
     }
 }
@@ -92,6 +96,46 @@ pub struct PlayRequest {
     /// code play there, and it isn't on the list.
     #[serde(default)]
     pub access_code: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pings: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RegionInfo {
+    pub name: String,
+    #[serde(default)]
+    pub ping_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RegionPoll {
+    pub name: String,
+    pub token: String,
+    pub ping_url: String,
+    pub max_servers: u32,
+    #[serde(default)]
+    pub running: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RegionStart {
+    pub server_id: String,
+    pub key: String,
+    pub game_id: String,
+    #[serde(default)]
+    pub place_id: Option<i64>,
+    #[serde(default)]
+    pub access_code: Option<String>,
+    #[serde(default)]
+    pub private_owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RegionOrders {
+    #[serde(default)]
+    pub start: Vec<RegionStart>,
+    #[serde(default)]
+    pub servers: Vec<String>,
 }
 
 pub fn play_message(player_id: &str, ticket: &str) -> Vec<u8> {
@@ -127,6 +171,10 @@ const FAILED_FOR: Duration = Duration::from_secs(60);
 /// How long Play waits for a game's server to reserve a code it was asked for.
 const RESERVE_WAIT: Duration = Duration::from_secs(20);
 
+const REGION_GONE: Duration = Duration::from_secs(15);
+
+const NEAR_MS: u32 = 40;
+
 /// Servers the Hub started, and players on their way to them.
 pub(crate) struct Fleet {
     pub(crate) options: FleetOptions,
@@ -143,6 +191,16 @@ struct State {
     failed: HashMap<String, Instant>,
     /// Codes asked for before any server reserved them, and when first.
     unreserved: HashMap<String, Instant>,
+    remotes: HashMap<String, Remote>,
+}
+
+struct Remote {
+    ping_url: String,
+    max_servers: u32,
+    polled: Instant,
+    running: HashSet<String>,
+    orders: Vec<RegionStart>,
+    seen: HashSet<String>,
 }
 
 struct Running {
@@ -161,10 +219,13 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             server_id   TEXT PRIMARY KEY,
             game_id     TEXT NOT NULL,
             udp_port    INTEGER NOT NULL,
-            started     INTEGER NOT NULL
+            started     INTEGER NOT NULL,
+            region      TEXT NOT NULL DEFAULT ''
         );",
     )
-    .map_err(|e| format!("could not set up the Hub's game server table: {e}"))
+    .map_err(|e| format!("could not set up the Hub's game server table: {e}"))?;
+    let _ = db.execute("ALTER TABLE fleet ADD COLUMN region TEXT NOT NULL DEFAULT ''", []);
+    Ok(())
 }
 
 /// Whether `server_id` is one of the servers this Hub runs.
@@ -236,13 +297,14 @@ struct Known {
     game_id: String,
     udp_port: u16,
     started: i64,
+    region: String,
     /// From its last heartbeat, if it has announced itself.
     live: Option<(String, u32, u32)>,
 }
 
 fn known(db: &Connection, now: i64) -> Vec<Known> {
     let Ok(mut statement) = db.prepare(
-        "SELECT f.server_id, f.game_id, f.udp_port, f.started, s.code, s.players, s.max_players
+        "SELECT f.server_id, f.game_id, f.udp_port, f.started, s.code, s.players, s.max_players, f.region
          FROM fleet f LEFT JOIN servers s ON s.server_id = f.server_id AND s.last_seen >= ?1",
     ) else {
         return Vec::new();
@@ -255,6 +317,7 @@ fn known(db: &Connection, now: i64) -> Vec<Known> {
                 game_id: r.get(1)?,
                 udp_port: r.get::<_, i64>(2)? as u16,
                 started: r.get(3)?,
+                region: r.get(7)?,
                 live: match code {
                     Some(code) => Some((code, r.get::<_, i64>(5)? as u32, r.get::<_, i64>(6)? as u32)),
                     None => None,
@@ -270,6 +333,61 @@ struct Run<'a> {
     place_id: Option<i64>,
     code: Option<&'a str>,
     private_owner: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn(
+    o: &FleetOptions,
+    hub_url: &str,
+    server_id: &str,
+    key: &[u8; 32],
+    game: &str,
+    place_id: Option<i64>,
+    code: Option<&str>,
+    private_owner: Option<&str>,
+    port: u16,
+) -> std::io::Result<Child> {
+    std::fs::create_dir_all(&o.dir)?;
+    let key_file = o.dir.join(format!("{server_id}.key"));
+    write_private(&key_file, key)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(o.dir.join(format!("{}.log", log_name(game))))?;
+    let mut command = Command::new(&o.program);
+    command.arg("server");
+    if let Some(p) = place_id {
+        command.args(["--place", &p.to_string()]);
+    }
+    if let Some(c) = code {
+        command.args(["--access-code", c]);
+    }
+    if let Some(owner) = private_owner {
+        command.args(["--private-owner", owner]);
+    }
+    command
+        .args(["--game", game])
+        .arg("--key")
+        .arg(&key_file)
+        .args(["--port", "0"])
+        .args(["--udp-port", &port.to_string()])
+        // Players in web browsers: the TCP port with the same
+        // number, on this computer only (see `crate::web_play`).
+        .args(["--web-port", &port.to_string()])
+        .args(["--max-players", &o.players_per_server.to_string()])
+        .args(["--stop-when-empty", &o.stop_when_empty.as_secs().to_string()])
+        .arg("--official")
+        .env("PLAYLIBRE_HUB", hub_url)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
+}
+
+pub(crate) fn free_port(o: &FleetOptions, used: &[u16]) -> Option<u16> {
+    (0..o.max_servers.max(1) as u16 * 2)
+        .map(|i| o.first_udp_port.saturating_add(i))
+        .find(|p| !used.contains(p))
 }
 
 pub(crate) enum PlayError {
@@ -370,46 +488,131 @@ impl Fleet {
         }
 
         // Players already on their way to each server.
-        let mut coming: HashMap<&str, u32> = HashMap::new();
+        let mut coming: HashMap<String, u32> = HashMap::new();
         for (server_id, _) in state.tickets.values() {
-            *coming.entry(server_id.as_str()).or_default() += 1;
+            *coming.entry(server_id.clone()).or_default() += 1;
         }
+        let regions = self.by_ping(&state, &request.pings);
+        let best = regions[0].1;
+        let near: Vec<&str> = regions
+            .iter()
+            .filter(|(_, ms)| *ms <= best.saturating_add(NEAR_MS))
+            .map(|(r, _)| r.as_str())
+            .collect();
+        let anywhere: Vec<&str> = regions.iter().map(|(r, _)| r.as_str()).collect();
         let room = self.options.players_per_server.max(1);
         let ours = servers.iter().filter(|k| k.game_id == game_id);
         // The fullest live server with room, so servers fill up before new ones start.
-        let live = ours
-            .clone()
-            .filter_map(|k| {
-                let (code, players, max) = k.live.as_ref()?;
-                let max = if *max == 0 { room } else { *max };
-                let filled = players + coming.get(k.server_id.as_str()).copied().unwrap_or(0);
-                (filled < max).then_some((k, code.clone(), filled, max))
-            })
-            .max_by_key(|(_, _, filled, _)| *filled);
-        if let Some((k, code, filled, max)) = live {
+        let live_in = |regions: &[&str]| {
+            ours.clone()
+                .filter(|k| regions.contains(&k.region.as_str()))
+                .filter_map(|k| {
+                    let (code, players, max) = k.live.as_ref()?;
+                    let max = if *max == 0 { room } else { *max };
+                    let filled = players + coming.get(k.server_id.as_str()).copied().unwrap_or(0);
+                    (filled < max).then_some((k, code.clone(), filled, max))
+                })
+                .max_by_key(|(_, _, filled, _)| *filled)
+        };
+        let starting_in = |regions: &[&str]| {
+            ours.clone()
+                .filter(|k| regions.contains(&k.region.as_str()) && starting(k))
+                .find(|k| coming.get(k.server_id.as_str()).copied().unwrap_or(0) < room)
+                .map(|k| k.server_id.clone())
+        };
+        if let Some((k, code, filled, max)) = live_in(&near) {
             let server_id = k.server_id.clone();
+            let region = k.region.clone();
             state.tickets.insert(ticket.to_owned(), (server_id.clone(), Instant::now()));
             // That one is now full: start the next one before anyone needs it.
-            if filled + 1 >= max && !ours.clone().any(starting) {
-                let _ = self.start(db, &mut state, &servers, game_id, &run);
+            if filled + 1 >= max && !ours.clone().any(|k| k.region == region && starting(k)) {
+                let _ = self.start(db, &mut state, &servers, game_id, &run, &region);
             }
             return Ok(PlayAnswer { code: Some(code), server_id: Some(server_id), wait: false });
         }
-        // One that is starting, with room.
-        if let Some(k) = ours
-            .clone()
-            .filter(|k| starting(k))
-            .find(|k| coming.get(k.server_id.as_str()).copied().unwrap_or(0) < room)
-        {
-            state.tickets.insert(ticket.to_owned(), (k.server_id.clone(), Instant::now()));
+        if let Some(server_id) = starting_in(&near) {
+            state.tickets.insert(ticket.to_owned(), (server_id, Instant::now()));
             return Ok(PlayAnswer { wait: true, ..Default::default() });
         }
         if state.failed.get(game_id).is_some_and(|at| at.elapsed() < FAILED_FOR) {
             return Err(PlayError::Failed);
         }
-        let server_id = self.start(db, &mut state, &servers, game_id, &run)?;
-        state.tickets.insert(ticket.to_owned(), (server_id, Instant::now()));
-        Ok(PlayAnswer { wait: true, ..Default::default() })
+        for region in &anywhere {
+            match self.start(db, &mut state, &servers, game_id, &run, region) {
+                Ok(server_id) => {
+                    state.tickets.insert(ticket.to_owned(), (server_id, Instant::now()));
+                    return Ok(PlayAnswer { wait: true, ..Default::default() });
+                }
+                Err(PlayError::Busy) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some((k, code, ..)) = live_in(&anywhere) {
+            let server_id = k.server_id.clone();
+            state.tickets.insert(ticket.to_owned(), (server_id.clone(), Instant::now()));
+            return Ok(PlayAnswer { code: Some(code), server_id: Some(server_id), wait: false });
+        }
+        if let Some(server_id) = starting_in(&anywhere) {
+            state.tickets.insert(ticket.to_owned(), (server_id, Instant::now()));
+            return Ok(PlayAnswer { wait: true, ..Default::default() });
+        }
+        Err(PlayError::Busy)
+    }
+
+    fn by_ping(&self, state: &State, pings: &BTreeMap<String, u32>) -> Vec<(String, u32)> {
+        let mut found: Vec<(String, u32)> = state
+            .remotes
+            .iter()
+            .filter(|(_, r)| r.polled.elapsed() < REGION_GONE)
+            .filter_map(|(name, _)| Some((name.clone(), *pings.get(name)?)))
+            .collect();
+        found.push((String::new(), pings.get(&self.options.region).copied().unwrap_or(u32::MAX)));
+        found.sort_by_key(|(_, ms)| *ms);
+        found
+    }
+
+    pub(crate) fn regions(&self) -> Vec<RegionInfo> {
+        let state = self.state.lock().unwrap();
+        let mut list = vec![RegionInfo { name: self.options.region.clone(), ping_url: String::new() }];
+        for (name, r) in &state.remotes {
+            if r.polled.elapsed() < REGION_GONE {
+                list.push(RegionInfo { name: name.clone(), ping_url: r.ping_url.clone() });
+            }
+        }
+        list
+    }
+
+    pub(crate) fn poll(&self, db: &Connection, poll: &RegionPoll) -> Option<RegionOrders> {
+        let token = self.options.region_token.as_deref()?;
+        if token.is_empty() || !same(token.as_bytes(), poll.token.as_bytes()) {
+            return None;
+        }
+        let name = poll.name.trim();
+        let ok_name = (1..=32).contains(&name.len())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && name != self.options.region;
+        let ok_url = poll.ping_url.len() <= 200
+            && (poll.ping_url.starts_with("http://") || poll.ping_url.starts_with("https://"));
+        if !ok_name || !ok_url {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        let remote = state.remotes.entry(name.to_owned()).or_insert_with(|| Remote {
+            ping_url: String::new(),
+            max_servers: 0,
+            polled: Instant::now(),
+            running: HashSet::new(),
+            orders: Vec::new(),
+            seen: HashSet::new(),
+        });
+        remote.ping_url = poll.ping_url.clone();
+        remote.max_servers = poll.max_servers.min(1000);
+        remote.polled = Instant::now();
+        remote.running = poll.running.iter().take(1000).cloned().collect();
+        let start = std::mem::take(&mut remote.orders);
+        let servers =
+            known(db, crate::now()).into_iter().filter(|k| k.region == name).map(|k| k.server_id).collect();
+        Some(RegionOrders { start, servers })
     }
 
     /// Starts a new server of `game_id`, if there is room for one.
@@ -420,60 +623,56 @@ impl Fleet {
         servers: &[Known],
         game_id: &str,
         run: &Run,
+        region: &str,
     ) -> Result<String, PlayError> {
         let o = &self.options;
         let now = crate::now();
+        let here = servers.iter().filter(|k| k.region == region);
         let alive =
-            servers.iter().filter(|k| k.live.is_some() || now - k.started < START_TIMEOUT.as_secs() as i64);
-        if alive.count() as u32 >= o.max_servers {
+            here.clone().filter(|k| k.live.is_some() || now - k.started < START_TIMEOUT.as_secs() as i64);
+        let most = if region.is_empty() {
+            o.max_servers
+        } else {
+            match state.remotes.get(region) {
+                Some(r) if r.polled.elapsed() < REGION_GONE => r.max_servers,
+                _ => 0,
+            }
+        };
+        if alive.count() as u32 >= most {
             return Err(PlayError::Busy);
         }
-        let used: Vec<u16> = servers.iter().map(|k| k.udp_port).collect();
-        let port = (0..o.max_servers.max(1) as u16 * 2)
-            .map(|i| o.first_udp_port.saturating_add(i))
-            .find(|p| !used.contains(p))
-            .ok_or(PlayError::Busy)?;
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|_| PlayError::Failed)?;
         let server_id = crate::player_id_of(&key);
-        let start = || -> std::io::Result<Child> {
-            std::fs::create_dir_all(&o.dir)?;
-            let key_file = o.dir.join(format!("{server_id}.key"));
-            write_private(&key_file, &key)?;
-            let log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(o.dir.join(format!("{}.log", log_name(game_of(game_id)))))?;
-            let mut command = Command::new(&o.program);
-            command.arg("server");
-            if let Some(p) = run.place_id {
-                command.args(["--place", &p.to_string()]);
-            }
-            if let Some(c) = run.code {
-                command.args(["--access-code", c]);
-            }
-            if let Some(owner) = run.private_owner {
-                command.args(["--private-owner", owner]);
-            }
-            command
-                .args(["--game", game_of(game_id)])
-                .arg("--key")
-                .arg(&key_file)
-                .args(["--port", "0"])
-                .args(["--udp-port", &port.to_string()])
-                // Players in web browsers: the TCP port with the same
-                // number, on this computer only (see `crate::web_play`).
-                .args(["--web-port", &port.to_string()])
-                .args(["--max-players", &o.players_per_server.to_string()])
-                .args(["--stop-when-empty", &o.stop_when_empty.as_secs().to_string()])
-                .arg("--official")
-                .env("PLAYLIBRE_HUB", &o.hub_url)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-        };
-        match start() {
+        if let Some(remote) = state.remotes.get_mut(region) {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO fleet (server_id, game_id, udp_port, started, region) VALUES (?1, ?2, 0, ?3, ?4)",
+                params![server_id, game_id, now, region],
+            );
+            println!("Starting a server of {game_id} ({server_id}) in {region}");
+            remote.orders.push(RegionStart {
+                server_id: server_id.clone(),
+                key: data_encoding::HEXLOWER.encode(&key),
+                game_id: game_of(game_id).to_owned(),
+                place_id: run.place_id,
+                access_code: run.code.map(str::to_owned),
+                private_owner: run.private_owner.map(str::to_owned),
+            });
+            return Ok(server_id);
+        }
+        let used: Vec<u16> = here.map(|k| k.udp_port).collect();
+        let port = free_port(o, &used).ok_or(PlayError::Busy)?;
+        match spawn(
+            o,
+            &o.hub_url,
+            &server_id,
+            &key,
+            game_of(game_id),
+            run.place_id,
+            run.code,
+            run.private_owner,
+            port,
+        ) {
             Ok(child) => {
                 let _ = db.execute(
                     "INSERT OR REPLACE INTO fleet (server_id, game_id, udp_port, started) VALUES (?1, ?2, ?3, ?4)",
@@ -501,7 +700,11 @@ impl Fleet {
     /// made the server's key, so it can work it out).
     pub(crate) fn web_door(&self, db: &Connection, server_id: &str) -> Option<(u16, String)> {
         let port: i64 = db
-            .query_row("SELECT udp_port FROM fleet WHERE server_id = ?1", params![server_id], |r| r.get(0))
+            .query_row(
+                "SELECT udp_port FROM fleet WHERE server_id = ?1 AND region = ''",
+                params![server_id],
+                |r| r.get(0),
+            )
             .optional()
             .ok()??;
         if !server_id.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -543,11 +746,37 @@ impl Fleet {
             self.forget(db, &server_id);
         }
         // Servers from before the Hub last restarted are known only by their heartbeats.
-        for k in &servers {
-            let ours_now = state.children.contains_key(&k.server_id);
-            if !ours_now && k.live.is_none() && now - k.started > START_TIMEOUT.as_secs() as i64 {
+        let late = |k: &Known| k.live.is_none() && now - k.started > START_TIMEOUT.as_secs() as i64;
+        for k in servers.iter().filter(|k| k.region.is_empty()) {
+            if !state.children.contains_key(&k.server_id) && late(k) {
                 self.forget(db, &k.server_id);
             }
+        }
+        let mut failed = Vec::new();
+        for k in servers.iter().filter(|k| !k.region.is_empty()) {
+            let Some(remote) = state.remotes.get_mut(&k.region).filter(|r| r.polled.elapsed() < REGION_GONE)
+            else {
+                if late(k) {
+                    self.forget(db, &k.server_id);
+                }
+                continue;
+            };
+            if k.live.is_some() {
+                remote.seen.insert(k.server_id.clone());
+                continue;
+            }
+            let ordered = remote.orders.iter().any(|o| o.server_id == k.server_id);
+            let stopped = !ordered && !remote.running.contains(&k.server_id) && now - k.started > 10;
+            if stopped || late(k) {
+                if !remote.seen.remove(&k.server_id) {
+                    eprintln!("Server {} of {} in {} never came up", k.server_id, k.game_id, k.region);
+                    failed.push(k.game_id.clone());
+                }
+                self.forget(db, &k.server_id);
+            }
+        }
+        for game_id in failed {
+            state.failed.insert(game_id, Instant::now());
         }
     }
 
@@ -562,8 +791,12 @@ fn log_name(game_id: &str) -> String {
     game_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 /// Writes a secret only the Hub's own user can read.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

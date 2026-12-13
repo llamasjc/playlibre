@@ -23,6 +23,13 @@ pub const HUB_HELP: &str = "\
                                to --data)
       --starters <program>     the playlibre app to list the official games from
                                (default: the --game-servers one)
+      --region <name>          this computer's region (default hub); other
+                               regions join with PLAYLIBRE_REGION_TOKEN
+  region <hub url>             run game servers here for that Hub, with
+                               PLAYLIBRE_REGION_TOKEN and the game server flags
+      --name <name>            this region's name
+      --ping-url <url>         where players reach this computer's /ping
+      --port <n>               /ping port (default 7431)
   reports                      list reported games, hats, comments and messages
   clear <kind> <id>            say a reported one is fine: list it again
   remove <kind> <id>           take one down for good (kind: game, item,
@@ -110,9 +117,14 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
             "--first-udp-port",
             "--stop-empty-after",
             "--starters",
+            "--region",
+            "--name",
+            "--ping-url",
         ],
     )?;
-    let port = flags.number("--port", crate::DEFAULT_PORT)?;
+    let words: Vec<&str> = flags.rest.iter().map(String::as_str).collect();
+    let port =
+        flags.number("--port", if words.first() == Some(&"region") { 7431 } else { crate::DEFAULT_PORT })?;
     let data = flags.get("--data").map_or_else(|| default_data.to_path_buf(), PathBuf::from);
     let fleet = match flags.get("--game-servers") {
         None => None,
@@ -128,6 +140,8 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
                 stop_when_empty: std::time::Duration::from_secs(
                     flags.number("--stop-empty-after", usual.stop_when_empty.as_secs())?,
                 ),
+                region: flags.get("--region").unwrap_or(&usual.region).to_owned(),
+                region_token: std::env::var("PLAYLIBRE_REGION_TOKEN").ok().filter(|t| !t.trim().is_empty()),
                 ..usual
             })
         }
@@ -141,8 +155,22 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         stripe: crate::Stripe::from_env(),
         ..Default::default()
     };
-    let words: Vec<&str> = flags.rest.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["region", hub] => {
+            let fleet = options.fleet.ok_or("a region needs --game-servers <program>")?;
+            let token = std::env::var("PLAYLIBRE_REGION_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .ok_or("a region needs PLAYLIBRE_REGION_TOKEN, the same as the Hub's")?;
+            crate::run_region(crate::RegionOptions {
+                hub: hub.to_string(),
+                name: flags.get("--name").ok_or("a region needs --name")?.to_owned(),
+                token,
+                ping_url: flags.get("--ping-url").ok_or("a region needs --ping-url")?.to_owned(),
+                port,
+                fleet,
+            })
+        }
         [] => {
             // Behind a web server, only it may reach the Hub; otherwise anyone on the network may.
             let ip = if options.behind_proxy { [127, 0, 0, 1] } else { [0, 0, 0, 0] };

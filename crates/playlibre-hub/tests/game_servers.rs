@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use playlibre_hub::{
     DownloadProof, FleetOptions, Heartbeat, HostKind, HubClient, HubOptions, PlayRequest, Publish,
-    host_message, new_secret, player_id_of, publish_message, sign, start_with,
+    RegionOrders, RegionPoll, host_message, new_secret, player_id_of, publish_message, sign, start_with,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -251,5 +251,89 @@ fn only_the_creator_and_the_hubs_servers_get_a_games_place() {
     assert!(publish(&hub, &bob, place("a")).unwrap_err().contains("copied"));
     assert!(publish(&hub, &bob, place("b")).is_ok());
     assert!(publish(&hub, &alice, place("a")).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn play_sends_players_to_the_closest_region() {
+    let dir = temp_dir("fleet-regions");
+    let fleet = FleetOptions {
+        max_servers: 2,
+        players_per_server: 2,
+        region_token: Some("region-token-for-the-test".into()),
+        ..FleetOptions::new(stand_in(&dir), dir.join("servers"))
+    };
+    let options = HubOptions { no_limits: true, fleet: Some(fleet), ..Default::default() };
+    let running = start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
+    let hub = HubClient::new(&running.url());
+    let agent = ureq::Agent::from(ureq::Agent::config_builder().proxy(None).build());
+    let poll = |token: &str| {
+        agent
+            .post(format!("{}/regions/poll", running.url()))
+            .send_json(&RegionPoll {
+                name: "eu".into(),
+                token: token.into(),
+                ping_url: format!("{}/ping", running.url()),
+                max_servers: 1,
+                running: Vec::new(),
+            })
+            .and_then(|mut r| r.body_mut().read_json::<RegionOrders>())
+    };
+    assert!(poll("wrong").is_err());
+    assert!(poll("region-token-for-the-test").unwrap().start.is_empty());
+    let names: Vec<String> = hub.regions().unwrap().into_iter().map(|r| r.name).collect();
+    assert_eq!(names, ["hub", "eu"]);
+    assert_eq!(hub.pings().keys().collect::<Vec<_>>(), ["eu", "hub"]);
+
+    let play = |ticket: &str, hub_ms: u32, eu_ms: u32| {
+        hub.play(&PlayRequest {
+            game_id: "starter:Sample obby".into(),
+            ticket: ticket.into(),
+            pings: [("hub".to_owned(), hub_ms), ("eu".to_owned(), eu_ms)].into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap()
+    };
+    assert!(play("ticketaaaa", 120, 20).wait);
+    let orders = poll("region-token-for-the-test").unwrap();
+    assert_eq!(orders.start.len(), 1);
+    let start = &orders.start[0];
+    assert_eq!(start.game_id, "starter:Sample obby");
+    assert_eq!(orders.servers.as_slice(), std::slice::from_ref(&start.server_id));
+    let key: [u8; 32] = data_encoding::HEXLOWER.decode(start.key.as_bytes()).unwrap().try_into().unwrap();
+    assert_eq!(player_id_of(&key), start.server_id);
+    assert!(calls(&dir).is_empty());
+
+    let id = start.server_id.clone();
+    let secret = format!("{id}-secret-for-the-test");
+    hub.heartbeat(&Heartbeat {
+        server_id: id.clone(),
+        secret: secret.clone(),
+        name: "Sample obby".into(),
+        game: "Sample obby".into(),
+        code: playlibre_hub::code_for(&id),
+        players: 0,
+        max_players: 2,
+        kind: HostKind::Official,
+        game_id: Some("starter:Sample obby".into()),
+        host_id: Some(id.clone()),
+        host_signature: Some(sign(&key, &host_message(&id, &secret))),
+    })
+    .unwrap();
+    assert_eq!(play("ticketaaaa", 120, 20).server_id.as_deref(), Some(id.as_str()));
+    assert_eq!(hub.servers("").unwrap()[0].kind, HostKind::Official);
+
+    assert_eq!(play("ticketbbbb", 30, 50).server_id.as_deref(), Some(id.as_str()));
+    assert!(play("ticketcccc", 10, 200).wait);
+    assert_eq!(wait_for_calls(&dir, 1).len(), 1);
+    let old = hub.play(&PlayRequest {
+        game_id: "starter:Sample obby".into(),
+        ticket: "ticketdddd".into(),
+        pings: [("x".to_owned(), 1)].into(),
+        ..Default::default()
+    });
+    assert!(old.unwrap().unwrap().wait);
+    assert!(poll("region-token-for-the-test").unwrap().start.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
