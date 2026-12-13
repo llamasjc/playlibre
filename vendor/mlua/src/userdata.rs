@@ -1272,6 +1272,22 @@ pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index:
     }
 }
 
+#[doc(hidden)]
+pub unsafe fn push_owned_userdata<T: 'static>(
+    state: *mut crate::ffi::lua_State,
+    value: T,
+    metatable: std::os::raw::c_int,
+) {
+    let ud = crate::ffi::lua_newuserdatadtor(
+        state,
+        std::mem::size_of::<UserDataStorage<T>>(),
+        collect_userdata::<UserDataStorage<T>>,
+    ) as *mut UserDataStorage<T>;
+    std::ptr::write(ud, UserDataStorage::new(value));
+    crate::ffi::lua_pushvalue(state, metatable);
+    crate::ffi::lua_setmetatable(state, -2);
+}
+
 mod cell;
 mod lock;
 mod object;

@@ -1882,7 +1882,7 @@ impl UserData for LuaInstance {
                 && !(property == Property::Disabled && is_script_class(class))
                 && property.enum_kind().is_none()
                 && !crate::effects::is_range(property)
-                && matches!(property.expected_kind(), "number" | "bool" | "Vec3" | "string");
+                && matches!(property.expected_kind(), "number" | "bool" | "Vec3" | "string" | "Color3");
             set_heard_now(lua, id, class, property, value)?;
             if plain {
                 host(lua).fast.note_write(class, key, property);

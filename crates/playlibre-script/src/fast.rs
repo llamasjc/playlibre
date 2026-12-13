@@ -7,10 +7,14 @@ use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 
 use mlua::{Lua, ffi};
-use playlibre_instance::{CFrame, ClassKind, InstanceId, Property, PropertyValue, Vec3};
+use playlibre_instance::{
+    CFrame, ClassKind, Color3, InstanceId, Property, PropertyValue, Rotation, UDim, UDim2, Vec2, Vec3,
+};
 
+use crate::bindings::LuaColor3;
 use crate::bindings::{Host, LuaInstance, host};
-use crate::types::LuaCFrame;
+use crate::names;
+use crate::types::{LuaCFrame, LuaUDim, LuaUDim2, LuaVector2};
 
 type Names = foldhash::HashMap<Box<[u8]>, Property>;
 
@@ -19,6 +23,7 @@ type Names = foldhash::HashMap<Box<[u8]>, Property>;
 pub(crate) struct Members {
     reads: RefCell<Vec<Names>>,
     writes: RefCell<Vec<Names>>,
+    kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
 }
 
 impl Members {
@@ -44,63 +49,147 @@ impl Members {
     pub(crate) fn note_write(&self, class: ClassKind, key: &str, property: Property) {
         Self::note(&self.writes, class, key, property);
     }
+
+    fn is_a(&self, class: ClassKind, name: &[u8]) -> Option<bool> {
+        let i = class as usize;
+        if let Some(&answer) = self.kinds.borrow().get(i).and_then(|m| m.get(name)) {
+            return Some(answer);
+        }
+        let text = std::str::from_utf8(name).ok()?;
+        let answer = names::is_a_family(class, text).unwrap_or_else(|| match names::class_from_name(text) {
+            Some(other) => class.is_a(other),
+            None => crate::reflection::class_is_a(names::class_name(class), text),
+        });
+        let mut kinds = self.kinds.borrow_mut();
+        if kinds.len() <= i {
+            kinds.resize_with(i + 1, Default::default);
+        }
+        if kinds[i].len() < 256 {
+            kinds[i].insert(name.into(), answer);
+        }
+        Some(answer)
+    }
 }
 
 const CACHE: c_int = ffi::lua_upvalueindex(2);
 const HOST: c_int = ffi::lua_upvalueindex(3);
 const META: c_int = ffi::lua_upvalueindex(4);
 const CFRAME_META: c_int = ffi::lua_upvalueindex(5);
+const METHODS: c_int = ffi::lua_upvalueindex(6);
+const TYPES: c_int = ffi::lua_upvalueindex(7);
+const W_TYPES: c_int = ffi::lua_upvalueindex(6);
+
+const CFRAME: i64 = 1;
+const COLOR3: i64 = 2;
+const VECTOR2: i64 = 3;
+const UDIM2: i64 = 4;
+const UDIM: i64 = 5;
+
+type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
+
+const QUICK: [Method; 6] = [
+    (c"IsA", is_a),
+    (c"GetAttribute", get_attribute),
+    (c"FindFirstChild", find_first_child),
+    (c"FindFirstChildOfClass", find_first_child_of_class),
+    (c"FindFirstChildWhichIsA", find_first_child_which_is_a),
+    (c"IsDescendantOf", is_descendant_of),
+];
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let probe = lua.create_userdata(LuaInstance(InstanceId::from_bits(0)))?;
-    let cframe = lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?;
     let cache: mlua::Table = lua.named_registry_value(crate::bindings::INSTANCE_CACHE)?;
     let host = host(lua) as *const Host as *mut c_void;
+    let types = lua.create_sequence_from([
+        lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?,
+        lua.create_userdata(LuaColor3(Color3::new(0.0, 0.0, 0.0)))?,
+        lua.create_userdata(LuaVector2(Vec2::new(0.0, 0.0)))?,
+        lua.create_userdata(LuaUDim2(UDim2::default()))?,
+        lua.create_userdata(LuaUDim(UDim::default()))?,
+    ])?;
     unsafe {
-        lua.exec_raw::<()>((probe, cache, cframe), |state| {
-            ffi::lua_getmetatable(state, 3);
-            let cframe_meta = ffi::lua_topointer(state, 4) as *mut c_void;
-            ffi::lua_settop(state, 2);
+        lua.exec_raw::<()>((probe, cache, types), |state| {
+            for i in 1..=5 {
+                ffi::lua_rawgeti(state, 3, i);
+                ffi::lua_getmetatable(state, -1);
+                ffi::lua_rawseti(state, 3, i);
+                ffi::lua_pop(state, 1);
+            }
+            ffi::lua_rawgeti(state, 3, CFRAME);
+            let cframe_meta = ffi::lua_topointer(state, -1) as *mut c_void;
+            ffi::lua_pop(state, 1);
             ffi::lua_getmetatable(state, 1);
-            let meta = ffi::lua_topointer(state, 3) as *mut c_void;
-            let readonly = ffi::lua_getreadonly(state, 3);
-            ffi::lua_setreadonly(state, 3, 0);
-            let both: [(&std::ffi::CStr, ffi::lua_CFunction); 2] =
-                [(c"__index", index), (c"__newindex", new_index)];
-            for (name, f) in both {
-                ffi::lua_rawgetfield(state, 3, name.as_ptr());
+            let meta = ffi::lua_topointer(state, 4) as *mut c_void;
+            let readonly = ffi::lua_getreadonly(state, 4);
+            ffi::lua_setreadonly(state, 4, 0);
+            ffi::lua_rawgetfield(state, 4, c"__mlua_methods".as_ptr());
+            let methods_readonly = ffi::lua_getreadonly(state, 5);
+            ffi::lua_setreadonly(state, 5, 0);
+            for (name, f) in QUICK {
+                ffi::lua_rawgetfield(state, 5, name.as_ptr());
+                if ffi::lua_type(state, -1) != ffi::LUA_TFUNCTION {
+                    ffi::lua_pop(state, 1);
+                    continue;
+                }
                 ffi::lua_pushvalue(state, 2);
                 ffi::lua_pushlightuserdata(state, host);
                 ffi::lua_pushlightuserdata(state, meta);
-                ffi::lua_pushlightuserdata(state, cframe_meta);
-                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 5, None);
-                ffi::lua_rawsetfield(state, 3, name.as_ptr());
+                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 4, None);
+                ffi::lua_rawsetfield(state, 5, name.as_ptr());
             }
-            ffi::lua_setreadonly(state, 3, readonly);
+            ffi::lua_setreadonly(state, 5, methods_readonly);
+            ffi::lua_rawgetfield(state, 4, c"__mlua_index".as_ptr());
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_pushlightuserdata(state, host);
+            ffi::lua_pushlightuserdata(state, meta);
+            ffi::lua_pushlightuserdata(state, cframe_meta);
+            ffi::lua_pushvalue(state, 5);
+            ffi::lua_pushvalue(state, 3);
+            ffi::lua_pushcclosurek(state, index, c"__index".as_ptr(), 7, None);
+            ffi::lua_rawsetfield(state, 4, c"__index".as_ptr());
+            ffi::lua_rawgetfield(state, 4, c"__newindex".as_ptr());
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_pushlightuserdata(state, host);
+            ffi::lua_pushlightuserdata(state, meta);
+            ffi::lua_pushlightuserdata(state, cframe_meta);
+            ffi::lua_pushvalue(state, 3);
+            ffi::lua_pushcclosurek(state, new_index, c"__newindex".as_ptr(), 6, None);
+            ffi::lua_rawsetfield(state, 4, c"__newindex".as_ptr());
+            ffi::lua_setreadonly(state, 4, readonly);
             ffi::lua_settop(state, 0);
         })
     }
 }
 
-unsafe fn instance<'a>(state: *mut ffi::lua_State) -> Option<(InstanceId, &'a Host)> {
+unsafe fn instance_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Option<InstanceId> {
     unsafe {
-        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, 1), ffi::lua_touserdata(state, META)) {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, meta)) {
             return None;
         }
-        let ud = mlua::userdata::userdata_ptr::<LuaInstance>(state, 1)?;
-        Some(((*ud).0, &*(ffi::lua_touserdata(state, HOST) as *const Host)))
+        mlua::userdata::userdata_ptr::<LuaInstance>(state, at).map(|ud| (*ud).0)
+    }
+}
+
+unsafe fn instance<'a>(state: *mut ffi::lua_State) -> Option<(InstanceId, &'a Host)> {
+    unsafe {
+        let id = instance_at(state, 1, META)?;
+        Some((id, &*(ffi::lua_touserdata(state, HOST) as *const Host)))
+    }
+}
+
+unsafe fn text_at<'a>(state: *mut ffi::lua_State, at: c_int) -> Option<&'a [u8]> {
+    unsafe {
+        if ffi::lua_type(state, at) != ffi::LUA_TSTRING {
+            return None;
+        }
+        let mut len = 0;
+        let s = ffi::lua_tolstring(state, at, &mut len);
+        Some(std::slice::from_raw_parts(s.cast::<u8>(), len))
     }
 }
 
 unsafe fn key<'a>(state: *mut ffi::lua_State) -> Option<&'a [u8]> {
-    unsafe {
-        if ffi::lua_type(state, 2) != ffi::LUA_TSTRING {
-            return None;
-        }
-        let mut len = 0;
-        let s = ffi::lua_tolstring(state, 2, &mut len);
-        Some(std::slice::from_raw_parts(s.cast::<u8>(), len))
-    }
+    unsafe { text_at(state, 2) }
 }
 
 enum Read {
@@ -109,7 +198,21 @@ enum Read {
     Number(f64),
     Vector(Vec3),
     Text(String),
+    Static(&'static str),
     Instance(InstanceId),
+    CFrame(CFrame),
+    Color3(Color3),
+    Vector2(Vec2),
+    UDim2(UDim2),
+    UDim(UDim),
+}
+
+fn plain(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> Option<ClassKind> {
+    let class = tree.class(id).ok()?;
+    if class == ClassKind::Other || tree.extras(id).ok()?.contains_key(names::STAND_IN) {
+        return None;
+    }
+    Some(class)
 }
 
 fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
@@ -120,7 +223,18 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
     if key == b"Parent" {
         return tree.parent(id).ok()?.map(Read::Instance);
     }
+    if key == b"ClassName" {
+        return plain(&tree, id).map(|c| Read::Static(names::class_name(c)));
+    }
     let class = tree.class(id).ok()?;
+    if key == b"CFrame" {
+        if !crate::bindings::has_cframe(class) {
+            return None;
+        }
+        let pos = tree.get_vec3(id, Property::Position)?;
+        let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
+        return Some(Read::CFrame(CFrame::new(pos, Rotation::from_orientation(orientation))));
+    }
     let property = Members::find(&host.fast.reads, class, key)?;
     Some(match tree.get(id, property).ok()? {
         PropertyValue::Bool(b) => Read::Bool(b),
@@ -129,18 +243,51 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         PropertyValue::String(s) => Read::Text(s),
         PropertyValue::Ref(Some(r)) => Read::Instance(r),
         PropertyValue::Ref(None) => Read::Nil,
+        PropertyValue::Color3(c) => Read::Color3(c),
+        PropertyValue::Vec2(v) => Read::Vector2(v),
+        PropertyValue::UDim2(u) => Read::UDim2(u),
+        PropertyValue::UDim(u) => Read::UDim(u),
         _ => return None,
     })
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn push_typed<T: 'static>(state: *mut ffi::lua_State, types: c_int, which: i64, value: T) {
+    unsafe {
+        ffi::lua_rawgeti(state, types, which);
+        let meta = ffi::lua_gettop(state);
+        mlua::userdata::push_owned_userdata(state, value, meta);
+        ffi::lua_remove(state, meta);
+    }
+}
+
 unsafe fn push(state: *mut ffi::lua_State, value: Read) -> bool {
+    unsafe { push_with(state, value, 0) }
+}
+
+#[inline(always)]
+unsafe fn push_with(state: *mut ffi::lua_State, value: Read, types: c_int) -> bool {
     unsafe {
         match value {
+            Read::CFrame(_) | Read::Color3(_) | Read::Vector2(_) | Read::UDim2(_) | Read::UDim(_)
+                if types == 0 =>
+            {
+                return false;
+            }
+            Read::CFrame(cf) => push_typed(state, types, CFRAME, LuaCFrame(cf)),
+            Read::Color3(c) => push_typed(state, types, COLOR3, LuaColor3(c)),
+            Read::Vector2(v) => push_typed(state, types, VECTOR2, LuaVector2(v)),
+            Read::UDim2(u) => push_typed(state, types, UDIM2, LuaUDim2(u)),
+            Read::UDim(u) => push_typed(state, types, UDIM, LuaUDim(u)),
             Read::Nil => ffi::lua_pushnil(state),
             Read::Bool(b) => ffi::lua_pushboolean(state, b as c_int),
             Read::Number(n) => ffi::lua_pushnumber(state, n),
             Read::Vector(v) => ffi::lua_pushvector(state, v.x, v.y, v.z),
             Read::Text(s) => {
+                ffi::lua_pushlstring(state, s.as_ptr() as *const _, s.len());
+            }
+            Read::Static(s) => {
                 ffi::lua_pushlstring(state, s.as_ptr() as *const _, s.len());
             }
             Read::Instance(id) => {
@@ -157,13 +304,16 @@ unsafe fn push(state: *mut ffi::lua_State, value: Read) -> bool {
 
 unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
     unsafe {
-        let value = match (instance(state), key(state)) {
-            (Some((id, host)), Some(key)) => read(host, id, key),
-            _ => None,
-        };
-        if let Some(value) = value
-            && push(state, value)
+        if let Some((id, host)) = instance(state)
+            && let Some(key) = key(state)
+            && let Some(value) = read(host, id, key)
+            && push_with(state, value, TYPES)
         {
+            return 1;
+        }
+        ffi::lua_settop(state, 2);
+        ffi::lua_pushvalue(state, 2);
+        if ffi::lua_rawget(state, METHODS) != ffi::LUA_TNIL {
             return 1;
         }
         ffi::lua_settop(state, 2);
@@ -171,6 +321,156 @@ unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
         ffi::lua_insert(state, 1);
         ffi::lua_call(state, 2, 1);
         1
+    }
+}
+
+const ORIGINAL: c_int = ffi::lua_upvalueindex(1);
+const M_CACHE: c_int = ffi::lua_upvalueindex(2);
+const M_HOST: c_int = ffi::lua_upvalueindex(3);
+const M_META: c_int = ffi::lua_upvalueindex(4);
+
+unsafe fn method_self<'a>(state: *mut ffi::lua_State) -> Option<(InstanceId, &'a Host)> {
+    unsafe {
+        let id = instance_at(state, 1, M_META)?;
+        Some((id, &*(ffi::lua_touserdata(state, M_HOST) as *const Host)))
+    }
+}
+
+unsafe fn original(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let n = ffi::lua_gettop(state);
+        ffi::lua_pushvalue(state, ORIGINAL);
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, n, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
+unsafe fn push_found(state: *mut ffi::lua_State, found: Option<Option<InstanceId>>) -> c_int {
+    unsafe {
+        match found {
+            Some(None) => {
+                ffi::lua_pushnil(state);
+                1
+            }
+            Some(Some(id)) => {
+                ffi::lua_pushnumber(state, id.to_bits() as f64);
+                if ffi::lua_rawget(state, M_CACHE) == ffi::LUA_TUSERDATA {
+                    return 1;
+                }
+                ffi::lua_pop(state, 1);
+                original(state)
+            }
+            None => original(state),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn is_a(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (id, host) = method_self(state)?;
+            let name = text_at(state, 2)?;
+            let class = plain(&*host.tree.try_borrow().ok()?, id)?;
+            host.fast.is_a(class, name)
+        })();
+        match answer {
+            Some(b) => {
+                ffi::lua_pushboolean(state, b as c_int);
+                1
+            }
+            None => original(state),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn get_attribute(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let value = (|| {
+            let (id, host) = method_self(state)?;
+            let name = std::str::from_utf8(text_at(state, 2)?).ok()?;
+            let value = host.tree.try_borrow().ok()?.get_attribute(id, name).ok()?;
+            Some(match value {
+                None => Read::Nil,
+                Some(PropertyValue::Bool(b)) => Read::Bool(b),
+                Some(PropertyValue::Number(n)) => Read::Number(n),
+                Some(PropertyValue::Vec3(v)) => Read::Vector(v),
+                Some(PropertyValue::String(s)) if !s.starts_with('\u{1}') => Read::Text(s),
+                _ => return None,
+            })
+        })();
+        match value {
+            Some(value) => {
+                push(state, value);
+                1
+            }
+            None => original(state),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn find_first_child(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let found = (|| {
+            let (id, host) = method_self(state)?;
+            let name = std::str::from_utf8(text_at(state, 2)?).ok()?;
+            if ffi::lua_toboolean(state, 3) != 0 {
+                return None;
+            }
+            host.tree.try_borrow().ok()?.find_first_child(id, name).ok()
+        })();
+        push_found(state, found)
+    }
+}
+
+unsafe fn first_child(
+    state: *mut ffi::lua_State,
+    test: impl Fn(&Host, ClassKind, &[u8]) -> Option<bool>,
+) -> Option<Option<InstanceId>> {
+    unsafe {
+        let (id, host) = method_self(state)?;
+        let name = text_at(state, 2)?;
+        let tree = host.tree.try_borrow().ok()?;
+        for &child in tree.children(id).ok()? {
+            if test(host, plain(&tree, child)?, name)? {
+                return Some(Some(child));
+            }
+        }
+        Some(None)
+    }
+}
+
+unsafe extern "C-unwind" fn find_first_child_of_class(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let found = first_child(state, |_, class, name| Some(names::class_name(class).as_bytes() == name));
+        push_found(state, found)
+    }
+}
+
+unsafe extern "C-unwind" fn find_first_child_which_is_a(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_toboolean(state, 3) != 0 {
+            return original(state);
+        }
+        let found = first_child(state, |host, class, name| host.fast.is_a(class, name));
+        push_found(state, found)
+    }
+}
+
+unsafe extern "C-unwind" fn is_descendant_of(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (id, host) = method_self(state)?;
+            let other = instance_at(state, 2, M_META)?;
+            host.tree.try_borrow().ok()?.is_descendant_of(id, other).ok()
+        })();
+        match answer {
+            Some(b) => {
+                ffi::lua_pushboolean(state, b as c_int);
+                1
+            }
+            None => original(state),
+        }
     }
 }
 
@@ -182,6 +482,16 @@ unsafe fn incoming(state: *mut ffi::lua_State, property: Property) -> Option<Pro
             ("Vec3", ffi::LUA_TVECTOR) => {
                 let v = ffi::lua_tovector(state, 3);
                 PropertyValue::Vec3(Vec3::new(*v, *v.add(1), *v.add(2)))
+            }
+            ("Color3", ffi::LUA_TUSERDATA) => {
+                ffi::lua_rawgeti(state, W_TYPES, COLOR3);
+                let same =
+                    std::ptr::eq(ffi::lua_getmetatablepointer(state, 3), ffi::lua_topointer(state, -1));
+                ffi::lua_pop(state, 1);
+                if !same {
+                    return None;
+                }
+                PropertyValue::Color3(mlua::userdata::userdata_ptr::<LuaColor3>(state, 3).map(|c| (*c).0)?)
             }
             ("string", ffi::LUA_TSTRING) => {
                 let mut len = 0;

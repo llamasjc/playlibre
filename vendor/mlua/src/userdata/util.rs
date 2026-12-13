@@ -226,6 +226,12 @@ pub(crate) unsafe fn init_userdata_metatable(
         let index_type = rawget_field(state, metatable, "__index")?;
         match index_type {
             ffi::LUA_TNIL | ffi::LUA_TTABLE | ffi::LUA_TFUNCTION => {
+                if let (Some(methods), ffi::LUA_TFUNCTION) = (methods, index_type) {
+                    ffi::lua_pushvalue(state, -1);
+                    rawset_field(state, metatable, "__mlua_index")?;
+                    ffi::lua_pushvalue(state, methods);
+                    rawset_field(state, metatable, "__mlua_methods")?;
+                }
                 for &idx in &[field_getters, methods] {
                     if let Some(idx) = idx {
                         ffi::lua_pushvalue(state, idx);
