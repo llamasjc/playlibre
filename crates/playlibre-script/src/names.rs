@@ -1322,6 +1322,7 @@ pub fn class_name(class: ClassKind) -> &'static str {
         ClassKind::BrickColorValue => "BrickColorValue",
         ClassKind::Sky => "Sky",
         ClassKind::Atmosphere => "Atmosphere",
+        ClassKind::Clouds => "Clouds",
         ClassKind::BloomEffect => "BloomEffect",
         ClassKind::BlurEffect => "BlurEffect",
         ClassKind::ColorCorrectionEffect => "ColorCorrectionEffect",
@@ -1591,6 +1592,7 @@ pub fn property_name(property: Property) -> &'static str {
         Property::MeshId => "MeshId",
         Property::MeshTexture => "TextureID",
         Property::OtherClass => "ClassName",
+        Property::Cover => "Cover",
     }
 }
 

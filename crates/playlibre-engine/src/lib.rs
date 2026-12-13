@@ -13,6 +13,8 @@ pub mod character;
 pub mod chat;
 mod chunks;
 #[cfg(feature = "view")]
+pub mod clouds;
+#[cfg(feature = "view")]
 mod clusters;
 pub mod coedit;
 pub mod collision_shapes;

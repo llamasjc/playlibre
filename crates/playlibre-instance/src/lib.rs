@@ -289,6 +289,8 @@ pub enum ClassKind {
     Sky,
     /// In Lighting: haze (kept for scripts).
     Atmosphere,
+    /// In Terrain: clouds.
+    Clouds,
     /// In Lighting or the camera: glow (kept for scripts).
     BloomEffect,
     /// In Lighting or the camera: blur (kept for scripts).
@@ -451,6 +453,7 @@ impl ClassKind {
         ClassKind::BrickColorValue,
         ClassKind::Sky,
         ClassKind::Atmosphere,
+        ClassKind::Clouds,
         ClassKind::BloomEffect,
         ClassKind::BlurEffect,
         ClassKind::ColorCorrectionEffect,
@@ -928,6 +931,8 @@ impl ClassKind {
         const SCALE: &[Property] = &[Property::Name, Property::Scale];
         const MODEL: &[Property] = &[Property::Name, Property::PrimaryPart, Property::ModelStreamingMode];
         const ATMOSPHERE: &[Property] = &[Property::Name, Property::Density, Property::Haze, Property::Color];
+        const CLOUDS: &[Property] =
+            &[Property::Name, Property::Enabled, Property::Cover, Property::Density, Property::Color];
         const BLOOM: &[Property] = &[
             Property::Name,
             Property::Enabled,
@@ -1218,6 +1223,7 @@ impl ClassKind {
             ClassKind::Animation => ANIMATION,
             ClassKind::Model => MODEL,
             ClassKind::Atmosphere => ATMOSPHERE,
+            ClassKind::Clouds => CLOUDS,
             ClassKind::BloomEffect => BLOOM,
             ClassKind::ColorCorrectionEffect => COLOR_CORRECTION,
             ClassKind::SelectionBox => SELECTION_BOX,
@@ -1346,7 +1352,8 @@ impl ClassKind {
             | Property::C1Orientation => PropertyValue::Vec3(Vec3::ZERO),
             Property::DesiredAngle => PropertyValue::Number(0.0),
             Property::PrimaryPart => PropertyValue::Ref(None),
-            Property::Density => PropertyValue::Number(0.395),
+            Property::Density => PropertyValue::Number(if self == ClassKind::Clouds { 0.7 } else { 0.395 }),
+            Property::Cover => PropertyValue::Number(0.5),
             Property::Haze | Property::Contrast | Property::Saturation => PropertyValue::Number(0.0),
             Property::BloomIntensity => PropertyValue::Number(1.0),
             Property::BloomSize => PropertyValue::Number(24.0),
@@ -1510,6 +1517,7 @@ impl ClassKind {
                 ClassKind::UIStroke => Color3::new(0.0, 0.0, 0.0),
                 ClassKind::SpringConstraint => Color3::from_rgb8(200, 200, 210),
                 ClassKind::Atmosphere => Color3::from_rgb8(199, 199, 199),
+                ClassKind::Clouds => Color3::WHITE,
                 ClassKind::Beam | ClassKind::Trail => Color3::WHITE,
                 _ => Color3::MEDIUM_GREY,
             }),
@@ -1625,6 +1633,7 @@ impl ClassKind {
             ClassKind::BrickColorValue => "brick_color_value",
             ClassKind::Sky => "sky",
             ClassKind::Atmosphere => "atmosphere",
+            ClassKind::Clouds => "clouds",
             ClassKind::BloomEffect => "bloom_effect",
             ClassKind::BlurEffect => "blur_effect",
             ClassKind::ColorCorrectionEffect => "color_correction_effect",

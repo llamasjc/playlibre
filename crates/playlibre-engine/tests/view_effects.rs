@@ -198,3 +198,32 @@ fn the_moon_is_round_and_stars_differ() {
     assert!(shines.iter().any(|s| *s < 0.3) && shines.iter().any(|s| *s > 0.7));
     assert!(star_colour(1, bevy::math::Vec3::new(1.0, -0.05, 0.0))[3] == 0.0, "stars fade at the horizon");
 }
+
+#[test]
+fn clouds_follow_terrain_clouds() {
+    use playlibre_engine::clouds::cloud_cover;
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    assert!(cloud_cover(&tree).is_some());
+    let terrain = match tree.find_first_child_of_class(ws, ClassKind::Terrain).ok().flatten() {
+        Some(t) => t,
+        None => add(&mut tree, ClassKind::Terrain, ws),
+    };
+    let clouds = add(&mut tree, ClassKind::Clouds, terrain);
+    tree.set(clouds, Property::Cover, PropertyValue::Number(0.9)).unwrap();
+    let c = cloud_cover(&tree).unwrap();
+    assert_eq!((c.cover, c.density), (0.9, 0.7));
+    tree.set(clouds, Property::Enabled, PropertyValue::Bool(false)).unwrap();
+    assert!(cloud_cover(&tree).is_none());
+}
+
+#[test]
+fn cloud_noise_repeats() {
+    let size = 16;
+    let n = playlibre_engine::clouds::cloud_noise(size);
+    assert_eq!(n.len(), (size * size * size * 2) as usize);
+    let at = |x: u32, y: u32, z: u32| n[((z * size * size + y * size + x) * 2) as usize] as i32;
+    let edge = (0..size).map(|y| (at(0, y, 3) - at(size - 1, y, 3)).abs()).max().unwrap();
+    let inside = (0..size).map(|y| (at(5, y, 3) - at(4, y, 3)).abs()).max().unwrap();
+    assert!(edge <= inside + 40, "wraps smoothly: {edge} vs {inside}");
+}

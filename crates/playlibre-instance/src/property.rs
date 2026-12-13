@@ -362,7 +362,7 @@ pub enum Property {
     DesiredAngle,
     /// On a model: the part its pivot follows (and that PivotTo moves it by).
     PrimaryPart,
-    /// On an atmosphere: how thick the haze is, 0 to 1.
+    /// On an atmosphere: how thick the haze is, 0 to 1. On clouds: how thick they are.
     Density,
     /// On an atmosphere: extra haze towards the horizon, 0 to 10.
     Haze,
@@ -432,6 +432,8 @@ pub enum Property {
     /// On an [`Other`](crate::ClassKind::Other) instance: the name of the
     /// class it stands for.
     OtherClass,
+    /// On clouds: how much of the sky they cover, 0 to 1.
+    Cover,
 }
 
 /// The value of a property.
@@ -517,6 +519,7 @@ impl Property {
             | Property::Scale
             | Property::DesiredAngle
             | Property::Density
+            | Property::Cover
             | Property::Haze
             | Property::BloomIntensity
             | Property::BloomSize
@@ -917,6 +920,7 @@ impl Property {
         Property::MeshId,
         Property::MeshTexture,
         Property::OtherClass,
+        Property::Cover,
     ];
 
     /// A stable name for files. Never shown to scripts; never change these.
@@ -1148,6 +1152,7 @@ impl Property {
             Property::MeshId => "mesh_id",
             Property::MeshTexture => "mesh_texture",
             Property::OtherClass => "other_class",
+            Property::Cover => "cover",
         }
     }
 

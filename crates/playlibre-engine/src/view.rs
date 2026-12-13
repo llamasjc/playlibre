@@ -1789,6 +1789,23 @@ impl GraphicsQuality {
         self.look() >= if self.phone { 8 } else { 4 }
     }
 
+    /// How the clouds are drawn: steps through them and towards the sun, or
+    /// `Some((0, 0))` for one flat layer. `None` draws none.
+    pub fn clouds(&self) -> Option<(u32, u32)> {
+        let level = self.look();
+        if level <= 1 || self.software {
+            return None;
+        }
+        if self.phone || WEB || level <= 3 {
+            return Some((0, 0));
+        }
+        Some(match level {
+            4..=6 => (24, 3),
+            7 | 8 => (40, 4),
+            _ => (64, 6),
+        })
+    }
+
     /// How many point and spot lights are drawn (the nearest ones).
     pub fn lights(&self) -> usize {
         Self::LIGHTS[self.index()]

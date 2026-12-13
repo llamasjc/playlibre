@@ -32,6 +32,7 @@ pub(crate) fn build(app: &mut App) {
         )
             .after(EngineSet::Sync),
     );
+    crate::clouds::build(app);
 }
 
 /// The first enabled `class` inside Lighting or the workspace's camera.
@@ -887,6 +888,7 @@ fn glow_material(colour: Color, alpha: f32) -> StandardMaterial {
         unlit: true,
         fog_enabled: false,
         cull_mode: None,
+        depth_bias: -SKY_DISTANCE * 0.7,
         ..default()
     }
 }
