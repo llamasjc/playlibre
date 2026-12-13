@@ -144,6 +144,7 @@ fn color_block(block: &Block) -> [u8; 8] {
             continue;
         }
         let mut bits = 0u32;
+        #[allow(clippy::needless_range_loop)]
         for i in 0..16 {
             let k = u32::from(fits[half(flip, i)].picks[i]);
             let n = (i % 4) * 4 + i / 4;

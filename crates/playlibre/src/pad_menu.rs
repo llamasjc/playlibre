@@ -127,10 +127,11 @@ pub fn navigate(
 pub fn follow_focus(mut contexts: EguiContexts, mut focus: ResMut<PadFocus>) -> Result {
     let ctx = contexts.ctx_mut()?;
     let now = ctx.memory(|m| m.focused());
-    if now != focus.last && std::mem::take(&mut focus.moved) {
-        if let Some(response) = now.and_then(|id| ctx.read_response(id)) {
-            response.scroll_to_me(None);
-        }
+    if now != focus.last
+        && std::mem::take(&mut focus.moved)
+        && let Some(response) = now.and_then(|id| ctx.read_response(id))
+    {
+        response.scroll_to_me(None);
     }
     focus.last = now;
     Ok(())

@@ -212,11 +212,11 @@ fn noise_image() -> Image {
 fn ball_mesh() -> Mesh {
     let mut mesh = Sphere::new(1.0).mesh().uv(32, 18);
     if let Some(Indices::U32(i)) = mesh.indices_mut() {
-        for t in i.chunks_exact_mut(3) {
+        for t in i.as_chunks_mut::<3>().0 {
             t.swap(1, 2);
         }
     } else if let Some(Indices::U16(i)) = mesh.indices_mut() {
-        for t in i.chunks_exact_mut(3) {
+        for t in i.as_chunks_mut::<3>().0 {
             t.swap(1, 2);
         }
     }

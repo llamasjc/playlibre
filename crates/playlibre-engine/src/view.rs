@@ -3242,6 +3242,7 @@ fn forward_keys(
 }
 
 /// WASD relative to where the camera faces, Space to jump.
+#[allow(clippy::too_many_arguments)]
 fn play_input(
     engine: NonSend<EngineState>,
     capture: Res<InputCapture>,

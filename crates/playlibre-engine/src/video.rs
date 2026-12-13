@@ -312,7 +312,7 @@ fn to_rgba(frame: &plmpeg::Frame, out: &mut Vec<u8>) {
         let cb_row = &frame.cb.data[(row / 2) * frame.cb.width..];
         let cr_row = &frame.cr.data[(row / 2) * frame.cr.width..];
         let line = &mut out[row * w * 4..(row + 1) * w * 4];
-        for (col, px) in line.chunks_exact_mut(4).enumerate() {
+        for (col, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let y = (i32::from(y_row[col]) - 16) * 298;
             let cb = i32::from(cb_row[col / 2]) - 128;
             let cr = i32::from(cr_row[col / 2]) - 128;
