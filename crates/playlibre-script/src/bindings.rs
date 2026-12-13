@@ -360,6 +360,8 @@ pub(crate) struct Host {
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
     values_heard: RefCell<foldhash::HashMap<InstanceId, u32>>,
+    /// Server messages to this computer's own player, handed over next step.
+    pub(crate) to_client: RefCell<Vec<(InstanceId, MultiValue)>>,
     pub(crate) tree: crate::parallel::TreeHandle,
     connections: RefCell<Connections>,
     next_connection: Cell<u64>,
@@ -2860,6 +2862,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         instance_cache: RefCell::new(None),
         fill_instances: RefCell::new(None),
         values_heard: RefCell::new(Default::default()),
+        to_client: RefCell::new(Vec::new()),
         lanes: shares.lanes,
     })
     .map_err(|_| mlua::Error::runtime("the host state is already installed"))?;

@@ -1364,6 +1364,14 @@ pub(crate) fn fire_args_everywhere(
     fire_args(lua, signal, first, args);
 }
 
+/// Hands over the server's messages to this computer's player from the last step.
+pub(crate) fn deliver_to_client(lua: &Lua) {
+    let queued = std::mem::take(&mut *host(lua).to_client.borrow_mut());
+    for (remote, args) in queued {
+        fire_args_everywhere(lua, SignalKind::ClientEvent(remote), None, args);
+    }
+}
+
 pub(crate) fn fire_args(lua: &Lua, signal: SignalKind, first: Option<InstanceId>, args: MultiValue) {
     fire(lua, signal, || {
         let mut all = MultiValue::new();
@@ -1451,7 +1459,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         }
         // Local scripts here belong to the local player; other players are elsewhere.
         if Some(player) == local_player(lua) {
-            fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args);
+            host(lua).to_client.borrow_mut().push((this.0, args));
         } else if role(lua) == NetRole::Server {
             let args = crate::net::encode_args(&args)?;
             crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: Some(player), args });
@@ -1470,10 +1478,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                 let json = crate::net::encode_args(&args)?;
                 crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: None, args: json });
                 if local_player(lua).is_some() {
-                    fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args);
+                    host(lua).to_client.borrow_mut().push((this.0, args));
                 }
             }
-            NetRole::Solo => fire_args_everywhere(lua, SignalKind::ClientEvent(this.0), None, args),
+            NetRole::Solo => host(lua).to_client.borrow_mut().push((this.0, args)),
         }
         Ok(())
     });

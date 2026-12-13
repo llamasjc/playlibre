@@ -720,11 +720,11 @@ fn remote_and_bindable_events_carry_values() {
     "##,
     );
     let out = printed(&rt);
-    assert_eq!(
-        &out[..4],
-        ["server got Sam hello 5", "client got thanks", "client got everyone", "bindable 3 1 nil three"]
-    );
-    assert!(out[4].starts_with("false") && out[4].contains("FireServer is not a valid member"), "{out:?}");
+    assert_eq!(&out[..2], ["server got Sam hello 5", "bindable 3 1 nil three"]);
+    assert!(out[2].starts_with("false") && out[2].contains("FireServer is not a valid member"), "{out:?}");
+    assert_eq!(out.len(), 3);
+    rt.step(0.05);
+    assert_eq!(printed(&rt), ["client got thanks", "client got everyone"]);
 }
 
 #[test]

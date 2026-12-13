@@ -326,6 +326,9 @@ pub(crate) fn step(main: &Lua, dt: f64) -> Vec<ScriptError> {
 pub(crate) fn advance(main: &Lua, dt: f64) -> Vec<ScriptError> {
     let vms = all_vms(main);
     stop_disabled(&vms);
+    for vm in &vms {
+        crate::services::deliver_to_client(vm);
+    }
     // Messages sent since the last step are handled in this one.
     let mut errors = deliver_mail(&vms);
     errors.extend(crate::bindings::step(main, dt));
