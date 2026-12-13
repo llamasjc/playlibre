@@ -1757,6 +1757,10 @@ impl GraphicsQuality {
         cfg!(not(target_arch = "wasm32")) && !self.phone && self.look() >= 9
     }
 
+    pub fn sorted_glass(&self) -> bool {
+        !self.phone && !self.software && self.look() >= 6
+    }
+
     pub fn bloom(&self) -> bool {
         self.look() >= if self.phone { 8 } else { 6 }
     }
@@ -1833,7 +1837,8 @@ fn auto_quality(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut quality: ResMut<GraphicsQuality>,
     mut shadow_map: ResMut<bevy::light::DirectionalLightShadowMap>,
-    mut cameras: Query<(Entity, &mut Projection, &mut Msaa), With<CameraRig>>,
+    mut cameras: Query<(Entity, &mut Projection, &mut Msaa, &mut Camera3d), With<CameraRig>>,
+    gpu: Option<(Res<bevy::render::renderer::RenderAdapter>, Res<bevy::render::renderer::RenderDevice>)>,
     mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig), With<Sun>>,
     mut commands: Commands,
 ) {
@@ -1861,23 +1866,45 @@ fn auto_quality(
     }
     quality.applied = Some((quality.level, look));
     LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let msaa = if quality.msaa() { Msaa::Sample4 } else { Msaa::Off };
+    let oit = quality.sorted_glass()
+        && gpu.is_some_and(|(adapter, device)| {
+            bevy::core_pipeline::oit::resolve::is_oit_supported(&adapter, &device, false)
+        });
+    let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
     let fxaa = bevy::anti_alias::fxaa::Fxaa { enabled: quality.smoothing() && !quality.msaa(), ..default() };
-    for (entity, mut projection, mut samples) in &mut cameras {
+    for (entity, mut projection, mut samples, mut camera) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
             p.far = lens_reach(quality.view_distance(), p.fov);
         }
-        samples.set_if_neq(msaa);
-        let mut camera = commands.entity(entity);
-        camera.insert((quality.shadow_filter(), fxaa.clone()));
+        let mut entity = commands.entity(entity);
+        entity.insert((quality.shadow_filter(), fxaa.clone()));
         if quality.ambient_occlusion() {
-            camera.insert(ambient_occlusion());
+            entity.insert(ambient_occlusion());
         } else {
-            camera.remove::<(
+            entity.remove::<(
                 bevy::pbr::ScreenSpaceAmbientOcclusion,
                 bevy::core_pipeline::prepass::DepthPrepass,
                 bevy::core_pipeline::prepass::NormalPrepass,
             )>();
+        }
+        if oit {
+            camera.depth_texture_usages.0 |=
+                bevy::render::render_resource::TextureUsages::TEXTURE_BINDING.bits();
+            entity.insert(bevy::core_pipeline::oit::OrderIndependentTransparencySettings {
+                fragments_per_pixel_average: 3.0,
+                ..default()
+            });
+            samples.set_if_neq(msaa);
+        } else {
+            entity.remove::<bevy::core_pipeline::oit::OrderIndependentTransparencySettings>();
+            if *samples != msaa {
+                entity.insert(msaa);
+            }
+        }
+        if oit && quality.msaa() {
+            entity.insert(bevy::anti_alias::smaa::Smaa::default());
+        } else {
+            entity.remove::<bevy::anti_alias::smaa::Smaa>();
         }
     }
     let (cascades, size) = quality.shadow_detail();
