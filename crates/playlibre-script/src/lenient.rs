@@ -1159,10 +1159,19 @@ pub(crate) fn refresh_action_labels(lua: &Lua) -> Vec<crate::ScriptError> {
     }
     let fired = (|| -> mlua::Result<()> {
         let list = lua.create_table()?;
-        for id in labels {
-            list.push(crate::bindings::push_instance(lua, id)?)?;
+        for id in &labels {
+            list.push(crate::bindings::push_instance(lua, *id)?)?;
         }
-        layer(lua)?.get::<Function>("refresh_action_labels")?.call::<()>(list)
+        let images: Vec<String> = layer(lua)?.get::<Function>("refresh_action_labels")?.call(list)?;
+        let host = crate::bindings::host(lua);
+        let mut tree = host.tree.borrow_mut();
+        for (id, image) in labels.into_iter().zip(images) {
+            let image = (!image.is_empty()).then_some(PropertyValue::String(image));
+            if tree.get_extra(id, names::ACTION_LABEL_IMAGE).ok().flatten() != image {
+                let _ = tree.set_extra(id, names::ACTION_LABEL_IMAGE, image);
+            }
+        }
+        Ok(())
     })();
     if let Err(err) = fired {
         crate::bindings::host(lua)

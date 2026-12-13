@@ -952,7 +952,15 @@ fn input_actions_take_controller_sticks_triggers_and_labels() {
     rt.set_devices(Devices { gamepad: true, last: UserInputType::Gamepad1, ..Default::default() });
     let errors = rt.refresh_action_labels();
     assert!(errors.is_empty(), "{errors:?}");
-    run(&rt, "print(_G.label.Text)");
+    run(&rt, "print(_G.label.Text) _G.label.InputAction:GetChildren()[2].DisplayImage = 'rbxassetid://7'");
+    let errors = rt.refresh_action_labels();
+    assert!(errors.is_empty(), "{errors:?}");
+    {
+        let tree = rt.tree().borrow();
+        let label = tree.descendants_of_class(tree.root(), ClassKind::TextLabel)[0];
+        let image = tree.get_extra(label, playlibre_script::names::ACTION_LABEL_IMAGE).unwrap();
+        assert_eq!(image, Some(playlibre_instance::PropertyValue::String("rbxassetid://7".into())));
+    }
     assert_eq!(
         printed(&rt),
         [

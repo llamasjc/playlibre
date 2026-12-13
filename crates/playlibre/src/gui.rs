@@ -1066,7 +1066,10 @@ fn draw_image(
     darker: bool,
     hovered: bool,
 ) {
-    let mut name = tree.get_string(id, Property::Image).unwrap_or_default().to_owned();
+    let mut name = match action_image(tree, id) {
+        Some(image) => image,
+        None => tree.get_string(id, Property::Image).unwrap_or_default().to_owned(),
+    };
     // A button shows its HoverImage, when it has one, while pointed at.
     if hovered
         && let Ok(Some(PropertyValue::String(hover))) = tree.get_extra(id, "HoverImage")
@@ -1085,11 +1088,15 @@ fn draw_image(
         shown.min + uv.min.to_vec2() * shown.size(),
         shown.min + uv.max.to_vec2() * shown.size(),
     );
-    let mut tint = tree.get_color(id, Property::ImageColor).unwrap_or(Color3::WHITE);
+    let mut tint = tree
+        .get_color(id, Property::ImageColor)
+        .or_else(|| extra_color(tree, id, "ImageColor3"))
+        .unwrap_or(Color3::WHITE);
     if darker {
         tint = tint.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
     }
-    let alpha = 1.0 - tree.get_number(id, Property::ImageTransparency).unwrap_or(0.0) as f32;
+    let transparency = tree.get_number(id, Property::ImageTransparency).map(|n| n as f32);
+    let alpha = 1.0 - transparency.or_else(|| extra_number(tree, id, "ImageTransparency")).unwrap_or(0.0);
     if alpha <= 0.0 {
         return;
     }
@@ -1145,6 +1152,14 @@ fn draw_image(
         mesh.indices.extend([0, 1 + i, 1 + (i + 1) % n]);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The picture an input action label shows instead of its text, if any.
+fn action_image(tree: &InstanceTree, id: InstanceId) -> Option<String> {
+    match tree.get_extra(id, playlibre_script::names::ACTION_LABEL_IMAGE) {
+        Ok(Some(PropertyValue::String(image))) if !image.is_empty() => Some(image),
+        _ => None,
+    }
 }
 
 fn is_text(class: ClassKind) -> bool {
@@ -1234,7 +1249,8 @@ fn draw_children(
             if class == ClassKind::Frame && crate::video_frame::is_video(tree, child) {
                 crate::video_frame::draw(painter, tree, child, r);
             }
-            if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) {
+            let action_image = class == ClassKind::TextLabel && action_image(tree, child).is_some();
+            if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) || action_image {
                 draw_image(
                     painter,
                     tree,
@@ -1263,7 +1279,7 @@ fn draw_children(
                 }
             }
             let inner = padded(tree, child, r, k);
-            if !text.is_empty() && text_alpha > 0.0 {
+            if !text.is_empty() && text_alpha > 0.0 && !action_image {
                 let clipped = painter.with_clip_rect(r.intersect(painter.clip_rect()));
                 let outline = stroke.filter(|_| on_text).or_else(|| {
                     text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))

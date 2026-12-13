@@ -139,6 +139,9 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
 /// a stand-in was made as, so scripts see that class.
 pub const STAND_IN: &str = "ClassName";
 
+/// The picture an input action label shows, kept on it for drawing.
+pub const ACTION_LABEL_IMAGE: &str = "ResolvedImageContent";
+
 /// Extras on a `SpecialMesh`, for the engine to draw it by: the name of its
 /// `MeshType` and its `Scale`.
 pub const MESH_TYPE: &str = "MeshType";

@@ -3945,12 +3945,15 @@ add(getters, "InputActionLabel", {
 })
 
 function L.refresh_action_labels(labels)
-	for _, label in ipairs(labels) do
+	local images = {}
+	for i, label in ipairs(labels) do
 		local text = label.ResolvedText
 		if label.Text ~= text then
 			label.Text = text
 		end
+		images[i] = label.ResolvedImageContent
 	end
+	return images
 end
 
 -- Ordered data stores, kept in one value of an ordinary data store. As
