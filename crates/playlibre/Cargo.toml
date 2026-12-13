@@ -46,6 +46,7 @@ mimalloc.workspace = true
 # it hasn't been tried there.
 bevy_egui = { version = "0.43", default-features = false, features = ["manage_clipboard", "accesskit"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+wgpu = { version = "30", default-features = false }
 
 # Linux screen readers listen over D-Bus (AT-SPI).
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]

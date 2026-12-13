@@ -61,6 +61,8 @@ mod rich_text;
 mod safe_area;
 mod saved_data;
 mod server;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod shader_cache;
 mod shared_on_hub;
 mod smoke;
 mod social;
@@ -595,6 +597,8 @@ pub fn run() {
     if !MOBILE {
         app.add_systems(Last, pace_menus);
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    app.add_plugins(shader_cache::ShaderCachePlugin);
     if MOBILE {
         app.insert_resource(bevy::winit::WinitSettings {
             focused_mode: bevy::winit::UpdateMode::Continuous,

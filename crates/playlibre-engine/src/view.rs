@@ -1098,6 +1098,8 @@ pub static LOADING_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// Set by the app while its menus cover the whole window.
 pub static MENU_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub static LOOK_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Whether the 3D view isn't being drawn: a loading screen covers it, or
 /// the game turned 3D rendering off.
 pub fn view_hidden() -> bool {
@@ -1844,6 +1846,7 @@ fn auto_quality(
         quality.smoothing_dropped = true;
     }
     quality.applied = Some((quality.level, look));
+    LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let msaa = if quality.msaa() { Msaa::Sample4 } else { Msaa::Off };
     let fxaa = bevy::anti_alias::fxaa::Fxaa { enabled: quality.smoothing() && !quality.msaa(), ..default() };
     for (entity, mut projection, mut samples) in &mut cameras {

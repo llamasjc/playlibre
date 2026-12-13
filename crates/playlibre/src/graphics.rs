@@ -18,11 +18,7 @@ use bevy::render::settings::{Backends, RenderCreation, WgpuLimits, WgpuSettings}
 
 /// Bevy's renderer, set up for this device.
 pub fn render_plugin() -> RenderPlugin {
-    RenderPlugin {
-        render_creation: creation(),
-        synchronous_pipeline_compilation: !crate::MOBILE,
-        ..Default::default()
-    }
+    RenderPlugin { render_creation: creation(), ..Default::default() }
 }
 
 fn creation() -> RenderCreation {
