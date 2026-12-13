@@ -282,6 +282,7 @@ pub struct InstanceTree {
     /// name: the first child of each name. Dropped for a parent whenever its
     /// children or their names change, and rebuilt when next asked.
     child_names: Cache<foldhash::HashMap<InstanceId, foldhash::HashMap<String, InstanceId>>>,
+    nav: Cache<crate::pathfind::NavMeshes>,
 }
 
 /// A cache the tree fills in as it is read. Behind a lock, so that a tree
@@ -469,6 +470,7 @@ impl InstanceTree {
             part_index: Default::default(),
             kind_counts: Vec::new(),
             child_names: Default::default(),
+            nav: Default::default(),
         };
         tree.root = tree.alloc(InstanceData::new(ClassKind::DataModel, "Game".into()));
         tree.data_mut(tree.root).expect("root exists").parent_locked = true;
@@ -1435,6 +1437,22 @@ impl InstanceTree {
         let mut index = self.part_index.borrow_mut();
         index.refresh(self);
         index.near_box(lo, hi)
+    }
+
+    /// [`find_path`](crate::pathfind::find_path) among everything but
+    /// characters, on the world's navmesh.
+    pub fn find_path(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        agent: crate::pathfind::Agent,
+    ) -> Option<Vec<crate::pathfind::Waypoint>> {
+        self.nav.borrow_mut().find_path(self, start, goal, agent)
+    }
+
+    /// How many navmesh tiles are baked.
+    pub fn nav_tiles(&self) -> usize {
+        self.nav.borrow_mut().tiles()
     }
 
     /// The log of instances that may have moved: its epoch and the entries

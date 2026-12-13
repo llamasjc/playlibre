@@ -7,6 +7,10 @@
 //! at most a step up (or a jump up, if it can jump), or any distance down
 //! (up to [`MAX_DROP`]). Several floors work: each cell's ground is found
 //! from the height of the cell it was reached from.
+//!
+//! Where each step lands is kept in a navmesh of tiles, one per area, for
+//! later searches. A tile is dropped when a part or terrain in it changes,
+//! and baked again when next walked over.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -14,6 +18,7 @@ use std::collections::BinaryHeap;
 use foldhash::{HashMap, HashMapExt};
 
 use crate::geometry::{Region, ray_part};
+use crate::voxels::Voxels;
 use crate::{ClassKind, InstanceId, InstanceTree, Property, Rotation, Vec3};
 
 /// The size of a grid cell, in studs.
@@ -22,10 +27,18 @@ pub const CELL: f32 = 1.0;
 pub const MAX_DROP: f32 = 20.0;
 /// How many cells the search looks at before giving up.
 const MAX_VISITS: usize = 40_000;
-/// How far above or below the start and the goal the world is looked at.
-const CLIMB: f32 = 120.0;
 /// How far past the start and the goal the search may wander, in cells.
 const MARGIN: i32 = 40;
+/// A tile's width, in cells.
+const TILE: i32 = 16;
+/// A tile's height, in studs.
+const BAND: f32 = 256.0;
+/// How far above and below its band a tile looks.
+const BAND_MARGIN: f32 = 128.0;
+/// The most tiles kept for one agent.
+const MOST_TILES: usize = 4096;
+/// The most agent shapes kept.
+const MOST_AGENTS: usize = 16;
 
 /// What is walking: how wide and tall it is, and how high it can get up.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,15 +67,13 @@ pub struct Waypoint {
     pub jump: bool,
 }
 
-/// The solid things the search has to walk on and around.
-struct World<'a> {
-    tree: &'a InstanceTree,
+/// The solid things the search has to walk on and around in one tile.
+struct World {
     parts: Vec<(InstanceId, Region, Vec3, Vec3)>,
     /// Which parts are over each 8 by 8 stud patch of ground.
     buckets: HashMap<(i32, i32), Vec<usize>>,
     /// Parts too big to bucket (a map-sized floor), checked everywhere.
     huge: Vec<usize>,
-    terrain: Option<&'a crate::voxels::Voxels>,
 }
 
 const BUCKET: f32 = 8.0;
@@ -71,10 +82,9 @@ fn bucket_of(x: f32, z: f32) -> (i32, i32) {
     ((x / BUCKET).floor() as i32, (z / BUCKET).floor() as i32)
 }
 
-impl<'a> World<'a> {
-    /// The world's parts that might be in the box from `lo` to `hi` (where
-    /// the search can go), and its terrain.
-    fn new(tree: &'a InstanceTree, lo: Vec3, hi: Vec3, keep: &impl Fn(InstanceId) -> bool) -> Self {
+impl World {
+    /// The world's parts that might be in the box from `lo` to `hi`.
+    fn new(tree: &InstanceTree, lo: Vec3, hi: Vec3, keep: &dyn Fn(InstanceId) -> bool) -> Self {
         let mut parts = Vec::new();
         let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         let mut huge = Vec::new();
@@ -87,8 +97,7 @@ impl<'a> World<'a> {
             }
             let Some(region) = Region::of_part(tree, part) else { continue };
             let (low, high) = region.bounds();
-            if low.x > hi.x || high.x < lo.x || low.y > hi.y || high.y < lo.y || low.z > hi.z || high.z < lo.z
-            {
+            if !overlaps((low, high), (lo, hi)) {
                 continue;
             }
             let index = parts.len();
@@ -108,9 +117,7 @@ impl<'a> World<'a> {
                 }
             }
         }
-        let terrain =
-            tree.terrain().filter(|t| keep(*t)).and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty());
-        Self { tree, parts, buckets, huge, terrain }
+        Self { parts, buckets, huge }
     }
 
     fn near(&self, x: f32, z: f32) -> impl Iterator<Item = &usize> {
@@ -119,7 +126,7 @@ impl<'a> World<'a> {
 
     /// The height of the highest ground at (x, z) at or below `from`, no
     /// more than `depth` below it.
-    fn ground(&self, x: f32, z: f32, from: f32, depth: f32) -> Option<f32> {
+    fn ground(&self, ground: &Ground, x: f32, z: f32, from: f32, depth: f32) -> Option<f32> {
         let origin = Vec3::new(x, from, z);
         let down = Vec3::new(0.0, -1.0, 0.0);
         let mut best = depth;
@@ -128,14 +135,14 @@ impl<'a> World<'a> {
             if low.y > from || x < low.x || x > high.x || z < low.z || z > high.z {
                 continue;
             }
-            if let Some((t, normal)) = ray_part(self.tree, part, origin, down)
+            if let Some((t, normal)) = ray_part(ground.tree, part, origin, down)
                 && t <= best
                 && normal.y > 0.5
             {
                 best = t;
             }
         }
-        if let Some(voxels) = self.terrain
+        if let Some(voxels) = ground.terrain
             && let Some((t, normal, _)) = voxels.raycast(origin, down, best)
             && normal.y > 0.5
         {
@@ -145,9 +152,9 @@ impl<'a> World<'a> {
     }
 
     /// Whether an agent standing at (x, ground, z) has room.
-    fn room(&self, x: f32, ground: f32, z: f32, agent: &Agent) -> bool {
+    fn room(&self, ground: &Ground, x: f32, y: f32, z: f32, agent: &Agent) -> bool {
         let tall = (agent.height - agent.step).max(0.5);
-        let center = Vec3::new(x, ground + agent.step + 0.05 + tall / 2.0, z);
+        let center = Vec3::new(x, y + agent.step + 0.05 + tall / 2.0, z);
         let half = Vec3::new(agent.radius - 0.05, tall / 2.0, agent.radius - 0.05);
         let space = Region::Box { center, rot: Rotation::IDENTITY, half };
         let (low, high) = space.bounds();
@@ -171,21 +178,13 @@ impl<'a> World<'a> {
         // which is cheaper than keeping track.)
         for list in lists {
             for &i in list {
-                {
-                    let (_, region, plow, phigh) = self.parts[i];
-                    let apart = plow.x > high.x
-                        || phigh.x < low.x
-                        || plow.y > high.y
-                        || phigh.y < low.y
-                        || plow.z > high.z
-                        || phigh.z < low.z;
-                    if !apart && region.overlaps(space) {
-                        return false;
-                    }
+                let (_, region, plow, phigh) = self.parts[i];
+                if overlaps((plow, phigh), (low, high)) && region.overlaps(space) {
+                    return false;
                 }
             }
         }
-        if let Some(voxels) = self.terrain {
+        if let Some(voxels) = ground.terrain {
             let (x0, y0, z0) = crate::voxels::cell_at(low);
             let (x1, y1, z1) = crate::voxels::cell_at(high);
             for cx in x0..=x1 {
@@ -202,9 +201,258 @@ impl<'a> World<'a> {
     }
 }
 
+fn overlaps(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    !(a.0.x > b.1.x || a.1.x < b.0.x || a.0.y > b.1.y || a.1.y < b.0.y || a.0.z > b.1.z || a.1.z < b.0.z)
+}
+
+/// What the rays look at besides a tile's parts.
+struct Ground<'a> {
+    tree: &'a InstanceTree,
+    terrain: Option<&'a Voxels>,
+}
+
+impl<'a> Ground<'a> {
+    fn of(tree: &'a InstanceTree, keep: &dyn Fn(InstanceId) -> bool) -> Self {
+        let terrain =
+            tree.terrain().filter(|t| keep(*t)).and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty());
+        Self { tree, terrain }
+    }
+}
+
 /// A cell and the height of the ground in it (in quarter studs, so floors
 /// at different heights over the same cell are different places).
 type Node = (i32, i32, i32);
+
+/// Where a step from a node to a neighbour lands, and whether it's a jump.
+type Landing = Option<(Node, bool)>;
+
+type TileKey = (i32, i32, i32);
+
+fn tile_of(cx: i32, cz: i32, y: f32) -> TileKey {
+    (cx.div_euclid(TILE), cz.div_euclid(TILE), (y / BAND).floor() as i32)
+}
+
+/// One area of the navmesh: its parts, and the steps worked out in it.
+struct Tile {
+    lo: Vec3,
+    hi: Vec3,
+    world: World,
+    steps: HashMap<(Node, i32, i32), Landing>,
+}
+
+impl Tile {
+    fn bake(tree: &InstanceTree, key: TileKey, agent: &Agent, keep: &dyn Fn(InstanceId) -> bool) -> Self {
+        let edge = agent.radius + 4.0 * CELL;
+        let span = TILE as f32 * CELL;
+        let lo = Vec3::new(
+            key.0 as f32 * span - edge,
+            key.2 as f32 * BAND - BAND_MARGIN,
+            key.1 as f32 * span - edge,
+        );
+        let hi = Vec3::new(
+            (key.0 + 1) as f32 * span + edge,
+            (key.2 + 1) as f32 * BAND + BAND_MARGIN,
+            (key.1 + 1) as f32 * span + edge,
+        );
+        Self { lo, hi, world: World::new(tree, lo, hi, keep), steps: HashMap::new() }
+    }
+
+    fn step(&mut self, ground: &Ground, agent: &Agent, node: Node, dx: i32, dz: i32) -> Landing {
+        if let Some(landing) = self.steps.get(&(node, dx, dz)) {
+            return *landing;
+        }
+        let landing = self.work_out(ground, agent, node, dx, dz);
+        self.steps.insert((node, dx, dz), landing);
+        landing
+    }
+
+    fn work_out(&self, ground: &Ground, agent: &Agent, node: Node, dx: i32, dz: i32) -> Landing {
+        let world = &self.world;
+        let height = node.2 as f32 / 4.0;
+        let (nx, nz) = (node.0 + dx, node.1 + dz);
+        let (x, z) = (middle(nx), middle(nz));
+        let top = height + agent.step.max(agent.jump) + 0.05;
+        let floor = world.ground(ground, x, z, top, top - height + MAX_DROP)?;
+        let rise = floor - height;
+        let jump = rise > agent.step + 0.01;
+        if jump && rise > agent.jump {
+            return None;
+        }
+        if !world.room(ground, x, floor, z, agent) {
+            return None;
+        }
+        let leap = dx.abs().max(dz.abs());
+        if leap > 1 && !jump {
+            // Leaps are only for getting up onto ledges.
+            return None;
+        }
+        // A jump needs room to get up there, all the way from here.
+        if jump {
+            let (ux, uz) = (dx.signum(), dz.signum());
+            for i in 0..leap {
+                let (cx, cz) = (middle(node.0 + ux * i), middle(node.1 + uz * i));
+                if !world.room(ground, cx, floor, cz, agent) {
+                    return None;
+                }
+            }
+        }
+        Some(((nx, nz, level(floor)), jump))
+    }
+}
+
+/// The navmesh for one agent shape.
+#[derive(Default)]
+struct Mesh {
+    tiles: HashMap<TileKey, Tile>,
+    /// The parts in its tiles, and where they were when baked.
+    baked: HashMap<InstanceId, (Vec3, Vec3)>,
+}
+
+impl Mesh {
+    fn tile(
+        &mut self,
+        tree: &InstanceTree,
+        key: TileKey,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+    ) -> &mut Tile {
+        if !self.tiles.contains_key(&key) {
+            if self.tiles.len() >= MOST_TILES {
+                self.tiles.clear();
+                self.baked.clear();
+            }
+            let tile = Tile::bake(tree, key, agent, keep);
+            for &(id, _, low, high) in &tile.world.parts {
+                self.baked.insert(id, (low, high));
+            }
+            self.tiles.insert(key, tile);
+        }
+        self.tiles.get_mut(&key).expect("the tile was just baked")
+    }
+
+    fn forget(&mut self, area: (Vec3, Vec3)) {
+        self.tiles.retain(|_, tile| !overlaps((tile.lo, tile.hi), area));
+    }
+
+    fn search(
+        &mut self,
+        tree: &InstanceTree,
+        start: Vec3,
+        goal: Vec3,
+        agent: Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+    ) -> Option<Vec<Waypoint>> {
+        let ground = Ground::of(tree, keep);
+        let (sx, sz, gx, gz) = (cell(start.x), cell(start.z), cell(goal.x), cell(goal.z));
+        let (min_x, max_x) = (sx.min(gx) - MARGIN, sx.max(gx) + MARGIN);
+        let (min_z, max_z) = (sz.min(gz) - MARGIN, sz.max(gz) + MARGIN);
+        let reach = agent.height + MAX_DROP;
+        let start_ground = self.tile(tree, tile_of(sx, sz, start.y), &agent, keep).world.ground(
+            &ground,
+            start.x,
+            start.z,
+            start.y + agent.step,
+            reach,
+        )?;
+        let goal_tile = self.tile(tree, tile_of(gx, gz, goal.y), &agent, keep);
+        let goal_ground = goal_tile.world.ground(&ground, goal.x, goal.z, goal.y + agent.step, reach)?;
+        // Nowhere to stand at the goal: no need to look everywhere first.
+        if !goal_tile.world.room(&ground, middle(gx), goal_ground, middle(gz), &agent) {
+            return None;
+        }
+
+        let first: Node = (sx, sz, level(start_ground));
+        // The length of the way there over open ground: straight and diagonal
+        // steps, as the search takes them.
+        let guess = |n: Node| {
+            let (dx, dz) = (((n.0 - gx).abs()) as f32 * CELL, ((n.1 - gz).abs()) as f32 * CELL);
+            dx.max(dz)
+                + (std::f32::consts::SQRT_2 - 1.0) * dx.min(dz)
+                + (n.2 as f32 / 4.0 - goal_ground).abs()
+        };
+        let mut open = BinaryHeap::new();
+        let mut cost: HashMap<Node, f32> = HashMap::new();
+        let mut came: HashMap<Node, (Node, bool)> = HashMap::new();
+        cost.insert(first, 0.0);
+        open.push(Open { guess: guess(first), cost: 0.0, node: first });
+        let mut visits = 0;
+        let mut end = None;
+        while let Some(Open { node, .. }) = open.pop() {
+            if node.0 == gx && node.1 == gz && (node.2 as f32 / 4.0 - goal_ground).abs() <= agent.step + 0.3 {
+                end = Some(node);
+                break;
+            }
+            visits += 1;
+            if visits > MAX_VISITS {
+                return None;
+            }
+            let here = cost[&node];
+            let tile = self.tile(tree, tile_of(node.0, node.1, node.2 as f32 / 4.0), &agent, keep);
+            let mut step_to = |dx: i32, dz: i32| -> Landing {
+                let (nx, nz) = (node.0 + dx, node.1 + dz);
+                if nx < min_x || nx > max_x || nz < min_z || nz > max_z {
+                    return None;
+                }
+                tile.step(&ground, &agent, node, dx, dz)
+            };
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                // No cutting corners: a diagonal needs both sides clear.
+                if dx != 0 && dz != 0 && (step_to(dx, 0).is_none() || step_to(0, dz).is_none()) {
+                    continue;
+                }
+                // Next to a ledge there's no room to stand right under its
+                // edge, so a jump up it can start a cell or two back.
+                let mut found = step_to(dx, dz);
+                let mut leap = 1;
+                if found.is_none() && (dx == 0 || dz == 0) {
+                    for k in 2..=3 {
+                        found = step_to(dx * k, dz * k);
+                        if found.is_some() {
+                            leap = k;
+                            break;
+                        }
+                    }
+                }
+                let Some((next, jump)) = found else { continue };
+                let length = if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { leap as f32 } * CELL;
+                let climb = (next.2 - node.2).max(0) as f32 / 4.0;
+                let total = here + length + climb + if jump { 2.0 } else { 0.0 };
+                if cost.get(&next).is_none_or(|c| total < *c) {
+                    cost.insert(next, total);
+                    came.insert(next, (node, jump));
+                    open.push(Open { guess: total + guess(next), cost: total, node: next });
+                }
+            }
+        }
+        let end = end?;
+        // Walk back from the goal, then keep only the corners and the jumps.
+        let mut nodes = vec![(end, false)];
+        let mut at = end;
+        while let Some(&(before, jump)) = came.get(&at) {
+            nodes.last_mut().expect("there is a node").1 = jump;
+            nodes.push((before, false));
+            at = before;
+        }
+        nodes.reverse();
+        let point = |n: Node| Vec3::new(middle(n.0), n.2 as f32 / 4.0, middle(n.1));
+        let mut waypoints =
+            vec![Waypoint { position: Vec3::new(start.x, start_ground, start.z), jump: false }];
+        for i in 1..nodes.len() {
+            let (node, jump) = nodes[i];
+            let last = i + 1 == nodes.len();
+            let turns = !last && {
+                let (a, b, c) = (nodes[i - 1].0, node, nodes[i + 1].0);
+                (b.0 - a.0, b.1 - a.1) != (c.0 - b.0, c.1 - b.1) || nodes[i + 1].1 || (c.2 != b.2)
+            };
+            if last {
+                waypoints.push(Waypoint { position: Vec3::new(goal.x, goal_ground, goal.z), jump });
+            } else if jump || turns {
+                waypoints.push(Waypoint { position: point(node), jump });
+            }
+        }
+        Some(waypoints)
+    }
+}
 
 #[derive(PartialEq)]
 struct Open {
@@ -252,144 +500,211 @@ pub fn find_path(
     agent: Agent,
     keep: impl Fn(InstanceId) -> bool,
 ) -> Option<Vec<Waypoint>> {
-    let (sx, sz, gx, gz) = (cell(start.x), cell(start.z), cell(goal.x), cell(goal.z));
-    let (min_x, max_x) = (sx.min(gx) - MARGIN, sx.max(gx) + MARGIN);
-    let (min_z, max_z) = (sz.min(gz) - MARGIN, sz.max(gz) + MARGIN);
-    // Only what is where the search can go matters (it goes no further up
-    // or down than a long climb or a few drops).
-    let edge = agent.radius + 4.0 * CELL;
-    let lo = Vec3::new(min_x as f32 * CELL - edge, start.y.min(goal.y) - CLIMB, min_z as f32 * CELL - edge);
-    let hi = Vec3::new(
-        (max_x + 1) as f32 * CELL + edge,
-        start.y.max(goal.y) + CLIMB,
-        (max_z + 1) as f32 * CELL + edge,
-    );
-    let world = World::new(tree, lo, hi, &keep);
-    let reach = agent.height + MAX_DROP;
-    let start_ground = world.ground(start.x, start.z, start.y + agent.step, reach)?;
-    let goal_ground = world.ground(goal.x, goal.z, goal.y + agent.step, reach)?;
+    Mesh::default().search(tree, start, goal, agent, &keep)
+}
 
-    let first: Node = (sx, sz, level(start_ground));
-    // The length of the way there over open ground: straight and diagonal
-    // steps, as the search takes them.
-    let guess = |n: Node| {
-        let (dx, dz) = (((n.0 - gx).abs()) as f32 * CELL, ((n.1 - gz).abs()) as f32 * CELL);
-        dx.max(dz) + (std::f32::consts::SQRT_2 - 1.0) * dx.min(dz) + (n.2 as f32 / 4.0 - goal_ground).abs()
-    };
-    // Nowhere to stand at the goal: no need to look everywhere first.
-    if !world.room(middle(gx), goal_ground, middle(gz), &agent) {
+fn agent_key(agent: &Agent) -> [u32; 4] {
+    [agent.radius.to_bits(), agent.height.to_bits(), agent.step.to_bits(), agent.jump.to_bits()]
+}
+
+/// Whether `id` is part of a character (a model with a humanoid), which
+/// paths don't go round.
+fn in_character(tree: &InstanceTree, id: InstanceId) -> bool {
+    let workspace = tree.workspace();
+    let mut at = Some(id);
+    while let Some(here) = at {
+        if here == workspace {
+            return false;
+        }
+        if tree.find_first_child_of_class(here, ClassKind::Humanoid).ok().flatten().is_some() {
+            return true;
+        }
+        at = tree.parent(here).ok().flatten();
+    }
+    false
+}
+
+/// Where a part is for paths to go round, if they go round it.
+fn obstacle(tree: &InstanceTree, id: InstanceId) -> Option<(Vec3, Vec3)> {
+    if !tree.exists(id)
+        || tree.is_destroyed(id).unwrap_or(true)
+        || !tree.class(id).is_ok_and(|c| c.is_a(ClassKind::Part))
+        || tree.get_bool(id, Property::CanCollide) == Some(false)
+        || !tree.is_descendant_of(id, tree.workspace()).unwrap_or(false)
+        || in_character(tree, id)
+    {
         return None;
     }
-    let mut open = BinaryHeap::new();
-    let mut cost: HashMap<Node, f32> = HashMap::new();
-    let mut came: HashMap<Node, (Node, bool)> = HashMap::new();
-    // Where a step from one cell to a neighbour lands, worked out once.
-    let mut landing: HashMap<(Node, i32, i32), Option<(Node, bool)>> = HashMap::new();
-    cost.insert(first, 0.0);
-    open.push(Open { guess: guess(first), cost: 0.0, node: first });
-    let mut visits = 0;
-    let mut end = None;
-    while let Some(Open { node, .. }) = open.pop() {
-        if node.0 == gx && node.1 == gz && (node.2 as f32 / 4.0 - goal_ground).abs() <= agent.step + 0.3 {
-            end = Some(node);
-            break;
+    Region::of_part(tree, id).map(Region::bounds)
+}
+
+/// A world's navmeshes, one for each agent shape asked about, kept up to
+/// date with the world.
+#[derive(Default)]
+pub struct NavMeshes {
+    meshes: HashMap<[u32; 4], Mesh>,
+    moved_read: usize,
+    moved_epoch: u64,
+    touched_read: usize,
+    touched_epoch: u64,
+    terrain: Option<(InstanceId, u64)>,
+    prints: HashMap<(i32, i32, i32), u64>,
+    /// Each humanoid and the model it was last seen in.
+    characters: HashMap<InstanceId, InstanceId>,
+}
+
+impl Clone for NavMeshes {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for NavMeshes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NavMeshes").field("agents", &self.meshes.len()).finish()
+    }
+}
+
+impl NavMeshes {
+    /// [`find_path`] among everything but characters, on the navmesh.
+    pub fn find_path(
+        &mut self,
+        tree: &InstanceTree,
+        start: Vec3,
+        goal: Vec3,
+        agent: Agent,
+    ) -> Option<Vec<Waypoint>> {
+        self.refresh(tree);
+        if !self.meshes.contains_key(&agent_key(&agent)) && self.meshes.len() >= MOST_AGENTS {
+            self.meshes.clear();
         }
-        visits += 1;
-        if visits > MAX_VISITS {
-            return None;
+        let mesh = self.meshes.entry(agent_key(&agent)).or_default();
+        mesh.search(tree, start, goal, agent, &|part| !in_character(tree, part))
+    }
+
+    /// How many tiles are baked, over every agent shape.
+    pub fn tiles(&self) -> usize {
+        self.meshes.values().map(|m| m.tiles.len()).sum()
+    }
+
+    fn forget(&mut self, area: (Vec3, Vec3)) {
+        for mesh in self.meshes.values_mut() {
+            mesh.forget(area);
         }
-        let here = cost[&node];
-        let height = node.2 as f32 / 4.0;
-        let mut step_to = |dx: i32, dz: i32| -> Option<(Node, bool)> {
-            *landing.entry((node, dx, dz)).or_insert_with(|| {
-                let (nx, nz) = (node.0 + dx, node.1 + dz);
-                if nx < min_x || nx > max_x || nz < min_z || nz > max_z {
-                    return None;
+    }
+
+    fn start_over(&mut self, tree: &InstanceTree) {
+        self.meshes.clear();
+        self.moved_read = tree.moved_len();
+        self.moved_epoch = tree.moved_epoch();
+        self.touched_read = tree.touched_len();
+        self.touched_epoch = tree.touched_epoch();
+        self.terrain = None;
+        self.prints.clear();
+        self.characters.clear();
+        for humanoid in tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid) {
+            if let Ok(Some(model)) = tree.parent(humanoid) {
+                self.characters.insert(humanoid, model);
+            }
+        }
+    }
+
+    fn refresh(&mut self, tree: &InstanceTree) {
+        let (moved_epoch, moved) = tree.moved_since(self.moved_read);
+        let (touched_epoch, touched) = tree.touched_since(self.touched_read);
+        if self.meshes.is_empty() || moved_epoch != self.moved_epoch || touched_epoch != self.touched_epoch {
+            self.start_over(tree);
+        } else {
+            let mut ids: Vec<InstanceId> = Vec::new();
+            let mut seen = foldhash::HashSet::default();
+            for &id in moved {
+                if !seen.insert(id) {
+                    continue;
                 }
-                let (x, z) = (middle(nx), middle(nz));
-                let top = height + agent.step.max(agent.jump) + 0.05;
-                let ground = world.ground(x, z, top, top - height + MAX_DROP)?;
-                let rise = ground - height;
-                let jump = rise > agent.step + 0.01;
-                if jump && rise > agent.jump {
-                    return None;
+                ids.push(id);
+                let model = tree.class(id).is_ok_and(|c| !c.is_a(ClassKind::Part))
+                    || !tree.children(id).is_ok_and(|c| c.is_empty());
+                let mut below = Vec::new();
+                if tree.class(id).is_ok_and(|c| c == ClassKind::Humanoid) {
+                    below.extend(self.characters.remove(&id));
+                    if let Ok(Some(model)) = tree.parent(id)
+                        && tree.is_descendant_of(model, tree.workspace()).unwrap_or(false)
+                    {
+                        self.characters.insert(id, model);
+                        below.push(model);
+                    }
+                } else if model {
+                    below.push(id);
                 }
-                if !world.room(x, ground, z, &agent) {
-                    return None;
-                }
-                let leap = dx.abs().max(dz.abs());
-                if leap > 1 && !jump {
-                    // Leaps are only for getting up onto ledges.
-                    return None;
-                }
-                // A jump needs room to get up there, all the way from here.
-                if jump {
-                    let (ux, uz) = (dx.signum(), dz.signum());
-                    for i in 0..leap {
-                        let (cx, cz) = (middle(node.0 + ux * i), middle(node.1 + uz * i));
-                        if !world.room(cx, ground, cz, &agent) {
-                            return None;
+                for root in below {
+                    for d in tree.descendants(root).unwrap_or_default() {
+                        if seen.insert(d) {
+                            ids.push(d);
                         }
                     }
                 }
-                Some(((nx, nz, level(ground)), jump))
-            })
-        };
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
-            // No cutting corners: a diagonal needs both sides clear.
-            if dx != 0 && dz != 0 && (step_to(dx, 0).is_none() || step_to(0, dz).is_none()) {
-                continue;
             }
-            // Next to a ledge there's no room to stand right under its
-            // edge, so a jump up it can start a cell or two back.
-            let mut found = step_to(dx, dz);
-            let mut leap = 1;
-            if found.is_none() && (dx == 0 || dz == 0) {
-                for k in 2..=3 {
-                    found = step_to(dx * k, dz * k);
-                    if found.is_some() {
-                        leap = k;
-                        break;
-                    }
+            let moved_count = ids.len();
+            for &id in touched {
+                if seen.insert(id) {
+                    ids.push(id);
                 }
             }
-            let Some((next, jump)) = found else { continue };
-            let length = if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { leap as f32 } * CELL;
-            let climb = (next.2 - node.2).max(0) as f32 / 4.0;
-            let total = here + length + climb + if jump { 2.0 } else { 0.0 };
-            if cost.get(&next).is_none_or(|c| total < *c) {
-                cost.insert(next, total);
-                came.insert(next, (node, jump));
-                open.push(Open { guess: total + guess(next), cost: total, node: next });
+            for (i, id) in ids.into_iter().enumerate() {
+                let now = obstacle(tree, id);
+                let mut areas = Vec::new();
+                for mesh in self.meshes.values_mut() {
+                    let was = mesh.baked.get(&id).copied();
+                    if i >= moved_count && was.is_some() == now.is_some() {
+                        continue;
+                    }
+                    if was != now {
+                        areas.extend(was);
+                        areas.extend(now);
+                        mesh.baked.remove(&id);
+                    }
+                }
+                for area in areas {
+                    self.forget(area);
+                }
             }
         }
+        self.moved_read = tree.moved_len();
+        self.touched_read = tree.touched_len();
+        self.refresh_terrain(tree);
     }
-    let end = end?;
-    // Walk back from the goal, then keep only the corners and the jumps.
-    let mut nodes = vec![(end, false)];
-    let mut at = end;
-    while let Some(&(before, jump)) = came.get(&at) {
-        nodes.last_mut().expect("there is a node").1 = jump;
-        nodes.push((before, false));
-        at = before;
-    }
-    nodes.reverse();
-    let point = |n: Node| Vec3::new(middle(n.0), n.2 as f32 / 4.0, middle(n.1));
-    let mut waypoints = vec![Waypoint { position: Vec3::new(start.x, start_ground, start.z), jump: false }];
-    for i in 1..nodes.len() {
-        let (node, jump) = nodes[i];
-        let last = i + 1 == nodes.len();
-        let turns = !last && {
-            let (a, b, c) = (nodes[i - 1].0, node, nodes[i + 1].0);
-            (b.0 - a.0, b.1 - a.1) != (c.0 - b.0, c.1 - b.1) || nodes[i + 1].1 || (c.2 != b.2)
-        };
-        if last {
-            waypoints.push(Waypoint { position: Vec3::new(goal.x, goal_ground, goal.z), jump });
-        } else if jump || turns {
-            waypoints.push(Waypoint { position: point(node), jump });
+
+    fn refresh_terrain(&mut self, tree: &InstanceTree) {
+        let voxels = tree.terrain().and_then(|t| tree.voxels(t).ok().map(|v| (t, v)));
+        let now = voxels.map(|(t, v)| (t, v.version()));
+        if now == self.terrain {
+            return;
+        }
+        self.terrain = now;
+        let mut prints = HashMap::new();
+        if let Some((_, voxels)) = voxels {
+            for chunk in voxels.chunks() {
+                prints.insert(chunk, voxels.chunk_fingerprint(chunk));
+            }
+        }
+        let mut changed: Vec<(i32, i32, i32)> = Vec::new();
+        for (chunk, print) in &prints {
+            if self.prints.get(chunk) != Some(print) {
+                changed.push(*chunk);
+            }
+        }
+        for chunk in self.prints.keys() {
+            if !prints.contains_key(chunk) {
+                changed.push(*chunk);
+            }
+        }
+        self.prints = prints;
+        let side = crate::voxels::CHUNK_STUDS;
+        for (cx, cy, cz) in changed {
+            let lo = Vec3::new(cx as f32 * side, cy as f32 * side, cz as f32 * side);
+            self.forget((lo, lo + Vec3::new(side, side, side)));
         }
     }
-    Some(waypoints)
 }
 
 #[cfg(test)]
@@ -476,5 +791,61 @@ mod tests {
             block(&mut tree, pos, size);
         }
         assert!(path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn the_navmesh_is_reused_and_only_changed_tiles_are_baked_again() {
+        let mut tree = floor();
+        let wall = block(&mut tree, [10.0, 5.0, -4.0], [1.0, 10.0, 30.0]);
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        let first = tree.find_path(from, to, Agent::default()).unwrap();
+        assert_eq!(Some(&first), path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).as_ref());
+        let tiles = tree.nav_tiles();
+        assert!(tiles > 1);
+        assert_eq!(tree.find_path(from, to, Agent::default()), Some(first));
+        assert_eq!(tree.nav_tiles(), tiles);
+
+        // Far off: nothing on the way changes.
+        block(&mut tree, [-45.0, 0.5, -45.0], [1.0, 1.0, 1.0]);
+        tree.find_path(from, to, Agent::default()).unwrap();
+        assert_eq!(tree.nav_tiles(), tiles);
+
+        // The wall goes: only the tiles round it are baked again.
+        let mut nav = NavMeshes::default();
+        let far = Vec3::new(-40.0, 2.0, 40.0);
+        nav.find_path(&tree, from, to, Agent::default()).unwrap();
+        nav.find_path(&tree, far, far + Vec3::new(2.0, 0.0, 0.0), Agent::default()).unwrap();
+        let before = nav.tiles();
+        tree.set(wall, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+        nav.refresh(&tree);
+        let after = nav.tiles();
+        assert!(after > 0 && after < before, "{after} {before}");
+        let straight = nav.find_path(&tree, from, to, Agent::default()).unwrap();
+        assert_eq!(straight.len(), 2, "{straight:?}");
+        let now = nav.tiles();
+        tree.set(wall, Property::Size, PropertyValue::Vec3(Vec3::new(1.0, 10.0, 31.0))).unwrap();
+        nav.refresh(&tree);
+        assert_eq!(nav.tiles(), now);
+
+        // It comes back somewhere else.
+        tree.set(wall, Property::CanCollide, PropertyValue::Bool(true)).unwrap();
+        tree.set(wall, Property::Position, PropertyValue::Vec3(Vec3::new(12.0, 5.0, -4.0))).unwrap();
+        let round = tree.find_path(from, to, Agent::default()).unwrap();
+        assert!(round.iter().any(|w| w.position.z > 11.0), "{round:?}");
+    }
+
+    #[test]
+    fn characters_are_not_in_the_navmesh() {
+        let mut tree = floor();
+        let model = tree.create(ClassKind::Model, "Npc").unwrap();
+        tree.set_parent(model, Some(tree.workspace())).unwrap();
+        let body = block(&mut tree, [10.0, 5.0, 0.0], [1.0, 10.0, 100.0]);
+        tree.set_parent(body, Some(model)).unwrap();
+        let humanoid = tree.create(ClassKind::Humanoid, "Humanoid").unwrap();
+        tree.set_parent(humanoid, Some(model)).unwrap();
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+        tree.destroy(humanoid).unwrap();
+        assert!(tree.find_path(from, to, Agent::default()).is_none());
     }
 }

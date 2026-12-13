@@ -2,8 +2,8 @@
 //! characters that scripts walk with `MoveTo`.
 
 use mlua::{Lua, MetaMethod, Table, UserData, UserDataFields, UserDataMethods, Value};
-use playlibre_instance::pathfind::{Agent, Waypoint, find_path};
-use playlibre_instance::{ClassKind, EnumValue, InstanceId, PathStatus, PathWaypointAction};
+use playlibre_instance::pathfind::{Agent, Waypoint};
+use playlibre_instance::{EnumValue, PathStatus, PathWaypointAction};
 
 use crate::bindings::{LuaVector3, as_vector3, host};
 use crate::names::pathfinding as names;
@@ -56,20 +56,7 @@ impl UserData for Path {
                 as_vector3(&start).ok_or_else(|| runtime_err("ComputeAsync expects a Vector3 start"))?;
             let finish =
                 as_vector3(&finish).ok_or_else(|| runtime_err("ComputeAsync expects a Vector3 finish"))?;
-            let found = {
-                let host = host(lua);
-                let tree = host.tree.borrow();
-                // Characters (anything with a humanoid) are walked round by
-                // themselves, not avoided by the path.
-                let characters: Vec<InstanceId> = tree
-                    .descendants_of_class(tree.workspace(), ClassKind::Humanoid)
-                    .into_iter()
-                    .filter_map(|h| tree.parent(h).ok().flatten())
-                    .collect();
-                find_path(&tree, start, finish, this.agent, |part| {
-                    !characters.iter().any(|c| tree.is_descendant_of(part, *c).unwrap_or(false))
-                })
-            };
+            let found = host(lua).tree.borrow().find_path(start, finish, this.agent);
             match found {
                 Some(waypoints) => {
                     this.status = PathStatus::Success;
