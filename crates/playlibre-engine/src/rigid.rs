@@ -713,6 +713,7 @@ impl Rigid {
                         body.set_gravity_scale(scale, true);
                     }
                     body.reset_forces(false);
+                    body.reset_torques(false);
                     // Something (a script, a mover) changed how it moves
                     // since the last step: push it that much over this step,
                     // so a push that cancels gravity holds it exactly still.
