@@ -889,6 +889,22 @@ fn a_streamed_game_sends_each_player_only_what_is_near_them() {
 }
 
 #[test]
+fn a_player_who_draws_further_is_sent_further() {
+    let mut host = host_streamed(StreamOutBehavior::Opportunistic);
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        g.character().is_some() && has(g, &["Near"])
+    });
+    assert!(!has(&guest, &["Far"]));
+    guest.set_view_reach(1000.0);
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| has(g, &["Far"]));
+    assert!(has(&guest, &["Near"]));
+}
+
+#[test]
 fn parts_stay_once_sent_unless_streaming_out_is_opportunistic() {
     let mut host = host_streamed(StreamOutBehavior::Default);
     let port = host.host_address().unwrap().port();

@@ -2730,8 +2730,11 @@ pub(crate) struct Focus<'a> {
     /// character (or the spawn, before it), and any
     /// `RequestStreamAroundAsync` areas.
     pub(crate) points: Vec<Vec3>,
-    /// `StreamingTargetRadius`: parts this near are sent.
+    /// Parts this near are sent: `StreamingTargetRadius`, or further when
+    /// the player's computer draws further.
     pub(crate) radius: f32,
+    /// `StreamingTargetRadius`: changes this near go most often.
+    pub(crate) near: f32,
     /// How far parts already sent may go before they're let go:
     /// `StreamOutBehavior.Opportunistic` lets go of them a little past the
     /// radius; otherwise they stay (they'd only go when memory ran low).
@@ -2822,14 +2825,16 @@ impl Focus<'_> {
 
     /// How many steps apart changes go to something this far away.
     fn every(&self, distance: f32) -> u64 {
-        if distance <= self.radius * 0.25 {
+        if distance <= self.near * 0.25 {
             1
-        } else if distance <= self.radius * 0.6 {
+        } else if distance <= self.near * 0.6 {
             3
-        } else if distance <= self.radius {
+        } else if distance <= self.near {
             8
-        } else {
+        } else if distance <= self.radius {
             20
+        } else {
+            30
         }
     }
 
@@ -4756,11 +4761,12 @@ impl PlaySession {
             let mut points: Vec<Vec3> = peer.stream_requests.iter().map(|(at, _)| *at).collect();
             let centre = focus_of(&t, player).unwrap_or(spawn);
             points.push(centre);
-            let radius = radius.max(peer.reach);
+            let far = radius.max(peer.reach);
             let focus = Focus {
                 points,
-                radius,
-                keep: if opportunistic { radius * 1.5 } else { keep },
+                radius: far,
+                near: radius,
+                keep: if opportunistic { far * 1.5 } else { keep },
                 always: always.clone(),
                 persistent: peer.persistent.clone(),
                 budget: if peer.fresh { STREAM_FIRST } else { STREAM_STEP },
@@ -6390,6 +6396,7 @@ mod tests {
         let mut focus = Focus {
             points: vec![Vec3::new(0.0, 0.0, 0.0)],
             radius: 1024.0,
+            near: 1024.0,
             keep: 1536.0,
             always: HashSet::new(),
             persistent: HashSet::new(),
@@ -6428,6 +6435,7 @@ mod tests {
             let focus = Focus {
                 points: vec![Vec3::ZERO],
                 radius: 256.0,
+                near: 256.0,
                 keep: f32::INFINITY,
                 always: HashSet::new(),
                 persistent: HashSet::new(),
