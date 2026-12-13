@@ -181,6 +181,7 @@ pub(crate) struct Rigid {
     steadied: HashSet<RigidBodyHandle>,
     /// The terrain version, and the chunks holding water then.
     water_chunks: Option<(u64, HashSet<Chunk>)>,
+    idle: bool,
 }
 
 /// How heavy water is for its size, in the same units as a part's density
@@ -275,6 +276,14 @@ fn id_bits(id: InstanceId) -> u128 {
 }
 
 /// The reference platform's cylinders lie along their X axis; the engine's stand up along Y.
+fn set_friction(colliders: &mut ColliderSet, handle: ColliderHandle, friction: f32) {
+    if colliders.get(handle).is_some_and(|c| c.friction() != friction)
+        && let Some(c) = colliders.get_mut(handle)
+    {
+        c.set_friction(friction);
+    }
+}
+
 fn shape_for(size: Vec3, shape: PartShape) -> (SharedShape, Pose) {
     let h = GVec3::new(size.x, size.y, size.z) * 0.5;
     let h = h.max(GVec3::splat(0.01));
@@ -597,6 +606,11 @@ impl Rigid {
         dt: f32,
     ) -> Vec<Moved> {
         self.setup();
+        if joints.is_empty() && !specs.iter().any(|s| matches!(s.role, Role::Dynamic | Role::Member { .. })) {
+            self.idle = true;
+            self.grounded.clear();
+            return Vec::new();
+        }
         self.sync_terrain(voxels, specs);
         let live: HashSet<InstanceId> = specs.iter().map(|s| s.id).collect();
         let gone: Vec<InstanceId> = self.parts.keys().filter(|id| !live.contains(*id)).copied().collect();
@@ -644,34 +658,29 @@ impl Rigid {
                 }
             }
             let Some(entry) = self.parts.get_mut(&spec.id) else { continue };
-            if let Some(c) = self.world.colliders.get_mut(entry.collider)
-                && c.friction() != spec.friction
-            {
-                c.set_friction(spec.friction);
-            }
+            set_friction(&mut self.world.colliders, entry.collider, spec.friction);
             let Some(handle) = entry.body else { continue };
             let moved = entry.pose != (spec.pos, spec.orientation);
-            let body = &mut self.world.bodies[handle];
             match spec.role {
                 Role::Fixed => {
                     if moved {
-                        body.set_position(pose(), true);
+                        self.world.bodies[handle].set_position(pose(), true);
                     }
                 }
                 Role::Kinematic => {
                     let pose = pose();
-                    let from = *body.position();
-                    let far = (lv(from.translation) - spec.pos).length() > 20.0;
+                    let from = *self.world.bodies[handle].position();
+                    if from == pose {
+                        entry.pose = (spec.pos, spec.orientation);
+                        continue;
+                    }
+                    let far = self.idle || (lv(from.translation) - spec.pos).length() > 20.0;
                     if far {
-                        body.set_position(pose, true);
+                        self.world.bodies[handle].set_position(pose, true);
                     }
                     kinematic.push((handle, if far { pose } else { from }, pose));
                 }
                 _ => {
-                    // Moved by a script since the last step: put it there.
-                    if moved {
-                        body.set_position(pose(), true);
-                    }
                     let v = rv(velocities.get(&spec.id).copied().unwrap_or_default());
                     let w = rv(spins.get(&spec.id).copied().unwrap_or_default());
                     // In water, what holds a part up is worked out below,
@@ -681,6 +690,25 @@ impl Rigid {
                         Some(false) => (0.0, 3.0),
                         _ => (1.0, 0.0),
                     };
+                    let (was_v, was_w) = entry.velocity;
+                    let same = {
+                        let body = &self.world.bodies[handle];
+                        !moved
+                            && !was_v.is_nan()
+                            && body.gravity_scale() == scale
+                            && body.linear_damping() == damping
+                            && body.user_force() == RVec::ZERO
+                            && (v - was_v).length_squared() <= 1e-10
+                            && (w - was_w).length_squared() <= 1e-10
+                    };
+                    if same {
+                        continue;
+                    }
+                    let body = &mut self.world.bodies[handle];
+                    // Moved by a script since the last step: put it there.
+                    if moved {
+                        body.set_position(pose(), true);
+                    }
                     if body.gravity_scale() != scale {
                         body.set_gravity_scale(scale, true);
                     }
@@ -688,7 +716,6 @@ impl Rigid {
                     // Something (a script, a mover) changed how it moves
                     // since the last step: push it that much over this step,
                     // so a push that cancels gravity holds it exactly still.
-                    let (was_v, was_w) = entry.velocity;
                     if was_v.is_nan() {
                         body.set_linvel(v, true);
                         body.set_angvel(w, true);
@@ -720,11 +747,7 @@ impl Rigid {
             let local = pose_of(offset.0, offset.1);
             match self.parts.get_mut(&spec.id) {
                 Some(entry) => {
-                    if let Some(c) = self.world.colliders.get_mut(entry.collider)
-                        && c.friction() != spec.friction
-                    {
-                        c.set_friction(spec.friction);
-                    }
+                    set_friction(&mut self.world.colliders, entry.collider, spec.friction);
                     if entry.offset != offset {
                         let (_, shape_local) = shape_for(spec.size, spec.shape);
                         if let Some(c) = self.world.colliders.get_mut(entry.collider) {
@@ -754,6 +777,7 @@ impl Rigid {
             }
         }
 
+        self.idle = false;
         self.float(specs, voxels, gravity);
         self.blow(specs, wind, air);
         self.sync_joints(joints);
