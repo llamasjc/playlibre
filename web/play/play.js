@@ -120,19 +120,35 @@ async function account(me) {
   }
 }
 
-async function download(path) {
-  const response = await fetch(path);
-  if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
-  const total = Number(response.headers.get('Content-Length')) || 0;
-  let got = 0;
-  const counted = response.body.pipeThrough(new TransformStream({
-    transform(chunk, out) {
-      got += chunk.length;
-      say(total ? `Loading the game… ${Math.min(99, Math.floor((got / total) * 100))}%` : `Loading the game… ${(got / 1048576).toFixed(0)} MB`);
-      out.enqueue(chunk);
-    },
-  }));
-  return new Response(counted, { headers: { 'Content-Type': 'application/wasm' } });
+let loaded = 0;
+let size = 0;
+let waiting = false;
+
+function progress() {
+  say(size ? `Loading the game… ${Math.min(99, Math.floor((loaded / size) * 100))}%` : `Loading the game… ${(loaded / 1048576).toFixed(0)} MB`);
+}
+
+async function count(reader) {
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    loaded += value.length;
+    if (waiting) progress();
+  }
+}
+
+function loadPlayer() {
+  loaded = 0;
+  const js = import('/player/playlibre_web.js');
+  const wasm = fetch('/player/playlibre_web_bg.wasm').then(async (response) => {
+    if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
+    size = (await js.catch(() => null))?.WASM_SIZE || 0;
+    count(response.clone().body.getReader()).catch(() => {});
+    return WebAssembly.compileStreaming(response);
+  });
+  const both = Promise.all([js, wasm]);
+  both.catch(() => {});
+  return both;
 }
 
 async function main() {
@@ -145,6 +161,7 @@ async function main() {
     say('This browser can’t run PlayLibre games (it needs WebGL 2 and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.', true);
     return;
   }
+  let player = loadPlayer();
   const me = savedSession();
   let title = gameId.startsWith('starter:') ? gameId.slice(8) : 'this game';
   if (!gameId.startsWith('starter:')) {
@@ -166,17 +183,19 @@ async function main() {
     try {
       say('Finding a server…');
       const serverId = await findServer(gameId, me);
-      say('Loading the game…');
-      const [player, chat, profile, wasm] = await Promise.all([
-        import('/player/playlibre_web.js'), chatLevel(me), account(me), download('/player/playlibre_web_bg.wasm'),
-      ]);
-      await player.default({ module_or_path: wasm });
+      waiting = true;
+      progress();
+      const [[web, wasm], chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
+      waiting = false;
+      await web.default({ module_or_path: wasm });
       const url = await socketUrl(serverId, me);
       say('Starting…');
       $('game').focus();
       const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
-      player.play(HUB, url, profile?.name || name, title, chat, look);
+      web.play(HUB, url, profile?.name || name, title, chat, look);
     } catch (e) {
+      waiting = false;
+      player.catch(() => { player = loadPlayer(); });
       $('start').hidden = false;
       $('go').disabled = false;
       const why = String(e?.message || e);

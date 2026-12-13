@@ -100,6 +100,7 @@ wasm="$out/playlibre_web_bg.wasm"
     --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
     "$wasm" -o "$wasm.opt"
 mv "$wasm.opt" "$wasm"
+echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/playlibre_web.js"
 for f in "$wasm" "$out/playlibre_web.js"; do
     gzip -9kf "$f"
     zstd -19 -qf "$f"
