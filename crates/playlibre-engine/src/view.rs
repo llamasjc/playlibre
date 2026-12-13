@@ -1748,7 +1748,12 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; below level 8 they are smoothed after drawing (FXAA) instead.
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.smoothing_dropped
+        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion()
+    }
+
+    /// Whether creases and corners are shaded (SSAO), which needs MSAA off.
+    pub fn ambient_occlusion(&self) -> bool {
+        cfg!(not(target_arch = "wasm32")) && !self.phone && self.look() >= 9
     }
 
     pub fn bloom(&self) -> bool {
@@ -1812,6 +1817,14 @@ impl GraphicsQuality {
     }
 }
 
+fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
+    bevy::pbr::ScreenSpaceAmbientOcclusion {
+        quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::High,
+        radius: 2.0,
+        ..default()
+    }
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn auto_quality(
     time: Res<Time>,
@@ -1854,7 +1867,17 @@ fn auto_quality(
             p.far = lens_reach(quality.view_distance(), p.fov);
         }
         samples.set_if_neq(msaa);
-        commands.entity(entity).insert((quality.shadow_filter(), fxaa.clone()));
+        let mut camera = commands.entity(entity);
+        camera.insert((quality.shadow_filter(), fxaa.clone()));
+        if quality.ambient_occlusion() {
+            camera.insert(ambient_occlusion());
+        } else {
+            camera.remove::<(
+                bevy::pbr::ScreenSpaceAmbientOcclusion,
+                bevy::core_pipeline::prepass::DepthPrepass,
+                bevy::core_pipeline::prepass::NormalPrepass,
+            )>();
+        }
     }
     let (cascades, size) = quality.shadow_detail();
     if shadow_map.size != size {
@@ -4399,6 +4422,14 @@ mod tests {
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
         assert!(!GraphicsQuality::new(false, 3).smoothing());
+    }
+
+    #[test]
+    fn ambient_occlusion_is_for_computers_at_the_top_levels() {
+        assert!(!GraphicsQuality::new(false, 8).ambient_occlusion());
+        let top = GraphicsQuality::new(false, 9);
+        assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa());
+        assert!(!GraphicsQuality::new(false, 10).phone().ambient_occlusion());
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
