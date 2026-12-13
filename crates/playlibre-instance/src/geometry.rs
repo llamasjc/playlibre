@@ -430,11 +430,11 @@ pub struct PartIndex {
     built: bool,
     epoch: u64,
     read: usize,
-    cells: foldhash::HashMap<(i32, i32, i32), Vec<InstanceId>>,
+    cells: Grid,
     /// Parts too big for the grid, checked by every query.
     huge: foldhash::HashSet<InstanceId>,
     /// The cells each part was put in (none for a huge part).
-    placed: foldhash::HashMap<InstanceId, Option<CellRange>>,
+    placed: Placed,
     /// The parts that aren't anchored (the ones that can move by themselves).
     loose: foldhash::HashSet<InstanceId>,
     mark: Option<fn(&InstanceTree, InstanceId) -> bool>,
@@ -444,6 +444,110 @@ pub struct PartIndex {
 
 /// A box of grid cells: its lowest and highest corners.
 type CellRange = ((i32, i32, i32), (i32, i32, i32));
+
+/// The cells in blocks of 8x8x8, so growing never rehashes every cell.
+#[derive(Debug, Default, Clone)]
+struct Grid(foldhash::HashMap<(i32, i32, i32), foldhash::HashMap<u16, Vec<InstanceId>>>);
+
+/// Where each part was put, grouped by id, so growing never rehashes every part.
+#[derive(Debug, Default, Clone)]
+struct Placed {
+    groups: foldhash::HashMap<u32, foldhash::HashMap<InstanceId, Option<CellRange>>>,
+    len: usize,
+}
+
+impl Placed {
+    fn group(id: &InstanceId) -> u32 {
+        (id.to_bits() as u32) >> 10
+    }
+
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn get(&self, id: &InstanceId) -> Option<&Option<CellRange>> {
+        self.groups.get(&Self::group(id))?.get(id)
+    }
+
+    fn insert(&mut self, id: InstanceId, at: Option<CellRange>) {
+        if self.groups.entry(Self::group(&id)).or_default().insert(id, at).is_none() {
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, id: &InstanceId) -> Option<Option<CellRange>> {
+        let key = Self::group(id);
+        let group = self.groups.get_mut(&key)?;
+        let out = group.remove(id)?;
+        self.len -= 1;
+        if group.is_empty() {
+            self.groups.remove(&key);
+        }
+        Some(out)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&InstanceId, &Option<CellRange>)> {
+        self.groups.values().flatten()
+    }
+}
+
+impl Grid {
+    #[inline(always)]
+    fn split((x, y, z): (i32, i32, i32)) -> ((i32, i32, i32), u16) {
+        ((x >> 3, y >> 3, z >> 3), ((x & 7) | (y & 7) << 3 | (z & 7) << 6) as u16)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(always)]
+    fn get(&self, cell: &(i32, i32, i32)) -> Option<&Vec<InstanceId>> {
+        let (block, at) = Self::split(*cell);
+        self.0.get(&block)?.get(&at)
+    }
+
+    fn push_range(&mut self, (lo, hi): CellRange, id: InstanceId) {
+        for bx in lo.0 >> 3..=hi.0 >> 3 {
+            for by in lo.1 >> 3..=hi.1 >> 3 {
+                for bz in lo.2 >> 3..=hi.2 >> 3 {
+                    let cells = self.0.entry((bx, by, bz)).or_default();
+                    for x in lo.0.max(bx << 3)..=hi.0.min((bx << 3) | 7) {
+                        for y in lo.1.max(by << 3)..=hi.1.min((by << 3) | 7) {
+                            for z in lo.2.max(bz << 3)..=hi.2.min((bz << 3) | 7) {
+                                cells.entry(Self::split((x, y, z)).1).or_default().push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, cell: (i32, i32, i32), id: InstanceId) {
+        let (block, at) = Self::split(cell);
+        let Some(cells) = self.0.get_mut(&block) else { return };
+        if let Some(list) = cells.get_mut(&at) {
+            list.retain(|p| *p != id);
+            if list.is_empty() {
+                cells.remove(&at);
+                if cells.is_empty() {
+                    self.0.remove(&block);
+                }
+            }
+        }
+    }
+}
 
 const INDEX_CELL: f32 = 16.0;
 /// A part over more cells than this goes in the huge list instead.
@@ -575,12 +679,7 @@ impl PartIndex {
                 for x in lo.0..=hi.0 {
                     for y in lo.1..=hi.1 {
                         for z in lo.2..=hi.2 {
-                            if let Some(list) = self.cells.get_mut(&(x, y, z)) {
-                                list.retain(|p| *p != id);
-                                if list.is_empty() {
-                                    self.cells.remove(&(x, y, z));
-                                }
-                            }
+                            self.cells.take((x, y, z), id);
                         }
                     }
                 }
@@ -620,13 +719,7 @@ impl PartIndex {
             self.placed.insert(part, None);
             return;
         }
-        for x in lo.0..=hi.0 {
-            for y in lo.1..=hi.1 {
-                for z in lo.2..=hi.2 {
-                    self.cells.entry((x, y, z)).or_default().push(part);
-                }
-            }
-        }
+        self.cells.push_range((lo, hi), part);
         self.placed.insert(part, Some((lo, hi)));
     }
 
@@ -656,21 +749,19 @@ impl PartIndex {
             out.extend(self.placed.iter().filter(|(_, p)| p.is_some()).map(|(id, _)| *id));
             return out;
         }
-        let single = a == b;
+        let huge = out.len();
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
                 for z in a.2..=b.2 {
-                    let Some(list) = self.cells.get(&(x, y, z)) else { continue };
-                    if single {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
                         out.extend_from_slice(list);
-                        continue;
                     }
-                    out.extend(list.iter().copied().filter(|p| {
-                        let Some(Some((lo, _))) = self.placed.get(p) else { return true };
-                        (lo.0.max(a.0), lo.1.max(a.1), lo.2.max(a.2)) == (x, y, z)
-                    }));
                 }
             }
+        }
+        if a != b {
+            out[huge..].sort_unstable_by_key(|id| id.to_bits());
+            out.dedup();
         }
         out
     }

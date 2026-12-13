@@ -3658,6 +3658,11 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     if lua.used_memory() > host(lua).memory_limit.get() / 2 {
         let _ = lua.gc_collect();
     }
+    {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        drop(part_index(host, &tree));
+    }
     let now = {
         let host = host(lua);
         host.clock.set(host.clock.get() + dt);
