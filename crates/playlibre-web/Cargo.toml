@@ -9,6 +9,11 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+default = ["webgl2"]
+webgl2 = ["bevy/webgl2"]
+webgpu = ["bevy/webgpu"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -16,7 +21,7 @@ crate-type = ["cdylib", "rlib"]
 playlibre-instance.workspace = true
 playlibre-engine = { workspace = true, features = ["view"] }
 playlibre-script.workspace = true
-bevy = { workspace = true, features = ["webgl2"] }
+bevy.workspace = true
 bevy_ecs = { version = "0.20", default-features = false }
 bevy_egui = { version = "0.43", default-features = false, features = ["render", "default_fonts"] }
 egui-phosphor = { version = "0.14", default-features = false, features = ["bold"] }

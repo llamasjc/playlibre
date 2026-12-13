@@ -5,6 +5,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Play in browser:** drawn with WebGPU where the browser has it, and
+  WebGL 2 everywhere else.
 - **Dedicated servers:** the Hub's game servers are the app built without
   graphics (`cargo build -p playlibre --no-default-features`). It builds
   much faster and needs no graphics or sound libraries.

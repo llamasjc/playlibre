@@ -93,18 +93,24 @@ export AR_wasm32_unknown_unknown="$sdk/bin/llvm-ar"
 export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS -msimd128"
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -C target-feature=+simd128 -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
 cd "$root"
-cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown
-wasm-bindgen --target web --no-typescript --out-dir "$out" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
-wasm="$out/playlibre_web_bg.wasm"
-"$binaryen/bin/wasm-opt" -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-    --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
-    "$wasm" -o "$wasm.opt"
-mv "$wasm.opt" "$wasm"
-echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/playlibre_web.js"
-for f in "$wasm" "$out/playlibre_web.js"; do
-    gzip -9kf "$f"
-    zstd -19 -qf "$f"
-    if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
-done
+build() {
+    local name="$1"
+    shift
+    cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
+    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
+    local wasm="$out/${name}_bg.wasm"
+    "$binaryen/bin/wasm-opt" -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+        --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
+        "$wasm" -o "$wasm.opt"
+    mv "$wasm.opt" "$wasm"
+    echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
+    for f in "$wasm" "$out/$name.js"; do
+        gzip -9kf "$f"
+        zstd -19 -qf "$f"
+        if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
+    done
+}
+build playlibre_web
+build playlibre_web_webgpu --no-default-features --features webgpu
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"
 ls -l "$out"

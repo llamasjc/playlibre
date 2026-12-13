@@ -6,7 +6,7 @@
 //! address on the Hub that passes the connection on to that server (see
 //! `playlibre_hub`'s `web_play`). From there it is the app's own engine:
 //! the same world, scripts, physics and drawing, built for WebAssembly and
-//! drawn with WebGL 2.
+//! drawn with WebGPU, or WebGL 2 where a browser has no WebGPU.
 //!
 //! The screens drawn over the 3D view are the app's own files, shared with
 //! `#[path]` below; they must keep to what this crate provides (`i18n`,

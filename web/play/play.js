@@ -81,7 +81,15 @@ async function hubSeconds() {
 
 function browserCanPlay() {
   const canvas = document.createElement('canvas');
-  return typeof WebAssembly === 'object' && !!canvas.getContext('webgl2') && 'WebSocket' in window;
+  return typeof WebAssembly === 'object' && ('gpu' in navigator || !!canvas.getContext('webgl2')) && 'WebSocket' in window;
+}
+
+async function webgpu() {
+  try {
+    return !!(await navigator.gpu?.requestAdapter());
+  } catch {
+    return false;
+  }
 }
 
 async function findServer(gameId, me) {
@@ -148,23 +156,41 @@ async function count(reader) {
   }
 }
 
-function loadPlayer() {
+function fetchPlayer(name) {
   loaded = 0;
-  const js = import('/player/playlibre_web.js');
-  const wasm = fetch('/player/playlibre_web_bg.wasm').then(async (response) => {
+  const js = import(`/player/${name}.js`);
+  const wasm = fetch(`/player/${name}_bg.wasm`).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
     size = (await js.catch(() => null))?.WASM_SIZE || 0;
     count(response.clone().body.getReader()).catch(() => {});
     return WebAssembly.compileStreaming(response);
   });
-  const both = Promise.all([js, wasm]);
-  both.catch(() => {});
-  return both;
+  return Promise.all([js, wasm]);
+}
+
+async function init(gpu) {
+  if (gpu) {
+    try {
+      const [web, wasm] = await fetchPlayer('playlibre_web_webgpu');
+      await web.default({ module_or_path: wasm });
+      return web;
+    } catch {
+      /* WebGL 2 below */
+    }
+  }
+  const [web, wasm] = await fetchPlayer('playlibre_web');
+  await web.default({ module_or_path: wasm });
+  return web;
+}
+
+function loadPlayer() {
+  const web = webgpu().then(init);
+  web.catch(() => {});
+  return web;
 }
 
 async function start(player, me, name, title) {
-  const [[web, wasm], chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
-  await web.default({ module_or_path: wasm });
+  const [web, chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
   const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
   web.play(HUB, profile?.name || name, title, chat, look);
   return web;
@@ -215,7 +241,7 @@ async function main() {
     return;
   }
   if (!browserCanPlay()) {
-    say('This browser can’t run PlayLibre games (it needs WebGL 2 and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.', true);
+    say('This browser can’t run PlayLibre games (it needs WebGPU or WebGL 2, and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.', true);
     return;
   }
   let player = loadPlayer();

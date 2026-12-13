@@ -71,8 +71,9 @@ A game's page also has **Play in browser**, for people who don't want to
 install anything. It opens `/play/?game=<game id>` (`web/play/`), which asks
 the Hub for a server with `POST /play` as the app does, then loads the
 player from `/player/`: the app's own engine (`crates/playlibre-web`) built
-for WebAssembly and drawn with WebGL 2. It works in recent desktop Chrome,
-Edge, Firefox and Safari.
+for WebAssembly. Browsers with WebGPU get the WebGPU build
+(`playlibre_web_webgpu`); the rest get the WebGL 2 one (`playlibre_web`). It works in recent desktop
+Chrome, Edge, Firefox and Safari.
 
 A browser has no UDP, so it can't use join codes. Instead it opens a
 WebSocket to the Hub, `GET /play/web/<server id>`, and the Hub passes the
