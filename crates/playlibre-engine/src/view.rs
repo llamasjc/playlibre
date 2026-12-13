@@ -87,6 +87,9 @@ pub struct PartMeshFile(pub String);
 #[derive(Component, Debug, Clone, PartialEq, Eq, Default)]
 pub struct PartMeshTexture(pub String);
 
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartAnchored;
+
 /// The pictures a part's surface is drawn with instead of its material's
 /// look: from a surface appearance inside it or the material variant it
 /// uses (see [`playlibre_instance::surface`]). None for most parts.
@@ -552,6 +555,8 @@ type PartPieces = (
     &'static mut PartMeshFile,
     &'static mut PartMeshTexture,
     &'static mut PartSurface,
+    Has<PartAnchored>,
+    Entity,
 );
 
 /// Mirrors workspace parts onto entities.
@@ -945,10 +950,11 @@ fn sync_parts(
         let surface = PartSurface(
             playlibre_instance::surface::surface_of(&tree, id, &sync.variants).map(std::sync::Arc::new),
         );
+        let anchored = tree.get_bool(id, Property::Anchored) == Some(true);
         sync.note_surface(id, &surface);
 
         match spawned.get(&id).and_then(|e| parts.get_mut(*e).ok()) {
-            Some((mut t, mut a, mut n, mut g, mut m, mut mt, mut sf)) => {
+            Some((mut t, mut a, mut n, mut g, mut m, mut mt, mut sf, fixed, entity)) => {
                 m.set_if_neq(mesh_file);
                 mt.set_if_neq(mesh_texture);
                 sf.set_if_neq(surface);
@@ -959,6 +965,13 @@ fn sync_parts(
                     n.0 = name.to_owned();
                 }
                 g.set_if_neq(geometry);
+                if anchored != fixed {
+                    if anchored {
+                        commands.entity(entity).insert(PartAnchored);
+                    } else {
+                        commands.entity(entity).remove::<PartAnchored>();
+                    }
+                }
                 seen.insert(id, revision);
             }
             None if !spawned.contains_key(&id) => {
@@ -974,6 +987,9 @@ fn sync_parts(
                         surface,
                     ))
                     .id();
+                if anchored {
+                    commands.entity(entity).insert(PartAnchored);
+                }
                 spawned.insert(id, entity);
                 seen.insert(id, revision);
             }

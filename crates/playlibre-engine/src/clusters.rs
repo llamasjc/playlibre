@@ -18,15 +18,20 @@ use bevy::prelude::*;
 use playlibre_instance::Material;
 
 use crate::view::{
-    MaterialTextures, PartAppearance, PartLink, PartMeshFile, PartMeshTexture, material_for, visibility_for,
+    MaterialTextures, PartAnchored, PartAppearance, PartLink, PartMeshFile, PartMeshTexture, material_for,
+    visibility_for,
 };
 
 type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
+type FastSet<K> = bevy::platform::collections::HashSet<K>;
 
 /// The side of the cube a cluster covers, in studs.
 const CELL: f32 = 64.0;
+const ANCHORED_CELL: f32 = 256.0;
 /// Frames a part keeps still before it joins a cluster.
 const CALM_FRAMES: u32 = 90;
+const ANCHORED_CALM_FRAMES: u32 = 20;
+const MAX_MEMBERS: usize = 4096;
 /// How often still parts are gathered into clusters, in frames.
 const CHECK_EVERY: u32 = 15;
 /// Parts whose mesh has more corners than this keep their own (shared) mesh.
@@ -64,7 +69,7 @@ pub(crate) fn take_churn() -> (usize, usize) {
 /// A surface: the material, how shiny (rounded), whether it casts a
 /// shadow, and how see-through it is (rounded).
 type Surface = (Material, u16, bool, u16);
-type Key = (IVec3, Surface);
+type Key = (IVec3, bool, u16, Surface);
 
 fn surface(look: &PartAppearance) -> Option<Surface> {
     // Parts whose glow or look depends on their colour keep their own material.
@@ -101,6 +106,7 @@ pub(crate) struct Clusters {
     look_at: usize,
     /// Still parts found so far by area and surface.
     groups: FastMap<Key, Vec<Entity>>,
+    anchored: FastSet<Entity>,
     /// Groups found last time round, waiting to be merged.
     ready: Vec<(Key, Vec<Entity>)>,
 }
@@ -133,6 +139,7 @@ type Changes = Or<(
     Changed<PartMeshFile>,
     Changed<PartMeshTexture>,
     Changed<crate::view::PartSurface>,
+    Changed<PartAnchored>,
 )>;
 
 type PartView<'a> = (
@@ -144,6 +151,7 @@ type PartView<'a> = (
     &'a PartMeshFile,
     &'a PartMeshTexture,
     &'a mut Visibility,
+    Has<PartAnchored>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -168,6 +176,7 @@ pub(crate) fn cluster_parts(
     let frame = state.frame;
     let mut broken: Vec<Entity> = Vec::new();
     for gone in removed.read() {
+        state.anchored.remove(&gone);
         state.calm_since.remove(&gone);
         state.restless.remove(&gone);
         if let Some(cluster) = state.member_of.remove(&gone) {
@@ -175,6 +184,11 @@ pub(crate) fn cluster_parts(
         }
     }
     for entity in &moved {
+        if parts.get(entity).is_ok_and(|p| p.8) {
+            state.anchored.insert(entity);
+        } else {
+            state.anchored.remove(&entity);
+        }
         state.calm_since.insert(entity, frame);
         if let Some(cluster) = state.member_of.get(&entity) {
             broken.push(*cluster);
@@ -233,7 +247,7 @@ pub(crate) fn cluster_parts(
         if state.member_of.contains_key(&entity) || !calm(state, entity, frame) {
             continue;
         }
-        let Ok((_, transform, mesh, _, look, file, texture, visibility)) = parts.get(entity) else {
+        let Ok((_, transform, mesh, _, look, file, texture, visibility, anchored)) = parts.get(entity) else {
             continue;
         };
         if *visibility == Visibility::Hidden
@@ -251,8 +265,17 @@ pub(crate) fn cluster_parts(
         {
             continue;
         }
-        let cell = (transform.translation / CELL).floor().as_ivec3();
-        state.groups.entry((cell, surface)).or_default().push(entity);
+        let size = if anchored { ANCHORED_CELL } else { CELL };
+        let cell = (transform.translation / size).floor().as_ivec3();
+        let mut slot = 0;
+        loop {
+            let group = state.groups.entry((cell, anchored, slot, surface)).or_default();
+            if group.len() < MAX_MEMBERS {
+                group.push(entity);
+                break;
+            }
+            slot += 1;
+        }
     }
     state.look_at = end;
 
@@ -286,12 +309,12 @@ pub(crate) fn cluster_parts(
         }
         done += members.len();
         // A see-through wall shows the sides inside it.
-        let hide_inner = key.1.3 == 0;
+        let hide_inner = key.3.3 == 0;
         let block = part_meshes.as_ref().map(|m| &m.block);
         let Some((mesh, aabb)) = merge(&meshes, &parts, &members, block, hide_inner) else {
             continue;
         };
-        let surface = key.1;
+        let surface = key.3;
         let material = state
             .materials
             .entry(surface)
@@ -344,7 +367,8 @@ pub(crate) fn cluster_parts(
 /// Whether a part kept still long enough to join a cluster.
 fn calm(state: &Clusters, entity: Entity, frame: u32) -> bool {
     let since = state.calm_since.get(&entity).copied().unwrap_or(0);
-    let wait = CALM_FRAMES * (1 + 4 * state.restless.get(&entity).copied().unwrap_or(0).min(10));
+    let base = if state.anchored.contains(&entity) { ANCHORED_CALM_FRAMES } else { CALM_FRAMES };
+    let wait = base * (1 + 4 * state.restless.get(&entity).copied().unwrap_or(0).min(10));
     frame.wrapping_sub(since) >= wait
 }
 
