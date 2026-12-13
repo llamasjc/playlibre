@@ -95,6 +95,7 @@ pub use strict::strict_filter;
 mod filter;
 mod fleet;
 mod follows;
+mod github;
 pub use fleet::{FleetOptions, PlayAnswer, PlayRequest, play_message};
 pub use follows::{
     FollowChange, FollowKind, Following, MAX_FOLLOWS, Notification, Notifications, NotificationsSeen,
@@ -1309,6 +1310,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/credits/packs", get(payments::packs))
         .route("/credits/checkout", post(payments::checkout))
         .route("/stripe", post(payments::stripe_event))
+        .route("/github", post(github::github_event))
         .route("/earnings/{id}", get(earnings::get_earnings))
         .route("/earnings/cash-out", post(earnings::cash_out))
         .route("/games/{id}/passes", get(earnings::list_passes).post(earnings::change_pass))

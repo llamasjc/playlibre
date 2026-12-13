@@ -43,6 +43,11 @@ within 30 seconds, the old Hub goes back and that version is tried again an hour
 `~/playlibre` always matches `main`, so don't keep changes of your own there.
 
 - Update now: `sudo playlibre-hub-update --now`
+- Update on every push and release: add a webhook on GitHub (**Settings →
+  Webhooks → Add webhook**) with payload URL `https://hub.playlibre.net/github`,
+  content type `application/json`, the secret from
+  `sudo cat /etc/playlibre/github.conf` (after `=`), and the **Pushes** and
+  **Releases** events.
 - What happened: `journalctl -u playlibre-hub-update -n 30`
 - Settings (domain, repository, token, how it updates): `/etc/playlibre/hub.conf`
 

@@ -4,7 +4,6 @@ on:
   push:
     tags: ["v*"]
     branches: [main]
-    paths: ["Cargo.toml"]
   workflow_dispatch:
 
 concurrency:
@@ -54,20 +53,19 @@ jobs:
             echo "::error::Can't read the workspace version from Cargo.toml (got '$version')"
             exit 1
           fi
-          tag="v$version"
-          at=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null) || at=""
-          if [[ "$at" == "$GITHUB_SHA" ]]; then
-            echo "$tag is built by its tag's run"
+          refs=$(git ls-remote --tags origin 'v*')
+          if grep -q "^$GITHUB_SHA" <<< "$refs"; then
+            echo "$GITHUB_SHA is built by its tag's run"
             out skip true
             exit 0
           fi
-          [[ -z "$at" ]] || dev
-          tags=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||')
-          newest=$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" || true; echo "$tag"; } | sort -V | tail -n1)
-          if [[ "$newest" != "$tag" && "$version" != *-* ]]; then
-            echo "::warning::$tag is older than $newest, so it is not released"
-            dev
+          tags=$(sed -n 's|.*refs/tags/\(v[^^]*\)$|\1|p' <<< "$refs")
+          newest=$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" || true; echo "v$version"; } | sort -V | tail -n1)
+          if grep -qx "v$version" <<< "$tags" || [[ "$newest" != "v$version" && "$version" != *-* ]]; then
+            IFS=. read -r major minor patch <<< "${newest#v}"
+            version="$major.$minor.$((patch + 1))"
           fi
+          tag="v$version"
           obj=$(gh api "repos/$GH_REPO/git/tags" -f tag="$tag" -f message="$tag" -f object="$GITHUB_SHA" -f type=commit \
             -f "tagger[name]=$bot" -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" --jq .sha)
           gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$obj" > /dev/null

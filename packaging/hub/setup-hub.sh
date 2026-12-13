@@ -172,6 +172,11 @@ if [ ! -f /etc/playlibre/mail.conf ]; then
 MAIL
 fi
 
+if [ ! -f /etc/playlibre/github.conf ]; then
+    install -m 600 /dev/null /etc/playlibre/github.conf
+    echo "PLAYLIBRE_GITHUB_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /etc/playlibre/github.conf
+fi
+
 echo "== The service: starts on boot, restarts if it ever stops"
 cat > /etc/systemd/system/playlibre-hub.service <<UNIT
 [Unit]
@@ -184,6 +189,8 @@ StartLimitIntervalSec=0
 User=playlibre
 Group=playlibre
 EnvironmentFile=-/etc/playlibre/mail.conf
+EnvironmentFile=-/etc/playlibre/github.conf
+Environment=PLAYLIBRE_UPDATE_FILE=/var/lib/playlibre/update-requested
 ExecStart=/usr/local/bin/playlibre-hub --port 7430 --data /var/lib/playlibre/hub.sqlite --behind-proxy $game_flags
 Environment=HOME=/var/lib/playlibre
 Restart=always
@@ -234,7 +241,19 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+ExecStartPre=/bin/rm -f /var/lib/playlibre/update-requested
 ExecStart=/usr/local/bin/playlibre-hub-update
+UNIT
+cat > /etc/systemd/system/playlibre-hub-update.path <<UNIT
+[Unit]
+Description=Update the PlayLibre Hub on a push to GitHub
+
+[Path]
+PathExists=/var/lib/playlibre/update-requested
+Unit=playlibre-hub-update.service
+
+[Install]
+WantedBy=multi-user.target
 UNIT
 cat > /etc/systemd/system/playlibre-hub-update.timer <<UNIT
 [Unit]
@@ -298,7 +317,7 @@ fi
 systemctl daemon-reload
 systemctl enable --now playlibre-hub playlibre-hub-backup.timer >/dev/null
 if [ -n "$REPO" ] && [ -x /usr/local/bin/playlibre-hub-update ]; then
-    systemctl enable --now playlibre-hub-update.timer >/dev/null
+    systemctl enable --now playlibre-hub-update.timer playlibre-hub-update.path >/dev/null
 fi
 systemctl restart playlibre-hub
 systemctl enable caddy >/dev/null 2>&1 || true
