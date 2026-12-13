@@ -306,6 +306,7 @@ pub(crate) struct Conn {
     max_message: usize,
     /// Bytes read off the wire so far, for the speed reports.
     pub(crate) bytes_read: u64,
+    bytes_sent: u64,
     /// A thread of its own for reading long messages (a newcomer's world),
     /// started when the first arrives.
     parser: Option<Parser>,
@@ -455,6 +456,7 @@ impl Conn {
             closed: false,
             max_message,
             bytes_read: 0,
+            bytes_sent: 0,
             parser: None,
             safety: None,
             heard: Instant::now(),
@@ -529,7 +531,9 @@ impl Conn {
             self.plain_out.push(b'\n');
         }
         self.said = Instant::now();
-        self.seal();
+        if self.unsent.len() + self.plain_out.len() > MAX_BACKLOG {
+            self.closed = true;
+        }
     }
 
     /// Lets go of operations already acted on, on the parser's thread if
@@ -555,15 +559,19 @@ impl Conn {
 
     /// Encrypts what's waiting, once the keys are agreed.
     fn seal(&mut self) {
-        if let Noise::Ready(transport) = &mut self.noise {
-            let mut frame = vec![0u8; NOISE_MAX];
+        if let Noise::Ready(transport) = &mut self.noise
+            && !self.plain_out.is_empty()
+        {
             for chunk in self.plain_out.chunks(FRAME_PLAIN) {
-                match transport.write_message(chunk, &mut frame) {
+                let at = self.unsent.len();
+                self.unsent.resize(at + 2 + chunk.len() + 16, 0);
+                match transport.write_message(chunk, &mut self.unsent[at + 2..]) {
                     Ok(n) => {
-                        self.unsent.extend_from_slice(&(n as u16).to_be_bytes());
-                        self.unsent.extend_from_slice(&frame[..n]);
+                        self.unsent[at..at + 2].copy_from_slice(&(n as u16).to_be_bytes());
+                        self.unsent.truncate(at + 2 + n);
                     }
                     Err(_) => {
+                        self.unsent.truncate(at);
                         self.closed = true;
                         break;
                     }
@@ -626,6 +634,7 @@ impl Conn {
                 Ok(n) => {
                     count_out(n);
                     self.unsent.drain(..n);
+                    self.bytes_sent += n as u64;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -660,7 +669,6 @@ impl Conn {
             self.magic_seen = true;
         }
         let mut start = 0;
-        let mut plain = vec![0u8; NOISE_MAX];
         // What arrived before the other side hung up still counts (a
         // host's last words when it removes a player, say); a frame that
         // fails to open stops it.
@@ -670,18 +678,26 @@ impl Conn {
             if self.wire_in.len() < start + 2 + length {
                 break;
             }
-            let frame = self.wire_in[start + 2..start + 2 + length].to_vec();
+            let frame = start + 2..start + 2 + length;
             start += 2 + length;
             match &mut self.noise {
-                Noise::Handshake(_) => self.handshake_step(Some(&frame)),
-                Noise::Ready(transport) => match transport.read_message(&frame, &mut plain) {
-                    Ok(n) => self.received.extend_from_slice(&plain[..n]),
-                    // Changed or out of order on the way: nothing after it can be trusted.
-                    Err(_) => {
-                        self.closed = true;
-                        break;
+                Noise::Handshake(_) => {
+                    let frame = self.wire_in[frame].to_vec();
+                    self.handshake_step(Some(&frame));
+                }
+                Noise::Ready(transport) => {
+                    let at = self.received.len();
+                    self.received.resize(at + length, 0);
+                    match transport.read_message(&self.wire_in[frame], &mut self.received[at..]) {
+                        Ok(n) => self.received.truncate(at + n),
+                        // Changed or out of order on the way: nothing after it can be trusted.
+                        Err(_) => {
+                            self.received.truncate(at);
+                            self.closed = true;
+                            break;
+                        }
                     }
-                },
+                }
                 Noise::Failed => {
                     self.closed = true;
                     break;
@@ -1002,6 +1018,54 @@ impl Allowance {
     }
 }
 
+/// A message for several players, written out once: as it goes on the
+/// connection, and as a datagram when it's unreliable.
+struct Shared {
+    wire: std::sync::Arc<[u8]>,
+    fast: Option<Vec<u8>>,
+}
+
+fn shared_events(tree: &InstanceTree, messages: &[NetMessage]) -> Vec<Option<Shared>> {
+    messages
+        .iter()
+        .map(|m| {
+            let NetMessage::ClientEvent { remote, args, .. } = m else { return None };
+            let line = serde_json::to_vec(&json!({ "t": "event", "r": bits(*remote), "a": args })).ok()?;
+            let fast = playlibre_script::is_unreliable(tree, *remote).then(|| line.clone());
+            Some(Shared { wire: encode_line(line), fast })
+        })
+        .collect()
+}
+
+fn send_events(
+    peer: &mut Peer,
+    player: InstanceId,
+    messages: &[NetMessage],
+    events: &[Option<Shared>],
+    wait: bool,
+    udp: Option<&UdpSocket>,
+    now: Instant,
+) {
+    for (message, event) in messages.iter().zip(events) {
+        match message {
+            NetMessage::ClientEvent { player: to, .. } if to.is_none_or(|p| p == player) => {
+                let Some(event) = event else { continue };
+                let fast = !wait && event.fast.as_ref().is_some_and(|body| peer.send_fast(udp, body, now));
+                if !fast {
+                    peer.send_or_hold(Out::Encoded(event.wire.clone()), wait);
+                }
+            }
+            NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
+                peer.send_or_hold(
+                    Out::Message(json!({ "t": "result", "call": call, "ok": ok, "a": values })),
+                    wait,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The session's network side.
 #[derive(Default)]
 pub(crate) enum Link {
@@ -1090,7 +1154,7 @@ struct Peer {
     account: Option<String>,
     queue: VecDeque<Out>,
     /// Events and answers kept back while the connection is behind.
-    held: Vec<Json>,
+    held: Vec<Out>,
     /// Steps sent on the connection that they haven't said they took in,
     /// with their sizes, and the sizes of those taken in lately.
     unheard: VecDeque<(u64, usize)>,
@@ -1189,6 +1253,7 @@ impl Peer {
         let Some(datagram) = lane.seal(message, now) else { return false };
         // A datagram the system has no room for is lost, as any may be.
         let _ = udp.send_to(&datagram, to);
+        self.conn.bytes_sent += datagram.len() as u64;
         true
     }
 
@@ -1236,14 +1301,22 @@ impl Peer {
     }
 
     /// Sends `message` now, or once the connection catches up when `wait`.
-    fn send_or_hold(&mut self, message: Json, wait: bool) {
+    fn send_or_hold(&mut self, out: Out, wait: bool) {
         if wait {
-            self.held.push(message);
+            self.held.push(out);
             if self.held.len() > MAX_QUEUED {
                 self.conn.closed = true;
             }
         } else {
-            self.send(message);
+            self.send_out(out);
+        }
+    }
+
+    fn send_out(&mut self, out: Out) {
+        match out {
+            Out::Message(message) => self.send(message),
+            Out::Encoded(body) => self.send_encoded(body),
+            Out::World => {}
         }
     }
 
@@ -1528,6 +1601,10 @@ pub(crate) struct Sent {
     tags: Vec<String>,
     /// The terrain cells' version (0 for anything without cells).
     voxels: u64,
+    /// [`InstanceTree::still_revision`] when sent.
+    still: u64,
+    /// The last whole pass that found it.
+    pass: u64,
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
@@ -1548,6 +1625,8 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
         extras: tree.extras(id).ok()?.clone(),
         tags: tree.tags(id).ok()?.to_vec(),
         voxels: tree.voxels(id).ok()?.version(),
+        still: tree.still_revision(id).ok()?,
+        pass: 0,
     })
 }
 
@@ -1756,6 +1835,12 @@ pub(crate) struct Replicator {
     /// for later; between full looks only what changed is looked at.
     wanted: Option<HashMap<InstanceId, u64>>,
     waiting: bool,
+    pass: u64,
+    /// Where the last full look was from, and its step.
+    looked_from: Vec<Vec3>,
+    looked_at: u64,
+    /// Character limbs whose moves wait for their turn (see [`LIMB_EVERY`]).
+    held: HashSet<InstanceId>,
     /// Where the tree's touched log was read up to, and its structure then.
     touched: (u64, usize),
     structure: u64,
@@ -1970,6 +2055,7 @@ struct StepChanges {
     /// The `rep` line without the moves, and the moves as one message.
     fast: Option<Option<std::sync::Arc<[u8]>>>,
     moves: Option<Option<std::sync::Arc<[u8]>>>,
+    at: Option<Option<std::sync::Arc<[u8]>>>,
 }
 
 impl StepChanges {
@@ -1978,7 +2064,7 @@ impl StepChanges {
         let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
         let datagrams = motion_datagrams(step, clock, &motion);
-        Self { step, clock, ops, motion, settled, datagrams, fast: None, moves: None }
+        Self { step, clock, ops, motion, settled, datagrams, fast: None, moves: None, at: None }
     }
 
     fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
@@ -2037,9 +2123,15 @@ impl StepChanges {
         }
     }
 
-    fn send_step(&self, peer: &mut Peer, line: Option<std::sync::Arc<[u8]>>) {
+    fn send_step(&mut self, peer: &mut Peer, line: Option<std::sync::Arc<[u8]>>) {
         if let Some(line) = line {
-            peer.send(json!({ "t": "at", "s": self.step, "c": clock_json(self.clock) }));
+            let (step, clock) = (self.step, self.clock);
+            if let Some(at) = self
+                .at
+                .get_or_insert_with(|| encode(&json!({ "t": "at", "s": step, "c": clock_json(clock) })))
+            {
+                peer.send_encoded(at.clone());
+            }
             let bytes = line.len();
             peer.send_encoded(line);
             peer.sent_step(self.step, bytes);
@@ -2063,8 +2155,10 @@ fn nearby(step: u64, m: &Motion, at: Vec3) -> bool {
 
 const NEAR_MOVES: f32 = 128.0;
 
-/// How many steps apart a streamed player's whole share is looked at again.
+/// How many steps apart a streamed player's whole share is looked at again
+/// when they have moved, and when they haven't.
 const FULL_LOOK: u64 = 6;
+const IDLE_LOOK: u64 = 30;
 
 impl Replicator {
     /// A replicator for a game being edited together.
@@ -2082,7 +2176,8 @@ impl Replicator {
             let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
             let mut ops = Vec::new();
             let mut done = HashSet::new();
-            for &id in touched {
+            let held: Vec<InstanceId> = self.held.drain().collect();
+            for &id in touched.iter().chain(&held) {
                 let Some(old) = self.sent.get(&id) else { continue };
                 if !done.insert(id) || tree.revision(id).is_ok_and(|r| r == old.revision) {
                     continue;
@@ -2183,20 +2278,24 @@ impl Replicator {
             || self.waiting
             || epoch != self.touched.0
             || tree.game_structure() != self.structure
-            || self.tick.is_multiple_of(FULL_LOOK);
+            || self.due_look(focus);
         let mut ops = if full {
             // A full look finds again what's still held back; without this,
             // a game whose structure changes every step (anything made or
             // destroyed) only ever added to it.
             self.later.clear();
-            let (wanted, waiting) = focus.wanted(tree, &self.sent);
+            let (wanted, waiting) =
+                focus.wanted(tree, &self.sent, self.wanted.as_ref().map_or(0, HashMap::len));
             self.waiting = waiting;
+            self.looked_from.clone_from(&focus.points);
+            self.looked_at = self.tick;
             let ops = self.delta_within(tree, Some(&wanted));
             self.wanted = Some(wanted);
             ops
         } else {
             let mut ids: Vec<InstanceId> = touched.to_vec();
             ids.extend(self.later.drain());
+            ids.extend(self.held.drain());
             let mut done = HashSet::new();
             let mut ops = Vec::new();
             for id in ids {
@@ -2214,6 +2313,17 @@ impl Replicator {
             ops.push(op);
         }
         ops
+    }
+
+    fn due_look(&self, focus: &Focus) -> bool {
+        let since = self.tick - self.looked_at;
+        if since < FULL_LOOK {
+            return false;
+        }
+        let near = (focus.radius / 64.0).clamp(2.0, 16.0);
+        since >= IDLE_LOOK
+            || focus.points.len() != self.looked_from.len()
+            || focus.points.iter().zip(&self.looked_from).any(|(a, b)| (*a - *b).length() > near)
     }
 
     /// The terrain chunks near enough that are new or changed, nearest
@@ -2295,7 +2405,8 @@ impl Replicator {
         workspace_filter: Option<&HashMap<InstanceId, u64>>,
     ) -> Vec<Op> {
         let mut ops = Vec::new();
-        let mut seen = HashSet::with_capacity(self.sent.len());
+        self.pass += 1;
+        let mut seen = 0;
         let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
         let kids = workspace_filter.map(|wanted| {
             let mut kids: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
@@ -2316,8 +2427,10 @@ impl Replicator {
                 self.visit(tree, service, true, filter, &mut ops, &mut seen);
             }
         }
-        if seen.len() != self.sent.len() {
-            let gone: Vec<InstanceId> = self.sent.keys().copied().filter(|id| !seen.contains(id)).collect();
+        if seen != self.sent.len() {
+            let pass = self.pass;
+            let gone: Vec<InstanceId> =
+                self.sent.iter().filter(|(_, s)| s.pass != pass).map(|(id, _)| *id).collect();
             for id in gone {
                 self.sent.remove(&id);
                 ops.push(Op::delete(id));
@@ -2333,7 +2446,7 @@ impl Replicator {
         service: bool,
         filter: Option<Wanted>,
         ops: &mut Vec<Op>,
-        seen: &mut HashSet<InstanceId>,
+        seen: &mut usize,
     ) {
         let Ok(class) = tree.class(id) else { return };
         if unshared(class) || tree.is_destroyed(id).unwrap_or(true) {
@@ -2346,12 +2459,18 @@ impl Replicator {
             },
             _ => 1,
         };
-        seen.insert(id);
         let revision = tree.revision(id).unwrap_or(0);
         let parent = tree.parent(id).ok().flatten();
-        let old = self.sent.get(&id);
-        let due = old.is_none() || every <= 1 || self.tick.wrapping_add(id.to_bits()).is_multiple_of(every);
-        let stale = old.is_none_or(|old| old.revision != revision || old.parent != parent);
+        let pass = self.pass;
+        let (new, stale) = match self.sent.get_mut(&id) {
+            Some(old) => {
+                old.pass = pass;
+                *seen += 1;
+                (false, old.revision != revision || old.parent != parent)
+            }
+            None => (true, true),
+        };
+        let due = new || every <= 1 || self.tick.wrapping_add(id.to_bits()).is_multiple_of(every);
         if stale && !due {
             self.later.insert(id);
         } else if stale {
@@ -2359,6 +2478,10 @@ impl Replicator {
                 .then(|| tree.voxels(id).map(|v| v.encode()).unwrap_or_default());
             if let Some(op) = self.update(tree, class, id, service, voxels) {
                 ops.push(op);
+            }
+            if new && let Some(sent) = self.sent.get_mut(&id) {
+                sent.pass = pass;
+                *seen += 1;
             }
         }
         let children = tree.children(id).unwrap_or_default();
@@ -2427,6 +2550,41 @@ impl Replicator {
         };
         w.start("u", id);
         old.revision = tree.revision(id).ok()?;
+        let still = tree.still_revision(id).ok()?;
+        let hold = self.split_motion && limb_waits(tree, id, self.steps + 1);
+        let mut held = false;
+        let parent = tree.parent(id).ok()?;
+        if old.still == still && old.parent == parent {
+            let (mut shifted, mut turned) = (false, false);
+            for (property, value) in &mut old.props {
+                if !matches!(property, Property::Position | Property::Orientation) {
+                    continue;
+                }
+                if let Some(now) = tree.peek(id, *property)
+                    && now != value
+                {
+                    if hold {
+                        held = true;
+                        continue;
+                    }
+                    if !self.split_motion {
+                        w.prop(class, *property, now, edits);
+                    }
+                    shifted |= *property == Property::Position;
+                    turned |= *property == Property::Orientation;
+                    value.clone_from(now);
+                }
+            }
+            if held {
+                old.revision = 0;
+                self.hold(id);
+            }
+            if self.split_motion && (shifted || turned) {
+                self.motion_or_props(tree, class, id, shifted, turned);
+            }
+            return self.writer.finish();
+        }
+        old.still = still;
         let name = tree.name(id).ok()?;
         if old.name != name {
             if !service {
@@ -2434,7 +2592,6 @@ impl Replicator {
             }
             name.clone_into(&mut old.name);
         }
-        let parent = tree.parent(id).ok()?;
         if old.parent != parent {
             if !service {
                 write_parent(w.key("p"), parent);
@@ -2447,6 +2604,10 @@ impl Replicator {
                 && now != value
             {
                 if self.split_motion && matches!(property, Property::Position | Property::Orientation) {
+                    if hold {
+                        held = true;
+                        continue;
+                    }
                     shifted |= *property == Property::Position;
                     turned |= *property == Property::Orientation;
                 } else {
@@ -2455,31 +2616,15 @@ impl Replicator {
                 value.clone_from(now);
             }
         }
-        if shifted || turned {
-            let position = tree.get_vec3(id, Property::Position);
-            let orientation = tree.get_vec3(id, Property::Orientation);
-            match (position, orientation) {
-                (Some(position), Some(orientation)) => {
-                    self.motion.push(Motion {
-                        id,
-                        class,
-                        position,
-                        orientation,
-                        shifted,
-                        turned,
-                        stop: false,
-                    });
-                }
-                // Not something that moves as a whole: as usual, then.
-                _ => {
-                    for property in [Property::Position, Property::Orientation] {
-                        if let Some(now) = tree.peek(id, property) {
-                            w.prop(class, property, now, edits);
-                        }
-                    }
-                }
-            }
+        if held {
+            old.revision = 0;
+            self.hold(id);
         }
+        if shifted || turned {
+            self.motion_or_props(tree, class, id, shifted, turned);
+        }
+        let w = &mut self.writer;
+        let old = self.sent.get_mut(&id)?;
         let attributes = tree.attributes(id).ok()?;
         if *attributes != old.attributes {
             write_map_changes(&mut w.a, Some(&old.attributes), attributes);
@@ -2521,6 +2666,57 @@ fn focus_of(t: &InstanceTree, player: InstanceId) -> Option<Vec3> {
         .or_else(|| t.get_ref(player, Property::Character).and_then(position_of))
 }
 
+/// How many steps apart a character's limbs' moves go: its root part's
+/// go every step.
+const LIMB_EVERY: u64 = 3;
+
+/// Whether `id` is a character's limb whose move isn't due at `step`.
+fn limb_waits(tree: &InstanceTree, id: InstanceId, step: u64) -> bool {
+    let Ok(Some(model)) = tree.parent(id) else { return false };
+    if step.wrapping_add(model.to_bits()).is_multiple_of(LIMB_EVERY) {
+        return false;
+    }
+    tree.class(model) == Ok(ClassKind::Model)
+        && tree.get_ref(model, Property::PrimaryPart) != Some(id)
+        && tree.name(id).is_ok_and(|n| n != "HumanoidRootPart")
+        && tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten().is_some()
+}
+
+impl Replicator {
+    /// Keeps `id`'s move for a later step, and it counted as moving meanwhile.
+    fn hold(&mut self, id: InstanceId) {
+        self.held.insert(id);
+        if let Some(m) = self.moving.get_mut(&id) {
+            m.step = self.steps + 1;
+        }
+    }
+
+    fn motion_or_props(
+        &mut self,
+        tree: &InstanceTree,
+        class: ClassKind,
+        id: InstanceId,
+        shifted: bool,
+        turned: bool,
+    ) {
+        let position = tree.get_vec3(id, Property::Position);
+        let orientation = tree.get_vec3(id, Property::Orientation);
+        match (position, orientation) {
+            (Some(position), Some(orientation)) => {
+                self.motion.push(Motion { id, class, position, orientation, shifted, turned, stop: false });
+            }
+            // Not something that moves as a whole: as usual, then.
+            _ => {
+                for property in [Property::Position, Property::Orientation] {
+                    if let Some(now) = tree.peek(id, property) {
+                        self.writer.prop(class, property, now, self.edits);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Where a streamed player's computer wants parts, and how far out, as
 /// `Workspace.StreamingEnabled` games do it.
 #[derive(Debug, Clone)]
@@ -2557,9 +2753,10 @@ impl Focus<'_> {
         &self,
         tree: &InstanceTree,
         sent: &HashMap<InstanceId, Sent>,
+        size: usize,
     ) -> (HashMap<InstanceId, u64>, bool) {
         let chunks = self.chunks;
-        let mut wanted = HashMap::new();
+        let mut wanted = HashMap::with_capacity(size + size / 8);
         let mut waiting = Vec::new();
         for &id in &chunks.plain {
             wanted.insert(id, 1);
@@ -3794,6 +3991,14 @@ impl PlaySession {
         }
     }
 
+    /// Bytes sent to joined computers so far.
+    pub fn bytes_sent(&self) -> u64 {
+        match &self.link {
+            Link::Host(host) => host.peers.iter().map(|p| p.conn.bytes_sent).sum(),
+            _ => 0,
+        }
+    }
+
     /// Whether this is a joined game whose connection to the host is gone.
     pub fn disconnected(&self) -> bool {
         matches!(&self.link, Link::Client(joined) if joined.conn.closed)
@@ -4336,6 +4541,9 @@ impl PlaySession {
         }
         let clock = self.runtime.server_time_now();
         let owner_news = self.assign_owners(&host);
+        let voice: Vec<_> =
+            said.iter().map(|(from, d)| encode(&json!({ "t": "voice", "p": bits(*from), "d": d }))).collect();
+        let time = encode(&json!({ "t": "time", "s": clock }));
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             if peer.conn.due_keep_alive(now) {
@@ -4346,17 +4554,21 @@ impl PlaySession {
                     peer.send(news.clone());
                 }
             }
-            if tell_clock && !peer.fresh {
-                peer.send(json!({ "t": "time", "s": clock }));
+            if tell_clock
+                && !peer.fresh
+                && let Some(time) = &time
+            {
+                peer.send_encoded(time.clone());
             }
             peer.hello_fast(host.udp.as_ref(), now);
-            for (from, d) in &said {
+            for ((from, _), line) in said.iter().zip(&voice) {
                 if *from != player
                     && !peer.fresh
                     && peer.queue.is_empty()
                     && peer.conn.unsent_len() < SEND_AHEAD
+                    && let Some(line) = line
                 {
-                    peer.conn.send(&json!({ "t": "voice", "p": bits(*from), "d": d }));
+                    peer.conn.send_encoded(line);
                 }
             }
         }
@@ -4365,11 +4577,16 @@ impl PlaySession {
         if let Some(me) = self.avatars.iter().find(|a| !a.remote).map(|a| a.player) {
             lines.extend(out.into_iter().map(|s| (me, s)));
         }
+        let chat: Vec<_> =
+            lines.iter().map(|(from, s)| encode(&json!({ "t": "chat", "p": bits(*from), "s": s }))).collect();
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
-            for (from, s) in &lines {
-                if *from != player && !peer.fresh {
-                    peer.send(json!({ "t": "chat", "p": bits(*from), "s": s }));
+            for ((from, _), line) in lines.iter().zip(&chat) {
+                if *from != player
+                    && !peer.fresh
+                    && let Some(line) = line
+                {
+                    peer.send_encoded(line.clone());
                 }
             }
         }
@@ -4429,17 +4646,7 @@ impl PlaySession {
         let joining = host.peers.iter().filter(|p| p.fresh && p.player.is_some()).count();
         let mut worlds =
             if joining > 0 { worlds_for(tree.borrow().clone(), joining, primed.take()) } else { Vec::new() };
-        // Unreliable events go on the datagram lane where it works.
-        let unreliable: Vec<bool> = {
-            let t = tree.borrow();
-            messages
-                .iter()
-                .map(|m| match m {
-                    NetMessage::ClientEvent { remote, .. } => playlibre_script::is_unreliable(&t, *remote),
-                    _ => false,
-                })
-                .collect()
-        };
+        let events = shared_events(&tree.borrow(), &messages);
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             for (who, seq, pos, yaw) in &teleports {
@@ -4472,25 +4679,7 @@ impl PlaySession {
             } else if let Some(changes) = &mut changes {
                 changes.send(peer, host.udp.as_ref(), now, centres.get(&player).copied());
             }
-            for (message, unreliable) in messages.iter().zip(&unreliable) {
-                match message {
-                    NetMessage::ClientEvent { remote, player: to, args }
-                        if to.is_none_or(|p| p == player) =>
-                    {
-                        let event = json!({ "t": "event", "r": bits(*remote), "a": args });
-                        let fast = *unreliable
-                            && serde_json::to_vec(&event)
-                                .is_ok_and(|body| peer.send_fast(host.udp.as_ref(), &body, now));
-                        if !fast {
-                            peer.send(event);
-                        }
-                    }
-                    NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
-                        peer.send(json!({ "t": "result", "call": call, "ok": ok, "a": values }));
-                    }
-                    _ => {}
-                }
-            }
+            send_events(peer, player, &messages, &events, false, host.udp.as_ref(), now);
             peer.pump();
         }
         self.link = Link::Host(host);
@@ -4541,6 +4730,7 @@ impl PlaySession {
             .first()
             .and_then(|s| t.get_vec3(*s, Property::Position))
             .unwrap_or_default();
+        let events = shared_events(&t, &messages);
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             peer.stream_requests.retain(|(_, until)| *until > now);
@@ -4584,33 +4774,11 @@ impl PlaySession {
                 StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now, None);
             }
             if !wait {
-                for message in std::mem::take(&mut peer.held) {
-                    peer.send(message);
+                for out in std::mem::take(&mut peer.held) {
+                    peer.send_out(out);
                 }
             }
-            for message in &messages {
-                match message {
-                    NetMessage::ClientEvent { remote, player: to, args }
-                        if to.is_none_or(|p| p == player) =>
-                    {
-                        let event = json!({ "t": "event", "r": bits(*remote), "a": args });
-                        let fast = !wait
-                            && playlibre_script::is_unreliable(&t, *remote)
-                            && serde_json::to_vec(&event)
-                                .is_ok_and(|body| peer.send_fast(host.udp.as_ref(), &body, now));
-                        if !fast {
-                            peer.send_or_hold(event, wait);
-                        }
-                    }
-                    NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
-                        peer.send_or_hold(
-                            json!({ "t": "result", "call": call, "ok": ok, "a": values }),
-                            wait,
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            send_events(peer, player, &messages, &events, wait, host.udp.as_ref(), now);
             peer.pump();
         }
     }
@@ -6198,13 +6366,13 @@ mod tests {
             chunks: &chunks,
         };
         let mut replicator = Replicator::default();
-        let (first, more) = focus.wanted(&tree, &replicator.sent);
+        let (first, more) = focus.wanted(&tree, &replicator.sent, 0);
         assert!(more);
         assert!(first.contains_key(&near) && first.contains_key(&mid));
         assert!(!first.contains_key(&far) && !first.contains_key(&gone));
         replicator.delta_streamed(&tree, &focus);
         focus.budget = 100;
-        let (next, _) = focus.wanted(&tree, &replicator.sent);
+        let (next, _) = focus.wanted(&tree, &replicator.sent, 0);
         assert_eq!((next[&near], next[&mid], next[&far]), (1, 3, 8));
         assert!(!next.contains_key(&gone));
     }
@@ -6235,7 +6403,7 @@ mod tests {
                 budget: 100,
                 chunks,
             };
-            focus.wanted(tree, &HashMap::new()).0
+            focus.wanted(tree, &HashMap::new(), 0).0
         };
         let mut chunks = Chunks::default();
         let first = wanted(&tree, &mut chunks);

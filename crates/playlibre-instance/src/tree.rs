@@ -113,6 +113,8 @@ struct InstanceData {
     rare: Option<Box<Rare>>,
     /// Changes whenever a property does (see [`InstanceTree::revision`]).
     revision: u64,
+    /// The same, but not for `Position` and `Orientation`.
+    still: u64,
     /// Where it was last put in the moved and touched logs.
     logged: [u64; 2],
 }
@@ -144,6 +146,7 @@ fn next_revision() -> u64 {
 impl InstanceData {
     fn new(class: ClassKind, name: String) -> Self {
         let props = starting_props(class).into();
+        let revision = next_revision();
         Self {
             class,
             name,
@@ -153,7 +156,8 @@ impl InstanceData {
             destroyed: false,
             props,
             rare: None,
-            revision: next_revision(),
+            revision,
+            still: revision,
             logged: [u64::MAX; 2],
         }
     }
@@ -986,7 +990,11 @@ impl InstanceTree {
             replace(slot, value)
         };
         if changed {
-            self.data_mut(id)?.revision = next_revision();
+            let data = self.data_mut(id)?;
+            data.revision = next_revision();
+            if !matches!(property, Property::Position | Property::Orientation) {
+                data.still = data.revision;
+            }
             self.note_touched(id);
             self.changes.push(Change::PropertyChanged { id, property });
             if matches!(
@@ -1011,6 +1019,12 @@ impl InstanceTree {
         Ok(self.data(id)?.revision)
     }
 
+    /// [`revision`](Self::revision), left alone when only `Position` or
+    /// `Orientation` changes.
+    pub fn still_revision(&self, id: InstanceId) -> Result<u64> {
+        Ok(self.data(id)?.still)
+    }
+
     /// Every attribute on `id`, sorted by name.
     pub fn attributes(&self, id: InstanceId) -> Result<&std::collections::BTreeMap<String, PropertyValue>> {
         Ok(&self.data(id)?.rare().attributes)
@@ -1032,7 +1046,9 @@ impl InstanceTree {
             None => data.rare.as_mut().is_some_and(|r| r.attributes.remove(name).is_some()),
         };
         if changed {
-            self.data_mut(id)?.revision = next_revision();
+            let data = self.data_mut(id)?;
+            data.revision = next_revision();
+            data.still = data.revision;
             self.note_touched(id);
             self.changes.push(Change::AttributeChanged { id, name: name.to_owned() });
         }
@@ -1060,6 +1076,7 @@ impl InstanceTree {
         };
         if changed {
             data.revision = next_revision();
+            data.still = data.revision;
             self.note_touched(id);
         }
         Ok(())
@@ -1085,6 +1102,7 @@ impl InstanceTree {
         let out = edit(voxels);
         if voxels.version() != before {
             data.revision = next_revision();
+            data.still = data.revision;
             self.changes.push(Change::VoxelsChanged(id));
             self.note_touched(id);
         }
@@ -1125,7 +1143,9 @@ impl InstanceTree {
         if let Err(at) = tags.binary_search_by(|t| t.as_str().cmp(tag)) {
             tags.insert(at, tag.to_owned());
             self.tag_index.entry(tag.to_owned()).or_default().insert(id);
-            self.data_mut(id)?.revision = next_revision();
+            let data = self.data_mut(id)?;
+            data.revision = next_revision();
+            data.still = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagAdded { id, tag: tag.to_owned() });
         }
@@ -1140,7 +1160,9 @@ impl InstanceTree {
             if let Some(set) = self.tag_index.get_mut(tag) {
                 set.remove(&id);
             }
-            self.data_mut(id)?.revision = next_revision();
+            let data = self.data_mut(id)?;
+            data.revision = next_revision();
+            data.still = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagRemoved { id, tag: tag.to_owned() });
         }

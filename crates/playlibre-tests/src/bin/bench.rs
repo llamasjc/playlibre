@@ -132,6 +132,16 @@ const WORKLOADS: &[Workload] = &[
         about: "a host with a 60,000 instance world and 2 players, 20 parts moving, for 300 steps",
         run: Run::One(big_world_steps),
     },
+    Workload {
+        name: "crowd",
+        about: "a host with 24 players walking about, scores and an event to all every step, for 300 steps",
+        run: Run::Parts(crowd),
+    },
+    Workload {
+        name: "crowd_streamed",
+        about: "crowd with streaming on, in a 10,000 part map",
+        run: Run::Parts(crowd_streamed),
+    },
     Workload { name: "corpus_play", about: "playing the whole golden corpus", run: Run::One(corpus_play) },
     Workload {
         name: "heavy_place",
@@ -609,6 +619,93 @@ fn moving_parts(tree: InstanceTree, count: usize, players: usize) -> Duration {
         }
     }
     began.elapsed()
+}
+
+const CROWD_SCRIPT: &str = r#"
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local tick = Instance.new("RemoteEvent")
+tick.Name = "Tick"
+tick.Parent = ReplicatedStorage
+Players.PlayerAdded:Connect(function(player)
+    local stats = Instance.new("Folder")
+    stats.Name = "leaderstats"
+    local score = Instance.new("IntValue")
+    score.Name = "Score"
+    score.Parent = stats
+    stats.Parent = player
+end)
+local n = 0
+RunService.Heartbeat:Connect(function()
+    n += 1
+    tick:FireAllClients(n, "round")
+    if n % 30 == 0 then
+        for _, player in Players:GetPlayers() do
+            local stats = player:FindFirstChild("leaderstats")
+            if stats then stats.Score.Value += 1 end
+        end
+    end
+end)
+"#;
+
+fn crowd() -> Times {
+    crowd_in(rich_tree(250), false, 24)
+}
+
+fn crowd_streamed() -> Times {
+    crowd_in(rich_tree(1000), true, 24)
+}
+
+fn crowd_in(mut tree: InstanceTree, streaming: bool, players: usize) -> Times {
+    let ws = tree.workspace();
+    tree.set(ws, Property::StreamingEnabled, PropertyValue::Bool(streaming)).unwrap();
+    let script = tree.create(ClassKind::Script, "Crowd").unwrap();
+    tree.set(script, Property::Source, PropertyValue::String(CROWD_SCRIPT.into())).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    tree.set_parent(script, Some(sss)).unwrap();
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guests: Vec<PlaySession> = Vec::new();
+    let began = Instant::now();
+    while guests.len() < players || guests.iter().any(|g| g.joining().is_some() || g.character().is_none()) {
+        if guests.len() < players {
+            let tree = Rc::new(RefCell::new(InstanceTree::new()));
+            guests.push(
+                PlaySession::join(tree, &format!("127.0.0.1:{port}"), &format!("Bench{}", guests.len()))
+                    .unwrap(),
+            );
+        }
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+            assert!(!guest.disconnected(), "a guest was disconnected");
+        }
+        assert!(began.elapsed() < Duration::from_secs(300), "the joins never finished");
+    }
+    let sent = host.bytes_sent();
+    let mut frames = Vec::with_capacity(300);
+    for step in 0..300 {
+        let began = Instant::now();
+        host.step(DT, CharacterInput::default());
+        frames.push(began.elapsed());
+        for (i, guest) in guests.iter_mut().enumerate() {
+            let angle = step as f32 * DT * 0.5 + i as f32;
+            let input = CharacterInput {
+                move_dir: Vec3::new(angle.cos(), 0.0, angle.sin()),
+                ..CharacterInput::default()
+            };
+            guest.step(DT, input);
+            guest.take_log();
+            assert!(!guest.disconnected(), "a guest was disconnected");
+        }
+    }
+    let errors: Vec<_> =
+        host.take_log().into_iter().filter(|l| l.level == LogLevel::Error).map(|l| l.text).collect();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let per_player = (host.bytes_sent() - sent) as f64 / players as f64 / (300.0 * f64::from(DT));
+    eprintln!("crowd: {:.1} KB/s sent per player", per_player / 1024.0);
+    vec![("", frames.iter().sum()), ("p95", p95(&frames))]
 }
 
 fn corpus_play() -> Duration {
