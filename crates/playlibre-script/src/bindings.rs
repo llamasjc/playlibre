@@ -418,6 +418,7 @@ pub(crate) struct Host {
     pub(crate) script_time: RefCell<foldhash::HashMap<Rc<str>, (f64, u64)>>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
+    pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
     pub(crate) fast: crate::fast::Members,
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
@@ -587,6 +588,11 @@ fn resume_returning(
     let due = host.deadline.get().map_or(began + RUN_LIMIT, |outer| outer.min(began + RUN_LIMIT));
     let previous_deadline = host.deadline.replace(Some(due));
     host.watchdog.set_deadline(Some(due));
+    let debugging = host
+        .debug
+        .borrow_mut()
+        .as_mut()
+        .map(|d| std::mem::replace(&mut d.resuming, thread.to_pointer() as usize));
     let result = if crate::parallel::active() {
         // Something not safe in parallel stops the thread with an error.
         crate::parallel::catch(|| thread.resume::<MultiValue>(args))
@@ -594,6 +600,12 @@ fn resume_returning(
     } else {
         thread.resume::<MultiValue>(args)
     };
+    if let Some(before) = debugging {
+        if let Some(d) = host.debug.borrow_mut().as_mut() {
+            d.resuming = before;
+        }
+        crate::debugger::left(lua, &thread);
+    }
     let took = began.elapsed().as_secs_f64();
     host.deadline.set(previous_deadline);
     host.watchdog.set_deadline(previous_deadline);
@@ -620,6 +632,11 @@ fn resume_returning(
     match result {
         Ok(yielded) => {
             if thread.is_resumable() {
+                if crate::debugger::is_mark(yielded.front())
+                    && crate::debugger::hold(lua, thread.clone(), script, owner)
+                {
+                    return Ok(None);
+                }
                 // Yielded by the script itself: whoever resumes it next decides.
                 if !is_wait_mark(yielded.front()) {
                     return Ok(None);
@@ -681,6 +698,15 @@ pub(crate) fn running_side(lua: &Lua) -> Option<Side> {
         ClassKind::LocalScript => Some(Side::Client),
         ClassKind::Script => Some(Side::Server),
         _ => None,
+    }
+}
+
+pub(crate) fn resume_held(lua: &Lua, thread: Thread, script: &Rc<str>, owner: Option<InstanceId>) {
+    if !owner_alive(&host(lua).tree.borrow(), owner) {
+        return;
+    }
+    if let Some(err) = resume(lua, thread, MultiValue::new(), script, owner) {
+        host(lua).errors.borrow_mut().push(err);
     }
 }
 
@@ -2827,6 +2853,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
+        debug: RefCell::new(None),
         fast: Default::default(),
         compiled: RefCell::new(Default::default()),
         to_compile: RefCell::new(std::collections::VecDeque::new()),
@@ -3109,7 +3136,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             )));
         }
         let env = script_env(lua, Some(id))?;
-        load_script(lua, &name, &source.unwrap_or_default(), env, true)
+        load_script(lua, &name, &source.unwrap_or_default(), env, true, Some(id))
     })?;
     let (wait, wait_for_child, require, signal_wait): (Function, Function, Function, Function) =
         lua.load(prelude()).set_name("=playlibre").call((
@@ -3217,7 +3244,24 @@ fn script_env(lua: &Lua, script_instance: Option<InstanceId>) -> mlua::Result<Ta
 /// each one, and turning it into machine code, was most of their start.
 /// The copy shares the compiled code but has its own environment, so it
 /// runs exactly as a freshly compiled one would.
-fn load_script(lua: &Lua, name: &str, source: &str, env: Table, module: bool) -> mlua::Result<Function> {
+fn load_script(
+    lua: &Lua,
+    name: &str,
+    source: &str,
+    env: Table,
+    module: bool,
+    id: Option<InstanceId>,
+) -> mlua::Result<Function> {
+    if id.is_some()
+        && let Some(hooked) = crate::debugger::source_for(lua, source)
+    {
+        crate::debugger::install_entry(lua, &env)?;
+        if let Ok(func) =
+            lua.load(&*hooked).set_name(format!("={name}")).set_environment(env.clone()).into_function()
+        {
+            return Ok(func);
+        }
+    }
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (name, source).hash(&mut hasher);
@@ -3310,7 +3354,7 @@ pub(crate) fn run_chunk(
         return run_chunk(&lane, script_name, source, script_instance);
     }
     let env = script_env(lua, script_instance).map_err(fail)?;
-    let func = load_script(lua, script_name, source, env, false).map_err(fail)?;
+    let func = load_script(lua, script_name, source, env, false, script_instance).map_err(fail)?;
     let thread = lua.create_thread(func).map_err(fail)?;
     if let Some(id) = script_instance {
         host(lua).running_scripts.borrow_mut().insert(id);

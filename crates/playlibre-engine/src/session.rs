@@ -57,6 +57,16 @@ pub fn set_next_devices(devices: Option<playlibre_script::Devices>) {
 }
 
 thread_local! {
+    static NEXT_BREAKPOINTS: std::cell::RefCell<Option<Breakpoints>> = const { std::cell::RefCell::new(None) };
+}
+
+pub type Breakpoints = std::collections::HashMap<InstanceId, std::collections::BTreeSet<u32>>;
+
+pub fn set_next_breakpoints(breakpoints: Option<Breakpoints>) {
+    NEXT_BREAKPOINTS.with(|n| *n.borrow_mut() = breakpoints);
+}
+
+thread_local! {
     static NEXT_IDENTITY: std::cell::RefCell<Option<playlibre_script::GameIdentity>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -431,6 +441,9 @@ impl PlaySession {
         runtime.set_net_role(role);
         if let Some(devices) = NEXT_DEVICES.with(|n| n.take()) {
             runtime.set_devices(devices);
+        }
+        if let Some(breakpoints) = NEXT_BREAKPOINTS.with(|n| n.borrow_mut().take()) {
+            runtime.set_breakpoints(breakpoints);
         }
         let mut session = Self {
             frame_times: FrameTimes::default(),
@@ -1890,6 +1903,9 @@ impl PlaySession {
     /// what changed; a joined one only sends input and shows what the
     /// server sends (see [`crate::net`]).
     pub fn step(&mut self, dt: f32, input: CharacterInput) {
+        if self.runtime.debug_pause().is_some() {
+            return;
+        }
         if let Some(feed) = &mut self.feed {
             feed.pump(dt);
         }
@@ -1922,6 +1938,23 @@ impl PlaySession {
         if self.runtime.net_role() == NetRole::Server {
             self.serve_outgoing();
         }
+    }
+
+    pub fn set_breakpoints(&mut self, breakpoints: Breakpoints) {
+        self.runtime.set_breakpoints(breakpoints);
+    }
+
+    pub fn debug_pause(&self) -> Option<playlibre_script::Pause> {
+        self.runtime.debug_pause()
+    }
+
+    pub fn debug_resume(&mut self, how: playlibre_script::Step) {
+        let errors = self.runtime.debug_resume(how);
+        self.collect(errors);
+    }
+
+    pub fn debug_eval(&self, expression: &str) -> String {
+        self.runtime.debug_eval(expression)
     }
 
     /// Which game, place and server this is, for `game.PlaceId` and the like.

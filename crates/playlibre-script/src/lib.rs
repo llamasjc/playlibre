@@ -25,6 +25,7 @@ mod bus;
 mod calls;
 mod compat;
 pub mod cores;
+mod debugger;
 pub mod drawn;
 mod effects;
 mod encoding;
@@ -56,6 +57,7 @@ use std::rc::Rc;
 use mlua::Lua;
 use playlibre_instance::{InstanceId, InstanceTree, KeyCode, Vec3};
 
+pub use debugger::{Frame, Pause, Step};
 #[cfg(not(target_arch = "wasm32"))]
 pub use kept::set_script_cache;
 pub use mlua;
@@ -429,6 +431,25 @@ impl ScriptRuntime {
         let picked = Rc::new(RefCell::new(selection.to_vec()));
         bindings::run_plugin(&self.lua, name, source, picked.clone())?;
         Ok(picked.take())
+    }
+
+    pub fn set_breakpoints(
+        &self,
+        breakpoints: std::collections::HashMap<InstanceId, std::collections::BTreeSet<u32>>,
+    ) {
+        let _ = debugger::set_breakpoints(&self.lua, breakpoints);
+    }
+
+    pub fn debug_pause(&self) -> Option<Pause> {
+        debugger::paused(&self.lua)
+    }
+
+    pub fn debug_resume(&self, how: Step) -> Vec<ScriptError> {
+        debugger::resume(&self.lua, how)
+    }
+
+    pub fn debug_eval(&self, expression: &str) -> String {
+        debugger::evaluate(&self.lua, expression)
     }
 
     /// Starts every enabled `Script` instance in the tree, in tree order,

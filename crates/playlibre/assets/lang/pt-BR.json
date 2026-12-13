@@ -505,5 +505,13 @@
  "Killcam": "Killcam",
  "Send report": "Enviar relatório",
  "Sending…": "Enviando…",
- "Sent": "Enviado"
+ "Sent": "Enviado",
+ "Debugger": "Depurador",
+ "Call Stack": "Pilha de chamadas",
+ "Variables": "Variáveis",
+ "Watch": "Inspeção",
+ "Continue (F5)": "Continuar (F5)",
+ "Step Into (F11)": "Entrar (F11)",
+ "Step Over (F10)": "Pular (F10)",
+ "Step Out (Shift+F11)": "Sair (Shift+F11)"
 }

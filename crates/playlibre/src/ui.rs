@@ -104,6 +104,7 @@ enum Action {
     FocusTextBox(Option<InstanceId>, bool),
     Reparent(InstanceId, InstanceId),
     OpenScript(InstanceId),
+    Debug(playlibre_script::Step),
     Rename(InstanceId, String),
     RunCommand(String),
     ClearOutput,
@@ -488,6 +489,15 @@ pub fn editor_ui(
     }
 
     editor.keep_prefs();
+    editor.pause = engine.session.as_ref().filter(|_| !editor.player_mode).and_then(PlaySession::debug_pause);
+    let at = editor.pause.as_ref().map(|p| (p.script, p.line));
+    if at != editor.paused_at {
+        editor.paused_at = at;
+        if let Some((script, line)) = at {
+            editor.open_script = Some(script);
+            editor.scroll_to_line = Some(line);
+        }
+    }
     shortcuts(&ctx, editor, playing, &mut actions);
 
     let mut root = egui::Ui::new(
@@ -798,6 +808,13 @@ pub fn editor_ui(
         .inner;
 
     script_editor(&ctx, editor, &mut tree_rc.borrow_mut(), now, playing);
+    debugger(&ctx, editor, engine.session.as_ref(), &mut actions);
+    if std::mem::take(&mut editor.breakpoints_changed)
+        && !editor.player_mode
+        && let Some(session) = engine.session.as_mut()
+    {
+        session.set_breakpoints(editor.breakpoints.clone());
+    }
     dialogs(&ctx, editor, &mut actions);
     if editor.market.active()
         && let Some(todo) = editor.market.window(&ctx, editor.platform.client(), editor.selection)
@@ -1328,6 +1345,19 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
         // As in Studio: F5 plays, Shift+F5 stops.
         if i.consume_key(Modifiers::SHIFT, Key::F5) {
             actions.push(Action::Stop);
+        }
+        if editor.pause.is_some() {
+            use playlibre_script::Step;
+            for (mods, key, step) in [
+                (Modifiers::NONE, Key::F5, Step::Continue),
+                (Modifiers::NONE, Key::F10, Step::Over),
+                (Modifiers::SHIFT, Key::F11, Step::Out),
+                (Modifiers::NONE, Key::F11, Step::Into),
+            ] {
+                if i.consume_key(mods, key) {
+                    actions.push(Action::Debug(step));
+                }
+            }
         }
         if i.consume_key(Modifiers::NONE, Key::F5) {
             actions.push(if playing { Action::Stop } else { Action::Play });
@@ -3335,6 +3365,9 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
     let name = tree.name(id).unwrap_or("Script").to_owned();
     let mut open = true;
     let mut changed = false;
+    let here = editor.pause.as_ref().filter(|p| p.script == id).map(|p| p.line);
+    let scroll_to = editor.scroll_to_line.take();
+    let mut toggle = None;
     egui::Window::new(format!("{}  {name}", icon::CODE))
         .id(egui::Id::new("script-editor"))
         .open(&mut open)
@@ -3348,17 +3381,86 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
                 );
             }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                changed = ui
-                    .add(
-                        egui::TextEdit::multiline(&mut source)
-                            .code_editor()
-                            .lock_focus(true)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(24),
-                    )
-                    .changed();
+                ui.horizontal_top(|ui| {
+                    let lines = source.lines().count().max(1);
+                    let digits = lines.to_string().len().max(2) as f32;
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let char_width = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+                    let (gutter, _) = ui.allocate_exact_size(
+                        egui::vec2(char_width * digits + 22.0, 0.0),
+                        egui::Sense::hover(),
+                    );
+                    let output = egui::TextEdit::multiline(&mut source)
+                        .code_editor()
+                        .lock_focus(true)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24)
+                        .show(ui);
+                    changed = output.response.changed();
+                    let mut tops = Vec::with_capacity(lines);
+                    let mut fresh = true;
+                    for row in &output.galley.rows {
+                        if fresh {
+                            tops.push(row.rect().translate(output.galley_pos.to_vec2()));
+                        }
+                        fresh = row.ends_with_newline;
+                    }
+                    let gutter =
+                        egui::Rect::from_x_y_ranges(gutter.x_range(), output.response.rect.y_range());
+                    let click = ui.interact(gutter, ui.id().with("gutter"), egui::Sense::click());
+                    if let Some(at) = click.interact_pointer_pos().filter(|_| click.clicked()) {
+                        toggle = tops.iter().position(|r| r.y_range().contains(at.y)).map(|i| i as u32 + 1);
+                    }
+                    if output.response.has_focus()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F9))
+                        && let Some(range) = output.cursor_range
+                    {
+                        let before =
+                            source.chars().take(range.primary.index.0).filter(|c| *c == '\n').count();
+                        toggle = Some(before as u32 + 1);
+                    }
+                    let marks = editor.breakpoints.get(&id);
+                    let painter = ui.painter();
+                    for (i, row) in tops.iter().enumerate() {
+                        let line = i as u32 + 1;
+                        let y = row.center().y;
+                        if here == Some(line) {
+                            painter.rect_filled(
+                                egui::Rect::from_x_y_ranges(
+                                    gutter.left()..=output.response.rect.right(),
+                                    row.y_range(),
+                                ),
+                                0.0,
+                                theme::AMBER.gamma_multiply(0.25),
+                            );
+                            if scroll_to == Some(line) {
+                                ui.scroll_to_rect(*row, Some(egui::Align::Center));
+                            }
+                        }
+                        if marks.is_some_and(|m| m.contains(&line)) {
+                            painter.circle_filled(egui::pos2(gutter.left() + 7.0, y), 5.0, theme::RED);
+                        }
+                        painter.text(
+                            egui::pos2(gutter.right() - 4.0, y),
+                            egui::Align2::RIGHT_CENTER,
+                            line.to_string(),
+                            font.clone(),
+                            if here == Some(line) { theme::AMBER } else { theme::MUTED },
+                        );
+                    }
+                });
             });
         });
+    if let Some(line) = toggle {
+        let marks = editor.breakpoints.entry(id).or_default();
+        if !marks.remove(&line) {
+            marks.insert(line);
+        }
+        if marks.is_empty() {
+            editor.breakpoints.remove(&id);
+        }
+        editor.breakpoints_changed = true;
+    }
     if changed {
         if !playing {
             editor.history.begin_edit(tree, now);
@@ -3369,6 +3471,99 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
     if !open {
         editor.open_script = None;
     }
+}
+
+fn debugger(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    session: Option<&PlaySession>,
+    actions: &mut Vec<Action>,
+) {
+    let Some(pause) = editor.pause.clone() else {
+        editor.watched = None;
+        return;
+    };
+    let Some(session) = session else { return };
+    if editor.watched.as_ref() != Some(&pause) || editor.watch_values.len() != editor.watches.len() {
+        editor.watch_values = editor.watches.iter().map(|w| session.debug_eval(w)).collect();
+        editor.watched = Some(pause.clone());
+    }
+    egui::Window::new(format!("{}  {}", icon::BUG, t("Debugger")))
+        .id(egui::Id::new("debugger"))
+        .default_pos([940.0, 90.0])
+        .default_width(320.0)
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (glyph, tip, step) in [
+                    (icon::PLAY, "Continue (F5)", playlibre_script::Step::Continue),
+                    (icon::ARROW_LINE_DOWN, "Step Into (F11)", playlibre_script::Step::Into),
+                    (icon::ARROW_BEND_DOWN_RIGHT, "Step Over (F10)", playlibre_script::Step::Over),
+                    (icon::ARROW_LINE_UP, "Step Out (Shift+F11)", playlibre_script::Step::Out),
+                ] {
+                    if ui.button(glyph).on_hover_text(t(tip)).clicked() {
+                        actions.push(Action::Debug(step));
+                    }
+                }
+            });
+            egui::CollapsingHeader::new(t("Call Stack")).id_salt("debug-stack").default_open(true).show(
+                ui,
+                |ui| {
+                    for frame in &pause.stack {
+                        let name = if frame.name.is_empty() { "?" } else { frame.name.as_str() };
+                        ui.monospace(format!("{name}  {}:{}", frame.source, frame.line));
+                    }
+                },
+            );
+            egui::CollapsingHeader::new(t("Variables")).id_salt("debug-variables").default_open(true).show(
+                ui,
+                |ui| {
+                    egui::Grid::new("debug-variables-grid").num_columns(2).striped(true).show(ui, |ui| {
+                        for (name, value) in &pause.variables {
+                            ui.monospace(name);
+                            ui.monospace(value);
+                            ui.end_row();
+                        }
+                    });
+                },
+            );
+            egui::CollapsingHeader::new(t("Watch")).id_salt("debug-watch").default_open(true).show(
+                ui,
+                |ui| {
+                    let mut remove = None;
+                    let mut edited = false;
+                    egui::Grid::new("debug-watch-grid").num_columns(3).striped(true).show(ui, |ui| {
+                        for (i, watch) in editor.watches.iter_mut().enumerate() {
+                            edited |= ui
+                                .add(egui::TextEdit::singleline(watch).code_editor().desired_width(120.0))
+                                .lost_focus();
+                            ui.monospace(editor.watch_values.get(i).map_or("", String::as_str));
+                            if ui.small_button(icon::X).clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                        let added = ui.add(
+                            egui::TextEdit::singleline(&mut editor.watch_draft)
+                                .code_editor()
+                                .hint_text(icon::PLUS)
+                                .desired_width(120.0),
+                        );
+                        if added.lost_focus() && !editor.watch_draft.trim().is_empty() {
+                            editor.watches.push(std::mem::take(&mut editor.watch_draft).trim().to_owned());
+                            edited = true;
+                        }
+                    });
+                    if let Some(i) = remove {
+                        editor.watches.remove(i);
+                        edited = true;
+                    }
+                    if edited {
+                        editor.watched = None;
+                    }
+                },
+            );
+        });
 }
 
 fn list_places() -> Vec<PathBuf> {
@@ -4445,6 +4640,9 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     ..Default::default()
                 }));
             }
+            if matches!(action, Action::Play) && !editor.player_mode {
+                playlibre_engine::session::set_next_breakpoints(Some(editor.breakpoints.clone()));
+            }
             if editor.touch.seen {
                 playlibre_engine::session::set_next_devices(Some(playlibre_script::Devices {
                     touch: true,
@@ -5343,6 +5541,11 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             }
         }
         Action::ClearOutput => engine.log.clear(),
+        Action::Debug(step) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.debug_resume(step);
+            }
+        }
     }
 }
 

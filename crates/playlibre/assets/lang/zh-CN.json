@@ -505,5 +505,13 @@
  "Killcam": "击杀回放",
  "Send report": "发送报告",
  "Sending…": "正在发送…",
- "Sent": "已发送"
+ "Sent": "已发送",
+ "Debugger": "调试器",
+ "Call Stack": "调用堆栈",
+ "Variables": "变量",
+ "Watch": "监视",
+ "Continue (F5)": "继续 (F5)",
+ "Step Into (F11)": "单步进入 (F11)",
+ "Step Over (F10)": "单步跳过 (F10)",
+ "Step Out (Shift+F11)": "单步跳出 (Shift+F11)"
 }
