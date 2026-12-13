@@ -23,6 +23,15 @@ const SHOWN_OPEN: usize = 12;
 const SHOWN_CLOSED: usize = 6;
 const BAR: f32 = 36.0;
 
+thread_local! {
+    static URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn join_when_ready(url: String) {
+    URL.set(Some(url));
+    crate::wake::idle(false);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatLevel {
     #[default]
@@ -70,7 +79,6 @@ pub(crate) enum Confirm {
 #[derive(Default)]
 pub struct Web {
     pub loading: crate::loading::Loading,
-    pub started_loading: bool,
     /// The game's name, for the loading screen.
     pub title: Option<String>,
     pub chat: ChatLevel,
@@ -91,9 +99,11 @@ pub struct Web {
     pub(crate) finger_buttons: std::collections::HashMap<u64, InstanceId>,
     pub(crate) me: Option<InstanceId>,
     pub socket: Option<crate::socket::Watch>,
-    pub join: Option<(String, String, String)>,
+    pub join: Option<(String, String)>,
+    pub(crate) url: Option<String>,
+    pub(crate) join_at: u32,
+    pub(crate) warm: crate::warm::Warm,
     pub(crate) frames: u32,
-    pub(crate) shown: bool,
     pub(crate) sending: crate::game_menu::Sending,
 }
 
@@ -112,38 +122,51 @@ pub fn play_ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
-    crate::report::frame(time.delta_secs());
-    if web.frames > 3
-        && let Some((url, title, name)) = web.join.take()
-    {
-        match join(&mut engine, &url, &title, &name) {
-            Ok(watch) => web.socket = Some(watch),
-            Err(why) => web_sys::console::error_1(&why.into()),
+    if web.join.is_none() {
+        crate::report::frame(time.delta_secs());
+    }
+    let now = time.elapsed_secs_f64();
+    if let Some((title, name)) = web.join.clone() {
+        ctx.request_repaint();
+        if web.url.is_none() {
+            web.url = URL.take();
+            if web.url.is_some() {
+                web.warm.end(&mut engine.tree.borrow_mut());
+                web.join_at = web.frames + 2;
+            } else if web.frames > 3 {
+                web.warm.step(&mut engine.tree.borrow_mut(), cameras.single().ok().map(|(_, gt)| gt));
+            }
         }
-        if let (Some(session), Some(look)) = (engine.session.as_mut(), web.look.take()) {
-            session.set_local_look(look);
+        let idle = web.url.is_none() && web.warm.done();
+        crate::wake::idle(idle);
+        playlibre_engine::view::VIEW_COVERED.store(idle, std::sync::atomic::Ordering::Relaxed);
+        if web.frames > 3.max(web.join_at)
+            && let Some(url) = web.url.take()
+        {
+            web.join = None;
+            match join(&mut engine, &url, &title, &name) {
+                Ok(watch) => web.socket = Some(watch),
+                Err(why) => web_sys::console::error_1(&why.into()),
+            }
+            if let (Some(session), Some(look)) = (engine.session.as_mut(), web.look.take()) {
+                session.set_local_look(look);
+            }
+            if let Some(start) =
+                web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("start"))
+            {
+                let _ = start.set_attribute("hidden", "");
+            }
+            let title = web.title.clone();
+            web.loading.start(now, title, None);
         }
     }
     if !crate::theme::install(&ctx) {
         ctx.request_repaint();
         return Ok(());
     }
-    if !web.shown {
-        web.shown = true;
-        if let Some(start) =
-            web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("start"))
-        {
-            let _ = start.set_attribute("hidden", "");
-        }
-    }
-    let now = time.elapsed_secs_f64();
     let engine = &mut *engine;
     let web = &mut *web;
     let tree_rc = engine.tree.clone();
-    if !web.started_loading {
-        web.started_loading = true;
-        web.loading.start(now, web.title.clone(), None);
-    }
     let Some(session) = engine.session.as_mut() else {
         if web.join.is_some() {
             return Ok(());
@@ -297,7 +320,7 @@ pub fn play_ui(
         }
     }
     playlibre_engine::view::LOADING_SCREEN
-        .store(web.loading.covering(), std::sync::atomic::Ordering::Relaxed);
+        .store(web.loading.hides_world(), std::sync::atomic::Ordering::Relaxed);
     if !web.loading.covering() {
         if web.paused {
             pause_menu(&ctx, web, session, central, &mut quality);

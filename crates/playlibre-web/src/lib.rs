@@ -20,6 +20,7 @@ mod play;
 mod report;
 mod socket;
 mod wake;
+mod warm;
 mod wasi;
 
 #[path = "../../playlibre/src/game_menu.rs"]
@@ -60,12 +61,6 @@ use wasm_bindgen::prelude::*;
 /// The phone and tablet layout isn't used in a browser yet.
 const MOBILE: bool = false;
 
-/// Joins the game at `socket_url` (a `wss://` address on the Hub) as
-/// `name`, drawing into the page's `<canvas id="game">`. `hub` is where
-/// pictures and other files come from; `title` names the game on the
-/// loading screen; `chat` is the account's chat level (`standard`,
-/// `strict`, or empty for none); `look` is the account's avatar as JSON
-/// (empty for a guest).
 fn report_crash(text: &str) {
     let Some(window) = web_sys::window() else { return };
     let Ok(send) = js_sys::Reflect::get(&window, &"playlibreCrash".into()) else { return };
@@ -74,15 +69,13 @@ fn report_crash(text: &str) {
     }
 }
 
+/// Starts the engine as `name`, drawing into the page's `<canvas id="game">`,
+/// and waits for [`join`]. `hub` is where pictures and other files come
+/// from; `title` names the game on the loading screen; `chat` is the
+/// account's chat level (`standard`, `strict`, or empty for none); `look` is
+/// the account's avatar as JSON (empty for a guest).
 #[wasm_bindgen]
-pub fn play(
-    hub: String,
-    socket_url: String,
-    name: String,
-    title: String,
-    chat: String,
-    look: String,
-) -> Result<(), JsValue> {
+pub fn play(hub: String, name: String, title: String, chat: String, look: String) -> Result<(), JsValue> {
     std::panic::set_hook(Box::new(|info| {
         let text = info.to_string();
         web_sys::console::error_1(&text.as_str().into());
@@ -100,7 +93,7 @@ pub fn play(
             .ok()
             .filter(|json: &playlibre_instance::serde_json::Value| json.is_object())
             .map(|json| playlibre_engine::character::look_of(&json, &name)),
-        join: Some((socket_url, title, name)),
+        join: Some((title, name)),
         ..Default::default()
     };
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -127,12 +120,18 @@ pub fn play(
         )
         .insert_non_send(engine)
         .insert_non_send(web)
-        .add_plugins((EnginePlugin, RenderPlugin))
+        .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
         .add_systems(Startup, setup_ui_camera)
         .add_systems(EguiPrimaryContextPass, play::play_ui)
         .add_systems(Last, forward_log)
         .run();
     Ok(())
+}
+
+/// Joins the game at `socket_url`, a `wss://` address on the Hub.
+#[wasm_bindgen]
+pub fn join(socket_url: String) {
+    play::join_when_ready(socket_url);
 }
 
 const GRAPHICS: &str = "playlibre.graphics";

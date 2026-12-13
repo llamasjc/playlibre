@@ -8,10 +8,17 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 const HIDDEN_STEP: f64 = 100.0;
+const IDLE_STEP: f64 = 250.0;
 
 thread_local! {
     static STEP: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static IDLE: Cell<bool> = const { Cell::new(false) };
+    static IDLE_LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+}
+
+pub fn idle(on: bool) {
+    IDLE.set(on);
 }
 
 pub fn setup(app: &mut App) {
@@ -52,7 +59,11 @@ fn frames() {
     let again = next.clone();
     *next.borrow_mut() = Some(Closure::new(move || {
         request(&again);
+        if IDLE.get() && now() - IDLE_LAST.get() < IDLE_STEP {
+            return;
+        }
         step();
+        IDLE_LAST.set(now());
     }));
     request(&next);
 }
@@ -63,6 +74,10 @@ fn request(frame: &Rc<RefCell<Option<Closure<dyn FnMut()>>>>) {
     }
 }
 
+fn now() -> f64 {
+    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
+}
+
 fn hidden() -> bool {
     web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden())
 }
@@ -71,7 +86,7 @@ pub fn nudge() {
     if !hidden() {
         return;
     }
-    let Some(now) = web_sys::window().and_then(|w| w.performance()).map(|p| p.now()) else { return };
+    let now = now();
     if now - LAST.get() < HIDDEN_STEP {
         return;
     }

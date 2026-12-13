@@ -24,6 +24,17 @@ window.playlibreCrash = (text, version) => {
 window.addEventListener('error', (e) => panicked || sendCrash(HUB, e.error?.stack || e.message));
 window.addEventListener('unhandledrejection', (e) => panicked || sendCrash(HUB, e.reason?.stack || e.reason));
 
+const sounds = [];
+if (window.AudioContext) {
+  const Base = window.AudioContext;
+  window.AudioContext = class extends Base {
+    constructor(...args) {
+      super(...args);
+      sounds.push(this);
+    }
+  };
+}
+
 const $ = (id) => document.getElementById(id);
 const utf8 = (text) => new TextEncoder().encode(text);
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -151,6 +162,14 @@ function loadPlayer() {
   return both;
 }
 
+async function start(player, me, name, title) {
+  const [[web, wasm], chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
+  await web.default({ module_or_path: wasm });
+  const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
+  web.play(HUB, profile?.name || name, title, chat, look);
+  return web;
+}
+
 function install() {
   try {
     let id = localStorage.getItem('playlibre.install');
@@ -215,25 +234,30 @@ async function main() {
   document.title = `${title} · Play in browser · PlayLibre`;
   const name = me?.name || `Player${1000 + Math.floor(Math.random() * 9000)}`;
   say(me ? `Playing as ${name}.` : 'Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
+  let started = start(player, me, name, title);
+  started.catch(() => {});
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
     $('go').disabled = true;
+    for (const sound of sounds) sound.resume().catch(() => {});
     try {
       say('Finding a server…');
       const serverId = await findServer(gameId, me);
       waiting = true;
       progress();
-      const [[web, wasm], chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
+      const web = await started;
       waiting = false;
-      await web.default({ module_or_path: wasm });
       const url = await socketUrl(serverId, me);
       say('Starting…');
       $('game').focus();
-      const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
-      web.play(HUB, url, profile?.name || name, title, chat, look);
+      web.join(url);
     } catch (e) {
       waiting = false;
-      player.catch(() => { player = loadPlayer(); });
+      started.catch(() => {
+        player = loadPlayer();
+        started = start(player, me, name, title);
+        started.catch(() => {});
+      });
       $('start').hidden = false;
       $('go').disabled = false;
       const why = String(e?.message || e);
