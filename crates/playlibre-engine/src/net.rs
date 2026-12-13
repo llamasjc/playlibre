@@ -39,6 +39,7 @@ use playlibre_instance::{
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
 use crate::character::{Character, CharacterInput};
+use crate::chunks::{Chunks, Role};
 use crate::lane::{self, Lane};
 use crate::rep::{self, Field, InOp, Kind};
 use crate::session::{Avatar, Blast, PlaySession};
@@ -951,6 +952,7 @@ pub(crate) struct Hosting {
     /// on every part being there (`workspace.Shop.Counter`), as it is
     /// when it's played in the editor.
     streaming: bool,
+    chunks: Chunks,
     replicator: Option<Replicator>,
     priming: Option<Receiver<Replicator>>,
     /// Teleports found but not sent yet: player, number, where, facing.
@@ -1599,6 +1601,8 @@ fn write_map_changes(
 }
 
 /// Keeps track of what every joined computer has been sent.
+type Wanted<'a> = (&'a HashMap<InstanceId, u64>, &'a HashMap<InstanceId, Vec<InstanceId>>);
+
 #[derive(Default)]
 pub(crate) struct Replicator {
     sent: HashMap<InstanceId, Sent>,
@@ -2147,9 +2151,22 @@ impl Replicator {
         let mut ops = Vec::new();
         let mut seen = HashSet::with_capacity(self.sent.len());
         let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
+        let kids = workspace_filter.map(|wanted| {
+            let mut kids: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+            for id in wanted.keys() {
+                if let Ok(Some(parent)) = tree.parent(*id) {
+                    kids.entry(parent).or_default().push(*id);
+                }
+            }
+            for list in kids.values_mut() {
+                list.sort_unstable_by_key(|id| id.to_bits());
+            }
+            kids
+        });
         for &class in services {
             if let Some(service) = tree.service(class) {
-                let filter = if class == ClassKind::Workspace { workspace_filter } else { None };
+                let filter =
+                    if class == ClassKind::Workspace { workspace_filter.zip(kids.as_ref()) } else { None };
                 self.visit(tree, service, true, filter, &mut ops, &mut seen);
             }
         }
@@ -2168,7 +2185,7 @@ impl Replicator {
         tree: &InstanceTree,
         id: InstanceId,
         service: bool,
-        filter: Option<&HashMap<InstanceId, u64>>,
+        filter: Option<Wanted>,
         ops: &mut Vec<Op>,
         seen: &mut HashSet<InstanceId>,
     ) {
@@ -2177,7 +2194,7 @@ impl Replicator {
             return;
         }
         let every = match filter {
-            Some(wanted) if !service => match wanted.get(&id) {
+            Some((wanted, _)) if !service => match wanted.get(&id) {
                 Some(every) => *every,
                 None => return,
             },
@@ -2198,8 +2215,27 @@ impl Replicator {
                 ops.push(op);
             }
         }
-        for child in tree.children(id).unwrap_or_default() {
-            self.visit(tree, *child, false, filter, ops, seen);
+        let children = tree.children(id).unwrap_or_default();
+        match filter {
+            Some((wanted, kids)) => {
+                let few = kids.get(&id).map_or(&[][..], Vec::as_slice);
+                if few.len() * 8 < children.len() {
+                    for child in few {
+                        self.visit(tree, *child, false, filter, ops, seen);
+                    }
+                } else {
+                    for child in children {
+                        if wanted.contains_key(child) {
+                            self.visit(tree, *child, false, filter, ops, seen);
+                        }
+                    }
+                }
+            }
+            None => {
+                for child in children {
+                    self.visit(tree, *child, false, filter, ops, seen);
+                }
+            }
         }
     }
 
@@ -2341,8 +2377,8 @@ fn focus_of(t: &InstanceTree, player: InstanceId) -> Option<Vec3> {
 
 /// Where a streamed player's computer wants parts, and how far out, as
 /// `Workspace.StreamingEnabled` games do it.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Focus {
+#[derive(Debug, Clone)]
+pub(crate) struct Focus<'a> {
     /// The places parts are sent around: their `ReplicationFocus` or
     /// character (or the spawn, before it), and any
     /// `RequestStreamAroundAsync` areas.
@@ -2359,9 +2395,10 @@ pub(crate) struct Focus {
     pub(crate) persistent: HashSet<InstanceId>,
     /// How many instances not sent yet may go this step, nearest first.
     pub(crate) budget: usize,
+    pub(crate) chunks: &'a Chunks,
 }
 
-impl Focus {
+impl Focus<'_> {
     /// The workspace's descendants to send, each with how many steps apart
     /// its changes go: every step near, less often further out. Models,
     /// folders and anything not inside a part always go (as
@@ -2375,10 +2412,54 @@ impl Focus {
         tree: &InstanceTree,
         sent: &HashMap<InstanceId, Sent>,
     ) -> (HashMap<InstanceId, u64>, bool) {
+        let chunks = self.chunks;
         let mut wanted = HashMap::new();
         let mut waiting = Vec::new();
-        self.walk(tree, tree.workspace(), sent, &mut wanted, &mut waiting);
-        waiting.sort_by(|a: &(f32, InstanceId), b| a.0.total_cmp(&b.0));
+        for &id in &chunks.plain {
+            wanted.insert(id, 1);
+        }
+        let mut parts = HashSet::new();
+        chunks.near(
+            &self.points,
+            if self.keep.is_finite() { self.radius.max(self.keep) } else { self.radius },
+            &mut parts,
+        );
+        if !self.keep.is_finite() {
+            parts.extend(sent.keys().copied().filter(|id| chunks.role(*id) == Some(Role::Part)));
+        }
+        for part in parts {
+            if tree.is_destroyed(part).unwrap_or(true) {
+                continue;
+            }
+            let d = self.distance(tree, part);
+            if d <= self.reach(part, sent) {
+                self.whole(tree, part, d, sent, &mut wanted, &mut waiting);
+            }
+        }
+        for &id in &chunks.whole {
+            let Ok(class) = tree.class(id) else { continue };
+            if class == ClassKind::Terrain {
+                Self::all(tree, id, 1, &mut wanted);
+            } else if class == ClassKind::Model
+                && !self.always.contains(&id)
+                && tree.get_enum(id, Property::ModelStreamingMode)
+                    == Some(playlibre_instance::EnumValue::ModelStreamingMode(ModelStreamingMode::Atomic))
+            {
+                let (_, near) = self.nearest_part(tree, id, sent);
+                if near.is_finite() {
+                    self.whole(tree, id, near, sent, &mut wanted, &mut waiting);
+                }
+            } else {
+                Self::all(tree, id, self.every(self.nearest_part(tree, id, sent).0), &mut wanted);
+            }
+        }
+        for &id in &self.persistent {
+            if chunks.per_player(tree, id) {
+                Self::all(tree, id, self.every(self.nearest_part(tree, id, sent).0), &mut wanted);
+            }
+        }
+        waiting
+            .sort_by(|a: &(f32, InstanceId), b| a.0.total_cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
         let mut left = self.budget;
         for (distance, id) in waiting {
             if left == 0 {
@@ -2463,56 +2544,6 @@ impl Focus {
             Self::all(tree, id, self.every(distance), wanted);
         } else {
             waiting.push((distance, id));
-        }
-    }
-
-    fn walk(
-        &self,
-        tree: &InstanceTree,
-        id: InstanceId,
-        sent: &HashMap<InstanceId, Sent>,
-        wanted: &mut HashMap<InstanceId, u64>,
-        waiting: &mut Vec<(f32, InstanceId)>,
-    ) {
-        for &child in tree.children(id).unwrap_or_default() {
-            let Ok(class) = tree.class(child) else { continue };
-            if class.is_physical() {
-                let d = self.distance(tree, child);
-                if d <= self.reach(child, sent) {
-                    self.whole(tree, child, d, sent, wanted, waiting);
-                }
-            } else if class == ClassKind::Terrain {
-                Self::all(tree, child, 1, wanted);
-            } else if self.always.contains(&child) {
-                Self::all(tree, child, self.every(self.nearest_part(tree, child, sent).0), wanted);
-            } else if class == ClassKind::Model {
-                let mode = match tree.get_enum(child, Property::ModelStreamingMode) {
-                    Some(playlibre_instance::EnumValue::ModelStreamingMode(m)) => m,
-                    _ => ModelStreamingMode::Default,
-                };
-                match mode {
-                    ModelStreamingMode::Persistent => {
-                        Self::all(tree, child, self.every(self.nearest_part(tree, child, sent).0), wanted)
-                    }
-                    ModelStreamingMode::PersistentPerPlayer if self.persistent.contains(&child) => {
-                        Self::all(tree, child, self.every(self.nearest_part(tree, child, sent).0), wanted)
-                    }
-                    ModelStreamingMode::Atomic => {
-                        let (_, near) = self.nearest_part(tree, child, sent);
-                        if near.is_finite() {
-                            self.whole(tree, child, near, sent, wanted, waiting);
-                        }
-                    }
-                    // PersistentPerPlayer, for players not added to it, goes like Default.
-                    _ => {
-                        wanted.insert(child, 1);
-                        self.walk(tree, child, sent, wanted, waiting);
-                    }
-                }
-            } else {
-                wanted.insert(child, 1);
-                self.walk(tree, child, sent, wanted, waiting);
-            }
         }
     }
 }
@@ -3177,6 +3208,7 @@ impl PlaySession {
             udp,
             peers: Vec::new(),
             streaming,
+            chunks: Chunks::default(),
             replicator: None,
             priming: None,
             teleports: Vec::new(),
@@ -4245,6 +4277,7 @@ impl PlaySession {
             .unwrap_or_default();
         let always: HashSet<InstanceId> =
             players.iter().filter_map(|p| t.get_ref(*p, Property::Character)).collect();
+        host.chunks.refresh(&t, &always);
         let spawn = t
             .descendants_of_class(ws, ClassKind::SpawnLocation)
             .first()
@@ -4264,6 +4297,7 @@ impl PlaySession {
                 always: always.clone(),
                 persistent: peer.persistent.clone(),
                 budget: if peer.fresh { STREAM_FIRST } else { STREAM_STEP },
+                chunks: &host.chunks,
             };
             for (who, seq, pos, yaw) in &teleports {
                 if *who == player {
@@ -5778,6 +5812,8 @@ mod tests {
         };
         let (near, mid, far, gone) =
             (part(&mut tree, 10.0), part(&mut tree, 500.0), part(&mut tree, 900.0), part(&mut tree, 5000.0));
+        let mut chunks = Chunks::default();
+        chunks.refresh(&tree, &HashSet::new());
         let mut focus = Focus {
             points: vec![Vec3::new(0.0, 0.0, 0.0)],
             radius: 1024.0,
@@ -5785,6 +5821,7 @@ mod tests {
             always: HashSet::new(),
             persistent: HashSet::new(),
             budget: 2,
+            chunks: &chunks,
         };
         let mut replicator = Replicator::default();
         let (first, more) = focus.wanted(&tree, &replicator.sent);
@@ -5796,6 +5833,60 @@ mod tests {
         let (next, _) = focus.wanted(&tree, &replicator.sent);
         assert_eq!((next[&near], next[&mid], next[&far]), (1, 3, 8));
         assert!(!next.contains_key(&gone));
+    }
+
+    #[test]
+    fn parts_stream_by_chunk_as_they_move_and_come() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let part = |tree: &mut InstanceTree, parent: InstanceId, x: f32| {
+            let id = tree.create(ClassKind::Part, "P").unwrap();
+            tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(x, 0.0, 0.0))).unwrap();
+            tree.set(id, Property::Size, PropertyValue::Vec3(Vec3::new(1.0, 1.0, 1.0))).unwrap();
+            tree.set_parent(id, Some(parent)).unwrap();
+            id
+        };
+        let near = part(&mut tree, ws, 10.0);
+        let far = part(&mut tree, ws, 3000.0);
+        let wide = part(&mut tree, ws, 3000.0);
+        tree.set(wide, Property::Size, PropertyValue::Vec3(Vec3::new(6000.0, 1.0, 1.0))).unwrap();
+        let wanted = |tree: &InstanceTree, chunks: &mut Chunks| {
+            chunks.refresh(tree, &HashSet::new());
+            let focus = Focus {
+                points: vec![Vec3::ZERO],
+                radius: 256.0,
+                keep: f32::INFINITY,
+                always: HashSet::new(),
+                persistent: HashSet::new(),
+                budget: 100,
+                chunks,
+            };
+            focus.wanted(tree, &HashMap::new()).0
+        };
+        let mut chunks = Chunks::default();
+        let first = wanted(&tree, &mut chunks);
+        assert!(first.contains_key(&near) && first.contains_key(&wide) && !first.contains_key(&far));
+
+        tree.set(far, Property::Position, PropertyValue::Vec3(Vec3::new(40.0, 0.0, 0.0))).unwrap();
+        let model = tree.create(ClassKind::Model, "M").unwrap();
+        let inner = part(&mut tree, model, -20.0);
+        tree.set_parent(model, Some(ws)).unwrap();
+        let next = wanted(&tree, &mut chunks);
+        assert!(next.contains_key(&far) && next.contains_key(&model) && next.contains_key(&inner));
+
+        tree.set(
+            model,
+            Property::ModelStreamingMode,
+            PropertyValue::Enum(playlibre_instance::EnumValue::ModelStreamingMode(
+                ModelStreamingMode::Atomic,
+            )),
+        )
+        .unwrap();
+        tree.set(inner, Property::Position, PropertyValue::Vec3(Vec3::new(-5000.0, 0.0, 0.0))).unwrap();
+        tree.destroy(near).unwrap();
+        let last = wanted(&tree, &mut chunks);
+        assert!(!last.contains_key(&model) && !last.contains_key(&inner) && !last.contains_key(&near));
+        assert_eq!(chunks.role(inner), Some(Role::Inside));
     }
 
     use std::cell::RefCell;
