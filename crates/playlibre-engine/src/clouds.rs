@@ -121,47 +121,83 @@ fn unit(h: u32) -> f32 {
     (h & 0xFF_FFFF) as f32 / 0x100_0000 as f32
 }
 
-/// Smooth noise in 0..1 that repeats every `period` cells.
-fn value_noise(p: Vec3, period: u32, salt: u32) -> f32 {
-    let i = p.floor();
-    let f = p - i;
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let w = |v: f32, o: u32| ((v as i64 + i64::from(o)).rem_euclid(i64::from(period))) as u32;
-    let at = |a: u32, b: u32, c: u32| unit(mix_hash(w(i.x, a), w(i.y, b), w(i.z, c), salt));
-    let x00 = at(0, 0, 0) + (at(1, 0, 0) - at(0, 0, 0)) * u.x;
-    let x10 = at(0, 1, 0) + (at(1, 1, 0) - at(0, 1, 0)) * u.x;
-    let x01 = at(0, 0, 1) + (at(1, 0, 1) - at(0, 0, 1)) * u.x;
-    let x11 = at(0, 1, 1) + (at(1, 1, 1) - at(0, 1, 1)) * u.x;
-    let y0 = x00 + (x10 - x00) * u.y;
-    let y1 = x01 + (x11 - x01) * u.y;
-    y0 + (y1 - y0) * u.z
+struct Lattice {
+    period: u32,
+    values: Vec<f32>,
+    points: Vec<Vec3>,
 }
 
-/// 1 at the middle of round cells that repeat every `period` cells, 0 at their edges.
-fn cells(p: Vec3, period: u32, salt: u32) -> f32 {
-    let i = p.floor();
-    let mut near = f32::MAX;
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let c = i + Vec3::new(dx as f32, dy as f32, dz as f32);
-                let w = |v: f32| (v as i64).rem_euclid(i64::from(period)) as u32;
-                let (x, y, z) = (w(c.x), w(c.y), w(c.z));
-                let jitter = Vec3::new(
-                    unit(mix_hash(x, y, z, salt)),
-                    unit(mix_hash(x, y, z, salt + 1)),
-                    unit(mix_hash(x, y, z, salt + 2)),
-                );
-                near = near.min((c + jitter).distance_squared(p));
+impl Lattice {
+    fn new(period: u32, salt: u32, points: bool) -> Self {
+        debug_assert!(period.is_power_of_two());
+        let n = (period * period * period) as usize;
+        let mut values = Vec::with_capacity(if points { 0 } else { n });
+        let mut jitter = Vec::with_capacity(if points { n } else { 0 });
+        for z in 0..period {
+            for y in 0..period {
+                for x in 0..period {
+                    if points {
+                        jitter.push(Vec3::new(
+                            unit(mix_hash(x, y, z, salt)),
+                            unit(mix_hash(x, y, z, salt + 1)),
+                            unit(mix_hash(x, y, z, salt + 2)),
+                        ));
+                    } else {
+                        values.push(unit(mix_hash(x, y, z, salt)));
+                    }
+                }
             }
         }
+        Self { period, values, points: jitter }
     }
-    (1.0 - near.sqrt()).clamp(0.0, 1.0)
+
+    fn index(&self, x: i64, y: i64, z: i64) -> usize {
+        let (p, m) = (i64::from(self.period), i64::from(self.period - 1));
+        (((z & m) * p + (y & m)) * p + (x & m)) as usize
+    }
+
+    /// Smooth noise in 0..1 that repeats every `period` cells.
+    fn value_noise(&self, p: Vec3) -> f32 {
+        let i = p.floor();
+        let f = p - i;
+        let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        let (x, y, z) = (i.x as i64, i.y as i64, i.z as i64);
+        let at = |a: i64, b: i64, c: i64| self.values[self.index(x + a, y + b, z + c)];
+        let x00 = at(0, 0, 0) + (at(1, 0, 0) - at(0, 0, 0)) * u.x;
+        let x10 = at(0, 1, 0) + (at(1, 1, 0) - at(0, 1, 0)) * u.x;
+        let x01 = at(0, 0, 1) + (at(1, 0, 1) - at(0, 0, 1)) * u.x;
+        let x11 = at(0, 1, 1) + (at(1, 1, 1) - at(0, 1, 1)) * u.x;
+        let y0 = x00 + (x10 - x00) * u.y;
+        let y1 = x01 + (x11 - x01) * u.y;
+        y0 + (y1 - y0) * u.z
+    }
+
+    /// 1 at the middle of round cells that repeat every `period` cells, 0 at their edges.
+    fn cells(&self, p: Vec3) -> f32 {
+        let i = p.floor();
+        let (x, y, z) = (i.x as i64, i.y as i64, i.z as i64);
+        let mut near = f32::MAX;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = i + Vec3::new(dx as f32, dy as f32, dz as f32);
+                    let jitter = self.points[self.index(x + dx, y + dy, z + dz)];
+                    near = near.min((c + jitter).distance_squared(p));
+                }
+            }
+        }
+        (1.0 - near.sqrt()).clamp(0.0, 1.0)
+    }
 }
 
 /// The clouds' shapes, repeating in every direction: billowy lumps in red,
 /// and finer bumps that wear their edges away in green.
 pub fn cloud_noise(size: u32) -> Vec<u8> {
+    let octaves: Vec<Lattice> =
+        [4u32, 8, 16, 32].into_iter().enumerate().map(|(o, f)| Lattice::new(f, o as u32, false)).collect();
+    let cell = |period: u32, salt: u32| Lattice::new(period, salt, true);
+    let lumps = [cell(4, 10), cell(8, 20), cell(16, 30)];
+    let fine = [cell(8, 40), cell(16, 50), cell(32, 60)];
     let mut out = Vec::with_capacity((size * size * size * 2) as usize);
     for z in 0..size {
         for y in 0..size {
@@ -169,18 +205,18 @@ pub fn cloud_noise(size: u32) -> Vec<u8> {
                 let p = Vec3::new(x as f32, y as f32, z as f32) / size as f32;
                 let mut fbm = 0.0;
                 let mut amp = 0.5;
-                for (o, freq) in [4u32, 8, 16, 32].into_iter().enumerate() {
-                    fbm += value_noise(p * freq as f32, freq, o as u32) * amp;
+                for octave in &octaves {
+                    fbm += octave.value_noise(p * octave.period as f32) * amp;
                     amp *= 0.5;
                 }
                 let fbm = fbm / 0.9375;
-                let lumps = cells(p * 4.0, 4, 10) * 0.625
-                    + cells(p * 8.0, 8, 20) * 0.25
-                    + cells(p * 16.0, 16, 30) * 0.125;
+                let lumps = lumps[0].cells(p * 4.0) * 0.625
+                    + lumps[1].cells(p * 8.0) * 0.25
+                    + lumps[2].cells(p * 16.0) * 0.125;
                 let base = ((fbm + 1.0 - lumps) / (2.0 - lumps)).clamp(0.0, 1.0);
-                let fine = cells(p * 8.0, 8, 40) * 0.625
-                    + cells(p * 16.0, 16, 50) * 0.25
-                    + cells(p * 32.0, 32, 60) * 0.125;
+                let fine = fine[0].cells(p * 8.0) * 0.625
+                    + fine[1].cells(p * 16.0) * 0.25
+                    + fine[2].cells(p * 32.0) * 0.125;
                 out.push((base * 255.0) as u8);
                 out.push((fine.clamp(0.0, 1.0) * 255.0) as u8);
             }
