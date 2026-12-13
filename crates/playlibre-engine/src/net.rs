@@ -989,6 +989,7 @@ pub(crate) struct Hosting {
     recent_log: VecDeque<Json>,
     /// When joined computers were last told the host's clock.
     clock_told: Option<Instant>,
+    rewind: crate::rewind::Rewind,
 }
 
 impl Drop for Hosting {
@@ -3238,6 +3239,7 @@ impl PlaySession {
             log_access: None,
             recent_log: VecDeque::new(),
             clock_told: None,
+            rewind: Default::default(),
         }));
         Ok(session)
     }
@@ -3669,9 +3671,10 @@ impl PlaySession {
     pub(crate) fn send_to_server(&mut self, says: ClientSays) {
         let Link::Client(joined) = &mut self.link else { return };
         let host_id = |id: InstanceId| joined.back.get(&id).copied();
+        let seen = joined.timeline.shown().map(clock_json);
         let message = match says {
             ClientSays::Tool(slot) => json!({ "t": "tool", "slot": slot }),
-            ClientSays::Activate(down) => json!({ "t": "activate", "down": down }),
+            ClientSays::Activate(down) => json!({ "t": "activate", "down": down, "v": seen }),
             ClientSays::Reset => json!({ "t": "reset" }),
             ClientSays::Click(part) => match host_id(part) {
                 Some(p) => json!({ "t": "click", "p": p }),
@@ -3894,6 +3897,7 @@ impl PlaySession {
                     continue;
                 }
                 let Some(index) = self.avatar_of(player) else { continue };
+                let seen = message.get("v").and_then(Json::as_f64);
                 match kind {
                     "input" => self.avatars[index].input = input_from(&message),
                     "look" => {
@@ -3952,7 +3956,9 @@ impl PlaySession {
                             {
                                 continue;
                             }
-                            let errors = self.runtime.deliver_server_event(remote, player, &args);
+                            let errors = self.rewound(&host.rewind, seen, index, |s| {
+                                s.runtime.deliver_server_event(remote, player, &args)
+                            });
                             self.collect(errors);
                         }
                     }
@@ -3963,7 +3969,9 @@ impl PlaySession {
                             .filter(|r| tree.borrow().class(*r) == Ok(ClassKind::RemoteFunction));
                         if let Some(remote) = remote {
                             let args = guest_args(&tree.borrow(), &message, stream);
-                            let errors = self.runtime.deliver_invoke(call, remote, player, &args);
+                            let errors = self.rewound(&host.rewind, seen, index, |s| {
+                                s.runtime.deliver_invoke(call, remote, player, &args)
+                            });
                             self.collect(errors);
                         } else {
                             // Gone from the server since (or never there): say
@@ -4035,7 +4043,8 @@ impl PlaySession {
                             tree.borrow().find_first_child_of_class(c.model, ClassKind::Tool).ok().flatten()
                         });
                         if let Some(tool) = tool {
-                            let errors = self.runtime.activate_tool(tool, down);
+                            let errors = self
+                                .rewound(&host.rewind, seen, index, |s| s.runtime.activate_tool(tool, down));
                             self.collect(errors);
                         }
                     }
@@ -4065,6 +4074,26 @@ impl PlaySession {
             }
         }
         self.link = Link::Host(host);
+    }
+
+    fn rewound<T>(
+        &mut self,
+        rewind: &crate::rewind::Rewind,
+        seen: Option<f64>,
+        index: usize,
+        act: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(seen) = seen else { return act(self) };
+        let tree = self.runtime.tree().clone();
+        let skip = self.avatars[index].character.map(|c| c.model);
+        let undo = {
+            let mut t = tree.borrow_mut();
+            t.take_changes(&mut self.changes);
+            rewind.back_to(&mut t, seen, host_clock(), skip)
+        };
+        let out = act(self);
+        crate::rewind::Rewind::undo(&mut tree.borrow_mut(), undo, &mut self.changes);
+        out
     }
 
     fn share_log(&mut self, host: &mut Hosting) {
@@ -4149,6 +4178,7 @@ impl PlaySession {
         }
         self.share_log(&mut host);
         if host.peers.iter().all(|p| p.player.is_none()) {
+            host.rewind.clear();
             // No one to send to: forget what was sent, so the first to join gets everything.
             host.replicator = None;
             host.priming = None;
@@ -4159,6 +4189,7 @@ impl PlaySession {
             self.link = Link::Host(host);
             return;
         }
+        host.rewind.record(&tree.borrow(), host_clock());
         let mut teleports = std::mem::take(&mut host.teleports);
         teleports.extend(self.find_teleports());
         if host.streaming {
@@ -4763,7 +4794,7 @@ impl PlaySession {
                 NetMessage::ServerEvent { remote, mut args } => {
                     let Some(r) = joined.back.get(&remote).copied() else { continue };
                     joined.to_host(&mut args);
-                    let fire = json!({ "t": "fire", "r": r, "a": args });
+                    let fire = json!({ "t": "fire", "r": r, "a": args, "v": joined.timeline.shown().map(clock_json) });
                     let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
                     if !(unreliable && joined.send_fast(&fire, Instant::now())) {
                         joined.conn.send(&fire);
@@ -4788,7 +4819,8 @@ impl PlaySession {
                         continue;
                     }
                     joined.to_host(&mut args);
-                    joined.conn.send(&json!({ "t": "invoke", "call": call, "r": r, "a": args }));
+                    let seen = joined.timeline.shown().map(clock_json);
+                    joined.conn.send(&json!({ "t": "invoke", "call": call, "r": r, "a": args, "v": seen }));
                     joined.calls.insert(call);
                 }
                 _ => {}
