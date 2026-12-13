@@ -1432,3 +1432,58 @@ fn wired_audio_players_are_heard() {
     let heard = playlibre_engine::sounds::audible_sounds(&shared.borrow(), Some(bevy::math::Vec3::ZERO));
     assert!(!heard[0].1.playing);
 }
+
+#[test]
+fn ik_plants_a_foot_and_reaches_with_a_hand() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Reach").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local char = game:GetService("Players").LocalPlayer.Character or game:GetService("Players").LocalPlayer.CharacterAdded:Wait()
+        local torso = char:WaitForChild("Torso")
+        local humanoid = char:WaitForChild("Humanoid")
+        task.wait(0.5)
+        local function limb(joint, part, toward)
+            local tip = Instance.new("Attachment", part)
+            tip.Position = Vector3.new(0, -1, 0)
+            local pivot = (torso.CFrame * joint.C0).Position
+            local dir = (toward - pivot).Unit
+            return tip, pivot + dir * (tip.WorldPosition - pivot).Magnitude
+        end
+        local hip, shoulder = torso["Left Hip"], torso["Right Shoulder"]
+        local foot, down = limb(hip, char["Left Leg"], (torso.CFrame * CFrame.new(-0.5, -3, -1.2)).Position)
+        local step = Instance.new("Part", workspace)
+        step.Anchored = true
+        step.CanCollide = false
+        step.Size = Vector3.new(1, 1, 1)
+        step.CFrame = CFrame.new(down) * CFrame.Angles(0.3, 0, 0) * CFrame.new(0, -0.5, 0)
+        local hit = workspace:Raycast(down + Vector3.new(0, 1, 0), Vector3.new(0, -3, 0), RaycastParams.new())
+        local ground = Instance.new("Attachment", workspace.Terrain)
+        ground.WorldPosition = hit.Position
+        local hand, reach = limb(shoulder, char["Right Arm"], (torso.CFrame * CFrame.new(2, 1, -2)).Position)
+        local goal = Instance.new("Attachment", workspace.Terrain)
+        goal.WorldPosition = reach
+        local function ik(root, tip, target)
+            local c = Instance.new("IKControl", humanoid)
+            c.Type = Enum.IKControlType.Position
+            c.SmoothTime = 0
+            c.ChainRoot = root
+            c.EndEffector = tip
+            c.Target = target
+        end
+        ik(char["Left Leg"], foot, ground)
+        ik(char["Right Arm"], hand, goal)
+        task.wait(0.5)
+        print(string.format("foot %.2f", (foot.WorldPosition - ground.WorldPosition).Magnitude))
+        print(string.format("hand %.2f", (hand.WorldPosition - goal.WorldPosition).Magnitude))
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..90 {
+        session.step(DT, CharacterInput::default());
+    }
+    let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(log.iter().any(|l| l == "foot 0.00"), "{log:?}");
+    assert!(log.iter().any(|l| l == "hand 0.00"), "{log:?}");
+}

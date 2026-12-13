@@ -186,3 +186,61 @@ fn collections_follow_their_query() {
     assert_eq!(out[1], "0 1");
     assert!(out[2].starts_with("false"));
 }
+
+#[test]
+fn ik_controls_turn_their_chains() {
+    let out = printed(
+        r##"
+        local m = Instance.new("Model", workspace)
+        local function part(name, y)
+            local p = Instance.new("Part", m)
+            p.Name = name
+            p.Anchored = name == "Base"
+            p.CFrame = CFrame.new(0, y, 0)
+            return p
+        end
+        local base, a, b, c = part("Base", 10), part("A", 8), part("B", 6), part("C", 4)
+        local js = {}
+        for _, pair in ipairs({ { base, a }, { a, b }, { b, c } }) do
+            local j = Instance.new("Motor6D", pair[1])
+            j.Part0, j.Part1 = pair[1], pair[2]
+            j.C0, j.C1 = CFrame.new(0, -1, 0), CFrame.new(0, 1, 0)
+            table.insert(js, j)
+        end
+        local tip = Instance.new("Attachment", c)
+        tip.Position = Vector3.new(0, -1, 0)
+        local goal = Instance.new("Attachment", workspace.Terrain)
+        local ik = Instance.new("IKControl", m)
+        ik.ChainRoot, ik.EndEffector, ik.Target, ik.SmoothTime = a, tip, goal, 0
+        local function check(kind, cf)
+            goal.WorldCFrame = cf
+            ik.Type = Enum.IKControlType[kind]
+            task.wait(0.3)
+            local e = base.CFrame
+            for _, j in ipairs(js) do
+                e = e * j.C0 * j.Transform * j.C1:Inverse()
+            end
+            e = e * tip.CFrame
+            local g = goal.WorldCFrame
+            local to = (g.Position - e.Position).Unit
+            print(kind, string.format("%.2f %.2f %.2f", (e.Position - g.Position).Magnitude,
+                e.LookVector:Dot(g.LookVector) + e.UpVector:Dot(g.UpVector), e.LookVector:Dot(to)))
+        end
+        local cf = CFrame.new(2, 6, 1) * CFrame.Angles(0.5, 1, 0)
+        print(ik:GetChainCount())
+        check("Transform", cf)
+        check("Rotation", cf)
+        check("LookAt", CFrame.new(5, 2, -3))
+        check("Position", CFrame.new(1, 5, 1))
+        ik.Enabled = false
+        task.wait(0.3)
+        print(js[1].Transform == CFrame.new())
+        "##,
+    );
+    assert_eq!(out[0], "3");
+    assert!(out[1].starts_with("Transform 0.00 2.00"), "{out:?}");
+    assert!(out[2].starts_with("Rotation") && out[2].contains(" 2.00 "), "{out:?}");
+    assert!(out[3].ends_with(" 1.00"), "{out:?}");
+    assert!(out[4].starts_with("Position 0.00"), "{out:?}");
+    assert_eq!(out[5], "true");
+}

@@ -920,23 +920,24 @@ add(methods, "HumanoidRigDescription", {
 	end,
 })
 
+local function world_cframe(x)
+	if x:IsA("Attachment") or x:IsA("Bone") then
+		return x.WorldCFrame
+	elseif x:IsA("BasePart") then
+		return x.CFrame
+	end
+	return nil
+end
+
 local function chain(ik)
 	local root, tip = ik.ChainRoot, ik.EndEffector
 	if typeof(root) ~= "Instance" or typeof(tip) ~= "Instance" then
 		return {}
 	end
-	local function world(x)
-		if x:IsA("Attachment") or x:IsA("Bone") then
-			return x.WorldCFrame
-		elseif x:IsA("BasePart") then
-			return x.CFrame
-		end
-		return nil
-	end
 	local list = {}
 	local x = tip
 	while x do
-		local cf = world(x)
+		local cf = world_cframe(x)
 		if cf then
 			table.insert(list, 1, { x, cf })
 		end
@@ -962,6 +963,274 @@ local function chain(ik)
 	end
 	return list
 end
+
+local function raw_target(self)
+	local t = self.Target
+	local base
+	if typeof(t) == "Instance" then
+		if t:IsA("Model") then
+			base = t:GetPivot()
+		else
+			base = world_cframe(t)
+		end
+	end
+	if not base then
+		return nil
+	end
+	local ok, offset = pcall(function()
+		return self.Offset
+	end)
+	return ok and typeof(offset) == "CFrame" and base * offset or base
+end
+
+local function motor_of(part)
+	local model = part:FindFirstAncestorOfClass("Model")
+	for _, d in ipairs(model and model:GetDescendants() or {}) do
+		if d:IsA("Motor6D") and d.Part1 == part and d.Enabled and typeof(d.Part0) == "Instance" then
+			return d
+		end
+	end
+	return nil
+end
+
+local function links(ik, s)
+	local root, tip = ik.ChainRoot, ik.EndEffector
+	if typeof(root) ~= "Instance" or typeof(tip) ~= "Instance" or not root:IsA("BasePart") then
+		return nil
+	end
+	local part = tip
+	if not tip:IsA("BasePart") then
+		part = tip:FindFirstAncestorWhichIsA("BasePart")
+		if not part then
+			return nil
+		end
+	end
+	local cached = s.links
+	if cached and cached.root == root and cached.tip == tip and cached.part == part then
+		local ok = true
+		for _, m in ipairs(cached) do
+			if m.Parent == nil or not m.Enabled then
+				ok = false
+				break
+			end
+		end
+		if ok then
+			return cached
+		end
+	end
+	local list = { root = root, tip = tip, part = part }
+	local x = part
+	local seen = {}
+	while x and not seen[x] do
+		seen[x] = true
+		local m = motor_of(x)
+		if x == root then
+			if m then
+				table.insert(list, 1, m)
+			end
+			break
+		end
+		if not m then
+			return nil
+		end
+		table.insert(list, 1, m)
+		x = m.Part0
+	end
+	if x ~= root or #list == 0 then
+		return nil
+	end
+	s.links = list
+	return list
+end
+
+local IK = setmetatable({}, { __mode = "k" })
+local posed = setmetatable({}, { __mode = "k" })
+local stepping = false
+
+local function turn_between(a, b)
+	local axis = a:Cross(b)
+	local len = axis.Magnitude
+	if len < 1e-6 then
+		return nil
+	end
+	return CFrame.fromAxisAngle(axis / len, math.atan2(len, a:Dot(b)))
+end
+
+local function solve(ik, list, goal, kind)
+	local n = #list
+	local turns, c0, c1 = {}, {}, {}
+	for i, m in ipairs(list) do
+		turns[i] = CFrame.new()
+		c0[i] = m.C0
+		c1[i] = m.C1:Inverse()
+	end
+	local base = list[1].Part0.CFrame
+	local tip = list.tip
+	local last = list[n].Part1
+	local offset = tip == last and CFrame.new() or last.CFrame:ToObjectSpace(world_cframe(tip) or last.CFrame)
+	local frames = {}
+	local function fk()
+		local at = base
+		for i = 1, n do
+			frames[i] = at * c0[i]
+			at = frames[i] * turns[i] * c1[i]
+		end
+		return at * offset
+	end
+	local function turn(i, w)
+		local f = frames[i].Rotation
+		turns[i] = f:Inverse() * w * f * turns[i]
+	end
+	local function reach(i, to, last)
+		local e = fk()
+		local from = last and frames[last].Position or e.Position
+		local pivot = frames[i].Position
+		local w = turn_between(from - pivot, to - pivot)
+		if w then
+			turn(i, w)
+		end
+	end
+	local function face(i)
+		local e = fk()
+		turn(i, goal.Rotation * e.Rotation:Inverse())
+	end
+	local function look(i)
+		local e = fk()
+		local to = goal.Position - e.Position
+		if to.Magnitude < 1e-4 then
+			return
+		end
+		local w = turn_between(e.LookVector, to.Unit)
+		if w then
+			turn(i, w)
+		end
+	end
+	local pole = ik.Pole
+	local pole_at = n > 1 and typeof(pole) == "Instance" and world_cframe(pole)
+	local function bend(last)
+		local e = fk()
+		local pivot = frames[1].Position
+		local axis = (last and frames[last].Position or e.Position) - pivot
+		if axis.Magnitude < 1e-4 then
+			return
+		end
+		axis = axis.Unit
+		local function flat(v)
+			return v - axis * v:Dot(axis)
+		end
+		local a, b = flat(frames[2].Position - pivot), flat(pole_at.Position - pivot)
+		if a.Magnitude < 1e-4 or b.Magnitude < 1e-4 then
+			return
+		end
+		local w = turn_between(a.Unit, b.Unit)
+		if w then
+			turn(1, w)
+		end
+	end
+	if kind == "Rotation" then
+		face(n)
+	elseif kind == "LookAt" then
+		for _ = 1, 8 do
+			for i = n, 1, -1 do
+				look(i)
+			end
+		end
+	else
+		local orient = kind == "Transform" and n > 1
+		local to = orient and (goal * (c1[n] * offset):Inverse()).Position or goal.Position
+		local last = orient and n or nil
+		for _ = 1, 12 do
+			if pole_at then
+				bend(last)
+			end
+			for i = orient and n - 1 or n, 1, -1 do
+				reach(i, to, last)
+			end
+		end
+		if orient then
+			face(n)
+		end
+	end
+	return turns
+end
+
+local function body_joint(m)
+	if not BODY_JOINT[string.lower(m.Name)] and not table.find(ALL_JOINTS, m.Name) then
+		return false
+	end
+	local model = m:FindFirstAncestorOfClass("Model")
+	return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function step_all(dt)
+	local list = {}
+	for s, ik in pairs(IK) do
+		if ik.Parent == nil then
+			s.smoothed = nil
+		elseif ik.Enabled and ik.Weight > 0 and ik:IsDescendantOf(workspace) then
+			table.insert(list, { ik = ik, s = s, priority = ik.Priority })
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.priority < b.priority
+	end)
+	local written = {}
+	for _, item in ipairs(list) do
+		local ik, s = item.ik, item.s
+		local raw = raw_target(ik)
+		local motors = raw and links(ik, s)
+		if motors then
+			local time = ik.SmoothTime
+			local goal = raw
+			if s.smoothed and time > 0 then
+				goal = s.smoothed:Lerp(raw, 1 - math.exp(-dt / time))
+			end
+			s.smoothed = goal
+			local kind = ik.Type
+			kind = typeof(kind) == "EnumItem" and kind.Name or tostring(kind)
+			local turns = solve(ik, motors, goal, kind)
+			local w = math.clamp(ik.Weight, 0, 1)
+			for i, m in ipairs(motors) do
+				local t = w < 1 and (written[m] or CFrame.new()):Lerp(turns[i], w) or turns[i]
+				written[m] = t
+				m.Transform = t
+			end
+		else
+			s.smoothed = nil
+		end
+	end
+	for m in pairs(posed) do
+		if not written[m] then
+			posed[m] = nil
+			if m.Parent and not body_joint(m) then
+				m.Transform = CFrame.new()
+			end
+		end
+	end
+	for m in pairs(written) do
+		posed[m] = true
+	end
+end
+
+local function track(key)
+	return function(self, v, s)
+		s.values[key] = v == nil and NIL or v
+		s.links = nil
+		IK[s] = self
+		if not stepping then
+			stepping = true
+			game:GetService("RunService").Heartbeat:Connect(step_all)
+		end
+	end
+end
+add(setters, "IKControl", {
+	ChainRoot = track("ChainRoot"),
+	EndEffector = track("EndEffector"),
+	Target = track("Target"),
+	Pole = track("Pole"),
+	Enabled = track("Enabled"),
+})
+
 add(methods, "IKControl", {
 	GetChainCount = function(self)
 		return math.max(#chain(self) - 1, 0)
@@ -988,22 +1257,11 @@ add(methods, "IKControl", {
 		return parent and parent[2]:ToObjectSpace(node[2]) or node[2]
 	end,
 	GetRawFinalTarget = function(self)
-		local t = self.Target
-		local base = CFrame.new()
-		if typeof(t) == "Instance" then
-			if t:IsA("Attachment") or t:IsA("Bone") then
-				base = t.WorldCFrame
-			elseif t:IsA("BasePart") then
-				base = t.CFrame
-			end
-		end
-		local ok, offset = pcall(function()
-			return self.Offset
-		end)
-		return ok and typeof(offset) == "CFrame" and base * offset or base
+		return raw_target(self) or CFrame.new()
 	end,
 	GetSmoothedFinalTarget = function(self)
-		return self:GetRawFinalTarget()
+		local s = current()
+		return s and s.smoothed or raw_target(self) or CFrame.new()
 	end,
 })
 
