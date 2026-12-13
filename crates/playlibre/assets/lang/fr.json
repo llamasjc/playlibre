@@ -502,5 +502,8 @@
  "Offline play": "Jeu hors ligne",
  "This game can't be played offline.": "Ce jeu ne peut pas être joué hors ligne.",
  "Save replay": "Enregistrer le replay",
- "Killcam": "Killcam"
+ "Killcam": "Killcam",
+ "Send report": "Envoyer un rapport",
+ "Sending…": "Envoi…",
+ "Sent": "Envoyé"
 }

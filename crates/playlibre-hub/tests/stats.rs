@@ -1,4 +1,6 @@
-use playlibre_hub::{Crash, HubClient, Ping, add_owner, admin_message, open_db, player_id_of, sign, start};
+use playlibre_hub::{
+    BugReport, Crash, HubClient, Ping, add_owner, admin_message, open_db, player_id_of, sign, start,
+};
 
 fn ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
@@ -30,6 +32,17 @@ fn crashes_and_usage_reach_only_owners() {
         })
         .unwrap();
     }
+    hub.send_report(&BugReport {
+        install: install(3),
+        version: "0.4.0".into(),
+        platform: "android aarch64".into(),
+        game: "Factory".into(),
+        speed: "fps 12".into(),
+        log: format!("{}\nlast line from bob@example.com", "x".repeat(40_000)),
+        ..BugReport::default()
+    })
+    .unwrap();
+    assert!(hub.send_report(&BugReport { install: install(3), ..BugReport::default() }).is_err());
 
     let (alice, eve) = ([7u8; 32], [3u8; 32]);
     let ask = |key: &[u8; 32]| {
@@ -61,5 +74,14 @@ fn crashes_and_usage_reach_only_owners() {
             && !crash.text.contains("abc"),
         "{}",
         crash.text
+    );
+    let report = &usage.reports[0];
+    assert_eq!(usage.reports.len(), 1);
+    assert_eq!((report.game.as_str(), report.speed.as_str()), ("Factory", "fps 12"));
+    assert!(report.install.is_empty() && report.time > 0);
+    assert!(
+        report.log.len() <= 32 * 1024 && report.log.ends_with("last line from [email]"),
+        "{}",
+        &report.log[report.log.len() - 40..]
     );
 }

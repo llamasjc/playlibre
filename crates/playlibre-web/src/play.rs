@@ -94,6 +94,7 @@ pub struct Web {
     pub join: Option<(String, String, String)>,
     pub(crate) frames: u32,
     pub(crate) shown: bool,
+    pub(crate) sending: crate::game_menu::Sending,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,6 +112,7 @@ pub fn play_ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
+    crate::report::frame(time.delta_secs());
     if web.frames > 3
         && let Some((url, title, name)) = web.join.take()
     {
@@ -760,7 +762,14 @@ fn pause_menu(
                     .show(ui, |ui| match web.tab {
                         MenuTab::Players => menu_players(ui, &session.runtime().tree().borrow(), web.me),
                         MenuTab::Settings => {
-                            ui.vertical_centered(|ui| crate::game_menu::graphics_picker(ui, quality));
+                            ui.vertical_centered(|ui| {
+                                crate::game_menu::graphics_picker(ui, quality);
+                                ui.add_space(10.0);
+                                if crate::game_menu::send_button(ui, &web.sending) {
+                                    let game = web.title.clone().unwrap_or_default();
+                                    crate::report::send(web.sending.clone(), game, String::new(), quality);
+                                }
+                            });
                         }
                     });
                 ui.separator();

@@ -151,6 +151,44 @@ function loadPlayer() {
   return both;
 }
 
+function install() {
+  try {
+    let id = localStorage.getItem('playlibre.install');
+    if (!id) {
+      id = hex(window.crypto.getRandomValues(new Uint8Array(16)));
+      localStorage.setItem('playlibre.install', id);
+    }
+    return id;
+  } catch {
+    return hex(window.crypto.getRandomValues(new Uint8Array(16)));
+  }
+}
+
+window.playlibreReport = (json) => {
+  const report = JSON.parse(json);
+  report.install = install();
+  report.platform = `web ${navigator.userAgentData?.platform || ''}`.trim();
+  return hub('/stats/report', { body: report });
+};
+
+window.playlibreCrashed = (json) => {
+  $('start').hidden = false;
+  $('go').hidden = true;
+  say(JSON.parse(json).crash, true);
+  const send = $('send');
+  send.hidden = false;
+  send.onclick = async () => {
+    send.disabled = true;
+    try {
+      await window.playlibreReport(json);
+      send.textContent = 'Sent';
+    } catch (e) {
+      send.disabled = false;
+      say(String(e?.message || e), true);
+    }
+  };
+};
+
 async function main() {
   const gameId = new URLSearchParams(location.search).get('game') || '';
   if (!gameId) {

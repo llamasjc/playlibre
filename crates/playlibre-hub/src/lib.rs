@@ -200,7 +200,7 @@ pub use social::{
     Friend, FriendAction, FriendChange, FriendState, Friends, PresenceUpdate, WebPresence, friend_message,
     friends_list_message, presence_message, web_presence_message,
 };
-pub use stats::{Crash, CrashGroup, PING_EVERY_SECS, Ping, Share, Usage, UsageDay, admin_message};
+pub use stats::{BugReport, Crash, CrashGroup, PING_EVERY_SECS, Ping, Share, Usage, UsageDay, admin_message};
 pub use wallet::{
     Buy, CREDIT_CROWN, CREDIT_CROWN_PRICE, CREDIT_CROWN_STOCK, CURRENCY, Entry, MAX_PRICE, Refused, Sale,
     SetPrice, Wallet, balance, buy, buy_message, credit, debit, free_to_take, has, history, owns,
@@ -1365,6 +1365,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/games/{id}/manage", post(manage::manage))
         .route("/stats/ping", post(stats::ping))
         .route("/stats/crash", post(stats::crash))
+        .route("/stats/report", post(stats::report))
         .route("/admin/{id}", get(stats::admin))
         .route("/messages", post(messages::send_message))
         .route("/messages/read", post(messages::read_all))
@@ -3969,6 +3970,14 @@ impl HubClient {
         self.agent
             .post(format!("{}/stats/crash", self.base))
             .send_json(crash)
+            .map(|_| ())
+            .map_err(|e| format!("could not reach the Hub: {e}"))
+    }
+
+    pub fn send_report(&self, report: &BugReport) -> Result<(), String> {
+        self.agent
+            .post(format!("{}/stats/report", self.base))
+            .send_json(report)
             .map(|_| ())
             .map_err(|e| format!("could not reach the Hub: {e}"))
     }

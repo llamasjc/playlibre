@@ -22,6 +22,12 @@ const MAX_CRASH: usize = 16 * 1024;
 
 const MAX_LABEL: usize = 40;
 
+const MAX_SPEED: usize = 16 * 1024;
+
+const MAX_LOG: usize = 32 * 1024;
+
+const REPORTS_SHOWN: i64 = 30;
+
 pub fn admin_message(player_id: &str, time: i64) -> Vec<u8> {
     format!("playlibre admin\n{player_id}\n{time}").into_bytes()
 }
@@ -39,6 +45,23 @@ pub struct Crash {
     pub version: String,
     pub platform: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BugReport {
+    pub install: String,
+    pub version: String,
+    pub platform: String,
+    #[serde(default)]
+    pub game: String,
+    #[serde(default)]
+    pub crash: String,
+    #[serde(default)]
+    pub speed: String,
+    #[serde(default)]
+    pub log: String,
+    #[serde(default)]
+    pub time: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -80,6 +103,8 @@ pub struct Usage {
     pub versions: Vec<Share>,
     pub platforms: Vec<Share>,
     pub top_crashes: Vec<CrashGroup>,
+    #[serde(default)]
+    pub reports: Vec<BugReport>,
 }
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
@@ -114,7 +139,18 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             text        TEXT NOT NULL,
             time        INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS crashes_time ON crashes(time);",
+        CREATE INDEX IF NOT EXISTS crashes_time ON crashes(time);
+        CREATE TABLE IF NOT EXISTS bug_reports (
+            install     TEXT NOT NULL,
+            version     TEXT NOT NULL,
+            platform    TEXT NOT NULL,
+            game        TEXT NOT NULL,
+            crash       TEXT NOT NULL,
+            speed       TEXT NOT NULL,
+            log         TEXT NOT NULL,
+            time        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS bug_reports_time ON bug_reports(time);",
     )
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
@@ -179,18 +215,51 @@ pub fn record_ping(db: &Connection, ping: &Ping, now: i64) -> rusqlite::Result<(
     Ok(())
 }
 
-pub fn record_crash(db: &Connection, crash: &Crash, now: i64) -> rusqlite::Result<()> {
-    let install = install_code(db, &crash.install)?;
-    let text = crate::scrub::scrub(crash.text.trim());
-    let mut end = text.len().min(MAX_CRASH);
+fn cut(text: &str, max: usize) -> String {
+    let text = crate::scrub::scrub(text.trim());
+    let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let text = &text[..end];
+    text[..end].to_owned()
+}
+
+fn cut_end(text: &str, max: usize) -> String {
+    let text = crate::scrub::scrub(text.trim());
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+pub fn record_crash(db: &Connection, crash: &Crash, now: i64) -> rusqlite::Result<()> {
+    let install = install_code(db, &crash.install)?;
+    let text = cut(&crash.text, MAX_CRASH);
     let title: String = text.lines().next().unwrap_or_default().chars().take(200).collect();
     db.execute(
         "INSERT INTO crashes (install, version, platform, title, text, time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![install, label(&crash.version), label(&crash.platform), title, text, now],
+    )?;
+    Ok(())
+}
+
+pub fn record_report(db: &Connection, report: &BugReport, now: i64) -> rusqlite::Result<()> {
+    let install = install_code(db, &report.install)?;
+    let game: String = crate::scrub::scrub(report.game.trim()).chars().take(100).collect();
+    db.execute(
+        "INSERT INTO bug_reports (install, version, platform, game, crash, speed, log, time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            install,
+            label(&report.version),
+            label(&report.platform),
+            game,
+            cut(&report.crash, MAX_CRASH),
+            cut(&report.speed, MAX_SPEED),
+            cut_end(&report.log, MAX_LOG),
+            now
+        ],
     )?;
     Ok(())
 }
@@ -202,6 +271,7 @@ fn prune(db: &Connection, now: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM app_days WHERE day < ?1", params![cut_day])?;
     db.execute("DELETE FROM app_installs WHERE last_day < ?1", params![cut_day])?;
     db.execute("DELETE FROM crashes WHERE time < ?1", params![cut])?;
+    db.execute("DELETE FROM bug_reports WHERE time < ?1", params![cut])?;
     Ok(())
 }
 
@@ -290,6 +360,26 @@ pub fn usage(db: &Connection, days: i64, now: i64) -> rusqlite::Result<Usage> {
             })
             .collect()
     };
+    let reports = {
+        let mut statement = db.prepare(
+            "SELECT version, platform, game, crash, speed, log, time FROM bug_reports
+             WHERE time >= ?1 ORDER BY time DESC LIMIT ?2",
+        )?;
+        statement
+            .query_map(params![from, REPORTS_SHOWN], |r| {
+                Ok(BugReport {
+                    version: r.get(0)?,
+                    platform: r.get(1)?,
+                    game: r.get(2)?,
+                    crash: r.get(3)?,
+                    speed: r.get(4)?,
+                    log: r.get(5)?,
+                    time: r.get(6)?,
+                    ..BugReport::default()
+                })
+            })?
+            .collect::<Result<_, _>>()?
+    };
     Ok(Usage {
         from,
         to: now,
@@ -305,6 +395,7 @@ pub fn usage(db: &Connection, days: i64, now: i64) -> rusqlite::Result<Usage> {
         versions: shares(db, "version", from_day)?,
         platforms: shares(db, "platform", from_day)?,
         top_crashes,
+        reports,
     })
 }
 
@@ -329,6 +420,24 @@ pub(crate) async fn crash(
     }
     let db = db.lock().unwrap();
     record_crash(&db, &crash, now()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn report(
+    State(db): State<Db>,
+    State(limits): State<std::sync::Arc<crate::limits::Limits>>,
+    axum::Extension(caller): axum::Extension<crate::limits::Caller>,
+    Json(report): Json<BugReport>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !limits.take(crate::limits::Limit::BugReport, &caller.0) {
+        return Err(crate::limits::too_many("reports"));
+    }
+    let empty = [&report.crash, &report.speed, &report.log].iter().all(|t| t.trim().is_empty());
+    if !valid_install(&report.install) || empty {
+        return Err((StatusCode::BAD_REQUEST, "bad report".into()));
+    }
+    let db = db.lock().unwrap();
+    record_report(&db, &report, now()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -5,6 +5,7 @@ use bevy_egui::egui;
 const ISSUES: &str = "https://github.com/llamasjc/playlibre/issues/new";
 const MAX_URL: usize = 7500;
 const LOG_LINES: usize = 20;
+const SEND_LOG_LINES: usize = 300;
 
 pub fn button(ui: &mut egui::Ui, error: &str) {
     if ui.small_button("Report").clicked() {
@@ -69,9 +70,34 @@ fn body(error: &str, log: &str) -> String {
 }
 
 fn log_tail() -> String {
+    last_lines(LOG_LINES)
+}
+
+fn last_lines(count: usize) -> String {
     let text = std::fs::read_to_string(crate::debugging::logs_dir().join("latest.log")).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(LOG_LINES)..].join("\n")
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+pub fn send(sending: crate::game_menu::Sending, game: String, crash: Option<String>) {
+    let report = playlibre_hub::BugReport {
+        install: crate::stats::install(),
+        version: crate::update::VERSION.to_owned(),
+        platform: crate::stats::platform(),
+        game: scrub(&game),
+        crash: scrub(crash.as_deref().unwrap_or_default()),
+        speed: scrub(&std::fs::read_to_string(crate::ui::speed_report_path()).unwrap_or_default()),
+        log: scrub(&last_lines(SEND_LOG_LINES)),
+        time: 0,
+    };
+    let _ = std::thread::Builder::new().name("report".into()).spawn(move || {
+        let hub = playlibre_hub::HubClient::new(&playlibre_hub::hub_address());
+        let sent = match hub.send_report(&report) {
+            Ok(()) => crate::game_menu::Sent::Yes,
+            Err(why) => crate::game_menu::Sent::Failed(why),
+        };
+        *sending.lock().unwrap() = sent;
+    });
 }
 
 fn encode(text: &str) -> String {
@@ -215,7 +241,7 @@ pub fn take_crash() -> Option<String> {
     Some(text).filter(|t| !t.trim().is_empty())
 }
 
-pub fn crash_screen(ctx: &egui::Context, crash: &mut Option<String>) {
+pub fn crash_screen(ctx: &egui::Context, crash: &mut Option<String>, sending: &crate::game_menu::Sending) {
     let Some(text) = crash.as_ref() else { return };
     let mut close = false;
     egui::Modal::new(egui::Id::new("crash")).show(ctx, |ui| {
@@ -227,6 +253,9 @@ pub fn crash_screen(ctx: &egui::Context, crash: &mut Option<String>) {
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
+            if crate::game_menu::send_button(ui, sending) {
+                send(sending.clone(), String::new(), Some(text.clone()));
+            }
             if ui.button("Report").clicked() {
                 open(text);
             }

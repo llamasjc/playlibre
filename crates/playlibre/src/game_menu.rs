@@ -145,6 +145,42 @@ pub fn graphics_picker(ui: &mut egui::Ui, quality: &mut playlibre_engine::view::
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Sent {
+    #[default]
+    No,
+    Busy,
+    Yes,
+    Failed(String),
+}
+
+pub type Sending = std::sync::Arc<std::sync::Mutex<Sent>>;
+
+pub fn send_button(ui: &mut egui::Ui, sending: &Sending) -> bool {
+    let state = sending.lock().unwrap().clone();
+    match state {
+        Sent::Busy => {
+            ui.add_enabled(false, egui::Button::new(t("Sending…")));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            false
+        }
+        Sent::Yes => {
+            ui.label(egui::RichText::new(t("Sent")).color(theme::MUTED));
+            false
+        }
+        Sent::No | Sent::Failed(_) => {
+            let clicked = ui.button(t("Send report")).clicked();
+            if let Sent::Failed(why) = &state {
+                ui.colored_label(theme::RED, why);
+            }
+            if clicked {
+                *sending.lock().unwrap() = Sent::Busy;
+            }
+            clicked
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

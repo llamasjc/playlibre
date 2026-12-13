@@ -40,6 +40,7 @@ pub(crate) enum Limit {
     /// Messages sent, per IP and per sender.
     Message,
     Download,
+    BugReport,
     AssetGet,
     Picture,
 }
@@ -63,6 +64,7 @@ impl Limit {
             Limit::Asset => (2000, 60 * MINUTE),
             Limit::Message => (30, MINUTE),
             Limit::Download => (200, 60 * MINUTE),
+            Limit::BugReport => (10, 60 * MINUTE),
             Limit::AssetGet => (20_000, 60 * MINUTE),
             Limit::Picture => (600, 10 * MINUTE),
         }

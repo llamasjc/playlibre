@@ -336,6 +336,7 @@ pub struct Editor {
     /// Show an error or warning that repeats once, with how many times.
     pub group_repeats: bool,
     pub crash: Option<String>,
+    pub sending: game_menu::Sending,
     /// Keeps a copy of unsaved work in case the app closes before it's saved.
     pub autosave: autosave::Autosave,
     /// Unsaved work from last time, while the player is asked about it.
@@ -462,6 +463,7 @@ impl Default for Editor {
             show_errors: true,
             group_repeats: true,
             crash: None,
+            sending: Default::default(),
             autosave: autosave::Autosave::default(),
             recovered: None,
             prefs: prefs::Prefs::default(),

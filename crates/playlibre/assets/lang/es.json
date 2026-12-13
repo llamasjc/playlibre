@@ -502,5 +502,8 @@
  "Offline play": "Jugar sin conexión",
  "This game can't be played offline.": "Este juego no se puede jugar sin conexión.",
  "Save replay": "Guardar repetición",
- "Killcam": "Killcam"
+ "Killcam": "Killcam",
+ "Send report": "Enviar informe",
+ "Sending…": "Enviando…",
+ "Sent": "Enviado"
 }

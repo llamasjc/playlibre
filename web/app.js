@@ -2352,6 +2352,15 @@ function statsPage() {
       el('div', { class: 'soft' }, [...c.versions, ...c.platforms].join(' · ')),
       el('details', {}, el('summary', {}, 'Details'), el('pre', {}, c.text))));
   }
+  out.push(el('h2', { class: 'section' }, 'Reports'));
+  if (!(u.reports || []).length) out.push(el('div', { class: 'empty' }, 'No reports.'));
+  for (const r of u.reports || []) {
+    out.push(el('div', { class: 'report-card' },
+      el('div', {}, el('b', {}, r.game || '?'), el('span', { class: 'soft' }, ` · ${clock(r.time)} · ${r.version} · ${r.platform}`)),
+      r.crash ? el('pre', {}, r.crash) : null,
+      r.speed ? el('details', {}, el('summary', {}, 'Speed'), el('pre', {}, r.speed)) : null,
+      r.log ? el('details', {}, el('summary', {}, 'Log'), el('pre', {}, r.log)) : null));
+  }
   return out;
 }
 
@@ -4844,6 +4853,7 @@ function privacy() {
       'Games and hats you publish, servers you host (their name, game, join code and player count) and anything you report.',
       'When and how long you play each published game, for 90 days, under a code that can\'t be tied to your account. Its creator sees only totals.'),
     p('Unless you turn off Share in the app, the app also sends the Hub: how often it is used, under a random code made for this install and not tied to your account, with its version and system, kept for 90 days; and, when it crashes, what went wrong, with emails, passwords, keys and your user folder taken out, kept for 90 days. Only whoever runs the Hub sees these, as totals. The website and browser player send their crashes the same way, unless your browser asks sites not to track you.'),
+    p('When you press Send report, the app or page sends the Hub the game’s name, how fast it ran, the end of its log and what went wrong, with emails, passwords, keys and your user folder taken out, under the same random code, kept for 90 days. Only whoever runs the Hub sees these.'),
     p('Your name, number, avatar, about and published games are public: anyone can see them in the app and on this website.'),
     h('What we don\'t do'),
     list(

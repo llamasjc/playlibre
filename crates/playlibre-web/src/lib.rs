@@ -17,6 +17,7 @@
 mod assets;
 mod i18n;
 mod play;
+mod report;
 mod socket;
 mod wake;
 mod wasi;
@@ -86,6 +87,7 @@ pub fn play(
         let text = info.to_string();
         web_sys::console::error_1(&text.as_str().into());
         report_crash(&text);
+        report::crashed(&text);
     }));
     wasi::setup();
     let mut app = App::new();
@@ -163,6 +165,7 @@ fn touch_screen() -> bool {
 /// The game's output goes to the browser's console.
 fn forward_log(mut engine: NonSendMut<EngineState>) {
     for line in engine.log.drain(..) {
+        report::line(&line.text);
         let text = JsValue::from_str(&line.text);
         match line.level {
             playlibre_engine::LogLevel::Error => web_sys::console::error_1(&text),

@@ -326,7 +326,7 @@ pub fn editor_ui(
     let mut actions: Vec<Action> = Vec::new();
     // Everything in the Output also goes to a log file.
     editor.log_file.write_new(&engine.log);
-    crate::report::crash_screen(&ctx, &mut editor.crash);
+    crate::report::crash_screen(&ctx, &mut editor.crash, &editor.sending);
     recovery_screen(&ctx, engine, editor);
     {
         let hub = editor.platform.client();
@@ -2031,6 +2031,10 @@ fn pause_settings(
         {
             ui.add_space(8.0);
             ui.checkbox(&mut editor.stats.shown, t("Frame stats"));
+        }
+        ui.add_space(8.0);
+        if crate::game_menu::send_button(ui, &editor.sending) {
+            crate::report::send(editor.sending.clone(), game_name(editor), None);
         }
         if session.is_some_and(|s| s.host_address().is_some() || s.is_joined()) {
             ui.add_space(12.0);

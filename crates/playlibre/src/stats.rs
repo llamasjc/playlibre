@@ -28,7 +28,7 @@ pub fn set_enabled(on: bool) {
     }
 }
 
-fn install() -> String {
+pub fn install() -> String {
     let path = crate::server::data_dir().join("install-id");
     if let Ok(id) = std::fs::read_to_string(&path)
         && !id.trim().is_empty()
@@ -41,7 +41,7 @@ fn install() -> String {
     id
 }
 
-fn platform() -> String {
+pub fn platform() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
