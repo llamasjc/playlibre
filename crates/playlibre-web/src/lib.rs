@@ -62,6 +62,14 @@ const MOBILE: bool = false;
 /// loading screen; `chat` is the account's chat level (`standard`,
 /// `strict`, or empty for none); `look` is the account's avatar as JSON
 /// (empty for a guest).
+fn report_crash(text: &str) {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(send) = js_sys::Reflect::get(&window, &"playlibreCrash".into()) else { return };
+    if let Some(send) = send.dyn_ref::<js_sys::Function>() {
+        let _ = send.call2(&JsValue::NULL, &text.into(), &env!("CARGO_PKG_VERSION").into());
+    }
+}
+
 #[wasm_bindgen]
 pub fn play(
     hub: String,
@@ -71,7 +79,11 @@ pub fn play(
     chat: String,
     look: String,
 ) -> Result<(), JsValue> {
-    std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
+    std::panic::set_hook(Box::new(|info| {
+        let text = info.to_string();
+        web_sys::console::error_1(&text.as_str().into());
+        report_crash(&text);
+    }));
     // First: making the App runs the module's constructors, which Luau
     // needs before anything else (see `wasi`).
     let mut app = App::new();

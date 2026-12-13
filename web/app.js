@@ -5,6 +5,7 @@
 
 import * as crypto from './vendor/crypto.js';
 import { ROUTES, gamePath, href, routeOf } from './routes.js';
+import { sendCrash } from './crash.js';
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -1013,6 +1014,7 @@ function crashed(error) {
   const close = el('button', { class: 'link', 'aria-label': 'Close' }, icon(ICON.x));
   const bar = el('div', { id: 'crash', class: 'crash' }, status(text.split('\n')[0], 'error'), close);
   bar.querySelector('.report').href = reportUrl(text);
+  sendCrash(HUB, scrub(text));
   close.addEventListener('click', () => bar.remove());
   document.body.append(bar);
 }

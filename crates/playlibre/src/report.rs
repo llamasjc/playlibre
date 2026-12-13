@@ -120,6 +120,7 @@ pub fn save_crash(text: &str) {
 }
 
 pub fn catch_panics() {
+    crate::native_crash::catch(&crash_path());
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = info

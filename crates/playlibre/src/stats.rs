@@ -45,8 +45,25 @@ fn platform() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+fn send_crash(hub: &HubClient, install: &str, platform: String, text: &str) {
+    let _ = hub.send_crash(&Crash {
+        install: install.to_owned(),
+        version: crate::update::VERSION.to_owned(),
+        platform,
+        text: crate::report::scrub(text),
+    });
+}
+
+pub fn server_crash(hub: &str, crash: Option<String>) {
+    let Some(text) = crash.filter(|_| enabled()) else { return };
+    let hub = HubClient::new(hub);
+    let _ = std::thread::Builder::new().name("stats".into()).spawn(move || {
+        send_crash(&hub, &install(), format!("{} server", platform()), &text);
+    });
+}
+
 pub fn start(crash: Option<&str>) {
-    let crash = crash.map(crate::report::scrub);
+    let crash = crash.map(str::to_owned);
     let _ = std::thread::Builder::new().name("stats".into()).spawn(move || {
         let hub = HubClient::new(&hub_address());
         let install = install();
@@ -54,12 +71,7 @@ pub fn start(crash: Option<&str>) {
         if let Some(text) = crash
             && enabled()
         {
-            let _ = hub.send_crash(&Crash {
-                install: install.clone(),
-                version: version.clone(),
-                platform: platform(),
-                text,
-            });
+            send_crash(&hub, &install, platform(), &text);
         }
         loop {
             if enabled() {

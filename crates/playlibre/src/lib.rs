@@ -47,6 +47,7 @@ mod menu;
 mod mesh_import;
 mod messages;
 mod my_games;
+mod native_crash;
 mod offline;
 mod open;
 mod party_games;

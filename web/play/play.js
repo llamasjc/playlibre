@@ -5,6 +5,7 @@
 // their avatar; otherwise as a guest who can't chat.
 
 import * as crypto from '/vendor/crypto.js';
+import { sendCrash } from '/crash.js';
 
 const HUB = (() => {
   const official = document.querySelector('meta[name="playlibre-hub"]')?.content || 'https://hub.playlibre.net';
@@ -14,6 +15,14 @@ const HUB = (() => {
     return official;
   }
 })();
+
+let panicked = false;
+window.playlibreCrash = (text, version) => {
+  panicked = true;
+  sendCrash(HUB, text, version);
+};
+window.addEventListener('error', (e) => panicked || sendCrash(HUB, e.error?.stack || e.message));
+window.addEventListener('unhandledrejection', (e) => panicked || sendCrash(HUB, e.reason?.stack || e.reason));
 
 const $ = (id) => document.getElementById(id);
 const utf8 = (text) => new TextEncoder().encode(text);

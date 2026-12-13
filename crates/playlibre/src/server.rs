@@ -152,6 +152,9 @@ fn server(args: &[String]) -> Result<(), String> {
         ],
     )?;
     let hub = if flags.has("--no-hub") { HubUse::None } else { HubUse::usual() };
+    if let HubUse::At(address) = &hub {
+        crate::stats::server_crash(address, crate::report::take_crash());
+    }
     crate::hub_assets::start(&match &hub {
         HubUse::At(address) => address.clone(),
         HubUse::None => playlibre_hub::hub_address(),
