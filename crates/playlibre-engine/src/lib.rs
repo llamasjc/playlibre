@@ -54,6 +54,7 @@ pub mod session;
 #[cfg(feature = "view")]
 pub mod skins;
 mod smooth;
+mod snap;
 #[cfg(feature = "view")]
 pub mod sound_effects;
 #[cfg(feature = "view")]

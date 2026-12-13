@@ -21,6 +21,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   and sharpened before it is stretched to fit.
 - **Accessibility:** colour blind filters, sound captions and UI scale, in
   the top bar and the pause menu's Settings.
+- **Smaller moves over the network:** moving parts go as binary snapshots,
+  sent as changes from what the other computer has received.
 
 ## 0.1.39 (2026-12-06)
 

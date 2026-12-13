@@ -43,6 +43,7 @@ use crate::chunks::{Chunks, Role};
 use crate::lane::{self, Lane};
 use crate::rep::{self, Field, InOp, Kind};
 use crate::session::{Avatar, Blast, PlaySession};
+use crate::snap;
 
 /// The port a hosted game listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 7420;
@@ -56,10 +57,12 @@ pub const DEFAULT_PORT: u16 = 7420;
 ///    `starting_values_belong_to_the_protocol` test says when.
 /// 7: the material service (and the material variants in it) is shared.
 /// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
-///    binary datagrams (see [`motion_datagrams`]).
+///    binary datagrams.
 /// 10: a busy step's moves go on the connection as one binary message.
 /// 11: parts have Breakable and BreakSpeed.
-pub const PROTOCOL: u64 = 11;
+/// 12: moves go as quantized snapshots, sent as changes from what the
+///     other side has acked (see [`snap`]).
+pub const PROTOCOL: u64 = 12;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -351,7 +354,7 @@ pub(crate) enum Incoming {
     Message(Json),
     /// A `rep` message's operations (on a [`typed`](Conn::typed) connection).
     Rep(Vec<InOp>),
-    /// A step's moves, as in a datagram (see [`motion_datagrams`]).
+    /// A step's moves, as in a datagram (see [`snap`]).
     Moves(Vec<u8>),
 }
 
@@ -983,7 +986,7 @@ fn unpack(deflated: &[u8], limit: usize, typed: bool) -> Unpacked {
     if line.len() > limit {
         return Unpacked::TooBig;
     }
-    if typed && line.first() == Some(&MOTION_MARK) {
+    if typed && line.first() == Some(&snap::MARK) {
         return Unpacked::Moves(line);
     }
     if typed && let Some(rep) = rep::read(&line) {
@@ -1198,6 +1201,7 @@ struct Peer {
     last_move: u64,
     warps: u64,
     last_parts: u64,
+    snaps: snap::Snapshots,
 }
 
 enum Out {
@@ -1239,6 +1243,7 @@ impl Peer {
             last_move: 0,
             warps: 0,
             last_parts: 0,
+            snaps: snap::Snapshots::default(),
         }
     }
 
@@ -1451,6 +1456,8 @@ pub(crate) struct Joined {
     /// and the step the `rep` lines being read now were written at: a
     /// move that turns up after a newer one is ignored.
     motion_at: HashMap<InstanceId, u64>,
+    bases: snap::Bases,
+    acks: Vec<u64>,
     owned: HashSet<u64>,
     sent_parts: HashMap<InstanceId, [f32; 12]>,
     part_moves: u64,
@@ -1941,127 +1948,15 @@ fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.finish()
 }
 
-/// The first byte of a datagram of moves.
-const MOTION_MARK: u8 = 0x02;
-const MOTION_HEAD: usize = 1 + 8 + 8;
-
-fn write_varint(out: &mut Vec<u8>, mut n: u64) {
-    while n >= 0x80 {
-        out.push(n as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
-
-fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
-    let mut n = 0u64;
-    for shift in (0..64).step_by(7) {
-        let (&b, rest) = bytes.split_first()?;
-        *bytes = rest;
-        n |= u64::from(b & 0x7F) << shift;
-        if b < 0x80 {
-            return Some(n);
-        }
-    }
-    None
-}
-
-/// A turn in hundredths of a degree, between -180 and 180.
-fn turn_bits(degrees: f32) -> i16 {
-    let degrees = if degrees.abs() <= 180.0 { degrees } else { (degrees + 180.0).rem_euclid(360.0) - 180.0 };
-    (degrees * 100.0).round().clamp(-18000.0, 18000.0) as i16
-}
-
-/// A step's moves as datagrams, each small enough for one: [`MOTION_MARK`],
-/// the host's step and clock (eight bytes each, little-endian), then each
-/// move as the id's index and generation (varints), its position (three
-/// `f32`s) and its orientation (three `i16`s, hundredths of a degree).
-fn motion_datagrams(step: u64, clock: f64, motion: &[Motion]) -> Vec<Vec<u8>> {
-    motion_bodies(step, clock, motion, lane::ROOM)
-}
-
-/// The same as one message of any length, for the connection.
-fn motion_message(step: u64, clock: f64, motion: &[Motion]) -> Vec<u8> {
-    motion_bodies(step, clock, motion, usize::MAX).pop().unwrap_or_default()
-}
-
-fn motion_bodies(step: u64, clock: f64, motion: &[Motion], room: usize) -> Vec<Vec<u8>> {
-    let mut head = Vec::with_capacity(MOTION_HEAD);
-    head.push(MOTION_MARK);
-    head.extend_from_slice(&step.to_le_bytes());
-    head.extend_from_slice(&clock_json(clock).to_le_bytes());
-    let mut out = Vec::new();
-    let mut current = head.clone();
-    let mut entry = Vec::with_capacity(32);
-    for m in motion {
-        let values =
-            [m.position.x, m.position.y, m.position.z, m.orientation.x, m.orientation.y, m.orientation.z];
-        if !values.iter().all(|v| v.is_finite()) {
-            continue;
-        }
-        entry.clear();
-        let bits = m.id.to_bits();
-        write_varint(&mut entry, bits & 0xFFFF_FFFF);
-        write_varint(&mut entry, bits >> 32);
-        for v in &values[..3] {
-            entry.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in &values[3..] {
-            entry.extend_from_slice(&turn_bits(*v).to_le_bytes());
-        }
-        if current.len() > MOTION_HEAD && current.len() + entry.len() > room {
-            out.push(std::mem::replace(&mut current, head.clone()));
-        }
-        current.extend_from_slice(&entry);
-    }
-    if current.len() > MOTION_HEAD {
-        out.push(current);
-    }
-    out
-}
-
-/// A datagram [`motion_datagrams`] wrote: the step, the clock, and each
-/// move as the host's id and `[x, y, z, rx, ry, rz]`.
-type Moves = Vec<(u64, [f32; 6])>;
-
-fn read_motion(body: &[u8]) -> Option<(u64, f64, Moves)> {
-    let rest = body.strip_prefix(&[MOTION_MARK])?;
-    let step = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
-    let clock = f64::from_le_bytes(rest.get(8..16)?.try_into().ok()?);
-    let mut rest = &rest[16..];
-    let mut moves = Vec::with_capacity(rest.len() / 20);
-    while !rest.is_empty() {
-        let index = read_varint(&mut rest)?;
-        let generation = read_varint(&mut rest)?;
-        let values = rest.get(..18)?;
-        rest = &rest[18..];
-        let mut v = [0f32; 6];
-        for (i, v) in v.iter_mut().enumerate() {
-            *v = if i < 3 {
-                f32::from_le_bytes(values[i * 4..i * 4 + 4].try_into().ok()?)
-            } else {
-                let at = 12 + (i - 3) * 2;
-                f32::from(i16::from_le_bytes([values[at], values[at + 1]])) / 100.0
-            };
-        }
-        moves.push(((generation << 32) | (index & 0xFFFF_FFFF), v));
-    }
-    Some((step, clock, moves))
-}
-
-/// One step's changes for the players, written out once: the operations,
-/// and the moves both as datagrams and, for players the lane doesn't
-/// reach, as one message.
+/// One step's changes for the players, written out once.
 struct StepChanges {
     step: u64,
     clock: f64,
     ops: Vec<Op>,
     motion: Vec<Motion>,
     settled: Vec<Op>,
-    datagrams: Vec<Vec<u8>>,
-    /// The `rep` line without the moves, and the moves as one message.
+    /// The `rep` line without the moves.
     fast: Option<Option<std::sync::Arc<[u8]>>>,
-    moves: Option<Option<std::sync::Arc<[u8]>>>,
     at: Option<Option<std::sync::Arc<[u8]>>>,
 }
 
@@ -2070,8 +1965,7 @@ impl StepChanges {
         let clock = host_clock();
         let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
-        let datagrams = motion_datagrams(step, clock, &motion);
-        Self { step, clock, ops, motion, settled, datagrams, fast: None, moves: None, at: None }
+        Self { step, clock, ops, motion, settled, fast: None, at: None }
     }
 
     fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
@@ -2084,50 +1978,49 @@ impl StepChanges {
             .clone()
     }
 
-    fn moves_message(&mut self) -> Option<std::sync::Arc<[u8]>> {
-        let (step, clock, motion) = (self.step, self.clock, &self.motion);
-        self.moves
-            .get_or_insert_with(|| deflate(&motion_message(step, clock, motion)).map(Into::into))
-            .clone()
-    }
-
-    /// Sends the step to `peer`: the moves on its datagram lane when that
-    /// works, on the connection after the operations otherwise. Each `rep`
-    /// line follows an `at` with the step's number and the host's clock, so
-    /// the joined computer can tell a move in it from a newer one that came
-    /// by datagram, and when it was made.
+    /// Sends the step to `peer`: the operations after an `at` with the
+    /// step's number and the host's clock, then the moves as snapshots on
+    /// its datagram lane when that works, on the connection otherwise.
     fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant, near: Option<Vec3>) {
         let step = self.step;
         let behind = peer.behind();
-        let kept = near
-            .map(|at| self.motion.iter().filter(|m| nearby(step, m, at)).copied().collect::<Vec<_>>())
-            .filter(|kept| kept.len() < self.motion.len());
         let line = self.fast_line();
         self.send_step(peer, line);
         if behind {
             return;
         }
-        let datagrams = kept.as_ref().map(|motion| motion_datagrams(step, self.clock, motion));
-        let (empty, count) = match (&kept, &datagrams) {
-            (Some(motion), Some(datagrams)) => (motion.is_empty(), datagrams.len()),
-            _ => (self.motion.is_empty(), self.datagrams.len()),
-        };
-        let fast = empty || (count <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-        if fast {
-            for datagram in datagrams.as_ref().unwrap_or(&self.datagrams) {
-                peer.send_fast(udp, datagram, now);
-            }
+        let moves: Vec<(u64, [f32; 6])> = self
+            .motion
+            .iter()
+            .filter(|m| near.is_none_or(|at| nearby(step, m, at)))
+            .map(|m| {
+                let (p, o) = (m.position, m.orientation);
+                (m.id.to_bits(), [p.x, p.y, p.z, o.x, o.y, o.z])
+            })
+            .collect();
+        if moves.is_empty() {
             return;
         }
-        let moves = match &kept {
-            Some(motion) => deflate(&motion_message(step, self.clock, motion)).map(Into::into),
-            None => self.moves_message(),
-        };
-        if let Some(moves) = moves {
-            let bytes = moves.len();
-            peer.send_encoded(moves);
-            peer.sent_step(step, bytes);
+        let clock = clock_json(self.clock);
+        if peer.lane_ready(udp, now) {
+            let written = peer.snaps.write(step, clock, &moves, Some(lane::ROOM));
+            if written.bodies.len() <= MOTION_DATAGRAMS {
+                for body in &written.bodies {
+                    peer.send_fast(udp, body, now);
+                }
+                peer.snaps.sent(written);
+                return;
+            }
         }
+        let written = peer.snaps.write(step, clock, &moves, None);
+        for body in &written.bodies {
+            if let Some(packed) = deflate(body) {
+                let bytes = packed.len();
+                peer.send_encoded(packed.into());
+                peer.sent_step(step, bytes);
+            }
+        }
+        peer.snaps.delivered(written);
     }
 
     fn send_step(&mut self, peer: &mut Peer, line: Option<std::sync::Arc<[u8]>>) {
@@ -3119,14 +3012,26 @@ impl Joined {
         }
     }
 
-    /// A datagram of moves (see [`motion_datagrams`]); `false` when it isn't one.
-    fn take_moves(&mut self, tree: &mut InstanceTree, body: &[u8]) -> bool {
-        let Some((step, clock, moves)) = read_motion(body) else { return false };
-        let stamp = self.heard_move(Some(clock));
-        for (bits, v) in moves {
-            self.take_move(tree, step, stamp, bits, v);
+    /// A snapshot of moves (see [`snap`]): the step it was written at.
+    fn take_moves(&mut self, tree: &mut InstanceTree, body: &[u8], fast: bool) -> Option<u64> {
+        let snapshot = self.bases.read(body)?;
+        if fast && snapshot.whole {
+            self.acks.push(snapshot.seq);
         }
-        true
+        let stamp = self.heard_move(Some(snapshot.clock));
+        for (bits, v) in snapshot.moves {
+            self.take_move(tree, snapshot.step, stamp, bits, v);
+        }
+        Some(snapshot.step)
+    }
+
+    fn send_acks(&mut self, now: Instant) {
+        if self.acks.is_empty() {
+            return;
+        }
+        for body in snap::acks(&std::mem::take(&mut self.acks), lane::ROOM) {
+            self.send_fast_bytes(&body, now);
+        }
     }
 
     /// One move from an `mo` datagram: the host's instance `bits` was at
@@ -3263,12 +3168,15 @@ impl Joined {
     }
 
     fn send_fast(&mut self, message: &Json, now: Instant) -> bool {
+        serde_json::to_vec(message).is_ok_and(|body| self.send_fast_bytes(&body, now))
+    }
+
+    fn send_fast_bytes(&mut self, body: &[u8], now: Instant) -> bool {
         let (Some(udp), Some(lane)) = (&self.udp, self.conn.lane.as_mut()) else { return false };
         if !lane.up(now) {
             return false;
         }
-        let Ok(body) = serde_json::to_vec(message) else { return false };
-        let Some(datagram) = lane.seal(&body, now) else { return false };
+        let Some(datagram) = lane.seal(body, now) else { return false };
         // A datagram the system has no room for is lost, as any may be.
         let _ = udp.send(&datagram);
         true
@@ -3730,6 +3638,8 @@ impl PlaySession {
             silence: SILENCE_LIMIT,
             udp,
             motion_at: HashMap::new(),
+            bases: snap::Bases::default(),
+            acks: Vec::new(),
             owned: HashSet::new(),
             sent_parts: HashMap::new(),
             part_moves: 0,
@@ -4155,6 +4065,12 @@ impl PlaySession {
                 // moved to another network keeps its lane).
                 if newest {
                     peer.fast_from = Some(from);
+                }
+                if let Some(seqs) = snap::read_acks(&body) {
+                    for seq in seqs {
+                        peer.snaps.ack(seq);
+                    }
+                    continue;
                 }
                 if peer.fast_in.len() < MOST_DATAGRAMS_IN
                     && let Ok(message) = serde_json::from_slice::<Json>(&body)
@@ -4843,10 +4759,9 @@ impl PlaySession {
                 Incoming::Rep(ops) => (Json::Null, Some(ops)),
                 Incoming::Moves(body) => {
                     let at = Instant::now();
-                    if let Some((step, ..)) = read_motion(&body) {
+                    if let Some(step) = joined.take_moves(&mut tree.borrow_mut(), &body, false) {
                         joined.taken.0 = joined.taken.0.max(step);
                     }
-                    joined.take_moves(&mut tree.borrow_mut(), &body);
                     applying += at.elapsed().as_secs_f64();
                     continue;
                 }
@@ -5196,9 +5111,10 @@ impl PlaySession {
         }
         // What came on the datagram lane: moves of the host's parts, and
         // unreliable events.
-        for body in joined.receive_fast(Instant::now()) {
-            if body.first() == Some(&MOTION_MARK) {
-                joined.take_moves(&mut tree.borrow_mut(), &body);
+        let now = Instant::now();
+        for body in joined.receive_fast(now) {
+            if body.first() == Some(&snap::MARK) {
+                joined.take_moves(&mut tree.borrow_mut(), &body, true);
                 continue;
             }
             let Ok(message) = serde_json::from_slice::<Json>(&body) else { continue };
@@ -5212,6 +5128,7 @@ impl PlaySession {
                 }
             }
         }
+        joined.send_acks(now);
 
         let input = CharacterInput { face: None, ..input };
         if joined.sent_input != Some(input) {
@@ -5987,64 +5904,41 @@ mod tests {
 
     #[test]
     fn a_steps_moves_fill_datagrams_that_each_fit() {
-        let motion: Vec<Motion> = (0..200u32)
-            .map(|i| Motion {
-                id: InstanceId::from_bits(1_000_000 + u64::from(i)),
-                class: ClassKind::Part,
-                position: Vec3::new(i as f32 * 0.37, -12.125, 1e6),
-                orientation: Vec3::new(0.0, 90.5, -179.99),
-                shifted: true,
-                turned: true,
-                stop: false,
-            })
-            .chain([Motion {
-                id: InstanceId::from_bits(7),
-                class: ClassKind::Part,
-                position: Vec3::new(f32::NAN, 0.0, 0.0),
-                orientation: Vec3::ZERO,
-                shifted: true,
-                turned: true,
-                stop: false,
-            }])
+        let moves: Vec<(u64, [f32; 6])> = (0..200u64)
+            .map(|i| (1_000_000 + i, [i as f32 * 0.375, -12.125, 1e5, 0.0, 90.5, -179.99]))
+            .chain([(7, [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0])])
             .collect();
-        let datagrams = motion_datagrams(42, 3.25, &motion);
-        assert!(datagrams.len() > 1);
+        let written = snap::Snapshots::default().write(42, 3.25, &moves, Some(lane::ROOM));
+        assert!(written.bodies.len() > 1);
+        let mut bases = snap::Bases::default();
         let mut seen = 0;
-        for d in &datagrams {
-            assert!(d.len() <= lane::ROOM, "{}", d.len());
-            let (step, clock, moves) = read_motion(d).unwrap();
-            assert_eq!((step, clock), (42, 3.25));
-            for (id, v) in moves {
+        for body in &written.bodies {
+            assert!(body.len() <= lane::ROOM, "{}", body.len());
+            let snapshot = bases.read(body).unwrap();
+            assert_eq!((snapshot.step, snapshot.clock), (42, 3.25));
+            for (id, v) in snapshot.moves {
                 assert_eq!(id, 1_000_000 + seen);
-                assert_eq!(v[0], seen as f32 * 0.37);
-                assert_eq!(v[2], 1e6);
+                assert_eq!(v[0], seen as f32 * 0.375);
+                assert_eq!(v[2], 1e5);
                 assert!((v[4] - 90.5).abs() < 6e-3);
                 assert!((v[5] + 179.99).abs() < 6e-3);
                 seen += 1;
             }
         }
-        // All but the one that isn't a number anywhere.
         assert_eq!(seen, 200);
     }
 
     #[test]
     fn a_busy_steps_moves_go_as_one_message() {
-        let motion: Vec<Motion> = (0..3000u32)
-            .map(|i| Motion {
-                id: InstanceId::from_bits(u64::from(i)),
-                class: ClassKind::Part,
-                position: Vec3::new(i as f32, 2.0, 0.0),
-                orientation: Vec3::ZERO,
-                shifted: true,
-                turned: true,
-                stop: false,
-            })
-            .collect();
-        let packed = deflate(&motion_message(7, 1.5, &motion)).unwrap();
+        let moves: Vec<(u64, [f32; 6])> =
+            (0..3000u64).map(|i| (i, [i as f32, 2.0, 0.0, 0.0, 0.0, 0.0])).collect();
+        let written = snap::Snapshots::default().write(7, 1.5, &moves, None);
+        assert_eq!(written.bodies.len(), 1);
+        let packed = deflate(&written.bodies[0]).unwrap();
         let Some(Unpacked::Moves(body)) = parse_line(&packed, MAX_BACKLOG, true) else { panic!() };
-        let (step, clock, moves) = read_motion(&body).unwrap();
-        assert_eq!((step, clock, moves.len()), (7, 1.5, 3000));
-        assert_eq!(moves[2999], (2999, [2999.0, 2.0, 0.0, 0.0, 0.0, 0.0]));
+        let snapshot = snap::Bases::default().read(&body).unwrap();
+        assert_eq!((snapshot.step, snapshot.clock, snapshot.moves.len()), (7, 1.5, 3000));
+        assert_eq!(snapshot.moves[2999], (2999, [2999.0, 2.0, 0.0, 0.0, 0.0, 0.0]));
     }
 
     /// A host's end of a connection on this machine, taking messages up to
@@ -6078,7 +5972,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (11, 2968430614300754715),
+            (12, 2968430614300754715),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
