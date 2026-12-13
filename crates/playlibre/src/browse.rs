@@ -533,6 +533,8 @@ impl Platform {
                 // Look again, for the games and the name as the Hub has it.
                 self.account_hub = None;
                 self.account_email.clear();
+                self.password.clear();
+                self.password_again.clear();
             }
             self.account_status = Some(result);
         }
@@ -1267,6 +1269,7 @@ impl Platform {
         let birthday = self.family.ready().filter(|_| new);
         let out = self.account_saved.clone();
         let time = self.signed_time();
+        let password = new.then(|| (self.password.clone(), self.signed_time()));
         self.look_to_save = None;
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
@@ -1286,6 +1289,9 @@ impl Platform {
                 client.update_account(&account)?;
                 if let Some((born, parent)) = birthday {
                     family::set_birthday(&client, born, parent)?;
+                }
+                if let Some((password, time)) = password {
+                    client.set_password(&playlibre_hub::seal_password(&me.secret_bytes(), &password, time)?)?;
                 }
                 Ok(match &email {
                     Some(email) => format!(
@@ -2118,8 +2124,7 @@ impl Platform {
              your page. Set a password below to use it on other computers too."
         } else {
             "Make an account: pick a name. You play as it, games you publish show it, and others can find \
-             your page. It belongs to the identity key on this computer; set a password below to use it \
-             elsewhere too."
+             your page."
         };
         ui.label(RichText::new(about).color(crate::theme::MUTED));
         self.switch_ui(ui);
@@ -2132,10 +2137,17 @@ impl Platform {
                     .hint_text("3 to 20 letters"),
             );
             ui.end_row();
-            ui.label("About you");
-            ui.add(egui::TextEdit::multiline(&mut self.account_about).desired_rows(2).char_limit(300));
-            ui.end_row();
-            if self.account.is_none() {
+            if self.account.is_some() {
+                ui.label("About you");
+                ui.add(egui::TextEdit::multiline(&mut self.account_about).desired_rows(2).char_limit(300));
+                ui.end_row();
+            } else {
+                ui.label("Password");
+                password_box(ui, &mut self.password, None);
+                ui.end_row();
+                ui.label("Password again");
+                password_box(ui, &mut self.password_again, None);
+                ui.end_row();
                 ui.label("Email");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.account_email)
@@ -2147,9 +2159,23 @@ impl Platform {
             }
         });
         let name = self.account_name.trim().to_owned();
-        let email_ok = self.account.is_some() || playlibre_hub::valid_email(self.account_email.trim());
-        let born_ok = self.account.is_some() || self.family.ready().is_some();
-        let valid = playlibre_hub::valid_account_name(&name) && email_ok && born_ok;
+        let problem = if !playlibre_hub::valid_account_name(&name) {
+            Some("A name is 3 to 20 letters, digits or underscores, with at least one letter.".to_owned())
+        } else if self.account.is_some() {
+            None
+        } else if let Some(why) = playlibre_hub::password_problem(&self.password, &name) {
+            Some(format!("Not yet: {why}."))
+        } else if self.password != self.password_again {
+            Some("The passwords don't match.".to_owned())
+        } else if !playlibre_hub::valid_email(self.account_email.trim()) {
+            Some(
+                "Add your email too: the Hub mails it a code to prove it's yours. No one else sees it."
+                    .to_owned(),
+            )
+        } else {
+            self.family.problem()
+        };
+        let valid = problem.is_none();
         ui.horizontal(|ui| {
             let label = if self.account.is_some() { "Save changes" } else { "Make an account" };
             if ui.add_enabled(valid && !self.account_busy, egui::Button::new(label)).clicked() {
@@ -2165,16 +2191,8 @@ impl Platform {
                 ui.spinner();
             }
         });
-        if !name.is_empty() && !playlibre_hub::valid_account_name(&name) {
-            ui.colored_label(
-                crate::theme::AMBER,
-                "A name is 3 to 20 letters, digits or underscores, with at least one letter.",
-            );
-        } else if self.account.is_none() && !name.is_empty() && !email_ok {
-            ui.colored_label(
-                crate::theme::AMBER,
-                "Add your email too: the Hub mails it a code to prove it's yours. No one else sees it.",
-            );
+        if let Some(problem) = problem.filter(|_| !name.is_empty()) {
+            ui.colored_label(crate::theme::AMBER, problem);
         }
         match &self.account_status {
             Some(Ok(said)) => {

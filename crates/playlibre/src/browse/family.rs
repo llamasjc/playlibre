@@ -91,7 +91,7 @@ impl FamilyUi {
 
     pub fn born(&self) -> Option<String> {
         let date = format!("{:04}-{:02}-{:02}", self.year, self.month, self.day);
-        playlibre_hub::parse_date(&date).map(|_| date)
+        playlibre_hub::parse_date(&date).filter(|b| playlibre_hub::age_on(*b, today()) >= 0).map(|_| date)
     }
 
     pub fn under_13(&self) -> bool {
@@ -110,6 +110,26 @@ impl FamilyUi {
         }
     }
 
+    pub fn problem(&self) -> Option<String> {
+        if self.born().is_none() {
+            Some("Pick your birthday.".into())
+        } else if self.ready().is_none() {
+            Some("That parent email doesn't look right.".into())
+        } else {
+            None
+        }
+    }
+
+    fn days(&self) -> i64 {
+        let year = if self.year == 0 { 2000 } else { self.year };
+        (28..=31)
+            .rev()
+            .find(|d| {
+                playlibre_hub::parse_date(&format!("{year:04}-{:02}-{d:02}", self.month.max(1))).is_some()
+            })
+            .unwrap_or(31)
+    }
+
     pub fn birthday_rows(&mut self, ui: &mut egui::Ui) {
         ui.label("Birthday");
         ui.horizontal(|ui| {
@@ -119,9 +139,11 @@ impl FamilyUi {
                     ui.selectable_value(&mut self.month, i as i64 + 1, *m);
                 }
             });
+            let days = if self.month == 0 { 31 } else { self.days() };
+            self.day = self.day.min(days);
             let day = if self.day == 0 { "Day".to_owned() } else { self.day.to_string() };
             egui::ComboBox::from_id_salt("born-day").selected_text(day).width(50.0).show_ui(ui, |ui| {
-                for d in 1..=31 {
+                for d in 1..=days {
                     ui.selectable_value(&mut self.day, d, d.to_string());
                 }
             });

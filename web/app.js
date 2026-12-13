@@ -4215,18 +4215,39 @@ async function familyCall(work, done, after) {
   render();
 }
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
 function birthdayFields() {
-  const born = el('input', { type: 'date', max: new Date().toISOString().slice(0, 10) });
+  const thisYear = new Date().getFullYear();
+  const pick = (label, items) => el('select', {}, el('option', { value: '' }, label), items.map(([v, t]) => el('option', { value: v }, t)));
+  const month = pick('Month', MONTHS.map((m, i) => [i + 1, m]));
+  const day = pick('Day', Array.from({ length: 31 }, (_, i) => [i + 1, i + 1]));
+  const year = pick('Year', Array.from({ length: 101 }, (_, i) => [thisYear - i, thisYear - i]));
+  const born = () => {
+    if (!month.value || !day.value || !year.value) return null;
+    const date = `${year.value}-${month.value.padStart(2, '0')}-${day.value.padStart(2, '0')}`;
+    const d = new Date(`${date}T00:00:00Z`);
+    return d.getUTCDate() === Number(day.value) && d <= new Date() ? date : null;
+  };
   const parent = el('input', { type: 'email', maxlength: 254, placeholder: 'parent@example.com (optional)' });
   const parentField = el('label', { class: 'field', style: 'display:none' }, el('span', {}, "Parent's email"), parent);
-  born.addEventListener('input', () => { parentField.style.display = born.value && ageOn(born.value) < 13 ? '' : 'none'; });
+  const changed = () => {
+    const days = month.value ? new Date(Date.UTC(Number(year.value) || 2000, Number(month.value), 0)).getUTCDate() : 31;
+    for (const o of day.options) if (o.value) o.disabled = Number(o.value) > days;
+    if (Number(day.value) > days) day.value = String(days);
+    const b = born();
+    parentField.style.display = b && ageOn(b) < 13 ? '' : 'none';
+  };
+  for (const s of [month, day, year]) s.addEventListener('change', changed);
   const check = () => {
-    if (!born.value) return 'Pick your birthday.';
-    if (ageOn(born.value) < 13 && parent.value.trim() && !validEmail(parent.value)) return "That parent email doesn't look right.";
+    const b = born();
+    if (!b) return 'Pick your birthday.';
+    if (ageOn(b) < 13 && parent.value.trim() && !validEmail(parent.value)) return "That parent email doesn't look right.";
     return null;
   };
-  const value = () => [born.value, ageOn(born.value) < 13 ? parent.value.trim() : null];
-  return { nodes: [el('label', { class: 'field' }, el('span', {}, 'Birthday'), born), parentField], check, value };
+  const value = () => [born(), ageOn(born()) < 13 ? parent.value.trim() : null];
+  const row = el('div', { style: 'display:flex;gap:8px' }, month, day, year);
+  return { nodes: [el('label', { class: 'field' }, el('span', {}, 'Birthday'), row), parentField], check, value };
 }
 
 function birthdayPage() {
