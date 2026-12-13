@@ -1670,6 +1670,12 @@ impl PlaySession {
         self.runtime.take_receipt_results()
     }
 
+    /// Takes the codes scripts reserved servers with, for the host to
+    /// reserve on the Hub.
+    pub fn take_reserved(&mut self) -> Vec<String> {
+        self.runtime.take_reserved()
+    }
+
     /// Takes what the host asked the player on this computer to do, such as
     /// `{"kind": "pass", ...}` (buy a game pass) or `{"kind": "teleport", ...}`.
     pub fn take_host_asks(&mut self) -> Vec<playlibre_instance::serde_json::Value> {

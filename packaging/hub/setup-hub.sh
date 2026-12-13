@@ -130,8 +130,8 @@ if [ -f "$here/playlibre" ]; then
     mv -f /usr/local/bin/playlibre.new /usr/local/bin/playlibre
 fi
 if [ -x /usr/local/bin/playlibre ]; then
-    # What the app needs to run, even with no screen (sound and input libraries).
-    if ! ldconfig -p | grep -q 'libasound.so.2' || ! ldconfig -p | grep -q 'libudev.so.1'; then
+    # The whole app needs sound and input libraries, even with no screen.
+    if ldd /usr/local/bin/playlibre 2>/dev/null | grep -Eq '(libasound|libudev).* not found'; then
         apt-get update -q
         DEBIAN_FRONTEND=noninteractive apt-get install -y -q libudev1 \
             || true
@@ -141,7 +141,7 @@ if [ -x /usr/local/bin/playlibre ]; then
     game_flags="--starters /usr/local/bin/playlibre"
 fi
 if [ "$GAME_SERVERS" = yes ]; then
-    # The game server is the PlayLibre app itself, run as `playlibre server` with no window.
+    # The game server is the PlayLibre app built without graphics, run as `playlibre server`.
     if [ -x /usr/local/bin/playlibre ]; then
         install -d -o playlibre -g playlibre -m 750 /var/lib/playlibre/game-servers
         game_flags="$game_flags --game-servers /usr/local/bin/playlibre --game-server-dir /var/lib/playlibre/game-servers"

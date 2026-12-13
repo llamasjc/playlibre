@@ -4477,11 +4477,7 @@ impl PlaySession {
             joined.clock.ready = true;
             marks.push(joined.clock.mark("keys agreed with the host"));
         }
-        let budget = if crate::view::LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
-            LOADING_APPLY_BUDGET
-        } else {
-            APPLY_BUDGET
-        };
+        let budget = if loading_screen() { LOADING_APPLY_BUDGET } else { APPLY_BUDGET };
         let began = web_time::Instant::now();
         while began.elapsed() < budget
             && let Some(incoming) = joined.inbox.pop_front()
@@ -6336,3 +6332,13 @@ mod tests {
 #[cfg(test)]
 #[path = "steal_tests.rs"]
 mod steal_tests;
+
+#[cfg(feature = "view")]
+fn loading_screen() -> bool {
+    crate::view::LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "view"))]
+fn loading_screen() -> bool {
+    false
+}

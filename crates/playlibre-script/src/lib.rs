@@ -743,6 +743,11 @@ impl ScriptRuntime {
         std::mem::take(&mut bindings::host(&self.lua).world.borrow_mut().teleports.queued)
     }
 
+    /// Takes the codes `ReserveServer` made.
+    pub fn take_reserved(&self) -> Vec<String> {
+        std::mem::take(&mut bindings::host(&self.lua).world.borrow_mut().teleports.reserved)
+    }
+
     /// The game's developer products, from the Hub. From now on purchase
     /// prompts for them go to the host (see [`take_product_prompts`](Self::take_product_prompts)).
     pub fn set_product_info(&self, info: Vec<ProductInfo>) {

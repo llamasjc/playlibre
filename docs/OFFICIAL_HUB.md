@@ -129,14 +129,13 @@ Google Play requires Play Billing for that.
 The Hub runs the games players join, on its own computer. Pressing **Play**
 on a game asks the Hub for a server: it puts the player on the fullest of
 its servers for that game that still has room, or starts a new one
-(`playlibre server --game <id>`, the app with no window) and the app waits a
+(`playlibre server --game <id>`) and the app waits a
 few seconds for it. When a server fills up the Hub starts the next one early,
 and each server stops on its own once nobody has been in it for two minutes.
 Players join friends' servers first.
 
-The setup script turns this on: it installs the app as
-`/usr/local/bin/playlibre` (built from source, or unpacked from the release),
-and opens UDP ports 7500 and up so players connect straight to the server
+The setup script turns this on: it installs the game server as
+`/usr/local/bin/playlibre`, and opens UDP ports 7500 and up so players connect straight to the server
 instead of through a relay. The settings are in `/etc/playlibre/hub.conf`:
 
 | Setting | What it does |
@@ -152,6 +151,21 @@ running servers carry on, and new ones use the new version. Each server's
 log is in `/var/lib/playlibre/game-servers/<game>.log`; `journalctl -u
 playlibre-hub` says when servers start and stop. If your provider has a
 firewall of its own, open the same UDP ports there too.
+
+The game server is the app built without graphics, sound or windows:
+
+```sh
+cargo build --release -p playlibre --no-default-features
+```
+
+It needs no graphics or sound libraries, to build or to run. Releases carry
+it as `playlibre-server-linux-x86_64`.
+
+When a game's script calls `TeleportService:ReserveServer`, its server
+reserves the code on the Hub (`POST /reserve`). Play starts a server for a
+code only once one of that game's servers has reserved it, so nobody can
+start servers with codes they made up. Codes nobody uses for 30 days are
+forgotten.
 
 ## 3. HTTPS and who is calling
 

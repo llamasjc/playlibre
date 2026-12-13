@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "view")]
 use bevy::asset::RenderAssetUsages;
+#[cfg(feature = "view")]
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
@@ -227,6 +229,7 @@ impl Model {
     /// kept once and the triangles point at it, which the chip then works
     /// out once instead of for every triangle that shares it. The mesh is
     /// kept only on the graphics side once it's there (its bounds stay).
+    #[cfg(feature = "view")]
     pub fn to_mesh(&self) -> Mesh {
         let (positions, normals, uvs, indices) = weld(&self.positions, &self.normals, &self.uvs);
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
@@ -240,6 +243,7 @@ impl Model {
 
     /// Like [`to_mesh`](Self::to_mesh), with the tangents a bump picture
     /// (a normal map) needs. None when they can't be worked out.
+    #[cfg(feature = "view")]
     pub fn to_mesh_with_tangents(&self) -> Option<Mesh> {
         let (positions, normals, uvs, indices) = weld(&self.positions, &self.normals, &self.uvs);
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
@@ -253,10 +257,12 @@ impl Model {
     }
 }
 
+#[cfg(feature = "view")]
 type Welded = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Indices);
 
 /// Corners that are exactly the same (place, normal and texture position)
 /// kept once, with the triangles as indices into them.
+#[cfg(feature = "view")]
 fn weld(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]]) -> Welded {
     let mut seen: HashMap<[u32; 8], u32> = HashMap::with_capacity(positions.len() / 2);
     let (mut p, mut n, mut t) = (Vec::new(), Vec::new(), Vec::new());
@@ -287,6 +293,10 @@ fn weld(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]]) -> Welde
     (p, n, t, Indices::U32(indices))
 }
 
+/// How a model file is named to be drawn at its own size rather than
+/// stretched over its part.
+pub(crate) const NATURAL: &str = "#natural";
+
 /// Reads the model a `MeshId` names, if it can be found and read: an
 /// .obj or .mesh file, or an asset number (see [`crate::pictures`]) whose
 /// file is either.
@@ -309,7 +319,7 @@ pub fn load(name: &str) -> Option<Model> {
             })
             .collect());
     }
-    if let Some(file) = name.strip_suffix(crate::view::NATURAL) {
+    if let Some(file) = name.strip_suffix(NATURAL) {
         return load(file).map(Model::natural);
     }
     let lower = name.to_ascii_lowercase();
@@ -426,9 +436,11 @@ impl Model {
 
 /// A model made ready for the graphics card away from the frame: its mesh
 /// and its rough copy, if it has one.
+#[cfg(feature = "view")]
 type Made = Option<(Mesh, Option<Mesh>)>;
 
 /// What [`MeshFiles::find`] knows of a model.
+#[cfg(feature = "view")]
 pub(crate) enum Found {
     /// Read (None when it couldn't be).
     Ready(Option<Handle<Mesh>>),
@@ -442,6 +454,7 @@ pub(crate) enum Found {
 /// pictures are: a big game has hundreds of models, and reading each on the
 /// frame that first showed it held the game up for seconds when a crowd of
 /// new ones came into view at once (zooming in on a busy factory).
+#[cfg(feature = "view")]
 #[derive(Resource, Default)]
 pub(crate) struct MeshFiles {
     loaded: HashMap<String, Option<Handle<Mesh>>>,
@@ -459,12 +472,14 @@ pub(crate) struct MeshFiles {
 }
 
 /// Reads a model and makes its meshes (on a worker thread).
+#[cfg(feature = "view")]
 fn make(name: &str) -> Made {
     let model = load(name)?;
     let far = model.simplified().map(|far| far.to_mesh());
     Some((model.to_mesh(), far))
 }
 
+#[cfg(feature = "view")]
 impl MeshFiles {
     /// Takes in the models finished since last time (and forgets what the
     /// game's files changed); true when any arrived, so parts waiting for

@@ -14,90 +14,154 @@
 //! cargo run -p playlibre -- my_game.lrx  # edit a saved place
 //! ```
 
+#![cfg_attr(not(feature = "app"), allow(dead_code))]
+
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(feature = "app")]
 mod accounts;
+#[cfg(feature = "app")]
 mod android_input;
+#[cfg(feature = "app")]
 mod autosave;
+#[cfg(feature = "app")]
 mod awards;
+#[cfg(feature = "app")]
 mod browse;
+#[cfg(feature = "app")]
 mod buy_credits;
+#[cfg(feature = "app")]
 mod command;
+#[cfg(feature = "app")]
 mod debugging;
+#[cfg(feature = "app")]
 mod file_picker;
+#[cfg(feature = "app")]
 mod fling;
+#[cfg(feature = "app")]
 mod game_icons;
+#[cfg(feature = "app")]
 mod game_invites;
+#[cfg(feature = "app")]
 mod game_menu;
 mod game_passes;
+#[cfg(feature = "app")]
 mod game_ratings;
+#[cfg(feature = "app")]
 mod graphics;
+#[cfg(feature = "app")]
 mod groups;
+#[cfg(feature = "app")]
 mod gui;
+#[cfg(feature = "app")]
 mod history;
 mod hub_assets;
+#[cfg(feature = "app")]
 mod hub_home;
 mod hub_lookups;
+#[cfg(feature = "app")]
 mod i18n;
+#[cfg(feature = "app")]
 mod images;
+#[cfg(feature = "app")]
 mod loading;
+#[cfg(feature = "app")]
 mod market;
+#[cfg(feature = "app")]
 mod menu;
+#[cfg(feature = "app")]
 mod mesh_import;
+#[cfg(feature = "app")]
 mod messages;
+#[cfg(feature = "app")]
 mod my_games;
+#[cfg(feature = "app")]
 mod native_crash;
+#[cfg(feature = "app")]
 mod offline;
+#[cfg(feature = "app")]
 mod open;
+#[cfg(feature = "app")]
 mod pad_menu;
 mod party_games;
-#[cfg(target_os = "android")]
+#[cfg(all(feature = "app", target_os = "android"))]
 mod perf_hint;
+#[cfg(feature = "app")]
 mod plugins;
+#[cfg(feature = "app")]
 mod prefs;
+#[cfg(feature = "app")]
 mod profiler;
+#[cfg(feature = "app")]
 mod render_scale;
+#[cfg(feature = "app")]
 mod report;
+#[cfg(feature = "app")]
 mod rich_text;
+#[cfg(feature = "app")]
 mod safe_area;
 mod saved_data;
 mod server;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(feature = "app", not(any(target_os = "android", target_os = "ios"))))]
 mod shader_cache;
 mod shared_on_hub;
+#[cfg(feature = "app")]
 mod smoke;
+#[cfg(feature = "app")]
 mod social;
 mod starter_games;
+#[cfg(feature = "app")]
 mod stats;
+#[cfg(feature = "app")]
 mod teleport;
 mod templates;
+#[cfg(feature = "app")]
 mod terrain_tools;
+#[cfg(feature = "app")]
 mod text_chat;
+#[cfg(feature = "app")]
 mod theme;
+#[cfg(feature = "app")]
 mod touch;
+#[cfg(feature = "app")]
 mod ui;
 mod union_shapes;
+#[cfg(feature = "app")]
 mod update;
+#[cfg(feature = "app")]
 mod url_handler;
+#[cfg(feature = "app")]
 mod viewport;
+#[cfg(feature = "app")]
 mod viewport_frame;
+#[cfg(feature = "app")]
 mod voice;
+#[cfg(feature = "app")]
 mod wine;
 
 use std::path::PathBuf;
 
+#[cfg(feature = "app")]
 use bevy::camera::visibility::RenderLayers;
+#[cfg(feature = "app")]
 use bevy::camera::{CameraOutputMode, ClearColorConfig};
+#[cfg(feature = "app")]
 use bevy::prelude::*;
+#[cfg(feature = "app")]
 use bevy::render::render_resource::BlendState;
+#[cfg(feature = "app")]
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+#[cfg(feature = "app")]
 use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin};
+#[cfg(feature = "app")]
 use playlibre_instance::{InstanceId, InstanceTree};
 
+#[cfg(feature = "app")]
 use crate::history::History;
 
 /// The active viewport tool.
+#[cfg(feature = "app")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -109,6 +173,7 @@ pub enum Tool {
 }
 
 /// Which file dialog is open.
+#[cfg(feature = "app")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     Open {
@@ -143,6 +208,7 @@ pub enum Dialog {
 /// Coming back by itself to a joined game whose connection dropped: how
 /// many tries so far, when the next one is, and whether the host answers
 /// (asked on a thread of its own, so an unreachable host can't freeze the app).
+#[cfg(feature = "app")]
 #[derive(Default)]
 pub struct Rejoin {
     pub tries: u32,
@@ -150,6 +216,7 @@ pub struct Rejoin {
     pub probe: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
+#[cfg(feature = "app")]
 pub struct Editor {
     /// The graphics card and driver drawing the game, for the speed report.
     pub graphics_adapter: String,
@@ -274,6 +341,7 @@ pub struct Editor {
     pub prefs_saver: prefs::Saver,
 }
 
+#[cfg(feature = "app")]
 impl Editor {
     fn use_prefs(&mut self, prefs: prefs::Prefs) {
         self.show_explorer = prefs.explorer;
@@ -308,6 +376,7 @@ impl Editor {
 }
 
 /// A game carried over the internet with a join code.
+#[cfg(feature = "app")]
 pub enum Tunnel {
     /// This computer hosts and hands out a join code.
     Host(playlibre_net::HostTunnel),
@@ -315,6 +384,7 @@ pub enum Tunnel {
     Join(playlibre_net::JoinTunnel),
 }
 
+#[cfg(feature = "app")]
 impl Default for Editor {
     fn default() -> Self {
         Self {
@@ -424,7 +494,7 @@ pub fn identity() -> Result<playlibre_net::Identity, String> {
 
 const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
-#[cfg(target_os = "android")]
+#[cfg(all(feature = "app", target_os = "android"))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 fn android_main(app: bevy::android::android_activity::AndroidApp) {
@@ -457,6 +527,7 @@ fn use_documents() {
 }
 
 pub fn run() {
+    #[cfg(feature = "app")]
     report::catch_panics();
     #[cfg(target_os = "ios")]
     use_documents();
@@ -467,6 +538,17 @@ pub fn run() {
     if server::dispatch(&args) {
         return;
     }
+    #[cfg(feature = "app")]
+    open(args);
+    #[cfg(not(feature = "app"))]
+    {
+        print!("{}", server::HELP);
+        std::process::exit(2);
+    }
+}
+
+#[cfg(feature = "app")]
+fn open(args: Vec<String>) {
     // A launch check from CI leaves updates, usage pings and the
     // computer's settings alone (see `smoke`).
     let smoke = smoke::seconds().is_some();
@@ -656,6 +738,7 @@ pub fn run() {
     report::run(&mut app);
 }
 
+#[cfg(feature = "app")]
 fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut last: Local<Option<std::time::Instant>>,
@@ -668,10 +751,12 @@ fn cap_frame_rate(
     *last = Some(std::time::Instant::now());
 }
 
+#[cfg(feature = "app")]
 fn graphics_file() -> std::path::PathBuf {
     server::data_dir().join("graphics")
 }
 
+#[cfg(feature = "app")]
 fn load_graphics() -> playlibre_engine::view::GraphicsQuality {
     let text = std::fs::read_to_string(graphics_file()).unwrap_or_default();
     let quality = match text.trim().parse::<u8>() {
@@ -681,6 +766,7 @@ fn load_graphics() -> playlibre_engine::view::GraphicsQuality {
     if MOBILE { quality.phone() } else { quality }
 }
 
+#[cfg(feature = "app")]
 pub(crate) fn save_graphics(auto: bool, level: u8) {
     let _ = std::fs::create_dir_all(server::data_dir());
     let text = if auto { "auto".to_string() } else { level.to_string() };
@@ -709,6 +795,7 @@ fn attach_terminal() {}
 
 /// egui draws with its own camera so the 3D camera can be limited to the
 /// space between the panels.
+#[cfg(feature = "app")]
 fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettings>) {
     settings.auto_create_primary_context = false;
     commands.spawn((
@@ -728,6 +815,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
     ));
 }
 
+#[cfg(feature = "app")]
 fn toggle_fullscreen(
     keys: Res<ButtonInput<KeyCode>>,
     mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
@@ -746,6 +834,7 @@ fn toggle_fullscreen(
 }
 
 /// Draws the menus only when something changes, instead of every frame.
+#[cfg(feature = "app")]
 fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::WinitSettings>) {
     use bevy::winit::UpdateMode;
     let idle = engine.session.is_none()
@@ -764,6 +853,7 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
     }
 }
 
+#[cfg(feature = "app")]
 fn remember_window(
     mut editor: NonSendMut<Editor>,
     windows: Query<&Window, (With<bevy::window::PrimaryWindow>, Changed<Window>)>,
@@ -781,6 +871,7 @@ fn remember_window(
     }
 }
 
+#[cfg(feature = "app")]
 fn stop_on_exit(
     mut exits: MessageReader<AppExit>,
     mut engine: NonSendMut<EngineState>,
@@ -791,6 +882,7 @@ fn stop_on_exit(
     }
 }
 
+#[cfg(feature = "app")]
 fn follow_lifecycle(
     mut events: MessageReader<bevy::window::AppLifecycle>,
     mut engine: NonSendMut<EngineState>,
@@ -807,6 +899,7 @@ fn follow_lifecycle(
     }
 }
 
+#[cfg(feature = "app")]
 fn update_title(editor: NonSend<Editor>, engine: NonSend<EngineState>, mut windows: Query<&mut Window>) {
     let name = editor
         .file

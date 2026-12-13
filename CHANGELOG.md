@@ -3,6 +3,14 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## Unreleased
+
+- **Dedicated servers:** the Hub's game servers are the app built without
+  graphics (`cargo build -p playlibre --no-default-features`). It builds
+  much faster and needs no graphics or sound libraries.
+- **Reserved servers:** codes from `ReserveServer` are reserved on the Hub
+  by the game's own server, and only those codes start a server.
+
 ## 0.1.39 (2026-12-06)
 
 - **Servers:** scripts, Hub connections and player moves are hardened.

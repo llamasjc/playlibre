@@ -366,6 +366,8 @@ jobs:
           cargo build --locked --profile dist -p playlibre-hub --bin playlibre-hub
           mkdir hub
           cp target/dist/playlibre-hub hub/playlibre-hub-linux-x86_64
+          cargo build --locked --profile dist -p playlibre --no-default-features --bin playlibre
+          cp target/dist/playlibre hub/playlibre-server-linux-x86_64
           cp packaging/hub/setup-hub.sh packaging/hub/update-hub.sh hub/
       - uses: actions/upload-artifact@v4
         with:
@@ -734,7 +736,7 @@ jobs:
 
             After installing, typing `playlibre` in a new terminal opens it.
 
-            The other files (`playlibre-hub-linux-x86_64`, `setup-hub.sh`, `update-hub.sh`) are for the Hub's server.
+            The other files (`playlibre-hub-linux-x86_64`, `playlibre-server-linux-x86_64`, `setup-hub.sh`, `update-hub.sh`) are for the Hub's server.
           generate_release_notes: true
           tag_name: ${{ needs.check.outputs.tag }}
           prerelease: ${{ contains(needs.check.outputs.tag, '-') }}

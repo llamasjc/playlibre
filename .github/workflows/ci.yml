@@ -37,6 +37,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p playlibre --no-default-features -- -D warnings
       # Includes the golden corpus (crates/playlibre-tests) and a short soak.
       - run: cargo test --workspace
       - name: Build the app

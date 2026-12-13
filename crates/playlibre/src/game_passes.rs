@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "app")]
 use bevy_egui::egui;
 use playlibre_engine::PlaySession;
 use playlibre_hub::{HubClient, Pass, Product, Receipt};
@@ -398,6 +399,7 @@ fn finish(session: &mut PlaySession, offer: &PassOffer, bought: bool) {
 
 /// The player's side, in the app: shows the host's purchase prompts and
 /// buys passes with the player's Credits.
+#[cfg(feature = "app")]
 #[derive(Default)]
 pub struct Shop {
     /// The pass being offered, and why the last try failed.
@@ -410,6 +412,7 @@ pub struct Shop {
     clock: i64,
 }
 
+#[cfg(feature = "app")]
 impl Shop {
     /// Run every frame with the play session, if there is one.
     pub fn tick(

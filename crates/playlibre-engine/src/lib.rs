@@ -6,27 +6,35 @@
 //! entities, draws them, and provides the play and fly cameras.
 
 pub mod animate;
+#[cfg(feature = "view")]
 pub mod audio;
 pub mod camera;
 pub mod character;
 pub mod chat;
 mod chunks;
+#[cfg(feature = "view")]
 mod clusters;
 pub mod coedit;
 pub mod collision_shapes;
 pub mod devices;
+#[cfg(feature = "view")]
 pub mod effects;
+#[cfg(feature = "view")]
 mod etc;
+#[cfg(feature = "view")]
+mod grass;
 pub mod hinge;
 mod lane;
 pub mod mesh_files;
 pub mod movers;
 pub mod net;
 pub mod npc;
+#[cfg(feature = "view")]
 pub mod occlusion;
 mod own;
 pub mod physics;
 pub mod pictures;
+#[cfg(feature = "view")]
 mod ready;
 mod rep;
 pub mod replay;
@@ -34,13 +42,20 @@ mod rewind;
 mod rigid;
 pub mod seat;
 pub mod session;
+#[cfg(feature = "view")]
 pub mod skins;
 mod smooth;
+#[cfg(feature = "view")]
 pub mod sound_effects;
+#[cfg(feature = "view")]
 pub mod sounds;
+#[cfg(feature = "view")]
 mod surfaces;
+#[cfg(feature = "view")]
 mod terrain_view;
+#[cfg(feature = "view")]
 pub mod view;
+#[cfg(feature = "view")]
 pub mod view_effects;
 pub mod voice;
 pub mod weld;

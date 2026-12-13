@@ -1253,10 +1253,12 @@ fn teleport_service(lua: &Lua, t: &Table) -> mlua::Result<()> {
             });
             Ok(())
         })?;
-    let reserve = lua.create_function(|_, ()| {
+    let reserve = lua.create_function(|lua, ()| {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|e| mlua::Error::runtime(e.to_string()))?;
-        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        let code = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        host(lua).world.borrow_mut().teleports.reserved.push(code.clone());
+        Ok(code)
     })?;
     let local = lua.create_function(|lua, ()| {
         let data = host(lua).world.borrow().teleports.local.data.clone();

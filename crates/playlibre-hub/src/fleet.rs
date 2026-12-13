@@ -124,6 +124,9 @@ const TICKET_HOLD: Duration = Duration::from_secs(30);
 /// for this long instead of trying again and again.
 const FAILED_FOR: Duration = Duration::from_secs(60);
 
+/// How long Play waits for a game's server to reserve a code it was asked for.
+const RESERVE_WAIT: Duration = Duration::from_secs(20);
+
 /// Servers the Hub started, and players on their way to them.
 pub(crate) struct Fleet {
     pub(crate) options: FleetOptions,
@@ -138,6 +141,8 @@ struct State {
     tickets: HashMap<String, (String, Instant)>,
     /// Games whose last server failed to start, and when.
     failed: HashMap<String, Instant>,
+    /// Codes asked for before any server reserved them, and when first.
+    unreserved: HashMap<String, Instant>,
 }
 
 struct Running {
@@ -271,6 +276,7 @@ pub(crate) enum PlayError {
     BadRequest(&'static str),
     NotAllowed,
     UnknownGame,
+    NoSuchServer,
     Busy,
     Failed,
 }
@@ -319,6 +325,22 @@ impl Fleet {
                     return Err(PlayError::NotAllowed);
                 }
                 private_owner = Some(owner);
+            } else {
+                match crate::places::reserved_game(db, c) {
+                    Some(reserved) if reserved == game_id => crate::places::reserved_used(db, c),
+                    Some(_) => return Err(PlayError::BadRequest("that server is for another game")),
+                    // The game's server may still be reserving it.
+                    None => {
+                        let mut state = self.state.lock().unwrap();
+                        let first = *state.unreserved.entry(c.to_owned()).or_insert_with(Instant::now);
+                        state.unreserved.retain(|_, at| at.elapsed() < RESERVE_WAIT);
+                        return if first.elapsed() < RESERVE_WAIT {
+                            Ok(PlayAnswer { wait: true, ..Default::default() })
+                        } else {
+                            Err(PlayError::NoSuchServer)
+                        };
+                    }
+                }
             }
         }
         let target = target(game_id, place_id, code);

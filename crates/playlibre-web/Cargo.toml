@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 playlibre-instance.workspace = true
-playlibre-engine.workspace = true
+playlibre-engine = { workspace = true, features = ["view"] }
 playlibre-script.workspace = true
 bevy = { workspace = true, features = ["webgl2"] }
 bevy_ecs = { version = "0.20", default-features = false }

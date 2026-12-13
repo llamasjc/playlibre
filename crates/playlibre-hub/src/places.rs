@@ -47,6 +47,13 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             created     INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS private_servers_owner ON private_servers(owner_id);
+        CREATE TABLE IF NOT EXISTS reserved_servers (
+            code        TEXT PRIMARY KEY,
+            game_id     TEXT NOT NULL,
+            reserved_by TEXT NOT NULL,
+            used        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS reserved_servers_used ON reserved_servers(used);
         -- Every game has its start place: the place it was published with.
         INSERT INTO places (game_id, name, place, version, updated, start)
             SELECT g.game_id, 'Start', NULL, 1, g.created, 1 FROM games g
@@ -335,6 +342,84 @@ pub fn private_server_message(c: &PrivateServerChange) -> Vec<u8> {
         c.player_id, c.game_id, c.name, c.code, c.time
     )
     .into_bytes()
+}
+
+/// What a game's server sends to `POST /reserve` for a code from
+/// `TeleportService:ReserveServer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReserveRequest {
+    pub server_id: String,
+    pub game_id: String,
+    pub code: String,
+    pub signature: String,
+}
+
+pub fn reserve_message(server_id: &str, game_id: &str, code: &str) -> Vec<u8> {
+    format!("playlibre reserve\n{server_id}\n{game_id}\n{code}").into_bytes()
+}
+
+/// A reserved server's code is forgotten once nobody has used it for this long.
+const RESERVED_FOR_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// The most reserved servers a game keeps.
+const MAX_RESERVED: i64 = 10_000;
+
+pub(crate) async fn reserve_server(
+    State(db): State<Db>,
+    Json(r): Json<ReserveRequest>,
+) -> Result<StatusCode, Failure> {
+    if !verify(&r.server_id, &reserve_message(&r.server_id, &r.game_id, &r.code), &r.signature) {
+        return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
+    }
+    if !(8..=64).contains(&r.code.len()) || !r.code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(bad("a server's code is 8 to 64 letters and digits"));
+    }
+    let db = db.lock().unwrap();
+    if !crate::data::trusted(&db, &r.server_id, &r.game_id) {
+        return Err((StatusCode::FORBIDDEN, "only the game's own servers reserve servers".into()));
+    }
+    let now = now();
+    db.execute("DELETE FROM reserved_servers WHERE used < ?1", params![now - RESERVED_FOR_SECS])
+        .map_err(internal)?;
+    if private_owner(&db, &r.code).is_some() {
+        return Err((StatusCode::CONFLICT, "that code is taken".into()));
+    }
+    match reserved_game(&db, &r.code) {
+        Some(game) if game == r.game_id => return Ok(StatusCode::NO_CONTENT),
+        Some(_) => return Err((StatusCode::CONFLICT, "that code is taken".into())),
+        None => {}
+    }
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM reserved_servers WHERE game_id = ?1", params![r.game_id], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    if count >= MAX_RESERVED {
+        db.execute(
+            "DELETE FROM reserved_servers WHERE code IN
+                (SELECT code FROM reserved_servers WHERE game_id = ?1 ORDER BY used LIMIT ?2)",
+            params![r.game_id, count - MAX_RESERVED + 1],
+        )
+        .map_err(internal)?;
+    }
+    db.execute(
+        "INSERT INTO reserved_servers (code, game_id, reserved_by, used) VALUES (?1, ?2, ?3, ?4)",
+        params![r.code, r.game_id, r.server_id, now],
+    )
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The game a reserved server's code is for.
+pub(crate) fn reserved_game(db: &Connection, code: &str) -> Option<String> {
+    db.query_row("SELECT game_id FROM reserved_servers WHERE code = ?1", params![code], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn reserved_used(db: &Connection, code: &str) {
+    let _ = db.execute("UPDATE reserved_servers SET used = ?2 WHERE code = ?1", params![code, now()]);
 }
 
 pub fn private_servers_message(player_id: &str, time: i64) -> Vec<u8> {

@@ -6,6 +6,7 @@
 //! hand), X (the left button) uses a prompt, Y (the top one) takes out the
 //! first tool, the shoulder buttons swing the camera and the d-pad zooms.
 
+#[cfg(feature = "view")]
 use bevy::input::gamepad::{Gamepad, GamepadButton};
 use bevy::prelude::*;
 
@@ -97,6 +98,7 @@ pub struct PadInput {
     pub used: bool,
 }
 
+#[cfg(feature = "view")]
 fn edge(pad: &Gamepad, button: GamepadButton) -> Option<bool> {
     if pad.just_pressed(button) {
         Some(true)
@@ -108,6 +110,7 @@ fn edge(pad: &Gamepad, button: GamepadButton) -> Option<bool> {
 }
 
 /// Reads every connected controller and adds them up.
+#[cfg(feature = "view")]
 pub fn read_pads<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> PadInput {
     use GamepadButton as B;
     let mut out = PadInput::default();
@@ -130,6 +133,7 @@ pub fn read_pads<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> PadInput {
     out
 }
 
+#[cfg(feature = "view")]
 const PAD_KEYS: [(GamepadButton, playlibre_instance::KeyCode); 16] = {
     use GamepadButton as B;
     use playlibre_instance::KeyCode as K;
@@ -153,6 +157,7 @@ const PAD_KEYS: [(GamepadButton, playlibre_instance::KeyCode); 16] = {
     ]
 };
 
+#[cfg(feature = "view")]
 pub fn pad_buttons<'a>(
     pads: impl IntoIterator<Item = &'a Gamepad>,
 ) -> Vec<(playlibre_instance::KeyCode, bool)> {

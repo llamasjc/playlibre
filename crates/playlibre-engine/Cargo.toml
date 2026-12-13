@@ -8,13 +8,17 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["view"]
+view = ["bevy/3d", "bevy/audio", "bevy/wav", "bevy/mp3", "bevy/jpeg"]
+
 [dependencies]
 web-time.workspace = true
 rbx_mesh.workspace = true
 playlibre-instance.workspace = true
 playlibre-avatar.workspace = true
 playlibre-script.workspace = true
-bevy.workspace = true
+bevy = { version = "0.20", default-features = false }
 rapier3d.workspace = true
 serde = "1"
 # Compresses long network messages (pure Rust).

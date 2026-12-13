@@ -224,9 +224,7 @@ pub(crate) fn mesh_look(tree: &InstanceTree, part: InstanceId) -> Option<MeshLoo
     })
 }
 
-/// How a model file is named to be drawn at its own size rather than
-/// stretched over its part.
-pub(crate) const NATURAL: &str = "#natural";
+pub(crate) use crate::mesh_files::NATURAL;
 
 /// Reads a part's shape, defaulting to a block.
 pub fn part_shape(tree: &InstanceTree, id: InstanceId) -> PartShape {
@@ -1030,7 +1028,7 @@ impl Plugin for RenderPlugin {
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         crate::view_effects::build(app);
         crate::occlusion::build(app);
-        crate::wind::build(app);
+        crate::grass::build(app);
     }
 
     fn finish(&self, app: &mut App) {

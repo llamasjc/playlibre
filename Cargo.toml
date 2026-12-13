@@ -18,7 +18,7 @@ authors = ["PlayLibre contributors"]
 foldhash = "0.2"
 playlibre-instance = { path = "crates/playlibre-instance", version = "0.1.39" }
 playlibre-script = { path = "crates/playlibre-script", version = "0.1.39" }
-playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.39" }
+playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.39", default-features = false }
 playlibre-net = { path = "crates/playlibre-net", version = "0.1.39" }
 playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.39" }
 playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.39" }

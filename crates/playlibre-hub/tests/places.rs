@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use playlibre_hub::{
     AccountUpdate, DownloadProof, FleetOptions, FriendAction, FriendChange, HubClient, HubOptions,
-    PlaceChange, PlayRequest, PrivateAction, PrivateServerChange, Publish, account_message, friend_message,
-    place_download_id, place_message, play_message, player_id_of, private_server_message,
-    private_servers_message, publish_message, sign, start_with,
+    PlaceChange, PlayRequest, PrivateAction, PrivateServerChange, Publish, ReserveRequest, account_message,
+    friend_message, place_download_id, place_message, play_message, player_id_of, private_server_message,
+    private_servers_message, publish_message, reserve_message, sign, start_with,
 };
 
 fn ms() -> i64 {
@@ -182,15 +182,45 @@ fn places_and_servers_of_their_own() {
     assert_eq!(flag("--private-owner"), maker_id);
     assert_eq!(flag("--game"), game);
 
-    // A reserved server of another place: anyone sent with its code.
-    let reserved = PlayRequest {
+    // A reserved server of another place: anyone the game sends with its
+    // code, once one of the game's servers has reserved it.
+    let reserved = |ticket: &str| PlayRequest {
         game_id: game.clone(),
-        ticket: "ticketreserved".into(),
+        ticket: ticket.into(),
         place_id: Some(level),
         access_code: Some("reservedcode1234".into()),
         ..Default::default()
     };
-    assert!(play(&hub, &stranger, reserved).unwrap().unwrap().wait);
+    assert!(play(&hub, &stranger, reserved("ticketearly")).unwrap().unwrap().wait);
+    assert_eq!(calls(&dir).len(), 1);
+    let reserve = |key: &[u8; 32], game_id: &str, code: &str| {
+        let server_id = player_id_of(key);
+        hub.reserve(&ReserveRequest {
+            signature: sign(key, &reserve_message(&server_id, game_id, code)),
+            server_id,
+            game_id: game_id.into(),
+            code: code.into(),
+        })
+    };
+    assert!(reserve(&stranger, &game, "reservedcode1234").is_err());
+    assert!(reserve(&maker, &game, &code).is_err());
+    reserve(&maker, &game, "reservedcode1234").unwrap();
+    reserve(&maker, &game, "reservedcode1234").unwrap();
+    assert!(play(&hub, &stranger, reserved("ticketreserved")).unwrap().unwrap().wait);
+    let started = (0..100)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            calls(&dir)
+        })
+        .find(|c| c.len() == 2)
+        .unwrap_or_default();
+    assert_eq!(started.len(), 2);
+    let call = &started[1];
+    let flag = |name: &str| call[call.iter().position(|a| a == name).unwrap() + 1].clone();
+    assert_eq!(flag("--access-code"), "reservedcode1234");
+    assert_eq!(flag("--place"), level.to_string());
+    let elsewhere = PlayRequest { game_id: "starter:Obby".into(), ..reserved("ticketelsewhere") };
+    assert!(play(&hub, &stranger, PlayRequest { place_id: None, ..elsewhere }).is_err());
     let wrong_place = PlayRequest {
         game_id: game.clone(),
         ticket: "ticketwrongplace".into(),

@@ -102,7 +102,8 @@ pub use follows::{
 };
 pub use places::{
     MAX_PLACES, MAX_PRIVATE_SERVERS, PlaceChange, PlaceInfo, PrivateAction, PrivateServer,
-    PrivateServerChange, place_download_id, place_message, private_server_message, private_servers_message,
+    PrivateServerChange, ReserveRequest, place_download_id, place_message, private_server_message,
+    private_servers_message, reserve_message,
 };
 pub use web_play::web_play_message;
 mod groups;
@@ -1325,6 +1326,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/places/{id}", get(places::place_info))
         .route("/places/{id}/place", get(places::download_place).layer(squeezed))
         .route("/private-servers", post(places::change_private_server))
+        .route("/reserve", post(places::reserve_server))
         .route("/private-servers/{id}", get(places::list_private_servers))
         .route("/passes/buy", post(earnings::buy_pass))
         .route("/passes/{id}/owners/{player}", get(earnings::owns))
@@ -2474,6 +2476,7 @@ async fn play(
             (StatusCode::FORBIDDEN, "only its owner and their friends play on that private server".into())
         }
         fleet::PlayError::UnknownGame => (StatusCode::NOT_FOUND, "the Hub doesn't know that game".into()),
+        fleet::PlayError::NoSuchServer => (StatusCode::NOT_FOUND, "there is no such server".into()),
         fleet::PlayError::Busy => {
             (StatusCode::SERVICE_UNAVAILABLE, "every game server is busy; try again in a minute".into())
         }
@@ -3329,6 +3332,10 @@ impl HubClient {
     /// servers (and their friends').
     pub fn change_private_server(&self, change: &PrivateServerChange) -> Result<Vec<PrivateServer>, String> {
         self.post_signed("/private-servers", change)
+    }
+
+    pub fn reserve(&self, request: &ReserveRequest) -> Result<(), String> {
+        self.post_raw("/reserve", request).map(|_| ())
     }
 
     pub fn private_servers(

@@ -24,10 +24,15 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "view")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "view")]
 use bevy::asset::RenderAssetUsages;
+#[cfg(feature = "view")]
 use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
+#[cfg(feature = "view")]
 use bevy::render::render_resource::TextureFormat;
 
 /// The start of the names of built-in pictures.
@@ -556,6 +561,7 @@ pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether a picture of this size may be decoded.
+#[cfg(feature = "view")]
 fn size_ok((width, height): (u32, u32)) -> bool {
     width > 0
         && height > 0
@@ -564,6 +570,7 @@ fn size_ok((width, height): (u32, u32)) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_PICTURE_PIXELS
 }
 
+#[cfg(feature = "view")]
 pub fn decode(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     if !picture_size(bytes).is_some_and(size_ok) {
         return None;
@@ -587,6 +594,7 @@ pub fn decode(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
 /// The widest a picture on a part is drawn, in pixels: anything bigger is
 /// scaled down when it's read. A phone or tablet has far less graphics
 /// memory, and a part rarely covers more of its screen than this.
+#[cfg(feature = "view")]
 pub const MAX_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 1024 } else { 2048 };
 
 /// Decodes a picture for drawing on parts in the 3D view: no bigger than
@@ -594,6 +602,7 @@ pub const MAX_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios"))
 /// slanted parts read a small one, which is quicker and doesn't shimmer),
 /// and kept only on the graphics side once it's there, instead of a second
 /// copy in memory.
+#[cfg(feature = "view")]
 pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     let image = decode(bytes, ImageSampler::Default)?;
     let (width, height) = (image.width(), image.height());
@@ -603,6 +612,7 @@ pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
 /// RGBA pixels as a picture for the 3D view, as [`decode_for_view`]
 /// makes them. `data` pictures (bumps, roughness: numbers, not colours)
 /// are averaged as they are, not as light, and aren't marked sRGB.
+#[cfg(feature = "view")]
 pub fn view_from_pixels(
     level: Vec<u8>,
     width: u32,
@@ -613,6 +623,7 @@ pub fn view_from_pixels(
     view_pixels(level, width, height, sampler, data_picture, PACK.load(Ordering::Relaxed))
 }
 
+#[cfg(feature = "view")]
 fn view_pixels(
     mut level: Vec<u8>,
     mut width: u32,
@@ -666,17 +677,21 @@ fn view_pixels(
     Some(image)
 }
 
+#[cfg(feature = "view")]
 static PACK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "view")]
 pub fn use_gpu_formats(formats: CompressedImageFormats) {
     let phone = cfg!(any(target_os = "android", target_os = "ios"));
     PACK.store(phone && formats.contains(CompressedImageFormats::ETC2), Ordering::Relaxed);
 }
 
+#[cfg(feature = "view")]
 pub fn note_gpu_formats(support: Option<bevy::prelude::Res<bevy::image::CompressedImageFormatSupport>>) {
     use_gpu_formats(support.map_or(CompressedImageFormats::NONE, |s| s.0));
 }
 
+#[cfg(feature = "view")]
 fn to_blocks(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let (w, h) = (width / 4 * 4, height / 4 * 4);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -701,6 +716,7 @@ fn to_blocks(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 
 /// Brightness of each sRGB byte as light (pictures are averaged as light,
 /// or they'd darken as they shrink).
+#[cfg(feature = "view")]
 fn to_light() -> &'static [f32; 256] {
     static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -712,6 +728,7 @@ fn to_light() -> &'static [f32; 256] {
 }
 
 /// The sRGB byte for an amount of light (0 to 1), from a table of 4096 steps.
+#[cfg(feature = "view")]
 fn from_light(light: f32) -> u8 {
     static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
@@ -728,6 +745,7 @@ fn from_light(light: f32) -> u8 {
 
 /// RGBA pixels at half the size each way (an odd last row or column is
 /// folded into the one before), each the average of the up to four it covers.
+#[cfg(feature = "view")]
 fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let light = to_light();
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
@@ -765,6 +783,7 @@ fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 }
 
 /// Like [`halve`], for pictures of numbers: each byte averaged as it is.
+#[cfg(feature = "view")]
 fn halve_plain(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -788,6 +807,7 @@ fn halve_plain(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 }
 
 /// A PNG's size and pixels (RGBA, 8 bits each, row by row).
+#[cfg(feature = "view")]
 pub fn decode_png(bytes: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
     let image = decode(bytes, ImageSampler::Default)?;
     let size = [image.width() as usize, image.height() as usize];

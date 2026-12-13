@@ -152,6 +152,7 @@ fn server(args: &[String]) -> Result<(), String> {
         ],
     )?;
     let hub = if flags.has("--no-hub") { HubUse::None } else { HubUse::usual() };
+    #[cfg(feature = "app")]
     if let HubUse::At(address) = &hub {
         crate::stats::server_crash(address, crate::report::take_crash());
     }
@@ -320,6 +321,20 @@ pub(crate) fn log_access(
     })
 }
 
+/// Reserves a server's code from `ReserveServer` on the Hub, so only the
+/// players the game sends there get in.
+pub(crate) fn reserve(hub: &HubClient, identity: &Identity, game_id: &str, code: String) {
+    let server_id = identity.player_id();
+    let signature = identity.sign(&playlibre_hub::reserve_message(&server_id, game_id, &code));
+    let request = playlibre_hub::ReserveRequest { server_id, game_id: game_id.to_owned(), code, signature };
+    let hub = hub.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = hub.reserve(&request) {
+            eprintln!("could not reserve a server: {e}");
+        }
+    });
+}
+
 /// Whether a server lists itself on the Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubUse {
@@ -472,6 +487,7 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
         player_id: identity.player_id(),
         sign: Arc::new(move |message: &[u8]| signer.sign(message)),
     };
+    let reserve_on = hub.clone().zip(game_id.clone());
     let announcer = hub.map(|hub| {
         Announcer::start_signed(
             hub,
@@ -529,6 +545,11 @@ pub fn run(settings: ServerSettings, say: &mut dyn FnMut(String), stop: &AtomicB
                     say(format!("Hub: {said}"));
                 }
                 hub_said = said;
+            }
+        }
+        for code in session.take_reserved() {
+            if let Some((hub, game_id)) = &reserve_on {
+                reserve(hub, &identity, game_id, code);
             }
         }
         if let Some(passes) = passes.as_mut() {

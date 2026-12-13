@@ -120,6 +120,8 @@ pub struct JoinData {
 pub(crate) struct Teleports {
     pub(crate) identity: GameIdentity,
     pub(crate) queued: Vec<Teleport>,
+    /// Codes from `ReserveServer`, for the host to reserve on the Hub.
+    pub(crate) reserved: Vec<String>,
     pub(crate) joins: HashMap<i64, JoinData>,
     /// On a player's computer: what they arrived with.
     pub(crate) local: JoinData,

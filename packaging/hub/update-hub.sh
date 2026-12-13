@@ -140,12 +140,6 @@ if [ "$UPDATE_FROM" = source ]; then
         && PATH=\"\$HOME/.cargo/bin:\$PATH\" cargo build --release --locked -p playlibre-hub --bin playlibre-hub"
     cp "$dir/target/release/playlibre-hub" "$dir/packaging/hub/setup-hub.sh" "$dir/packaging/hub/update-hub.sh" "$work/"
     if [ "$GAME_SERVERS" = yes ]; then
-        # The game server is the whole app, which needs a few libraries to build.
-        if ! dpkg -s libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config >/dev/null 2>&1; then
-            log "installing what the game server needs to build"
-            apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-                pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
-        fi
         # Building it takes a few GB of memory: add swap on a small server that has none.
         memory_kb="$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
         if [ "$memory_kb" -lt 6000000 ] && [ -z "$(swapon --noheadings)" ] && [ ! -f /swapfile ]; then
@@ -155,7 +149,7 @@ if [ "$UPDATE_FROM" = source ]; then
         fi
         jobs=$(( memory_kb / 2000000 )); [ "$jobs" -ge 1 ] || jobs=1
         log "building the game server (the first time takes a while)"
-        if as_user "cd '$dir' && PATH=\"\$HOME/.cargo/bin:\$PATH\" nice cargo build --release --locked -j $jobs -p playlibre --bin playlibre"; then
+        if as_user "cd '$dir' && PATH=\"\$HOME/.cargo/bin:\$PATH\" nice cargo build --release --locked -j $jobs -p playlibre --no-default-features --bin playlibre"; then
             cp "$dir/target/release/playlibre" "$work/"
         else
             log "the game server didn't build; keeping the one there is (if any)"
@@ -197,9 +191,18 @@ for name in playlibre-hub-linux-x86_64 setup-hub.sh update-hub.sh SHA256SUMS.txt
 done
 (cd "$work" && grep -E ' (playlibre-hub-linux-x86_64|setup-hub.sh|update-hub.sh)$' SHA256SUMS.txt | sha256sum --check --strict --quiet) \
     || { log "checksums don't match; not installing $tag"; exit 1; }
-# The app, from the release's Debian package.
+# The game server: the app without graphics, or else the whole app from the release's Debian package.
+server="$(asset_url playlibre-server-linux-x86_64)"
 app="$(jq -r '.assets[] | select(.name | test("^playlibre-.*linux-x86_64\\.deb$")) | .name' <<<"$release" | head -n 1)"
-if [ -n "$app" ]; then
+if [ -n "$server" ]; then
+    api application/octet-stream "$server" -o "$work/playlibre"
+    if (cd "$work" && sed -n 's/ playlibre-server-linux-x86_64$/ playlibre/p' SHA256SUMS.txt | sha256sum --check --strict --quiet); then
+        chmod 755 "$work/playlibre"
+    else
+        log "the game server's checksum doesn't match; leaving game servers as they are"
+        rm -f "$work/playlibre"
+    fi
+elif [ -n "$app" ]; then
     api application/octet-stream "$(asset_url "$app")" -o "$work/$app"
     if (cd "$work" && grep -F " $app" SHA256SUMS.txt | sha256sum --check --strict --quiet); then
         dpkg-deb -x "$work/$app" "$work/app"

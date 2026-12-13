@@ -44,6 +44,15 @@ impl Teleporter {
             self.going = None;
             return None;
         };
+        let reserved = session.take_reserved();
+        if !session.is_joined()
+            && let Some(game_id) = game_id
+            && let Ok(me) = crate::identity()
+        {
+            for code in reserved {
+                crate::server::reserve(hub, &me, game_id, code);
+            }
+        }
         let mut others = Vec::new();
         let mut failed = None;
         for ask in session.take_host_asks() {
