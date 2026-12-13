@@ -236,6 +236,8 @@ pub(crate) struct Avatar {
     pub(crate) travel: Option<crate::net::Allowance>,
     /// How many more moves its own scripts may make that skip those checks.
     pub(crate) warps: Option<crate::net::Allowance>,
+    pub(crate) air: Option<(web_time::Instant, f32, bool)>,
+    pub(crate) ground: Option<playlibre_instance::Vec3>,
     pub(crate) held_prompts: Vec<InstanceId>,
 }
 
@@ -269,6 +271,8 @@ impl Avatar {
             appearance_wait: None,
             travel: None,
             warps: None,
+            air: None,
+            ground: None,
             held_prompts: Vec::new(),
         }
     }

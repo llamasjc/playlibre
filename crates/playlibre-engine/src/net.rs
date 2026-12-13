@@ -33,8 +33,8 @@ use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
-    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, Property, PropertyValue, StreamOutBehavior,
-    Vec3, place,
+    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, Property, PropertyValue, Rotation,
+    StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
@@ -106,6 +106,8 @@ pub(crate) const MAX_PLAYERS: usize = 100;
 const WARPS_PER_SECOND: f32 = 1.0;
 const WARP_BURST: f32 = 4.0;
 const MAX_COORD: f32 = 1_000_000.0;
+const AIR_GRACE: f32 = 1.0;
+const AIR_SLACK: f32 = 10.0;
 const VOICE_PER_SECOND: f32 = 30.0;
 const VOICE_BURST: f32 = 60.0;
 const MAX_ASKS: usize = 32;
@@ -3141,6 +3143,51 @@ impl MoveLimits {
     }
 }
 
+pub(crate) fn held_up(tree: &InstanceTree, model: InstanceId, pos: Vec3) -> bool {
+    let lo = pos - Vec3::new(2.5, 6.0, 2.5);
+    let hi = pos + Vec3::new(2.5, 2.0, 2.5);
+    let region = Region::Box { center: (lo + hi) * 0.5, rot: Rotation::IDENTITY, half: (hi - lo) * 0.5 };
+    let parts = tree.parts_near_box(lo, hi).into_iter().any(|part| {
+        tree.get_bool(part, Property::CanCollide) != Some(false)
+            && !tree.is_descendant_of(part, model).unwrap_or(false)
+            && Region::of_part(tree, part).is_some_and(|r| r.overlaps(region))
+    });
+    parts
+        || tree.terrain().and_then(|t| tree.voxels(t).ok()).is_some_and(|v| {
+            let (a, b) = (cell_at(lo), cell_at(hi));
+            (a.0..=b.0).any(|x| (a.1..=b.1).any(|y| (a.2..=b.2).any(|z| v.get(x, y, z).is_some())))
+        })
+}
+
+fn pushed(tree: &InstanceTree, model: InstanceId, root: InstanceId) -> bool {
+    tree.get_bool(root, Property::Anchored) == Some(true)
+        || tree.descendants(model).unwrap_or_default().iter().any(|d| {
+            tree.class(*d).is_ok_and(|c| {
+                matches!(
+                    c,
+                    ClassKind::BodyVelocity
+                        | ClassKind::BodyForce
+                        | ClassKind::BodyPosition
+                        | ClassKind::LinearVelocity
+                        | ClassKind::VectorForce
+                        | ClassKind::AlignPosition
+                        | ClassKind::RopeConstraint
+                        | ClassKind::SpringConstraint
+                        | ClassKind::RodConstraint
+                )
+            })
+        })
+}
+
+pub(crate) fn highest_in_air(climb: f32, gravity: f32, rose_from: f32, seconds: f32) -> f32 {
+    if gravity <= 0.0 {
+        return f32::INFINITY;
+    }
+    let peak = climb / gravity;
+    let t = seconds.min((seconds - AIR_GRACE).max(peak));
+    rose_from + AIR_SLACK + climb * t - 0.5 * gravity * t * t
+}
+
 fn vec3_from(json: Option<&Json>) -> Option<Vec3> {
     let items = json?.as_array().filter(|a| a.len() == 3)?;
     let f = |i: usize| items[i].as_f64().map(|v| v as f32).filter(|v| v.is_finite());
@@ -4886,12 +4933,44 @@ impl PlaySession {
         let travel = avatar.travel.get_or_insert_with(|| limits.allowance(now));
         travel.per_second = limits.speed;
         travel.most = limits.burst;
-        if (!warp && !travel.spend(limits.distance(from, pos), now)) || through_wall {
+        let mut back = from;
+        let mut refused = (!warp && !travel.spend(limits.distance(from, pos), now)) || through_wall;
+        if !refused {
+            let t = tree.borrow();
+            let gravity =
+                t.get_number(t.workspace(), Property::Gravity).map_or(crate::physics::GRAVITY, |g| g as f32);
+            if held_up(&t, c.model, pos) || pushed(&t, c.model, c.root) {
+                avatar.air = None;
+                avatar.ground = Some(pos);
+            } else if warp {
+                avatar.air = match avatar.air {
+                    None => Some((now, pos.y, false)),
+                    Some((_, _, false)) => Some((now, pos.y, true)),
+                    Some((since, _, true)) => {
+                        let seconds = now.saturating_duration_since(since).as_secs_f32();
+                        let drop = highest_in_air(limits.speed, gravity, 0.0, seconds) - AIR_SLACK;
+                        Some((since, pos.y - drop.min(0.0), true))
+                    }
+                };
+            } else {
+                let (since, rose_from, _) = *avatar.air.get_or_insert((now, from.y, false));
+                let seconds = now.saturating_duration_since(since).as_secs_f32();
+                if pos.y > highest_in_air(limits.speed, gravity, rose_from, seconds) {
+                    refused = true;
+                    back = avatar.ground.unwrap_or(from);
+                    avatar.air = None;
+                }
+            }
+        }
+        if refused {
             avatar.teleports += 1;
-            avatar.moved_to = Some(from);
+            avatar.moved_to = Some(back);
             let facing = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
+            if back != from {
+                let _ = tree.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(back));
+            }
             self.physics.set_velocity(c.root, Vec3::ZERO);
-            return Some((avatar.player, avatar.teleports, from, facing));
+            return Some((avatar.player, avatar.teleports, back, facing));
         }
         {
             let mut t = tree.borrow_mut();
@@ -4914,6 +4993,8 @@ impl PlaySession {
         for avatar in &mut self.avatars {
             if !avatar.moves_itself(&t) {
                 avatar.moved_to = None;
+                avatar.air = None;
+                avatar.ground = None;
                 continue;
             }
             let Some(c) = avatar.character else { continue };
@@ -4922,11 +5003,16 @@ impl PlaySession {
                 Some(at) if (at - pos).length() > 0.05 => {
                     avatar.teleports += 1;
                     avatar.moved_to = Some(pos);
+                    avatar.air = None;
+                    avatar.ground = Some(pos);
                     let yaw = t.get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
                     found.push((avatar.player, avatar.teleports, pos, yaw));
                 }
                 Some(_) => {}
-                None => avatar.moved_to = Some(pos),
+                None => {
+                    avatar.moved_to = Some(pos);
+                    avatar.ground = Some(pos);
+                }
             }
         }
         found
@@ -5852,6 +5938,21 @@ mod tests {
         assert!(refused);
         // Numbers that aren't numbers never pass.
         assert!(!limits.allowance(start).spend(limits.distance(at, Vec3::new(f32::NAN, 0.0, 0.0)), start));
+    }
+
+    #[test]
+    fn jumps_and_falls_stay_under_the_air_limit_but_hovering_does_not() {
+        let limits = MoveLimits::for_character(16.0, 50.0);
+        let g = crate::physics::GRAVITY;
+        for frame in 0..600 {
+            let t = frame as f32 / 60.0;
+            let jump = 50.0 * t - 0.5 * g * t * t;
+            assert!(jump < highest_in_air(limits.speed, g, 0.0, t), "frame {frame}");
+            let launched = limits.speed * t - 0.5 * g * t * t;
+            assert!(launched < highest_in_air(limits.speed, g, 0.0, t + 0.5), "frame {frame}");
+        }
+        assert!(highest_in_air(limits.speed, g, 0.0, 4.0) < 0.0);
+        assert!(highest_in_air(limits.speed, 0.0, 0.0, 100.0).is_infinite());
     }
 
     #[test]

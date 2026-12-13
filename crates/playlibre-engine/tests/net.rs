@@ -693,6 +693,59 @@ fn a_joined_computer_cannot_teleport_its_character_across_the_map() {
 }
 
 #[test]
+fn a_joined_computer_cannot_fly() {
+    let tree = Rc::new(RefCell::new(game()));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |h, g| {
+        g.character().is_some() && host_sees(h).is_some()
+    });
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+    }
+    let mine = host.character().unwrap().root;
+    host.runtime()
+        .tree()
+        .borrow_mut()
+        .set(mine, Property::Position, PropertyValue::Vec3(Vec3::new(60.0, 3.0, 0.0)))
+        .unwrap();
+    for _ in 0..30 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+    }
+    let start = host_sees(&host).unwrap();
+
+    let root = guest.character().unwrap().root;
+    let began = std::time::Instant::now();
+    let mut highest = 0.0f32;
+    let mut put_down = false;
+    while began.elapsed().as_secs_f32() < 6.0 {
+        let rise = (began.elapsed().as_secs_f32() * 20.0).min(40.0);
+        let up = Vec3::new(start.x, start.y + rise, start.z);
+        guest.runtime().tree().borrow_mut().set(root, Property::Position, PropertyValue::Vec3(up)).unwrap();
+        guest.physics_mut().set_velocity(root, Vec3::ZERO);
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let y = host_sees(&host).unwrap().y;
+        highest = highest.max(y);
+        if began.elapsed().as_secs_f32() > 3.0 && highest > start.y + 30.0 && y < start.y + 8.0 {
+            put_down = true;
+            break;
+        }
+    }
+    assert!(highest > start.y + 30.0, "rising a little at first is let through: {highest}");
+    assert!(put_down, "the host put them back on the ground");
+
+    let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..CharacterInput::default() };
+    until(&mut host, &mut guest, walk, |h, _| host_sees(h).is_some_and(|p| p.x > start.x + 5.0));
+}
+
+#[test]
 fn a_local_script_can_move_its_own_character_anywhere() {
     let mut tree = game();
     block(&mut tree, "Far", Vec3::new(3000.0, 49.5, 0.0), Vec3::new(40.0, 1.0, 40.0));
