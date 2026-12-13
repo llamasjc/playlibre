@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
@@ -14,10 +15,15 @@ use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, Property
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
+    app.init_resource::<ExposureFollows>();
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(bevy::post_process::auto_exposure::AutoExposurePlugin);
     app.add_systems(
         Update,
         (
             sync_screen_effects,
+            #[cfg(not(target_arch = "wasm32"))]
+            auto_exposure::sync,
             draw_selection_boxes,
             draw_handle_adornments,
             sync_beams,
@@ -74,6 +80,41 @@ pub fn base_grading() -> ColorGrading {
         section.contrast = 1.1;
     }
     out
+}
+
+/// The first enabled ColorGradingEffect inside Lighting or the workspace's camera.
+fn grading_effect(tree: &InstanceTree) -> Option<InstanceId> {
+    let ws = tree.workspace();
+    let camera = tree.find_first_child_of_class(ws, ClassKind::Camera).ok().flatten();
+    [tree.service(ClassKind::Lighting), camera]
+        .into_iter()
+        .flatten()
+        .flat_map(|holder| tree.children(holder).map(|c| c.to_vec()).unwrap_or_default())
+        .find(|c| {
+            matches!(tree.get(*c, Property::OtherClass), Ok(PropertyValue::String(n)) if n == "ColorGradingEffect")
+                && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
+        })
+}
+
+/// The tone mapping the tree asks for: Retro on a ColorGradingEffect is
+/// the older, harsher look.
+pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
+    let retro = grading_effect(tree).is_some_and(
+        |id| matches!(tree.get_extra(id, "TonemapperPreset"), Ok(Some(PropertyValue::Number(n))) if n == 1.0),
+    );
+    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::TonyMcMapface }
+}
+
+/// Whether the camera's exposure follows how bright the view is.
+#[derive(Resource, Default)]
+pub struct ExposureFollows(pub bool);
+
+/// Lighting's ExposureCompensation, in stops.
+pub fn exposure_compensation(tree: &InstanceTree) -> f32 {
+    match tree.service(ClassKind::Lighting).map(|l| tree.get_extra(l, "ExposureCompensation")) {
+        Some(Ok(Some(PropertyValue::Number(e)))) => e.clamp(-3.0, 3.0) as f32,
+        _ => 0.0,
+    }
 }
 
 fn effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
@@ -135,7 +176,7 @@ pub fn grading(tree: &InstanceTree) -> ColorGrading {
 fn sync_screen_effects(
     engine: NonSend<EngineState>,
     mut commands: Commands,
-    cameras: Query<(Entity, Option<&Bloom>, Option<&ColorGrading>), With<CameraRig>>,
+    cameras: Query<(Entity, Option<&Bloom>, Option<&ColorGrading>, Option<&Tonemapping>), With<CameraRig>>,
     mut shown: Local<Option<BloomLook>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
@@ -145,7 +186,11 @@ fn sync_screen_effects(
         _ => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
     };
     let grade = grading(&tree);
-    for (entity, bloom, current) in &cameras {
+    let tone = tonemapping(&tree);
+    for (entity, bloom, current, current_tone) in &cameras {
+        if current_tone != Some(&tone) {
+            commands.entity(entity).insert(tone);
+        }
         if wanted != *shown || (wanted.is_some() != bloom.is_some()) {
             match wanted {
                 Some(look) => {
@@ -171,6 +216,79 @@ fn sync_screen_effects(
         }
     }
     *shown = wanted;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod auto_exposure {
+    use bevy::curve::cubic_splines::LinearSpline;
+    use bevy::post_process::auto_exposure::{AutoExposure, AutoExposureCompensationCurve};
+    use bevy::prelude::*;
+    use bevy::render::render_resource::DownlevelFlags;
+    use bevy::render::renderer::RenderAdapter;
+
+    use crate::view::{CameraRig, EngineState, GraphicsQuality};
+
+    /// How bright a scene in daylight meters, in stops: the exposure is
+    /// left as it is there.
+    pub const MIDDLE: f32 = -0.5;
+    /// How far the exposure moves for a dark scene and for a bright one.
+    pub const BRIGHTEN: f32 = 2.0;
+    pub const DARKEN: f32 = 1.5;
+
+    pub fn curve(compensation: f32) -> AutoExposureCompensationCurve {
+        let low = MIDDLE - BRIGHTEN;
+        let high = MIDDLE + DARKEN;
+        AutoExposureCompensationCurve::from_curve(LinearSpline::new([
+            vec2(low, MIDDLE + compensation),
+            vec2(high, MIDDLE + compensation),
+        ]))
+        .unwrap_or_default()
+    }
+
+    pub fn settings(curve: Handle<AutoExposureCompensationCurve>) -> AutoExposure {
+        AutoExposure {
+            range: MIDDLE - BRIGHTEN..=MIDDLE + DARKEN,
+            speed_brighten: 1.0,
+            speed_darken: 2.0,
+            compensation_curve: curve,
+            ..default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync(
+        engine: NonSend<EngineState>,
+        mut commands: Commands,
+        cameras: Query<(Entity, Has<AutoExposure>), With<CameraRig>>,
+        mut curves: ResMut<Assets<AutoExposureCompensationCurve>>,
+        mut shown: Local<Option<(f32, Handle<AutoExposureCompensationCurve>)>>,
+        quality: Option<Res<GraphicsQuality>>,
+        adapter: Option<Res<RenderAdapter>>,
+        mut follows: ResMut<super::ExposureFollows>,
+    ) {
+        let compute = adapter
+            .is_some_and(|a| a.get_downlevel_capabilities().flags.contains(DownlevelFlags::COMPUTE_SHADERS));
+        let on = compute && quality.as_ref().is_some_and(|q| q.auto_exposure());
+        if follows.0 != on {
+            follows.0 = on;
+        }
+        let compensation = super::exposure_compensation(&engine.tree.borrow());
+        let changed = shown.as_ref().is_none_or(|(c, _)| *c != compensation);
+        if on && changed {
+            *shown = Some((compensation, curves.add(curve(compensation))));
+        }
+        for (entity, has) in &cameras {
+            match (&*shown, on) {
+                (Some((_, handle)), true) if changed || !has => {
+                    commands.entity(entity).insert(settings(handle.clone()));
+                }
+                (_, false) if has => {
+                    commands.entity(entity).remove::<AutoExposure>();
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The smallest upright box round `id`: a part's box, or everything in a model.
