@@ -6,6 +6,7 @@
 //! `PF_SECONDS`, `PF_LEVEL`, `PF_SIZE=480x270`, `PF_SPEED` (studs a second),
 //! `PF_SHOTS=<folder>` saves blinking frames, `PF_NO_OCCLUSION=1` draws without occlusion culling,
 //! `PF_NO_SHADOWS=1`, `PF_NO_MSAA=1` and `PF_NO_BLOOM=1` turn those off.
+//! `PF_UPSCALED=1` draws as when the view is upscaled.
 
 use std::time::{Duration, Instant};
 
@@ -197,7 +198,11 @@ fn playing_a_place_stays_smooth() {
     )
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
     .insert_non_send(engine)
-    .insert_resource(GraphicsQuality::new(false, env("PF_LEVEL", 10)))
+    .insert_resource({
+        let mut quality = GraphicsQuality::new(false, env("PF_LEVEL", 10));
+        quality.set_upscaled(std::env::var_os("PF_UPSCALED").is_some());
+        quality
+    })
     .insert_resource(Size(size))
     .init_resource::<Shots>()
     .init_resource::<Frame>()

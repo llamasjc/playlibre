@@ -14,6 +14,9 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   and Play picks the closest one by ping.
 - **Texture streaming:** pictures on parts load small first, sharpen as
   you get closer and shrink again far away, within a memory budget.
+- **Upscaling:** when the 3D view draws fewer pixels than the screen, on
+  phones, the web and the lowest levels, it is smoothed over frames (TAA)
+  and sharpened before it is stretched to fit.
 
 ## 0.1.39 (2026-12-06)
 

@@ -1536,7 +1536,8 @@ pub struct GraphicsQuality {
     /// Automatic turned edge smoothing off; it stays off until a manual pick.
     smoothing_dropped: bool,
     look: Option<u8>,
-    applied: Option<(u8, u8)>,
+    applied: Option<(u8, u8, bool)>,
+    upscaled: bool,
     /// A phone or tablet: see [`GraphicsQuality::phone`].
     phone: bool,
     /// Drawing on the processor, without a graphics driver.
@@ -1577,6 +1578,7 @@ impl GraphicsQuality {
             smoothing_dropped: false,
             look: None,
             applied: None,
+            upscaled: false,
             phone: false,
             software: false,
             squeeze: 1.0,
@@ -1806,7 +1808,23 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; below level 8 they are smoothed after drawing (FXAA) instead.
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion()
+        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion() && !self.temporal()
+    }
+
+    pub fn upscaled(&self) -> bool {
+        self.upscaled
+    }
+
+    pub fn set_upscaled(&mut self, upscaled: bool) {
+        self.upscaled = upscaled;
+    }
+
+    pub fn temporal(&self) -> bool {
+        self.upscaled && !self.software && self.look() >= 3
+    }
+
+    pub fn sharpen(&self) -> bool {
+        self.upscaled
     }
 
     /// Whether creases and corners are shaded (SSAO), which needs MSAA off.
@@ -1937,34 +1955,53 @@ fn auto_quality(
         quality.look = Some(quality.level);
     }
     let look = quality.look();
-    if quality.applied == Some((quality.level, look)) {
+    let upscaled = quality.upscaled;
+    if quality.applied == Some((quality.level, look, upscaled)) {
         return;
     }
     if quality.auto && look < 4 {
         quality.smoothing_dropped = true;
     }
-    quality.applied = Some((quality.level, look));
+    quality.applied = Some((quality.level, look, upscaled));
     LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let oit = quality.sorted_glass()
         && gpu.is_some_and(|(adapter, device)| {
             bevy::core_pipeline::oit::resolve::is_oit_supported(&adapter, &device, false)
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
-    let fxaa = bevy::anti_alias::fxaa::Fxaa { enabled: quality.smoothing() && !quality.msaa(), ..default() };
+    let temporal = quality.temporal();
+    let fxaa = bevy::anti_alias::fxaa::Fxaa {
+        enabled: quality.smoothing() && !quality.msaa() && !temporal,
+        ..default()
+    };
+    let cas = bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening {
+        enabled: quality.sharpen(),
+        sharpening_strength: if temporal { 0.6 } else { 0.4 },
+        denoise: !temporal,
+    };
     for (entity, mut projection, mut samples, mut camera) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
             p.far = lens_reach(quality.view_distance(), p.fov);
         }
         let mut entity = commands.entity(entity);
-        entity.insert((quality.shadow_filter(), fxaa.clone()));
+        entity.insert((quality.shadow_filter(), fxaa.clone(), cas.clone()));
         if quality.ambient_occlusion() {
             entity.insert(ambient_occlusion());
         } else {
+            entity.remove::<(bevy::pbr::ScreenSpaceAmbientOcclusion, bevy::core_pipeline::prepass::NormalPrepass)>();
+        }
+        if temporal {
+            entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
+        } else {
             entity.remove::<(
-                bevy::pbr::ScreenSpaceAmbientOcclusion,
-                bevy::core_pipeline::prepass::DepthPrepass,
-                bevy::core_pipeline::prepass::NormalPrepass,
+                bevy::anti_alias::taa::TemporalAntiAliasing,
+                bevy::render::camera::TemporalJitter,
+                bevy::render::camera::MipBias,
+                bevy::core_pipeline::prepass::MotionVectorPrepass,
             )>();
+        }
+        if !temporal && !quality.ambient_occlusion() {
+            entity.remove::<bevy::core_pipeline::prepass::DepthPrepass>();
         }
         if oit {
             camera.depth_texture_usages.0 |=
@@ -4657,6 +4694,17 @@ mod tests {
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
         assert!(!GraphicsQuality::new(false, 3).smoothing());
+    }
+
+    #[test]
+    fn upscaled_views_are_smoothed_over_frames_and_sharpened() {
+        let mut phone = GraphicsQuality::new(false, 8).phone();
+        assert!(!phone.temporal() && !phone.sharpen() && phone.msaa());
+        phone.set_upscaled(true);
+        assert!(phone.temporal() && phone.sharpen() && !phone.msaa());
+        let mut low = GraphicsQuality::new(false, 2);
+        low.set_upscaled(true);
+        assert!(!low.temporal() && low.sharpen());
     }
 
     #[test]

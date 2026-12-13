@@ -42,7 +42,7 @@ pub fn share(density: Option<f32>, scale_factor: f32) -> f32 {
 pub fn apply(
     mut commands: Commands,
     mut scale: ResMut<RenderScale>,
-    quality: Option<Res<GraphicsQuality>>,
+    mut quality: Option<ResMut<GraphicsQuality>>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut images: ResMut<Assets<Image>>,
     mut world_cameras: Query<(Entity, &mut Camera), (With<CameraRig>, Without<PrimaryEguiContext>)>,
@@ -85,6 +85,12 @@ pub fn apply(
         scale.image = Some(picture);
     } else {
         scale.image = None;
+    }
+    if let Some(q) = quality.as_mut() {
+        let upscaled = scaled && share < 0.99;
+        if q.upscaled() != upscaled {
+            q.set_upscaled(upscaled);
+        }
     }
     let changed = was != scaled || (scaled && scale.last_share != ppp * share);
     scale.last_share = ppp * share;
