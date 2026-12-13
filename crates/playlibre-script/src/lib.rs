@@ -31,6 +31,8 @@ mod encoding;
 mod fast;
 pub mod filter;
 mod items;
+#[cfg(not(target_arch = "wasm32"))]
+mod kept;
 mod keyframes;
 mod lanes;
 mod lenient;
@@ -54,6 +56,8 @@ use std::rc::Rc;
 use mlua::Lua;
 use playlibre_instance::{InstanceId, InstanceTree, KeyCode, Vec3};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use kept::set_script_cache;
 pub use mlua;
 #[cfg(target_os = "android")]
 pub use parallel::worker_tids;

@@ -3235,7 +3235,19 @@ fn load_script(lua: &Lua, name: &str, source: &str, env: Table, module: bool) ->
     if later {
         lua.enable_jit(false);
     }
-    let func = lua.load(source).set_name(format!("={name}")).set_environment(env).into_function();
+    #[cfg(not(target_arch = "wasm32"))]
+    let code = crate::kept::bytecode(source);
+    #[cfg(target_arch = "wasm32")]
+    let code: Option<Vec<u8>> = None;
+    let func = match code {
+        Some(code) => lua
+            .load(code)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(format!("={name}"))
+            .set_environment(env)
+            .into_function(),
+        None => lua.load(source).set_name(format!("={name}")).set_environment(env).into_function(),
+    };
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     if later {
         lua.enable_jit(true);
