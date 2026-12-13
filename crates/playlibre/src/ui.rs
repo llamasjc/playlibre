@@ -3370,6 +3370,7 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
         return;
     };
     let name = tree.name(id).unwrap_or("Script").to_owned();
+    editor.script_check.update(tree, id, &source, now);
     let mut open = true;
     let mut changed = false;
     let here = editor.pause.as_ref().filter(|p| p.script == id).map(|p| p.line);
@@ -3387,6 +3388,25 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
                     RichText::new(t("Changes made while playing apply next time you press Play.")).italics(),
                 );
             }
+            let check = &mut editor.script_check;
+            if !check.problems().is_empty() {
+                let mut go = None;
+                egui::Panel::bottom("script-problems").resizable(true).default_size(80.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for d in check.problems() {
+                            let text =
+                                RichText::new(format!("{}:{}  {}", d.start.0 + 1, d.start.1 + 1, d.message))
+                                    .color(crate::script_check::row_color(d));
+                            if ui.add(egui::Label::new(text).sense(egui::Sense::click())).clicked() {
+                                go = Some(d.start);
+                            }
+                        }
+                    });
+                });
+                if let Some((line, column)) = go {
+                    check.go_to(&source, line, column);
+                }
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     let lines = source.lines().count().max(1);
@@ -3397,13 +3417,8 @@ fn script_editor(ctx: &egui::Context, editor: &mut Editor, tree: &mut InstanceTr
                         egui::vec2(char_width * digits + 22.0, 0.0),
                         egui::Sense::hover(),
                     );
-                    let output = egui::TextEdit::multiline(&mut source)
-                        .code_editor()
-                        .lock_focus(true)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(24)
-                        .show(ui);
-                    changed = output.response.changed();
+                    let (edited, output) = check.code(ui, &mut source, now);
+                    changed = edited;
                     let mut tops = Vec::with_capacity(lines);
                     let mut fresh = true;
                     for row in &output.galley.rows {

@@ -7141,6 +7141,7 @@ dependencies = [
  "jni 0.21.1",
  "libc",
  "mimalloc",
+ "playlibre-analyze",
  "playlibre-avatar",
  "playlibre-engine",
  "playlibre-hub",
@@ -7156,6 +7157,15 @@ dependencies = [
  "ureq",
  "wgpu",
  "winresource",
+]
+
+[[package]]
+name = "playlibre-analyze"
+version = "0.1.39"
+dependencies = [
+ "cc",
+ "mlua",
+ "serde_json",
 ]
 
 [[package]]

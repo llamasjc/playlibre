@@ -103,6 +103,8 @@ mod rich_text;
 #[cfg(feature = "app")]
 mod safe_area;
 mod saved_data;
+#[cfg(feature = "app")]
+mod script_check;
 mod server;
 #[cfg(all(feature = "app", not(any(target_os = "android", target_os = "ios"))))]
 mod shader_cache;
@@ -250,6 +252,7 @@ pub struct Editor {
     pub watch_draft: String,
     pub watch_values: Vec<String>,
     pub watched: Option<playlibre_script::Pause>,
+    pub script_check: script_check::ScriptCheck,
     pub renaming: Option<(InstanceId, String)>,
     pub dialog: Option<Dialog>,
     /// The computer's "open a file" window, when it's showing.
@@ -422,6 +425,7 @@ impl Default for Editor {
             watch_draft: String::new(),
             watch_values: Vec::new(),
             watched: None,
+            script_check: Default::default(),
             renaming: None,
             dialog: None,
             picker: file_picker::Picker::default(),
