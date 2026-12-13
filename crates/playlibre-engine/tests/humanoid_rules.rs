@@ -1,7 +1,8 @@
 //! Humanoid rules scripts count on: a broken neck kills (unless
 //! RequiresNeck is off), a body stays whole on death with
-//! BreakJointsOnDeath off, the camera's focus moves by CameraOffset, and
-//! `MoveTo(point, part)` follows the part as it moves.
+//! BreakJointsOnDeath off and slumps as a ragdoll otherwise, the camera's
+//! focus moves by CameraOffset, and `MoveTo(point, part)` follows the part
+//! as it moves.
 
 use playlibre_engine::CharacterInput;
 use playlibre_engine::session::{PlaySession, start_on};
@@ -113,6 +114,30 @@ fn a_whole_dead_body_falls_together() {
     let at = |id| tree.get_vec3(id, Property::Position).unwrap();
     let apart = (at(c.head) - at(c.limbs.torso)).length();
     assert!(apart < 2.5, "the head stays on the body: {apart}");
+}
+
+#[test]
+fn a_dead_body_slumps_as_a_ragdoll() {
+    let mut session = session();
+    let c = session.character().unwrap();
+    script(&session, "h.Health = 0");
+    steps(&mut session, 120);
+    let tree = session.runtime().tree().borrow();
+    let sockets = tree.descendants_of_class(c.model, ClassKind::BallSocketConstraint);
+    assert_eq!(sockets.len(), 5);
+    let at = |id| tree.get_vec3(id, Property::Position).unwrap();
+    let torso = at(c.limbs.torso);
+    for (part, most) in [
+        (c.head, 2.5),
+        (c.limbs.left_arm, 3.0),
+        (c.limbs.right_arm, 3.0),
+        (c.limbs.left_leg, 3.0),
+        (c.limbs.right_leg, 3.0),
+    ] {
+        let apart = (at(part) - torso).length();
+        assert!(apart < most, "held on: {apart}");
+    }
+    assert!(torso.y < 1.5, "lying down: {torso:?}");
 }
 
 #[test]

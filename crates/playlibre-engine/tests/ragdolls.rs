@@ -31,17 +31,16 @@ fn named(session: &PlaySession, name: &str) -> Option<InstanceId> {
     t.find_first_child(t.workspace(), name).ok().flatten()
 }
 
-fn assert_apart(who: &str, before: &[Vec3], after: &[Vec3]) {
+fn assert_slumped(who: &str, before: &[Vec3], after: &[Vec3]) {
     let head_y = after[0].y;
     assert!(head_y < 2.5, "{who}: the head is still up at {head_y} ({after:?})");
     let torso_head = (after[0] - after[1]).length();
     let rest = (before[0] - before[1]).length();
-    let legs = (after[4] - after[5]).length();
-    let rest_legs = (before[4] - before[5]).length();
-    assert!(
-        (torso_head - rest).abs() > 0.3 || (legs - rest_legs).abs() > 0.3,
-        "{who}: still in one piece ({before:?} -> {after:?})"
-    );
+    assert!((torso_head - rest).abs() < 0.5, "{who}: the head came off ({before:?} -> {after:?})");
+    for limb in &after[2..] {
+        let from_torso = (*limb - after[1]).length();
+        assert!(from_torso < 3.0, "{who}: a limb came off ({before:?} -> {after:?})");
+    }
 }
 
 fn walking(x: f32, z: f32) -> CharacterInput {
@@ -49,7 +48,7 @@ fn walking(x: f32, z: f32) -> CharacterInput {
 }
 
 #[test]
-fn reset_while_walking_breaks_the_body_apart_whichever_way() {
+fn reset_while_walking_ragdolls_whichever_way() {
     for (x, z) in [(0.0, -1.0), (0.0, 1.0), (1.0, 0.0), (-1.0, 0.0), (0.7, 0.7), (-0.7, -0.7)] {
         for keep_walking in [false, true] {
             let mut session = start_on(floored(), true).unwrap();
@@ -63,13 +62,13 @@ fn reset_while_walking_breaks_the_body_apart_whichever_way() {
             for _ in 0..120 {
                 session.step(DT, after);
             }
-            assert_apart(&format!("walking {x},{z}"), &before, &places(&session, c.model).unwrap());
+            assert_slumped(&format!("walking {x},{z}"), &before, &places(&session, c.model).unwrap());
         }
     }
 }
 
 #[test]
-fn reset_breaks_the_body_apart_alone() {
+fn reset_ragdolls_alone() {
     let mut session = start_on(floored(), true).unwrap();
     for _ in 0..30 {
         session.step(DT, CharacterInput::default());
@@ -81,7 +80,7 @@ fn reset_breaks_the_body_apart_alone() {
         session.step(DT, CharacterInput::default());
     }
     let after = places(&session, c.model).unwrap();
-    assert_apart("alone", &before, &after);
+    assert_slumped("alone", &before, &after);
 }
 
 fn joined() -> (PlaySession, PlaySession) {
@@ -124,7 +123,7 @@ fn name_of(session: &PlaySession) -> String {
 }
 
 #[test]
-fn a_joined_player_who_resets_breaks_apart_for_everyone() {
+fn a_joined_player_who_resets_ragdolls_for_everyone() {
     let (mut host, mut guest) = joined();
     for _ in 0..900 {
         both(&mut host, &mut guest, 1);
@@ -144,12 +143,12 @@ fn a_joined_player_who_resets_breaks_apart_for_everyone() {
     let before = places(&guest, on_guest).unwrap();
     guest.reset_character();
     both(&mut host, &mut guest, 150);
-    assert_apart("guest sees", &before, &places(&guest, on_guest).unwrap());
-    assert_apart("host sees", &before, &places(&host, on_host).unwrap());
+    assert_slumped("guest sees", &before, &places(&guest, on_guest).unwrap());
+    assert_slumped("host sees", &before, &places(&host, on_host).unwrap());
 }
 
 #[test]
-fn a_host_who_resets_breaks_apart_for_a_joined_player() {
+fn a_host_who_resets_ragdolls_for_a_joined_player() {
     let (mut host, mut guest) = joined();
     for _ in 0..900 {
         both(&mut host, &mut guest, 1);
@@ -164,12 +163,12 @@ fn a_host_who_resets_breaks_apart_for_a_joined_player() {
     let before = places(&host, on_host).unwrap();
     host.reset_character();
     both(&mut host, &mut guest, 150);
-    assert_apart("host sees", &before, &places(&host, on_host).unwrap());
-    assert_apart("guest sees", &before, &places(&guest, on_guest).unwrap());
+    assert_slumped("host sees", &before, &places(&host, on_host).unwrap());
+    assert_slumped("guest sees", &before, &places(&guest, on_guest).unwrap());
 }
 
 #[test]
-fn a_player_on_a_server_who_resets_breaks_apart() {
+fn a_player_on_a_server_who_resets_ragdolls() {
     let tree = Rc::new(RefCell::new(floored()));
     let mut host = PlaySession::host(tree, 0, None, false).unwrap();
     let port = host.host_address().unwrap().port();
@@ -195,12 +194,12 @@ fn a_player_on_a_server_who_resets_breaks_apart() {
     let before = places(&guest, on_guest).unwrap();
     guest.reset_character();
     both(&mut host, &mut guest, 150);
-    assert_apart("host sees", &before, &places(&host, on_host).unwrap());
-    assert_apart("guest sees", &before, &places(&guest, on_guest).unwrap());
+    assert_slumped("host sees", &before, &places(&host, on_host).unwrap());
+    assert_slumped("guest sees", &before, &places(&guest, on_guest).unwrap());
 }
 
 #[test]
-fn a_player_on_a_streamed_server_who_resets_breaks_apart() {
+fn a_player_on_a_streamed_server_who_resets_ragdolls() {
     let mut t = floored();
     let ws = t.workspace();
     t.set(ws, Property::StreamingEnabled, PropertyValue::Bool(true)).unwrap();
@@ -229,6 +228,6 @@ fn a_player_on_a_streamed_server_who_resets_breaks_apart() {
     let before = places(&guest, on_guest).unwrap();
     guest.reset_character();
     both(&mut host, &mut guest, 150);
-    assert_apart("host sees", &before, &places(&host, on_host).unwrap());
-    assert_apart("guest sees", &before, &places(&guest, on_guest).unwrap());
+    assert_slumped("host sees", &before, &places(&host, on_host).unwrap());
+    assert_slumped("guest sees", &before, &places(&guest, on_guest).unwrap());
 }

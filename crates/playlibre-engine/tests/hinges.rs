@@ -484,6 +484,23 @@ fn a_ball_socket_swings_any_way_and_keeps_its_length() {
     assert!(lowest < 18.0, "{lowest}");
 }
 
+#[test]
+fn a_limited_ball_socket_only_swings_so_far() {
+    let mut tree = world();
+    let hook = part(&mut tree, "Hook", Vec3::new(0.0, 20.0, 0.0), Vec3::ONE, true);
+    let bob = part(&mut tree, "Bob", Vec3::new(3.0, 20.0, 0.0), Vec3::ONE, false);
+    let a0 = attach(&mut tree, hook, Vec3::ZERO);
+    let a1 = attach(&mut tree, bob, Vec3::new(-3.0, 0.0, 0.0));
+    let ball = constraint(&mut tree, ClassKind::BallSocketConstraint, a0, a1, &[]);
+    tree.set_extra(ball, "LimitsEnabled", Some(PropertyValue::Bool(true))).unwrap();
+    tree.set_extra(ball, "UpperAngle", Some(PropertyValue::Number(30.0))).unwrap();
+    let t = run(tree, 1.5);
+    // It would hang straight down; it stops 30 degrees below level.
+    let at = vec(&t, bob, Property::Position);
+    let drop = 3.0 * 30f32.to_radians().sin();
+    assert!((at.y - (20.0 - drop)).abs() < 0.3, "{at:?}");
+}
+
 /// Turns on a hinge's limits, as a script or place sets them.
 fn limit(tree: &mut InstanceTree, hinge: InstanceId, lower: f64, upper: f64) {
     tree.set_extra(hinge, "LimitsEnabled", Some(PropertyValue::Bool(true))).unwrap();

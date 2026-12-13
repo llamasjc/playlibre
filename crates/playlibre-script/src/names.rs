@@ -687,6 +687,9 @@ pub mod constraint {
     pub const LIMITS_ENABLED: &str = "LimitsEnabled";
     pub const LOWER_ANGLE: &str = "LowerAngle";
     pub const UPPER_ANGLE: &str = "UpperAngle";
+    pub const TWIST_LIMITS_ENABLED: &str = "TwistLimitsEnabled";
+    pub const TWIST_LOWER_ANGLE: &str = "TwistLowerAngle";
+    pub const TWIST_UPPER_ANGLE: &str = "TwistUpperAngle";
 }
 
 /// Keyframe sequences: an animation kept as instances, a `Keyframe` for

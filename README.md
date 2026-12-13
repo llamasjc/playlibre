@@ -523,9 +523,9 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   parts rub on what they rest on (plastic slides down steep slopes). A
   model welded together is one solid body, so it falls over as one piece.
   Characters still move the snappy way players expect, and shove the
-  loose parts they walk into. When a character dies it falls apart: its
-  head, body and limbs topple to the ground as loose pieces, hat and eyes
-  still on its head, until it respawns.
+  loose parts they walk into. When a character dies it goes limp: its
+  head and limbs stay on but swing loose, and it slumps to the ground,
+  hat and eyes still on its head, until it respawns.
 - **Same physics at any frame rate:** physics runs 60 times a second
   whatever the screen does, so a game plays the same at 30 frames a
   second as at 144. Frames in between draw moving things part of the way

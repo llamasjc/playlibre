@@ -1208,12 +1208,13 @@ pub fn camera_offset(tree: &InstanceTree, humanoid: InstanceId, root: InstanceId
     }
 }
 
-/// Breaks a dead character (or any rigged model) apart, the classic way:
-/// its head, body and limbs become loose pieces that tumble to the ground,
-/// with a little push outwards from the middle. Eyes and hats stay stuck
-/// to the head. The root part is held still and stops colliding, so the
-/// pieces fall freely. With BreakJointsOnDeath off, the body stays in one
-/// piece and topples over as a whole. Returns the pieces.
+/// Turns a dead character (or any rigged model) into a ragdoll: each joint
+/// of its body becomes a ball socket that only bends so far, and the body
+/// slumps to the ground under its own weight, the way it was going or
+/// backwards. Eyes and hats stay stuck to the head. The root part is held
+/// still and stops colliding, so the body falls freely. With
+/// BreakJointsOnDeath off, the body stays stiff and topples over as a
+/// whole. Returns the pieces.
 pub fn fall_apart(
     tree: &mut InstanceTree,
     physics: &mut crate::physics::Physics,
@@ -1226,7 +1227,6 @@ pub fn fall_apart(
         set(tree, root, Property::Anchored, PropertyValue::Bool(true));
         set(tree, root, Property::CanCollide, PropertyValue::Bool(false));
     }
-    let middle = tree.get_vec3(limbs.torso, Property::Position).unwrap_or_default();
     // What stays on the head: the eyes, and every accessory's parts.
     let mut stuck = vec![limbs.left_eye, limbs.right_eye];
     for child in tree.children(model).map(|c| c.to_vec()).unwrap_or_default() {
@@ -1243,54 +1243,89 @@ pub fn fall_apart(
         }
     }
     let together = keeps_joints(tree, model);
-    // The body comes apart: its joints go, as they do on R6 bodies.
-    let holders = if together { [None, None] } else { [Some(limbs.torso), root] };
-    for holder in holders.into_iter().flatten() {
-        for name in joints::ALL {
-            if let Ok(Some(joint)) = tree.find_first_child(holder, name)
-                && tree.class(joint) == Ok(ClassKind::Motor6D)
-            {
-                let _ = tree.destroy(joint);
-            }
-        }
-    }
     let pieces = [head, limbs.torso, limbs.left_arm, limbs.right_arm, limbs.left_leg, limbs.right_leg];
-    // It topples the way it was going, or backwards: the higher a piece, the harder it goes,
-    // and everything spreads out a little and tumbles.
     let facing = tree.get_vec3(limbs.torso, Property::Orientation).unwrap_or_default();
     let turn = Rotation::from_orientation(facing);
     let moving = Vec3::new(carried.x, 0.0, carried.z);
     let back =
         if moving.length() > 1.0 { moving.normalize_or_zero() } else { turn.apply(Vec3::new(0.0, 0.0, 1.0)) };
     let side = Vec3::new(0.0, 1.0, 0.0).cross(back);
-    let floor = middle.y - 3.0;
+    for &piece in &pieces {
+        set(tree, piece, Property::Anchored, PropertyValue::Bool(false));
+        set(tree, piece, Property::CanCollide, PropertyValue::Bool(true));
+    }
     if together {
-        // Held to the torso, the body falls back as one.
-        for &piece in &pieces[..] {
-            set(tree, piece, Property::Anchored, PropertyValue::Bool(false));
-            set(tree, piece, Property::CanCollide, PropertyValue::Bool(true));
+        for &piece in &pieces {
             if piece != limbs.torso {
                 weld(tree, limbs.torso, piece, "Together");
             }
         }
-        physics.set_velocity(limbs.torso, carried + back * 2.0);
-        physics.set_angular_velocity(limbs.torso, side * 2.5);
-        stick(tree, head, &stuck);
-        return pieces.to_vec();
+    } else {
+        if let Some(root) = root
+            && let Ok(Some(joint)) = tree.find_first_child(root, joints::ROOT)
+            && tree.class(joint) == Ok(ClassKind::Motor6D)
+        {
+            let _ = tree.destroy(joint);
+        }
+        for name in joints::ALL {
+            if let Ok(Some(joint)) = tree.find_first_child(limbs.torso, name)
+                && tree.class(joint) == Ok(ClassKind::Motor6D)
+            {
+                socket(tree, joint, name);
+                let _ = tree.destroy(joint);
+            }
+        }
     }
-    for (i, &piece) in pieces.iter().enumerate() {
-        set(tree, piece, Property::Anchored, PropertyValue::Bool(false));
-        set(tree, piece, Property::CanCollide, PropertyValue::Bool(true));
-        let at = tree.get_vec3(piece, Property::Position).unwrap_or(middle);
-        let out = Vec3::new(at.x - middle.x, 0.0, at.z - middle.z).normalize_or_zero();
-        let height = (at.y - floor).max(0.0);
-        let push = out * 5.0 + back * (2.0 * height) + Vec3::new(0.0, 3.0, 0.0);
-        physics.set_velocity(piece, carried + push);
-        let wobble = if i % 2 == 0 { 1.0 } else { -1.0 };
-        physics.set_angular_velocity(piece, side * 4.0 + back * (2.0 * wobble));
+    for &piece in &pieces {
+        physics.set_velocity(piece, carried);
     }
+    physics.set_velocity(limbs.torso, carried + back * 2.0);
+    physics.set_angular_velocity(limbs.torso, side * 2.5);
     stick(tree, head, &stuck);
     pieces.to_vec()
+}
+
+/// Puts a ball socket where a body joint was, bending as far as that joint
+/// would: (cone, twist) in degrees.
+fn socket(tree: &mut InstanceTree, joint: InstanceId, name: &str) {
+    use playlibre_script::names::constraint as c;
+    let (cone, twist) = match name {
+        joints::NECK => (35.0, 50.0),
+        joints::LEFT_SHOULDER | joints::RIGHT_SHOULDER => (90.0, 40.0),
+        joints::LEFT_HIP | joints::RIGHT_HIP => (60.0, 15.0),
+        _ => return,
+    };
+    let (Some(part0), Some(part1)) =
+        (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
+    else {
+        return;
+    };
+    let at0 = tree.get_vec3(joint, Property::C0Position).unwrap_or_default();
+    let at1 = tree.get_vec3(joint, Property::C1Position).unwrap_or_default();
+    let up = if name == joints::NECK { 1.0 } else { -1.0 };
+    let along =
+        Rotation { x: Vec3::new(0.0, up, 0.0), y: Vec3::new(-up, 0.0, 0.0), z: Vec3::new(0.0, 0.0, 1.0) };
+    let attach = |tree: &mut InstanceTree, part: InstanceId, at: Vec3| {
+        let a = tree.create(ClassKind::Attachment, format!("{name}Attachment")).ok()?;
+        set(tree, a, Property::Position, PropertyValue::Vec3(at));
+        set(tree, a, Property::Orientation, PropertyValue::Vec3(along.to_orientation()));
+        tree.set_parent(a, Some(part)).ok()?;
+        Some(a)
+    };
+    let (Some(a0), Some(a1)) = (attach(tree, part0, at0), attach(tree, part1, at1)) else { return };
+    let Ok(ball) = tree.create(ClassKind::BallSocketConstraint, format!("{name}Socket")) else { return };
+    set(tree, ball, Property::Attachment0, PropertyValue::Ref(Some(a0)));
+    set(tree, ball, Property::Attachment1, PropertyValue::Ref(Some(a1)));
+    for (key, value) in [
+        (c::LIMITS_ENABLED, PropertyValue::Bool(true)),
+        (c::UPPER_ANGLE, PropertyValue::Number(cone)),
+        (c::TWIST_LIMITS_ENABLED, PropertyValue::Bool(true)),
+        (c::TWIST_LOWER_ANGLE, PropertyValue::Number(-twist)),
+        (c::TWIST_UPPER_ANGLE, PropertyValue::Number(twist)),
+    ] {
+        let _ = tree.set_extra(ball, key, Some(value));
+    }
+    let _ = tree.set_parent(ball, Some(part0));
 }
 
 /// Welds `part` to `to` (the weld kept in `to`).

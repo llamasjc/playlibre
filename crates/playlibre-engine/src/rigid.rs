@@ -47,8 +47,10 @@ pub enum JointKind {
     /// Part 1 slides along frame 0's X axis without turning, between the
     /// limits (studs from frame 0) if there are any.
     Slider { limits: Option<(f32, f32)> },
-    /// The two frames' origins held together; part 1 turns any way.
-    Ball,
+    /// The two frames' origins held together; part 1 turns any way, or,
+    /// with limits, at most `cone` radians off frame 0's X axis and twisted
+    /// about it between the `twist` limits.
+    Ball { cone: Option<f32>, twist: Option<(f32, f32)> },
     /// The two frames' origins stay at most `length` apart.
     Rope { length: f32 },
     /// The two frames' origins stay exactly `length` apart.
@@ -824,7 +826,7 @@ impl Rigid {
                 let mut joint = match spec.kind {
                     JointKind::Hinge { .. } => GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES),
                     JointKind::Slider { .. } => GenericJoint::new(JointAxesMask::LOCKED_PRISMATIC_AXES),
-                    JointKind::Ball => GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES),
+                    JointKind::Ball { .. } => GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES),
                     JointKind::Rope { length } | JointKind::Rod { length } => {
                         RopeJoint::new(length.max(0.01)).data
                     }
@@ -879,7 +881,21 @@ impl Rigid {
                     let [lo, hi] = limits.map_or([-1e6, 1e6], |(lo, hi)| [lo, hi]);
                     joint.data.set_limits(JointAxis::LinX, [lo, hi]);
                 }
-                JointKind::Ball => {}
+                JointKind::Ball { cone, twist } => {
+                    match cone {
+                        Some(c) => {
+                            joint.data.set_limits(JointAxis::AngY, [-c, c]);
+                            joint.data.set_limits(JointAxis::AngZ, [-c, c]);
+                        }
+                        None => joint.data.limit_axes.remove(JointAxesMask::ANG_Y | JointAxesMask::ANG_Z),
+                    }
+                    match twist {
+                        Some((lo, hi)) => {
+                            joint.data.set_limits(JointAxis::AngX, [lo, hi]);
+                        }
+                        None => joint.data.limit_axes.remove(JointAxesMask::ANG_X),
+                    }
+                }
                 JointKind::Rope { length } => {
                     joint.data.set_limits(JointAxis::LinX, [0.0, length.max(0.0)]);
                 }

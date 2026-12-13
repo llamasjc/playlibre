@@ -19,7 +19,10 @@
 //! turning (between `LowerLimit` and `UpperLimit` studs when
 //! `LimitsEnabled`), and reports how far along it is as `CurrentPosition`:
 //! with a spring beside it, that is suspension. A `BallSocketConstraint`
-//! holds the two attachments together and lets the part turn any way.
+//! holds the two attachments together and lets the part turn any way:
+//! with `LimitsEnabled`, at most `UpperAngle` degrees off Attachment0's X
+//! axis, and with `TwistLimitsEnabled`, twisted about it only between
+//! `TwistLowerAngle` and `TwistUpperAngle`.
 
 // A fast fixed hash: these maps are read thousands of times a step.
 use bevy::platform::collections::HashMap;
@@ -119,6 +122,24 @@ fn hinge_limits(tree: &InstanceTree, hinge: InstanceId) -> Option<(f32, f32)> {
     let lo = degrees(names::LOWER_ANGLE, -45.0).to_radians();
     let hi = degrees(names::UPPER_ANGLE, 45.0).to_radians();
     Some((lo.min(hi), hi.max(lo)))
+}
+
+/// A ball joint's limits (radians): how far it can swing off its axis, and
+/// how far it can twist about it.
+fn ball_limits(tree: &InstanceTree, ball: InstanceId) -> (Option<f32>, Option<(f32, f32)>) {
+    use names::constraint as names;
+    let on = |key: &str| matches!(tree.get_extra(ball, key), Ok(Some(PropertyValue::Bool(true))));
+    let degrees = |key: &str, default: f32| match tree.get_extra(ball, key) {
+        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(-180.0, 180.0),
+        _ => default,
+    };
+    let cone = on(names::LIMITS_ENABLED).then(|| degrees(names::UPPER_ANGLE, 45.0).abs().to_radians());
+    let twist = on(names::TWIST_LIMITS_ENABLED).then(|| {
+        let lo = degrees(names::TWIST_LOWER_ANGLE, -45.0).to_radians();
+        let hi = degrees(names::TWIST_UPPER_ANGLE, 45.0).to_radians();
+        (lo.min(hi), hi.max(lo))
+    });
+    (cone, twist)
 }
 
 /// The hinge angle now, in radians.
@@ -221,7 +242,8 @@ impl Hinges {
                     });
                     JointKind::Slider { limits }
                 } else {
-                    JointKind::Ball
+                    let (cone, twist) = ball_limits(tree, id);
+                    JointKind::Ball { cone, twist }
                 };
                 joints.push(JointSpec {
                     id,
