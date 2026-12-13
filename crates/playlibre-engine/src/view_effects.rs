@@ -15,15 +15,10 @@ use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, Property
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<ExposureFollows>();
-    #[cfg(not(target_arch = "wasm32"))]
-    app.add_plugins(bevy::post_process::auto_exposure::AutoExposurePlugin);
     app.add_systems(
         Update,
         (
             sync_screen_effects,
-            #[cfg(not(target_arch = "wasm32"))]
-            auto_exposure::sync,
             draw_selection_boxes,
             draw_handle_adornments,
             sync_beams,
@@ -106,10 +101,6 @@ pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
     );
     if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::TonyMcMapface }
 }
-
-/// Whether the camera's exposure follows how bright the view is.
-#[derive(Resource, Default)]
-pub struct ExposureFollows(pub bool);
 
 /// Lighting's ExposureCompensation, in stops.
 pub fn exposure_compensation(tree: &InstanceTree) -> f32 {
@@ -218,79 +209,6 @@ fn sync_screen_effects(
         }
     }
     *shown = wanted;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-mod auto_exposure {
-    use bevy::curve::cubic_splines::LinearSpline;
-    use bevy::post_process::auto_exposure::{AutoExposure, AutoExposureCompensationCurve};
-    use bevy::prelude::*;
-    use bevy::render::render_resource::DownlevelFlags;
-    use bevy::render::renderer::RenderAdapter;
-
-    use crate::view::{CameraRig, EngineState, GraphicsQuality};
-
-    /// How bright a scene in daylight meters, in stops: the exposure is
-    /// left as it is there.
-    pub const MIDDLE: f32 = -0.5;
-    /// How far the exposure moves for a dark scene and for a bright one.
-    pub const BRIGHTEN: f32 = 2.0;
-    pub const DARKEN: f32 = 1.5;
-
-    pub fn curve(compensation: f32) -> AutoExposureCompensationCurve {
-        let low = MIDDLE - BRIGHTEN;
-        let high = MIDDLE + DARKEN;
-        AutoExposureCompensationCurve::from_curve(LinearSpline::new([
-            vec2(low, MIDDLE + compensation),
-            vec2(high, MIDDLE + compensation),
-        ]))
-        .unwrap_or_default()
-    }
-
-    pub fn settings(curve: Handle<AutoExposureCompensationCurve>) -> AutoExposure {
-        AutoExposure {
-            range: MIDDLE - BRIGHTEN..=MIDDLE + DARKEN,
-            speed_brighten: 1.0,
-            speed_darken: 2.0,
-            compensation_curve: curve,
-            ..default()
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sync(
-        engine: NonSend<EngineState>,
-        mut commands: Commands,
-        cameras: Query<(Entity, Has<AutoExposure>), With<CameraRig>>,
-        mut curves: ResMut<Assets<AutoExposureCompensationCurve>>,
-        mut shown: Local<Option<(f32, Handle<AutoExposureCompensationCurve>)>>,
-        quality: Option<Res<GraphicsQuality>>,
-        adapter: Option<Res<RenderAdapter>>,
-        mut follows: ResMut<super::ExposureFollows>,
-    ) {
-        let compute = adapter
-            .is_some_and(|a| a.get_downlevel_capabilities().flags.contains(DownlevelFlags::COMPUTE_SHADERS));
-        let on = compute && quality.as_ref().is_some_and(|q| q.auto_exposure());
-        if follows.0 != on {
-            follows.0 = on;
-        }
-        let compensation = super::exposure_compensation(&engine.tree.borrow());
-        let changed = shown.as_ref().is_none_or(|(c, _)| *c != compensation);
-        if on && changed {
-            *shown = Some((compensation, curves.add(curve(compensation))));
-        }
-        for (entity, has) in &cameras {
-            match (&*shown, on) {
-                (Some((_, handle)), true) if changed || !has => {
-                    commands.entity(entity).insert(settings(handle.clone()));
-                }
-                (_, false) if has => {
-                    commands.entity(entity).remove::<AutoExposure>();
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 /// The smallest upright box round `id`: a part's box, or everything in a model.

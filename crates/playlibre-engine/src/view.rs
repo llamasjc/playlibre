@@ -1848,11 +1848,6 @@ impl GraphicsQuality {
         self.look() >= if self.phone { 8 } else { 6 }
     }
 
-    /// Whether the exposure follows how bright the view is.
-    pub fn auto_exposure(&self) -> bool {
-        !self.phone && !self.software && self.look() >= 7
-    }
-
     pub fn neon_bloom(&self) -> bool {
         self.look() >= if self.phone { 8 } else { 4 }
     }
@@ -1930,7 +1925,7 @@ impl GraphicsQuality {
 fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
     bevy::pbr::ScreenSpaceAmbientOcclusion {
         quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::High,
-        radius: 2.0,
+        radius: 0.5,
         ..default()
     }
 }
@@ -2165,7 +2160,6 @@ fn update_lighting(
     mut commands: Commands,
     mut reflected: Local<Reflection>,
     quality: Option<Res<GraphicsQuality>>,
-    follows: Option<Res<crate::view_effects::ExposureFollows>>,
 ) {
     let (shadows, shift_top, shift_bottom, specular) = {
         let tree = engine.tree.borrow();
@@ -2226,9 +2220,8 @@ fn update_lighting(
         .fold(streaming, f32::min);
     let look = sky_at(clock, brightness);
     let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
-    // Exposure brightens (or darkens) everything, a stop at a time; with
-    // automatic exposure the camera does it instead.
-    let exposure = if follows.is_some_and(|f| f.0) { 1.0 } else { 2f32.powf(exposure) };
+    // Exposure brightens (or darkens) everything, a stop at a time.
+    let exposure = 2f32.powf(exposure);
     let illuminance = look.illuminance * exposure;
     let tint = night_ambient(tint.0, tint.1, look.daylight);
     // The ambient colour lights every face the same, as in the reference
