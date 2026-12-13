@@ -4814,7 +4814,7 @@ function privacy() {
       'The time and IP address of your last 20 sign-ins, which your account page shows you so you can spot sign-ins that were not you.',
       'Games and hats you publish, servers you host (their name, game, join code and player count) and anything you report.',
       'When and how long you play each published game, for 90 days, under a code that can\'t be tied to your account. Its creator sees only totals.'),
-    p('Unless you turn off Share in the app, the app also sends the Hub: how often it is used, under a random code made for this install and not tied to your account, with its version and system, kept for 90 days; and, when it crashes, what went wrong, with emails, passwords, keys and your user folder taken out, kept for 90 days. Only whoever runs the Hub sees these, as totals.'),
+    p('Unless you turn off Share in the app, the app also sends the Hub: how often it is used, under a random code made for this install and not tied to your account, with its version and system, kept for 90 days; and, when it crashes, what went wrong, with emails, passwords, keys and your user folder taken out, kept for 90 days. Only whoever runs the Hub sees these, as totals. The website and browser player send their crashes the same way, unless your browser asks sites not to track you.'),
     p('Your name, number, avatar, about and published games are public: anyone can see them in the app and on this website.'),
     h('What we don\'t do'),
     list(
