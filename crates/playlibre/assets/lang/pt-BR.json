@@ -513,5 +513,12 @@
  "Continue (F5)": "Continuar (F5)",
  "Step Into (F11)": "Entrar (F11)",
  "Step Over (F10)": "Pular (F10)",
- "Step Out (Shift+F11)": "Sair (Shift+F11)"
+ "Step Out (Shift+F11)": "Sair (Shift+F11)",
+ "Accessibility": "Acessibilidade",
+ "Colour filter": "Filtro de cor",
+ "Protanopia": "Protanopia",
+ "Deuteranopia": "Deuteranopia",
+ "Tritanopia": "Tritanopia",
+ "Captions": "Legendas",
+ "UI scale": "Escala da interface"
 }

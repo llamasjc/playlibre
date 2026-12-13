@@ -123,6 +123,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
         .add_systems(Startup, setup_ui_camera)
         .add_systems(EguiPrimaryContextPass, play::play_ui)
+        .add_systems(Update, game_menu::apply_access)
         .add_systems(Last, forward_log)
         .run();
     Ok(())
@@ -147,6 +148,19 @@ fn load_graphics() -> GraphicsQuality {
         None => GraphicsQuality::default(),
     };
     if touch_screen() { quality.phone() } else { quality }
+}
+
+const ACCESS: &str = "playlibre.access";
+
+pub(crate) fn access() -> game_menu::Access {
+    let saved = storage().and_then(|s| s.get_item(ACCESS).ok().flatten()).unwrap_or_default();
+    game_menu::Access { scale: 1.0, ..game_menu::Access::from_text(&saved) }
+}
+
+pub(crate) fn save_access(access: game_menu::Access) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(ACCESS, &access.to_text());
+    }
 }
 
 pub(crate) fn save_graphics(auto: bool, level: u8) {

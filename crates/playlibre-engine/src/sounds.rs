@@ -498,6 +498,7 @@ pub struct SoundPlugin;
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Playing>()
+            .init_resource::<Captions>()
             .add_systems(Startup, add_ears)
             .init_resource::<VideoClocks>()
             .add_systems(
@@ -682,12 +683,14 @@ fn play_sounds(
     sources: Option<ResMut<Assets<AudioSource>>>,
     mut sinks: Query<VoiceSinks, Without<Camera3d>>,
     camera: Query<&GlobalTransform, With<Camera3d>>,
+    (mut captions, time): (ResMut<Captions>, Res<Time>),
     mut commands: Commands,
 ) {
     let Some(mut sources) = sources else { return };
     let playing = &mut *playing;
     let engine = &mut *engine;
     let Some(session) = engine.session.as_mut().map(|s| s.shown_mut()) else {
+        captions.lines.clear();
         // Stopped: everything goes quiet.
         for (_, voice) in playing.voices.drain() {
             commands.entity(voice.entity).despawn();
@@ -746,8 +749,14 @@ fn play_sounds(
     });
 
     let mut ended = Vec::new();
+    let mut heard = Vec::new();
     for (id, sound) in sounds {
         let placed = sound.position.is_some();
+        let captioned = captions.on
+            && sound.playing
+            && sound.volume > 0.05
+            && !sound.name.starts_with(crate::video::SOUND);
+        let side = sound.position.map(|at| around_ears(camera, at).x / (EAR_GAP / 2.0));
         // A different file or looping now, or moved into or out of a part:
         // start again from scratch.
         if let Some(voice) = playing.voices.get(&id)
@@ -771,6 +780,9 @@ fn play_sounds(
                 };
                 if let Some(mut transform) = transform {
                     transform.set_if_neq(Transform::from_translation(around));
+                }
+                if captioned && sound.looped {
+                    heard.push((id, side));
                 }
                 if voice.volume != volume {
                     voice.volume = volume;
@@ -816,6 +828,9 @@ fn play_sounds(
                     })
                     .clone();
                 let Some(handle) = handle else { continue };
+                if captioned {
+                    heard.push((id, side));
+                }
                 let settings = PlaybackSettings {
                     mode: if sound.looped { PlaybackMode::Loop } else { PlaybackMode::Once },
                     volume: Volume::Linear(volume),
@@ -850,6 +865,95 @@ fn play_sounds(
     for id in ended {
         session.sound_ended(id);
     }
+    if captions.on || !captions.lines.is_empty() {
+        let tree = engine.tree.borrow();
+        let heard = heard.into_iter().filter_map(|(id, side)| Some((caption(&tree, id)?, side))).collect();
+        captions.hear(time.delta_secs(), heard);
+    }
+}
+
+const CAPTION_TIME: f32 = 3.0;
+const MOST_CAPTIONS: usize = 4;
+
+/// Sounds as text, for players who can't hear them.
+#[derive(Resource, Default)]
+pub struct Captions {
+    pub on: bool,
+    pub lines: Vec<Caption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Caption {
+    pub text: String,
+    /// -1 on the left to 1 on the right; `None` for sounds from nowhere.
+    pub side: Option<f32>,
+    pub age: f32,
+}
+
+impl Captions {
+    fn hear(&mut self, dt: f32, heard: Vec<(String, Option<f32>)>) {
+        for line in &mut self.lines {
+            line.age += dt;
+        }
+        for (text, side) in heard {
+            match self.lines.iter_mut().find(|l| l.text == text) {
+                Some(line) => {
+                    line.age = 0.0;
+                    line.side = side;
+                }
+                None => self.lines.push(Caption { text, side, age: 0.0 }),
+            }
+        }
+        self.lines.retain(|l| l.age < CAPTION_TIME);
+        let extra = self.lines.len().saturating_sub(MOST_CAPTIONS);
+        self.lines.drain(..extra);
+    }
+}
+
+/// A sound's caption: its name, or its parent's when it has the class's own.
+fn caption(tree: &InstanceTree, id: InstanceId) -> Option<String> {
+    let plain = |n: &str| n.trim().is_empty() || matches!(n, "Sound" | "AudioPlayer");
+    let mut name = tree.name(id).ok()?;
+    if plain(name)
+        && let Some(parent) = tree.parent(id).ok().flatten()
+        && parent != tree.workspace()
+    {
+        name = tree.name(parent).ok()?;
+    }
+    if plain(name) {
+        return None;
+    }
+    Some(words(name))
+}
+
+/// `SwordSlash_2` as `Sword slash 2`.
+fn words(name: &str) -> String {
+    let mut spaced = String::new();
+    let mut prev: Option<char> = None;
+    for c in name.chars() {
+        if c == '_' || c == '-' {
+            spaced.push(' ');
+        } else {
+            if c.is_uppercase() && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit()) {
+                spaced.push(' ');
+            }
+            if c.is_ascii_digit() && prev.is_some_and(char::is_alphabetic) {
+                spaced.push(' ');
+            }
+            spaced.push(c);
+        }
+        prev = Some(c);
+    }
+    spaced
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, w)| {
+            let caps =
+                w.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) && w.chars().count() > 1;
+            if i == 0 || caps { w.to_owned() } else { w.to_lowercase() }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn length_of(name: &str) -> Option<f64> {
@@ -870,6 +974,28 @@ fn length_of(name: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_read_as_words() {
+        assert_eq!(words("SwordSlash_2"), "Sword slash 2");
+        assert_eq!(words("BGM-Music"), "BGM music");
+        assert_eq!(words("explosion"), "explosion");
+        assert_eq!(words("Step3"), "Step 3");
+    }
+
+    #[test]
+    fn captions_fade_and_merge() {
+        let mut c = Captions { on: true, lines: Vec::new() };
+        c.hear(0.1, vec![("Boom".into(), Some(1.0)), ("Boom".into(), None), ("Bell".into(), None)]);
+        assert_eq!(c.lines.len(), 2);
+        assert_eq!(c.lines[0].side, None);
+        c.hear(2.0, vec![("Bell".into(), None)]);
+        c.hear(1.5, Vec::new());
+        assert_eq!(c.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Bell"]);
+        c.hear(0.0, (0..9).map(|i| (i.to_string(), None)).collect());
+        assert_eq!(c.lines.len(), MOST_CAPTIONS);
+        assert_eq!(c.lines[MOST_CAPTIONS - 1].text, "8");
+    }
 
     #[test]
     fn built_in_sounds_are_wav_files() {

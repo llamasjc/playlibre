@@ -33,6 +33,7 @@ pub(crate) fn build(app: &mut App) {
             .after(EngineSet::Sync),
     );
     crate::clouds::build(app);
+    crate::colour_filter::build(app);
 }
 
 /// The first enabled `class` inside Lighting or the workspace's camera.

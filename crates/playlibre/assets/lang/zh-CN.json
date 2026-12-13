@@ -513,5 +513,12 @@
  "Continue (F5)": "继续 (F5)",
  "Step Into (F11)": "单步进入 (F11)",
  "Step Over (F10)": "单步跳过 (F10)",
- "Step Out (Shift+F11)": "单步跳出 (Shift+F11)"
+ "Step Out (Shift+F11)": "单步跳出 (Shift+F11)",
+ "Accessibility": "无障碍",
+ "Colour filter": "色彩滤镜",
+ "Protanopia": "红色盲",
+ "Deuteranopia": "绿色盲",
+ "Tritanopia": "蓝色盲",
+ "Captions": "字幕",
+ "UI scale": "界面缩放"
 }

@@ -291,6 +291,7 @@ pub fn editor_ui(
     render_scale: Res<crate::render_scale::RenderScale>,
     adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
     mut quality: Option<ResMut<playlibre_engine::view::GraphicsQuality>>,
+    captions: Option<Res<playlibre_engine::sounds::Captions>>,
     (motion, wheel): (
         Res<bevy::input::mouse::AccumulatedMouseMotion>,
         Res<bevy::input::mouse::AccumulatedMouseScroll>,
@@ -742,7 +743,7 @@ pub fn editor_ui(
                         .zip(tree.get_vec3(active.part, Property::Size))
                         .map(|(p, s)| Vec3::new(p.x, p.y + s.y / 2.0 + 1.5, p.z));
                     if let Some(at) = at
-                        && let Ok(screen) = cam.world_to_viewport(gt, at)
+                        && let Some(screen) = gui::to_screen(&ctx, (cam, gt), at)
                     {
                         let key = names::enum_item_name(EnumValue::KeyCode(active.key));
                         let above = prompt_hits.iter().filter(|(p, _)| tree.parent(*p).ok().flatten() == Some(active.part));
@@ -829,6 +830,9 @@ pub fn editor_ui(
         actions.push(Action::Join { address, name });
     }
 
+    if let Some(captions) = captions {
+        crate::game_menu::captions(&ctx, central, &captions);
+    }
     if editor.player_mode {
         game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_deref_mut());
         if let Some(session) = engine.session.as_mut().filter(|_| !editor.paused) {
@@ -965,7 +969,7 @@ pub fn editor_ui(
         let ray = pointer
             .filter(|_| over_view)
             .zip(cameras.single().ok())
-            .and_then(|(pos, (cam, gt, _, _))| cam.viewport_to_world(gt, Vec2::new(pos.x, pos.y)).ok())
+            .and_then(|(pos, (cam, gt, _, _))| gui::ray_at(&ctx, (cam, gt), pos))
             .map(|ray| {
                 let (o, d) = (ray.origin, ray.direction.as_vec3());
                 playlibre_script::MouseRay {
@@ -1097,7 +1101,7 @@ pub fn editor_ui(
         && now >= editor.brush_ready
         && ctx.input(|i| i.pointer.primary_down())
         && let (Some(pos), Ok((cam, gt, _, _))) = (pointer, cameras.single())
-        && let Ok(ray) = cam.viewport_to_world(gt, Vec2::new(pos.x, pos.y))
+        && let Some(ray) = gui::ray_at(&ctx, (cam, gt), pos)
     {
         let dir = ray.direction.as_vec3() * 10_000.0;
         let from = playlibre_instance::Vec3::new(ray.origin.x, ray.origin.y, ray.origin.z);
@@ -1139,7 +1143,7 @@ pub fn editor_ui(
         && over_view
         && !gizmo_hot
         && let (Some(pos), Ok((cam, gt, _, _))) = (pointer, cameras.single())
-        && let Ok(ray) = cam.viewport_to_world(gt, Vec2::new(pos.x, pos.y))
+        && let Some(ray) = gui::ray_at(&ctx, (cam, gt), pos)
     {
         let text_box = boxes
             .input
@@ -1187,6 +1191,7 @@ pub fn editor_ui(
         // In the window's pixels, or the smaller picture's on a phone.
         let scale = render_scale.pixels_per_point.max(0.01);
         let share = scale / window.scale_factor().max(0.01);
+        let scale = scale * ctx.zoom_factor();
         let (width, height) = (
             (window.physical_width() as f32 * share).ceil() as u32,
             (window.physical_height() as f32 * share).ceil() as u32,
@@ -2055,6 +2060,8 @@ fn pause_settings(
             ui.add_space(10.0);
         }
         crate::voice::toggle(ui);
+        ui.add_space(10.0);
+        crate::game_menu::access_picker(ui, true);
         if editor.platform.is_admin()
             || (!editor.player_mode && !editor.joined_from_editor)
             || editor.platform.playing_mine

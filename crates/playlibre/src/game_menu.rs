@@ -181,9 +181,156 @@ pub fn send_button(ui: &mut egui::Ui, sending: &Sending) -> bool {
     }
 }
 
+pub use playlibre_engine::colour_filter::ColourBlindness;
+
+pub const SCALES: [f32; 5] = [0.8, 0.9, 1.0, 1.25, 1.5];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Access {
+    pub colours: ColourBlindness,
+    pub captions: bool,
+    pub scale: f32,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self { colours: ColourBlindness::None, captions: false, scale: 1.0 }
+    }
+}
+
+impl Access {
+    pub fn to_text(self) -> String {
+        format!("colours={}\ncaptions={}\nscale={}\n", self.colours.key(), self.captions, self.scale)
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut access = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = value.trim();
+            match key.trim() {
+                "colours" => access.colours = ColourBlindness::from_key(value),
+                "captions" => access.captions = value == "true",
+                "scale" => {
+                    if let Ok(n) = value.parse::<f32>()
+                        && n.is_finite()
+                    {
+                        access.scale = n.clamp(SCALES[0], SCALES[SCALES.len() - 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        access
+    }
+}
+
+pub fn access_picker(ui: &mut egui::Ui, scale: bool) {
+    let mut access = crate::access();
+    let was = access;
+    theme::label_caps(ui, "Accessibility");
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(t("Colour filter"));
+        for mode in ColourBlindness::ALL {
+            if ui.selectable_label(access.colours == mode, t(mode.name())).clicked() {
+                access.colours = mode;
+            }
+        }
+    });
+    if scale {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("UI scale"));
+            for n in SCALES {
+                if ui
+                    .selectable_label((access.scale - n).abs() < 0.01, format!("{}%", (n * 100.0).round()))
+                    .clicked()
+                {
+                    access.scale = n;
+                }
+            }
+        });
+    }
+    ui.checkbox(&mut access.captions, t("Captions"));
+    if access != was {
+        crate::save_access(access);
+    }
+}
+
+pub fn apply_access(
+    colours: Option<bevy::prelude::ResMut<ColourBlindness>>,
+    captions: Option<bevy::prelude::ResMut<playlibre_engine::sounds::Captions>>,
+    mut contexts: bevy::prelude::Query<
+        &mut bevy_egui::EguiContext,
+        bevy::prelude::With<bevy_egui::PrimaryEguiContext>,
+    >,
+) {
+    let access = crate::access();
+    if let Some(mut colours) = colours
+        && *colours != access.colours
+    {
+        *colours = access.colours;
+    }
+    if let Some(mut captions) = captions
+        && captions.on != access.captions
+    {
+        captions.on = access.captions;
+    }
+    for mut ctx in &mut contexts {
+        let ctx = ctx.get_mut();
+        if (ctx.zoom_factor() - access.scale).abs() > 0.001 {
+            ctx.set_zoom_factor(access.scale);
+        }
+    }
+}
+
+/// The sounds being heard, as text along the bottom of `view`.
+pub fn captions(ctx: &egui::Context, view: egui::Rect, captions: &playlibre_engine::sounds::Captions) {
+    if captions.lines.is_empty() {
+        return;
+    }
+    egui::Area::new("captions".into())
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(view.center().x, view.bottom() - 96.0))
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                for line in &captions.lines {
+                    let fade = (1.0 - (line.age - 2.5).max(0.0) * 2.0).clamp(0.0, 1.0);
+                    let text = match line.side {
+                        Some(x) if x < -0.35 => format!("\u{2190} {}", line.text),
+                        Some(x) if x > 0.35 => format!("{} \u{2192}", line.text),
+                        _ => line.text.clone(),
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_black_alpha((180.0 * fade) as u8))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .size(16.0)
+                                    .color(Color32::WHITE.gamma_multiply(fade)),
+                            );
+                        });
+                    ui.add_space(2.0);
+                }
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_kept_as_text() {
+        let access = Access { colours: ColourBlindness::Tritanopia, captions: true, scale: 1.25 };
+        assert_eq!(Access::from_text(&access.to_text()), access);
+        assert_eq!(Access::from_text("scale=9\njunk"), Access { scale: 1.5, ..Access::default() });
+        assert_eq!(Access::from_text(""), Access::default());
+    }
 
     #[test]
     fn players_are_listed_by_team_then_best_first() {

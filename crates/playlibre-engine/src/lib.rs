@@ -19,6 +19,8 @@ pub mod clouds;
 mod clusters;
 pub mod coedit;
 pub mod collision_shapes;
+#[cfg(feature = "view")]
+pub mod colour_filter;
 pub mod devices;
 #[cfg(feature = "view")]
 pub mod effects;

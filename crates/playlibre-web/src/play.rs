@@ -119,6 +119,7 @@ pub fn play_ui(
     mut quality: ResMut<GraphicsQuality>,
     mut touch_input: ResMut<playlibre_engine::devices::VirtualInput>,
     mut screen_touches: ResMut<playlibre_engine::devices::ScreenTouches>,
+    captions: Res<playlibre_engine::sounds::Captions>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
@@ -322,6 +323,7 @@ pub fn play_ui(
     playlibre_engine::view::LOADING_SCREEN
         .store(web.loading.hides_world(), std::sync::atomic::Ordering::Relaxed);
     if !web.loading.covering() {
+        crate::game_menu::captions(&ctx, central, &captions);
         if web.paused {
             pause_menu(&ctx, web, session, central, &mut quality);
         } else {
@@ -787,6 +789,8 @@ fn pause_menu(
                         MenuTab::Settings => {
                             ui.vertical_centered(|ui| {
                                 crate::game_menu::graphics_picker(ui, quality);
+                                ui.add_space(10.0);
+                                crate::game_menu::access_picker(ui, false);
                                 ui.add_space(10.0);
                                 if crate::game_menu::send_button(ui, &web.sending) {
                                     let game = web.title.clone().unwrap_or_default();

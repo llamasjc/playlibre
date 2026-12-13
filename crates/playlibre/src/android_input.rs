@@ -119,7 +119,7 @@ pub fn vibrate(mut screen: bevy::prelude::ResMut<playlibre_engine::devices::Scre
 #[allow(unsafe_code)]
 pub fn safe_area(
     mut frames: bevy::prelude::Local<u32>,
-    mut last: bevy::prelude::Local<[i32; 4]>,
+    mut last: bevy::prelude::Local<([i32; 4], f32)>,
     window: bevy::prelude::Query<&bevy::window::Window, bevy::prelude::With<bevy::window::PrimaryWindow>>,
     mut contexts: bevy::prelude::Query<
         &mut bevy_egui::EguiInput,
@@ -145,12 +145,13 @@ pub fn safe_area(
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
-    if got.is_err() || insets == *last {
+    let scale = crate::access().scale;
+    if got.is_err() || (insets, scale) == *last {
         return;
     }
-    *last = insets;
+    *last = (insets, scale);
     let (Ok(window), Ok(mut input)) = (window.single(), contexts.single_mut()) else { return };
-    let ppp = window.scale_factor().max(0.1);
+    let ppp = (window.scale_factor() * scale).max(0.1);
     let points = |px: i32| px.max(0) as f32 / ppp;
     input.0.safe_area_insets = Some(bevy_egui::egui::SafeAreaInsets(bevy_egui::egui::epaint::MarginF32 {
         left: points(insets[0]),

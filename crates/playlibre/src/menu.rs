@@ -679,6 +679,12 @@ impl Menu {
                         crate::report::open_url(DONATE);
                         self.donated = Some(ui.input(|i| i.time));
                     }
+                    ui.menu_button(
+                        format!("{}  {}", theme::icon::PERSON_ARMS_SPREAD, t("Accessibility")),
+                        |ui| {
+                            crate::game_menu::access_picker(ui, true);
+                        },
+                    );
                     ui.menu_button(format!("{}  {}", theme::icon::GLOBE, t("Language")), |ui| {
                         languages(ui);
                     });
@@ -723,6 +729,14 @@ impl Menu {
                     ui.set_min_width(180.0);
                     languages(ui);
                 });
+                let access = theme::tab(ui, theme::icon::PERSON_ARMS_SPREAD, "", false)
+                    .on_hover_text(t("Accessibility"));
+                egui::Popup::menu(&access)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(260.0);
+                        crate::game_menu::access_picker(ui, true);
+                    });
             }
             let search = theme::tab(ui, theme::icon::MAGNIFYING_GLASS, "", self.tab == Tab::Search);
             if search.on_hover_text(t("Search for players and games")).clicked() {

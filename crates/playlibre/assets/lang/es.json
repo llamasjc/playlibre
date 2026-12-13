@@ -513,5 +513,12 @@
  "Continue (F5)": "Continuar (F5)",
  "Step Into (F11)": "Paso a paso por instrucciones (F11)",
  "Step Over (F10)": "Paso a paso por procedimientos (F10)",
- "Step Out (Shift+F11)": "Salir de la función (Mayús+F11)"
+ "Step Out (Shift+F11)": "Salir de la función (Mayús+F11)",
+ "Accessibility": "Accesibilidad",
+ "Colour filter": "Filtro de color",
+ "Protanopia": "Protanopía",
+ "Deuteranopia": "Deuteranopía",
+ "Tritanopia": "Tritanopía",
+ "Captions": "Subtítulos",
+ "UI scale": "Escala de la interfaz"
 }

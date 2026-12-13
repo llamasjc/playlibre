@@ -17,6 +17,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Upscaling:** when the 3D view draws fewer pixels than the screen, on
   phones, the web and the lowest levels, it is smoothed over frames (TAA)
   and sharpened before it is stretched to fit.
+- **Accessibility:** colour blind filters, sound captions and UI scale, in
+  the top bar and the pause menu's Settings.
 
 ## 0.1.39 (2026-12-06)
 

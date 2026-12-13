@@ -710,7 +710,7 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
-    .add_systems(Update, (update_title, toggle_fullscreen, remember_window))
+    .add_systems(Update, (update_title, toggle_fullscreen, remember_window, game_menu::apply_access))
     .add_systems(Last, stop_on_exit);
     if !MOBILE {
         app.add_systems(Last, pace_menus);
@@ -790,6 +790,24 @@ fn load_graphics() -> playlibre_engine::view::GraphicsQuality {
         Err(_) => playlibre_engine::view::GraphicsQuality::default(),
     };
     if MOBILE { quality.phone() } else { quality }
+}
+
+#[cfg(feature = "app")]
+static ACCESS: std::sync::LazyLock<std::sync::Mutex<game_menu::Access>> = std::sync::LazyLock::new(|| {
+    let text = std::fs::read_to_string(server::data_dir().join("access")).unwrap_or_default();
+    std::sync::Mutex::new(game_menu::Access::from_text(&text))
+});
+
+#[cfg(feature = "app")]
+pub(crate) fn access() -> game_menu::Access {
+    *ACCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn save_access(access: game_menu::Access) {
+    *ACCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = access;
+    let _ = std::fs::create_dir_all(server::data_dir());
+    let _ = std::fs::write(server::data_dir().join("access"), access.to_text());
 }
 
 #[cfg(feature = "app")]

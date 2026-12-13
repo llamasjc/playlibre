@@ -49,17 +49,18 @@ pub fn follow(
     // Drawn only into the safe area already: nothing to keep clear.
     let whole_screen = window.physical_width() >= outer.2 && window.physical_height() >= outer.3;
     let px = if whole_screen { insets(outer, inner) } else { [0.0; 4] };
-    if px == *last {
+    let ppp = (window.scale_factor() * crate::access().scale).max(0.1);
+    let points = px.map(|p| p / ppp);
+    if points == *last {
         return;
     }
-    *last = px;
+    *last = points;
     let Ok(mut input) = contexts.single_mut() else { return };
-    let ppp = window.scale_factor().max(0.1);
     input.0.safe_area_insets = Some(bevy_egui::egui::SafeAreaInsets(bevy_egui::egui::epaint::MarginF32 {
-        left: px[0] / ppp,
-        top: px[1] / ppp,
-        right: px[2] / ppp,
-        bottom: px[3] / ppp,
+        left: points[0],
+        top: points[1],
+        right: points[2],
+        bottom: points[3],
     }));
 }
 

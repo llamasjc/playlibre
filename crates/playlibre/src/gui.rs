@@ -202,7 +202,30 @@ pub const GUI_INSET: f32 = playlibre_script::GUI_INSET;
 /// pixel sizes instead of being blown up by the computer's display scaling.
 /// Macs, phones and tablets count in points there too, so nothing changes.
 pub fn gui_px(ctx: &egui::Context) -> f32 {
-    points_per_gui_pixel(ctx.pixels_per_point())
+    if cfg!(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")) {
+        1.0 / ctx.zoom_factor()
+    } else {
+        points_per_gui_pixel(ctx.pixels_per_point())
+    }
+}
+
+/// Where `world` is on screen, in the UI's points.
+pub fn to_screen(
+    ctx: &egui::Context,
+    (cam, gt): (&bevy::prelude::Camera, &bevy::prelude::GlobalTransform),
+    world: bevy::prelude::Vec3,
+) -> Option<Pos2> {
+    let p = cam.world_to_viewport(gt, world).ok()? / ctx.zoom_factor();
+    Some(Pos2::new(p.x, p.y))
+}
+
+/// The camera's ray through `at`, in the UI's points.
+pub fn ray_at(
+    ctx: &egui::Context,
+    (cam, gt): (&bevy::prelude::Camera, &bevy::prelude::GlobalTransform),
+    at: Pos2,
+) -> Option<bevy::prelude::Ray3d> {
+    cam.viewport_to_world(gt, bevy::prelude::Vec2::new(at.x, at.y) * ctx.zoom_factor()).ok()
 }
 
 /// [`gui_px`] for a screen of `pixels_per_point`.
@@ -1538,8 +1561,8 @@ pub fn billboards(
         if distance > tree.get_number(board, Property::MaxDistance).unwrap_or(100.0) as f32 {
             continue;
         }
-        let (Ok(centre), Ok(beside)) =
-            (cam.world_to_viewport(gt, world), cam.world_to_viewport(gt, world + right))
+        let (Some(centre), Some(beside)) =
+            (to_screen(ui.ctx(), (cam, gt), world), to_screen(ui.ctx(), (cam, gt), world + right))
         else {
             continue;
         };
@@ -1698,15 +1721,12 @@ pub fn surfaces(
         // Not on screen at all (or partly behind the camera, which isn't
         // drawn either), or too small to see: skip it before the costly
         // check for something in front of it.
-        let corners: Option<Vec<bevy::prelude::Vec2>> =
-            [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y)]
-                .iter()
-                .map(|(x, y)| {
-                    cam.world_to_viewport(gt, canvas_to_world(&face, canvas, Pos2::new(*x, *y))).ok()
-                })
-                .collect();
+        let corners: Option<Vec<Pos2>> = [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y)]
+            .iter()
+            .map(|(x, y)| to_screen(ctx, (cam, gt), canvas_to_world(&face, canvas, Pos2::new(*x, *y))))
+            .collect();
         let Some(corners) = corners else { continue };
-        let on_screen = Rect::from_points(&corners.iter().map(|p| Pos2::new(p.x, p.y)).collect::<Vec<_>>());
+        let on_screen = Rect::from_points(&corners);
         if !on_screen.intersects(area) || on_screen.width() * on_screen.height() < 1.0 {
             continue;
         }
@@ -1721,7 +1741,7 @@ pub fn surfaces(
         }
         // Where the pointer falls on the canvas: along its ray to the face.
         let on_canvas = pointer.and_then(|p| {
-            let ray = cam.viewport_to_world(gt, bevy::prelude::Vec2::new(p.x, p.y)).ok()?;
+            let ray = ray_at(ctx, (cam, gt), p)?;
             let along = ray.direction.dot(normal);
             if along.abs() < 1e-5 {
                 return None;
@@ -1761,9 +1781,9 @@ pub fn surfaces(
             let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else { continue };
             for v in &mut mesh.vertices {
                 let at = Pos2::new(v.pos.x.clamp(0.0, canvas.x), v.pos.y.clamp(0.0, canvas.y));
-                match cam.world_to_viewport(gt, canvas_to_world(&face, canvas, at)) {
-                    Ok(p) => v.pos = Pos2::new(p.x, p.y),
-                    Err(_) => behind = true,
+                match to_screen(ctx, (cam, gt), canvas_to_world(&face, canvas, at)) {
+                    Some(p) => v.pos = p,
+                    None => behind = true,
                 }
             }
             meshes.push(egui::Shape::mesh(mesh));
@@ -1776,11 +1796,7 @@ pub fn surfaces(
             let corners = [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y), (0.0, 0.0)];
             let outline: Option<Vec<Pos2>> = corners
                 .iter()
-                .map(|(x, y)| {
-                    let p =
-                        cam.world_to_viewport(gt, canvas_to_world(&face, canvas, Pos2::new(*x, *y))).ok()?;
-                    Some(Pos2::new(p.x, p.y))
-                })
+                .map(|(x, y)| to_screen(ctx, (cam, gt), canvas_to_world(&face, canvas, Pos2::new(*x, *y))))
                 .collect();
             if let Some(points) = outline {
                 screen.add(egui::Shape::line(points, Stroke::new(1.0, Color32::from_rgb(80, 170, 255))));
