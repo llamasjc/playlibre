@@ -714,6 +714,10 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   shiny, `Locked` stops the editor picking it in the view, and `Massless`
   is kept. `BrickColor` (named colours, `BrickColor.new("Bright red")`)
   sets its colour too.
+- **Breakable parts:** a part with `Breakable` on shatters into pieces when
+  an explosion reaches it or something hits it faster than `BreakSpeed`
+  (studs per second, 50 by default). `Break()` shatters any part. The
+  pieces fade out after a few seconds.
 - **Collision groups:** `PhysicsService:RegisterCollisionGroup(name)` and
   `CollisionGroupSetCollidable(a, b, false)`, then `part.CollisionGroup =
   name`: parts in those two groups pass through each other.

@@ -70,6 +70,8 @@ pub(crate) struct WorldState {
     persistent: Vec<(InstanceId, InstanceId)>,
     /// Seats scripts asked to sit humanoids in, with `Seat:Sit`.
     sits: Vec<(InstanceId, InstanceId)>,
+    /// Parts scripts asked to shatter, with `Part:Break`.
+    breaks: Vec<InstanceId>,
     /// Particle emitters asked to send out particles at once, and how many.
     pub(crate) emits: Vec<(InstanceId, u32)>,
     /// Sounds that `Play` or `Stop` sent back to the beginning.
@@ -553,6 +555,11 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         require_class(lua, this.0, ClassKind::Part, methods::GET_MASS)?;
         Ok(mass(lua, this.0))
     });
+    m.add_method(methods::BREAK, |lua, this, ()| {
+        require_class(lua, this.0, ClassKind::Part, methods::BREAK)?;
+        host(lua).world.borrow_mut().breaks.push(this.0);
+        Ok(())
+    });
     m.add_method(methods::APPLY_IMPULSE, |lua, this, impulse: Value| {
         require_class(lua, this.0, ClassKind::Part, methods::APPLY_IMPULSE)?;
         let impulse = as_vector3(&impulse).ok_or_else(|| runtime_err("ApplyImpulse expects a Vector3"))?;
@@ -726,6 +733,10 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 
 pub(crate) fn take_move_requests(lua: &Lua) -> Vec<(InstanceId, Option<Vec3>)> {
     std::mem::take(&mut host(lua).world.borrow_mut().moves)
+}
+
+pub(crate) fn take_break_requests(lua: &Lua) -> Vec<InstanceId> {
+    std::mem::take(&mut host(lua).world.borrow_mut().breaks)
 }
 
 pub(crate) fn take_sit_requests(lua: &Lua) -> Vec<(InstanceId, InstanceId)> {

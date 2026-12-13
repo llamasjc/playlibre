@@ -382,6 +382,8 @@ pub mod methods {
     pub const APPLY_IMPULSE: &str = "ApplyImpulse";
     /// Part: how heavy it is (its volume times its density).
     pub const GET_MASS: &str = "GetMass";
+    /// Part: shatters it into pieces.
+    pub const BREAK: &str = "Break";
     /// Camera: where a point in the world appears on screen.
     pub const WORLD_TO_VIEWPORT_POINT: &str = "WorldToViewportPoint";
     pub const WORLD_TO_SCREEN_POINT: &str = "WorldToScreenPoint";
@@ -1601,6 +1603,8 @@ pub fn property_name(property: Property) -> &'static str {
         Property::MeshTexture => "TextureID",
         Property::OtherClass => "ClassName",
         Property::Cover => "Cover",
+        Property::Breakable => "Breakable",
+        Property::BreakSpeed => "BreakSpeed",
     }
 }
 

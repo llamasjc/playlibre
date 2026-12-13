@@ -434,6 +434,10 @@ pub enum Property {
     OtherClass,
     /// On clouds: how much of the sky they cover, 0 to 1.
     Cover,
+    /// On a part: whether explosions and hard hits shatter it into pieces.
+    Breakable,
+    /// On a breakable part: how fast a hit must be to shatter it, in studs per second.
+    BreakSpeed,
 }
 
 /// The value of a property.
@@ -520,6 +524,7 @@ impl Property {
             | Property::DesiredAngle
             | Property::Density
             | Property::Cover
+            | Property::BreakSpeed
             | Property::Haze
             | Property::BloomIntensity
             | Property::BloomSize
@@ -605,6 +610,7 @@ impl Property {
             | Property::CanTouch
             | Property::CanQuery
             | Property::Massless
+            | Property::Breakable
             | Property::Locked
             | Property::Disabled
             | Property::BoolValue
@@ -671,6 +677,12 @@ impl Property {
             | Property::PrimaryPart
             | Property::ReplicationFocus => "ref",
         }
+    }
+
+    /// Whether instances keep this apart from their other properties, so
+    /// the many that never change it carry no room for it.
+    pub fn kept_apart(self) -> bool {
+        matches!(self, Property::Breakable | Property::BreakSpeed)
     }
 
     /// The enumeration this property takes values from, if it is an enum property.
@@ -921,6 +933,8 @@ impl Property {
         Property::MeshTexture,
         Property::OtherClass,
         Property::Cover,
+        Property::Breakable,
+        Property::BreakSpeed,
     ];
 
     /// A stable name for files. Never shown to scripts; never change these.
@@ -1153,6 +1167,8 @@ impl Property {
             Property::MeshTexture => "mesh_texture",
             Property::OtherClass => "other_class",
             Property::Cover => "cover",
+            Property::Breakable => "breakable",
+            Property::BreakSpeed => "break_speed",
         }
     }
 

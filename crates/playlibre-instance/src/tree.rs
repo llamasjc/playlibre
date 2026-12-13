@@ -128,6 +128,9 @@ struct Rare {
     extras: std::collections::BTreeMap<String, PropertyValue>,
     /// Labels for grouping instances, kept sorted.
     tags: Vec<String>,
+    /// Properties few instances change (see [`Property::kept_apart`]),
+    /// once set.
+    apart: Vec<(Property, PropertyValue)>,
     /// A terrain's cells (empty for everything else).
     voxels: crate::voxels::Voxels,
 }
@@ -164,11 +167,30 @@ impl InstanceData {
 
     #[inline]
     fn prop_mut(&mut self, property: Property) -> Option<&mut PropertyValue> {
+        if property.kept_apart() {
+            let start = self.class.properties().contains(&property).then(|| apart_default(property))??;
+            let apart = &mut self.rare_mut().apart;
+            let at = match apart.iter().position(|(p, _)| *p == property) {
+                Some(at) => at,
+                None => {
+                    apart.push((property, start.clone()));
+                    apart.len() - 1
+                }
+            };
+            return Some(&mut apart[at].1);
+        }
         self.props.get_mut(prop_slot(self.class, property)?)
     }
 
     #[inline]
     fn prop(&self, property: Property) -> Option<&PropertyValue> {
+        if property.kept_apart() {
+            if !self.class.properties().contains(&property) {
+                return None;
+            }
+            let set = self.rare().apart.iter().find(|(p, _)| *p == property).map(|(_, v)| v);
+            return set.or_else(|| apart_default(property));
+        }
         self.props.get(prop_slot(self.class, property)?)
     }
 
@@ -180,6 +202,17 @@ impl InstanceData {
     fn rare_mut(&mut self) -> &mut Rare {
         self.rare.get_or_insert_default()
     }
+}
+
+fn apart_default(property: Property) -> Option<&'static PropertyValue> {
+    static STARTING: std::sync::LazyLock<Vec<(Property, PropertyValue)>> = std::sync::LazyLock::new(|| {
+        Property::ALL
+            .iter()
+            .filter(|p| p.kept_apart())
+            .filter_map(|p| ClassKind::Part.default_value(*p).map(|v| (*p, v)))
+            .collect()
+    });
+    STARTING.iter().find(|(p, _)| *p == property).map(|(_, v)| v)
 }
 
 fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
@@ -195,7 +228,7 @@ fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
             all[n] = class
                 .properties()
                 .iter()
-                .filter(|p| **p != Property::Name)
+                .filter(|p| **p != Property::Name && !p.kept_apart())
                 .filter_map(|p| class.default_value(*p))
                 .collect();
         }
@@ -219,7 +252,7 @@ fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
             let present = class
                 .properties()
                 .iter()
-                .filter(|p| **p != Property::Name)
+                .filter(|p| **p != Property::Name && !p.kept_apart())
                 .filter(|p| class.default_value(**p).is_some());
             for (i, p) in present.enumerate() {
                 slots[class as usize * stride + *p as usize] = i as u16;

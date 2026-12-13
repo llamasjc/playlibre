@@ -58,7 +58,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
 ///    binary datagrams (see [`motion_datagrams`]).
 /// 10: a busy step's moves go on the connection as one binary message.
-pub const PROTOCOL: u64 = 10;
+/// 11: parts have Breakable and BreakSpeed.
+pub const PROTOCOL: u64 = 11;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -6077,7 +6078,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (10, 11069915709385130331),
+            (11, 2968430614300754715),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

@@ -2377,7 +2377,13 @@ fn property_category(class: ClassKind, property: Property) -> &'static str {
         | "TextureID"
         | "TextureId" => "Appearance",
         "CanCollide" | "CanTouch" | "CanQuery" | "CollisionGroup" => "Collision",
-        "Anchored" | "Massless" | "Shape" | "CustomPhysicalProperties" | "RootPriority" => "Part",
+        "Anchored"
+        | "Massless"
+        | "Shape"
+        | "CustomPhysicalProperties"
+        | "RootPriority"
+        | "Breakable"
+        | "BreakSpeed" => "Part",
         "Position" | "Orientation" | "Rotation" | "AnchorPoint" | "CFrame" => "Transform",
         "Size" if gui || class.is_physical() => "Transform",
         "PivotOffset" | "WorldPivot" => "Pivot",

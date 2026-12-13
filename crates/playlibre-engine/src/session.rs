@@ -368,6 +368,8 @@ pub struct PlaySession {
     graphics_level: Option<Option<u8>>,
     /// Explosions still being drawn: where, how big, and how long ago.
     pub(crate) blasts: Vec<Blast>,
+    /// Breakable parts and the pieces of broken ones.
+    pub(crate) breaking: crate::breaking::Breaking,
     /// Particle bursts scripts asked for, for the renderer to send out.
     pub(crate) emits: Vec<(InstanceId, u32)>,
     /// Sounds that `Play` or `Stop` sent back to their beginning.
@@ -446,6 +448,7 @@ impl PlaySession {
             doomed: Vec::new(),
             graphics_level: None,
             blasts: Vec::new(),
+            breaking: Default::default(),
             emits: Vec::new(),
             sound_restarts: Vec::new(),
             hovered: Vec::new(),
@@ -2083,6 +2086,14 @@ impl PlaySession {
 
         let tree = self.runtime.tree().clone();
         self.explode(&tree);
+        {
+            let mut t = tree.borrow_mut();
+            for part in self.runtime.take_break_requests() {
+                self.breaking.shatter(&mut t, &mut self.physics, part, None);
+            }
+            self.breaking.clear_pieces(&mut t, dt);
+            self.breaking.look(&t, dt);
+        }
         self.blasts.retain_mut(|b| {
             b.age += dt;
             b.age < BLAST_TIME
@@ -2206,10 +2217,19 @@ impl PlaySession {
             let mut heard = Vec::new();
             self.runtime.touch_listeners(&mut heard);
             heard.extend(self.avatars.iter().filter_map(|a| a.character.map(|c| c.root)));
+            heard.extend(self.breaking.breakable().iter().copied());
             self.physics.hear_touches(heard);
+            let before = if self.breaking.breakable().is_empty() {
+                Default::default()
+            } else {
+                self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect()
+            };
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();
+            for part in self.breaking.hit(&tree, &result.touches, &before) {
+                self.breaking.shatter(&mut tree, &mut self.physics, part, None);
+            }
             for avatar in &self.avatars {
                 if let Some(c) = avatar.character.filter(|c| !c.is_dead(&tree)) {
                     c.follow(&mut tree);
@@ -2365,7 +2385,16 @@ impl PlaySession {
                 {
                     let _ = t.set(humanoid, Property::Health, PropertyValue::Number(0.0));
                 }
-                if t.get_bool(part, Property::Anchored) == Some(false) && pressure > 0.0 {
+                let thrown = if pressure > 0.0 && t.get_bool(part, Property::Breakable) == Some(true) {
+                    self.breaking.shatter(&mut t, &mut self.physics, part, Some(at))
+                } else {
+                    vec![part]
+                };
+                for part in thrown {
+                    if t.get_bool(part, Property::Anchored) != Some(false) || pressure <= 0.0 {
+                        continue;
+                    }
+                    let pos = t.get_vec3(part, Property::Position).unwrap_or(pos);
                     let mass = playlibre_instance::physical::mass(&t, part).max(0.5);
                     let away = (pos - at).normalize_or_zero() + Vec3::new(0.0, 0.6, 0.0);
                     let speed = (pressure / 5_000.0).min(250.0) / mass.sqrt()

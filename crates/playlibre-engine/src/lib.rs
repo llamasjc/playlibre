@@ -8,6 +8,7 @@
 pub mod animate;
 #[cfg(feature = "view")]
 pub mod audio;
+pub mod breaking;
 pub mod camera;
 pub mod character;
 pub mod chat;

@@ -520,6 +520,11 @@ impl ScriptRuntime {
         self.each(|lua| bindings::fire_touch_ended(lua, part, other))
     }
 
+    /// Takes the parts `Part:Break()` was called on since the last call.
+    pub fn take_break_requests(&self) -> Vec<InstanceId> {
+        world::take_break_requests(&self.lua)
+    }
+
     /// Takes the `Seat:Sit(humanoid)` calls since the last call, as (seat, humanoid).
     pub fn take_sit_requests(&self) -> Vec<(InstanceId, InstanceId)> {
         world::take_sit_requests(&self.lua)

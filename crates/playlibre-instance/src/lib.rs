@@ -596,6 +596,8 @@ impl ClassKind {
             Property::CollisionGroup,
             Property::MeshId,
             Property::MeshTexture,
+            Property::Breakable,
+            Property::BreakSpeed,
         ];
         const SCRIPT: &[Property] = &[Property::Name, Property::Disabled, Property::Source];
         const MODULE: &[Property] = &[Property::Name, Property::Source];
@@ -1354,6 +1356,8 @@ impl ClassKind {
             Property::PrimaryPart => PropertyValue::Ref(None),
             Property::Density => PropertyValue::Number(if self == ClassKind::Clouds { 0.7 } else { 0.395 }),
             Property::Cover => PropertyValue::Number(0.5),
+            Property::Breakable => PropertyValue::Bool(false),
+            Property::BreakSpeed => PropertyValue::Number(50.0),
             Property::Haze | Property::Contrast | Property::Saturation => PropertyValue::Number(0.0),
             Property::BloomIntensity => PropertyValue::Number(1.0),
             Property::BloomSize => PropertyValue::Number(24.0),
