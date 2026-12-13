@@ -793,6 +793,66 @@ fn place(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn place_joined(args: &[String]) -> Result<(), String> {
+    let path = std::path::Path::new(args.first().ok_or("place needs a place file or folder")?);
+    let seconds: f32 =
+        flag(args, "--seconds").map_or(Ok(20.0), str::parse).map_err(|_| "--seconds needs a number")?;
+    let tree = if path.is_dir() {
+        playlibre_tests::load_folder(path)?
+    } else {
+        playlibre_rbx::open(path).map_err(|e| e.to_string())?.0
+    };
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false)?;
+    let port = host.host_address().ok_or("no host address")?.port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bench")?;
+    let began = Instant::now();
+    while guest.joining().is_some() {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        if guest.disconnected() || began.elapsed() > Duration::from_secs(300) {
+            return Err("the join never finished".into());
+        }
+    }
+    println!("joined in {:.0} ms", began.elapsed().as_secs_f64() * 1e3);
+    let per_second = (1.0 / DT).round() as usize;
+    println!("  sec    host   guest  scripts  receive   apply   other  KB/s     ops  waiting");
+    let (mut h, mut g) = (Duration::ZERO, Duration::ZERO);
+    let (mut gmax, mut second) = (Duration::ZERO, FrameTimes::default());
+    for step in 0..(seconds / DT).ceil() as usize {
+        let at = Instant::now();
+        host.step(DT, CharacterInput::default());
+        h += at.elapsed();
+        let at = Instant::now();
+        guest.step(DT, walk(step));
+        let took = at.elapsed();
+        g += took;
+        gmax = gmax.max(took);
+        second.add(&guest.take_frame_times());
+        let _ = (host.take_frame_times(), host.take_log(), guest.take_log());
+        if (step + 1) % per_second == 0 {
+            let n = per_second as f64;
+            let ms = |s: f64| s * 1e3 / n;
+            println!(
+                "{:>5} {:>7.2} {:>7.2} {:>8.2} {:>8.2} {:>7.2} {:>7.2} {:>5} {:>7} {:>8}  max {:.1}",
+                (step + 1) / per_second,
+                h.as_secs_f64() * 1e3 / n,
+                g.as_secs_f64() * 1e3 / n,
+                ms(second.scripts),
+                ms(second.receive),
+                ms(second.apply),
+                ms(second.other),
+                second.bytes_in / 1024,
+                second.ops_applied,
+                second.most_waiting,
+                gmax.as_secs_f64() * 1e3,
+            );
+            (h, g, gmax, second) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, FrameTimes::default());
+        }
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -891,6 +951,7 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]),
         Some("compare") => compare(&args[1..]),
+        Some("place") if args.iter().any(|a| a == "--join") => place_joined(&args[1..]),
         Some("place") => place(&args[1..]),
         Some("list") => {
             for w in WORKLOADS {
