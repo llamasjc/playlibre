@@ -682,7 +682,7 @@ fn play_sounds(
     mut playing: ResMut<Playing>,
     sources: Option<ResMut<Assets<AudioSource>>>,
     mut sinks: Query<VoiceSinks, Without<Camera3d>>,
-    camera: Query<&GlobalTransform, With<Camera3d>>,
+    camera: Query<&GlobalTransform, (With<Camera3d>, Without<crate::impostors::ShotCamera>)>,
     (mut captions, time): (ResMut<Captions>, Res<Time>),
     mut commands: Commands,
 ) {

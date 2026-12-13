@@ -260,6 +260,11 @@ pub fn cluster_counts() -> (usize, usize, usize) {
     crate::clusters::counts()
 }
 
+/// Far models with a picture, and how many are drawn as one.
+pub fn impostor_counts() -> (usize, usize) {
+    crate::impostors::counts()
+}
+
 /// Clusters formed and broken up since the last call.
 pub fn cluster_churn() -> (usize, usize) {
     crate::clusters::take_churn()
@@ -564,13 +569,14 @@ type PartPieces = (
 /// This does a full pass each frame, which is fine for hundreds of parts.
 /// It will move to the tree's change journal when worlds get bigger.
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
+type MainCamera = (With<Camera3d>, Without<PartLink>, Without<crate::impostors::ShotCamera>);
 
 fn sync_parts(
     engine: NonSend<EngineState>,
     mut entities: ResMut<PartEntities>,
     mut commands: Commands,
     mut parts: Query<PartPieces, With<PartLink>>,
-    cameras: Query<ViewCamera, (With<Camera3d>, Without<PartLink>)>,
+    cameras: Query<ViewCamera, MainCamera>,
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
@@ -1041,6 +1047,7 @@ impl Plugin for RenderPlugin {
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
+                    crate::impostors::update,
                     forget_unused_materials,
                 )
                     .chain(),
@@ -1065,6 +1072,7 @@ impl Plugin for RenderPlugin {
         crate::view_effects::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
+        crate::impostors::build(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -2775,7 +2783,7 @@ const FAR_MODEL: f32 = 80.0;
 fn model_detail(
     files: Res<crate::mesh_files::MeshFiles>,
     quality: Option<Res<GraphicsQuality>>,
-    cameras: Query<&GlobalTransform, (With<Camera3d>, Without<PartLink>)>,
+    cameras: Query<&GlobalTransform, MainCamera>,
     mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), With<PartLink>>,
     mut frame: Local<u32>,
 ) {
@@ -2821,7 +2829,7 @@ type DetailedShape = (
 /// times a second. Parts merged into a cluster are left as they are.
 fn shape_detail(
     part_meshes: Res<PartMeshes>,
-    cameras: Query<&GlobalTransform, (With<Camera3d>, Without<PartLink>)>,
+    cameras: Query<&GlobalTransform, MainCamera>,
     mut parts: Query<DetailedShape, (With<PartLink>, Without<crate::surfaces::SurfaceShown>)>,
     mut frame: Local<u32>,
 ) {

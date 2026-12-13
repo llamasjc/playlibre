@@ -69,7 +69,7 @@ pub(crate) fn take_churn() -> (usize, usize) {
 /// A surface: the material, how shiny (rounded), whether it casts a
 /// shadow, and how see-through it is (rounded).
 type Surface = (Material, u16, bool, u16);
-type Key = (IVec3, bool, u16, Surface);
+type Key = (IVec3, bool, u16, Surface, Option<playlibre_instance::InstanceId>);
 
 fn surface(look: &PartAppearance) -> Option<Surface> {
     // Parts whose glow or look depends on their colour keep their own material.
@@ -83,6 +83,12 @@ fn surface(look: &PartAppearance) -> Option<Surface> {
 pub struct Cluster {
     key: Key,
     members: Vec<Entity>,
+}
+
+impl Cluster {
+    pub(crate) fn group(&self) -> Option<playlibre_instance::InstanceId> {
+        self.key.4
+    }
 }
 
 #[derive(Resource, Default)]
@@ -169,6 +175,7 @@ pub(crate) fn cluster_parts(
     clusters: Query<&Cluster>,
     mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
     ready: Res<crate::ready::MeshesReady>,
+    mut impostors: Option<ResMut<crate::impostors::Impostors>>,
 ) {
     let _timed = crate::view::TimedSync(web_time::Instant::now());
     let state = &mut *state;
@@ -193,6 +200,11 @@ pub(crate) fn cluster_parts(
         if let Some(cluster) = state.member_of.get(&entity) {
             broken.push(*cluster);
             *state.restless.entry(entity).or_default() += 1;
+        }
+    }
+    for entity in impostors.as_mut().map(|i| i.take_regrouped()).unwrap_or_default() {
+        if let Some(cluster) = state.member_of.get(&entity) {
+            broken.push(*cluster);
         }
     }
     for entity in std::mem::take(&mut state.kept_apart) {
@@ -267,9 +279,10 @@ pub(crate) fn cluster_parts(
         }
         let size = if anchored { ANCHORED_CELL } else { CELL };
         let cell = (transform.translation / size).floor().as_ivec3();
+        let model = impostors.as_ref().and_then(|i| i.group_of(entity));
         let mut slot = 0;
         loop {
-            let group = state.groups.entry((cell, anchored, slot, surface)).or_default();
+            let group = state.groups.entry((cell, anchored, slot, surface, model)).or_default();
             if group.len() < MAX_MEMBERS {
                 group.push(entity);
                 break;
