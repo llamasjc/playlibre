@@ -5,6 +5,7 @@
 //! rebuilt when its cells change.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -426,7 +427,10 @@ pub fn terrain_color(material: Material) -> Color {
 #[derive(Default)]
 pub(crate) struct TerrainDrawn {
     terrain: Option<InstanceId>,
-    version: u64,
+    version: Option<u64>,
+    /// Goes up when the drawn chunks are thrown away, so meshes made before are too.
+    generation: u64,
+    mesher: Option<Mesher>,
     /// The terrain's revision when its material colours were last applied.
     revision: u64,
     /// Each drawn chunk's fingerprint and its entities.
@@ -553,30 +557,41 @@ pub(crate) fn sync_terrain(
             }
         }
     }
-    if terrain == drawn.terrain && version == drawn.version {
+    let busy = drawn.mesher.as_ref().is_some_and(|m| m.busy);
+    if let Some(done) = drawn.mesher.as_mut().and_then(Mesher::poll) {
+        if done.generation == drawn.generation {
+            place_chunks(
+                &mut drawn,
+                done,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &textures,
+                &look,
+                &ready,
+            );
+        }
+    } else if drawn.mesher.as_ref().is_some_and(|m| m.dead) {
+        drawn.mesher = None;
+        drawn.version = None;
+    } else if busy {
+        if terrain != drawn.terrain {
+            clear_chunks(&mut drawn, &mut commands, &ready);
+        }
         return;
     }
     if terrain != drawn.terrain {
-        for (_, (_, entities)) in drawn.chunks.drain() {
-            for e in entities {
-                commands.entity(e).despawn();
-            }
-        }
-        if let Some(swap) = drawn.swap.take() {
-            for e in swap.old {
-                commands.entity(e).despawn();
-            }
-            for (_, mesh) in swap.waiting {
-                ready.forget(mesh);
-            }
-        }
+        clear_chunks(&mut drawn, &mut commands, &ready);
+    }
+    if terrain == drawn.terrain && drawn.version == Some(version) {
+        return;
     }
     drawn.terrain = terrain;
-    drawn.version = version;
+    drawn.version = Some(version);
     let empty = Voxels::default();
     let voxels = terrain.and_then(|t| tree.voxels(t).ok()).unwrap_or(&empty);
     // A chunk is redrawn when it or a neighbour changed (its edge faces depend on them).
-    let mut now: HashMap<(i32, i32, i32), u64> =
+    let now: HashMap<(i32, i32, i32), u64> =
         voxels.chunks().map(|c| (c, voxels.chunk_fingerprint(c))).collect();
     let changed: HashSet<(i32, i32, i32)> = now
         .iter()
@@ -590,14 +605,145 @@ pub(crate) fn sync_terrain(
             redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
         }
     }
+    let chunks: Vec<((i32, i32, i32), u64)> = redraw
+        .into_iter()
+        .filter_map(|c| match now.get(&c) {
+            Some(f) => Some((c, *f)),
+            None => drawn.chunks.contains_key(&c).then_some((c, 0)),
+        })
+        .collect();
+    if chunks.is_empty() {
+        return;
+    }
+    let wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
+    let mut job = Job { generation: drawn.generation, voxels: voxels.copy_around(&wanted), chunks };
+    if THREADED {
+        let mesher = drawn.mesher.get_or_insert_with(Mesher::start);
+        match mesher.jobs.send(job) {
+            Ok(()) => {
+                mesher.busy = true;
+                return;
+            }
+            Err(failed) => {
+                drawn.mesher = None;
+                job = failed.0;
+            }
+        }
+    }
+    let done = mesh_job(job);
+    place_chunks(&mut drawn, done, &mut commands, &mut meshes, &mut materials, &textures, &look, &ready);
+}
+
+/// Whether chunks are meshed on another thread: a web page has one.
+const THREADED: bool = !cfg!(target_arch = "wasm32");
+
+struct Job {
+    generation: u64,
+    voxels: Voxels,
+    /// Chunks to mesh and their fingerprints (0: gone).
+    chunks: Vec<((i32, i32, i32), u64)>,
+}
+
+type Meshed = ((i32, i32, i32), u64, Vec<(Material, Mesh)>);
+
+struct Done {
+    generation: u64,
+    chunks: Vec<Meshed>,
+}
+
+fn mesh_job(job: Job) -> Done {
+    let wanted: Vec<_> = job.chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
+    let mut faces: HashMap<_, _> = draw_chunks(&job.voxels, &wanted).into_iter().collect();
+    let chunks = job
+        .chunks
+        .into_iter()
+        .map(|(c, f)| {
+            let meshes =
+                faces.remove(&c).unwrap_or_default().into_iter().map(|(m, f)| (m, mesh_of(f))).collect();
+            (c, f, meshes)
+        })
+        .collect();
+    Done { generation: job.generation, chunks }
+}
+
+/// Meshes chunks on its own thread, one job at a time.
+struct Mesher {
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    busy: bool,
+    dead: bool,
+}
+
+impl Mesher {
+    fn start() -> Self {
+        let (jobs, inbox) = channel::<Job>();
+        let (outbox, done) = channel();
+        let _ = std::thread::Builder::new().name("terrain".into()).spawn(move || {
+            for job in inbox {
+                if outbox.send(mesh_job(job)).is_err() {
+                    break;
+                }
+            }
+        });
+        Mesher { jobs, done, busy: false, dead: false }
+    }
+
+    fn poll(&mut self) -> Option<Done> {
+        if !self.busy {
+            return None;
+        }
+        match self.done.try_recv() {
+            Ok(done) => {
+                self.busy = false;
+                Some(done)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.busy = false;
+                self.dead = true;
+                None
+            }
+        }
+    }
+}
+
+fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
+    for (_, (_, entities)) in drawn.chunks.drain() {
+        for e in entities {
+            commands.entity(e).despawn();
+        }
+    }
+    if let Some(swap) = drawn.swap.take() {
+        for e in swap.old {
+            commands.entity(e).despawn();
+        }
+        for (_, mesh) in swap.waiting {
+            ready.forget(mesh);
+        }
+    }
+    drawn.generation += 1;
+    drawn.version = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_chunks(
+    drawn: &mut TerrainDrawn,
+    done: Done,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    textures: &MaterialTextures,
+    look: &dyn Fn(Material) -> PartAppearance,
+    ready: &crate::ready::MeshesReady,
+) {
     let mut swap = drawn.swap.take().unwrap_or(TerrainSwap {
         old: Vec::new(),
         new: Vec::new(),
         waiting: Vec::new(),
-        at: frame + SWAP_FRAMES,
+        at: drawn.frame + SWAP_FRAMES,
     });
-    for chunk in &redraw {
-        if let Some((_, entities)) = drawn.chunks.remove(chunk) {
+    for (chunk, fingerprint, chunk_meshes) in done.chunks {
+        if let Some((_, entities)) = drawn.chunks.remove(&chunk) {
             for e in entities {
                 if let Some(at) = swap.new.iter().position(|n| *n == e) {
                     swap.new.swap_remove(at);
@@ -610,20 +756,19 @@ pub(crate) fn sync_terrain(
                 }
             }
         }
-    }
-    let wanted: Vec<(i32, i32, i32)> = redraw.into_iter().filter(|c| now.contains_key(c)).collect();
-    for (chunk, faces) in draw_chunks(voxels, &wanted) {
-        let Some(fingerprint) = now.remove(&chunk) else { continue };
+        if fingerprint == 0 {
+            continue;
+        }
         let mut entities = Vec::new();
-        for (material, faces) in faces {
+        for (material, mesh) in chunk_meshes {
             let handle = drawn
                 .materials
                 .entry(material)
-                .or_insert_with(|| materials.add(material_for(&look(material), &textures)))
+                .or_insert_with(|| materials.add(material_for(&look(material), textures)))
                 .clone();
-            let mesh = meshes.add(mesh_of(faces));
-            ready.ask(mesh.id());
+            let mesh = meshes.add(mesh);
             let id = mesh.id();
+            ready.ask(id);
             let e = commands
                 .spawn((Mesh3d(mesh), MeshMaterial3d(handle), Transform::IDENTITY, Visibility::Hidden))
                 .id();
@@ -666,6 +811,19 @@ mod tests {
         let together = draw_chunks(&v, &chunks);
         for (chunk, faces) in together {
             assert_eq!(faces, chunk_drawing(&v, chunk));
+        }
+    }
+
+    #[test]
+    fn chunks_drawn_from_a_copy_match_the_whole() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(80.0, 40.0, 80.0), 72.0, Some(Material::Grass));
+        v.fill_ball(Vec3::new(60.0, 70.0, 60.0), 30.0, Some(Material::Water));
+        let some: Vec<_> = v.chunks().step_by(3).collect();
+        let copy = v.copy_around(&some);
+        for c in &some {
+            assert_eq!(copy.chunk_fingerprint(*c), v.chunk_fingerprint(*c));
+            assert_eq!(chunk_drawing(&copy, *c), chunk_drawing(&v, *c), "{c:?}");
         }
     }
 

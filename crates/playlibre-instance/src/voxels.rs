@@ -521,6 +521,30 @@ impl Voxels {
         self.chunks.keys().copied()
     }
 
+    /// A copy of just the given chunks and the chunks touching them.
+    pub fn copy_around(&self, chunks: &[(i32, i32, i32)]) -> Voxels {
+        let mut out = Voxels { version: self.version, ..Voxels::default() };
+        for &(cx, cy, cz) in chunks {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let key = (cx + dx, cy + dy, cz + dz);
+                        if out.chunks.contains_key(&key) {
+                            continue;
+                        }
+                        if let Some(cells) = self.chunks.get(&key) {
+                            out.chunks.insert(key, cells.clone());
+                            if let Some(print) = self.prints.get(&key) {
+                                out.prints.insert(key, *print);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// A number that changes when a chunk's cells do (0 for an empty chunk).
     pub fn chunk_fingerprint(&self, chunk: (i32, i32, i32)) -> u64 {
         match self.prints.get(&chunk) {
