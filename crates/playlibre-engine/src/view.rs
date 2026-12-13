@@ -977,6 +977,10 @@ pub struct RenderPlugin;
 
 impl Plugin for RenderPlugin {
     fn build(&self, app: &mut App) {
+        playlibre_script::drawn::set_loaders(
+            |name| crate::pictures::decode_png(&crate::pictures::bytes_for(name)?),
+            crate::mesh_files::corners,
+        );
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
@@ -984,6 +988,7 @@ impl Plugin for RenderPlugin {
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
+            .init_resource::<DrawnImages>()
             .init_resource::<SharedMaterials>()
             .init_resource::<crate::surfaces::SurfacePictures>()
             .init_resource::<crate::clusters::Clusters>()
@@ -998,6 +1003,7 @@ impl Plugin for RenderPlugin {
                     model_detail,
                     shape_detail,
                     crate::surfaces::use_surfaces,
+                    refresh_drawn_images,
                     use_mesh_textures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
@@ -2758,7 +2764,44 @@ struct MeshTextures {
     materials: std::collections::HashMap<(LookKey, String), Handle<StandardMaterial>>,
     /// Parts showing their colour until their picture arrives.
     waiting: std::collections::HashSet<Entity>,
+    drawn_waiting: bool,
     seen: crate::pictures::Seen,
+}
+
+#[derive(Resource, Default)]
+pub struct DrawnImages(std::collections::HashMap<String, (u64, Handle<Image>)>);
+
+impl DrawnImages {
+    fn get(&mut self, name: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
+        if let Some((_, handle)) = self.0.get(name) {
+            return Some(handle.clone());
+        }
+        let drawn = playlibre_script::drawn::image(name)?;
+        let handle = images.add(drawn_view(&drawn)?);
+        self.0.insert(name.to_owned(), (drawn.version, handle.clone()));
+        Some(handle)
+    }
+}
+
+fn drawn_view(drawn: &playlibre_script::drawn::Drawn) -> Option<Image> {
+    let [w, h] = drawn.size;
+    let pixels = drawn.rgba.get(..w * h * 4)?.to_vec();
+    crate::pictures::view_from_pixels(pixels, w as u32, h as u32, bevy::image::ImageSampler::linear(), false)
+}
+
+fn refresh_drawn_images(mut drawn: ResMut<DrawnImages>, mut images: ResMut<Assets<Image>>) {
+    drawn.0.retain(|name, (version, handle)| {
+        let Some(now) = playlibre_script::drawn::image(name) else {
+            return false;
+        };
+        if now.version != *version {
+            if let Some(image) = drawn_view(&now) {
+                let _ = images.insert(handle.id(), image);
+            }
+            *version = now.version;
+        }
+        true
+    });
 }
 
 /// A part that may wrap a picture over its model.
@@ -2773,6 +2816,7 @@ type TexturedPart = (
 fn use_mesh_textures(
     textures: Res<MaterialTextures>,
     mut cache: ResMut<MeshTextures>,
+    mut drawn: ResMut<DrawnImages>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
@@ -2782,7 +2826,8 @@ fn use_mesh_textures(
     // parts look again. Files from the Hub: the pictures that couldn't be
     // read are looked for again; the ones showing stay.
     let forget = cache.seen.check();
-    let mut arrived = forget != crate::pictures::Forget::Nothing;
+    let mut arrived = forget != crate::pictures::Forget::Nothing || cache.drawn_waiting;
+    cache.drawn_waiting = false;
     match forget {
         crate::pictures::Forget::All => {
             cache.loaded.clear();
@@ -2823,22 +2868,34 @@ fn use_mesh_textures(
             }
             continue;
         }
-        let picture = match cache.loaded.get(&texture.0) {
-            Some(picture) => picture.clone(),
-            None => {
-                if !cache.loading.contains_key(&texture.0) {
-                    let name = texture.0.clone();
-                    let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-                    let task = pool.spawn(async move {
-                        let bytes = crate::pictures::bytes_for(&name)?;
-                        crate::pictures::decode_for_view(&bytes, bevy::image::ImageSampler::linear())
-                    });
-                    cache.loading.insert(texture.0.clone(), task);
-                }
-                // Its colour until the picture is ready.
+        let picture = if texture.0.starts_with(playlibre_script::drawn::PREFIX) {
+            let picture = drawn.get(&texture.0, &mut images);
+            if picture.is_none() {
+                cache.drawn_waiting = true;
                 cache.waiting.insert(entity);
                 handle.0 = shared.get(&appearance, &textures, &mut materials);
                 continue;
+            }
+            picture
+        } else {
+            match cache.loaded.get(&texture.0) {
+                Some(picture) => picture.clone(),
+                None => {
+                    if !cache.loading.contains_key(&texture.0) {
+                        let name = texture.0.clone();
+                        let pool =
+                            bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+                        let task = pool.spawn(async move {
+                            let bytes = crate::pictures::bytes_for(&name)?;
+                            crate::pictures::decode_for_view(&bytes, bevy::image::ImageSampler::linear())
+                        });
+                        cache.loading.insert(texture.0.clone(), task);
+                    }
+                    // Its colour until the picture is ready.
+                    cache.waiting.insert(entity);
+                    handle.0 = shared.get(&appearance, &textures, &mut materials);
+                    continue;
+                }
             }
         };
         cache.waiting.remove(&entity);
@@ -3979,6 +4036,7 @@ fn sync_decals(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<DecalPictures>,
+    mut editable: ResMut<DrawnImages>,
     mut sync: Local<DecalSync>,
     mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
     own: Res<SelfFade>,
@@ -4085,24 +4143,28 @@ fn sync_decals(
     let pictures = &mut *pictures;
     let mut material_for = |look: &DecalLook| -> Option<Handle<StandardMaterial>> {
         let key = (look.picture.clone(), look.tiles.is_some());
-        let picture = pictures
-            .loaded
-            .entry(key)
-            .or_insert_with(|| {
-                let sampler = if look.tiles.is_some() {
-                    ImageSampler::Descriptor(ImageSamplerDescriptor {
-                        address_mode_u: ImageAddressMode::Repeat,
-                        address_mode_v: ImageAddressMode::Repeat,
-                        ..ImageSamplerDescriptor::linear()
-                    })
-                } else {
-                    ImageSampler::linear()
-                };
-                let bytes = crate::pictures::bytes_for(&look.picture)?;
-                let image = crate::pictures::decode_for_view(&bytes, sampler)?;
-                Some(images.add(image))
-            })
-            .clone()?;
+        let picture = if look.picture.starts_with(playlibre_script::drawn::PREFIX) {
+            editable.get(&look.picture, &mut images)?
+        } else {
+            pictures
+                .loaded
+                .entry(key)
+                .or_insert_with(|| {
+                    let sampler = if look.tiles.is_some() {
+                        ImageSampler::Descriptor(ImageSamplerDescriptor {
+                            address_mode_u: ImageAddressMode::Repeat,
+                            address_mode_v: ImageAddressMode::Repeat,
+                            ..ImageSamplerDescriptor::linear()
+                        })
+                    } else {
+                        ImageSampler::linear()
+                    };
+                    let bytes = crate::pictures::bytes_for(&look.picture)?;
+                    let image = crate::pictures::decode_for_view(&bytes, sampler)?;
+                    Some(images.add(image))
+                })
+                .clone()?
+        };
         let handle = pictures.materials.entry(DecalKey::of(&picture, look)).or_insert_with(|| {
             let t = look.tint;
             materials.add(StandardMaterial {

@@ -4509,17 +4509,17 @@ local mesh_count = 0
 -- reading it back and the queries on it work.
 local mesh_sources = setmetatable({}, { __mode = "k" })
 local function draw_mesh(part, source)
-	local flat = source.corners()
-	if #flat < 9 then
+	local flat, per = source.corners()
+	if #flat < per * 3 then
 		return
 	end
 	local lo = Vector3.new(math.huge, math.huge, math.huge)
 	local hi = -lo
-	for i = 1, #flat, 3 do
+	for i = 1, #flat, per do
 		local v = Vector3.new(flat[i], flat[i + 1], flat[i + 2])
 		lo, hi = lo:Min(v), hi:Max(v)
 	end
-	local id = L.triangles_id(flat)
+	local id = if per == 8 then L.shaded_id(flat) else L.triangles_id(flat)
 	if not id then
 		return
 	end
@@ -4589,18 +4589,29 @@ local function editable_mesh()
 	local source = { parts = setmetatable({}, { __mode = "k" }) }
 	function source.corners()
 		local out = {}
+		local shaded = next(face_uvs) ~= nil or next(face_normals) ~= nil
 		for _, id in ipairs(keys(faces)) do
 			local f = faces[id]
 			local a, b, c = verts[f[1]], verts[f[2]], verts[f[3]]
 			if a and b and c then
-				for _, v in ipairs({ a, b, c }) do
+				local fn, fu = face_normals[id] or {}, face_uvs[id] or {}
+				for i, v in ipairs({ a, b, c }) do
 					table.insert(out, v.X)
 					table.insert(out, v.Y)
 					table.insert(out, v.Z)
+					if shaded then
+						local n = normals[fn[i]] or Vector3.zero
+						local uv = uvs[fu[i]] or Vector2.zero
+						table.insert(out, n.X)
+						table.insert(out, n.Y)
+						table.insert(out, n.Z)
+						table.insert(out, uv.X)
+						table.insert(out, uv.Y)
+					end
 				end
 			end
 		end
-		return out
+		return out, if shaded then 8 else 3
 	end
 	local pending = false
 	local function changed()
@@ -4623,6 +4634,10 @@ local function editable_mesh()
 			"SetFaceVertices",
 			"RemoveVertex",
 			"RemoveUnused",
+			"SetNormal",
+			"SetUV",
+			"SetFaceNormals",
+			"SetFaceUVs",
 		}) do
 			local f = def.methods[name]
 			def.methods[name] = function(...)
@@ -4805,6 +4820,57 @@ local function editable_mesh()
 	}), "editablemesh:" .. mesh_count)
 	mesh_sources[obj] = source
 	return obj
+end
+
+local function picture_of(v)
+	local key = type(v) == "table" and v.Object and editable_keys[v.Object]
+	if key then
+		return "editable://" .. key
+	end
+	return type(v) == "table" and v.Uri or ""
+end
+add(setters, "MeshPart", {
+	MeshContent = function(self, v, s)
+		local old = s.values.__mesh
+		local was = type(old) == "table" and old.Object and mesh_sources[old.Object]
+		if was then
+			was.parts[self] = nil
+		end
+		s.values.__mesh = v
+		local source = type(v) == "table" and v.Object and mesh_sources[v.Object]
+		if source then
+			draw_mesh(self, source)
+		else
+			pcall(function()
+				self.MeshId = picture_of(v)
+			end)
+		end
+	end,
+	TextureContent = function(self, v, s)
+		s.values.__texture = v
+		self.TextureID = picture_of(v)
+	end,
+})
+add(getters, "MeshPart", {
+	MeshContent = function(self, s)
+		return stored(s, "__mesh", { SourceType = "Uri", Uri = self.MeshId })
+	end,
+	TextureContent = function(self, s)
+		return stored(s, "__texture", { SourceType = "Uri", Uri = self.TextureID })
+	end,
+})
+for _, name in ipairs({ "TextureContent", "ColorMapContent" }) do
+	add(setters, "Decal", {
+		[name] = function(self, v, s)
+			s.values.__texture = v
+			self.Texture = picture_of(v)
+		end,
+	})
+	add(getters, "Decal", {
+		[name] = function(self, s)
+			return stored(s, "__texture", { SourceType = "Uri", Uri = self.Texture })
+		end,
+	})
 end
 
 
@@ -5017,14 +5083,61 @@ local SERVICES = {
 			CreateEditableImage = function(_, options)
 				return editable_image(options and options.Size)
 			end,
-			CreateEditableImageAsync = function(_, _content, options)
-				return editable_image(options and options.Size)
+			CreateEditableImageAsync = function(_, content, options)
+				local obj = type(content) == "table" and content.Object
+				if obj and editable_keys[obj] then
+					return obj:Copy()
+				end
+				local uri = type(content) == "table" and content.Uri or type(content) == "string" and content
+				local w, h, pixels
+				if type(uri) == "string" then
+					w, h, pixels = L.load_picture(uri)
+				end
+				if not pixels then
+					return editable_image(options and options.Size)
+				end
+				local img = editable_image(Vector2.new(w, h))
+				img:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), pixels)
+				return img
 			end,
 			CreateEditableMesh = function()
 				return editable_mesh()
 			end,
-			CreateEditableMeshAsync = function()
-				return editable_mesh()
+			CreateEditableMeshAsync = function(_, content)
+				local obj = type(content) == "table" and content.Object
+				local source = obj and mesh_sources[obj]
+				local uri = type(content) == "table" and content.Uri or type(content) == "string" and content
+				local flat, per
+				if source then
+					flat, per = source.corners()
+				elseif type(uri) == "string" then
+					flat, per = L.load_mesh(uri), 8
+				end
+				local mesh = editable_mesh()
+				if not flat then
+					return mesh
+				end
+				local seen = {}
+				for t = 1, #flat - per * 3 + 1, per * 3 do
+					local ids, ns, us = {}, {}, {}
+					for c = 0, 2 do
+						local i = t + c * per
+						local p = Vector3.new(flat[i], flat[i + 1], flat[i + 2])
+						local key = tostring(p)
+						seen[key] = seen[key] or mesh:AddVertex(p)
+						ids[c + 1] = seen[key]
+						if per == 8 then
+							ns[c + 1] = mesh:AddNormal(Vector3.new(flat[i + 3], flat[i + 4], flat[i + 5]))
+							us[c + 1] = mesh:AddUV(Vector2.new(flat[i + 6], flat[i + 7]))
+						end
+					end
+					local f = mesh:AddTriangle(ids[1], ids[2], ids[3])
+					if per == 8 then
+						mesh:SetFaceNormals(f, ns)
+						mesh:SetFaceUVs(f, us)
+					end
+				end
+				return mesh
 			end,
 			CreateMeshPartAsync = function(_, c)
 				local part = Instance.new("MeshPart")

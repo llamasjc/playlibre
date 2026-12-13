@@ -319,6 +319,10 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|_, corners: Vec<f32>| Ok(playlibre_instance::solid::triangles_id(&corners)))?,
     )?;
     layer.set(
+        "shaded_id",
+        lua.create_function(|_, corners: Vec<f32>| Ok(playlibre_instance::solid::shaded_id(&corners)))?,
+    )?;
+    layer.set(
         "set_sound_group",
         lua.create_function(|lua, (sound, group): (Value, Value)| {
             let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };
@@ -586,6 +590,16 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     )?;
     // A name for a new drawn picture, unique across every script runtime.
     layer.set("editable_key", lua.create_function(|_, ()| Ok(crate::drawn::new_key()))?)?;
+    layer.set(
+        "load_picture",
+        lua.create_function(|lua, name: String| {
+            let Some(([w, h], rgba)) = crate::drawn::load_picture(&name) else {
+                return Ok((None, None, None));
+            };
+            Ok((Some(w), Some(h), Some(lua.create_buffer(rgba)?)))
+        })?,
+    )?;
+    layer.set("load_mesh", lua.create_function(|_, name: String| Ok(crate::drawn::load_mesh(&name)))?)?;
     // A script's drawn picture changed: hand its pixels to the renderer.
     layer.set(
         "editable_store",

@@ -49,3 +49,37 @@ pub(crate) fn forget(key: &str) {
         images.remove(key);
     }
 }
+
+pub type PictureLoader = fn(&str) -> Option<([usize; 2], Vec<u8>)>;
+pub type MeshLoader = fn(&str) -> Option<Vec<f32>>;
+
+static LOADERS: std::sync::OnceLock<(PictureLoader, MeshLoader)> = std::sync::OnceLock::new();
+
+pub fn set_loaders(picture: PictureLoader, mesh: MeshLoader) {
+    let _ = LOADERS.set((picture, mesh));
+}
+
+pub(crate) fn load_picture(name: &str) -> Option<([usize; 2], Vec<u8>)> {
+    if let Some(drawn) = image(name) {
+        return Some((drawn.size, drawn.rgba.clone()));
+    }
+    (LOADERS.get()?.0)(name)
+}
+
+pub(crate) fn load_mesh(name: &str) -> Option<Vec<f32>> {
+    use playlibre_instance::solid;
+    if let Some(corners) = solid::shaded(name) {
+        return Some(corners);
+    }
+    if let Some(corners) = solid::triangles(name) {
+        return Some(
+            corners
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2], 0.0, 0.0, 0.0, 0.0, 0.0])
+                .collect(),
+        );
+    }
+    (LOADERS.get()?.1)(name)
+}

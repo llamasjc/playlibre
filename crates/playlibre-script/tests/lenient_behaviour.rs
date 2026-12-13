@@ -303,6 +303,39 @@ fn editable_meshes_draw_as_mesh_parts() {
 }
 
 #[test]
+fn editable_meshes_carry_uvs_and_take_pictures() {
+    let rt = runtime();
+    run(
+        &rt,
+        r##"
+        local assets = game:GetService("AssetService")
+        local mesh = assets:CreateEditableMesh()
+        local a = mesh:AddVertex(Vector3.new(0, 0, 0))
+        local b = mesh:AddVertex(Vector3.new(2, 0, 0))
+        local c = mesh:AddVertex(Vector3.new(0, 2, 0))
+        local f = mesh:AddTriangle(a, b, c)
+        mesh:SetFaceUVs(f, { mesh:AddUV(Vector2.new(0, 0)), mesh:AddUV(Vector2.new(1, 0)), mesh:AddUV(Vector2.new(0, 1)) })
+        local part = Instance.new("MeshPart")
+        part.MeshContent = Content.fromObject(mesh)
+        print(string.sub(part.MeshId, 1, 6), part.Size)
+        local img = assets:CreateEditableImage({ Size = Vector2.new(2, 2) })
+        part.TextureContent = Content.fromObject(img)
+        print(string.sub(part.TextureID, 1, 11), part.TextureContent.Object == img)
+        local decal = Instance.new("Decal")
+        decal.ColorMapContent = Content.fromObject(img)
+        print(decal.Texture == part.TextureID)
+        local copy = assets:CreateEditableMeshAsync(Content.fromObject(mesh))
+        print(#copy:GetVertices(), #copy:GetFaces(), copy:GetUV(copy:GetFaceUVs(copy:GetFaces()[1])[2]))
+        local again = assets:CreateEditableMeshAsync(part.MeshId)
+        print(#again:GetFaces())
+        local pic = assets:CreateEditableImageAsync(Content.fromObject(img))
+        print(pic.Size)
+    "##,
+    );
+    assert_eq!(printed(&rt), ["tris8: 2, 2, 0.05", "editable:// true", "true", "3 1 1, 0", "1", "2, 2"]);
+}
+
+#[test]
 fn editable_images_draw_and_reshape() {
     let rt = runtime();
     run(

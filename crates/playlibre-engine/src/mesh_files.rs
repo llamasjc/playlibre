@@ -298,6 +298,17 @@ pub fn load(name: &str) -> Option<Model> {
     if let Some(corners) = playlibre_instance::solid::triangles(name) {
         return fit(corners.as_chunks::<3>().0.iter().map(|c| (Vec3::from_array(*c), None, None)).collect());
     }
+    if let Some(corners) = playlibre_instance::solid::shaded(name) {
+        return fit(corners
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let n = Vec3::new(c[3], c[4], c[5]);
+                (Vec3::new(c[0], c[1], c[2]), Some(Vec2::new(c[6], c[7])), (n != Vec3::ZERO).then_some(n))
+            })
+            .collect());
+    }
     if let Some(file) = name.strip_suffix(crate::view::NATURAL) {
         return load(file).map(Model::natural);
     }
@@ -310,6 +321,20 @@ pub fn load(name: &str) -> Option<Model> {
         return None;
     };
     parse(&bytes)
+}
+
+pub fn corners(name: &str) -> Option<Vec<f32>> {
+    let model = load(name)?;
+    let mut out = Vec::with_capacity(model.positions.len() * 8);
+    for (i, p) in model.positions.iter().enumerate() {
+        let p = Vec3::from_array(*p) * model.size;
+        let n = model.normals.get(i).map_or(Vec3::ZERO, |n| {
+            (Vec3::from_array(*n) / model.size.max(Vec3::splat(1e-4))).normalize_or_zero()
+        });
+        let uv = model.uvs.get(i).copied().unwrap_or_default();
+        out.extend([p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1]]);
+    }
+    Some(out)
 }
 
 /// A shape a script made from parts (see [`playlibre_instance::solid`]).

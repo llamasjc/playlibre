@@ -531,12 +531,31 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// A `MeshId` holding the triangles themselves, nine numbers (three corners) each.
 pub fn triangles_id(corners: &[f32]) -> Option<String> {
-    if corners.is_empty() || !corners.len().is_multiple_of(9) || corners.len() / 9 > MOST_TRIANGLES {
+    pack(TRIANGLES, corners, 9)
+}
+
+/// The corners a `MeshId` from [`triangles_id`] holds.
+pub fn triangles(mesh_id: &str) -> Option<Vec<f32>> {
+    unpack(mesh_id.strip_prefix(TRIANGLES)?, 9)
+}
+
+pub const SHADED: &str = "tris8:";
+
+pub fn shaded_id(corners: &[f32]) -> Option<String> {
+    pack(SHADED, corners, 24)
+}
+
+pub fn shaded(mesh_id: &str) -> Option<Vec<f32>> {
+    unpack(mesh_id.strip_prefix(SHADED)?, 24)
+}
+
+fn pack(prefix: &str, corners: &[f32], per: usize) -> Option<String> {
+    if corners.is_empty() || !corners.len().is_multiple_of(per) || corners.len() / per > MOST_TRIANGLES {
         return None;
     }
     let bytes: Vec<u8> = corners.iter().flat_map(|f| f.to_le_bytes()).collect();
-    let mut out = String::with_capacity(TRIANGLES.len() + bytes.len().div_ceil(3) * 4);
-    out.push_str(TRIANGLES);
+    let mut out = String::with_capacity(prefix.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str(prefix);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
         for i in 0..=chunk.len() {
@@ -546,9 +565,8 @@ pub fn triangles_id(corners: &[f32]) -> Option<String> {
     Some(out)
 }
 
-/// The corners a `MeshId` from [`triangles_id`] holds.
-pub fn triangles(mesh_id: &str) -> Option<Vec<f32>> {
-    let text = mesh_id.strip_prefix(TRIANGLES)?.as_bytes();
+fn unpack(text: &str, per: usize) -> Option<Vec<f32>> {
+    let text = text.as_bytes();
     let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
     for chunk in text.chunks(4) {
         let mut n = 0u32;
@@ -560,7 +578,7 @@ pub fn triangles(mesh_id: &str) -> Option<Vec<f32>> {
             bytes.push((n >> (16 - 8 * i)) as u8);
         }
     }
-    if bytes.len() % 36 != 0 || bytes.is_empty() {
+    if bytes.len() % (per * 4) != 0 || bytes.is_empty() {
         return None;
     }
     let out: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
@@ -575,5 +593,9 @@ mod triangle_tests {
         let id = super::triangles_id(&corners).unwrap();
         assert_eq!(super::triangles(&id).unwrap(), corners);
         assert!(super::triangles_id(&corners[..8]).is_none());
+        let shaded: Vec<f32> = (0..24).map(|i| i as f32 / 4.0).collect();
+        let id = super::shaded_id(&shaded).unwrap();
+        assert_eq!(super::shaded(&id).unwrap(), shaded);
+        assert!(super::triangles(&id).is_none());
     }
 }
