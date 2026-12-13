@@ -43,5 +43,8 @@ rapier3d = { workspace = true, features = ["parallel"] }
 texture2ddecoder = "0.1"
 binrw = "0.15"
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

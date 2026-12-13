@@ -609,3 +609,50 @@ fn a_long_game_of_things_made_and_destroyed_does_not_keep_growing() {
     assert!(late.2 < early.2 + 2000, "the host's records keep growing: {early:?} -> {late:?}");
     assert!(late.3 < early.3 + 2000, "the joined records keep growing: {early:?} -> {late:?}");
 }
+
+#[test]
+fn a_slow_connection_stays_quick_to_answer_while_much_moves() {
+    let mut tree = game();
+    let ws = tree.workspace();
+    tree.set(ws, Property::StreamingEnabled, PropertyValue::Bool(true)).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Spin",
+        r#"
+        local parts = {}
+        for i = 1, 600 do
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = Vector3.new(1, 1, 1)
+            p.Position = Vector3.new(i % 40 * 3 - 60, 5, i // 40 * 3 - 20)
+            p.Parent = workspace
+            parts[i] = p
+        end
+        local t = 0
+        game:GetService("RunService").Heartbeat:Connect(function(dt)
+            t += dt
+            for i, p in parts do
+                p.Position = Vector3.new(i % 40 * 3 - 60, 5 + math.sin(t * 3 + i), i // 40 * 3 - 20)
+            end
+        end)
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let slow = Weather { bandwidth: Some(48_000), ..Weather::CLEAR };
+    let proxy = Proxy::start(host_addr(&host), slow, 9);
+    let mut guests = vec![join(&proxy.address(), "Slow")];
+    wait_for(&mut host, &mut guests, 60.0, "the player to join", |_, g| joined(g));
+    run(&mut host, &mut guests, 6.0);
+    guests[0].runtime().run("ask", "print('answer', game.ReplicatedStorage.Ask:InvokeServer(21))").unwrap();
+    let asked = Instant::now();
+    let mut log = Vec::new();
+    while !log.iter().any(|l: &String| l.contains("answer") && l.contains("42")) {
+        assert!(asked.elapsed() < Duration::from_secs(30), "no answer: {log:?}");
+        tick(&mut host, &mut guests);
+        said(&mut guests[0], &mut log);
+    }
+    assert!(asked.elapsed() < Duration::from_secs(3), "answered after {:?}", asked.elapsed());
+}

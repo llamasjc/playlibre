@@ -200,13 +200,18 @@ fn pipe(
         let mut last_due = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
         let mut open = true;
+        let mut queued = 0usize;
         loop {
             if control.cut.load(Ordering::Relaxed) {
                 let _ = from.shutdown(Shutdown::Both);
                 let _ = to.shutdown(Shutdown::Both);
                 return;
             }
-            if open {
+            // A link holds only so much: past that, the sender has to wait.
+            let room = weather.lock().unwrap().bandwidth.is_none_or(|b| queued < b as usize / 4);
+            if open && !room {
+                std::thread::sleep(Duration::from_millis(1));
+            } else if open {
                 match from.read(&mut buf) {
                     Ok(0) => open = false,
                     Ok(n) => {
@@ -228,6 +233,7 @@ fn pipe(
                             }
                             due = due.max(last_due);
                             last_due = due;
+                            queued += piece.len();
                             waiting.push_back((due, piece.to_vec()));
                         }
                     }
@@ -241,6 +247,7 @@ fn pipe(
             if control.vanished.load(Ordering::Relaxed) {
                 // Gone quiet: what was on the way is lost, and nobody hangs up.
                 waiting.clear();
+                queued = 0;
                 continue;
             }
             let held = control.held_until.lock().unwrap().is_some_and(|until| Instant::now() < until);
@@ -250,6 +257,7 @@ fn pipe(
             let now = Instant::now();
             while waiting.front().is_some_and(|(due, _)| *due <= now) {
                 let (_, piece) = waiting.pop_front().unwrap();
+                queued -= piece.len();
                 if to.write_all(&piece).is_err() {
                     let _ = from.shutdown(Shutdown::Both);
                     return;

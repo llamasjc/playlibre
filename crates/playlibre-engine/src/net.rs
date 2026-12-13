@@ -72,6 +72,14 @@ const PACKED_HEAD: usize = 5;
 const MAX_BACKLOG: usize = 64 * 1024 * 1024;
 const MAX_QUEUED: usize = 100_000;
 const SEND_AHEAD: usize = 2 * 1024 * 1024;
+/// A player's connection is behind when more than this much is unsent, or
+/// on the way and not yet taken in, past what it took in over the last
+/// [`RATE_TIME`]: its changes wait and go together once it catches up,
+/// instead of every step's piling up on the way.
+const BEHIND: usize = 64 * 1024;
+const RATE_TIME: Duration = Duration::from_secs(1);
+/// How many frames apart a joined computer says how far it has got.
+const GOT_EVERY: u64 = 3;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
 const APPLY_BUDGET: Duration = Duration::from_millis(8);
@@ -839,6 +847,28 @@ impl Conn {
     }
 }
 
+/// Has the system hold only a little of what is sent and not yet on the
+/// way, so a slow player's backlog shows here (see [`BEHIND`]).
+#[allow(unsafe_code)]
+fn keep_little_unsent(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let most: libc::c_int = 128 * 1024;
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&raw const most).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
+}
+
 /// How long the next message in `received` is, once it has all arrived:
 /// up to its newline, or a [`PACKED`] one by its length. `Some(None)` for
 /// one longer than `limit`.
@@ -1055,6 +1085,12 @@ struct Peer {
     from: Option<SocketAddr>,
     account: Option<String>,
     queue: VecDeque<Out>,
+    /// Events and answers kept back while the connection is behind.
+    held: Vec<Json>,
+    /// Steps sent on the connection that they haven't said they took in,
+    /// with their sizes, and the sizes of those taken in lately.
+    unheard: VecDeque<(u64, usize)>,
+    heard: VecDeque<(Instant, usize)>,
     world: Option<Receiver<Vec<std::sync::Arc<[u8]>>>>,
     /// When they connected.
     since: Instant,
@@ -1107,6 +1143,9 @@ impl Peer {
             from,
             account: None,
             queue: VecDeque::new(),
+            held: Vec::new(),
+            unheard: VecDeque::new(),
+            heard: VecDeque::new(),
             world: None,
             since: now,
             messages: Allowance::new(GUEST_MESSAGES_PER_SECOND, GUEST_MESSAGE_BURST, now),
@@ -1158,6 +1197,49 @@ impl Peer {
             && let Some(datagram) = lane.seal(br#"{"t":"hi"}"#, now)
         {
             let _ = udp.send_to(&datagram, to);
+        }
+    }
+
+    fn behind(&self) -> bool {
+        let on_way: usize = self.unheard.iter().map(|(_, n)| n).sum();
+        let rate: usize = self.heard.iter().map(|(_, n)| n).sum();
+        !self.queue.is_empty() || self.conn.unsent_len() > BEHIND || on_way > BEHIND.max(rate)
+    }
+
+    fn sent_step(&mut self, step: u64, bytes: usize) {
+        match self.unheard.back_mut() {
+            Some((s, n)) if *s == step => *n += bytes,
+            _ => {
+                if self.unheard.len() >= MAX_QUEUED {
+                    self.unheard.pop_front();
+                }
+                self.unheard.push_back((step, bytes));
+            }
+        }
+    }
+
+    /// They took in everything up to `step`.
+    fn took(&mut self, step: u64, now: Instant) {
+        while let Some(&(s, n)) = self.unheard.front()
+            && s <= step
+        {
+            self.unheard.pop_front();
+            self.heard.push_back((now, n));
+        }
+        while self.heard.front().is_some_and(|(at, _)| now.duration_since(*at) > RATE_TIME) {
+            self.heard.pop_front();
+        }
+    }
+
+    /// Sends `message` now, or once the connection catches up when `wait`.
+    fn send_or_hold(&mut self, message: Json, wait: bool) {
+        if wait {
+            self.held.push(message);
+            if self.held.len() > MAX_QUEUED {
+                self.conn.closed = true;
+            }
+        } else {
+            self.send(message);
         }
     }
 
@@ -1291,6 +1373,8 @@ pub(crate) struct Joined {
     parts_at: Option<Instant>,
     parts_full_at: Option<Instant>,
     stream_step: u64,
+    /// The newest step taken in from the connection, and the one last told the host.
+    taken: (u64, u64),
     /// The host's clock when the `rep` lines being read now were written
     /// (hosts before 0.1.30 don't say).
     stream_clock: Option<f64>,
@@ -1912,40 +1996,44 @@ impl StepChanges {
     /// by datagram, and when it was made.
     fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant, near: Option<Vec3>) {
         let step = self.step;
+        let behind = peer.behind();
         let kept = near
             .map(|at| self.motion.iter().filter(|m| nearby(step, m, at)).copied().collect::<Vec<_>>())
             .filter(|kept| kept.len() < self.motion.len());
         let line = self.fast_line();
         self.send_step(peer, line);
-        let Some(motion) = kept else {
-            let fast = self.motion.is_empty()
-                || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-            if !fast && let Some(moves) = self.moves_message() {
-                peer.send_encoded(moves);
-            }
-            if fast {
-                for datagram in &self.datagrams {
-                    peer.send_fast(udp, datagram, now);
-                }
-            }
+        if behind {
             return;
-        };
-        let datagrams = motion_datagrams(step, self.clock, &motion);
-        let fast = motion.is_empty() || (datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-        if !fast && let Some(moves) = deflate(&motion_message(step, self.clock, &motion)) {
-            peer.send_encoded(moves.into());
         }
+        let datagrams = kept.as_ref().map(|motion| motion_datagrams(step, self.clock, motion));
+        let (empty, count) = match (&kept, &datagrams) {
+            (Some(motion), Some(datagrams)) => (motion.is_empty(), datagrams.len()),
+            _ => (self.motion.is_empty(), self.datagrams.len()),
+        };
+        let fast = empty || (count <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
         if fast {
-            for datagram in &datagrams {
+            for datagram in datagrams.as_ref().unwrap_or(&self.datagrams) {
                 peer.send_fast(udp, datagram, now);
             }
+            return;
+        }
+        let moves = match &kept {
+            Some(motion) => deflate(&motion_message(step, self.clock, motion)).map(Into::into),
+            None => self.moves_message(),
+        };
+        if let Some(moves) = moves {
+            let bytes = moves.len();
+            peer.send_encoded(moves);
+            peer.sent_step(step, bytes);
         }
     }
 
     fn send_step(&self, peer: &mut Peer, line: Option<std::sync::Arc<[u8]>>) {
         if let Some(line) = line {
             peer.send(json!({ "t": "at", "s": self.step, "c": clock_json(self.clock) }));
+            let bytes = line.len();
             peer.send_encoded(line);
+            peer.sent_step(self.step, bytes);
         }
     }
 }
@@ -3418,6 +3506,7 @@ impl PlaySession {
             parts_at: None,
             parts_full_at: None,
             stream_step: 0,
+            taken: (0, 0),
             stream_clock: None,
             moves: 0,
             warps: 0,
@@ -3773,6 +3862,7 @@ impl PlaySession {
         let now = Instant::now();
         for _ in 0..MOST_ACCEPTS {
             let Ok((stream, from)) = host.listener.accept() else { break };
+            keep_little_unsent(&stream);
             // With a tunnel, everyone comes through it (and so has a proved
             // id and needs the code), unless the host asked otherwise.
             if host.who.is_some() && !host.network_joins && !from.ip().is_loopback() {
@@ -3963,6 +4053,10 @@ impl PlaySession {
                 };
                 if kind == "ka" {
                     peer.conn.keeps_alive = true;
+                    continue;
+                }
+                if kind == "got" {
+                    peer.took(message.get("s").and_then(Json::as_u64).unwrap_or(0), now);
                     continue;
                 }
                 if kind == "reach" {
@@ -4441,8 +4535,9 @@ impl PlaySession {
                     );
                 }
             }
-            let ops = peer.stream.delta_streamed(&t, &focus);
-            if peer.fresh {
+            let wait = !peer.fresh && peer.behind();
+            if !wait && peer.fresh {
+                let ops = peer.stream.delta_streamed(&t, &focus);
                 let services: Map<String, Json> = SHARED
                     .iter()
                     .filter_map(|c| Some((c.file_name().to_owned(), bits(t.service(*c)?))))
@@ -4455,8 +4550,14 @@ impl PlaySession {
                 peer.fresh = false;
                 // Moves seen while sending the world are in it already.
                 peer.stream.take_motion(host_clock());
-            } else {
+            } else if !wait {
+                let ops = peer.stream.delta_streamed(&t, &focus);
                 StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now, None);
+            }
+            if !wait {
+                for message in std::mem::take(&mut peer.held) {
+                    peer.send(message);
+                }
             }
             for message in &messages {
                 match message {
@@ -4464,15 +4565,19 @@ impl PlaySession {
                         if to.is_none_or(|p| p == player) =>
                     {
                         let event = json!({ "t": "event", "r": bits(*remote), "a": args });
-                        let fast = playlibre_script::is_unreliable(&t, *remote)
+                        let fast = !wait
+                            && playlibre_script::is_unreliable(&t, *remote)
                             && serde_json::to_vec(&event)
                                 .is_ok_and(|body| peer.send_fast(host.udp.as_ref(), &body, now));
                         if !fast {
-                            peer.send(event);
+                            peer.send_or_hold(event, wait);
                         }
                     }
                     NetMessage::InvokeResult { call, player: to, ok, values } if *to == player => {
-                        peer.send(json!({ "t": "result", "call": call, "ok": ok, "a": values }));
+                        peer.send_or_hold(
+                            json!({ "t": "result", "call": call, "ok": ok, "a": values }),
+                            wait,
+                        );
                     }
                     _ => {}
                 }
@@ -4514,6 +4619,9 @@ impl PlaySession {
                 Incoming::Rep(ops) => (Json::Null, Some(ops)),
                 Incoming::Moves(body) => {
                     let at = Instant::now();
+                    if let Some((step, ..)) = read_motion(&body) {
+                        joined.taken.0 = joined.taken.0.max(step);
+                    }
                     joined.take_moves(&mut tree.borrow_mut(), &body);
                     applying += at.elapsed().as_secs_f64();
                     continue;
@@ -4534,6 +4642,7 @@ impl PlaySession {
                 "at" => {
                     if let Some(step) = message.get("s").and_then(Json::as_u64) {
                         joined.stream_step = step;
+                        joined.taken.0 = joined.taken.0.max(step);
                     }
                     joined.stream_clock = message.get("c").and_then(Json::as_f64);
                     if let Some(clock) = joined.stream_clock {
@@ -4841,6 +4950,10 @@ impl PlaySession {
         t.slowest_apply = t.slowest_apply.max(slowest_apply);
         t.most_waiting = t.most_waiting.max(waiting);
 
+        if joined.taken.0 > joined.taken.1 && joined.clock.frames % GOT_EVERY == 0 {
+            joined.conn.send(&json!({ "t": "got", "s": joined.taken.0 }));
+            joined.taken.1 = joined.taken.0;
+        }
         // What came on the datagram lane: moves of the host's parts, and
         // unreliable events.
         for body in joined.receive_fast(Instant::now()) {
