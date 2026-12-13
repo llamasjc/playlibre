@@ -1653,6 +1653,7 @@ pub(crate) struct Motion {
     /// datagrams always carry both).
     shifted: bool,
     turned: bool,
+    stop: bool,
 }
 
 /// An instance whose moves go out apart: when it last moved, and whether
@@ -1844,15 +1845,7 @@ impl StepChanges {
 
     fn full_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
         let (ops, motion, settled) = (&self.ops, &self.motion, &self.settled);
-        self.full
-            .get_or_insert_with(|| {
-                let mut writer = OpWriter::default();
-                let mut all: Vec<Op> = ops.clone();
-                all.extend(motion.iter().filter_map(|m| motion_op(&mut writer, m)));
-                all.extend(settled.iter().cloned());
-                (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
-            })
-            .clone()
+        self.full.get_or_insert_with(|| full_line(ops, motion, settled)).clone()
     }
 
     /// Sends the step to `peer`: the moves on its datagram lane when that
@@ -1860,21 +1853,65 @@ impl StepChanges {
     /// `at` with the step's number and the host's clock, so the joined
     /// computer can tell a move in it from a newer one that came by
     /// datagram, and when it was made.
-    fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant) {
-        let fast =
-            self.motion.is_empty() || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
-        let line = if fast { self.fast_line() } else { self.full_line() };
-        if let Some(line) = line {
-            peer.send(json!({ "t": "at", "s": self.step, "c": clock_json(self.clock) }));
-            peer.send_encoded(line);
-        }
+    fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant, near: Option<Vec3>) {
+        let step = self.step;
+        let kept = near
+            .map(|at| self.motion.iter().filter(|m| nearby(step, m, at)).copied().collect::<Vec<_>>())
+            .filter(|kept| kept.len() < self.motion.len());
+        let Some(motion) = kept else {
+            let fast = self.motion.is_empty()
+                || (self.datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
+            let line = if fast { self.fast_line() } else { self.full_line() };
+            self.send_step(peer, line);
+            if fast {
+                for datagram in &self.datagrams {
+                    peer.send_fast(udp, datagram, now);
+                }
+            }
+            return;
+        };
+        let datagrams = motion_datagrams(step, self.clock, &motion);
+        let fast = motion.is_empty() || (datagrams.len() <= MOTION_DATAGRAMS && peer.lane_ready(udp, now));
+        let line = if fast { self.fast_line() } else { full_line(&self.ops, &motion, &self.settled) };
+        self.send_step(peer, line);
         if fast {
-            for datagram in &self.datagrams {
+            for datagram in &datagrams {
                 peer.send_fast(udp, datagram, now);
             }
         }
     }
+
+    fn send_step(&self, peer: &mut Peer, line: Option<std::sync::Arc<[u8]>>) {
+        if let Some(line) = line {
+            peer.send(json!({ "t": "at", "s": self.step, "c": clock_json(self.clock) }));
+            peer.send_encoded(line);
+        }
+    }
 }
+
+fn full_line(ops: &[Op], motion: &[Motion], settled: &[Op]) -> Option<std::sync::Arc<[u8]>> {
+    let mut writer = OpWriter::default();
+    let mut all: Vec<Op> = ops.to_vec();
+    all.extend(motion.iter().filter_map(|m| motion_op(&mut writer, m)));
+    all.extend(settled.iter().cloned());
+    (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
+}
+
+fn nearby(step: u64, m: &Motion, at: Vec3) -> bool {
+    let distance = (m.position - at).length();
+    let every = if distance <= NEAR_MOVES {
+        1
+    } else if distance <= NEAR_MOVES * 2.0 {
+        2
+    } else if distance <= NEAR_MOVES * 4.0 {
+        4
+    } else {
+        8
+    };
+    m.stop || every == 1 || step.wrapping_add(m.id.to_bits()).is_multiple_of(every)
+}
+
+const NEAR_MOVES: f32 = 128.0;
 
 /// How many steps apart a streamed player's whole share is looked at again.
 const FULL_LOOK: u64 = 6;
@@ -1956,7 +1993,15 @@ impl Replicator {
             else {
                 continue;
             };
-            let stop = Motion { id, class: sent.class, position, orientation, shifted: true, turned: true };
+            let stop = Motion {
+                id,
+                class: sent.class,
+                position,
+                orientation,
+                shifted: true,
+                turned: true,
+                stop: true,
+            };
             if last {
                 settled.extend(motion_op(&mut self.writer, &stop));
             } else {
@@ -2233,7 +2278,15 @@ impl Replicator {
             let orientation = tree.get_vec3(id, Property::Orientation);
             match (position, orientation) {
                 (Some(position), Some(orientation)) => {
-                    self.motion.push(Motion { id, class, position, orientation, shifted, turned });
+                    self.motion.push(Motion {
+                        id,
+                        class,
+                        position,
+                        orientation,
+                        shifted,
+                        turned,
+                        stop: false,
+                    });
                 }
                 // Not something that moves as a whole: as usual, then.
                 _ => {
@@ -2269,6 +2322,21 @@ impl Replicator {
         }
         w.finish()
     }
+}
+
+fn focus_of(t: &InstanceTree, player: InstanceId) -> Option<Vec3> {
+    let position_of = |id: InstanceId| -> Option<Vec3> {
+        if let Some(at) = t.get_vec3(id, Property::Position) {
+            return Some(at);
+        }
+        let part = t.get_ref(id, Property::PrimaryPart).or_else(|| {
+            t.descendants(id).ok()?.into_iter().find(|d| t.class(*d).is_ok_and(ClassKind::is_physical))
+        })?;
+        t.get_vec3(part, Property::Position)
+    };
+    t.get_ref(player, Property::ReplicationFocus)
+        .and_then(position_of)
+        .or_else(|| t.get_ref(player, Property::Character).and_then(position_of))
 }
 
 /// Where a streamed player's computer wants parts, and how far out, as
@@ -4063,6 +4131,10 @@ impl PlaySession {
             let ops = r.delta(&tree.borrow());
             StepChanges::new(r, ops)
         });
+        let centres: HashMap<InstanceId, Vec3> = {
+            let t = tree.borrow();
+            host.peers.iter().filter_map(|p| p.player).filter_map(|p| Some((p, focus_of(&t, p)?))).collect()
+        };
         // Everyone joining this step shares one copy of the world.
         let joining = host.peers.iter().filter(|p| p.fresh && p.player.is_some()).count();
         let mut worlds =
@@ -4108,7 +4180,7 @@ impl PlaySession {
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
             } else if let Some(changes) = &mut changes {
-                changes.send(peer, host.udp.as_ref(), now);
+                changes.send(peer, host.udp.as_ref(), now, centres.get(&player).copied());
             }
             for (message, unreliable) in messages.iter().zip(&unreliable) {
                 match message {
@@ -4178,25 +4250,11 @@ impl PlaySession {
             .first()
             .and_then(|s| t.get_vec3(*s, Property::Position))
             .unwrap_or_default();
-        let position_of = |id: InstanceId| -> Option<Vec3> {
-            if let Some(at) = t.get_vec3(id, Property::Position) {
-                return Some(at);
-            }
-            // A model: its primary part, or its first part.
-            let part = t.get_ref(id, Property::PrimaryPart).or_else(|| {
-                t.descendants(id).ok()?.into_iter().find(|d| t.class(*d).is_ok_and(ClassKind::is_physical))
-            })?;
-            t.get_vec3(part, Property::Position)
-        };
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
             peer.stream_requests.retain(|(_, until)| *until > now);
             let mut points: Vec<Vec3> = peer.stream_requests.iter().map(|(at, _)| *at).collect();
-            let centre = t
-                .get_ref(player, Property::ReplicationFocus)
-                .and_then(position_of)
-                .or_else(|| t.get_ref(player, Property::Character).and_then(position_of))
-                .unwrap_or(spawn);
+            let centre = focus_of(&t, player).unwrap_or(spawn);
             points.push(centre);
             let radius = radius.max(peer.reach);
             let focus = Focus {
@@ -4229,7 +4287,7 @@ impl PlaySession {
                 // Moves seen while sending the world are in it already.
                 peer.stream.take_motion(host_clock());
             } else {
-                StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now);
+                StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now, None);
             }
             for message in &messages {
                 match message {
@@ -5329,6 +5387,25 @@ mod tests {
     }
 
     #[test]
+    fn far_moves_go_less_often_but_stops_always_go() {
+        let at = |x: f32, stop| Motion {
+            id: InstanceId::from_bits(5),
+            class: ClassKind::Part,
+            position: Vec3::new(x, 0.0, 0.0),
+            orientation: Vec3::ZERO,
+            shifted: true,
+            turned: true,
+            stop,
+        };
+        let sent = |x, stop| (0..64u64).filter(|s| nearby(*s, &at(x, stop), Vec3::ZERO)).count();
+        assert_eq!(sent(10.0, false), 64);
+        assert_eq!(sent(200.0, false), 32);
+        assert_eq!(sent(400.0, false), 16);
+        assert_eq!(sent(5000.0, false), 8);
+        assert_eq!(sent(5000.0, true), 64);
+    }
+
+    #[test]
     fn a_steps_moves_fill_datagrams_that_each_fit() {
         let motion: Vec<Motion> = (0..200u32)
             .map(|i| Motion {
@@ -5338,6 +5415,7 @@ mod tests {
                 orientation: Vec3::new(0.0, 90.5, -179.99),
                 shifted: true,
                 turned: true,
+                stop: false,
             })
             .chain([Motion {
                 id: InstanceId::from_bits(7),
@@ -5346,6 +5424,7 @@ mod tests {
                 orientation: Vec3::ZERO,
                 shifted: true,
                 turned: true,
+                stop: false,
             }])
             .collect();
         let datagrams = motion_datagrams(42, 3.25, &motion);
