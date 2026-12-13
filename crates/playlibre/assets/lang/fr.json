@@ -497,5 +497,7 @@
  "No internet. Showing saved games.": "Pas d'internet. Jeux enregistrés affichés.",
  "On": "Activé",
  "Offline play": "Jeu hors ligne",
- "This game can't be played offline.": "Ce jeu ne peut pas être joué hors ligne."
+ "This game can't be played offline.": "Ce jeu ne peut pas être joué hors ligne.",
+ "Save replay": "Enregistrer le replay",
+ "Killcam": "Killcam"
 }

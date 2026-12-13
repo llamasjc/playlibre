@@ -128,7 +128,7 @@ const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
 
 /// The services whose contents every computer sees.
-const SHARED: [ClassKind; 7] = [
+pub(crate) const SHARED: [ClassKind; 7] = [
     ClassKind::Workspace,
     ClassKind::Players,
     ClassKind::ReplicatedStorage,
@@ -480,7 +480,7 @@ impl Conn {
     }
 
     /// Whether it's time to say something so the other side knows we're here.
-    fn due_keep_alive(&self, now: Instant) -> bool {
+    pub(crate) fn due_keep_alive(&self, now: Instant) -> bool {
         self.ready() && !self.closed && now.saturating_duration_since(self.said) >= KEEP_ALIVE
     }
 
@@ -1210,7 +1210,7 @@ pub(crate) struct Joined {
     reach: f32,
     /// The host's ids (as bits) to ours, and back.
     ids: HashMap<u64, InstanceId>,
-    back: HashMap<InstanceId, u64>,
+    pub(crate) back: HashMap<InstanceId, u64>,
     /// Our player, in the host's ids.
     me: Option<u64>,
     /// Tools whose local scripts have been started.
@@ -1275,6 +1275,7 @@ pub(crate) struct Joined {
     /// them were warps.
     moves: u64,
     warps: u64,
+    pub(crate) watching: bool,
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -1469,7 +1470,7 @@ pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
     out
 }
 
-fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
+pub(crate) fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
     let line = |ops: &[Op]| encode_line(rep_line(ops, ""));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
@@ -2567,7 +2568,7 @@ impl Focus<'_> {
 }
 
 impl Joined {
-    fn local(&self, bits: u64) -> Option<InstanceId> {
+    pub(crate) fn local(&self, bits: u64) -> Option<InstanceId> {
         self.ids.get(&bits).copied()
     }
 
@@ -3262,7 +3263,7 @@ impl PlaySession {
             .and_then(|u| u.set_nonblocking(true).map(|()| u))
             .ok();
         let conn = Conn::new(stream, Side::Joining).map_err(|e| e.to_string())?;
-        Self::join_on(tree, conn, udp, address, name, began, reached)
+        Self::join_on(tree, conn, udp, address, name, began, reached, false)
     }
 
     /// [`join`](Self::join)s a game over `pipe`, a connection already made
@@ -3273,9 +3274,15 @@ impl PlaySession {
     pub fn join_over(tree: SharedTree, pipe: Box<dyn Pipe>, label: &str, name: &str) -> Result<Self, String> {
         let began = Instant::now();
         let conn = Conn::over(pipe, Side::Joining).map_err(|e| e.to_string())?;
-        Self::join_on(tree, conn, None, label.to_owned(), name, began, 0.0)
+        Self::join_on(tree, conn, None, label.to_owned(), name, began, 0.0, false)
     }
 
+    pub(crate) fn watch_over(tree: SharedTree, pipe: Box<dyn Pipe>) -> Result<Self, String> {
+        let conn = Conn::over(pipe, Side::Joining).map_err(|e| e.to_string())?;
+        Self::join_on(tree, conn, None, String::new(), "", Instant::now(), 0.0, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn join_on(
         tree: SharedTree,
         mut conn: Conn,
@@ -3284,9 +3291,10 @@ impl PlaySession {
         name: &str,
         began: Instant,
         reached: f64,
+        watching: bool,
     ) -> Result<Self, String> {
         conn.typed = true;
-        let join = crate::session::take_next_join_data();
+        let join = if watching { None } else { crate::session::take_next_join_data() };
         let mut hello = json!({ "t": "hello", "name": name, "version": PROTOCOL, "ka": true });
         if let Some(join) = &join {
             hello["join"] = join.clone();
@@ -3337,7 +3345,11 @@ impl PlaySession {
             stream_clock: None,
             moves: 0,
             warps: 0,
+            watching,
         }));
+        if watching {
+            return Ok(session);
+        }
         session.info("🔗 Joining the game (its address stays hidden here)".to_owned());
         session.info(format!("⏱ Join: reached the host after {reached:.2} s"));
         session.info(format!(
@@ -3412,7 +3424,7 @@ impl PlaySession {
     /// away.
     pub fn can_reconnect(&self) -> bool {
         matches!(&self.link, Link::Client(j)
-            if j.conn.closed && !j.ended && !j.turned_away && !j.wrong_version)
+            if j.conn.closed && !j.ended && !j.turned_away && !j.wrong_version && !j.watching)
     }
 
     /// Where this joined game is (`host:port`), to see whether it answers
@@ -3600,7 +3612,7 @@ impl PlaySession {
 
     pub fn joining(&self) -> Option<f32> {
         let Link::Client(joined) = &self.link else { return None };
-        if joined.conn.closed || joined.me.is_some() {
+        if joined.conn.closed || joined.me.is_some() || (joined.watching && joined.clock.first) {
             return None;
         }
         let part = if joined.total == 0 { 0.0 } else { joined.got as f32 / joined.total as f32 };
@@ -4594,11 +4606,13 @@ impl PlaySession {
             c.slowest = c.slowest.max(slowest_apply);
             c.bytes += bytes_in;
         }
-        for line in infos {
-            self.info(line);
-        }
-        for mark in marks {
-            self.info(mark);
+        if !joined.watching {
+            for line in infos {
+                self.info(line);
+            }
+            for mark in marks {
+                self.info(mark);
+            }
         }
         if joined.conn.closed && !joined.conn.ready() && joined.conn.bytes_read > 0 {
             joined.wrong_version = true;

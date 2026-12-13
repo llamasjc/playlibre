@@ -393,6 +393,11 @@ pub struct PlaySession {
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
     pub(crate) camera_moved: bool,
+    pub(crate) recorder: Option<Box<crate::replay::Recorder>>,
+    pub(crate) feed: Option<Box<crate::replay::Feed>>,
+    pub(crate) follow: Option<u64>,
+    pub(crate) killcam: Option<Box<PlaySession>>,
+    pub(crate) fallen: Option<crate::replay::Fallen>,
 }
 
 impl PlaySession {
@@ -454,6 +459,11 @@ impl PlaySession {
             player_answers: Vec::new(),
             place_id: 0,
             camera_moved: false,
+            recorder: None,
+            feed: None,
+            follow: None,
+            killcam: None,
+            fallen: None,
         };
         // Scripts find the camera through the workspace, so it exists from the start.
         session.camera = {
@@ -1786,6 +1796,9 @@ impl PlaySession {
 
     /// The part the camera should follow.
     pub fn focus(&self) -> Option<InstanceId> {
+        if let Some(follow) = self.follow {
+            return self.followed(follow);
+        }
         self.character().map(|c| c.root)
     }
 
@@ -1843,7 +1856,16 @@ impl PlaySession {
     /// A hosted game also hears from the players who joined and sends them
     /// what changed; a joined one only sends input and shows what the
     /// server sends (see [`crate::net`]).
-    pub fn step(&mut self, dt: f32, mut input: CharacterInput) {
+    pub fn step(&mut self, dt: f32, input: CharacterInput) {
+        if let Some(feed) = &mut self.feed {
+            feed.pump(dt);
+        }
+        let input = if self.killcam.is_some() { CharacterInput::default() } else { input };
+        self.step_game(dt, input);
+        self.after_step(dt);
+    }
+
+    fn step_game(&mut self, dt: f32, mut input: CharacterInput) {
         self.tidy();
         // (Scripts see which way the player walks, flat.)
         let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);

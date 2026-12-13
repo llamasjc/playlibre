@@ -43,6 +43,9 @@ enum Action {
         name: String,
     },
     Stop,
+    SaveReplay,
+    Watch(PathBuf),
+    SeekReplay(f64),
     /// Join the game whose connection dropped again, now.
     Reconnect,
     Undo,
@@ -606,7 +609,7 @@ pub fn editor_ui(
     let mut prompt_hits: Vec<(InstanceId, egui::Rect)> = Vec::new();
     let mut hotbar_hit: Vec<(usize, egui::Rect)> = Vec::new();
     let gui_root = if playing {
-        engine.session.as_ref().and_then(|s| s.player_gui())
+        engine.session.as_ref().and_then(|s| s.shown().player_gui())
     } else {
         tree_rc.borrow().service(ClassKind::StarterGui)
     };
@@ -814,6 +817,23 @@ pub fn editor_ui(
 
     if editor.player_mode {
         game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_deref_mut());
+        if let Some(session) = engine.session.as_mut().filter(|_| !editor.paused) {
+            replay_bar(&ctx, session, central, &mut actions);
+            if session.in_killcam() {
+                egui::Area::new("killcam".into())
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
+                    .show(&ctx, |ui| {
+                        theme::panel().show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t("Killcam"))
+                                    .font(theme::display_bold(18.0))
+                                    .color(theme::HEADING),
+                            );
+                        });
+                    });
+            }
+        }
         game_logs(&ctx, editor, engine);
     }
     match engine.session.as_mut() {
@@ -1793,6 +1813,14 @@ fn game_menu(
                         "R",
                         Some(Confirm::Reset),
                     ));
+                }
+                let replay = session.is_some_and(|s| s.recording().is_some());
+                if replay
+                    && theme::wide_button(ui, theme::Kind::Plain, icon::FILM_STRIP, t("Save replay"), height)
+                        .clicked()
+                {
+                    actions.push(Action::SaveReplay);
+                    editor.paused = false;
                 }
                 buttons.push((theme::Kind::Danger, icon::SIGN_OUT, t("Leave"), "L", Some(Confirm::Leave)));
                 buttons.push((theme::Kind::Primary, icon::PLAY, t("Resume"), "Esc", None));
@@ -3706,8 +3734,80 @@ fn rejoin_now(engine: &mut EngineState) {
     }
 }
 
+fn watch(
+    engine: &mut EngineState,
+    editor: &mut Editor,
+    recording: std::rc::Rc<playlibre_engine::replay::Recording>,
+    at: f64,
+) {
+    match PlaySession::watch(engine.tree.clone(), recording, at) {
+        Ok(session) => {
+            if !editor.player_mode {
+                editor.player_mode = true;
+                editor.joined_from_editor = !editor.menu.open;
+            }
+            editor.open_script = None;
+            editor.selection = None;
+            engine.session = Some(session);
+        }
+        Err(e) => log(engine, LogLevel::Error, e),
+    }
+}
+
+/// Play and pause, the speed, where it is, and whom it follows.
+fn replay_bar(ctx: &egui::Context, session: &mut PlaySession, view: egui::Rect, actions: &mut Vec<Action>) {
+    let Some((at, length)) = session.replay_time() else { return };
+    if !ctx.egui_wants_keyboard_input() {
+        let (space, tab) = ctx.input_mut(|i| {
+            (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::Tab))
+        });
+        if space {
+            session.set_replay_paused(!session.replay_paused());
+        }
+        if tab {
+            session.follow_next();
+        }
+    }
+    let width = (view.width() - 40.0).min(520.0);
+    egui::Area::new("replay-bar".into())
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0))
+        .show(ctx, |ui| {
+            theme::panel().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    let paused = session.replay_paused();
+                    if ui.button(if paused { icon::PLAY } else { icon::PAUSE }).clicked() {
+                        session.set_replay_paused(!paused);
+                    }
+                    let speed = session.replay_speed();
+                    if ui.button(format!("{speed}×")).clicked() {
+                        session.set_replay_speed(match speed {
+                            s if s < 1.0 => 1.0,
+                            s if s < 2.0 => 2.0,
+                            s if s < 4.0 => 4.0,
+                            _ => 0.5,
+                        });
+                    }
+                    if ui.button(icon::USER_SWITCH).clicked() {
+                        session.follow_next();
+                    }
+                    let clock = |s: f64| format!("{}:{:02}", (s / 60.0) as u64, (s % 60.0) as u64);
+                    ui.label(RichText::new(format!("{} / {}", clock(at), clock(length))).color(theme::MUTED));
+                    let mut to = at;
+                    ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                    let slider = ui.add(egui::Slider::new(&mut to, 0.0..=length.max(0.01)).show_value(false));
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        actions.push(Action::SeekReplay(to));
+                    }
+                });
+            });
+        });
+}
+
 pub(crate) fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
     let Some(mut session) = engine.session.take() else { return false };
+    engine.tree = session.runtime().tree().clone();
     session.stop();
     let lines = session.take_log();
     engine.log.extend(lines);
@@ -4273,6 +4373,9 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 log(engine, LogLevel::Info, format!("Opened {}. Press Play to try it.", game.name));
             }
         }
+        Action::Open(path) if crate::open::is_replay_file(&path) => {
+            apply(Action::Watch(path), engine, editor, now)
+        }
         Action::Open(path) => {
             match crate::open::open(&path) {
                 Ok(opened) => {
@@ -4457,6 +4560,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                             .map(|s| s.to_string_lossy().into_owned())
                     });
                     editor.loading.start(now, title, by);
+                    session.set_recording(true);
                     engine.session = Some(session);
                     engine.log.extend(lines);
                 }
@@ -4472,6 +4576,41 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::Reconnect => {
             editor.rejoin = Default::default();
             rejoin_now(engine);
+        }
+        Action::SaveReplay => {
+            let Some(recording) = engine.session.as_ref().and_then(PlaySession::recording) else { return };
+            let dir = games_dir().join("replays");
+            let stamp =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let path = dir.join(format!("{}-{stamp}.lrxr", game_name(editor)));
+            match std::fs::create_dir_all(&dir).and_then(|()| recording.save(&path)) {
+                Ok(()) => log(engine, LogLevel::Info, format!("Saved {}", path.display())),
+                Err(e) => log(engine, LogLevel::Error, format!("Could not save the replay: {e}")),
+            }
+        }
+        Action::Watch(path) => {
+            if playing {
+                return;
+            }
+            match playlibre_engine::replay::Recording::load(&path) {
+                Ok(recording) => {
+                    editor.history.tick(f64::INFINITY, false);
+                    editor.edit_snapshot = Some(engine.tree.borrow().clone());
+                    watch(engine, editor, std::rc::Rc::new(recording), 0.0);
+                }
+                Err(e) => log(engine, LogLevel::Error, format!("Could not open {}: {e}", path.display())),
+            }
+        }
+        Action::SeekReplay(at) => {
+            let Some(session) = engine.session.as_ref() else { return };
+            let Some(recording) = session.replay() else { return };
+            let paused = session.replay_paused();
+            let speed = session.replay_speed();
+            watch(engine, editor, recording, at);
+            if let Some(session) = engine.session.as_mut() {
+                session.set_replay_paused(paused);
+                session.set_replay_speed(speed);
+            }
         }
         Action::Stop => {
             if end_session(engine, editor) {

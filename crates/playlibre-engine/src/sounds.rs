@@ -664,7 +664,7 @@ fn play_sounds(
     let Some(mut sources) = sources else { return };
     let playing = &mut *playing;
     let engine = &mut *engine;
-    let Some(session) = engine.session.as_mut() else {
+    let Some(session) = engine.session.as_mut().map(|s| s.shown_mut()) else {
         // Stopped: everything goes quiet.
         for (_, voice) in playing.voices.drain() {
             commands.entity(voice.entity).despawn();

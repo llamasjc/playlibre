@@ -497,5 +497,7 @@
  "No internet. Showing saved games.": "Sin internet. Mostrando juegos guardados.",
  "On": "Sí",
  "Offline play": "Jugar sin conexión",
- "This game can't be played offline.": "Este juego no se puede jugar sin conexión."
+ "This game can't be played offline.": "Este juego no se puede jugar sin conexión.",
+ "Save replay": "Guardar repetición",
+ "Killcam": "Killcam"
 }

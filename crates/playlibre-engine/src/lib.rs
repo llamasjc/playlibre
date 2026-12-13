@@ -29,6 +29,7 @@ pub mod physics;
 pub mod pictures;
 mod ready;
 mod rep;
+pub mod replay;
 mod rigid;
 pub mod seat;
 pub mod session;

@@ -430,7 +430,9 @@ fn blend_moving(
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
         Some((to_bevy(pos), crate::physics::orientation_quat(orientation)))
     };
-    if let Some(physics) = engine.session.as_ref().filter(|_| engine.is_playing()).map(|s| s.physics()) {
+    if let Some(physics) =
+        engine.session.as_ref().filter(|_| engine.is_playing()).map(|s| s.shown().physics())
+    {
         let a = physics.blend_amount();
         members.retain(|_, parts| {
             let used = !parts.is_empty();
@@ -529,6 +531,10 @@ fn step_session(
     }
     engine.log.extend(session.take_log());
     engine.emits.extend(session.take_emits());
+    let shown = session.shown_tree();
+    if !std::rc::Rc::ptr_eq(&engine.tree, &shown) {
+        engine.tree = shown;
+    }
 }
 
 pub(crate) fn to_bevy(v: playlibre_instance::Vec3) -> Vec3 {
@@ -571,7 +577,7 @@ fn sync_parts(
     // and then (so the world is there when it goes), leaving the frames to
     // the loading itself.
     let loading = LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
-    let arriving = engine.session.as_ref().is_some_and(|s| s.joining().is_some());
+    let arriving = engine.session.as_ref().is_some_and(|s| s.shown().joining().is_some());
     if engine.is_playing() && view_hidden() && (arriving || !loading) {
         sync.hidden_frames += 1;
         if !sync.hidden_frames.is_multiple_of(10) {
@@ -3385,7 +3391,7 @@ fn follow_camera(
     mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let session = engine.session.as_ref();
+    let session = engine.session.as_ref().map(|s| s.shown());
     let followed = session.and_then(|s| s.focus()).and_then(|root| {
         let tree = engine.tree.borrow();
         if tree.is_destroyed(root).unwrap_or(true) {
@@ -3524,9 +3530,9 @@ fn hide_self_in_first_person(
         .map(|rig| rig.shown)
         .reduce(f32::min);
     let fade = shown.map_or(0.0, crate::camera::self_fade);
-    let model = engine.session.as_ref().and_then(|s| s.character()).map(|c| c.model);
+    let model = engine.session.as_ref().and_then(|s| s.shown().character()).map(|c| c.model);
     own.set_if_neq(SelfFade { model, fade });
-    let wanted: Vec<Entity> = match engine.session.as_ref().and_then(|s| s.character()) {
+    let wanted: Vec<Entity> = match engine.session.as_ref().and_then(|s| s.shown().character()) {
         Some(c) if fade > 0.0 => {
             let tree = engine.tree.borrow();
             tree.descendants_of_class(c.model, ClassKind::Part)
@@ -4126,7 +4132,7 @@ fn draw_blasts(
     for entity in &visuals {
         commands.entity(entity).despawn();
     }
-    let (Some(session), Some(meshes)) = (engine.session.as_ref(), meshes) else { return };
+    let (Some(session), Some(meshes)) = (engine.session.as_ref().map(|s| s.shown()), meshes) else { return };
     for blast in session.blasts() {
         let t = (blast.age / crate::session::BLAST_TIME).clamp(0.0, 1.0);
         let size = blast.radius.max(0.5) * 2.0 * (0.3 + 0.7 * t.sqrt());

@@ -176,6 +176,12 @@ local function hurt(victim, amount, by)
 		return
 	end
 	lastHit[victim.model] = by
+	if by and by.model ~= victim.model then
+		local tag = victim.humanoid:FindFirstChild("creator") or Instance.new("ObjectValue")
+		tag.Name = "creator"
+		tag.Value = by.player or by.model
+		tag.Parent = victim.humanoid
+	end
 	local kit = kitOf(victim)
 	local soak = math.min(kit.shield, amount)
 	if soak > 0 then

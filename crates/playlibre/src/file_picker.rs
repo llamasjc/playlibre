@@ -21,7 +21,7 @@ pub enum Picked {
 }
 
 /// File endings the picker offers, as a name and a list.
-const GAMES: (&str, &[&str]) = ("Games", &["lrx", "rbxl", "rbxlx", "rbxm", "rbxmx"]);
+const GAMES: (&str, &[&str]) = ("Games", &["lrx", "lrxr", "rbxl", "rbxlx", "rbxm", "rbxmx"]);
 
 /// An "open a file" window that may be showing.
 #[derive(Default)]

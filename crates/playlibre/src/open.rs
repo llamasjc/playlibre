@@ -20,6 +20,10 @@ pub fn is_game_file(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrx")) || playlibre_rbx::is_place_file(path)
 }
 
+pub fn is_replay_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrxr"))
+}
+
 /// Whether `path` holds a model (instances to add to a game) rather than a whole place.
 pub fn is_model_file(path: &Path) -> bool {
     path.extension()
