@@ -41,6 +41,8 @@ mod strict;
 mod theme;
 #[path = "../../playlibre/src/touch.rs"]
 mod touch;
+#[path = "../../playlibre/src/video_frame.rs"]
+mod video_frame;
 #[path = "../../playlibre/src/viewport_frame.rs"]
 mod viewport_frame;
 

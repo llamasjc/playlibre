@@ -736,6 +736,9 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
     if let Some(v) = crate::effects::gradient_index(lua, id, class, key)? {
         return Ok(Some(v));
     }
+    if class == ClassKind::DataModel && key == IS_LOADED {
+        return Ok(Some(Value::Function(lua.create_function(|_, _: Value| Ok(true))?)));
+    }
     if class == ClassKind::Model && key == WORLD_PIVOT {
         return Ok(Some(Value::UserData(lua.create_userdata(LuaCFrame(model_pivot(lua, id)?))?)));
     }
@@ -983,10 +986,6 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             }
         };
         list.push(f)
-    });
-    m.add_method(IS_LOADED, |lua, this, ()| {
-        require_class(lua, this.0, ClassKind::DataModel, IS_LOADED)?;
-        Ok(true)
     });
 }
 

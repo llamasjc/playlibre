@@ -207,7 +207,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub const HUB_ASSET: &str = "asset://";
 
-pub const ENDINGS: &[&str] = &["png", "jpg", "jpeg", "mesh", "obj", "ogg", "wav", "mp3"];
+pub const ENDINGS: &[&str] = &["png", "jpg", "jpeg", "mesh", "obj", "ogg", "wav", "mp3", "mpg"];
 
 struct HubAssets {
     dir: PathBuf,
@@ -392,6 +392,8 @@ fn ending_of(bytes: &[u8]) -> &'static str {
         "wav"
     } else if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xFF, 0xFB]) {
         "mp3"
+    } else if bytes.starts_with(&[0, 0, 1, 0xBA]) || bytes.starts_with(&[0, 0, 1, 0xB3]) {
+        "mpg"
     } else if bytes.starts_with(b"version ") {
         "mesh"
     } else {

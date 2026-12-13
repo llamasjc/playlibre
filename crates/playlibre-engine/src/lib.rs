@@ -54,6 +54,8 @@ mod surfaces;
 #[cfg(feature = "view")]
 mod terrain_view;
 #[cfg(feature = "view")]
+pub mod video;
+#[cfg(feature = "view")]
 pub mod view;
 #[cfg(feature = "view")]
 pub mod view_effects;

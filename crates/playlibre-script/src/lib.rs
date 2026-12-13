@@ -543,6 +543,10 @@ impl ScriptRuntime {
         self.each(|lua| sound::sound_ended(lua, sound))
     }
 
+    pub fn video_event(&self, frame: InstanceId, event: &str, video: &str) -> Vec<ScriptError> {
+        self.each(|lua| lenient::video_event(lua, frame, event, video))
+    }
+
     /// Fires `humanoid.Seated(seat ~= nil, seat)`.
     pub fn seated(&self, humanoid: InstanceId, seat: Option<InstanceId>) -> Vec<ScriptError> {
         self.each(|lua| world::seated(lua, humanoid, seat))

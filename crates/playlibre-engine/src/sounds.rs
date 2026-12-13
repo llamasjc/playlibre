@@ -119,6 +119,9 @@ const FILES: &[(&str, &[u8])] = &[
 /// The file a sound name means, if it can be found.
 pub fn bytes_for(name: &str) -> Option<Vec<u8>> {
     let name = name.trim();
+    if let Some(video) = name.strip_prefix(crate::video::SOUND) {
+        return crate::video::sound_bytes(video);
+    }
     if let Some(built_in) = playlibre_instance::animation::built_in_name(name) {
         let name = renamed(built_in).unwrap_or_else(|| built_in.to_owned());
         if let Some((_, bytes)) = FILES.iter().find(|(n, _)| *n == name) {
@@ -505,7 +508,16 @@ impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Playing>()
             .add_systems(Startup, add_ears)
-            .add_systems(Update, (follow_lifecycle, play_sounds.after(crate::view::EngineSet::Sync)).chain());
+            .init_resource::<VideoClocks>()
+            .add_systems(
+                Update,
+                (
+                    follow_lifecycle,
+                    step_videos.after(crate::view::EngineSet::Sync),
+                    play_sounds.after(crate::view::EngineSet::Sync),
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -646,7 +658,27 @@ pub fn sounds_heard(
         }
     }
     crate::audio::audible_players(tree, listener, &crate::session::local_player_name(), &mut out);
+    crate::video::sounds(tree, &mut out);
     out
+}
+
+#[derive(Resource, Default)]
+struct VideoClocks(crate::video::Clocks);
+
+fn step_videos(mut engine: NonSendMut<EngineState>, mut clocks: ResMut<VideoClocks>, time: Res<Time>) {
+    let engine = &mut *engine;
+    let Some(session) = engine.session.as_mut() else {
+        clocks.0 = Default::default();
+        return;
+    };
+    let dt = if silent() { 0.0 } else { f64::from(time.delta_secs()) };
+    let (events, restarts) = clocks.0.step(&mut engine.tree.borrow_mut(), dt);
+    for id in restarts {
+        session.restart_sound(id);
+    }
+    for (id, event, video) in events {
+        session.video_event(id, event.name(), &video);
+    }
 }
 
 /// A voice's sinks: plain, spatial, and where a spatial one sits.
@@ -758,7 +790,7 @@ fn play_sounds(
                     sink.set_speed(sound.speed);
                 }
                 if sink.empty() {
-                    if sound.playing && !sound.looped {
+                    if sound.playing && !sound.looped && !sound.name.starts_with(crate::video::SOUND) {
                         ended.push(id);
                     }
                     commands.entity(voice.entity).despawn();

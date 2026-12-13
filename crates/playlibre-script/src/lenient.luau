@@ -6451,7 +6451,12 @@ add(methods, "WorldModel", {
 		end
 	end,
 })
-add(props, "VideoFrame", { Playing = false, IsLoaded = true, TimeLength = 0, TimePosition = 0, Volume = 1, Looped = false })
+add(props, "VideoFrame", { Playing = false, TimeLength = 0, TimePosition = 0, Volume = 1, Looped = false })
+add(getters, "VideoFrame", {
+	IsLoaded = function()
+		return false
+	end,
+})
 add(methods, "VideoFrame", {
 	Play = function(self)
 		self.Playing = true

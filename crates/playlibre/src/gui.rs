@@ -1231,6 +1231,9 @@ fn draw_children(
             if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
                 crate::viewport_frame::draw(painter, tree, child, r);
             }
+            if class == ClassKind::Frame && crate::video_frame::is_video(tree, child) {
+                crate::video_frame::draw(painter, tree, child, r);
+            }
             if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) {
                 draw_image(
                     painter,

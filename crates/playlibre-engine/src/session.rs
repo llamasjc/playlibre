@@ -1521,6 +1521,15 @@ impl PlaySession {
         std::mem::take(&mut self.sound_restarts)
     }
 
+    pub fn restart_sound(&mut self, sound: InstanceId) {
+        self.sound_restarts.push(sound);
+    }
+
+    pub fn video_event(&mut self, frame: InstanceId, event: &str, video: &str) {
+        let errors = self.runtime.video_event(frame, event, video);
+        self.collect(errors);
+    }
+
     /// A sound played to its end: it stops and fires `Ended`.
     pub fn sound_ended(&mut self, sound: InstanceId) {
         let errors = self.runtime.sound_ended(sound);

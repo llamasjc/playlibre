@@ -1025,6 +1025,19 @@ pub(crate) fn prompt_shown(lua: &Lua, prompt: InstanceId, shown: bool) -> Vec<cr
     crate::bindings::take_errors(lua)
 }
 
+pub(crate) fn video_event(lua: &Lua, frame: InstanceId, event: &str, video: &str) -> Vec<crate::ScriptError> {
+    let fired = lua
+        .create_string(video)
+        .and_then(|v| fire_event(lua, frame, event, MultiValue::from_iter([Value::String(v)])));
+    if let Err(err) = fired {
+        crate::bindings::host(lua)
+            .errors
+            .borrow_mut()
+            .push(crate::ScriptError { script: "VideoFrame".to_owned(), message: err.to_string() });
+    }
+    crate::bindings::take_errors(lua)
+}
+
 /// The engine heard an audio player reach its end.
 pub(crate) fn audio_ended(lua: &Lua, id: InstanceId) -> mlua::Result<()> {
     let obj = crate::bindings::push_instance(lua, id)?;

@@ -132,6 +132,8 @@ mod update;
 #[cfg(feature = "app")]
 mod url_handler;
 #[cfg(feature = "app")]
+mod video_frame;
+#[cfg(feature = "app")]
 mod viewport;
 #[cfg(feature = "app")]
 mod viewport_frame;

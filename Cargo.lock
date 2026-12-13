@@ -7186,10 +7186,12 @@ dependencies = [
  "playlibre-avatar",
  "playlibre-instance",
  "playlibre-script",
+ "plmpeg",
  "rapier3d",
  "rbx_mesh",
  "serde",
  "snow",
+ "symphonia",
  "texture2ddecoder",
  "web-time",
 ]
@@ -7349,6 +7351,12 @@ dependencies = [
  "serde",
  "time",
 ]
+
+[[package]]
+name = "plmpeg"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38b4d3af61d2216de55b08971698ec224b084faadb00e335c83e37700faa7b01"
 
 [[package]]
 name = "png"
