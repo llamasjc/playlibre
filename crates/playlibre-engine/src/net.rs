@@ -57,7 +57,7 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 7: the material service (and the material variants in it) is shared.
 /// 8: compressed messages go as raw bytes (see [`PACKED`]) and moves as
 ///    binary datagrams (see [`motion_datagrams`]).
-pub const PROTOCOL: u64 = 8;
+pub const PROTOCOL: u64 = 9;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -5658,7 +5658,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (8, 11814724894969732238),
+            (9, 11069915709385130331),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
