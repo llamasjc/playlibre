@@ -6,6 +6,7 @@ use crate::theme::{self, icon};
 const FADE: f64 = 0.25;
 const SHORTEST: f64 = 0.3;
 const LONGEST_FILL: f64 = 5.0;
+const DRAWN_FRAMES: u32 = 3;
 /// How long a join may go without anything new from the host before the
 /// screen gives up and shows what came, rather than spinning forever.
 const LONGEST_STALL: f64 = 30.0;
@@ -14,6 +15,7 @@ const LONGEST_STALL: f64 = 30.0;
 pub struct Loading {
     began: Option<f64>,
     came: Option<f64>,
+    came_frames: u32,
     /// The join's progress, and when it last went up.
     moved: Option<(f32, f64)>,
     done: Option<f64>,
@@ -41,6 +43,12 @@ impl Loading {
         self.began.is_some() && self.done.is_none()
     }
 
+    /// Whether the 3D view can be left undrawn: the screen is up and the
+    /// world hasn't all come yet.
+    pub fn hides_world(&self) -> bool {
+        self.covering() && self.came.is_none()
+    }
+
     /// Once, when the screen starts to go: how long it was up, and how
     /// much of that was waiting for the 3D view to fill after the world
     /// had arrived.
@@ -55,11 +63,14 @@ impl Loading {
         if self.done.is_none() {
             if let Some(p) = progress {
                 self.came = None;
+                self.came_frames = 0;
                 if self.moved.is_none_or(|(was, _)| p > was) {
                     self.moved = Some((p, now));
                 }
             } else if self.came.is_none() {
                 self.came = Some(now);
+            } else {
+                self.came_frames += 1;
             }
             let stalled = progress.is_some() && self.moved.is_some_and(|(_, at)| now - at > LONGEST_STALL);
             if stalled {
@@ -71,7 +82,8 @@ impl Loading {
                     self.moved.map_or(0.0, |(p, _)| p * 100.0),
                 ));
             }
-            let filled = !filling || self.came.is_some_and(|c| now - c > LONGEST_FILL);
+            let filled = (!filling && self.came_frames >= DRAWN_FRAMES)
+                || self.came.is_some_and(|c| now - c > LONGEST_FILL);
             if self.done.is_none() && progress.is_none() && filled && now - began >= SHORTEST {
                 self.done = Some(now);
                 let came = self.came.unwrap_or(now);

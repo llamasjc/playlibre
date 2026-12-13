@@ -849,7 +849,7 @@ pub fn editor_ui(
         None => editor.loading.stop(),
     }
     playlibre_engine::view::LOADING_SCREEN
-        .store(editor.loading.covering(), std::sync::atomic::Ordering::Relaxed);
+        .store(editor.loading.hides_world(), std::sync::atomic::Ordering::Relaxed);
     if engine.session.as_ref().is_some_and(PlaySession::wrong_version) {
         crate::update::now();
         if !editor.dirty
