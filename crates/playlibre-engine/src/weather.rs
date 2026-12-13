@@ -9,18 +9,20 @@
 //! a stall: everything behind it waits for it to be sent again. Pieces
 //! are cut at random sizes, so messages arrive split anywhere.
 //!
+//! Datagrams (moves and unreliable events) go through too, on the same
+//! port: each is delayed the same way, and a lost one is simply gone.
+//!
 //! The network can also stall for a while ([`Proxy::hold`]), go silent
 //! for good without saying so, as Wi-Fi that drops does
 //! ([`Proxy::vanish`]), or hang up at once ([`Proxy::cut`]).
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// How a connection behaves, the same both ways.
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +71,32 @@ impl Weather {
         bandwidth: Some(400_000),
         largest_piece: 600,
     };
+
+    /// `clear`, `stormy`, `awful`, or `<latency ms>[/<jitter ms>[/<loss %>]]`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "clear" => return Ok(Self::CLEAR),
+            "stormy" => return Ok(Self::STORMY),
+            "awful" => return Ok(Self::AWFUL),
+            _ => {}
+        }
+        let bad = || format!("{text} is not clear, stormy, awful or <ms>/<jitter ms>/<loss %>");
+        let mut parts = text.split('/').map(|p| p.trim().parse::<f64>().map_err(|_| bad()));
+        let latency = parts.next().ok_or_else(bad)??;
+        let jitter = parts.next().transpose()?.unwrap_or(0.0);
+        let loss = parts.next().transpose()?.unwrap_or(0.0);
+        if parts.next().is_some() || latency < 0.0 || jitter < 0.0 || !(0.0..=100.0).contains(&loss) {
+            return Err(bad());
+        }
+        Ok(Self {
+            latency: Duration::from_secs_f64(latency / 1000.0),
+            jitter: Duration::from_secs_f64(jitter / 1000.0),
+            loss: loss / 100.0,
+            resend: Duration::from_secs_f64((latency * 2.0).max(200.0) / 1000.0),
+            bandwidth: None,
+            largest_piece: 1400,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -97,6 +125,9 @@ impl Proxy {
         let address = listener.local_addr().unwrap();
         let control = Arc::new(Control::default());
         let weather = Arc::new(Mutex::new(weather));
+        if let Ok(udp) = UdpSocket::bind(address) {
+            datagrams(udp, host, control.clone(), weather.clone(), seed ^ 0x5bd1_e995);
+        }
         let (c, w) = (control.clone(), weather.clone());
         std::thread::spawn(move || {
             let mut seed = seed;
@@ -269,6 +300,77 @@ fn pipe(
                 let _ = to.shutdown(Shutdown::Write);
                 return;
             }
+        }
+    });
+}
+
+/// Passes datagrams between joining computers and the host in the
+/// weather: each one is delayed by latency and jitter, and a lost one is
+/// dropped, never sent again.
+fn datagrams(
+    socket: UdpSocket,
+    host: SocketAddr,
+    control: Arc<Control>,
+    weather: Arc<Mutex<Weather>>,
+    seed: u64,
+) {
+    std::thread::spawn(move || {
+        let mut dice = Dice(seed | 1);
+        socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        // Each guest gets a socket of its own toward the host, so replies
+        // can be told apart.
+        let mut guests: Vec<(SocketAddr, UdpSocket)> = Vec::new();
+        let mut waiting: Vec<(Instant, Option<SocketAddr>, usize, Vec<u8>)> = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let w = *weather.lock().unwrap();
+            let delay = |dice: &mut Dice| w.latency + w.jitter.mul_f64(dice.unit());
+            if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                let at = match guests.iter().position(|(a, _)| *a == from) {
+                    Some(i) => Some(i),
+                    None => UdpSocket::bind("127.0.0.1:0").ok().and_then(|s| {
+                        s.set_nonblocking(true).ok()?;
+                        guests.push((from, s));
+                        Some(guests.len() - 1)
+                    }),
+                };
+                if let Some(i) = at
+                    && dice.unit() >= w.loss
+                {
+                    waiting.push((Instant::now() + delay(&mut dice), None, i, buf[..n].to_vec()));
+                }
+            }
+            for (i, (from, up)) in guests.iter().enumerate() {
+                while let Ok(n) = up.recv(&mut buf) {
+                    if dice.unit() >= w.loss {
+                        waiting.push((Instant::now() + delay(&mut dice), Some(*from), i, buf[..n].to_vec()));
+                    }
+                }
+            }
+            if control.vanished.load(Ordering::Relaxed) || control.cut.load(Ordering::Relaxed) {
+                waiting.clear();
+                continue;
+            }
+            if control.held_until.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+                continue;
+            }
+            let now = Instant::now();
+            waiting.retain(|(due, to, i, data)| {
+                if *due > now {
+                    return true;
+                }
+                match to {
+                    Some(guest) => {
+                        let _ = socket.send_to(data, guest);
+                        control.bytes_down.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    }
+                    None => {
+                        let _ = guests[*i].1.send_to(data, host);
+                        control.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                false
+            });
         }
     });
 }

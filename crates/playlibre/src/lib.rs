@@ -48,6 +48,7 @@ mod game_menu;
 mod game_passes;
 #[cfg(feature = "app")]
 mod game_ratings;
+mod game_test;
 #[cfg(feature = "app")]
 mod graphics;
 #[cfg(feature = "app")]
@@ -312,7 +313,7 @@ pub struct Editor {
     pub output_search: String,
     /// What the Output shows, worked out again only for new lines.
     pub output_cache: ui::OutputCache,
-    /// Shift+F1's frame stats.
+    /// Shift+F1 or Shift+F11's frame stats.
     pub stats: ui::Stats,
     pub voice: voice::Voice,
     pub text_chat: text_chat::TextChat,
@@ -534,7 +535,10 @@ pub fn run() {
     #[cfg(target_os = "ios")]
     use_documents();
     let args: Vec<String> = if MOBILE { Vec::new() } else { std::env::args().skip(1).collect() };
-    if matches!(args.first().map(String::as_str), Some("server" | "shapes" | "help" | "--help" | "-h")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("server" | "shapes" | "test" | "help" | "--help" | "-h")
+    ) {
         attach_terminal();
     }
     if server::dispatch(&args) {
@@ -821,7 +825,13 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
 fn toggle_fullscreen(
     keys: Res<ButtonInput<KeyCode>>,
     mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    mut editor: NonSendMut<Editor>,
 ) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if shift && keys.any_just_pressed([KeyCode::F1, KeyCode::F11]) {
+        editor.stats.shown = !editor.stats.shown;
+        return;
+    }
     if !keys.just_pressed(KeyCode::F11) {
         return;
     }

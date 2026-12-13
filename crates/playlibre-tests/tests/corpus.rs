@@ -7,8 +7,9 @@
 
 use std::path::Path;
 
+use playlibre_engine::weather::Weather;
 use playlibre_instance::place;
-use playlibre_tests::{check_game, corpus_games, load_game, play, start};
+use playlibre_tests::{check_game, check_game_joined, corpus_games, load_game, play, start};
 
 fn selected() -> Vec<playlibre_tests::CorpusGame> {
     let only = std::env::var("CORPUS_GAME").ok();
@@ -21,13 +22,21 @@ fn selected() -> Vec<playlibre_tests::CorpusGame> {
 /// Plays each game and sorts the results: what broke, and which
 /// known-broken games now pass (their marker should go).
 fn check_all(games: Vec<playlibre_tests::CorpusGame>, what: &str) {
+    check_each(games, what, check_game);
+}
+
+fn check_each(
+    games: Vec<playlibre_tests::CorpusGame>,
+    what: &str,
+    check: impl Fn(playlibre_tests::CorpusGame) -> Result<playlibre_tests::Played, String>,
+) {
     let mut broke = Vec::new();
     let mut fixed = Vec::new();
     let count = games.len();
     for game in games {
         let name = game.name.clone();
         let known = game.known_broken.clone();
-        match (check_game(game), known) {
+        match (check(game), known) {
             (Ok(played), None) => eprintln!("ok      {name} (slowest step {:?})", played.slowest_step),
             (Ok(_), Some(why)) => {
                 eprintln!("FIXED   {name}");
@@ -52,6 +61,11 @@ fn check_all(games: Vec<playlibre_tests::CorpusGame>, what: &str) {
 #[test]
 fn every_corpus_game_plays_and_prints_what_it_should() {
     check_all(selected(), "");
+}
+
+#[test]
+fn every_corpus_game_plays_joined_over_a_stormy_network() {
+    check_each(selected(), " when joined over a stormy network", |g| check_game_joined(g, Weather::STORMY));
 }
 
 #[test]

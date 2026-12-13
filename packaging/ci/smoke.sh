@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Launch check for a built app: smoke.sh <path to playlibre> <server|window>
 #
-# server: `playlibre help` works, and every starter game hosts with no window
-#         and shuts down cleanly.
+# server: `playlibre help` works, and every starter game hosts with no window,
+#         shuts down cleanly and plays joined over a stormy network.
 # window: the same, then the app opens its window and draws frames for a
 #         while (Linux: under xvfb with Mesa's software Vulkan).
 set -euo pipefail
@@ -40,6 +40,13 @@ while IFS= read -r name; do
   [[ $code -eq 0 ]] || fail "hosting starter game '$name' exited with $code"
   grep -q "Nobody has played for" server.log || fail "hosting '$name' didn't stop on its own"
   if grep -qiE "panicked|script error" server.log; then fail "hosting '$name' printed an error"; fi
+  set +e
+  timeout 120 "$app" test "starter:$name" --net stormy --seconds 10 > test.log 2>&1
+  code=$?
+  set -e
+  cat test.log
+  [[ $code -eq 0 ]] || fail "playing '$name' over a stormy network exited with $code"
+  if grep -qiE "panicked|script error" test.log; then fail "playing '$name' over a stormy network printed an error"; fi
 done <<< "$names"
 
 if [[ "$mode" == "window" ]]; then

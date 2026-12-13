@@ -46,16 +46,23 @@ usage:
                                read the game's assets
       --cookie <file>          or a file holding the editor's sign-in cookie
       --list                   only list the asset numbers that are missing
+  playlibre test <game>         play a game with no window and show where the
+                               time goes (a place file or starter:<name>)
+      --join                   play it joined to a host on this computer
+      --net <weather>          joined over a bad network: stormy, awful or
+                               <ms>/<jitter ms>/<loss %>
+      --seconds <n>            how long to play (default 60)
   playlibre help                show this
 ";
 
-/// Handles `server`, `shapes` and `help`. Returns `false` when the arguments
+/// Handles `server`, `shapes`, `test` and `help`. Returns `false` when the arguments
 /// are for the editor.
 pub fn dispatch(args: &[String]) -> bool {
     let result = match args.first().map(String::as_str) {
         Some("server") => server(&args[1..]),
         Some("starters") => starters(),
         Some("shapes") => crate::union_shapes::run(&args[1..]),
+        Some("test") => crate::game_test::run(&args[1..]),
         Some("help" | "--help" | "-h") => {
             print!("{HELP}");
             Ok(())

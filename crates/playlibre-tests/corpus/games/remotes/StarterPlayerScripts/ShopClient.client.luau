@@ -19,5 +19,8 @@ print("client: third purchase", ok, why)
 local bad = buy:InvokeServer({ "not a string" })
 print("client: bad request refused", bad == false)
 Net.event("Click"):FireServer({ position = Vector3.new(1, 7, 3) })
-task.wait(0.5)
+local sent = os.clock()
+repeat
+	task.wait()
+until seen >= 3 or os.clock() - sent > 3
 print("client: " .. player.Name .. " saw " .. seen .. " notes")

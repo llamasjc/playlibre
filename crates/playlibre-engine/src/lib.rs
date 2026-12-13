@@ -62,6 +62,7 @@ pub mod view;
 #[cfg(feature = "view")]
 pub mod view_effects;
 pub mod voice;
+pub mod weather;
 pub mod weld;
 pub mod wind;
 

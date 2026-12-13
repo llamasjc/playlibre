@@ -749,9 +749,6 @@ pub fn editor_ui(
                     }
                 }
             }
-            if playing && ui.input(|i| i.modifiers.shift && i.key_pressed(Key::F1)) {
-                editor.stats.shown = !editor.stats.shown;
-            }
             if let Some(session) = engine.session.as_mut() {
                 let adapter = editor.graphics_adapter.clone();
                 let level = quality.as_ref().map_or_else(String::new, |q| {
@@ -6044,9 +6041,11 @@ impl Stats {
         );
         if t.receive + t.apply > 0.0 {
             self.text.push_str(&format!(
-                "\nfrom the host {:.1} ms, into the world {:.1} ms",
+                "\nfrom the host {:.1} ms, into the world {:.1} ms, {:.0} KB/s, {} behind",
                 per(t.receive),
-                per(t.apply)
+                per(t.apply),
+                t.bytes_in as f64 / 1024.0 / f64::from(self.seconds.max(0.01)),
+                t.most_waiting
             ));
         }
         self.text.push_str(&format!(

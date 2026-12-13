@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use playlibre_engine::weather::{Proxy, Weather};
 use playlibre_engine::{CharacterInput, LogEntry, LogLevel, PlaySession};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3, place};
 
@@ -291,9 +292,75 @@ pub fn play(session: &mut PlaySession, seconds: f32) -> Played {
 /// Plays a corpus game and checks it printed what it should, with no
 /// script errors. Returns a description of what went wrong.
 pub fn check_game(game: CorpusGame) -> Result<Played, String> {
-    let CorpusGame { name, tree, expect, seconds, errors_allowed, .. } = game;
-    let mut session = start(tree);
-    let played = play(&mut session, seconds);
+    let mut session = start(game.tree.clone());
+    let played = play(&mut session, game.seconds);
+    session.stop();
+    judge(game, played)
+}
+
+/// Hosts a corpus game and plays it from a second computer that joins
+/// through a pretend network in `weather`, in real time; checks the same
+/// things as [`check_game`] (what either side printed counts) and that the
+/// player stayed connected.
+pub fn check_game_joined(game: CorpusGame, weather: Weather) -> Result<Played, String> {
+    let mut host = PlaySession::host(Rc::new(RefCell::new(game.tree.clone())), 0, None, false)
+        .map_err(|e| format!("{}: could not host: {e}", game.name))?;
+    let port = host.host_address().unwrap().port();
+    let proxy = Proxy::start(([127, 0, 0, 1], port).into(), weather, 7);
+    let mut guest = PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &proxy.address(), "Guest")
+        .map_err(|e| format!("{}: could not join: {e}", game.name))?;
+    let mut log = Vec::new();
+    let mut slowest_step = Duration::ZERO;
+    let began = Instant::now();
+    let mut joined_at = None;
+    let mut step = 0u32;
+    loop {
+        let due = began + Duration::from_secs_f32(step as f32 * DT);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let angle = step as f32 * DT * 0.5;
+        let input =
+            CharacterInput { move_dir: Vec3::new(angle.cos(), 0.0, angle.sin()), ..Default::default() };
+        let t = Instant::now();
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, input);
+        slowest_step = slowest_step.max(t.elapsed());
+        log.extend(host.take_log());
+        log.extend(guest.take_log());
+        step += 1;
+        if guest.disconnected() {
+            log.push(LogEntry {
+                time: began.elapsed().as_secs_f64(),
+                level: LogLevel::Error,
+                text: "disconnected".into(),
+            });
+            break;
+        }
+        let now = began.elapsed().as_secs_f32();
+        if joined_at.is_none() && guest.joining().is_none() && guest.character().is_some() {
+            joined_at = Some(now);
+        }
+        match joined_at {
+            Some(at) if now - at >= game.seconds => break,
+            None if now > 60.0 => {
+                log.push(LogEntry {
+                    time: f64::from(now),
+                    level: LogLevel::Error,
+                    text: "never joined".into(),
+                });
+                break;
+            }
+            _ => {}
+        }
+    }
+    guest.stop();
+    host.stop();
+    judge(game, Played { log, slowest_step })
+}
+
+fn judge(game: CorpusGame, played: Played) -> Result<Played, String> {
+    let CorpusGame { name, expect, errors_allowed, .. } = game;
     let mut problems = Vec::new();
     if !errors_allowed {
         for error in played.errors() {
@@ -305,7 +372,6 @@ pub fn check_game(game: CorpusGame) -> Result<Played, String> {
             problems.push(format!("never printed: {line}"));
         }
     }
-    session.stop();
     if problems.is_empty() {
         Ok(played)
     } else {
