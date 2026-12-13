@@ -290,18 +290,21 @@ impl Rotation {
 
     /// Back to an orientation in degrees (Y, then X, then Z), rounded to remove float noise.
     pub fn to_orientation(self) -> Vec3 {
-        // Rows of the matrix, from its columns.
-        let m12 = self.z.y; // row 1, column 2
-        let x = (-m12).clamp(-1.0, 1.0).asin();
-        let (y, z) = if m12.abs() < 0.9999 {
-            (self.z.x.atan2(self.z.z), self.x.y.atan2(self.y.y))
-        } else {
-            // Looking straight up or down: fold Z into Y.
-            ((-self.x.z).atan2(self.x.x), 0.0)
-        };
+        let (m02, m12, m22) = (self.z.x as f64, self.z.y as f64, self.z.z as f64);
+        let (m00, m10, m11, m20) = (self.x.x as f64, self.x.y as f64, self.y.y as f64, self.x.z as f64);
+        let cx = m02.hypot(m22);
+        let x = (-m12).atan2(cx);
+        let (y, z) = if cx > 1e-9 { (m02.atan2(m22), m10.atan2(m11)) } else { ((-m20).atan2(m00), 0.0) };
+        let (x, y, z) = (x as f32, y as f32, z as f32);
         let round = |r: f32| {
             let d = (r.to_degrees() * 1000.0).round() / 1000.0;
-            if d == 0.0 { 0.0 } else { d }
+            if d == 0.0 {
+                0.0
+            } else if d == -180.0 {
+                180.0
+            } else {
+                d
+            }
         };
         Vec3::new(round(x), round(y), round(z))
     }
@@ -471,6 +474,16 @@ mod tests {
         for d in [[0.0, 90.0, 0.0], [30.0, 45.0, 10.0], [-20.0, 170.0, 5.0], [0.0, 0.0, 90.0]] {
             let v = Vec3::new(d[0], d[1], d[2]);
             assert!(close(Rotation::from_orientation(v).to_orientation(), v), "{v:?}");
+        }
+        let up = Rotation {
+            x: Vec3::new(-1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+            z: Vec3::new(0.0, 1.0, 0.0),
+        };
+        for (x, z) in [(0.8f32, -0.1f32), (0.3, 0.0), (0.01, 0.4), (-0.5, 0.2)] {
+            let r = Rotation::about_x(x.to_radians()) * Rotation::about_z(z.to_radians()) * up;
+            let back = Rotation::from_orientation(r.to_orientation());
+            assert!((back.x - r.x).length() < 1e-4 && (back.z - r.z).length() < 1e-4, "{x} {z}");
         }
         // A quarter turn around Y points the X axis at -Z.
         let r = Rotation::from_orientation(Vec3::new(0.0, 90.0, 0.0));
