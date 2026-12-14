@@ -58,6 +58,9 @@ use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderP
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
+#[global_allocator]
+static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
 /// The phone and tablet layout isn't used in a browser yet.
 const MOBILE: bool = false;
 

@@ -31,6 +31,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Performance", "Window", "Location", "WebSocket", "BinaryType", "CloseEvent", "MessageEvent", "Document", "Element", "Response", "MediaQueryList", "Storage", "console"] }
 sha2 = "0.10"
 data-encoding = "2"
+talc = "5.2"
 
 [lints]
 workspace = true
