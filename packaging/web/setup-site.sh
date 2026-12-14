@@ -101,7 +101,15 @@ sed -i -e "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playl
 if [ -f "$new/play/index.html" ]; then
     sed -i "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playlibre-hub\" content=\"$HUB\">#" "$new/play/index.html"
 fi
-[ -f "$new/player/playlibre_web_bg.wasm" ] || echo "   (no browser player in this copy: Play in browser says it isn't set up yet)"
+if [ -f "$new/player/playlibre_web_bg.wasm" ]; then
+    cat "$new"/player/*.wasm "$new"/player/*.js | sha256sum | cut -c1-16 > "$new/player/version"
+else
+    echo "   (no browser player in this copy: Play in browser says it isn't set up yet)"
+fi
+if [ -f "$new/play/index.html" ] && [ -f "$new/play/play.js" ]; then
+    play_version="$(sha256sum "$new/play/play.js" | cut -c1-16)"
+    sed -i "s#src=\"/play/play.js[^\"]*\"#src=\"/play/play.js?v=$play_version\"#" "$new/play/index.html"
+fi
 sed -i "s#https://playlibre.net#https://$DOMAIN#g" "$new/index.html" "$new/robots.txt" "$new/sitemap.xml"
 chmod -R a+rX "$new"
 # Swap the files in, keeping the downloads; files gone from the site go.

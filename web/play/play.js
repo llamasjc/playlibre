@@ -156,10 +156,19 @@ async function count(reader) {
   }
 }
 
-function fetchPlayer(name) {
+const playerVersion = (async () => {
+  try {
+    const response = await fetch('/player/version', { cache: 'no-store' });
+    if (response.ok) return (await response.text()).trim();
+  } catch {}
+  return String(Date.now());
+})();
+
+async function fetchPlayer(name) {
   loaded = 0;
-  const js = import(`/player/${name}.js`);
-  const wasm = fetch(`/player/${name}_bg.wasm`).then(async (response) => {
+  const v = encodeURIComponent(await playerVersion);
+  const js = import(`/player/${name}.js?v=${v}`);
+  const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
     size = (await js.catch(() => null))?.WASM_SIZE || 0;
     count(response.clone().body.getReader()).catch(() => {});
