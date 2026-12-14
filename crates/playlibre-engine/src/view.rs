@@ -2456,7 +2456,7 @@ pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre
     (colour, density)
 }
 
-const NEON_GLOW: f32 = 2.5;
+const NEON_GLOW: f32 = 1.6;
 
 pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
     let mut alpha = (1.0 - appearance.transparency).clamp(0.0, 1.0);

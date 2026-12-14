@@ -99,7 +99,7 @@ pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
     let retro = grading_effect(tree).is_some_and(
         |id| matches!(tree.get_extra(id, "TonemapperPreset"), Ok(Some(PropertyValue::Number(n))) if n == 1.0),
     );
-    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::TonyMcMapface }
+    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::AcesFitted }
 }
 
 /// Lighting's ExposureCompensation, in stops.
