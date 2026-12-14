@@ -29,6 +29,7 @@ const KEY: &str = "eZLyPH2I3vxefEog220wBtSrI3CxSLCMkgKWyRKv0xY=";
 
 static READY: Mutex<Option<Staged>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
 static TRIED: AtomicBool = AtomicBool::new(false);
 
@@ -170,12 +171,31 @@ fn fetch() {
     if CHECKING.swap(true, Ordering::SeqCst) {
         return;
     }
+    checked();
+}
+
+fn checked() {
     match check() {
         Ok(Some(s)) => *READY.lock().unwrap() = Some(s),
         Ok(None) => {}
         Err(why) => eprintln!("note: could not check for updates: {why}"),
     }
+    DOWNLOADING.store(false, Ordering::SeqCst);
     CHECKING.store(false, Ordering::SeqCst);
+}
+
+pub fn recheck() -> bool {
+    if !enabled() || kind().is_none() {
+        return false;
+    }
+    if ready().is_none() && !CHECKING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(checked);
+    }
+    true
+}
+
+pub fn downloading() -> bool {
+    DOWNLOADING.load(Ordering::SeqCst)
 }
 
 pub fn now() {
@@ -210,6 +230,13 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     response.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| e.to_string())
 }
 
+fn get_small(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+    response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
+}
+
 fn verify(manifest: &[u8], sig: &[u8]) -> Result<(), String> {
     let key: [u8; 32] =
         BASE64.decode(KEY.as_bytes()).ok().and_then(|k| k.try_into().ok()).ok_or("bad key")?;
@@ -236,8 +263,8 @@ fn fresh(json: &serde_json::Value, now: u64) -> Result<(), String> {
 
 fn check() -> Result<Option<Staged>, String> {
     let kind = kind().ok_or("not installed")?;
-    let manifest = get(&format!("{RELEASES}/latest/download/latest.json"))?;
-    let sig = get(&format!("{RELEASES}/latest/download/latest.json.sig"))?;
+    let manifest = get_small(&format!("{RELEASES}/latest/download/latest.json"))?;
+    let sig = get_small(&format!("{RELEASES}/latest/download/latest.json.sig"))?;
     verify(&manifest, &sig)?;
     let json: serde_json::Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
     fresh(&json, unix_now())?;
@@ -259,6 +286,7 @@ fn check() -> Result<Option<Staged>, String> {
     if kind == Kind::Android {
         return Ok(Some(Staged { version, file: PathBuf::from(url) }));
     }
+    DOWNLOADING.store(true, Ordering::SeqCst);
     let bytes = get(&url)?;
     if HEXLOWER.encode(&Sha256::digest(&bytes)) != sha.to_ascii_lowercase() {
         return Err("the download doesn't match the signed checksum".into());

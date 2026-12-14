@@ -422,6 +422,30 @@ pub fn editor_ui(
     for name in std::mem::take(&mut editor.platform.awards.earned) {
         log(engine, LogLevel::Info, format!("Badge earned: {name}"));
     }
+    if let Some((code, name, menu)) = editor.waiting_join.take() {
+        if !crate::update::checking() && crate::update::ready().is_none() {
+            editor.join_checked = true;
+            if menu {
+                menu_pick(crate::menu::Pick::Join { code, name }, engine, editor, now);
+            } else {
+                apply(Action::Join { address: code, name }, engine, editor, now);
+            }
+            editor.join_checked = false;
+            return Ok(());
+        }
+        if crate::update::ready().is_some() {
+            if editor.dirty {
+                editor.menu.error = Some("Could not update: save your game first".to_owned());
+            } else if let Err(why) = crate::update::restart() {
+                editor.menu.error = Some(format!("Could not update: {why}"));
+            }
+        } else {
+            editor.waiting_join = Some((code, name, menu));
+        }
+    }
+    if editor.waiting_join.is_some() || (editor.menu.open && crate::update::downloading()) {
+        updating_alert(&ctx);
+    }
     editor.platform.chats_tick(editor.menu.open && editor.menu.tab == crate::menu::Tab::Messages);
     let hub = editor.platform.client();
     editor.voice.tick(engine.session.as_mut(), || hub);
@@ -878,17 +902,18 @@ pub fn editor_ui(
         {
             log(engine, LogLevel::Warn, format!("Could not update: {why}"));
         }
-        let text = if crate::update::checking() || crate::update::ready().is_some() {
-            t("Updating…")
+        if crate::update::checking() || crate::update::ready().is_some() {
+            updating_alert(&ctx);
         } else {
-            t("A different version of PlayLibre")
-        };
-        egui::Area::new("version".into())
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .order(egui::Order::Foreground)
-            .show(&ctx, |ui| {
-                ui.label(RichText::new(text).size(22.0).color(Color32::WHITE));
-            });
+            egui::Area::new("version".into())
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    ui.label(
+                        RichText::new(t("A different version of PlayLibre")).size(22.0).color(Color32::WHITE),
+                    );
+                });
+        }
     }
 
     // Touch screens get on-screen controls while playing.
@@ -4533,6 +4558,20 @@ fn new_instance(
     Some(id)
 }
 
+fn updating_alert(ctx: &egui::Context) {
+    egui::Area::new("updating".into())
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(20.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(t("Updating launcher…")).size(20.0));
+                });
+            });
+        });
+}
+
 /// Does what a main menu button asked for.
 fn menu_pick(pick: crate::menu::Pick, engine: &mut EngineState, editor: &mut Editor, now: f64) {
     use crate::menu::{Game, Pick};
@@ -4558,6 +4597,11 @@ fn menu_pick(pick: crate::menu::Pick, engine: &mut EngineState, editor: &mut Edi
                 editor.player_mode = true;
                 editor.joined_from_editor = false;
                 editor.menu.open = false;
+            }
+            false if editor.waiting_join.is_some() => {
+                if let Some(waiting) = editor.waiting_join.as_mut() {
+                    waiting.2 = true;
+                }
             }
             false => {
                 let why = engine.log.last().map(|l| l.text.clone()).unwrap_or_default();
@@ -4641,6 +4685,13 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::SaveTo(path) => save_to(engine, editor, path),
         action @ (Action::Play | Action::Host | Action::Join { .. }) => {
             if playing {
+                return;
+            }
+            if let Action::Join { address, name } = &action
+                && !std::mem::take(&mut editor.join_checked)
+                && crate::update::recheck()
+            {
+                editor.waiting_join = Some((address.clone(), name.clone(), false));
                 return;
             }
             if matches!(action, Action::Play)

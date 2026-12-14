@@ -298,6 +298,8 @@ pub struct Editor {
     /// players see it (no explorer, properties or script editor over the
     /// host's game), and leaving goes back to the editor, not the menu.
     pub joined_from_editor: bool,
+    pub waiting_join: Option<(String, String, bool)>,
+    pub join_checked: bool,
     pub loading: loading::Loading,
     /// Esc pressed while playing: the game menu is open.
     pub paused: bool,
@@ -451,6 +453,8 @@ impl Default for Editor {
             menu: menu::Menu::default(),
             player_mode: false,
             joined_from_editor: false,
+            waiting_join: None,
+            join_checked: false,
             loading: Default::default(),
             paused: false,
             menu_tab: ui::MenuTab::Players,
