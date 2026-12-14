@@ -269,6 +269,26 @@ fn render_steps_run_lowest_priority_first() {
 }
 
 #[test]
+fn render_steps_run_after_render_stepped() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local RunService = game:GetService("RunService")
+        local seen = {}
+        RunService:BindToRenderStep("last", Enum.RenderPriority.Last.Value, function() table.insert(seen, "last") end)
+        RunService.RenderStepped:Connect(function() table.insert(seen, "stepped") end)
+        task.delay(0.05, function()
+            RunService:UnbindFromRenderStep("last")
+            print(table.concat(seen, " ", 1, 2))
+        end)
+    "#,
+    );
+    play(&rt, 0.2);
+    assert_eq!(printed(&rt), ["stepped last"]);
+}
+
+#[test]
 fn bound_actions_go_highest_priority_first_and_sink_unless_passed() {
     let rt = runtime();
     run(

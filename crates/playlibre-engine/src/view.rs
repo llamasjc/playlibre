@@ -1,7 +1,7 @@
 //! Bevy integration: mirroring parts onto entities, drawing them, cameras,
 //! and turning keyboard input into character movement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
@@ -3869,19 +3869,29 @@ fn lock_cursor(
     }
 }
 
-/// Links a light entity to the light instance it shows.
+/// Links a light entity to the light instance it shows, and how far it
+/// has faded in (0 to 1).
 #[derive(Component)]
-struct LightLink(InstanceId);
+struct LightLink(InstanceId, f32);
+
+/// Seconds a light takes to fade in or out as it comes into or drops out
+/// of the lights drawn.
+const LIGHT_FADE: f32 = 0.3;
 
 /// Puts a Bevy light at every enabled point and spot light inside a part.
+#[allow(clippy::too_many_arguments)]
 fn sync_lights(
     engine: NonSend<EngineState>,
     mut commands: Commands,
-    mut points: Query<(Entity, &LightLink, &mut PointLight, &mut Transform), Without<SpotLight>>,
-    mut spots: Query<(Entity, &LightLink, &mut SpotLight, &mut Transform), Without<PointLight>>,
+    mut points: Query<(Entity, &mut LightLink, &mut PointLight, &mut Transform), Without<SpotLight>>,
+    mut spots: Query<(Entity, &mut LightLink, &mut SpotLight, &mut Transform), Without<PointLight>>,
     cameras: Query<&GlobalTransform, With<CameraRig>>,
     quality: Res<GraphicsQuality>,
+    time: Res<Time>,
+    mut dropped: Local<HashSet<InstanceId>>,
 ) {
+    let step = time.delta_secs() / LIGHT_FADE;
+    let was_dropped = std::mem::take(&mut *dropped);
     let tree = engine.tree.borrow();
     let mut wanted: HashMap<InstanceId, (bool, Transform, Color, f32, f32, f32)> = HashMap::new();
     for class in [ClassKind::PointLight, ClassKind::SpotLight] {
@@ -3918,24 +3928,38 @@ fn sync_lights(
     let eye = cameras.iter().next().map(|t| t.translation());
     if let Some(eye) = eye {
         let reach = quality.light_reach();
-        wanted.retain(|_, w| w.1.translation.distance(eye) < w.4 + reach);
+        wanted.retain(|id, w| {
+            let keep = w.1.translation.distance(eye) < w.4 + reach;
+            if !keep {
+                dropped.insert(*id);
+            }
+            keep
+        });
     }
     let most = quality.lights();
     if wanted.len() > most {
         let eye = eye.unwrap_or(Vec3::ZERO);
+        // Lights already shown keep their place against ones only a little
+        // nearer, so moving lights don't keep swapping in and out.
+        let shown: HashSet<InstanceId> =
+            points.iter().map(|l| l.1.0).chain(spots.iter().map(|l| l.1.0)).collect();
+        let far = |id: &InstanceId, t: &Transform| {
+            let d = t.translation.distance(eye);
+            if shown.contains(id) { d * 0.8 } else { d }
+        };
         let mut near: Vec<_> = wanted.drain().collect();
-        near.sort_by(|a, b| {
-            a.1.1.translation.distance_squared(eye).total_cmp(&b.1.1.translation.distance_squared(eye))
-        });
-        near.truncate(most);
+        near.sort_by(|a, b| far(&a.0, &a.1.1).total_cmp(&far(&b.0, &b.1.1)));
+        dropped.extend(near.drain(most.min(near.len())..).map(|l| l.0));
         wanted.extend(near);
     }
     // Brightness 1 lights the edge of the range about as much as a dim room.
     let intensity = |brightness: f32, range: f32| brightness * 4_000.0 * range.max(1.0).powi(2);
-    for (entity, link, mut light, mut transform) in &mut points {
-        match wanted.remove(&link.0) {
+    for (entity, mut link, mut light, mut transform) in &mut points {
+        match wanted.get(&link.0).copied() {
             Some((false, t, color, brightness, range, _)) => {
-                let i = intensity(brightness, range);
+                wanted.remove(&link.0);
+                link.1 = (link.1 + step).min(1.0);
+                let i = intensity(brightness, range) * link.1;
                 if light.color != color || light.intensity != i || light.range != range {
                     light.color = color;
                     light.intensity = i;
@@ -3943,14 +3967,23 @@ fn sync_lights(
                 }
                 transform.set_if_neq(t);
             }
-            _ => commands.entity(entity).despawn(),
+            _ => {
+                let was = link.1;
+                link.1 -= step;
+                if link.1 <= 0.0 || !dropped.contains(&link.0) {
+                    commands.entity(entity).despawn();
+                } else {
+                    light.intensity *= link.1 / was;
+                }
+            }
         }
     }
-    for (entity, link, mut light, mut transform) in &mut spots {
+    for (entity, mut link, mut light, mut transform) in &mut spots {
         match wanted.get(&link.0).copied() {
             Some((true, t, color, brightness, range, angle)) => {
                 wanted.remove(&link.0);
-                let i = intensity(brightness, range);
+                link.1 = (link.1 + step).min(1.0);
+                let i = intensity(brightness, range) * link.1;
                 let outer = (angle / 2.0).to_radians().min(1.5);
                 if light.color != color
                     || light.intensity != i
@@ -3965,18 +3998,27 @@ fn sync_lights(
                 }
                 transform.set_if_neq(t);
             }
-            _ => commands.entity(entity).despawn(),
+            _ => {
+                let was = link.1;
+                link.1 -= step;
+                if link.1 <= 0.0 || !dropped.contains(&link.0) {
+                    commands.entity(entity).despawn();
+                } else {
+                    light.intensity *= link.1 / was;
+                }
+            }
         }
     }
     for (id, (spot, transform, color, brightness, range, angle)) in wanted {
+        let first = if was_dropped.contains(&id) { step.min(1.0) } else { 1.0 };
         if spot {
             let outer = (angle / 2.0).to_radians().min(1.5);
             commands.spawn((
-                LightLink(id),
+                LightLink(id, first),
                 transform,
                 SpotLight {
                     color,
-                    intensity: intensity(brightness, range),
+                    intensity: intensity(brightness, range) * first,
                     range,
                     outer_angle: outer,
                     inner_angle: outer * 0.7,
@@ -3986,11 +4028,11 @@ fn sync_lights(
             ));
         } else {
             commands.spawn((
-                LightLink(id),
+                LightLink(id, first),
                 transform,
                 PointLight {
                     color,
-                    intensity: intensity(brightness, range),
+                    intensity: intensity(brightness, range) * first,
                     range,
                     shadow_maps_enabled: false,
                     ..default()

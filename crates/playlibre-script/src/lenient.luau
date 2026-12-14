@@ -3189,11 +3189,13 @@ plain_signals("DataModel", { "Loaded", "GraphicsQualityChangeRequest" })
 ------------------------------------------------------------------------------
 
 -- Functions bound to the render step run each frame in priority order
--- (lowest first, then in the order they were bound), from one connection.
+-- (lowest first, then in the order they were bound), after RenderStepped.
 local render_steps = {}
-local render_connection
 local render_order = 0
-local function run_render_steps(dt)
+function L.run_render_steps(dt)
+	if next(render_steps) == nil then
+		return
+	end
 	local list = {}
 	for _, step in pairs(render_steps) do
 		table.insert(list, step)
@@ -3226,16 +3228,9 @@ add(methods, "RunService", {
 		end
 		render_order += 1
 		render_steps[name] = { name = name, priority = tonumber(priority) or 0, order = render_order, fn = fn }
-		if not render_connection then
-			render_connection = self.RenderStepped:Connect(run_render_steps)
-		end
 	end,
 	UnbindFromRenderStep = function(_, name)
 		render_steps[name] = nil
-		if next(render_steps) == nil and render_connection then
-			render_connection:Disconnect()
-			render_connection = nil
-		end
 	end,
 	IsRunMode = function()
 		return false

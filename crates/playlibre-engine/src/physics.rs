@@ -1170,6 +1170,17 @@ impl Physics {
         self.since_wake_all = (self.since_wake_all + 1) % WAKE_ALL_STEPS;
         let turn = self.since_wake_all;
         let (epoch, moved) = tree.moved_since(self.moved_read.1);
+        // Parts that touch nothing (belt items, effects) wake nothing however
+        // many move: thousands of them each frame woke every sleeping part.
+        let moved: Vec<InstanceId> = moved
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.rest.contains_key(id)
+                    || tree.is_destroyed(*id).unwrap_or(true)
+                    || tree.get_bool(*id, Property::CanCollide) != Some(false)
+            })
+            .collect();
         let all = epoch != self.moved_read.0 || moved.len() > 4096;
         let mut woken = Vec::new();
         if !all && self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
@@ -1202,7 +1213,7 @@ impl Physics {
             }
             let grid = &self.sleep_grid;
             let mut seen = HashSet::new();
-            for id in moved {
+            for id in &moved {
                 if !seen.insert(*id) {
                     continue;
                 }
@@ -2354,6 +2365,44 @@ mod tests {
         }
         let after = tree.get_vec3(top, Property::Position).unwrap();
         assert!(before.y - after.y > 1.5, "fell from {before:?} to {after:?}");
+    }
+
+    #[test]
+    fn parts_that_touch_nothing_moving_wake_nothing() {
+        let mut tree = InstanceTree::new();
+        add_part(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0), true);
+        for i in 0..64 {
+            let (x, z) = ((i % 8) as f32 * 4.0 - 14.0, (i / 8) as f32 * 4.0 - 14.0);
+            add_part(&mut tree, "Crate", Vec3::new(x, 1.0, z), Vec3::new(2.0, 2.0, 2.0), false);
+        }
+        let items: Vec<_> = (0..5000)
+            .map(|i| {
+                let id = add_part(
+                    &mut tree,
+                    "Item",
+                    Vec3::new((i % 70) as f32 * 0.4 - 14.0, 1.0, (i / 70) as f32 * 0.4 - 14.0),
+                    Vec3::new(0.3, 0.3, 0.3),
+                    true,
+                );
+                tree.set(id, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+                id
+            })
+            .collect();
+        let mut physics = Physics::default();
+        for _ in 0..240 {
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        physics.take_timing();
+        for step in 0..60 {
+            for &id in &items {
+                let p = tree.get_vec3(id, Property::Position).unwrap();
+                let dx = if step % 2 == 0 { 0.05 } else { -0.05 };
+                tree.set(id, Property::Position, PropertyValue::Vec3(p + Vec3::new(dx, 0.0, 0.0))).unwrap();
+            }
+            physics.step(&mut tree, 1.0 / 60.0);
+        }
+        let t = physics.take_timing();
+        assert!(t.movers < u64::from(t.steps), "{} moving in {} steps", t.movers, t.steps);
     }
 
     #[test]

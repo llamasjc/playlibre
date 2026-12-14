@@ -1054,25 +1054,28 @@ pub fn editor_ui(
         editor.finger_buttons.clear();
     }
 
-    // Mouse buttons for the input service, while playing.
-    if playing && over_view {
-        let on_ui = boxes.input.is_some()
-            || on_hotbar.is_some()
-            || prompt_hits.iter().any(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
+    // Mouse buttons for the input service, while playing. Releases always go
+    // through, so a button let go over a GUI isn't left held down.
+    let on_ui = boxes.input.is_some()
+        || on_hotbar.is_some()
+        || prompt_hits.iter().any(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
+    if playing {
         ctx.input(|i| {
             for (button, input) in [
                 (egui::PointerButton::Primary, playlibre_script::UserInput::MouseButton1),
                 (egui::PointerButton::Secondary, playlibre_script::UserInput::MouseButton2),
                 (egui::PointerButton::Middle, playlibre_script::UserInput::MouseButton3),
             ] {
-                if i.pointer.button_pressed(button) {
+                if over_view && i.pointer.button_pressed(button) {
                     actions.push(Action::Mouse(input, true, on_ui));
                 }
                 if i.pointer.button_released(button) {
-                    actions.push(Action::Mouse(input, false, on_ui));
+                    actions.push(Action::Mouse(input, false, on_ui || !over_view));
                 }
             }
         });
+    }
+    if playing && over_view {
         // The wheel, in notches, and the mouse moving (counted even while
         // the cursor is locked, so first-person games can look round).
         let notches = match wheel.unit {

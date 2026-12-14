@@ -23,6 +23,10 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   the top bar and the pause menu's Settings.
 - **Smaller moves over the network:** moving parts go as binary snapshots,
   sent as changes from what the other computer has received.
+- **Fixes:** parts moving on conveyor belts no longer keep every resting
+  part awake, render step bindings run after RenderStepped, a mouse button
+  let go over a GUI is released, and lights fade in and out as they come
+  and go instead of popping.
 
 ## 0.1.39 (2026-12-06)
 

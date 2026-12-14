@@ -971,6 +971,10 @@ pub(crate) fn mouse_behavior(lua: &Lua) -> (String, bool) {
         .unwrap_or_else(|_| ("Default".into(), true))
 }
 
+pub(crate) fn run_render_steps(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    layer(lua)?.get::<Function>("run_render_steps")?.call(dt)
+}
+
 pub(crate) fn flush_drawn(lua: &Lua) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("flush_editables")?.call(())
 }
