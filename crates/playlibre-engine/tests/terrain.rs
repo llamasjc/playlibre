@@ -221,6 +221,39 @@ fn things_float_and_characters_swim_in_water() {
 }
 
 #[test]
+fn characters_swim_in_water_parts() {
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+    tree.set(floor, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, -0.5, 0.0))).unwrap();
+    tree.set(floor, Property::Size, PropertyValue::Vec3(Vec3::new(100.0, 1.0, 100.0))).unwrap();
+    tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    tree.set_parent(floor, Some(ws)).unwrap();
+    let water = tree.create(ClassKind::Part, "Water").unwrap();
+    tree.set(water, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 5.0, 0.0))).unwrap();
+    tree.set(water, Property::Size, PropertyValue::Vec3(Vec3::new(40.0, 10.0, 40.0))).unwrap();
+    tree.set(water, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    tree.set(water, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+    tree.set(
+        water,
+        Property::Material,
+        PropertyValue::Enum(playlibre_instance::EnumValue::Material(Material::Water)),
+    )
+    .unwrap();
+    tree.set_parent(water, Some(ws)).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    let c = session.character().unwrap();
+    let t = session.runtime().tree().clone();
+    let at = |id| t.borrow().get_vec3(id, Property::Position).unwrap();
+    t.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 4.0, 0.0))).unwrap();
+    for _ in 0..240 {
+        session.step(DT, CharacterInput::default());
+    }
+    let treading = at(c.root).y;
+    assert!(treading > 7.5 && treading < 11.0, "treads water at the top: {treading}");
+}
+
+#[test]
 fn a_lake_ending_partway_up_a_cell_is_swum_in_below_the_ground() {
     let mut tree = InstanceTree::new();
     // Ground parts with their top at y = 0 either side of a lake whose

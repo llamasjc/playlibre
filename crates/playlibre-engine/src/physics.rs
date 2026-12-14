@@ -553,7 +553,9 @@ struct Index(std::cell::RefCell<playlibre_instance::geometry::PartIndex>);
 
 impl Default for Index {
     fn default() -> Self {
-        Self(std::cell::RefCell::new(playlibre_instance::geometry::PartIndex::marking(is_truss)))
+        Self(std::cell::RefCell::new(playlibre_instance::geometry::PartIndex::marking(|tree, part| {
+            is_truss(tree, part) || is_water(tree, part)
+        })))
     }
 }
 
@@ -569,6 +571,14 @@ fn is_truss(tree: &InstanceTree, part: InstanceId) -> bool {
         tree.extras(part).map(|e| e.get(names::STAND_IN)),
         Ok(Some(PropertyValue::String(class))) if class == names::TRUSS_PART
     )
+}
+
+fn is_water(tree: &InstanceTree, part: InstanceId) -> bool {
+    tree.get_bool(part, Property::CanCollide) == Some(false)
+        && matches!(
+            tree.get_enum(part, Property::Material),
+            Some(EnumValue::Material(playlibre_instance::Material::Water))
+        )
 }
 
 /// Physics state that isn't stored in the tree, such as velocities.
@@ -1004,6 +1014,29 @@ impl Physics {
         self.wet.contains(&id)
     }
 
+    /// Whether `p` is in terrain water or in a water part.
+    pub fn water_at(&self, tree: &InstanceTree, p: Vec3) -> bool {
+        if tree.terrain().and_then(|t| tree.voxels(t).ok()).is_some_and(|v| v.water_at(p)) {
+            return true;
+        }
+        let point = playlibre_instance::geometry::Region::Ball { center: p, radius: 0.0 };
+        self.index
+            .borrow()
+            .marked_near(p, p)
+            .into_iter()
+            .filter(|part| is_water(tree, *part))
+            .filter_map(|part| playlibre_instance::geometry::Region::of_part(tree, part))
+            .any(|region| region.overlaps(point))
+    }
+
+    fn mark_wet(&self, tree: &InstanceTree, bodies: &mut [Body]) {
+        for body in bodies.iter_mut().filter(|b| !b.anchored && !b.held) {
+            if self.water_at(tree, body.pos) {
+                body.water = Some(tree.name(body.id) != Ok(names::character::ROOT_PART));
+            }
+        }
+    }
+
     /// Whether `id` ended the last step resting on something.
     pub fn is_grounded(&self, id: InstanceId) -> bool {
         self.grounded.contains(&id) || (self.asleep(id) && self.rest.get(&id).is_some_and(|r| r.grounded))
@@ -1018,14 +1051,8 @@ impl Physics {
         everything: bool,
     ) -> Vec<Body> {
         let mut bodies = self.part_bodies(tree, parts);
-        // Loose things in terrain water float (or, for characters, hang there).
-        if let Some(voxels) = tree.terrain().and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty()) {
-            for body in bodies.iter_mut().filter(|b| !b.anchored && !b.held) {
-                if voxels.water_at(body.pos) {
-                    body.water = Some(tree.name(body.id) != Ok(names::character::ROOT_PART));
-                }
-            }
-        }
+        // Loose things in water float (or, for characters, hang there).
+        self.mark_wet(tree, &mut bodies);
         self.add_terrain(tree, &mut bodies, dt, gravity, everything);
         bodies
     }
@@ -1049,13 +1076,7 @@ impl Physics {
             out.push(body);
         }
         let mut redone = self.part_bodies(tree, &again);
-        if let Some(voxels) = terrain.and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty()) {
-            for body in redone.iter_mut().filter(|b| !b.anchored && !b.held) {
-                if voxels.water_at(body.pos) {
-                    body.water = Some(tree.name(body.id) != Ok(names::character::ROOT_PART));
-                }
-            }
-        }
+        self.mark_wet(tree, &mut redone);
         out.append(&mut redone);
         self.add_terrain(tree, &mut out, dt, gravity, true);
         out

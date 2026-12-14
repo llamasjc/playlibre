@@ -1120,10 +1120,7 @@ pub fn drive(
             v.x = dir.x * swim * level;
             v.z = dir.z * swim * level;
             let head = tree.get_vec3(root, Property::Position).map(|p| p + Vec3::new(0.0, 1.5, 0.0));
-            let surfacing = head.is_some_and(|h| {
-                let wet = tree.terrain().and_then(|t| tree.voxels(t).ok()).is_some_and(|w| w.water_at(h));
-                !wet
-            });
+            let surfacing = head.is_some_and(|h| !physics.water_at(tree, h));
             v.y = match (input.jump, surfacing) {
                 (true, true) => jump * 0.8,
                 (true, false) => SWIM_UP,
