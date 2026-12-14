@@ -70,13 +70,13 @@ async function hub(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-/** Seconds on the Hub's clock, which signatures are checked against. */
+/** How far the Hub's clock, which signatures are checked against, is ahead of ours. */
+const skew = hub('/time')
+  .then((time) => Number(time) - Date.now() || 0)
+  .catch(() => 0);
+
 async function hubSeconds() {
-  try {
-    return Math.floor(Number(await hub('/time')) / 1000) || Math.floor(Date.now() / 1000);
-  } catch {
-    return Math.floor(Date.now() / 1000);
-  }
+  return Math.floor((Date.now() + (await skew)) / 1000);
 }
 
 function browserCanPlay() {
@@ -92,18 +92,22 @@ async function webgpu() {
   }
 }
 
-async function findServer(gameId, me) {
+function playRequest(gameId, me) {
   const ticket = hex(window.crypto.getRandomValues(new Uint8Array(16)));
   const body = { game_id: gameId, ticket };
   if (me) {
     body.player_id = me.playerId;
     body.signature = hex(crypto.sign(unhex(me.secret), utf8(`playlibre play\n${me.playerId}\n${ticket}`)));
   }
+  return body;
+}
+
+async function findServer(body) {
   for (let tries = 0; tries < 60; tries++) {
     const answer = await hub('/play', { body });
     if (answer?.server_id && !answer.wait) return answer.server_id;
     say('Starting a server for this game…');
-    await sleep(1500);
+    await sleep(1000);
   }
   throw new Error('The server took too long to start. Try again in a minute.');
 }
@@ -259,6 +263,8 @@ async function main() {
   }
   let player = loadPlayer();
   const me = savedSession();
+  const ask = playRequest(gameId, me);
+  hub('/play', { body: ask }).catch(() => {});
   let title = gameId.startsWith('starter:') ? gameId.slice(8) : 'this game';
   if (!gameId.startsWith('starter:')) {
     try {
@@ -281,7 +287,7 @@ async function main() {
     for (const sound of sounds) sound.resume().catch(() => {});
     try {
       say('Finding a server…');
-      const serverId = await findServer(gameId, me);
+      const serverId = await findServer(ask);
       waiting = true;
       progress();
       const web = await started;

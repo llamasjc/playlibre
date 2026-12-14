@@ -156,7 +156,7 @@ $DOMAIN {
     header @downloads Content-Disposition attachment
     try_files {path} {path}index.html /index.html
     file_server {
-        precompressed zstd br gzip
+        precompressed br zstd gzip
     }
 }
 
