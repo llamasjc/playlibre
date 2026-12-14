@@ -1203,10 +1203,7 @@ impl PlaySession {
     /// the character is close enough. Returns whether the part was clickable.
     pub fn click_part(&mut self, part: InstanceId) -> bool {
         if self.runtime.net_role() == NetRole::Client {
-            let clickable = {
-                let tree = self.runtime.tree().borrow();
-                tree.find_first_child_of_class(part, ClassKind::ClickDetector).ok().flatten().is_some()
-            };
+            let clickable = click_detector(&self.runtime.tree().borrow(), part).is_some();
             if clickable {
                 self.send_to_server(crate::net::ClientSays::Click(part));
             }
@@ -1223,9 +1220,7 @@ impl PlaySession {
         let player = avatar.player;
         let (detector, in_reach) = {
             let tree = self.runtime.tree().borrow();
-            let Some(detector) =
-                tree.find_first_child_of_class(part, ClassKind::ClickDetector).ok().flatten()
-            else {
+            let Some(detector) = click_detector(&tree, part) else {
                 return false;
             };
             let reach = tree.get_number(detector, Property::MaxActivationDistance).unwrap_or(32.0) as f32;
@@ -1234,8 +1229,9 @@ impl PlaySession {
                 .filter(|c| !c.is_dead(&tree))
                 .and_then(|c| tree.get_vec3(c.root, Property::Position));
             let to = tree.get_vec3(part, Property::Position);
+            let size = tree.get_vec3(part, Property::Size).map_or(0.0, |s| s.length() / 2.0);
             let in_reach = match (from, to) {
-                (Some(a), Some(b)) => (a - b).length() <= reach,
+                (Some(a), Some(b)) => (a - b).length() - size <= reach,
                 _ => false,
             };
             (detector, in_reach)
@@ -2591,6 +2587,20 @@ pub fn start_on(tree: InstanceTree, with_character: bool) -> Result<PlaySession,
 
 /// An error's text without the stack frames that are PlayLibre's own
 /// machinery rather than the game's scripts.
+fn click_detector(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
+    let mut at = Some(part);
+    while let Some(id) = at {
+        if (id == part || tree.class(id).is_ok_and(|c| c != ClassKind::Workspace && c.is_a(ClassKind::Model)))
+            && let Some(detector) =
+                tree.find_first_child_of_class(id, ClassKind::ClickDetector).ok().flatten()
+        {
+            return Some(detector);
+        }
+        at = tree.parent(id).ok().flatten();
+    }
+    None
+}
+
 fn tidy_trace(text: &str) -> String {
     text.lines()
         .filter(|l| {

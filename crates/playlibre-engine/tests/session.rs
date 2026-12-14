@@ -216,6 +216,32 @@ fn guis_are_copied_and_parts_can_be_clicked() {
 }
 
 #[test]
+fn a_click_detector_in_a_model_clicks_its_parts() {
+    let mut tree = world();
+    let machine = tree.create(ClassKind::Model, "Machine").unwrap();
+    tree.set_parent(machine, Some(tree.workspace())).unwrap();
+    let body = part(&mut tree, ClassKind::Part, "Body", Vec3::new(6.0, 3.0, 0.0), Vec3::new(4.0, 6.0, 4.0));
+    tree.set_parent(body, Some(machine)).unwrap();
+    let detector = tree.create(ClassKind::ClickDetector, "ClickDetector").unwrap();
+    tree.set_parent(detector, Some(machine)).unwrap();
+    script(
+        &mut tree,
+        "Open",
+        r#"
+        workspace.Machine.ClickDetector.MouseClick:Connect(function(player)
+            print("opened by " .. player.Name)
+        end)
+        "#,
+    );
+    let mut session = start_on(tree, true).unwrap();
+    session.step(DT, CharacterInput::default());
+    assert!(session.click_part(body));
+    session.step(DT, CharacterInput::default());
+    let lines: Vec<_> = session.take_log().into_iter().map(|l| l.text).collect();
+    assert!(lines.iter().any(|l| l == "opened by Player1"), "{lines:?}");
+}
+
+#[test]
 fn launch_pads_explosions_and_the_camera() {
     let mut tree = world();
     let crate_id =
