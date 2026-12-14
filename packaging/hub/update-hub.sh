@@ -35,6 +35,11 @@ install -d -m 755 "$state"
 # version on record isn't really in place: install it again.
 [ -f /etc/systemd/system/playlibre-hub.service ] || rm -f "$state/release"
 log() { echo "playlibre-hub-update: $*"; }
+wanted=""
+if [ -f /var/lib/playlibre/update-requested ]; then
+    wanted="$(head -c 100 /var/lib/playlibre/update-requested | tr -cd 'A-Za-z0-9._-')"
+    rm -f /var/lib/playlibre/update-requested
+fi
 
 by_hand=no
 set_conf() { # key value: change one setting in hub.conf
@@ -165,11 +170,15 @@ auth=()
 api() { local accept="$1"; shift; curl -fsSL --retry 3 -H "Accept: $accept" "${auth[@]}" "$@"; }
 
 # The newest release that carries the Hub.
-releases="$(api application/vnd.github+json "https://api.github.com/repos/$REPO/releases?per_page=30")" \
-    || { log "could not ask GitHub about $REPO's releases"; exit 1; }
-release="$(jq -c '[.[] | select((.draft | not) and (.prerelease | not))
-    | select(any(.assets[]; .name == "playlibre-hub-linux-x86_64"))]
-    | sort_by(.published_at) | last // empty' <<<"$releases")"
+for try in $(seq 1 10); do
+    releases="$(api application/vnd.github+json "https://api.github.com/repos/$REPO/releases?per_page=30&t=$(date +%s)")" \
+        || { log "could not ask GitHub about $REPO's releases"; exit 1; }
+    release="$(jq -c '[.[] | select((.draft | not) and (.prerelease | not))
+        | select(any(.assets[]; .name == "playlibre-hub-linux-x86_64"))]
+        | sort_by(.published_at) | last // empty' <<<"$releases")"
+    [ -z "$wanted" ] || [ "$(jq -r '.tag_name // empty' <<<"$release")" = "$wanted" ] || [ "$try" = 10 ] && break
+    sleep 30
+done
 [ -n "$release" ] || { log "no release of $REPO carries the Hub yet (to build main instead: sudo playlibre-hub-update --from-source)"; exit 0; }
 tag="$(jq -r .tag_name <<<"$release")"
 current="$(cat "$state/release" 2>/dev/null || true)"

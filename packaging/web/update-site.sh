@@ -86,6 +86,11 @@ if [ -n "$player_tag" ]; then
     fi
     rm -rf "$got"
 fi
+if [ -n "$player_tag" ] && command -v jq >/dev/null; then
+    curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/tags/$player_tag" \
+        | jq -c '{tag: .tag_name, assets: [.assets[] | {name, browser_download_url}]}' > "$checkout/web/release.json" \
+        || rm -f "$checkout/web/release.json"
+fi
 log "putting $now online"
 bash "$checkout/packaging/web/setup-site.sh" --from "$checkout/web" --no-check
 echo "$now" > "$done_file"

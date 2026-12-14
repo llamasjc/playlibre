@@ -24,7 +24,14 @@ pub(crate) async fn github_event(headers: HeaderMap, body: axum::body::Bytes) ->
     if event == "ping" {
         return StatusCode::OK;
     }
-    match std::fs::write(&file, b"") {
+    let mut tag = String::new();
+    if event == "release"
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
+        && matches!(json["action"].as_str(), Some("published" | "released"))
+    {
+        tag = json["release"]["tag_name"].as_str().unwrap_or_default().to_owned();
+    }
+    match std::fs::write(&file, tag) {
         Ok(()) => StatusCode::ACCEPTED,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }

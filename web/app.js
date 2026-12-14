@@ -4649,7 +4649,7 @@ const assetFor = (r, end) => (r.assets || []).find((a) => a.name.startsWith('pla
 function loadRelease() {
   if (release || !/^[\w.-]+\/[\w.-]+$/.test(REPO)) return;
   release = { loading: true };
-  fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, { headers: { Accept: 'application/vnd.github+json' } })
+  fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, { cache: 'no-cache', headers: { Accept: 'application/vnd.github+json' } })
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`GitHub answered ${r.status}`))))
     .then((list) => {
       const r = (Array.isArray(list) ? list : [])
@@ -4659,11 +4659,17 @@ function loadRelease() {
       release = { tag: r.tag_name, assets: r.assets.map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) };
       try { localStorage.setItem(RELEASE_KEY, JSON.stringify(release)); } catch { /* private window */ }
     })
-    .catch((e) => {
-      let saved = null;
-      try { saved = JSON.parse(localStorage.getItem(RELEASE_KEY) || 'null'); } catch { /* nothing saved */ }
-      release = saved?.tag && Array.isArray(saved.assets) ? saved : { error: e.message };
-    })
+    .catch((e) => fetch('/release.json', { cache: 'no-cache' })
+      .then((r) => (r.ok ? r.json() : Promise.reject(e)))
+      .then((r) => {
+        if (!r?.tag || !INSTALLERS.every((end) => assetFor(r, end))) throw e;
+        release = r;
+      })
+      .catch(() => {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(RELEASE_KEY) || 'null'); } catch { /* nothing saved */ }
+        release = saved?.tag && Array.isArray(saved.assets) ? saved : { error: e.message };
+      }))
     .finally(() => route.name === 'download' && render());
 }
 

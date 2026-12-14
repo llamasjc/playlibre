@@ -241,8 +241,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStartPre=/bin/rm -f /var/lib/playlibre/update-requested
 ExecStart=/usr/local/bin/playlibre-hub-update
+ExecStartPost=-/bin/systemctl start --no-block playlibre-site-update.service
 UNIT
 cat > /etc/systemd/system/playlibre-hub-update.path <<UNIT
 [Unit]
