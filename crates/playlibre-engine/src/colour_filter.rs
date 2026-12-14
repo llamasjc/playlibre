@@ -203,21 +203,27 @@ impl SpecializedRenderPipeline for FilterPipeline {
 #[derive(Component)]
 struct FilterPipelineId(CachedRenderPipelineId);
 
+type Filtered = Or<(With<ColourFilter>, With<FilterPipelineId>)>;
+
 fn prepare_pipelines(
     mut commands: Commands,
     cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<FilterPipeline>>,
     pipeline: Res<FilterPipeline>,
-    views: Query<(Entity, &ExtractedView), With<ColourFilter>>,
+    views: Query<(Entity, &ExtractedView, Has<ColourFilter>), Filtered>,
 ) {
-    for (entity, view) in &views {
-        let id = pipelines.specialize(&cache, &pipeline, view.target_format);
-        commands.entity(entity).insert(FilterPipelineId(id));
+    for (entity, view, on) in &views {
+        if on {
+            let id = pipelines.specialize(&cache, &pipeline, view.target_format);
+            commands.entity(entity).insert(FilterPipelineId(id));
+        } else {
+            commands.entity(entity).remove::<(FilterPipelineId, DynamicUniformIndex<ColourFilter>)>();
+        }
     }
 }
 
 fn filter(
-    view: ViewQuery<(&ViewTarget, &FilterPipelineId, &DynamicUniformIndex<ColourFilter>)>,
+    view: ViewQuery<(&ViewTarget, &FilterPipelineId, &DynamicUniformIndex<ColourFilter>), With<ColourFilter>>,
     pipeline: Res<FilterPipeline>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<ColourFilter>>,
