@@ -45,6 +45,8 @@ pub const TICK: f32 = 1.0 / 60.0;
 /// The most ticks one frame runs. A frame slower than this (a hitch, a
 /// window drag) drops the rest instead of falling further behind.
 const MOST_TICKS: u32 = 8;
+/// The most ticks run as one.
+const MOST_JOINED: u32 = 2;
 /// Leftover time this close to a whole tick counts as one (frames of exactly
 /// a sixtieth don't miss ticks to rounding).
 const TICK_SLACK: f32 = 1e-5;
@@ -1615,12 +1617,16 @@ impl Physics {
         let mut result = StepResult::default();
         let mut seen = (HashSet::new(), HashSet::new(), HashSet::new());
         let due = (((self.behind + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS);
-        for ticks in 1..=due {
-            self.behind = (self.behind - TICK).max(0.0);
+        let mut left = due;
+        while left > 0 {
+            let n = left.min(MOST_JOINED);
+            left -= n;
+            let dt = n as f32 * TICK;
+            self.behind = (self.behind - dt).max(0.0);
             // Walking characters slow on the ground once a frame, after the
             // frame's last tick (they are steered once a frame too).
-            let slowing = if ticks == due { due as f32 * TICK } else { 0.0 };
-            let one = self.tick(tree, TICK, slowing);
+            let slowing = if left == 0 { due as f32 * TICK } else { 0.0 };
+            let one = self.tick(tree, dt, slowing);
             // A pair that touched and let go again within one frame still
             // fires both, in that order.
             result.touches.extend(one.touches.into_iter().filter(|p| seen.0.insert(*p)));
@@ -2267,7 +2273,7 @@ mod tests {
         // A frame of a whole second runs only a few ticks, not sixty.
         physics.take_timing();
         physics.step(&mut tree, 1.0);
-        assert_eq!(physics.take_timing().steps, MOST_TICKS);
+        assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
     }
 
     #[test]

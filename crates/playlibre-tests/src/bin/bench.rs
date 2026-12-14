@@ -108,6 +108,11 @@ const WORKLOADS: &[Workload] = &[
         run: Run::One(physics_heard_parts),
     },
     Workload {
+        name: "physics_slow_frames",
+        about: "1,000 loose parts falling onto a floor at 20 FPS",
+        run: Run::One(physics_slow_frames),
+    },
+    Workload {
         name: "place_save_load",
         about: "saving and loading a 40,000 part place",
         run: Run::One(place_save_load),
@@ -425,6 +430,18 @@ fn physics_falling_parts() -> Duration {
     let began = Instant::now();
     for _ in 0..300 {
         session.step(DT, CharacterInput::default());
+    }
+    began.elapsed()
+}
+
+fn physics_slow_frames() -> Duration {
+    let mut tree = baseplate();
+    add_loose_parts(&mut tree, 1000);
+    let mut session = start(tree);
+    session.step(DT, CharacterInput::default());
+    let began = Instant::now();
+    for _ in 0..100 {
+        session.step(DT * 3.0, CharacterInput::default());
     }
     began.elapsed()
 }
