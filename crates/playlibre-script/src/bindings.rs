@@ -438,6 +438,7 @@ pub(crate) struct Host {
     /// When the last frame's waiting threads were resumed, to size the share
     /// of the next frame by how long frames really take.
     last_step: Cell<Option<Instant>>,
+    last_resume: Cell<(Instant, Duration)>,
     /// Every waiting thread runs each step, however long it takes.
     pub(crate) steady: Cell<bool>,
     /// The tree's destroy count when destroyed scripts were last looked for.
@@ -606,7 +607,9 @@ fn resume_returning(
         }
         crate::debugger::left(lua, &thread);
     }
-    let took = began.elapsed().as_secs_f64();
+    let ended = Instant::now();
+    host.last_resume.set((ended, ended - began));
+    let took = (ended - began).as_secs_f64();
     host.deadline.set(previous_deadline);
     host.watchdog.set_deadline(previous_deadline);
     {
@@ -2861,6 +2864,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         script_cost: RefCell::new(Default::default()),
         heavy_debt: Cell::new(Duration::ZERO),
         last_step: Cell::new(None),
+        last_resume: Cell::new((Instant::now(), Duration::ZERO)),
         steady: Cell::new(false),
         destroys_seen: Cell::new(None),
         part_index: shares.part_index,
@@ -3761,6 +3765,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     // still runs whole, but then the next ones wait the frames it
     // borrowed, instead of a long piece running every single frame.
     let mut debt = host(lua).heavy_debt.get().saturating_sub(share);
+    let mut clock = budget_start;
     for w in due {
         let key = w.thread.to_pointer() as usize;
         let expected = {
@@ -3769,7 +3774,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             known.or_else(|| host.script_cost.borrow().get(&w.script).copied()).unwrap_or_default()
         };
         let heavy = expected > HEAVY_RESUME;
-        let over = ran_heavy && budget_start.elapsed() + expected > share;
+        let over = ran_heavy && clock.duration_since(budget_start) + expected > share;
         let late = now - w.resume_at > MAX_LATE;
         if heavy
             && !w.parallel
@@ -3800,7 +3805,6 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             });
             continue;
         }
-        let resumed = Instant::now();
         let thread = w.thread.clone();
         let args: MultiValue = match w.args {
             Some(args) => args.into_iter().collect(),
@@ -3809,7 +3813,8 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         if let Some(err) = resume(lua, w.thread, args, &w.script, w.owner) {
             host(lua).errors.borrow_mut().push(err);
         }
-        let took = resumed.elapsed();
+        let took;
+        (clock, took) = host(lua).last_resume.get();
         if thread.is_resumable() {
             host(lua).thread_cost.borrow_mut().insert(key, took);
         } else {
