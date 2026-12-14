@@ -21,6 +21,10 @@ pub fn stick_radius(view: Rect) -> f32 {
     56.0 * scale(view)
 }
 
+/// How far (as a share of [`stick_radius`]) the on-screen stick must be
+/// pushed before it counts.
+pub const STICK_DEAD_ZONE: f32 = 0.12;
+
 /// The jump button's radius, in points.
 pub fn jump_radius(view: Rect) -> f32 {
     46.0 * scale(view)
@@ -62,6 +66,9 @@ pub struct TouchPad {
     /// The game hid the stick and jump button (every finger then looks
     /// round, or presses the game's buttons).
     pub hidden: bool,
+    /// The character can't jump, so there's no jump button (its corner is
+    /// left to the game's first action button).
+    pub no_jump: bool,
     /// The game's action buttons this frame (see [`lay_out_actions`]).
     pub actions: Vec<ActionButton>,
     /// Which action each finger on an action button holds down.
@@ -105,11 +112,17 @@ pub fn action_radius(view: Rect) -> f32 {
 /// Where the game's action buttons go: where a script put one with
 /// SetPosition (its corner, as a UDim2 across the view), and the rest in
 /// arcs above and left of the jump button, where the thumb already is, as
-/// the reference platform lays them out.
-pub fn lay_out_actions(view: Rect, buttons: &[playlibre_script::TouchButton]) -> Vec<ActionButton> {
+/// the reference platform lays them out. With no jump button (`no_jump`),
+/// the first of them takes its place under the thumb.
+pub fn lay_out_actions(
+    view: Rect,
+    buttons: &[playlibre_script::TouchButton],
+    no_jump: bool,
+) -> Vec<ActionButton> {
     let (jump, jr, r) = (jump_center(view), jump_radius(view), action_radius(view));
     let gap = 12.0 * scale(view);
     let mut free = 0;
+    let mut corner_free = no_jump;
     buttons
         .iter()
         .map(|b| {
@@ -118,6 +131,7 @@ pub fn lay_out_actions(view: Rect, buttons: &[playlibre_script::TouchButton]) ->
                     Pos2::new(view.min.x + sx * view.width() + ox, view.min.y + sy * view.height() + oy)
                         + Vec2::splat(r)
                 }
+                None if std::mem::take(&mut corner_free) => jump,
                 None => {
                     // Three on the first arc, four on the next, and so on.
                     let (ring, slot) =
@@ -182,7 +196,10 @@ impl TouchPad {
             TouchPhase::Start => {
                 self.seen = true;
                 let action = if self.hidden { None } else { action_at(pos) };
-                let finger = if !self.hidden && pos.distance(jump_center(view)) <= jump_radius(view) * 1.35 {
+                let on_jump = !self.hidden
+                    && !self.no_jump
+                    && pos.distance(jump_center(view)) <= jump_radius(view) * 1.35;
+                let finger = if on_jump {
                     Finger::Jump
                 } else if let Some(button) = action {
                     self.presses.push((button.name.clone(), true));
@@ -300,7 +317,13 @@ impl TouchPad {
             .find_map(|f| match f {
                 Finger::Stick { origin, at } => {
                     let d = (*at - *origin) / stick_radius(view);
-                    let d = if d.length() > 1.0 { d.normalized() } else { d };
+                    // A thumb resting on the stick wobbles a little: that
+                    // doesn't count, and past it the push starts from 0.
+                    let len = d.length();
+                    if len < STICK_DEAD_ZONE {
+                        return Some(Vec2::ZERO);
+                    }
+                    let d = d / len * ((len - STICK_DEAD_ZONE) / (1.0 - STICK_DEAD_ZONE)).min(1.0);
                     Some(Vec2::new(d.x, -d.y))
                 }
                 _ => None,
@@ -383,14 +406,6 @@ impl TouchPad {
             _ => (home, home, false),
         };
         let jump = jump_center(view);
-        // The jump button takes its taps from the world and the game alike.
-        let jump_rect = Rect::from_center_size(jump, Vec2::splat(jr * 2.7));
-        egui::Area::new(egui::Id::new("touch jump"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(jump_rect.min)
-            .show(ctx, |ui| {
-                ui.allocate_rect(jump_rect, egui::Sense::click_and_drag());
-            });
         let painter =
             ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("touch controls")));
         // Faint while resting, clearer under a thumb.
@@ -404,24 +419,34 @@ impl TouchPad {
             Stroke::new(2.5, Color32::from_white_alpha(ring)),
         );
         painter.circle_filled(knob, r * 0.45, Color32::from_white_alpha(if held { 190 } else { 120 }));
-        let pressed = self.jump();
-        painter.circle_stroke(jump, jr + 2.0, edge);
-        painter.circle(
-            jump,
-            jr,
-            Color32::from_white_alpha(if pressed { 120 } else { 35 }),
-            Stroke::new(2.5, Color32::from_white_alpha(140)),
-        );
-        for (at, colour) in
-            [(jump + Vec2::new(0.0, 1.5), Color32::from_black_alpha(90)), (jump, Color32::WHITE)]
-        {
-            painter.text(
-                at,
-                egui::Align2::CENTER_CENTER,
-                crate::theme::icon::ARROW_FAT_UP,
-                egui::FontId::proportional(jr * 0.75),
-                colour,
+        if !self.no_jump {
+            // The jump button takes its taps from the world and the game alike.
+            let jump_rect = Rect::from_center_size(jump, Vec2::splat(jr * 2.7));
+            egui::Area::new(egui::Id::new("touch jump"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(jump_rect.min)
+                .show(ctx, |ui| {
+                    ui.allocate_rect(jump_rect, egui::Sense::click_and_drag());
+                });
+            let pressed = self.jump();
+            painter.circle_stroke(jump, jr + 2.0, edge);
+            painter.circle(
+                jump,
+                jr,
+                Color32::from_white_alpha(if pressed { 120 } else { 35 }),
+                Stroke::new(2.5, Color32::from_white_alpha(140)),
             );
+            for (at, colour) in
+                [(jump + Vec2::new(0.0, 1.5), Color32::from_black_alpha(90)), (jump, Color32::WHITE)]
+            {
+                painter.text(
+                    at,
+                    egui::Align2::CENTER_CENTER,
+                    crate::theme::icon::ARROW_FAT_UP,
+                    egui::FontId::proportional(jr * 0.75),
+                    colour,
+                );
+            }
         }
         // The game's action buttons, lit while held.
         let ar = action_radius(view);
@@ -512,7 +537,9 @@ mod tests {
         pad.touch(1, TouchPhase::Move, down + Vec2::new(stick_radius(v) * 2.0, 0.0), v, |_| false);
         assert!((pad.stick(v) - Vec2::new(1.0, 0.0)).length() < 1e-5);
         pad.touch(1, TouchPhase::Move, down - Vec2::new(stick_radius(v) * 0.5, 0.0), v, |_| false);
-        assert!((pad.stick(v) - Vec2::new(-0.5, 0.0)).length() < 1e-5, "{:?}", pad.stick(v));
+        // Half way back (less the dead zone in the middle).
+        let half = (0.5 - STICK_DEAD_ZONE) / (1.0 - STICK_DEAD_ZONE);
+        assert!((pad.stick(v) - Vec2::new(-half, 0.0)).length() < 1e-5, "{:?}", pad.stick(v));
     }
 
     #[test]
@@ -570,6 +597,7 @@ mod tests {
         let actions = lay_out_actions(
             v,
             &[button("Sprint", None), button("Attack", None), button("Menu", Some([0.0, 10.0, 0.0, 10.0]))],
+            false,
         );
         // Near the jump button, not on it, nor on each other, and on screen.
         let (a, b) = (actions[0].center, actions[1].center);
@@ -590,6 +618,41 @@ mod tests {
         assert!(pad.has_pointer(), "pressing it doesn't click the world");
         pad.touch(3, TouchPhase::End, a, v, |_| false);
         assert_eq!(pad.take_presses(), vec![("Sprint".to_owned(), true), ("Sprint".to_owned(), false)]);
+    }
+
+    #[test]
+    fn with_no_jump_button_the_first_action_takes_its_corner() {
+        let v = view();
+        let button = |name: &str| playlibre_script::TouchButton {
+            name: name.to_owned(),
+            title: None,
+            image: None,
+            position: None,
+        };
+        let actions = lay_out_actions(v, &[button("Drift"), button("Item")], true);
+        assert_eq!(actions[0].center, jump_center(v), "under the thumb");
+        assert!(actions[1].center.distance(jump_center(v)) >= jump_radius(v) + action_radius(v));
+        // Its corner presses the action, not a jump that isn't there.
+        let mut pad = TouchPad { actions, no_jump: true, ..Default::default() };
+        assert!(pad.touch(1, TouchPhase::Start, jump_center(v), v, |_| false));
+        assert!(!pad.jump());
+        assert_eq!(pad.take_presses(), vec![("Drift".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_resting_thumb_doesnt_push_the_stick() {
+        let v = view();
+        let mut pad = TouchPad::default();
+        let at = Pos2::new(120.0, 480.0);
+        pad.touch(1, TouchPhase::Start, at, v, |_| false);
+        pad.touch(1, TouchPhase::Move, at + Vec2::new(stick_radius(v) * 0.08, 0.0), v, |_| false);
+        assert_eq!(pad.stick(v), Vec2::ZERO);
+        // Half way out is a bit under half (the dead zone comes off), all the way is all.
+        pad.touch(1, TouchPhase::Move, at + Vec2::new(stick_radius(v) * 0.5, 0.0), v, |_| false);
+        let half = pad.stick(v).x;
+        assert!(half > 0.35 && half < 0.5, "{half}");
+        pad.touch(1, TouchPhase::Move, at + Vec2::new(0.0, -stick_radius(v) * 2.0), v, |_| false);
+        assert!((pad.stick(v) - Vec2::new(0.0, 1.0)).length() < 1e-5);
     }
 
     #[test]

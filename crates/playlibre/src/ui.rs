@@ -919,7 +919,9 @@ pub fn editor_ui(
     // Touch screens get on-screen controls while playing.
     if playing && !editor.menu.open && !editor.paused {
         editor.touch.hidden = screen_touches.controls_hidden;
-        editor.touch.actions = crate::touch::lay_out_actions(central, &screen_touches.buttons);
+        editor.touch.no_jump = screen_touches.jump_hidden;
+        editor.touch.actions =
+            crate::touch::lay_out_actions(central, &screen_touches.buttons, screen_touches.jump_hidden);
         let input_rects: Vec<egui::Rect> = boxes.inputs.iter().map(|(_, _, r)| *r).collect();
         for (id, phase, pos, processed) in editor.touch.show(&ctx, central, &input_rects) {
             let phase = match phase {

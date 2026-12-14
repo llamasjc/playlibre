@@ -62,7 +62,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 11: parts have Breakable and BreakSpeed.
 /// 12: moves go as quantized snapshots, sent as changes from what the
 ///     other side has acked (see [`snap`]).
-pub const PROTOCOL: u64 = 12;
+/// 13: vehicle seats have `ThrottleFloat` and `SteerFloat`.
+pub const PROTOCOL: u64 = 13;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -5972,7 +5973,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (12, 2968430614300754715),
+            (13, 9932919342294735934),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

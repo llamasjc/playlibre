@@ -77,6 +77,8 @@ local groundParams = RaycastParams.new()
 groundParams.FilterType = Enum.RaycastFilterType.Include
 
 local racers = {}
+-- The players driving with a thumbstick (their client says so).
+local stickPlayers = {}
 local thrown = {}
 local boxes = {}
 local pads = {}
@@ -542,13 +544,35 @@ end
 ------------------------------------------------------------------------
 -- Driving.
 
+-- What a player's thumbstick or keys ask for. Keys come as -1, 0 or 1.
+-- A stick (a phone's on-screen one, or a controller's) pushes part way,
+-- so it drives the way stick racers expect: pushed anywhere but back is
+-- full gas, so leaning it over to steer doesn't slow the kart; pulled
+-- back brakes, then reverses; let go, it coasts. Steering is how far it
+-- leans, eased so a small lean steers gently and all the way is full.
+local STICK_PUSH = 0.2
+local STICK_BACK = 0.4
+local function driverInput(r)
+	local seat = r.seat
+	local throttle = if seat then seat.ThrottleFloat else 0
+	local steer = if seat then seat.SteerFloat else 0
+	if not stickPlayers[r.player] then
+		return throttle, steer
+	end
+	local push = math.sqrt(throttle * throttle + steer * steer)
+	if push < STICK_PUSH then
+		return 0, 0
+	end
+	local gas = if throttle < -STICK_BACK * push then -1 else 1
+	return gas, math.sign(steer) * math.abs(steer) ^ 1.4
+end
+
 local function readInput(r, dt)
 	if r.player and not r.finished then
 		if r.player.Parent ~= Players then
 			r.player = nil
 		else
-			r.input.throttle = r.seat and r.seat.Throttle or 0
-			r.input.steer = r.seat and r.seat.Steer or 0
+			r.input.throttle, r.input.steer = driverInput(r)
 			return
 		end
 	end
@@ -1134,6 +1158,10 @@ end
 
 Control.OnServerEvent:Connect(function(player, what, value)
 	local phase = folder:GetAttribute("Phase")
+	if what == "stick" then
+		stickPlayers[player] = if value == true then true else nil
+		return
+	end
 	if what == "drift" or what == "item" then
 		for _, r in racers do
 			if r.player == player then
@@ -1185,6 +1213,7 @@ Players.PlayerAdded:Connect(function(player)
 end)
 
 Players.PlayerRemoving:Connect(function(player)
+	stickPlayers[player] = nil
 	votes[player.UserId] = nil
 	showVotes()
 	for _, r in racers do

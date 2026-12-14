@@ -1,8 +1,9 @@
 //! Seats and vehicles. A character that touches a `Seat` or `VehicleSeat`
 //! sits in it: it is held on the seat (moving with it) until it jumps
 //! (unless its `JumpPower` is 0), a script sets `Humanoid.Sit` to false, or the seat goes away. While the
-//! player sits in a vehicle seat, the movement keys set its `Throttle` and
-//! `Steer`, and every vehicle seat drives the assembly it is welded into.
+//! player sits in a vehicle seat, the movement keys and sticks set its
+//! `ThrottleFloat` and `SteerFloat` (and so the rounded `Throttle` and
+//! `Steer`), and every vehicle seat drives the assembly it is welded into.
 
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
 
@@ -52,6 +53,21 @@ fn assembly(tree: &InstanceTree, seat: InstanceId) -> (InstanceId, Vec<InstanceI
     }
 }
 
+/// A driver's throttle and steer, each -1 to 1, from what they press:
+/// the keys and sticks as they are (part-way pushes stay part way), or,
+/// when only a direction comes (a script's `Move`), how far that direction
+/// lies ahead of and to the right of the seat.
+pub fn vehicle_input(tree: &InstanceTree, seat: InstanceId, input: &CharacterInput) -> (f32, f32) {
+    let (throttle, steer) = (input.throttle.clamp(-1.0, 1.0), input.steer.clamp(-1.0, 1.0));
+    if throttle != 0.0 || steer != 0.0 || input.move_dir == Vec3::ZERO {
+        return (throttle, steer);
+    }
+    let f = forward(tree, seat);
+    let right = Vec3::new(-f.z, 0.0, f.x);
+    let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+    (flat.dot(f).clamp(-1.0, 1.0), flat.dot(right).clamp(-1.0, 1.0))
+}
+
 impl Seating {
     /// The seat the player's character is in.
     pub fn seat(&self) -> Option<InstanceId> {
@@ -82,8 +98,8 @@ impl Seating {
         if tree.exists(seat) && !tree.is_destroyed(seat).unwrap_or(true) {
             let _ = tree.set(seat, Property::Occupant, PropertyValue::Ref(None));
             if tree.class(seat) == Ok(ClassKind::VehicleSeat) {
-                let _ = tree.set(seat, Property::Throttle, PropertyValue::Number(0.0));
-                let _ = tree.set(seat, Property::Steer, PropertyValue::Number(0.0));
+                let _ = tree.set(seat, Property::ThrottleFloat, PropertyValue::Number(0.0));
+                let _ = tree.set(seat, Property::SteerFloat, PropertyValue::Number(0.0));
             }
         }
         if tree.exists(character.humanoid) && !tree.is_destroyed(character.humanoid).unwrap_or(true) {
@@ -130,24 +146,10 @@ impl Seating {
             return (up, change);
         }
         if tree.class(seat) == Ok(ClassKind::VehicleSeat) {
-            let (mut throttle, mut steer) = (input.throttle, input.steer);
-            if throttle == 0.0 && steer == 0.0 && input.move_dir != Vec3::ZERO {
-                // Only a direction: drive toward it, relative to the seat.
-                let f = forward(tree, seat);
-                let right = Vec3::new(-f.z, 0.0, f.x);
-                let along = |v: f32| {
-                    if v > 0.3 {
-                        1.0
-                    } else if v < -0.3 {
-                        -1.0
-                    } else {
-                        0.0
-                    }
-                };
-                throttle = along(input.move_dir.dot(f));
-                steer = along(input.move_dir.dot(right));
-            }
-            for (property, value) in [(Property::Throttle, throttle), (Property::Steer, steer)] {
+            let (throttle, steer) = vehicle_input(tree, seat, &input);
+            // The float versions take a stick's part-way pushes as they are;
+            // the whole-number `Throttle` and `Steer` follow them, rounded.
+            for (property, value) in [(Property::ThrottleFloat, throttle), (Property::SteerFloat, steer)] {
                 if tree.get_number(seat, property) != Some(value as f64) {
                     let _ = tree.set(seat, property, PropertyValue::Number(value as f64));
                 }
@@ -192,7 +194,7 @@ pub const TURN_RATE: f32 = 2.2;
 /// slower, it turns less, so a parked vehicle doesn't spin on the spot.
 pub const FULL_TURN_SPEED: f32 = 5.0;
 
-/// Drives every vehicle seat's assembly by its `Throttle` and `Steer`:
+/// Drives every vehicle seat's assembly by its `ThrottleFloat` and `SteerFloat`:
 /// speeds it up along the seat's front toward `MaxSpeed` (as fast as its
 /// `Torque` allows), brakes hard when the throttle is against the way it
 /// rolls, grips the ground so it doesn't slide sideways, and turns it at up
@@ -200,8 +202,10 @@ pub const FULL_TURN_SPEED: f32 = 5.0;
 /// kept upright and steady: knocks off walls don't set it spinning.
 pub fn drive_vehicles(tree: &mut InstanceTree, physics: &mut Physics, dt: f32) {
     for seat in tree.descendants_of_class(tree.workspace(), ClassKind::VehicleSeat) {
-        let throttle = (tree.get_number(seat, Property::Throttle).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
-        let steer = (tree.get_number(seat, Property::Steer).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
+        // The float versions, so a stick pushed part way drives part way.
+        let throttle =
+            (tree.get_number(seat, Property::ThrottleFloat).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
+        let steer = (tree.get_number(seat, Property::SteerFloat).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
         let (root, _) = assembly(tree, seat);
         if tree.get_bool(root, Property::Anchored) != Some(false) || !physics.is_grounded(root) {
             continue;

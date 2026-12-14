@@ -1510,6 +1510,15 @@ impl PlaySession {
         self.local().and_then(|i| self.avatars[i].character)
     }
 
+    /// Whether the local player's character can jump: not when its
+    /// `JumpPower` is 0 (a kart game that keeps players in their seats,
+    /// say), so the on-screen jump button can go.
+    pub fn can_jump(&self) -> bool {
+        let Some(character) = self.character() else { return true };
+        let tree = self.runtime.tree().borrow();
+        tree.get_number(character.humanoid, Property::JumpPower).is_none_or(|p| p > 0.0)
+    }
+
     pub fn camera_moved(&self) -> bool {
         self.camera_moved
     }
