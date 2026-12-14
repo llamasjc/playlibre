@@ -22,6 +22,7 @@ mod socket;
 mod wake;
 mod warm;
 mod wasi;
+mod worker;
 
 #[path = "../../playlibre/src/game_menu.rs"]
 mod game_menu;
@@ -86,6 +87,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         report::crashed(&text);
     }));
     wasi::setup();
+    worker::setup();
     let mut app = App::new();
     assets::start(&hub);
     let engine = EngineState::new(InstanceTree::new());

@@ -521,6 +521,21 @@ impl Voxels {
         self.chunks.keys().copied()
     }
 
+    pub fn raw_chunks(&self) -> impl Iterator<Item = ((i32, i32, i32), &[u8])> + '_ {
+        self.chunks.iter().map(|(k, c)| (*k, &c[..]))
+    }
+
+    pub fn from_raw<'a>(chunks: impl IntoIterator<Item = ((i32, i32, i32), &'a [u8])>) -> Voxels {
+        let mut out = Voxels::default();
+        for (key, cells) in chunks {
+            if let Ok(cells) = <[u8; CHUNK_CELLS]>::try_from(cells) {
+                out.prints.insert(key, print_of(&cells));
+                out.chunks.insert(key, Box::new(cells));
+            }
+        }
+        out
+    }
+
     /// A copy of just the given chunks and the chunks touching them.
     pub fn copy_around(&self, chunks: &[(i32, i32, i32)]) -> Voxels {
         let mut out = Voxels { version: self.version, ..Voxels::default() };

@@ -178,28 +178,39 @@ const playerVersion = (async () => {
 async function fetchPlayer(name) {
   loaded = 0;
   const v = encodeURIComponent(await playerVersion);
-  const js = import(`/player/${name}.js?v=${v}`);
+  const url = `/player/${name}.js?v=${v}`;
+  const js = import(url);
   const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
     size = (await js.catch(() => null))?.WASM_SIZE || 0;
     count(response.clone().body.getReader()).catch(() => {});
     return WebAssembly.compileStreaming(response);
   });
-  return Promise.all([js, wasm]);
+  return Promise.all([js, wasm, url]);
+}
+
+function startWorker(url, wasm) {
+  try {
+    const worker = new Worker('/play/worker.js', { type: 'module' });
+    worker.postMessage({ url, wasm });
+    window.playlibreWorker = worker;
+  } catch {}
 }
 
 async function init(gpu) {
   if (gpu) {
     try {
-      const [web, wasm] = await fetchPlayer('playlibre_web_webgpu');
+      const [web, wasm, url] = await fetchPlayer('playlibre_web_webgpu');
       await web.default({ module_or_path: wasm });
+      startWorker(url, wasm);
       return web;
     } catch {
       /* WebGL 2 below */
     }
   }
-  const [web, wasm] = await fetchPlayer('playlibre_web');
+  const [web, wasm, url] = await fetchPlayer('playlibre_web');
   await web.default({ module_or_path: wasm });
+  startWorker(url, wasm);
   return web;
 }
 

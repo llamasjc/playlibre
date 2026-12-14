@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use playlibre_instance::voxels::{CELL, CHUNK, Voxels};
+use playlibre_instance::voxels::{CELL, CHUNK, TERRAIN_MATERIALS, Voxels};
 use playlibre_instance::{InstanceId, Material};
 
 use crate::view::{EngineState, MaterialTextures, PartAppearance, material_for};
@@ -617,25 +617,21 @@ pub(crate) fn sync_terrain(
     }
     let wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
     let mut job = Job { generation: drawn.generation, voxels: voxels.copy_around(&wanted), chunks };
-    if THREADED {
-        let mesher = drawn.mesher.get_or_insert_with(Mesher::start);
-        match mesher.jobs.send(job) {
-            Ok(()) => {
-                mesher.busy = true;
-                return;
-            }
+    if drawn.mesher.is_none() {
+        drawn.mesher = Mesher::start();
+    }
+    if let Some(mesher) = &mut drawn.mesher {
+        match mesher.send(job) {
+            Ok(()) => return,
             Err(failed) => {
                 drawn.mesher = None;
-                job = failed.0;
+                job = failed;
             }
         }
     }
     let done = mesh_job(job);
     place_chunks(&mut drawn, done, &mut commands, &mut meshes, &mut materials, &textures, &look, &ready);
 }
-
-/// Whether chunks are meshed on another thread: a web page has one.
-const THREADED: bool = !cfg!(target_arch = "wasm32");
 
 struct Job {
     generation: u64,
@@ -666,16 +662,24 @@ fn mesh_job(job: Job) -> Done {
     Done { generation: job.generation, chunks }
 }
 
-/// Meshes chunks on its own thread, one job at a time.
+/// Meshes chunks on its own thread, or a web page's worker, one job at a time.
 struct Mesher {
-    jobs: Sender<Job>,
-    done: Receiver<Done>,
+    way: Way,
     busy: bool,
     dead: bool,
 }
 
+enum Way {
+    Thread(Sender<Job>, Receiver<Done>),
+    Worker(u64),
+}
+
 impl Mesher {
-    fn start() -> Self {
+    fn start() -> Option<Self> {
+        if cfg!(target_arch = "wasm32") {
+            crate::offload::worker()?;
+            return Some(Mesher { way: Way::Worker(0), busy: false, dead: false });
+        }
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel();
         let _ = std::thread::Builder::new().name("terrain".into()).spawn(move || {
@@ -685,14 +689,39 @@ impl Mesher {
                 }
             }
         });
-        Mesher { jobs, done, busy: false, dead: false }
+        Some(Mesher { way: Way::Thread(jobs, done), busy: false, dead: false })
+    }
+
+    fn send(&mut self, job: Job) -> Result<(), Job> {
+        match &mut self.way {
+            Way::Thread(jobs, _) => jobs.send(job).map_err(|e| e.0)?,
+            Way::Worker(generation) => {
+                let Some(worker) = crate::offload::worker() else { return Err(job) };
+                *generation = job.generation;
+                if !worker.send(crate::offload::TERRAIN, encode_job(&job)) {
+                    return Err(job);
+                }
+            }
+        }
+        self.busy = true;
+        Ok(())
     }
 
     fn poll(&mut self) -> Option<Done> {
         if !self.busy {
             return None;
         }
-        match self.done.try_recv() {
+        let got = match &self.way {
+            Way::Thread(_, done) => done.try_recv(),
+            Way::Worker(generation) => match crate::offload::worker() {
+                None => Err(TryRecvError::Disconnected),
+                Some(worker) => match worker.take(crate::offload::TERRAIN) {
+                    None => Err(TryRecvError::Empty),
+                    Some(bytes) => decode_done(&bytes, *generation).ok_or(TryRecvError::Disconnected),
+                },
+            },
+        };
+        match got {
             Ok(done) => {
                 self.busy = false;
                 Some(done)
@@ -705,6 +734,77 @@ impl Mesher {
             }
         }
     }
+}
+
+fn encode_job(job: &Job) -> Vec<u8> {
+    let mut w = crate::offload::Writer::default();
+    w.u32(job.chunks.len() as u32);
+    for (c, f) in &job.chunks {
+        w.at(*c);
+        w.u64(*f);
+    }
+    for (c, cells) in job.voxels.raw_chunks() {
+        w.at(c);
+        w.bytes(cells);
+    }
+    w.0
+}
+
+pub(crate) fn work(job: &[u8]) -> Vec<u8> {
+    let mut r = crate::offload::Reader(job);
+    let n = r.u32().unwrap_or(0);
+    let chunks: Vec<_> = (0..n).map_while(|_| Some((r.at()?, r.u64()?))).collect();
+    let mut cells = Vec::new();
+    while let (Some(c), Some(b)) = (r.at(), r.bytes()) {
+        cells.push((c, b));
+    }
+    let voxels = Voxels::from_raw(cells);
+    let wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
+    let mut faces: HashMap<_, _> = draw_chunks(&voxels, &wanted).into_iter().collect();
+    let mut w = crate::offload::Writer::default();
+    w.u32(chunks.len() as u32);
+    for (c, f) in chunks {
+        w.at(c);
+        w.u64(f);
+        let drawn: Vec<_> = faces
+            .remove(&c)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(m, f)| Some((TERRAIN_MATERIALS.iter().position(|t| *t == m)? as u8, f)))
+            .collect();
+        w.u32(drawn.len() as u32);
+        for (m, f) in drawn {
+            w.u8(m);
+            w.floats(f.positions.as_flattened());
+            w.floats(f.normals.as_flattened());
+            w.floats(f.uvs.as_flattened());
+            w.u32s(&f.indices);
+        }
+    }
+    w.0
+}
+
+fn decode_done(bytes: &[u8], generation: u64) -> Option<Done> {
+    let mut r = crate::offload::Reader(bytes);
+    let n = r.u32()?;
+    let mut chunks = Vec::new();
+    for _ in 0..n {
+        let c = r.at()?;
+        let f = r.u64()?;
+        let mut meshes = Vec::new();
+        for _ in 0..r.u32()? {
+            let m = *TERRAIN_MATERIALS.get(usize::from(r.u8()?))?;
+            let faces = Faces {
+                positions: r.floats()?,
+                normals: r.floats()?,
+                uvs: r.floats()?,
+                indices: r.u32s()?,
+            };
+            meshes.push((m, mesh_of(faces)));
+        }
+        chunks.push((c, f, meshes));
+    }
+    Some(Done { generation, chunks })
 }
 
 fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
@@ -932,6 +1032,37 @@ mod speed {
         v.set_cells(cells);
         v.fill_ball(Vec3::new(400.0, 80.0, 400.0), 48.0, Some(Material::Sand));
         v
+    }
+
+    #[test]
+    fn meshed_in_a_worker_matches() {
+        let v = hills();
+        let mut chunks: Vec<_> = v.chunks().take(40).map(|c| (c, v.chunk_fingerprint(c))).collect();
+        chunks.push(((99, 99, 99), 0));
+        let wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
+        let job = Job { generation: 3, voxels: v.copy_around(&wanted), chunks: chunks.clone() };
+        let worked = decode_done(&work(&encode_job(&job)), 3).unwrap();
+        let direct = mesh_job(job);
+        assert_eq!(worked.chunks.len(), direct.chunks.len());
+        let shown = |d: &Done| {
+            let mut out: Vec<String> = d
+                .chunks
+                .iter()
+                .map(|(c, f, meshes)| {
+                    let mut m: Vec<String> = meshes
+                        .iter()
+                        .map(|(m, mesh)| {
+                            format!("{m:?} {:?} {:?}", mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.indices())
+                        })
+                        .collect();
+                    m.sort();
+                    format!("{c:?} {f} {m:?}")
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(shown(&worked), shown(&direct));
     }
 
     /// `cargo test --release -p playlibre-engine terrain_meshing_speed -- --ignored --nocapture`
