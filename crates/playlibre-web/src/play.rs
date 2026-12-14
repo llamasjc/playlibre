@@ -183,6 +183,9 @@ pub fn play_ui(
     if session.disconnected() {
         let (opened, reason) = web.socket.as_ref().map(|s| s.why()).unwrap_or_default();
         let why = match (opened, reason.is_empty()) {
+            _ if session.wrong_version() => {
+                "This game's server is on another version. Reload the page in a few minutes.".to_owned()
+            }
             (false, true) => "Couldn't reach the game server.".to_owned(),
             (_, true) => "Lost the connection to the game.".to_owned(),
             (_, false) => format!("Lost the connection to the game: {reason}."),
@@ -458,6 +461,7 @@ pub fn play_ui(
             for (button, input) in [
                 (egui::PointerButton::Primary, playlibre_script::UserInput::MouseButton1),
                 (egui::PointerButton::Secondary, playlibre_script::UserInput::MouseButton2),
+                (egui::PointerButton::Middle, playlibre_script::UserInput::MouseButton3),
             ] {
                 if i.pointer.button_pressed(button) {
                     presses.push((input, true));
@@ -679,7 +683,7 @@ fn chat(ui: &mut egui::Ui, web: &mut Web, session: &mut playlibre_engine::PlaySe
 
 /// The menu and chat buttons in the top left.
 fn top_bar(ctx: &egui::Context, web: &mut Web, view: egui::Rect, chat: bool) {
-    let count = 1.0 + f32::from(u8::from(chat));
+    let count = 2.0 + f32::from(u8::from(chat));
     let bar = egui::Rect::from_min_size(
         view.min + egui::vec2(10.0, 10.0),
         egui::vec2(BAR * count + 8.0, BAR + 8.0),
@@ -697,9 +701,29 @@ fn top_bar(ctx: &egui::Context, web: &mut Web, view: egui::Rect, chat: bool) {
                     web.chat_open = !web.chat_open;
                     web.focus_chat = web.chat_open;
                 }
+                let full = full_screen();
+                let glyph = if full { icon::CORNERS_IN } else { icon::CORNERS_OUT };
+                if theme::hud_button(ui, glyph, "Full screen", full, BAR).clicked() {
+                    set_full_screen(!full);
+                }
             });
         });
     });
+}
+
+fn full_screen() -> bool {
+    web_sys::window().and_then(|w| w.document()).and_then(|d| d.fullscreen_element()).is_some()
+}
+
+fn set_full_screen(on: bool) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    if on {
+        if let Some(page) = document.document_element() {
+            let _ = page.request_fullscreen();
+        }
+    } else {
+        document.exit_fullscreen();
+    }
 }
 
 /// The menu Esc opens: who is playing, graphics, and resetting or leaving.
