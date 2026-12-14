@@ -49,29 +49,33 @@ case "$hub_on" in
         ;;
 esac
 # The browser player (Play in browser) is built by the release, not kept
-# in the repository: fetch the one from this release, or the latest when the
-# Hub runs main, and check it against the release's checksums.
+# in the repository: fetch the one from this release, or from the release of
+# the Hub's commit when it runs main, and check it against the release's checksums.
 player_tag="$now"
 case "$hub_on" in
     main-*)
-        player_tag="$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/releases/latest" \
-            | grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')" || true
+        player_tag="$(git ls-remote --tags "https://github.com/$REPO.git" 'v*' 2>/dev/null \
+            | awk -v c="$now" '$1 == c { t = $2; sub(/^refs\/tags\//, "", t); sub(/\^\{\}$/, "", t); print t; exit }')" || true
         ;;
 esac
+player_url="https://github.com/$REPO/releases/download/$player_tag/playlibre-web-player.tar.gz"
+if [ "$before" = "$now waiting" ] && [ "${1:-}" != --now ]; then
+    [ -n "$player_tag" ] && curl -fsIL --retry 3 -o /dev/null "$player_url" || exit 0
+    log "the browser player for $now is ready"
+fi
 # Nothing new, unless the site has no browser player yet and its release
 # now has one (a site put online by an older updater never fetched it).
 if [ "$now" = "$before" ] && [ "${1:-}" != --now ]; then
     [ -f /var/www/playlibre/player/playlibre_web_bg.wasm ] && exit 0
     [ -n "$player_tag" ] || exit 0
-    curl -fsIL --retry 3 -o /dev/null \
-        "https://github.com/$REPO/releases/download/$player_tag/playlibre-web-player.tar.gz" || exit 0
+    curl -fsIL --retry 3 -o /dev/null "$player_url" || exit 0
     log "the site has no browser player yet; fetching it"
 fi
 git -C "$checkout" fetch -q --depth 1 origin "$ref" || { log "could not fetch $now from github.com/$REPO"; exit 1; }
 git -C "$checkout" reset -q --hard FETCH_HEAD
 [ -f "$checkout/web/index.html" ] || { log "$now has no web/index.html; leaving the site as it is"; exit 1; }
 rm -rf "$checkout/web/player"
+ready=no
 if [ -n "$player_tag" ]; then
     got="$(mktemp -d)"
     base="https://github.com/$REPO/releases/download/$player_tag"
@@ -81,6 +85,7 @@ if [ -n "$player_tag" ]; then
         mkdir -p "$checkout/web/player"
         tar xzf "$got/playlibre-web-player.tar.gz" -C "$checkout/web/player"
         log "browser player from $player_tag"
+        ready=yes
     else
         log "no browser player in $player_tag; Play in browser stays off"
     fi
@@ -91,7 +96,19 @@ if [ -n "$player_tag" ] && command -v jq >/dev/null; then
         | jq -c '{tag: .tag_name, assets: [.assets[] | {name, browser_download_url}]}' > "$checkout/web/release.json" \
         || rm -f "$checkout/web/release.json"
 fi
+done_as="$now"
+case "$hub_on" in
+    main-*)
+        if [ "$ready" = no ]; then
+            done_as="$now waiting"
+            if [ -f /var/www/playlibre/player/playlibre_web_bg.wasm ]; then
+                cp -a /var/www/playlibre/player "$checkout/web/player"
+                log "no browser player for $now yet; keeping the one there is until its release is out"
+            fi
+        fi
+        ;;
+esac
 log "putting $now online"
 bash "$checkout/packaging/web/setup-site.sh" --from "$checkout/web" --no-check
-echo "$now" > "$done_file"
+echo "$done_as" > "$done_file"
 log "the website is on $now"
