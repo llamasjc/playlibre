@@ -414,6 +414,7 @@ local layer_writes = 0
 local sizes = setmetatable({}, { __mode = "k" })
 local places = setmetatable({}, { __mode = "k" })
 local screens = setmetatable({}, { __mode = "k" })
+local scales = setmetatable({}, { __mode = "k" })
 local function rects_fresh()
 	-- Kept while nothing at all changed in the game (nor the screen size).
 	local a, b, c, d, e = L.edits()
@@ -423,6 +424,7 @@ local function rects_fresh()
 		table.clear(sizes)
 		table.clear(places)
 		table.clear(screens)
+		table.clear(scales)
 	end
 end
 -- Where a screen GUI's area starts (measured from below the top bar) and how big it is.
@@ -471,20 +473,15 @@ local function layer_of(obj)
 	return at
 end
 
+-- Every UI scale in the object and its parents up to its screen GUI, multiplied.
 local function ui_scale(obj)
-	local k = 1
-	local at = obj
-	while at ~= nil do
-		-- Several UI scales in one object multiply (see gui.rs own_scale).
-		for _, s in ipairs(at:GetChildren()) do
-			if s:IsA("UIScale") then
-				k *= math.max(s.Scale, 0)
-			end
-		end
-		if at:IsA("LayerCollector") then
-			break
-		end
-		at = at.Parent
+	rects_fresh()
+	local k = scales[obj]
+	if k == nil then
+		local own, layer = L.own_scale(obj)
+		local parent = not layer and obj.Parent
+		k = parent and own * ui_scale(parent) or own
+		scales[obj] = k
 	end
 	return k
 end
