@@ -99,6 +99,8 @@ pub struct Menu {
     shown: Option<(Tab, f64)>,
     donated: Option<f64>,
     part: Part,
+    /// What the home screen says about updates.
+    pub update: crate::update_notice::Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +131,7 @@ impl Default for Menu {
             home: crate::hub_home::HomeState::default(),
             groups: crate::groups::Groups::default(),
             my_games: crate::my_games::MyGames::default(),
+            update: crate::update_notice::Notice::default(),
         }
     }
 }
@@ -466,6 +469,7 @@ impl Menu {
                 if let Some(offline) = platform.offline() {
                     offline_banner(ui, offline);
                 }
+                self.update.strip(ui);
                 pick = match self.tab {
                     Tab::Home => {
                         crate::hub_home::home_tab(&mut self.home, ui, platform, &name, &mut self.tab)
@@ -508,6 +512,7 @@ impl Menu {
                         crate::voice::toggle(ui);
                         ui.add_space(8.0);
                         ui.weak(format!("{} {}", t("Version"), crate::update::VERSION));
+                        self.update.profile(ui);
                         None
                     }
                 };
@@ -669,9 +674,8 @@ impl Menu {
                             .button(label)
                             .on_hover_text(tf("Restart with {version}", &[("version", &version)]))
                             .clicked()
-                            && let Err(why) = crate::update::restart()
                         {
-                            self.error = Some(why);
+                            self.update.restart_now();
                         }
                     }
                     if ui.button(format!("{}  {}", theme::icon::HEART, t("Donate"))).clicked() {
@@ -744,10 +748,8 @@ impl Menu {
             }
             if !folded && let Some(version) = &update {
                 let update = theme::tab(ui, theme::icon::ARROW_CIRCLE_UP, t("Update"), false);
-                if update.on_hover_text(tf("Restart with {version}", &[("version", &version)])).clicked()
-                    && let Err(why) = crate::update::restart()
-                {
-                    self.error = Some(why);
+                if update.on_hover_text(tf("Restart with {version}", &[("version", &version)])).clicked() {
+                    self.update.restart_now();
                 }
             }
         });
