@@ -714,7 +714,10 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
-    .add_systems(Update, (update_title, toggle_fullscreen, remember_window, game_menu::apply_access))
+    .add_systems(
+        Update,
+        (update_title, toggle_fullscreen, fit_window, remember_window, game_menu::apply_access),
+    )
     .add_systems(Last, stop_on_exit);
     if !MOBILE {
         app.add_systems(Last, pace_menus);
@@ -904,6 +907,28 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
     if winit.focused_mode != focused {
         winit.focused_mode = focused;
         winit.unfocused_mode = unfocused;
+    }
+}
+
+#[cfg(feature = "app")]
+fn fit_window(
+    mut done: Local<bool>,
+    monitors: Query<(&bevy::window::Monitor, Has<bevy::window::PrimaryMonitor>)>,
+    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if *done || MOBILE {
+        return;
+    }
+    let Some((monitor, _)) = monitors.iter().max_by_key(|(_, primary)| *primary) else { return };
+    *done = true;
+    let room = (monitor.physical_width as f32 * 0.92, monitor.physical_height as f32 * 0.88);
+    for mut window in &mut windows {
+        let (w, h) = (window.resolution.physical_width() as f32, window.resolution.physical_height() as f32);
+        if w <= room.0 && h <= room.1 {
+            continue;
+        }
+        window.resolution.set_physical_resolution(w.min(room.0) as u32, h.min(room.1) as u32);
+        window.position = bevy::window::WindowPosition::Centered(bevy::window::MonitorSelection::Current);
     }
 }
 
