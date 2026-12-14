@@ -170,6 +170,30 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(crate::bindings::vector_value(crate::bindings::host(lua).world.borrow().move_input))
         })?,
     )?;
+    // The UI scales in a GUI object (several multiply, see gui.rs own_scale)
+    // and whether it is a screen GUI, where the scales above stop. Looked at
+    // here rather than in the layer, where asking each child its class through
+    // the engine made one size take tens of microseconds in a big GUI.
+    layer.set(
+        "own_scale",
+        lua.create_function(|lua, obj: Value| {
+            let Some(id) = crate::bindings::as_instance(&obj) else { return Ok((1.0, true)) };
+            let children = crate::bindings::host(lua)
+                .tree
+                .borrow()
+                .children(id)
+                .map(<[InstanceId]>::to_vec)
+                .unwrap_or_default();
+            let mut k = 1.0f64;
+            for child in children {
+                if crate::bindings::is_a(lua, child, "UIScale")? {
+                    let scale = crate::bindings::host(lua).tree.borrow().get_number(child, Property::Scale);
+                    k *= scale.unwrap_or(1.0).max(0.0);
+                }
+            }
+            Ok((k, crate::bindings::is_a(lua, id, "LayerCollector")?))
+        })?,
+    )?;
     // Where the GUI object was really drawn, for AbsolutePosition and AbsoluteSize.
     layer.set(
         "drawn_rect",
