@@ -324,7 +324,7 @@ pub(crate) fn draw_skins(
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut parts: PartQuery,
     changed: Query<Entity, (With<PartLink>, Changed<PartMeshFile>)>,
-    part_materials: Query<&MeshMaterial3d<StandardMaterial>, With<PartLink>>,
+    part_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::mesh::MeshTag>), With<PartLink>>,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
 ) {
@@ -383,7 +383,7 @@ pub(crate) fn draw_skins(
             .iter()
             .map(|_| commands.spawn((SkinJoint, Transform::IDENTITY, GlobalTransform::IDENTITY)).id())
             .collect();
-        let material = part_materials.get(entity).map(|m| m.0.clone()).unwrap_or_default();
+        let material = part_materials.get(entity).map(|m| m.0.0.clone()).unwrap_or_default();
         let drawn = commands
             .spawn((
                 SkinDrawn,
@@ -491,7 +491,8 @@ pub(crate) fn draw_skins(
             }
         }
         hide.push(*entity);
-        let base = part_materials.get(*entity).map(|m| m.0.clone()).unwrap_or_default();
+        let (base, tag) =
+            part_materials.get(*entity).map(|(m, t)| (m.0.clone(), t.cloned())).unwrap_or_default();
         let material = if alpha_low {
             match &view.clear {
                 Some((id, h)) if *id == base.id() => h.clone(),
@@ -513,6 +514,10 @@ pub(crate) fn draw_skins(
             let wanted = if shown { Visibility::Inherited } else { Visibility::Hidden };
             v.set_if_neq(wanted);
         }
+        match tag {
+            Some(tag) => commands.entity(view.drawn).insert(tag),
+            None => commands.entity(view.drawn).remove::<bevy::mesh::MeshTag>(),
+        };
         if !appearance.shadow {
             commands.entity(view.drawn).insert(bevy::light::NotShadowCaster);
         } else {

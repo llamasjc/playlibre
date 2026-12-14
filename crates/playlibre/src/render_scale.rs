@@ -51,17 +51,14 @@ pub fn apply(
     let Ok(window) = window.single() else { return };
     let ppp = window.scale_factor();
     scale.pixels_per_point = ppp;
-    let share = match quality.as_ref() {
-        Some(q) if q.render_density().is_none() => q.render_share(),
-        q => share(q.and_then(|q| q.render_density()), ppp),
-    };
+    let share = quality.as_ref().map_or(1.0, |q| share(q.render_density(), ppp) * q.render_share());
     let size = UVec2::new(
         ((window.physical_width() as f32 * share).ceil() as u32).max(1),
         ((window.physical_height() as f32 * share).ceil() as u32).max(1),
     );
     // Phones always draw through the picture, even at every pixel: it is
     // what clears the strip beside a notch, outside the 3D view.
-    let phone = quality.as_ref().is_some_and(|q| q.render_density().is_some());
+    let phone = quality.as_ref().is_some_and(|q| q.is_phone());
     let scaled = (share < 0.99 || phone) && window.physical_width() > 0;
     let was = scale.image.is_some();
     if scaled {

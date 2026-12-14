@@ -1044,6 +1044,7 @@ impl Plugin for RenderPlugin {
                     crate::surfaces::use_surfaces,
                     refresh_drawn_images,
                     use_mesh_textures,
+                    crate::tint::tint_parts,
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
@@ -1070,6 +1071,7 @@ impl Plugin for RenderPlugin {
             .add_systems(Update, auto_quality.after(EngineSet::Sync))
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         crate::view_effects::build(app);
+        crate::tint::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
         crate::impostors::build(app);
@@ -1740,7 +1742,7 @@ impl GraphicsQuality {
 
     /// Shadow cascades, and the size of each one's map.
     pub fn shadow_detail(&self) -> (usize, usize) {
-        if self.phone {
+        if self.phone || WEBGL {
             return if self.level >= 8 { (2, 2048) } else { (1, 1024) };
         }
         match self.level {
@@ -1773,9 +1775,10 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        match (self.phone, self.level) {
+        match (self.phone || WEBGL, self.level) {
             (true, 0..=7) => far.min(160.0),
             (false, 0..=7) => far.min(350.0),
+            _ if WEBGL => far.min(300.0),
             _ => far,
         }
     }
@@ -1828,11 +1831,11 @@ impl GraphicsQuality {
     }
 
     pub fn temporal(&self) -> bool {
-        self.upscaled && !self.software && self.look() >= 3
+        self.upscaled && !self.software && !WEB && self.look() >= 3
     }
 
     pub fn sharpen(&self) -> bool {
-        self.upscaled
+        self.upscaled && !WEBGL
     }
 
     /// Whether creases and corners are shaded (SSAO), which needs MSAA off.
@@ -1910,9 +1913,9 @@ impl GraphicsQuality {
     /// point of the screen (menus and text stay at the screen's own). A
     /// phone's screen packs in three or more; the 3D view looks much the
     /// same at far fewer, and each one it skips is time saved. `None` on a
-    /// computer: the 3D view draws every pixel.
+    /// computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        self.phone.then_some(match self.level {
+        (self.phone || WEB).then_some(match self.level {
             1 | 2 => 1.0,
             3 | 4 => 1.25,
             5 | 6 => 1.5,
@@ -2033,7 +2036,7 @@ fn auto_quality(
     for (mut light, mut config) in &mut sun {
         light.shadow_maps_enabled = quality.shadows();
         *config = bevy::light::CascadeShadowConfigBuilder {
-            num_cascades: cascades,
+            num_cascades: cascades.min(bevy::pbr::MAX_CASCADES_PER_LIGHT),
             first_cascade_far_bound: 50.0,
             maximum_distance: quality.shadow_distance(),
             ..default()
@@ -2638,10 +2641,15 @@ impl SharedMaterials {
         textures: &MaterialTextures,
         materials: &mut Assets<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
+        let appearance = crate::tint::plain(appearance);
         self.0
-            .entry(LookKey::of(appearance))
-            .or_insert_with(|| materials.add(material_for(appearance, textures)))
+            .entry(LookKey::of(&appearance))
+            .or_insert_with(|| materials.add(material_for(&appearance, textures)))
             .clone()
+    }
+
+    pub(crate) fn holds(&self, appearance: &PartAppearance, handle: &Handle<StandardMaterial>) -> bool {
+        self.0.get(&LookKey::of(appearance)) == Some(handle)
     }
 }
 
@@ -3810,6 +3818,7 @@ fn hide_self_in_first_person(
 }
 
 const WEB: bool = cfg!(target_arch = "wasm32");
+const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
 
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera

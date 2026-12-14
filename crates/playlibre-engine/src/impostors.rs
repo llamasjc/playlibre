@@ -110,6 +110,7 @@ type PartItem = (
     &'static MeshMaterial3d<StandardMaterial>,
     &'static PartAppearance,
     Has<crate::surfaces::SurfaceShown>,
+    Option<&'static bevy::mesh::MeshTag>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -301,7 +302,7 @@ fn start_shot(
     let mut entities = Vec::new();
     let mut unlit: FastMap<AssetId<StandardMaterial>, Handle<StandardMaterial>> = FastMap::default();
     for member in &group.members {
-        let Ok((transform, mesh, material, look, _)) = parts.get(*member) else {
+        let Ok((transform, mesh, material, look, _, tag)) = parts.get(*member) else {
             continue;
         };
         if look.transparency >= 1.0 {
@@ -315,18 +316,18 @@ fn start_shot(
                 materials.add(copy)
             })
             .clone();
-        entities.push(
-            commands
-                .spawn((
-                    Mesh3d(mesh.0.clone()),
-                    MeshMaterial3d(flat),
-                    transform.compute_transform(),
-                    layer.clone(),
-                    NotShadowCaster,
-                    NotShadowReceiver,
-                ))
-                .id(),
-        );
+        let mut shot = commands.spawn((
+            Mesh3d(mesh.0.clone()),
+            MeshMaterial3d(flat),
+            transform.compute_transform(),
+            layer.clone(),
+            NotShadowCaster,
+            NotShadowReceiver,
+        ));
+        if let Some(tag) = tag {
+            shot.insert(tag.clone());
+        }
+        entities.push(shot.id());
     }
     let side = group.radius * 2.0;
     let mut shot_images = Vec::with_capacity(VIEWS);
@@ -387,7 +388,7 @@ fn gather(
     let mut stats: FastMap<InstanceId, Stats> = FastMap::default();
     let mut found: Vec<(Entity, Vec<InstanceId>)> = Vec::new();
     for (&id, &entity) in &entities.0 {
-        let Ok((transform, _, _, _, surfaced)) = parts.get(entity) else {
+        let Ok((transform, _, _, _, surfaced, _)) = parts.get(entity) else {
             continue;
         };
         let Ok(Some(parent)) = tree.parent(id) else {
