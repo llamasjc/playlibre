@@ -165,6 +165,9 @@ pub fn play_ui(
         ctx.request_repaint();
         return Ok(());
     }
+    if crate::assets::chinese_font() {
+        crate::theme::reload_fonts(&ctx);
+    }
     let engine = &mut *engine;
     let web = &mut *web;
     let tree_rc = engine.tree.clone();

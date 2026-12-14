@@ -104,7 +104,7 @@ if [ -f "$new/play/index.html" ]; then
         "$new/play/index.html"
 fi
 if [ -f "$new/player/playlibre_web_bg.wasm" ]; then
-    cat "$new"/player/*.wasm "$new"/player/*.js | sha256sum | cut -c1-16 > "$new/player/version"
+    cat "$new"/player/*.wasm "$new"/player/*.js $(ls "$new"/player/*.otf 2>/dev/null) | sha256sum | cut -c1-16 > "$new/player/version"
     if [ -f "$new/play/index.html" ]; then
         sed -i "s#<meta name=\"playlibre-player\" content=\"[^\"]*\">#<meta name=\"playlibre-player\" content=\"$(cat "$new/player/version")\">#" "$new/play/index.html"
     fi

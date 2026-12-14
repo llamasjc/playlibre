@@ -10,6 +10,32 @@ use wasm_bindgen_futures::JsFuture;
 thread_local! {
     static HUB: RefCell<String> = const { RefCell::new(String::new()) };
     static FETCHING: Cell<usize> = const { Cell::new(0) };
+    static FONT: Cell<u8> = const { Cell::new(0) };
+}
+
+pub fn chinese_font() -> bool {
+    match FONT.get() {
+        0 => {
+            FONT.set(1);
+            wasm_bindgen_futures::spawn_local(async {
+                let version = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.query_selector("meta[name=\"playlibre-player\"]").ok().flatten())
+                    .and_then(|m| m.get_attribute("content"))
+                    .unwrap_or_default();
+                if let Some(bytes) = get(&format!("/player/NotoSansSC-Regular.otf?v={version}")).await {
+                    crate::theme::add_chinese(bytes);
+                    FONT.set(2);
+                }
+            });
+            false
+        }
+        2 => {
+            FONT.set(3);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Fetches the Hub's files from `hub` from now on.

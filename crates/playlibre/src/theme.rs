@@ -96,8 +96,14 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     add("atkinson", include_bytes!("../assets/fonts/AtkinsonHyperlegible-Regular.ttf"));
     add("plex-mono", include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"));
     add("phosphor", egui_phosphor::variants::bytes::bold::FONT);
+    #[cfg(not(target_arch = "wasm32"))]
     add("noto-sc", include_bytes!("../assets/fonts/NotoSansSC-Regular.otf"));
     add("dejavu-symbols", include_bytes!("../assets/fonts/DejaVuSans-Symbols.ttf"));
+    #[cfg(target_arch = "wasm32")]
+    if let Some(data) = LATE_SC.get() {
+        fonts.font_data.insert("noto-sc".to_owned(), data.clone());
+    }
+    let sc = fonts.font_data.contains_key("noto-sc");
     let cjk = (language == crate::i18n::Language::Chinese)
         .then(chinese_font)
         .flatten()
@@ -108,8 +114,10 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     let fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let symbols = symbol_font().map(|data| fonts.font_data.insert("symbols".to_owned(), data)).is_some();
     let family = |first: &str| {
-        let mut list =
-            vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned(), "noto-sc".to_owned()];
+        let mut list = vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned()];
+        if sc {
+            list.push("noto-sc".to_owned());
+        }
         list.push("dejavu-symbols".to_owned());
         if cjk {
             list.push("cjk".to_owned());
@@ -121,12 +129,11 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
         list
     };
     let proportional = family("selawik");
-    let mut mono = vec![
-        "plex-mono".to_owned(),
-        "phosphor".to_owned(),
-        "noto-sc".to_owned(),
-        "dejavu-symbols".to_owned(),
-    ];
+    let mut mono = vec!["plex-mono".to_owned(), "phosphor".to_owned()];
+    if sc {
+        mono.push("noto-sc".to_owned());
+    }
+    mono.push("dejavu-symbols".to_owned());
     if symbols {
         mono.push("symbols".to_owned());
     }
@@ -199,6 +206,14 @@ fn symbol_font() -> Option<std::sync::Arc<FontData>> {
             .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes)))
     });
     FOUND.clone()
+}
+
+#[cfg(target_arch = "wasm32")]
+static LATE_SC: std::sync::OnceLock<std::sync::Arc<FontData>> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+pub fn add_chinese(bytes: Vec<u8>) {
+    let _ = LATE_SC.set(std::sync::Arc::new(FontData::from_owned(bytes)));
 }
 
 const INSTALLED: &str = "playlibre theme installed";
