@@ -99,14 +99,25 @@ sed -i -e "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playl
     "$new/index.html"
 # The play-in-browser page reads the Hub the same way.
 if [ -f "$new/play/index.html" ]; then
-    sed -i "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playlibre-hub\" content=\"$HUB\">#" "$new/play/index.html"
+    sed -i -e "s#<meta name=\"playlibre-hub\" content=\"[^\"]*\">#<meta name=\"playlibre-hub\" content=\"$HUB\">#" \
+        -e "s#<link rel=\"preconnect\" href=\"[^\"]*\" crossorigin>#<link rel=\"preconnect\" href=\"$HUB\" crossorigin>#" \
+        "$new/play/index.html"
 fi
 if [ -f "$new/player/playlibre_web_bg.wasm" ]; then
     cat "$new"/player/*.wasm "$new"/player/*.js | sha256sum | cut -c1-16 > "$new/player/version"
+    if [ -f "$new/play/index.html" ]; then
+        sed -i "s#<meta name=\"playlibre-player\" content=\"[^\"]*\">#<meta name=\"playlibre-player\" content=\"$(cat "$new/player/version")\">#" "$new/play/index.html"
+    fi
 else
     echo "   (no browser player in this copy: Play in browser says it isn't set up yet)"
 fi
 if [ -f "$new/play/index.html" ] && [ -f "$new/play/play.js" ]; then
+    for f in style.css play/play.css crash.js vendor/crypto.js; do
+        [ -f "$new/$f" ] || continue
+        v="$(sha256sum "$new/$f" | cut -c1-16)"
+        sed -i "s#\"/$f\"#\"/$f?v=$v\"#" "$new/play/index.html"
+        sed -i "s#'/$f'#'/$f?v=$v'#" "$new/play/play.js"
+    done
     play_version="$(sha256sum "$new/play/play.js" | cut -c1-16)"
     sed -i "s#src=\"/play/play.js[^\"]*\"#src=\"/play/play.js?v=$play_version\"#" "$new/play/index.html"
 fi
@@ -151,7 +162,18 @@ $DOMAIN {
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
     }
     # Pages always ask for the newest files, so an update shows at once.
-    header Cache-Control "no-cache"
+    @versioned {
+        path /player/* /play/play.js /play/play.css /style.css /crash.js /vendor/crypto.js
+        query v=*
+    }
+    @fresh {
+        not {
+            path /player/* /play/play.js /play/play.css /style.css /crash.js /vendor/crypto.js
+            query v=*
+        }
+    }
+    header @fresh Cache-Control "no-cache"
+    header @versioned Cache-Control "public, max-age=31536000, immutable"
     @downloads path /downloads/*
     header @downloads Content-Disposition attachment
     try_files {path} {path}index.html /index.html

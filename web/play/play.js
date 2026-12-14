@@ -147,6 +147,10 @@ let loaded = 0;
 let size = 0;
 let waiting = false;
 
+function fill() {
+  if (size) $('bar').firstElementChild.style.width = `${Math.min(100, (loaded / size) * 100)}%`;
+}
+
 function progress() {
   say(size ? `Loading the game… ${Math.min(99, Math.floor((loaded / size) * 100))}%` : `Loading the game… ${(loaded / 1048576).toFixed(0)} MB`);
 }
@@ -156,11 +160,14 @@ async function count(reader) {
     const { done, value } = await reader.read();
     if (done) return;
     loaded += value.length;
+    fill();
     if (waiting) progress();
   }
 }
 
 const playerVersion = (async () => {
+  const meta = document.querySelector('meta[name="playlibre-player"]')?.content;
+  if (meta) return meta;
   try {
     const response = await fetch('/player/version', { cache: 'no-store' });
     if (response.ok) return (await response.text()).trim();
@@ -197,8 +204,9 @@ async function init(gpu) {
 }
 
 function loadPlayer() {
+  $('bar').hidden = false;
   const web = webgpu().then(init);
-  web.catch(() => {});
+  web.then(() => ($('bar').hidden = true), () => ($('bar').hidden = true));
   return web;
 }
 

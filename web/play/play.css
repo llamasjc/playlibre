@@ -12,3 +12,6 @@ html, body.playing { margin: 0; height: 100%; overflow: hidden; background: #0d1
 .start .soft { color: #5c6c80; margin: 0; }
 .start .error { color: #cc2e2e; }
 .start .small { font-size: 13px; color: #5c6c80; margin: 0; }
+.start .bar { height: 6px; border-radius: 3px; background: #e5f3fc; overflow: hidden; }
+.start .bar[hidden], .start .btn[hidden] { display: none; }
+.start .bar div { height: 100%; width: 0; background: #2480de; transition: width 0.2s; }
