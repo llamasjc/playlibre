@@ -156,10 +156,14 @@ pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     session.load_characters_now();
     engine.session = Some(session);
 
+    let mut plugins = DefaultPlugins.build();
+    if std::env::var_os("PP_SERIAL").is_some() {
+        // Draw on the main thread, so a frame's time includes its drawing.
+        plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
+    }
     let mut app = App::new();
     app.add_plugins(
-        DefaultPlugins
-            .build()
+        plugins
             .disable::<bevy::winit::WinitPlugin>()
             .disable::<bevy::audio::AudioPlugin>()
             .disable::<bevy::log::LogPlugin>()
@@ -167,7 +171,11 @@ pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     )
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
     .insert_non_send(engine)
-    .insert_resource(GraphicsQuality::new(false, level))
+    .insert_resource(if std::env::var_os("PP_PHONE").is_some() {
+        GraphicsQuality::new(false, level).phone()
+    } else {
+        GraphicsQuality::new(false, level)
+    })
     .insert_resource(riders)
     .insert_resource(Size(size))
     .add_plugins((EnginePlugin, RenderPlugin))
