@@ -134,8 +134,12 @@ The first build compiles Bevy and takes a while. After that it is quick.
   like a sign or a screen in the world, and its buttons can be clicked.
 - **Sky and trails:** a `Sky` in Lighting draws the sun and moon along
   ClockTime's path (SunAngularSize, MoonAngularSize, CelestialBodiesShown)
-  and stars at night (StarCount). A `Trail` leaves a fading ribbon behind
-  its two attachments as they move, lasting Lifetime seconds.
+  and stars at night (StarCount). Its six skybox pictures (SkyboxFt and the
+  rest, turned by SkyboxOrientation) replace the built-in sky, and
+  SunTextureId and MoonTextureId replace the sun and moon. A `Clouds` in
+  the workspace's Terrain draws a drifting cloud layer (Cover, Density,
+  Color). A `Trail` leaves a fading ribbon behind its two attachments as
+  they move, lasting Lifetime seconds.
 - **Screen GUIs:** put a `ScreenGui` in StarterGui and fill it with frames,
   text labels and text buttons (Home > Object). They are drawn over the view
   while you edit, so you can click one to select it and lay it out with

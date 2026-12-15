@@ -57,6 +57,8 @@ pub mod seat;
 pub mod session;
 #[cfg(feature = "view")]
 pub mod skins;
+#[cfg(feature = "view")]
+pub mod sky_pictures;
 mod smooth;
 mod snap;
 #[cfg(feature = "view")]
