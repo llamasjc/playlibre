@@ -436,8 +436,9 @@ pub fn editor_ui(
         if crate::update::ready().is_some() {
             if editor.dirty {
                 editor.menu.error = Some("Could not update: save your game first".to_owned());
-            } else if let Err(why) = crate::update::restart() {
-                editor.menu.error = Some(format!("Could not update: {why}"));
+            } else {
+                // Says it is restarting before it closes.
+                editor.menu.update.restart_now();
             }
         } else {
             editor.waiting_join = Some((code, name, menu));
@@ -490,10 +491,11 @@ pub fn editor_ui(
         editor.menu.scanned = false;
     }
     playlibre_engine::view::MENU_SCREEN.store(editor.menu.open, std::sync::atomic::Ordering::Relaxed);
+    // A downloaded update: ask, count down and say so before closing.
+    let wrong_version = engine.session.as_ref().is_some_and(PlaySession::wrong_version);
+    let idle = !editor.dirty && ((editor.menu.open && engine.session.is_none()) || wrong_version);
+    editor.menu.update.prompt(&ctx, idle);
     if editor.menu.open {
-        if engine.session.is_none() && !editor.dirty {
-            let _ = crate::update::apply(false);
-        }
         capture.pointer = true;
         capture.keyboard = true;
         let mut picks: Vec<crate::menu::Pick> =
@@ -897,23 +899,7 @@ pub fn editor_ui(
         .store(editor.loading.hides_world(), std::sync::atomic::Ordering::Relaxed);
     if engine.session.as_ref().is_some_and(PlaySession::wrong_version) {
         crate::update::now();
-        if !editor.dirty
-            && let Err(why) = crate::update::apply(true)
-        {
-            log(engine, LogLevel::Warn, format!("Could not update: {why}"));
-        }
-        if crate::update::checking() || crate::update::ready().is_some() {
-            updating_alert(&ctx);
-        } else {
-            egui::Area::new("version".into())
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    ui.label(
-                        RichText::new(t("A different version of PlayLibre")).size(22.0).color(Color32::WHITE),
-                    );
-                });
-        }
+        editor.menu.update.wrong_version(&ctx);
     }
 
     // Touch screens get on-screen controls while playing.
@@ -4568,7 +4554,7 @@ fn updating_alert(ctx: &egui::Context) {
             egui::Frame::popup(ui.style()).inner_margin(20.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(t("Updating launcher…")).size(20.0));
+                    ui.label(RichText::new(crate::update_notice::Notice::working()).size(20.0));
                 });
             });
         });

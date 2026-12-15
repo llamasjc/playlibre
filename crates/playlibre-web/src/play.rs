@@ -183,6 +183,13 @@ pub fn play_ui(
         capture.keyboard = true;
         return Ok(());
     };
+    if session.wrong_version() {
+        // The site moved to a newer version while this page was open.
+        ended(&ctx, "PlayLibre was updated. Reload the page to play on the new version.");
+        capture.pointer = true;
+        capture.keyboard = true;
+        return Ok(());
+    }
     if session.disconnected() {
         let (opened, reason) = web.socket.as_ref().map(|s| s.why()).unwrap_or_default();
         let why = match (opened, reason.is_empty()) {

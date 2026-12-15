@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -29,9 +29,60 @@ const KEY: &str = "eZLyPH2I3vxefEog220wBtSrI3CxSLCMkgKWyRKv0xY=";
 
 static READY: Mutex<Option<Staged>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static CHECKED: AtomicBool = AtomicBool::new(false);
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
-static TRIED: AtomicBool = AtomicBool::new(false);
+/// The newest version out, when it is newer than this copy.
+static LATEST: Mutex<Option<String>> = Mutex::new(None);
+/// Why the last check or download failed.
+static FAILED: Mutex<Option<String>> = Mutex::new(None);
+static GOT: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+/// An update was downloaded last time and is waiting to be installed.
+static AT_START: AtomicBool = AtomicBool::new(false);
+
+/// How many times installing the same update may leave the old copy
+/// running before this copy stops trying it.
+const TRIES: usize = 2;
+
+/// Where this copy is with updates, for the screens that show it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    /// Not known yet, or this copy doesn't update (a build from source).
+    Unknown,
+    Checking,
+    UpToDate,
+    /// A newer version is downloading; how far, from 0 to 1, when known.
+    Downloading {
+        version: String,
+        done: Option<f32>,
+    },
+    /// Downloaded and checked: installing it restarts the app.
+    Ready {
+        version: String,
+    },
+    /// A newer version is out that this copy can't install itself.
+    Elsewhere {
+        version: String,
+        store: bool,
+    },
+    /// Downloading the newer version failed.
+    Failed {
+        version: String,
+        why: String,
+    },
+}
+
+/// What installing a ready update does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Install {
+    /// Closes the app, installs and opens the new version.
+    Restart,
+    /// The same, after the computer asks for a password (Linux packages).
+    Password,
+    /// Opens the download in the browser; the app keeps running.
+    Browser,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -129,24 +180,37 @@ fn staged() -> Option<Staged> {
     file.exists().then(|| Staged { version: version.trim().to_owned(), file })
 }
 
-pub fn on_start(args: &[String]) {
+/// How many times installing `version` was started (from the `tried` file).
+fn tries(text: &str, version: &str) -> usize {
+    text.lines().filter(|line| line.trim() == version).count()
+}
+
+fn note_try(version: &str) {
+    let path = dir().join("tried");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    text.push_str(version);
+    text.push('\n');
+    let _ = std::fs::write(path, text);
+}
+
+/// On opening: an update downloaded last time is made ready, so the home
+/// screen offers it with a countdown. It is never installed unseen.
+pub fn on_start(_args: &[String]) {
     if !enabled() {
         return;
     }
     match staged() {
         Some(s) if newer(&s.version, VERSION) => {
-            let tried = dir().join("tried");
-            if std::fs::read_to_string(&tried).is_ok_and(|v| v.trim() == s.version) {
+            let tried = std::fs::read_to_string(dir().join("tried")).unwrap_or_default();
+            if tries(&tried, &s.version) >= TRIES {
+                // Installing it never took: stop, and say a download is needed.
                 let _ = std::fs::write(skipped(), &s.version);
                 let _ = std::fs::remove_dir_all(dir());
+                *LATEST.lock().unwrap() = Some(s.version);
                 return;
             }
-            if args.is_empty() && kind().is_some_and(|k| k != Kind::Deb) {
-                let _ = std::fs::write(&tried, &s.version);
-                if let Err(why) = install(&s) {
-                    eprintln!("note: could not install the update: {why}");
-                }
-            }
+            AT_START.store(true, Ordering::SeqCst);
+            *LATEST.lock().unwrap() = Some(s.version.clone());
             *READY.lock().unwrap() = Some(s);
         }
         _ => {
@@ -156,7 +220,7 @@ pub fn on_start(args: &[String]) {
 }
 
 pub fn start() {
-    if !enabled() || kind().is_none() {
+    if !enabled() {
         return;
     }
     std::thread::spawn(|| {
@@ -176,12 +240,27 @@ fn fetch() {
 
 fn checked() {
     match check() {
-        Ok(Some(s)) => *READY.lock().unwrap() = Some(s),
-        Ok(None) => {}
-        Err(why) => eprintln!("note: could not check for updates: {why}"),
+        Ok(found) => {
+            *FAILED.lock().unwrap() = None;
+            if let Some(s) = found {
+                *READY.lock().unwrap() = Some(s);
+            }
+        }
+        Err(why) => {
+            eprintln!("note: could not check for updates: {why}");
+            *FAILED.lock().unwrap() = Some(why);
+        }
     }
     DOWNLOADING.store(false, Ordering::SeqCst);
+    CHECKED.store(true, Ordering::SeqCst);
     CHECKING.store(false, Ordering::SeqCst);
+}
+
+/// Checks again now (the Check for updates button).
+pub fn check_again() {
+    if enabled() && ready().is_none() && !CHECKING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(checked);
+    }
 }
 
 pub fn recheck() -> bool {
@@ -199,7 +278,7 @@ pub fn downloading() -> bool {
 }
 
 pub fn now() {
-    if !enabled() || kind().is_none() || ready().is_some() || ASKED.swap(true, Ordering::SeqCst) {
+    if !enabled() || ready().is_some() || ASKED.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(fetch);
@@ -209,15 +288,69 @@ pub fn checking() -> bool {
     CHECKING.load(Ordering::SeqCst)
 }
 
-pub fn apply(asked: bool) -> Result<(), String> {
-    if ready().is_none() || (!asked && kind() == Some(Kind::Deb)) || TRIED.swap(true, Ordering::SeqCst) {
-        return Ok(());
-    }
-    restart()
-}
-
 pub fn ready() -> Option<String> {
     READY.lock().unwrap().as_ref().map(|s| s.version.clone())
+}
+
+/// Whether the ready update was downloaded before the app last opened.
+pub fn from_last_time() -> bool {
+    AT_START.load(Ordering::SeqCst)
+}
+
+/// What installing the ready update will do.
+pub fn install_kind() -> Install {
+    match kind() {
+        Some(Kind::Deb) => Install::Password,
+        Some(Kind::Android) => Install::Browser,
+        _ => Install::Restart,
+    }
+}
+
+pub fn status() -> Status {
+    if !enabled() {
+        return Status::Unknown;
+    }
+    if let Some(version) = ready() {
+        return Status::Ready { version };
+    }
+    let latest = LATEST.lock().unwrap().clone();
+    if DOWNLOADING.load(Ordering::SeqCst) {
+        let (got, total) = (GOT.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed));
+        let done = (total > 0).then(|| (got as f64 / total as f64).clamp(0.0, 1.0) as f32);
+        return Status::Downloading { version: latest.unwrap_or_default(), done };
+    }
+    if checking() {
+        return Status::Checking;
+    }
+    let failed = FAILED.lock().unwrap().clone();
+    match (latest, failed) {
+        (Some(version), Some(why)) if kind().is_some() => Status::Failed { version, why },
+        (Some(version), _) => Status::Elsewhere { version, store: kind().is_none() && store_copy() },
+        (None, None) if CHECKED.load(Ordering::SeqCst) => Status::UpToDate,
+        (None, _) => Status::Unknown,
+    }
+}
+
+/// Why the last check failed, if it did.
+pub fn check_error() -> Option<String> {
+    FAILED.lock().unwrap().clone()
+}
+
+/// Phone copies from an app store update through the store.
+fn store_copy() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+}
+
+/// Where to get the newest version by hand: the store listing, or the
+/// releases page.
+pub fn download_page() -> &'static str {
+    if cfg!(target_os = "android") {
+        "https://play.google.com/store/apps/details?id=net.playlibre.app"
+    } else if cfg!(target_os = "ios") {
+        "https://playlibre.net/download"
+    } else {
+        "https://github.com/llamasjc/playlibre/releases/latest"
+    }
 }
 
 pub fn restart() -> Result<(), String> {
@@ -225,16 +358,39 @@ pub fn restart() -> Result<(), String> {
     install(&s)
 }
 
-fn get(url: &str) -> Result<Vec<u8>, String> {
-    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
-    response.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| e.to_string())
-}
-
 fn get_small(url: &str) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent =
         ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
     let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
     response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
+}
+
+/// The update file, counting the bytes as they come for [`status`].
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    GOT.store(0, Ordering::Relaxed);
+    TOTAL.store(0, Ordering::Relaxed);
+    DOWNLOADING.store(true, Ordering::SeqCst);
+    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    TOTAL.store(total, Ordering::Relaxed);
+    let mut reader = response.body_mut().with_config().limit(1 << 30).reader();
+    let mut bytes = Vec::with_capacity(total.min(1 << 30) as usize);
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        GOT.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    Ok(bytes)
 }
 
 fn verify(manifest: &[u8], sig: &[u8]) -> Result<(), String> {
@@ -262,14 +418,20 @@ fn fresh(json: &serde_json::Value, now: u64) -> Result<(), String> {
 }
 
 fn check() -> Result<Option<Staged>, String> {
-    let kind = kind().ok_or("not installed")?;
     let manifest = get_small(&format!("{RELEASES}/latest/download/latest.json"))?;
     let sig = get_small(&format!("{RELEASES}/latest/download/latest.json.sig"))?;
     verify(&manifest, &sig)?;
     let json: serde_json::Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
     fresh(&json, unix_now())?;
     let version = json["version"].as_str().ok_or("no version")?.to_owned();
-    if !newer(&version, VERSION) || std::fs::read_to_string(skipped()).is_ok_and(|v| v.trim() == version) {
+    if !newer(&version, VERSION) {
+        *LATEST.lock().unwrap() = None;
+        return Ok(None);
+    }
+    *LATEST.lock().unwrap() = Some(version.clone());
+    // Copies from a store, or not set up by an installer, can only say so.
+    let Some(kind) = kind() else { return Ok(None) };
+    if std::fs::read_to_string(skipped()).is_ok_and(|v| v.trim() == version) {
         return Ok(None);
     }
     if let Some(s) = staged().filter(|s| s.version == version) {
@@ -286,8 +448,7 @@ fn check() -> Result<Option<Staged>, String> {
     if kind == Kind::Android {
         return Ok(Some(Staged { version, file: PathBuf::from(url) }));
     }
-    DOWNLOADING.store(true, Ordering::SeqCst);
-    let bytes = get(&url)?;
+    let bytes = download(&url)?;
     if HEXLOWER.encode(&Sha256::digest(&bytes)) != sha.to_ascii_lowercase() {
         return Err("the download doesn't match the signed checksum".into());
     }
@@ -301,9 +462,13 @@ fn check() -> Result<Option<Staged>, String> {
 
 fn install(s: &Staged) -> Result<(), String> {
     let kind = kind().ok_or("not installed")?;
+    // The browser downloads the new app; this one keeps running.
     #[cfg(target_os = "android")]
     if kind == Kind::Android {
         return android::open(&s.file.to_string_lossy());
+    }
+    if kind != Kind::Deb {
+        note_try(&s.version);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     match kind {
@@ -449,6 +614,14 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.2.0-rc1", "0.1.0"));
         assert!(!newer("0.2.0", "dev-abc1234"));
+    }
+
+    #[test]
+    fn install_tries_are_counted_per_version() {
+        assert_eq!(tries("", "0.2.0"), 0);
+        assert_eq!(tries("0.2.0\n", "0.2.0"), 1);
+        assert_eq!(tries("0.1.9\n0.2.0\n0.2.0\n", "0.2.0"), 2);
+        assert_eq!(tries("0.2.0\n", "0.2.1"), 0);
     }
 
     #[test]
