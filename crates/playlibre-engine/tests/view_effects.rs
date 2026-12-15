@@ -232,3 +232,145 @@ fn cloud_noise_repeats() {
     let inside = (0..size).map(|y| (at(5, y, 3) - at(4, y, 3)).abs()).max().unwrap();
     assert!(edge <= inside + 40, "wraps smoothly: {edge} vs {inside}");
 }
+
+#[test]
+fn beams_bend_taper_and_repeat_their_pictures() {
+    use bevy::math::Vec3 as V;
+    use playlibre_engine::view_effects::{BeamTextureMode, beam_mesh, beam_scroll};
+    let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+    rt.run(
+        "arc",
+        r#"
+        local function part(x)
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Position = Vector3.new(x, 0, 0)
+            p.Parent = workspace
+            return Instance.new("Attachment", p)
+        end
+        local a, b = part(0), part(10)
+        local beam = Instance.new("Beam")
+        beam.Attachment0 = a
+        beam.Attachment1 = b
+        beam.Width0 = 1
+        beam.Width1 = 3
+        beam.Segments = 8
+        beam.Texture = "rbxasset://textures/arrow.png"
+        beam.TextureMode = Enum.TextureMode.Wrap
+        beam.TextureLength = 2
+        beam.Parent = workspace
+        -- Up from one end, and up into the other (Attachment1's X turned to point down).
+        a.Orientation = Vector3.new(0, 0, 90)
+        b.Orientation = Vector3.new(0, 0, -90)
+        beam.CurveSize0 = 4
+        beam.CurveSize1 = 4
+        "#,
+    )
+    .unwrap();
+    let tree = rt.tree().borrow();
+    let drawn = beams(&tree);
+    assert_eq!(drawn.len(), 1);
+    let beam = &drawn[0];
+    assert!(beam.curved());
+    assert!(beam.bend0.abs_diff_eq(V::new(0.0, 4.0, 0.0), 1e-4), "{}", beam.bend0);
+    assert!(beam.bend1.abs_diff_eq(V::new(10.0, 4.0, 0.0), 1e-4), "{}", beam.bend1);
+    // An arch: the middle is 3 studs up (3/4 of the control points' height).
+    assert!(beam.at(0.5).abs_diff_eq(V::new(5.0, 3.0, 0.0), 1e-4), "{}", beam.at(0.5));
+    assert_eq!(beam.points().len(), 9);
+    assert_eq!((beam.width0, beam.width1, beam.texture_mode), (1.0, 3.0, BeamTextureMode::Wrap));
+    assert_eq!(beam.texture.as_deref(), Some("rbxasset://textures/arrow.png"));
+    assert_eq!(beam.repeats(12.0), 6.0, "one picture every 2 studs");
+
+    let mesh = beam_mesh(beam, V::new(5.0, 2.0, 50.0));
+    assert_eq!(mesh.count_vertices(), 18);
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(corners)) =
+        mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_POSITION)
+    else {
+        panic!("corners");
+    };
+    let width = |i: usize| V::from(corners[i * 2]).distance(V::from(corners[i * 2 + 1]));
+    assert!((width(0) - 1.0).abs() < 1e-3 && (width(8) - 3.0).abs() < 1e-3, "{} {}", width(0), width(8));
+    let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+        mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_UV_0)
+    else {
+        panic!("uvs");
+    };
+    assert_eq!(uvs[0], [0.0, 0.0]);
+    assert!(uvs[16][0] > 5.0, "an arch is longer than 10 studs: {}", uvs[16][0]);
+    assert!((beam_scroll(0.5, 3.0) - 0.5).abs() < 1e-6 && beam_scroll(-1.0, 0.25) == 0.75);
+
+    // With no bend, it's one straight piece, whatever its Segments.
+    drop(tree);
+    rt.run("flat", "workspace.Beam.CurveSize0 = 0 workspace.Beam.CurveSize1 = 0").unwrap();
+    let tree = rt.tree().borrow();
+    assert_eq!(beams(&tree)[0].points().len(), 2);
+}
+
+#[test]
+fn particle_pictures_play_their_flipbooks() {
+    use playlibre_engine::effects::{Facing, FlipbookMode, card_turn, flipbook_of, highlight_on_top};
+    let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+    rt.run(
+        "fx",
+        r#"
+        local p = Instance.new("Part", workspace)
+        local e = Instance.new("ParticleEmitter", p)
+        e.Texture = "rbxasset://textures/explosion.png"
+        e.FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4
+        e.FlipbookMode = Enum.ParticleFlipbookMode.PingPong
+        e.FlipbookFramerate = NumberRange.new(10, 20)
+        e.FlipbookStartRandom = true
+        local c = Instance.new("ParticleEmitter", p)
+        c.Name = "Custom"
+        c.FlipbookLayout = Enum.ParticleFlipbookLayout.Custom
+        c.FlipbookSizeX = 3
+        c.FlipbookSizeY = 2
+        c.FlipbookMode = Enum.ParticleFlipbookMode.OneShot
+        local h = Instance.new("Highlight", p)
+        local o = Instance.new("Highlight", p)
+        o.Name = "Behind"
+        o.DepthMode = Enum.HighlightDepthMode.Occluded
+        "#,
+    )
+    .unwrap();
+    let tree = rt.tree().borrow();
+    let part = tree
+        .children(tree.workspace())
+        .unwrap()
+        .iter()
+        .copied()
+        .find(|c| tree.class(*c) == Ok(ClassKind::Part))
+        .unwrap();
+    let emitter = tree.find_first_child(part, "ParticleEmitter").unwrap().unwrap();
+    let book = flipbook_of(&tree, emitter);
+    assert_eq!((book.columns, book.rows, book.mode), (4, 4, FlipbookMode::PingPong));
+    assert_eq!(book.rate, (10.0, 20.0));
+    assert!(book.start_random);
+    // Up 0..15, then back down: 1.6 s at 10 a second is frame 16 of the round, 14.
+    assert_eq!(book.frame(0.35, 5.0, 10.0, 0, 0), 3);
+    assert_eq!(book.frame(1.6, 5.0, 10.0, 0, 0), 14);
+    assert_eq!(book.frame(3.0, 5.0, 10.0, 0, 0), 0);
+    let (scale, offset) = book.place(6);
+    assert_eq!((scale.x, offset.x, offset.y), (0.25, 0.5, 0.25));
+
+    let custom = flipbook_of(&tree, tree.find_first_child(part, "Custom").unwrap().unwrap());
+    assert_eq!((custom.columns, custom.rows, custom.frames()), (3, 2, 6));
+    // Once over the whole life, whatever the rate.
+    assert_eq!(custom.frame(0.0, 2.0, 100.0, 0, 0), 0);
+    assert_eq!(custom.frame(1.0, 2.0, 100.0, 0, 0), 3);
+    assert_eq!(custom.frame(1.99, 2.0, 100.0, 0, 0), 5);
+
+    // Cards face the camera, or lie across the way they move.
+    let camera = bevy::math::Quat::from_rotation_y(0.7);
+    let facing = card_turn(Facing::Camera, camera, bevy::math::Vec3::ZERO, 0.0) * bevy::math::Vec3::Z;
+    assert!(facing.abs_diff_eq(camera * bevy::math::Vec3::Z, 1e-5));
+    let across = card_turn(Facing::VelocityPerpendicular, camera, bevy::math::Vec3::Y * 3.0, 0.0)
+        * bevy::math::Vec3::Z;
+    assert!(across.abs_diff_eq(bevy::math::Vec3::Y, 1e-5));
+    let upright = card_turn(Facing::CameraWorldUp, camera, bevy::math::Vec3::ZERO, 0.0) * bevy::math::Vec3::Y;
+    assert!(upright.abs_diff_eq(bevy::math::Vec3::Y, 1e-5));
+
+    // Highlights show through walls unless told not to.
+    assert!(highlight_on_top(&tree, tree.find_first_child(part, "Highlight").unwrap().unwrap()));
+    assert!(!highlight_on_top(&tree, tree.find_first_child(part, "Behind").unwrap().unwrap()));
+}

@@ -4181,6 +4181,9 @@ struct DecalLook {
     transparency: f32,
     /// How many times the picture repeats across and down, for textures.
     tiles: Option<Vec2>,
+    /// How far a texture's picture is slid across and down (OffsetStudsU
+    /// and OffsetStudsV), in tiles and only the part of a tile that shows.
+    shift: Vec2,
 }
 
 /// Loaded pictures for decals (tiling ones repeat at the edges), and one
@@ -4194,7 +4197,7 @@ struct DecalPictures {
 
 /// A decal's look, rounded to what can be told apart on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>);
+struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2]);
 
 impl DecalKey {
     fn of(picture: &Handle<Image>, look: &DecalLook) -> Self {
@@ -4202,8 +4205,34 @@ impl DecalKey {
         let t = look.tint;
         // Repeats to a sixteenth, as fine as shows.
         let tiles = look.tiles.map(|v| [(v.x * 16.0).round() as u32, (v.y * 16.0).round() as u32]);
-        Self(picture.id(), [q(t.r), q(t.g), q(t.b)], q(look.transparency), tiles)
+        // Slid to a 512th of a tile, finer than a picture's pixels show.
+        let shift = [shift_step(look.shift.x), shift_step(look.shift.y)];
+        Self(picture.id(), [q(t.r), q(t.g), q(t.b)], q(look.transparency), tiles, shift)
     }
+}
+
+/// A slide of part of a tile as a whole number of 512ths (0 to 511).
+fn shift_step(x: f32) -> u16 {
+    ((x.rem_euclid(1.0) * 512.0).round() as u16) % 512
+}
+
+/// How far a texture's picture is slid, in tiles: its OffsetStudsU and
+/// OffsetStudsV over its tile size, keeping only the part of a tile that
+/// shows (a picture slid a whole tile looks the same), so a conveyor that
+/// slides its texture a little every frame for hours stays exact.
+pub(crate) fn texture_shift(tree: &InstanceTree, id: InstanceId, per: Vec2) -> Vec2 {
+    let kept = |name| match tree.get_extra(id, name) {
+        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n,
+        _ => 0.0,
+    };
+    let along = |offset: f64, per: f32| (offset / f64::from(per)).rem_euclid(1.0) as f32;
+    Vec2::new(along(kept("OffsetStudsU"), per.x), along(kept("OffsetStudsV"), per.y))
+}
+
+/// The picture's place on a texture: repeated `tiles` times and slid by
+/// `shift` tiles (the picture moves the way the offset grows).
+pub(crate) fn texture_uv(tiles: Vec2, shift: Vec2) -> bevy::math::Affine2 {
+    bevy::math::Affine2::from_scale_angle_translation(tiles, 0.0, -shift)
 }
 
 /// What [`sync_decals`] remembers between frames, to look again only at
@@ -4300,10 +4329,11 @@ fn sync_decals(
             let orientation = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
             let size = drawn_size(&tree, part, size);
             let (transform, extent) = decal_transform(pos, size, orientation, face);
-            let tiles = (tree.class(id) == Ok(ClassKind::Texture)).then(|| {
-                let per = |p| (tree.get_number(id, p).unwrap_or(2.0) as f32).max(0.01);
-                extent / Vec2::new(per(Property::StudsPerTileU), per(Property::StudsPerTileV))
-            });
+            let per = |p| (tree.get_number(id, p).unwrap_or(2.0) as f32).max(0.01);
+            let per = Vec2::new(per(Property::StudsPerTileU), per(Property::StudsPerTileV));
+            let texture = tree.class(id) == Ok(ClassKind::Texture);
+            let tiles = texture.then(|| extent / per);
+            let shift = if texture { texture_shift(&tree, id, per) } else { Vec2::ZERO };
             let mut transparency = tree.get_number(id, Property::Transparency).unwrap_or(0.0) as f32;
             if own.fade > 0.0 && faded(part) {
                 transparency = 1.0 - (1.0 - transparency) * (1.0 - own.fade);
@@ -4318,6 +4348,7 @@ fn sync_decals(
                 tint: tree.get_color(id, Property::DecalColor).unwrap_or(playlibre_instance::Color3::WHITE),
                 transparency,
                 tiles,
+                shift,
             };
             Some((transform, look))
         })();
@@ -4366,7 +4397,13 @@ fn sync_decals(
                 base_color_texture: Some(picture),
                 alpha_mode: AlphaMode::Blend,
                 perceptual_roughness: 0.8,
-                uv_transform: bevy::math::Affine2::from_scale(look.tiles.unwrap_or(Vec2::ONE)),
+                uv_transform: match look.tiles {
+                    Some(tiles) => texture_uv(
+                        tiles,
+                        Vec2::new(shift_step(look.shift.x) as f32, shift_step(look.shift.y) as f32) / 512.0,
+                    ),
+                    None => bevy::math::Affine2::IDENTITY,
+                },
                 // Drawn over the part's own side rather than fighting it.
                 depth_bias: 1.0,
                 ..default()
@@ -4498,6 +4535,50 @@ mod tests {
         assert!((size("Small").x - playlibre_avatar::HEAD_SIZE.x * 0.8).abs() < 1e-4);
         assert_eq!(size("Ball"), V::new(2.0, 1.0, 1.0));
         assert_eq!(mesh_look(&tree, part("Ball")).unwrap().kind, "Sphere");
+    }
+
+    /// A conveyor's texture slides as its script moves OffsetStudsU and
+    /// OffsetStudsV, by the part of a tile that shows.
+    #[test]
+    fn scripts_slide_textures() {
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run(
+            "belt",
+            r#"
+            local p = Instance.new("Part")
+            p.Size = Vector3.new(4, 1, 20)
+            p.Parent = workspace
+            local t = Instance.new("Texture")
+            t.Name = "Belt"
+            t.StudsPerTileU = 4
+            t.StudsPerTileV = 2
+            t.Parent = p
+            for _ = 1, 25 do
+                t.OffsetStudsV += 0.1
+            end
+            t.OffsetStudsU = -1
+            "#,
+        )
+        .unwrap();
+        let tree = rt.tree().borrow();
+        let part = tree
+            .children(tree.workspace())
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|c| tree.class(*c) == Ok(ClassKind::Part))
+            .unwrap();
+        let texture = tree.find_first_child(part, "Belt").unwrap().unwrap();
+        let shift = texture_shift(&tree, texture, Vec2::new(4.0, 2.0));
+        // 2.5 studs of 2-stud tiles is a quarter tile on; -1 of 4 is three quarters.
+        assert!((shift.y - 0.25).abs() < 1e-4, "{shift}");
+        assert!((shift.x - 0.75).abs() < 1e-4, "{shift}");
+        // The picture moves the way the offset grows: a point a quarter tile
+        // further on shows what the start of the tile did.
+        let uv = texture_uv(Vec2::new(1.0, 5.0), shift);
+        assert!(uv.transform_point2(Vec2::new(0.75, 0.05)).abs_diff_eq(Vec2::new(0.0, 0.0), 1e-4));
+        assert_eq!(shift_step(1.0), 0);
+        assert_eq!(shift_step(-0.25), 384);
     }
 
     #[test]

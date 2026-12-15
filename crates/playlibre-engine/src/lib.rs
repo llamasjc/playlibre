@@ -40,6 +40,8 @@ pub mod npc;
 pub mod offload;
 #[cfg(feature = "view")]
 pub mod occlusion;
+#[cfg(feature = "view")]
+mod on_top;
 mod own;
 pub mod physics;
 #[cfg(feature = "view")]
