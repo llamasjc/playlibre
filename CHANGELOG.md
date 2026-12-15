@@ -5,6 +5,14 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Your data:** download everything the Hub keeps about you, or close
+  your account, from your profile or the app.
+- **Copyright:** a form for copyright notices and counter notices; three
+  notices upheld ban the account.
+- **Cash outs** need tax details first.
+- **Picture checks:** uploads are checked with PhotoDNA when the Hub has a key.
+- **Hub servers:** offsite backups with rclone and uptime pings.
+- **Status page** on the website.
 - **Play in browser:** drawn with WebGPU where the browser has it, and
   WebGL 2 everywhere else.
 - **Dedicated servers:** the Hub's game servers are the app built without

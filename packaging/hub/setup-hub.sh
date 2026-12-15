@@ -4,6 +4,7 @@
 # nightly backups, and updates from GitHub releases.
 #
 #   sudo bash setup-hub.sh --repo <owner>/<repo> [--domain hub.playlibre.net] [--also "other.names"] [--from-source]
+#       [--backup-to <rclone remote:folder>] [--ping-url <url>]
 #
 # With a playlibre-hub (or playlibre-hub-linux-x86_64) next to this script it
 # installs that one. Otherwise, with --from-source it builds main on this
@@ -40,6 +41,8 @@ MAX_GAME_SERVERS=8
 PLAYERS_PER_SERVER=12
 FIRST_UDP_PORT=7500
 REGION=hub
+BACKUP_TO=""
+PING_URL=""
 [ -f "$conf" ] && . "$conf"
 check=yes
 while [ $# -gt 0 ]; do
@@ -55,6 +58,8 @@ while [ $# -gt 0 ]; do
         --max-game-servers) MAX_GAME_SERVERS="$2"; shift 2 ;;
         --players-per-server) PLAYERS_PER_SERVER="$2"; shift 2 ;;
         --region) REGION="$2"; shift 2 ;;
+        --backup-to) BACKUP_TO="$2"; shift 2 ;;
+        --ping-url) PING_URL="$2"; shift 2 ;;
         -*) echo "unknown option $1"; exit 1 ;;
         *) DOMAIN="$1"; shift ;;
     esac
@@ -66,6 +71,10 @@ if ! command -v caddy >/dev/null || ! command -v sqlite3 >/dev/null || ! command
     || ! command -v ufw >/dev/null; then
     apt-get update -q
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy sqlite3 ufw curl jq
+fi
+if [ -n "$BACKUP_TO" ] && ! command -v rclone >/dev/null; then
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q rclone
 fi
 
 echo "== Settings in $conf"
@@ -95,6 +104,12 @@ MAX_GAME_SERVERS="$MAX_GAME_SERVERS"
 PLAYERS_PER_SERVER="$PLAYERS_PER_SERVER"
 FIRST_UDP_PORT="$FIRST_UDP_PORT"
 REGION="$REGION"
+# An rclone remote and folder the nightly backup is also copied to, such as
+# b2:playlibre-backups (set up with: sudo rclone config --config /etc/playlibre/rclone.conf).
+BACKUP_TO="$BACKUP_TO"
+# A URL to call every 5 minutes while the Hub answers (Healthchecks.io,
+# Uptime Kuma, Better Stack…), which alerts when the calls stop.
+PING_URL="$PING_URL"
 CONF
 umask 022
 
@@ -172,6 +187,7 @@ if [ ! -f /etc/playlibre/mail.conf ]; then
 #PLAYLIBRE_SMTP_PASSWORD=your-api-key
 #PLAYLIBRE_MAIL_FROM=PlayLibre <no-reply@playlibre.net>
 #PLAYLIBRE_MODERATION_KEY=your-openai-key
+#PLAYLIBRE_PHOTODNA_KEY=your-photodna-key
 MAIL
 fi
 
@@ -223,6 +239,16 @@ Type=oneshot
 User=playlibre
 ExecStart=/bin/sh -c 'sqlite3 /var/lib/playlibre/hub.sqlite ".backup /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite" && find /var/lib/playlibre/backups -name "hub-*.sqlite" -mtime +14 -delete'
 UNIT
+if [ -n "$BACKUP_TO" ]; then
+    touch /etc/playlibre/rclone.conf
+    chmod 600 /etc/playlibre/rclone.conf
+    cat >> /etc/systemd/system/playlibre-hub-backup.service <<UNIT
+ExecStartPost=+/bin/sh -c 'rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/hub.key "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf delete --min-age 15d --include "hub-*.sqlite" "$BACKUP_TO"'
+UNIT
+    rclone --config /etc/playlibre/rclone.conf listremotes | grep -q "^${BACKUP_TO%%:*}:" \
+        || echo "No rclone remote ${BACKUP_TO%%:*} yet: sudo rclone config --config /etc/playlibre/rclone.conf"
+fi
+
 cat > /etc/systemd/system/playlibre-hub-backup.timer <<UNIT
 [Unit]
 Description=Back up the PlayLibre Hub every night
@@ -234,6 +260,31 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+
+if [ -n "$PING_URL" ]; then
+    echo "== Uptime: call $PING_URL every 5 minutes while the Hub answers"
+    cat > /etc/systemd/system/playlibre-hub-ping.service <<UNIT
+[Unit]
+Description=Tell the uptime monitor the PlayLibre Hub answers
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if curl -fsS -m 10 http://127.0.0.1:7430/ >/dev/null; then curl -fsS -m 10 --retry 3 "$PING_URL" >/dev/null; else curl -fsS -m 10 --retry 3 "$PING_URL/fail" >/dev/null; exit 1; fi'
+UNIT
+    cat > /etc/systemd/system/playlibre-hub-ping.timer <<UNIT
+[Unit]
+Description=Check the PlayLibre Hub every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+else
+    rm -f /etc/systemd/system/playlibre-hub-ping.service /etc/systemd/system/playlibre-hub-ping.timer
+fi
 
 echo "== Updates: every 10 minutes, look for a new version on GitHub"
 cat > /etc/systemd/system/playlibre-hub-update.service <<UNIT
@@ -319,6 +370,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable --now playlibre-hub playlibre-hub-backup.timer >/dev/null
+[ -z "$PING_URL" ] || systemctl enable --now playlibre-hub-ping.timer >/dev/null
 if [ -n "$REPO" ] && [ -x /usr/local/bin/playlibre-hub-update ]; then
     systemctl enable --now playlibre-hub-update.timer playlibre-hub-update.path >/dev/null
 fi

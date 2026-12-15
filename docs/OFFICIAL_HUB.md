@@ -186,6 +186,25 @@ code only once one of that game's servers has reserved it, so nobody can
 start servers with codes they made up. Codes nobody uses for 30 days are
 forgotten.
 
+### Offsite backups and uptime
+
+```sh
+sudo bash setup-hub.sh --backup-to <rclone remote>:<folder> --ping-url <url>
+```
+
+`--backup-to` copies each night's backup and `hub.key` with rclone (set the
+remote up with `sudo rclone config --config /etc/playlibre/rclone.conf`; a
+`crypt` remote keeps them encrypted). `--ping-url` calls a Healthchecks.io,
+Uptime Kuma or Better Stack push URL every 5 minutes while the Hub answers,
+and `<url>/fail` when it doesn't.
+
+### Picture checks
+
+With `PLAYLIBRE_PHOTODNA_KEY` in `/etc/playlibre/mail.conf`, every uploaded
+picture is checked with Microsoft PhotoDNA first. A match is refused, kept
+encrypted as evidence, and its uploader banned; report it to NCMEC's
+CyberTipline, then note the report number with `flagged reported`.
+
 ## 3. HTTPS and who is calling
 
 Players' passwords never leave their computers, and every change is signed,
@@ -257,6 +276,14 @@ PlayLibre app itself can't run or look after a Hub):
 | `playlibre-hub reports` | Lists reported games and hats |
 | `playlibre-hub clear <game\|item> <id>` | Lists a reported one again |
 | `playlibre-hub remove <game\|item> <id>` | Takes one down for good |
+| `playlibre-hub copyright [all]` | Lists copyright notices |
+| `playlibre-hub copyright remove\|reject\|restore <id>` | Takes it down (a strike), rejects it, or puts it back 10 days after a counter notice; 3 strikes ban the account |
+| `playlibre-hub flagged [all]` | Lists pictures PhotoDNA matched |
+| `playlibre-hub flagged save <id> <file>` | Writes one out for the NCMEC report |
+| `playlibre-hub flagged reported <id> <report number>` | Notes it was reported |
+| `playlibre-hub tax <year>` | Cash outs paid that year with tax details, as CSV for 1099-NEC and 1042-S |
+| `playlibre-hub data <name>` | Everything kept about an account, as JSON |
+| `playlibre-hub close <name>` | Deletes an account and its data |
 
 On a server set up with the script, run these as `sudo playlibre-admin …`
 (for example `sudo playlibre-admin owner add <your name>`); elsewhere add
