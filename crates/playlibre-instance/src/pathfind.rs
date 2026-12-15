@@ -650,7 +650,27 @@ impl NavMeshes {
                     ids.push(id);
                 }
             }
+            // Where baked tiles are: a change anywhere else forgets nothing,
+            // so it is passed over without the full look at the part (with
+            // a world being built, tens of thousands of new parts a plan,
+            // that look took up to a quarter of a second).
+            let spans: Vec<(Vec3, Vec3)> =
+                self.meshes.values().flat_map(|m| m.tiles.values().map(|t| (t.lo, t.hi))).collect();
+            let all = spans.iter().copied().reduce(|a, b| {
+                (
+                    Vec3::new(a.0.x.min(b.0.x), a.0.y.min(b.0.y), a.0.z.min(b.0.z)),
+                    Vec3::new(a.1.x.max(b.1.x), a.1.y.max(b.1.y), a.1.z.max(b.1.z)),
+                )
+            });
+            let near_tiles = |b: (Vec3, Vec3)| {
+                all.is_some_and(|all| overlaps(all, b)) && spans.iter().any(|t| overlaps(*t, b))
+            };
             for (i, id) in ids.into_iter().enumerate() {
+                if !self.meshes.values().any(|m| m.baked.contains_key(&id))
+                    && !Region::of_part(tree, id).map(Region::bounds).is_some_and(near_tiles)
+                {
+                    continue;
+                }
                 let now = obstacle(tree, id);
                 let mut areas = Vec::new();
                 for mesh in self.meshes.values_mut() {
@@ -832,6 +852,25 @@ mod tests {
         tree.set(wall, Property::Position, PropertyValue::Vec3(Vec3::new(12.0, 5.0, -4.0))).unwrap();
         let round = tree.find_path(from, to, Agent::default()).unwrap();
         assert!(round.iter().any(|w| w.position.z > 11.0), "{round:?}");
+    }
+
+    #[test]
+    fn new_parts_count_where_tiles_are_and_far_ones_cost_nothing() {
+        let mut tree = floor();
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+        let tiles = tree.nav_tiles();
+        // A town being built far off: no tile is baked again.
+        for i in 0..2000 {
+            let (x, z) = (200.0 + (i % 40) as f32 * 3.0, 200.0 + (i / 40) as f32 * 3.0);
+            block(&mut tree, [x, 1.0, z], [2.0, 2.0, 2.0]);
+        }
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+        assert_eq!(tree.nav_tiles(), tiles);
+        // A new wall across the way is walked round.
+        block(&mut tree, [10.0, 5.0, -4.0], [1.0, 10.0, 30.0]);
+        let round = tree.find_path(from, to, Agent::default()).unwrap();
+        assert!(round.iter().any(|w| w.position.z > 10.0), "{round:?}");
     }
 
     #[test]
