@@ -2,6 +2,7 @@
 //! drawn off screen (a software renderer works), saved as pictures.
 //!
 //! `SKY_SHOTS=/some/folder cargo test -p playlibre-engine --test sky_view -- --ignored`
+//! (empty the folder first: a picture already there counts as taken).
 
 use std::io::Write;
 use std::time::Duration;
@@ -172,11 +173,12 @@ fn aim_off_screen(
     mut commands: Commands,
     aim: Res<Aim>,
     mut images: ResMut<Assets<Image>>,
-    mut cameras: Query<(Entity, &mut Transform), With<CameraRig>>,
+    mut cameras: Query<(Entity, &mut Transform, &mut GlobalTransform), With<CameraRig>>,
     mut done: Local<bool>,
 ) {
-    for (entity, mut transform) in &mut cameras {
+    for (entity, mut transform, mut global) in &mut cameras {
         *transform = Transform::from_translation(aim.0).looking_at(aim.1, Vec3::Y);
+        *global = GlobalTransform::from(*transform);
         if !*done {
             let image = images.add(Image::new_target_texture(640, 360, TextureFormat::Rgba8UnormSrgb, None));
             commands.entity(entity).insert(RenderTarget::Image(image.clone().into()));
@@ -215,8 +217,14 @@ fn a_games_own_sky_is_drawn() {
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
         .insert_resource(Aim(eye, at))
         .insert_non_send(EngineState::new(world(&dir, clock)))
+        // SKY_LEVEL picks a graphics level (1 draws no clouds).
+        .insert_resource(playlibre_engine::view::GraphicsQuality::new(
+            false,
+            std::env::var("SKY_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(6),
+        ))
         .add_plugins((EnginePlugin, RenderPlugin))
-        .add_systems(Update, aim_off_screen);
+        // Last, after the engine's own camera has moved for the frame.
+        .add_systems(Last, aim_off_screen);
         app.finish();
         app.cleanup();
         for _ in 0..std::env::var("SKY_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(240) {
