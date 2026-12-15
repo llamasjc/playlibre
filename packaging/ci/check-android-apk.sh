@@ -3,7 +3,9 @@
 #
 # - every public method of MainActivity survived R8, since native code
 #   calls them by name;
-# - each ABI carries both libraries, stored uncompressed at 16 KB offsets.
+# - each ABI carries both libraries, stored uncompressed at 16 KB offsets;
+# - it asks for no file, photo or media permission (players would be
+#   asked for their files at install or start, which puts them off).
 set -euo pipefail
 apk="$1"
 fail() { echo "::error::$(basename "$apk"): $1"; exit 1; }
@@ -14,6 +16,14 @@ strings=$(unzip -p "$apk" 'classes*.dex' | strings -a)
 for method in $(grep -oP 'public \S+ \K\w+(?=\()' "$java"); do
   grep -qx "$method" <<< "$strings" || fail "R8 removed MainActivity.$method"
 done
+
+aapt2="${AAPT2:-$(ls "${ANDROID_HOME:-/nonexistent}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1 || true)}"
+[[ -x "$aapt2" ]] || fail "aapt2 not found, so its permissions can't be checked"
+permissions=$("$aapt2" dump permissions "$apk" | sed -n -e "s/^uses-permission[^:]*: name='\([^']*\)'.*/\1/p" -e "t" -e "s/^uses-permission[^:]*: \([A-Za-z0-9_.]*\).*/\1/p")
+[[ -n "$permissions" ]] || fail "aapt2 listed no permissions (INTERNET at least is expected)"
+echo "Permissions: $(tr '\n' ' ' <<< "$permissions")"
+files=$(grep -E 'STORAGE|_MEDIA|DOCUMENTS|PHOTO' <<< "$permissions" || true)
+[[ -z "$files" ]] || fail "asks for file access: $(tr '\n' ' ' <<< "$files")"
 
 python3 -I - "$apk" <<'PY' || exit 1
 import struct, sys, zipfile
