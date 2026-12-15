@@ -858,6 +858,8 @@ impl ClassKind {
             Property::TurnSpeed,
             Property::Throttle,
             Property::Steer,
+            Property::ThrottleFloat,
+            Property::SteerFloat,
         ];
         const TEAM: &[Property] = &[Property::Name, Property::TeamColor, Property::AutoAssignable];
         const NUMBER: &[Property] = &[Property::Name, Property::NumberValue];
@@ -1416,7 +1418,9 @@ impl ClassKind {
             Property::MaxSpeed => PropertyValue::Number(25.0),
             Property::Torque => PropertyValue::Number(10.0),
             Property::TurnSpeed => PropertyValue::Number(1.0),
-            Property::Throttle | Property::Steer => PropertyValue::Number(0.0),
+            Property::Throttle | Property::Steer | Property::ThrottleFloat | Property::SteerFloat => {
+                PropertyValue::Number(0.0)
+            }
             Property::ObjectValue => PropertyValue::Ref(None),
             Property::Vector3Value => PropertyValue::Vec3(Vec3::ZERO),
             Property::Color3Value => PropertyValue::Color3(Color3::new(0.0, 0.0, 0.0)),

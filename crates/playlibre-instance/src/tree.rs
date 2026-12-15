@@ -1014,6 +1014,9 @@ impl InstanceTree {
                 (Property::Throttle | Property::Steer, PropertyValue::Number(n)) => {
                     PropertyValue::Number(n.round().clamp(-1.0, 1.0))
                 }
+                (Property::ThrottleFloat | Property::SteerFloat, PropertyValue::Number(n)) => {
+                    PropertyValue::Number(if n.is_nan() { 0.0 } else { n.clamp(-1.0, 1.0) })
+                }
                 (Property::FieldOfView, PropertyValue::Number(n)) => {
                     PropertyValue::Number(n.clamp(1.0, 120.0))
                 }
@@ -1040,6 +1043,30 @@ impl InstanceTree {
             ) {
                 self.note_moved(id);
             }
+            self.sync_vehicle_input(id, property)?;
+        }
+        Ok(())
+    }
+
+    /// A vehicle seat's whole-number `Throttle`/`Steer` and their `Float`
+    /// versions say the same thing: setting one sets the other (the whole
+    /// number is the float rounded).
+    fn sync_vehicle_input(&mut self, id: InstanceId, property: Property) -> Result<()> {
+        let (partner, whole) = match property {
+            Property::Throttle => (Property::ThrottleFloat, true),
+            Property::Steer => (Property::SteerFloat, true),
+            Property::ThrottleFloat => (Property::Throttle, false),
+            Property::SteerFloat => (Property::Steer, false),
+            _ => return Ok(()),
+        };
+        let (Some(value), Some(other)) = (self.get_number(id, property), self.get_number(id, partner)) else {
+            return Ok(());
+        };
+        // Only when they disagree, so 0.7 and 1 stay as they are.
+        let (agree, want) =
+            if whole { (other.round() == value, value) } else { (value.round() == other, value.round()) };
+        if !agree {
+            self.set(id, partner, PropertyValue::Number(want))?;
         }
         Ok(())
     }

@@ -9,6 +9,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
 local storage = game:GetService("ReplicatedStorage")
 
 local folder = storage:WaitForChild("Kart")
@@ -120,6 +121,18 @@ local function ordinal(n)
 	local last = n % 10
 	return n .. (if last == 1 then "st" elseif last == 2 then "nd" elseif last == 3 then "rd" else "th")
 end
+
+-- Everything is laid out for a big screen; a phone's is much smaller,
+-- so the whole screen shrinks to fit it (the menu would hang off the
+-- bottom, and the HUD cover the thumbs' corners, otherwise).
+local fit = make("UIScale", { Name = "Fit" }, screen)
+local function fitScreen()
+	local size = camera.ViewportSize
+	if size.X > 0 and size.Y > 0 then
+		fit.Scale = math.clamp(math.min(size.X / 1180, size.Y / 640), 0.5, 1)
+	end
+end
+fitScreen()
 
 ------------------------------------------------------------------------
 -- Sounds.
@@ -263,16 +276,23 @@ startButton.MouseButton1Click:Connect(function()
 	sounds.go:Play()
 	Control:FireServer("start")
 end)
+local KEYS_HELP = "W/S  Drive     A/D  Steer     Space  Drift     E  Item"
+local PAD_HELP = "Stick  Drive and steer (back brakes)     RT  Drift     X  Item"
 local helpLine = text(menu, {
-	Text = "W/S  Drive     A/D  Steer     Space  Drift     E  Item",
+	Text = KEYS_HELP,
 	TextSize = 15,
 	TextColor3 = SOFT,
 	Position = UDim2.new(0, 0, 1, -40),
 	Size = UDim2.new(1, 0, 0, 24),
 })
-if UserInputService.TouchEnabled then
-	helpLine.Text = ""
+local function showHelp()
+	local last = UserInputService:GetLastInputType()
+	helpLine.Text = if last == Enum.UserInputType.Gamepad1 then PAD_HELP
+		elseif last == Enum.UserInputType.Touch then "Stick  Drive and steer (pull back to brake)     Hold DRIFT through bends"
+		else KEYS_HELP
 end
+UserInputService.LastInputTypeChanged:Connect(showHelp)
+showHelp()
 local who = text(menu, { Text = "", TextSize = 14, TextColor3 = SOFT, Position = UDim2.new(0, 0, 1, -20), Size = UDim2.new(1, 0, 0, 18) })
 
 local function showMenu()
@@ -369,12 +389,6 @@ local function say(message, seconds)
 	end)
 end
 
--- Big touch buttons for drift and items.
-local touchButtons = make("Frame", { Name = "Touch", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Visible = UserInputService.TouchEnabled }, hud)
-local driftButton = button(touchButtons, "DRIFT", BLUE, { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -30, 1, -140), Size = UDim2.new(0, 110, 0, 110), TextSize = 22 })
-round(driftButton, 55)
-local itemButton = button(touchButtons, "ITEM", Color3.fromRGB(240, 140, 40), { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -160, 1, -40), Size = UDim2.new(0, 96, 0, 96), TextSize = 20 })
-round(itemButton, 48)
 
 ------------------------------------------------------------------------
 -- Results.
@@ -458,13 +472,53 @@ UserInputService.InputEnded:Connect(function(input)
 		end
 	end
 end)
-driftButton.MouseButton1Click:Connect(function()
-	setDrift(not drifting)
-	driftButton.BackgroundColor3 = if drifting then YELLOW else BLUE
-end)
-itemButton.MouseButton1Click:Connect(function()
-	Control:FireServer("item")
-end)
+
+-- On a touch screen, DRIFT and ITEM are the on-screen action buttons by
+-- the right thumb (where jump would be: karts don't jump). Hold DRIFT
+-- through a bend and let go for the boost, as with the keys.
+local touchShown = false
+local function showTouchButtons(on)
+	if on == touchShown then
+		return
+	end
+	touchShown = on
+	if on then
+		ContextActionService:BindAction("KartDrift", function(_, state)
+			if state == Enum.UserInputState.Begin then
+				setDrift(true)
+			elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+				setDrift(false)
+			end
+			return Enum.ContextActionResult.Sink
+		end, true)
+		ContextActionService:SetTitle("KartDrift", "DRIFT")
+		ContextActionService:BindAction("KartItem", function(_, state)
+			if state == Enum.UserInputState.Begin then
+				Control:FireServer("item")
+			end
+			return Enum.ContextActionResult.Sink
+		end, true)
+		ContextActionService:SetTitle("KartItem", "ITEM")
+	else
+		ContextActionService:UnbindAction("KartDrift")
+		ContextActionService:UnbindAction("KartItem")
+		setDrift(false)
+	end
+end
+
+-- Tell the server when we drive with a thumbstick (a phone's or a
+-- controller's), so leaning the stick to steer keeps the gas on.
+local onStick = nil
+local function checkStick()
+	local last = UserInputService:GetLastInputType()
+	local stick = last == Enum.UserInputType.Touch or last == Enum.UserInputType.Gamepad1
+	if stick ~= onStick then
+		onStick = stick
+		Control:FireServer("stick", stick)
+	end
+end
+UserInputService.LastInputTypeChanged:Connect(checkStick)
+checkStick()
 
 ------------------------------------------------------------------------
 -- What the server tells us.
@@ -612,7 +666,8 @@ local function updateHud(kart, karts)
 			itemName.Text = ""
 			itemFill.BackgroundColor3 = PANEL
 		end
-		itemKey.Visible = item ~= "" and not UserInputService.TouchEnabled
+		itemKey.Text = if UserInputService:GetLastInputType() == Enum.UserInputType.Gamepad1 then "X" else "E"
+		itemKey.Visible = item ~= "" and UserInputService:GetLastInputType() ~= Enum.UserInputType.Touch
 		local charge = kart:GetAttribute("Charge") or 0
 		chargeBar.Visible = charge > 0
 		if charge > 0 then
@@ -708,11 +763,26 @@ end
 
 RunService.RenderStepped:Connect(function(dt)
 	camera.CameraType = Enum.CameraType.Scriptable
+	fitScreen()
 	local phase = folder:GetAttribute("Phase")
 	local karts = workspace:FindFirstChild("Race") and workspace.Race:FindFirstChild("Karts")
 	local kart, follow = myKart()
 	menu.Visible = phase == "menu"
 	hud.Visible = phase == "race" or phase == "countdown"
+	showTouchButtons(hud.Visible and kart ~= nil and UserInputService.TouchEnabled)
+	-- The thumbs' buttons sit in the bottom right corner on a touch screen:
+	-- the place and speed go up under the map, out of their way.
+	if touchShown then
+		placeLabel.AnchorPoint = Vector2.new(1, 0)
+		placeLabel.Position = UDim2.new(1, -28, 0, 220)
+		speedLabel.AnchorPoint = Vector2.new(1, 0)
+		speedLabel.Position = UDim2.new(1, -30, 0, 314)
+	else
+		placeLabel.AnchorPoint = Vector2.new(1, 1)
+		placeLabel.Position = UDim2.new(1, -28, 1, -24)
+		speedLabel.AnchorPoint = Vector2.new(1, 1)
+		speedLabel.Position = UDim2.new(1, -30, 1, -118)
+	end
 	resultsPanel.Visible = phase == "results"
 	if flash.BackgroundTransparency < 1 then
 		flash.BackgroundTransparency = math.min(1, flash.BackgroundTransparency + dt * 1.5)

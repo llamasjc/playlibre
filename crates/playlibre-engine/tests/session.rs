@@ -654,19 +654,48 @@ fn sitting_and_driving_a_kart() {
         tree.borrow().get_vec3(seat, Property::Orientation)
     );
 
+    // A stick pushed part way drives part way: the float versions keep the
+    // push, and the whole-number ones round it, as the public API docs say.
+    let yaw = || tree.borrow().get_vec3(seat, Property::Orientation).unwrap().y;
+    let lean = CharacterInput { throttle: 1.0, steer: 0.3, ..Default::default() };
+    session.step(DT, lean);
+    assert_eq!(tree.borrow().get_number(seat, Property::SteerFloat), Some(0.3f32 as f64));
+    assert_eq!(tree.borrow().get_number(seat, Property::Steer), Some(0.0));
+    let before = yaw();
+    for _ in 0..20 {
+        session.step(DT, lean);
+    }
+    let gentle = before - yaw();
+
     // Steering right turns it clockwise (its yaw goes down).
     let turn = CharacterInput { throttle: 1.0, steer: 1.0, ..Default::default() };
-    for _ in 0..60 {
+    let before = yaw();
+    for _ in 0..20 {
         session.step(DT, turn);
     }
-    let yaw = tree.borrow().get_vec3(seat, Property::Orientation).unwrap().y;
+    let full = before - yaw();
+    assert!(gentle > 1.0 && gentle < full * 0.5, "a small lean turns gently: {gentle} vs {full}");
+    for _ in 0..40 {
+        session.step(DT, turn);
+    }
+    let yaw = yaw();
     assert!(yaw < -20.0, "turned right: {yaw}");
+
+    // Scripts that set the whole number set the float too, and back.
+    session.runtime().run("whole", "workspace.Kart.VehicleSeat.Throttle = -1").unwrap();
+    assert_eq!(tree.borrow().get_number(seat, Property::ThrottleFloat), Some(-1.0));
+    session.runtime().run("float", "workspace.Kart.VehicleSeat.ThrottleFloat = 0.7").unwrap();
+    assert_eq!(tree.borrow().get_number(seat, Property::Throttle), Some(1.0));
+    assert_eq!(tree.borrow().get_number(seat, Property::ThrottleFloat), Some(0.7));
+    session.runtime().run("float", "workspace.Kart.VehicleSeat.SteerFloat = 5").unwrap();
+    assert_eq!(tree.borrow().get_number(seat, Property::SteerFloat), Some(1.0));
 
     // Setting Sit to false gets out, and the seat's controls reset.
     session.runtime().run("out", "workspace.Player1.Humanoid.Sit = false").unwrap();
     session.step(DT, idle);
     assert_eq!(tree.borrow().get_ref(seat, Property::Occupant), None);
     assert_eq!(tree.borrow().get_number(seat, Property::Throttle), Some(0.0));
+    assert_eq!(tree.borrow().get_number(seat, Property::ThrottleFloat), Some(0.0));
 
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     for line in ["seated true Bench", "seated false nil", "seated true VehicleSeat"] {

@@ -153,6 +153,12 @@ pub enum Property {
     Throttle,
     /// On a vehicle seat: -1 (left), 0 or 1 (right), from the driver.
     Steer,
+    /// On a vehicle seat: how far forward (up to 1) or back (down to -1)
+    /// the driver pushes, for sticks that push part way.
+    ThrottleFloat,
+    /// On a vehicle seat: how far right (up to 1) or left (down to -1) the
+    /// driver steers, for sticks that push part way.
+    SteerFloat,
     /// The instance an object value links to.
     ObjectValue,
     Vector3Value,
@@ -653,7 +659,9 @@ impl Property {
             | Property::Torque
             | Property::TurnSpeed
             | Property::Throttle
-            | Property::Steer => "number",
+            | Property::Steer
+            | Property::ThrottleFloat
+            | Property::SteerFloat => "number",
             Property::KeyboardKeyCode => EnumKind::KeyCode.kind_name(),
             Property::Transparency
             | Property::Reflectance
@@ -791,6 +799,8 @@ impl Property {
         Property::TurnSpeed,
         Property::Throttle,
         Property::Steer,
+        Property::ThrottleFloat,
+        Property::SteerFloat,
         Property::ObjectValue,
         Property::Vector3Value,
         Property::Color3Value,
@@ -1025,6 +1035,8 @@ impl Property {
             Property::TurnSpeed => "turn_speed",
             Property::Throttle => "throttle",
             Property::Steer => "steer",
+            Property::ThrottleFloat => "throttle_float",
+            Property::SteerFloat => "steer_float",
             Property::ObjectValue => "object_value",
             Property::Vector3Value => "vector3_value",
             Property::Color3Value => "color3_value",

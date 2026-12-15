@@ -864,6 +864,89 @@ mod tests {
         assert!(errors(&mut session).is_empty(), "{:?}", errors(&mut session));
     }
 
+    /// Tells the kart game the player now plays on a touch screen.
+    fn on_touch_screen(session: &mut playlibre_engine::session::PlaySession) {
+        session.set_devices(playlibre_script::Devices {
+            touch: true,
+            gamepad: false,
+            last: playlibre_instance::UserInputType::Touch,
+            keyboard: false,
+            mouse: false,
+            vibration: false,
+            rumble: false,
+        });
+    }
+
+    #[test]
+    fn kart_drives_with_a_thumbstick() {
+        let mut session = start_on(kart_race(), true).unwrap();
+        on_touch_screen(&mut session);
+        steps(&mut session, 5);
+        kart_control(&session, "'start'");
+        race_until(&mut session, PHASE, "race", 6.0, CharacterInput::default());
+        // Karts don't jump: no jump button, and DRIFT and ITEM are by the thumb.
+        assert!(!session.can_jump());
+        let buttons: Vec<String> = session.touch_buttons().into_iter().map(|b| b.name).collect();
+        assert_eq!(buttons, ["KartDrift", "KartItem"]);
+        // A thumb that pushes the stick mostly up, a bit off straight: full gas.
+        let stick = |x: f32, y: f32| CharacterInput { throttle: y, steer: x, ..Default::default() };
+        for _ in 0..180 {
+            session.step(1.0 / 60.0, stick(0.1, 0.8));
+        }
+        let speed = |s: &playlibre_engine::session::PlaySession| -> f32 {
+            value(s, &format!("{MY_KART}:GetAttribute('Speed')")).parse().unwrap()
+        };
+        let cruising = speed(&session);
+        assert!(cruising > 60.0, "up to speed: {cruising}");
+        // Leaning the stick hard over to steer keeps the gas on (it used to
+        // round the forward push down to nothing, and the kart coasted).
+        let heading = |s: &playlibre_engine::session::PlaySession| -> f32 {
+            value(s, &format!("{MY_KART}.PrimaryPart.Orientation.Y")).parse().unwrap()
+        };
+        let before = heading(&session);
+        for _ in 0..30 {
+            session.step(1.0 / 60.0, stick(-0.95, 0.3));
+        }
+        let turned = (heading(&session) - before + 540.0) % 360.0 - 180.0;
+        assert!(turned.abs() > 20.0, "steered: {turned}");
+        assert!(speed(&session) > cruising * 0.85, "kept going: {} vs {cruising}", speed(&session));
+        // A little lean steers a little, not all the way.
+        let before = heading(&session);
+        for _ in 0..30 {
+            session.step(1.0 / 60.0, stick(-0.3, 0.9));
+        }
+        let gentle = (heading(&session) - before + 540.0) % 360.0 - 180.0;
+        assert!(gentle.abs() < turned.abs() * 0.5, "gentle: {gentle} vs {turned}");
+        // Holding DRIFT on screen through a bend charges; letting go boosts.
+        session.press_touch_button("KartDrift", true);
+        for _ in 0..140 {
+            session.step(1.0 / 60.0, stick(0.9, 0.4));
+        }
+        let charge: u32 = value(&session, &format!("{MY_KART}:GetAttribute('Charge')")).parse().unwrap();
+        assert!(charge >= 2, "charged: {charge}");
+        session.press_touch_button("KartDrift", false);
+        steps(&mut session, 2);
+        assert_eq!(value(&session, &format!("{MY_KART}:GetAttribute('Boost')")), "true");
+        // Pulled back (once the boost is spent): brakes, then backs up.
+        for _ in 0..120 {
+            session.step(1.0 / 60.0, stick(0.0, 0.9));
+        }
+        let fast = speed(&session);
+        for _ in 0..30 {
+            session.step(1.0 / 60.0, stick(0.2, -0.9));
+        }
+        assert!(speed(&session) < fast * 0.6, "braked: {fast} -> {}", speed(&session));
+        for _ in 0..90 {
+            session.step(1.0 / 60.0, stick(0.0, -0.9));
+        }
+        // Let go: coasts to a stop, rather than driving on.
+        for _ in 0..120 {
+            session.step(1.0 / 60.0, stick(0.0, 0.05));
+        }
+        assert!(speed(&session).abs() < 1.0, "stopped: {}", speed(&session));
+        assert!(errors(&mut session).is_empty(), "{:?}", errors(&mut session));
+    }
+
     #[test]
     fn drifting_charges_a_boost() {
         let mut session = start_on(kart_race(), true).unwrap();

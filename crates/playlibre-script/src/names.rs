@@ -1461,6 +1461,8 @@ pub fn property_name(property: Property) -> &'static str {
         Property::TurnSpeed => "TurnSpeed",
         Property::Throttle => "Throttle",
         Property::Steer => "Steer",
+        Property::ThrottleFloat => "ThrottleFloat",
+        Property::SteerFloat => "SteerFloat",
         Property::CharacterWalkSpeed => "CharacterWalkSpeed",
         Property::CharacterJumpPower => "CharacterJumpPower",
         Property::Ambient => "Ambient",

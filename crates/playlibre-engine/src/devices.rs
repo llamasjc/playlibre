@@ -48,6 +48,9 @@ pub struct ScreenTouches {
     pub touches: Vec<ScreenTouch>,
     /// The game hid the stick and jump button (ModalEnabled and the like).
     pub controls_hidden: bool,
+    /// The player's character can't jump (its `JumpPower` is 0), so there
+    /// is no jump button, as on the reference platform.
+    pub jump_hidden: bool,
     /// The touch buttons the game's actions asked for; the engine fills
     /// these in each frame.
     pub buttons: Vec<playlibre_script::TouchButton>,

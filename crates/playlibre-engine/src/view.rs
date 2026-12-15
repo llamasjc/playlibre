@@ -3230,6 +3230,7 @@ fn forward_keys(
         screen.presses.clear();
         screen.buttons.clear();
         screen.controls_hidden = false;
+        screen.jump_hidden = false;
         // A game that stops leaves the motor off.
         if std::mem::take(&mut *vibrating) {
             screen.vibration = Some(0.0);
@@ -3275,6 +3276,7 @@ fn forward_keys(
     }
     session.touch_tick(now);
     screen.controls_hidden = !session.touch_controls_shown();
+    screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
     let pad = crate::devices::read_pads(pads());
