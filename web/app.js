@@ -3282,7 +3282,9 @@ async function manageGame(id, change, said, then) {
   const what = change.do === 'settings'
     ? `settings\n${change.private ? 1 : 0}\n${change.max_players}\n${change.title}\n${change.description}`
     : change.do === 'details' ? `details\n${change.genre}\n${change.tags.join(',')}`
-    : change.do === 'restore' ? `restore\n${change.version}` : 'remove';
+    : change.do === 'restore' ? `restore\n${change.version}`
+    : change.do === 'host' ? `host\n${change.player}\n${change.allow ? 1 : 0}\n${change.warned ? 1 : 0}\n${change.saves ? 1 : 0}`
+    : 'remove';
   const signature = signText(secretKey(), `playlibre manage\n${session.playerId}\n${id}\n${time}\n${what}`);
   try {
     await api(`/games/${encodeURIComponent(id)}/manage`, { method: 'POST', body: { player_id: session.playerId, time, signature, change } });
@@ -3338,6 +3340,90 @@ function settingsTab(g) {
         el('button', { class: 'btn go small', disabled: mine.busy, onclick: saveDetails }, icon(ICON.check), 'Save'))),
     picturesPanel(g),
     placesPanel(g));
+}
+
+// --- Hosts: who may run community servers of a game ---------------------------
+
+// The Hub's community::HOST_WARNING and SAVES_WARNING, word for word.
+const HOST_WARNING = "Hosts get a copy of this game's server scripts on their own computer. PlayLibre makes that copy as hard to read as it can, but someone determined could still pull it apart and read or reuse your server code. Hosts can also change how the game behaves on their servers. Only let people you trust host your game.";
+const SAVES_WARNING = "Letting this host save means their servers read and write your game's saved data through the Hub. A host you can't trust could change players' progress.";
+
+const hostLists = new Map();
+const hostForm = { name: '', warned: false, saves: false, savesWarned: false };
+
+function loadHosts(gameId, again) {
+  if (again) hostLists.delete(gameId);
+  if (hostLists.has(gameId)) return hostLists.get(gameId);
+  hostLists.set(gameId, null);
+  api(`/games/${encodeURIComponent(gameId)}/hosts`)
+    .then((list) => { hostLists.set(gameId, list); })
+    .catch((e) => { hostLists.set(gameId, { error: e.message }); })
+    .finally(() => { if (route.name === 'creator') render(); });
+  return null;
+}
+
+function setHost(g, player, allow, saves, said) {
+  manageGame(g.game_id, { do: 'host', player, allow, warned: allow, saves }, said, () => loadHosts(g.game_id, true));
+}
+
+function hostsTab(g) {
+  const list = loadHosts(g.game_id);
+  const out = [
+    el('p', { class: 'note' }, 'Hosts run servers of your game on their own computers. They show as Community servers under the host\'s name, ranked by how players find them. Players under 13 never see them, and players join them through PlayLibre\'s relay, so hosts can\'t see their IP addresses.'),
+    status(HOST_WARNING, 'wait'),
+  ];
+  if (!list) out.push(el('p', { class: 'soft' }, 'Loading…'));
+  else if (list.error) out.push(status(list.error, 'error'));
+  else if (!list.length) out.push(el('div', { class: 'empty' }, 'Nobody else hosts this game.'));
+  else {
+    out.push(el('div', { class: 'versions' }, list.map((h) => {
+      const who = h.name || h.player_id.slice(0, 10);
+      const bits = [h.ranked ? `standing ${Math.round(h.standing * 100)}/100` : 'new host', `${h.servers} server${h.servers === 1 ? '' : 's'} now`];
+      if (h.uptime?.hours) bits.push(`${Math.round(h.uptime.hours)} h up this month`);
+      if (h.uptime?.dropped) bits.push(`${h.uptime.dropped} dropped`);
+      bits.push(`since ${ago(h.since_secs_ago)}`);
+      const saves = el('input', { type: 'checkbox', checked: h.saves, disabled: mine.busy, title: SAVES_WARNING });
+      saves.addEventListener('change', () => setHost(g, h.player_id, true, saves.checked, saves.checked ? `${who} can save now.` : `${who} can no longer save.`));
+      return el('div', {},
+        el('div', { class: 'person' },
+          el('div', { class: 'what' }, el('b', {}, who), el('small', { class: 'soft' }, bits.join(' · '))),
+          el('div', { class: 'buttons' },
+            el('label', { class: 'chip', title: SAVES_WARNING }, saves, 'Saves data'),
+            el('button', { class: 'chip', disabled: mine.busy, title: 'Their servers of this game shut down right away', onclick: (e) => {
+              const b = e.currentTarget;
+              if (b.dataset.sure) setHost(g, h.player_id, false, false, `${who} can't host it any more; their servers were shut down.`);
+              else { b.dataset.sure = '1'; b.replaceChildren(icon(ICON.trash), ' Remove?'); }
+            } }, icon(ICON.trash), 'Remove'),
+            el('button', { class: 'chip', onclick: () => startReport('host', h.player_id, `${who} as a host of ${g.title}`) }, icon(ICON.flag), 'Report'))),
+        reportPanel('host', h.player_id));
+    })));
+  }
+  const name = el('input', { type: 'text', maxlength: 40, value: hostForm.name, placeholder: 'Account name' });
+  name.addEventListener('input', () => { hostForm.name = name.value; });
+  const check = (key, text) => {
+    const box = el('input', { type: 'checkbox', checked: hostForm[key] });
+    box.addEventListener('change', () => { hostForm[key] = box.checked; render(); });
+    return el('label', { class: 'check' }, box, ' ', text);
+  };
+  const add = () => {
+    const who = hostForm.name.trim();
+    if (!who) { flash = { text: 'Type the account name of who should host it.', kind: 'error' }; render(); return; }
+    if (!hostForm.warned || (hostForm.saves && !hostForm.savesWarned)) { flash = { text: 'Tick the boxes to say you understand first.', kind: 'error' }; render(); return; }
+    manageGame(g.game_id, { do: 'host', player: who, allow: true, warned: true, saves: hostForm.saves }, `${who} can host it now.`, () => {
+      Object.assign(hostForm, { name: '', warned: false, saves: false, savesWarned: false });
+      loadHosts(g.game_id, true);
+    });
+  };
+  out.push(el('h2', { class: 'subhead' }, 'Add a host'),
+    el('div', { class: 'form manage' },
+      el('label', { class: 'field' }, el('span', {}, 'Who'), name),
+      check('warned', 'I understand hosts get my server scripts'),
+      check('saves', 'Let them save data'),
+      hostForm.saves && check('savesWarned', SAVES_WARNING),
+      el('div', { class: 'form-actions' },
+        el('button', { class: 'btn go small', disabled: mine.busy, onclick: add }, icon(ICON.check), 'Let them host'))),
+    el('p', { class: 'soft' }, 'Hosts agree to the ', el('a', { href: '/hosting-terms' }, 'hosting terms'), '. Taking someone off shuts their servers of this game at once.'));
+  return el('div', {}, out);
 }
 
 // --- Places: a game's other places, which TeleportService sends players to ---
@@ -4173,15 +4259,16 @@ function creatorPage() {
       return out;
     }
     const base = `/creator/${encodeURIComponent(info.game_id)}`;
-    const tab = ['settings', 'passes', 'products', 'versions', 'badges', 'data'].includes(route.tab) ? route.tab : '';
+    const tab = ['settings', 'hosts', 'passes', 'products', 'versions', 'badges', 'data'].includes(route.tab) ? route.tab : '';
     out.push(el('div', { class: 'manage-head' },
       el('div', { class: 'mini' }, gameIcon(64, 64, info.game_id, info)),
       el('div', {}, el('h1', { class: 'title' }, info.title),
         el('div', { class: 'soft' }, `${info.private ? 'Private' : 'Public'} · version ${info.version} · ${ago(info.updated_secs_ago)}`)),
       !info.private && el('a', { class: 'chip', href: gameHrefOf(info.game_id, info.number, info.title) }, icon(ICON.play), 'View')));
-    out.push(el('div', { class: 'hats' }, [['', 'Numbers'], ['settings', 'Settings'], ['passes', 'Passes'], ['products', 'Products'], ['versions', 'Versions'], ['badges', 'Badges'], ['data', 'Data']].map(([t, label]) =>
+    out.push(el('div', { class: 'hats' }, [['', 'Numbers'], ['settings', 'Settings'], ['hosts', 'Hosts'], ['passes', 'Passes'], ['products', 'Products'], ['versions', 'Versions'], ['badges', 'Badges'], ['data', 'Data']].map(([t, label]) =>
       el('a', { class: `chip${tab === t ? ' on' : ''}`, href: t ? `${base}/${t}` : base }, label))));
     if (tab === 'settings') { out.push(settingsTab(info)); return out; }
+    if (tab === 'hosts') { out.push(hostsTab(info)); return out; }
     if (tab === 'passes') { out.push(passesTab(info)); return out; }
     if (tab === 'products') { out.push(productsTab(info)); return out; }
     if (tab === 'versions') { out.push(versionsTab(info)); return out; }
@@ -4896,7 +4983,7 @@ function privacy() {
   const mail = el('a', { href: `mailto:${CONTACT}` }, CONTACT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Privacy policy'),
-    p(el('span', { class: 'soft' }, 'Last updated 8 December 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 15 December 2026')),
     p('This policy covers the PlayLibre app, this website and the PlayLibre Hub (hub.playlibre.net), which keeps accounts, friends, games and server lists.'),
     h('What we keep'),
     list(
@@ -4920,7 +5007,7 @@ function privacy() {
       'No ads and no tracking.',
       'No cookies. This website keeps your signed-in key in your browser\'s storage until you sign out or close the tab.',
       'We don\'t sell or share your information. The only others who handle it do so for us: the server that hosts the Hub and website, and the mail service that sends account emails.'),
-    p('Community servers are run by other players on their own computers, not by us. When you join one, your device connects to the host\'s computer, so the host can see your IP address, as with any game you play on someone else\'s server. Voice chat is off on community servers. Servers marked PlayLibre are run by us and don\'t show your address to other players. Hosts must follow the ', el('a', { href: '/hosting-terms' }, 'hosting terms'), '.'),
+    p('Community servers are run by other players on their own computers, not by us, and only signed-in players 13 and over can see or join them. The app joins them through our relay, so the host sees the relay\'s address instead of your IP address. You can turn that off under Profile (Hide my IP address from community hosts) for a little less lag; then your device connects to the host\'s computer directly and the host can see your IP address. Players under 13 always go through the relay on servers other players run. Our relay passes the game along encrypted and can\'t read it; it keeps nothing. Voice chat is off on community servers. Servers marked PlayLibre are run by us and don\'t show your address to other players. Hosts must follow the ', el('a', { href: '/hosting-terms' }, 'hosting terms'), '.'),
     p('To stop abuse, the Hub counts requests from each IP address for a short time, in memory only. The Download page asks GitHub for the newest release, and downloads come from GitHub, under GitHub\'s own privacy policy.'),
     h('How long we keep it'),
     p('We keep your information while your account exists. Nightly backups are kept for 14 days. Servers drop off the list a few minutes after they stop.'),
