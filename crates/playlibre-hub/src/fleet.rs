@@ -98,6 +98,8 @@ pub struct PlayRequest {
     pub access_code: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pings: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -302,6 +304,11 @@ struct Known {
     live: Option<(String, u32, u32)>,
 }
 
+fn door_open(k: &Known) -> bool {
+    let door = std::net::SocketAddr::from(([127, 0, 0, 1], k.udp_port));
+    k.region.is_empty() && std::net::TcpStream::connect_timeout(&door, Duration::from_millis(100)).is_ok()
+}
+
 fn known(db: &Connection, now: i64) -> Vec<Known> {
     let Ok(mut statement) = db.prepare(
         "SELECT f.server_id, f.game_id, f.udp_port, f.started, s.code, s.players, s.max_players, f.region
@@ -479,6 +486,9 @@ impl Fleet {
                         server_id: Some(server_id),
                         wait: false,
                     });
+                }
+                Some(k) if starting(k) && request.web && door_open(k) => {
+                    return Ok(PlayAnswer { server_id: Some(server_id), ..Default::default() });
                 }
                 Some(k) if starting(k) => return Ok(PlayAnswer { wait: true, ..Default::default() }),
                 _ => {

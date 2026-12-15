@@ -94,7 +94,7 @@ async function webgpu() {
 
 function playRequest(gameId, me) {
   const ticket = hex(window.crypto.getRandomValues(new Uint8Array(16)));
-  const body = { game_id: gameId, ticket };
+  const body = { game_id: gameId, ticket, web: true };
   if (me) {
     body.player_id = me.playerId;
     body.signature = hex(crypto.sign(unhex(me.secret), utf8(`playlibre play\n${me.playerId}\n${ticket}`)));
@@ -107,7 +107,7 @@ async function findServer(body) {
     const answer = await hub('/play', { body });
     if (answer?.server_id && !answer.wait) return answer.server_id;
     say('Starting a server for this game…');
-    await sleep(1000);
+    await sleep(400);
   }
   throw new Error('The server took too long to start. Try again in a minute.');
 }

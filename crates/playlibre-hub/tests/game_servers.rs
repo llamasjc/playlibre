@@ -342,3 +342,30 @@ fn play_sends_players_to_the_closest_region() {
     assert!(poll("region-token-for-the-test").unwrap().start.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn web_players_go_once_the_web_door_is_open() {
+    let dir = temp_dir("fleet-web");
+    let fleet =
+        FleetOptions { first_udp_port: 7590, ..FleetOptions::new(stand_in(&dir), dir.join("servers")) };
+    let options = HubOptions { no_limits: true, fleet: Some(fleet), ..Default::default() };
+    let running = start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
+    let hub = HubClient::new(&running.url());
+    let play = || {
+        hub.play(&PlayRequest {
+            game_id: "starter:Sample obby".into(),
+            ticket: "ticketweb1".into(),
+            web: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap()
+    };
+    assert!(play().wait);
+    let call = &wait_for_calls(&dir, 1)[0];
+    assert!(play().wait);
+    let port: u16 = flag(call, "--web-port").parse().unwrap();
+    let _door = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let answer = play();
+    assert!(!answer.wait && answer.code.is_none() && answer.server_id.is_some(), "{answer:?}");
+}
