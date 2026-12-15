@@ -40,6 +40,10 @@ MAX_GAME_SERVERS=8
 PLAYERS_PER_SERVER=12
 FIRST_UDP_PORT=7500
 REGION=hub
+# A relay players join community servers through, so hosts never see their
+# addresses ("yes" or "no"), on this port of this computer behind Caddy.
+RELAY=yes
+RELAY_PORT=7432
 [ -f "$conf" ] && . "$conf"
 check=yes
 while [ $# -gt 0 ]; do
@@ -55,6 +59,8 @@ while [ $# -gt 0 ]; do
         --max-game-servers) MAX_GAME_SERVERS="$2"; shift 2 ;;
         --players-per-server) PLAYERS_PER_SERVER="$2"; shift 2 ;;
         --region) REGION="$2"; shift 2 ;;
+        --no-relay) RELAY=no; shift ;;
+        --relay) RELAY=yes; shift ;;
         -*) echo "unknown option $1"; exit 1 ;;
         *) DOMAIN="$1"; shift ;;
     esac
@@ -95,6 +101,10 @@ MAX_GAME_SERVERS="$MAX_GAME_SERVERS"
 PLAYERS_PER_SERVER="$PLAYERS_PER_SERVER"
 FIRST_UDP_PORT="$FIRST_UDP_PORT"
 REGION="$REGION"
+# The relay players join community servers through, so hosts can't see
+# their IP addresses ("yes" or "no"). Caddy passes /relay on to RELAY_PORT.
+RELAY="$RELAY"
+RELAY_PORT="$RELAY_PORT"
 CONF
 umask 022
 
@@ -128,6 +138,14 @@ fi
 
 echo "== Game servers"
 game_flags=""
+relay_flags=""
+relay_proxy=""
+if [ "$RELAY" = yes ]; then
+    relay_flags="--relay $RELAY_PORT --relay-url https://$DOMAIN"
+    relay_proxy="    @relay path /relay
+    reverse_proxy @relay 127.0.0.1:$RELAY_PORT
+"
+fi
 if [ -f "$here/playlibre" ]; then
     install -m 755 "$here/playlibre" /usr/local/bin/playlibre.new
     mv -f /usr/local/bin/playlibre.new /usr/local/bin/playlibre
@@ -194,7 +212,7 @@ Group=playlibre
 EnvironmentFile=-/etc/playlibre/mail.conf
 EnvironmentFile=-/etc/playlibre/github.conf
 Environment=PLAYLIBRE_UPDATE_FILE=/var/lib/playlibre/update-requested
-ExecStart=/usr/local/bin/playlibre-hub --port 7430 --data /var/lib/playlibre/hub.sqlite --behind-proxy $game_flags
+ExecStart=/usr/local/bin/playlibre-hub --port 7430 --data /var/lib/playlibre/hub.sqlite --behind-proxy $game_flags $relay_flags
 Environment=HOME=/var/lib/playlibre
 Restart=always
 RestartSec=2
@@ -285,7 +303,7 @@ $names {
         Strict-Transport-Security "max-age=31536000"
         X-Content-Type-Options nosniff
     }
-    reverse_proxy 127.0.0.1:7430
+$relay_proxy    reverse_proxy 127.0.0.1:7430
 }
 CADDY
 

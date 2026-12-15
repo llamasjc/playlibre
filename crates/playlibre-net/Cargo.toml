@@ -20,5 +20,7 @@ bytes = "1"
 workspace = true
 
 [dev-dependencies]
+# A relay on this computer for the private-join test.
+iroh = { version = "1.4", features = ["test-utils"] }
 playlibre-engine.workspace = true
 playlibre-instance.workspace = true

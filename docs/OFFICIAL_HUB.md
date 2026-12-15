@@ -186,6 +186,24 @@ code only once one of that game's servers has reserved it, so nobody can
 start servers with codes they made up. Codes nobody uses for 30 days are
 forgotten.
 
+### The relay
+
+Players join community servers (ones other players run) through a relay
+the Hub runs, so the host only ever sees the relay's address, never the
+player's. The setup script turns it on (`RELAY=yes` in
+`/etc/playlibre/hub.conf`): the Hub runs it on `127.0.0.1:7432` and Caddy
+passes `https://<domain>/relay` on to it, so it needs no extra domain,
+certificate or open port. The Hub tells apps about it on its `/` page, and
+they use it first, with iroh's public relays after it.
+
+What goes through it is encrypted end to end between player and host, and
+it keeps nothing. Each player may send up to 2 MB a second through it.
+Players can turn private joining off under Profile, except players under 13,
+who always go through it on servers other players run. Turn the relay off
+with `RELAY=no` and `sudo playlibre-hub-update --now`; apps then fall back
+to iroh's public relays, which also keep addresses private, but are
+rate-limited and meant for testing.
+
 ## 3. HTTPS and who is calling
 
 Players' passwords never leave their computers, and every change is signed,

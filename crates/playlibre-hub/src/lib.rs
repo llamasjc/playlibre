@@ -52,6 +52,7 @@ pub use analytics::{Creator, DayStats, GameStats, KEEP_DAYS, creator_message, cr
 mod assets;
 mod charts;
 mod community;
+pub mod relay;
 pub use assets::{
     ASSET_PREFIX, MAX_ASSET, OfficialGame, StarterPlace, asset_hash, official, official_from, set_official,
     valid_hash,
@@ -267,6 +268,12 @@ pub struct HubOptions {
     /// A moderation service to check messages with ([`Moderation::from_env`]).
     pub moderation: Option<Moderation>,
     pub stripe: Option<Stripe>,
+    /// Run a relay (see [`relay`]) on this port of this computer, for a web
+    /// server in front (such as Caddy) to pass `/relay` on to.
+    pub relay_port: Option<u16>,
+    /// The relay's public address (such as `https://hub.playlibre.net`),
+    /// which the Hub tells apps so they use it.
+    pub relay_url: Option<String>,
 }
 
 /// How often hosts should announce themselves.
@@ -457,6 +464,10 @@ pub struct HubStatus {
     /// Published games (older Hubs don't say).
     #[serde(default)]
     pub games: u32,
+    /// The relay this Hub runs, for players who join without showing hosts
+    /// their address (older Hubs run none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 /// Publishing a game, or a new version of one.
@@ -1231,6 +1242,7 @@ pub fn router(db: Connection) -> Router {
 pub fn router_with(db: Connection, options: HubOptions) -> Router {
     let limits =
         Arc::new(Limits { trust_proxy: options.behind_proxy, off: options.no_limits, ..Limits::default() });
+    let relay_url = options.relay_url.clone();
     let fleet = options.fleet.map(|o| Arc::new(fleet::Fleet::new(o)));
     closed_games(&db, fleet.is_some()).expect("the database takes functions");
     let mut db = db;
@@ -1298,7 +1310,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         axum::extract::DefaultBodyLimit::max(data::MAX_TRADE * 2 + 64 * 1024),
     );
     Router::new()
-        .route("/", get(status))
+        .route("/", get(move |db: State<Db>| status(db, relay_url.clone())))
         .route("/time", get(hub_time))
         .route("/servers", get(list_servers))
         .route("/servers/heartbeat", post(heartbeat))
@@ -1456,7 +1468,7 @@ async fn hub_time() -> impl axum::response::IntoResponse {
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(social::now_ms()))
 }
 
-async fn status(State(db): State<Db>) -> Json<HubStatus> {
+async fn status(State(db): State<Db>, relay: Option<String>) -> Json<HubStatus> {
     let db = db.lock().unwrap();
     let (servers, players): (i64, i64) = db
         .query_row(
@@ -1472,6 +1484,7 @@ async fn status(State(db): State<Db>) -> Json<HubStatus> {
         servers: servers as u32,
         players: players as u32,
         games: games as u32,
+        relay,
     })
 }
 
@@ -2792,6 +2805,18 @@ pub fn run(addr: SocketAddr, db_path: &Path, options: HubOptions) -> Result<(), 
                 fleet.first_udp_port
             );
         }
+        // Kept until the Hub stops: dropping it stops the relay.
+        let _relay = match options.relay_port {
+            Some(port) => {
+                let relay = relay::run(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+                println!(
+                    "Relay on http://127.0.0.1:{port}/relay, told to apps as {}",
+                    options.relay_url.as_deref().unwrap_or("(nothing: add --relay-url)")
+                );
+                Some(relay)
+            }
+            None => None,
+        };
         if options.behind_proxy {
             println!("Trusting X-Forwarded-For from a web server on this computer for who is calling.");
         }

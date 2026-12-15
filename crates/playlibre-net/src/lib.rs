@@ -218,10 +218,41 @@ pub enum Network {
     /// and address lookup otherwise.
     #[default]
     Internet,
+    /// The internet, but only ever through a relay: this computer sends the
+    /// other side no address of its own, so a host sees the relay's address
+    /// instead of the player's. A little slower than a direct path. For
+    /// joining and pinging hosts the player doesn't know.
+    Private,
     /// Only direct connections, with no relay or lookup servers. For tests
     /// and games on one home network.
     LocalOnly,
 }
+
+/// Relays to use before iroh's own, such as the Hub's.
+static RELAYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Uses the relays at `urls` (such as `https://hub.playlibre.net`) first,
+/// with iroh's public ones after them, in tunnels started from now on.
+/// Addresses that aren't URLs are left out.
+pub fn use_relays(urls: &[String]) {
+    let kept = urls.iter().filter(|u| u.parse::<iroh::RelayUrl>().is_ok()).cloned().collect();
+    *RELAYS.lock().unwrap() = kept;
+}
+
+/// The relays tunnels use: [`use_relays`]' and iroh's own.
+fn relay_mode() -> RelayMode {
+    let ours: Vec<iroh::RelayUrl> = RELAYS.lock().unwrap().iter().filter_map(|u| u.parse().ok()).collect();
+    if ours.is_empty() {
+        return iroh::endpoint::default_relay_mode();
+    }
+    let theirs: Vec<iroh::RelayUrl> = iroh::defaults::prod::default_relay_map().urls();
+    RelayMode::custom(ours.into_iter().chain(theirs))
+}
+
+/// A relay for tests, used instead of every other (with its self-made
+/// certificate trusted).
+#[cfg(test)]
+static TEST_RELAY: Mutex<Option<iroh::RelayMap>> = Mutex::new(None);
 
 async fn bind(identity: &Identity, network: Network, alpns: Vec<Vec<u8>>) -> Result<Endpoint, String> {
     bind_on(identity, network, alpns, None).await
@@ -236,10 +267,23 @@ async fn bind_on(
     udp_port: Option<u16>,
 ) -> Result<Endpoint, String> {
     let mut builder = match network {
-        Network::Internet => Endpoint::builder(presets::N0),
+        Network::Internet | Network::Private => Endpoint::builder(presets::N0).relay_mode(relay_mode()),
         Network::LocalOnly => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
     };
-    if let Some(port) = udp_port {
+    #[cfg(test)]
+    if network != Network::LocalOnly
+        && let Some(map) = TEST_RELAY.lock().unwrap().clone()
+    {
+        builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
+    }
+    if network == Network::Private {
+        // No sockets of its own: everything goes through a relay, so no
+        // address of this computer's is ever sent to the other side.
+        builder = builder.clear_ip_transports();
+    }
+    if let Some(port) = udp_port.filter(|_| network != Network::Private) {
         builder = builder
             .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
             .map_err(|e| format!("could not use UDP port {port}: {e}"))?;
@@ -1015,6 +1059,88 @@ mod tests {
         std::fs::write(&path, b"short").unwrap();
         assert!(Identity::load_or_create(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod private {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A "game" that sends back whatever it is sent.
+    fn echo() -> u16 {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(t) = f() {
+                return t;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "no {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn private_joins_go_through_the_relay_and_send_no_address() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (map, _url, _relay) = runtime.block_on(iroh::test_utils::run_relay_server()).unwrap();
+        *TEST_RELAY.lock().unwrap() = Some(map);
+
+        // A private endpoint has no sockets of its own, so it has no
+        // address to give anyone: only its relay.
+        runtime.block_on(async {
+            let endpoint = bind(&Identity::generate(), Network::Private, Vec::new()).await.unwrap();
+            assert!(endpoint.bound_sockets().is_empty(), "{:?}", endpoint.bound_sockets());
+            endpoint.online().await;
+            let addr = endpoint.addr();
+            assert_eq!(addr.ip_addrs().count(), 0, "{addr:?}");
+            assert_eq!(addr.relay_urls().count(), 1, "{addr:?}");
+            endpoint.close().await;
+        });
+
+        // And a player joining that way still plays: what the game sends
+        // comes back through the host.
+        let host = HostTunnel::start(&Identity::generate(), Network::Internet, echo()).unwrap();
+        let code = wait_for("code", || host.code());
+        let join = JoinTunnel::start(&Identity::generate(), Network::Private, &code).unwrap();
+        let mut game = std::net::TcpStream::connect(join.local_addr()).unwrap();
+        game.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        game.write_all(b"hello through the relay").unwrap();
+        let mut back = [0u8; 23];
+        game.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"hello through the relay");
+        assert!(join.connected());
+        assert_eq!(join.error(), None);
+        *TEST_RELAY.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn hub_relays_go_first_and_bad_ones_are_left_out() {
+        use_relays(&["https://hub.example.net".into(), "not a url".into()]);
+        let RelayMode::Custom(map) = relay_mode() else { panic!("not a custom map") };
+        let urls: Vec<iroh::RelayUrl> = map.urls();
+        assert!(urls.iter().any(|u| u.as_str().starts_with("https://hub.example.net")), "{urls:?}");
+        assert!(urls.len() > 1, "iroh's own are kept: {urls:?}");
+        use_relays(&[]);
+        assert!(!matches!(relay_mode(), RelayMode::Custom(_)));
     }
 }
 

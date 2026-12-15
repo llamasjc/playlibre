@@ -401,3 +401,15 @@ fn official_games_come_from_the_hub() {
     drop(hub);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_hub_tells_apps_about_its_relay() {
+    let hub = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    assert_eq!(HubClient::new(&hub.url()).status().unwrap().relay, None);
+    let options = playlibre_hub::HubOptions {
+        relay_url: Some("https://hub.example.net".into()),
+        ..Default::default()
+    };
+    let hub = playlibre_hub::start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
+    assert_eq!(HubClient::new(&hub.url()).status().unwrap().relay.as_deref(), Some("https://hub.example.net"));
+}

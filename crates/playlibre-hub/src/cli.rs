@@ -25,6 +25,12 @@ pub const HUB_HELP: &str = "\
                                (default: the --game-servers one)
       --region <name>          this computer's region (default hub); other
                                regions join with PLAYLIBRE_REGION_TOKEN
+      --relay <port>           run a relay on this port of this computer, so
+                               players can join community servers without
+                               hosts seeing their address (a web server here
+                               passes /relay on to it)
+      --relay-url <url>        the relay's public address, told to apps (such
+                               as https://hub.playlibre.net)
   region <hub url>             run game servers here for that Hub, with
                                PLAYLIBRE_REGION_TOKEN and the game server flags
       --name <name>            this region's name
@@ -120,6 +126,8 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
             "--region",
             "--name",
             "--ping-url",
+            "--relay",
+            "--relay-url",
         ],
     )?;
     let words: Vec<&str> = flags.rest.iter().map(String::as_str).collect();
@@ -153,6 +161,8 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         starters: flags.get("--starters").map(PathBuf::from),
         moderation: crate::Moderation::from_env(),
         stripe: crate::Stripe::from_env(),
+        relay_port: flags.get("--relay").map(|p| p.parse()).transpose().map_err(|_| "--relay needs a port number")?,
+        relay_url: flags.get("--relay-url").map(|u| u.trim().trim_end_matches('/').to_owned()),
         ..Default::default()
     };
     match words.as_slice() {
