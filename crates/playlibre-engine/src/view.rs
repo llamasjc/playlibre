@@ -1874,7 +1874,10 @@ impl GraphicsQuality {
 
     /// How many point and spot lights are drawn (the nearest ones).
     pub fn lights(&self) -> usize {
-        Self::LIGHTS[self.index()]
+        // WebGL 2 holds at most 204 lights and drops the rest in the order
+        // they were made, not by distance: as lights came and went the
+        // dropped ones changed, and lamps blinked. Keep well under it.
+        if WEBGL { Self::LIGHTS[self.index()].min(WEB_LIGHTS) } else { Self::LIGHTS[self.index()] }
     }
 
     /// How many of the particles emitters ask for are sent out.
@@ -3825,6 +3828,9 @@ fn hide_self_in_first_person(
 
 const WEB: bool = cfg!(target_arch = "wasm32");
 const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
+
+/// The most lights drawn with WebGL 2 (see [`GraphicsQuality::lights`]).
+const WEB_LIGHTS: usize = 128;
 
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera

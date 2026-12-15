@@ -167,6 +167,16 @@ pub fn grading(tree: &InstanceTree) -> ColorGrading {
     out
 }
 
+/// Whether the graphics can draw the glow (bloom): it draws into a picture
+/// format that some browsers' WebGL 2 can't draw into, and there the whole
+/// 3D view failed for as long as a game had a glow on.
+fn glow_works(device: Option<&bevy::render::renderer::RenderDevice>) -> bool {
+    !cfg!(target_arch = "wasm32")
+        || device.is_none_or(|d| {
+            d.features().contains(bevy::render::settings::WgpuFeatures::RG11B10UFLOAT_RENDERABLE)
+        })
+}
+
 #[allow(clippy::type_complexity)]
 fn sync_screen_effects(
     engine: NonSend<EngineState>,
@@ -174,12 +184,14 @@ fn sync_screen_effects(
     cameras: Query<(Entity, Option<&Bloom>, Option<&ColorGrading>, Option<&Tonemapping>), With<CameraRig>>,
     mut shown: Local<Option<BloomLook>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
+    device: Option<Res<bevy::render::renderer::RenderDevice>>,
 ) {
     let tree = engine.tree.borrow();
     let wanted = match bloom_look(&tree) {
         Some(look) if quality.as_ref().is_none_or(|q| q.bloom()) => Some(look),
         _ => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
-    };
+    }
+    .filter(|_| glow_works(device.as_deref()));
     let grade = grading(&tree);
     let tone = tonemapping(&tree);
     for (entity, bloom, current, current_tone) in &cameras {
