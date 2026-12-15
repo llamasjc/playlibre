@@ -26,6 +26,7 @@ fn game(title: &str, secret: &str) -> Publish {
         place: r#"{"version":1,"root":{}}"#.into(),
         author_id: Some(player_id_of(&alice)),
         author_signature: Some(sign(&alice, &publish_message(secret))),
+        host_place: None,
     }
 }
 

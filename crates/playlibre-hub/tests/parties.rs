@@ -127,6 +127,8 @@ fn friends_party_up_and_follow_the_leader() {
             game_id: Some("starter:Kart race".into()),
             host_id: None,
             host_signature: None,
+            game_version: None,
+            reachable: None,
         },
     ))
     .unwrap();

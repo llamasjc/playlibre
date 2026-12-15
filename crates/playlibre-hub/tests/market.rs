@@ -73,6 +73,7 @@ impl Player {
             evidence: String::new(),
             time,
             signature,
+            server_id: None,
         })
         .unwrap();
     }
@@ -151,6 +152,7 @@ fn creators_share_models_and_plugins() {
     assert!(replay.is_err());
 
     let game = hub.publish(&Publish {
+        host_place: None,
         game_id: None,
         secret: new_secret(),
         title: "Bob's game".into(),

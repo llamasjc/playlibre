@@ -117,6 +117,8 @@ fn friends_ask_accept_see_each_other_and_join() {
             game_id: Some("starter:Kart race".into()),
             host_id: None,
             host_signature: None,
+            game_version: None,
+            reachable: None,
         },
     ))
     .unwrap();
@@ -173,21 +175,25 @@ fn friends_ask_accept_see_each_other_and_join() {
 fn published_games_count_their_players() {
     let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let hub = HubClient::new(&running.url());
+    // Its creator runs both servers (others need the creator's leave).
+    let creator = [100u8; 32];
+    let secret = new_secret();
     let published = hub
         .publish(&playlibre_hub::Publish {
             game_id: None,
-            secret: new_secret(),
+            secret: secret.clone(),
             title: "Tower".into(),
             author: "Alice".into(),
             description: String::new(),
             place: "{}".into(),
-            author_id: None,
-            author_signature: None,
+            author_id: Some(playlibre_hub::player_id_of(&creator)),
+            author_signature: Some(playlibre_hub::sign(&creator, &playlibre_hub::publish_message(&secret))),
+            host_place: None,
         })
         .unwrap();
     for (i, players) in [3, 4].into_iter().enumerate() {
         hub.heartbeat(&playlibre_hub::signed_heartbeat(
-            &[100 + i as u8; 32],
+            &creator,
             Heartbeat {
                 server_id: format!("s{i}"),
                 secret: new_secret(),
@@ -200,6 +206,8 @@ fn published_games_count_their_players() {
                 game_id: Some(published.game_id.clone()),
                 host_id: None,
                 host_signature: None,
+                game_version: None,
+                reachable: None,
             },
         ))
         .unwrap();

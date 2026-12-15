@@ -145,6 +145,7 @@ impl Market {
                     reason,
                     evidence: String::new(),
                     time,
+                    server_id: None,
                 })?;
                 Ok("Reported. Thanks.".to_owned())
             });

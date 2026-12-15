@@ -85,6 +85,14 @@ pub enum ModAction {
     HatMaker,
     /// Takes that away.
     NoHatMaker,
+    /// Shuts a community server down (kind "server", the server's id as
+    /// target) for `hours` (0: a day).
+    ShutDown,
+    /// Stops a player hosting servers for `hours` (0: for good), and shuts
+    /// theirs down.
+    HostBan,
+    /// Lets them host again.
+    HostUnban,
 }
 
 impl ModAction {
@@ -101,6 +109,9 @@ impl ModAction {
             ModAction::Deny => "deny",
             ModAction::HatMaker => "hat_maker",
             ModAction::NoHatMaker => "no_hat_maker",
+            ModAction::ShutDown => "shut_down",
+            ModAction::HostBan => "host_ban",
+            ModAction::HostUnban => "host_unban",
         }
     }
 }
@@ -152,6 +163,9 @@ pub struct ReportReason {
     pub evidence: String,
     #[serde(default)]
     pub chat: Vec<ChatLine>,
+    /// The server the reporter was on, and who hosted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<crate::community::ServerRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -286,6 +300,12 @@ pub struct Dashboard {
     /// Players given Hat-Maker by hand (owners are ones anyway).
     #[serde(default)]
     pub hat_makers: Vec<HatMaker>,
+    /// Servers players host: live ones first, then reported or shut down.
+    #[serde(default)]
+    pub community: Vec<crate::community::CommunityServer>,
+    /// Players who may not host servers.
+    #[serde(default)]
+    pub host_bans: Vec<Penalty>,
 }
 
 /// A player who may add hats to the catalog.
@@ -433,6 +453,8 @@ fn content(db: &Connection, kind: &str, target: &str) -> Option<(String, Option<
         "post" => "SELECT text, player_id, group_id FROM group_posts WHERE post_id = ?1",
         "player" => "SELECT name, player_id, NULL FROM accounts WHERE player_id = ?1",
         "appeal" => "SELECT text, player_id, NULL FROM appeals WHERE appeal_id = ?1",
+        "server" => "SELECT name || ' (' || game || ')', host_id, game_id FROM server_log WHERE server_id = ?1",
+        "host" => "SELECT name || ' (reported by a game creator as a bad host)', player_id, NULL FROM accounts WHERE player_id = ?1",
         _ => return None,
     };
     db.query_row(sql, params![target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten()
@@ -463,7 +485,7 @@ pub fn dashboard(db: &Connection) -> Dashboard {
         .map(|(kind, target, cleared)| {
             let reasons: Vec<ReportReason> = db
                 .prepare(
-                    "SELECT r.reporter_id, a.name, r.reason, r.time, r.evidence, r.chat FROM reports r
+                    "SELECT r.reporter_id, a.name, r.reason, r.time, r.evidence, r.chat, r.server_id FROM reports r
                      LEFT JOIN accounts a ON a.player_id = r.reporter_id
                      WHERE r.kind = ?1 AND r.target = ?2 ORDER BY r.time DESC",
                 )
@@ -477,16 +499,19 @@ pub fn dashboard(db: &Connection) -> Dashboard {
                                 secs_ago: now - r.get::<_, i64>(3)?,
                                 evidence: r.get(4)?,
                                 chat: Vec::new(),
+                                server: None,
                             },
                             r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ))
                     })
                     .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(mut reason, chat)| {
+                .map(|(mut reason, chat, server)| {
                     reason.chat = chat_lines(db, &chat, &target);
+                    reason.server = server.map(|s| crate::community::server_ref(db, &s));
                     reason
                 })
                 .collect();
@@ -564,7 +589,18 @@ pub fn dashboard(db: &Connection) -> Dashboard {
         .collect();
     let hat_makers =
         owner::hat_makers(db).into_iter().map(|(player_id, name)| HatMaker { player_id, name }).collect();
-    Dashboard { reports, banned, muted, log, appeals, hat_makers }
+    let community = crate::community::community_servers(db);
+    let host_bans = crate::community::host_bans(db)
+        .into_iter()
+        .map(|(player_id, name, reason, since, until)| Penalty {
+            player_id,
+            name,
+            reason,
+            since_secs_ago: now - since,
+            left_secs: until.map(|u| u - now),
+        })
+        .collect();
+    Dashboard { reports, banned, muted, log, appeals, hat_makers, community, host_bans }
 }
 
 fn log_entries(db: &Connection, filter: &str, player_id: &str, limit: i64) -> Vec<LogEntry> {
@@ -712,6 +748,28 @@ pub fn apply(db: &Connection, moderator_id: &str, c: &ModChange) -> Result<(), S
         ModAction::Unban => {
             player = who()?;
             owner::unban(db, &player)?;
+        }
+        ModAction::ShutDown => {
+            if kind != "server" {
+                return Err("pick a server".into());
+            }
+            player = crate::community::shut_down(db, target, reason, c.hours)?;
+            until = Some(
+                now + i64::from(if c.hours == 0 { crate::community::SHUTDOWN_HOURS } else { c.hours }) * 3600,
+            );
+            resolve()?;
+        }
+        ModAction::HostBan => {
+            if c.hours > 24 * 365 * 10 {
+                return Err("a hosting ban is up to 10 years, or for good".into());
+            }
+            player = who()?;
+            until = (c.hours > 0).then(|| now + i64::from(c.hours) * 3600);
+            crate::community::ban_host(db, &player, reason, c.hours)?;
+        }
+        ModAction::HostUnban => {
+            player = who()?;
+            crate::community::unban_host(db, &player)?;
         }
         ModAction::HatMaker | ModAction::NoHatMaker => {
             player = owner::set_hat_maker(db, &who()?, c.action == ModAction::HatMaker)?;

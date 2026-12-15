@@ -15,6 +15,7 @@ fn publish(hub: &playlibre_hub::HubClient, key: &[u8; 32], title: &str) -> Strin
         place: "{}".into(),
         author_id: Some(player_id_of(key)),
         author_signature: Some(sign(key, &publish_message(&secret))),
+        host_place: None,
     })
     .unwrap()
     .game_id

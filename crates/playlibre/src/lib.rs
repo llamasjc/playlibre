@@ -57,6 +57,7 @@ mod groups;
 mod gui;
 #[cfg(feature = "app")]
 mod history;
+mod hosting;
 mod hub_assets;
 #[cfg(feature = "app")]
 mod hub_home;

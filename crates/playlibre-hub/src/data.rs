@@ -8,9 +8,12 @@
 //! so a server only ever asks for "everything after number n".
 //!
 //! Only a server the Hub trusts with the game may trade: one of the Hub's
-//! own servers of that game, a server run by one of the Hub's owners, or
-//! the game's creator (hosting it from their own computer). Anyone else
-//! hosting a game keeps its data on their own computer, as before.
+//! own servers of that game, a server run by one of the Hub's owners, the
+//! game's creator (hosting it from their own computer), or a server
+//! computer linked to a player the creator lets host it and save data (off
+//! unless the creator turns it on for that host). Hosts never see the
+//! store itself, only what their server's scripts read and write.
+//! Anyone else hosting a game keeps its data on their own computer.
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -113,6 +116,12 @@ pub(crate) fn trusted(db: &Connection, server_id: &str, game_id: &str) -> bool {
         return false;
     }
     if crate::groups::may_edit(db, game_id, server_id) {
+        return true;
+    }
+    // A server on a computer linked to someone the creator lets host the
+    // game: its data still lives here, and goes through the Hub.
+    let host = crate::community::account_of(db, server_id);
+    if host != server_id && crate::community::may_save(db, game_id, &host) {
         return true;
     }
     db.query_row(

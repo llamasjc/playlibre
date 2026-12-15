@@ -30,6 +30,21 @@ enum Pane {
     Settings,
     Versions,
     Data,
+    Hosts,
+}
+
+/// The Hosts pane: who the creator lets host a game.
+#[derive(Default)]
+struct Hosts {
+    list: Option<Vec<playlibre_hub::GameHost>>,
+    slot: Slot<Vec<playlibre_hub::GameHost>>,
+    loading: bool,
+    name: String,
+    warned: bool,
+    saves: bool,
+    saves_warned: bool,
+    /// The host a bad-host report is being written for, and why.
+    reporting: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -63,6 +78,8 @@ pub struct MyGames {
     files: HashMap<String, PathBuf>,
     saved: Saved,
     numbers: Numbers,
+    hosts: Hosts,
+    hosting: crate::hosting::Host,
 }
 
 #[derive(Default)]
@@ -114,9 +131,17 @@ impl MyGames {
                 Err(e) => self.status = Some(Err(e)),
             }
         }
+        if let Some(result) = self.hosts.slot.lock().unwrap().take() {
+            self.hosts.loading = false;
+            match result {
+                Ok(list) => self.hosts.list = Some(list),
+                Err(e) => self.status = Some(Err(e)),
+            }
+        }
         if let Some(result) = self.done.lock().unwrap().take() {
             self.busy = false;
             self.sure = false;
+            self.hosts.list = None;
             if result.is_ok() {
                 self.list = None;
                 self.versions = None;
@@ -286,6 +311,9 @@ pub fn my_games(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform) -> 
             pick = Some(chosen);
         }
     }
+    if crate::hosting::CAN_HOST {
+        state.hosting.hosting_ui(ui, &platform.client());
+    }
     pick
 }
 
@@ -312,6 +340,14 @@ fn row(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameI
                 let toggle = |ui: &mut egui::Ui, glyph, label, pane| {
                     theme::tool_button(ui, glyph, label, open == Some(pane)).clicked()
                 };
+                if toggle(ui, icon::BROADCAST, t("Hosts"), Pane::Hosts) {
+                    state.hosts = Hosts::default();
+                    state.open = if open == Some(Pane::Hosts) {
+                        None
+                    } else {
+                        Some((game.game_id.clone(), Pane::Hosts))
+                    };
+                }
                 if toggle(ui, icon::DATABASE, t("Data"), Pane::Data) {
                     if open == Some(Pane::Data) {
                         state.open = None;
@@ -366,6 +402,7 @@ fn row(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameI
             Some(Pane::Settings) => settings(state, ui, platform, game),
             Some(Pane::Versions) => versions(state, ui, platform, game),
             Some(Pane::Data) => saved_data(state, ui, platform, game),
+            Some(Pane::Hosts) => hosts(state, ui, platform, game),
             None => {}
         }
     });
@@ -441,6 +478,173 @@ fn settings(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &
                 state.sure = true;
             }
         }
+    });
+}
+
+/// Who may host the game on their own computers: add them (after the
+/// warning about server scripts), let them save, take them off, or report
+/// a bad one.
+fn hosts(state: &mut MyGames, ui: &mut egui::Ui, platform: &Platform, game: &GameInfo) {
+    ui.add_space(8.0);
+    if state.hosts.list.is_none() && !state.hosts.loading {
+        state.hosts.loading = true;
+        let (client, out, id) = (platform.client(), state.hosts.slot.clone(), game.game_id.clone());
+        std::thread::spawn(move || *out.lock().unwrap() = Some(client.game_hosts(&id)));
+    }
+    ui.label(
+        RichText::new(t("Hosts run servers of your game on their own computers. They show as Community servers under the host's name, ranked by how players find them."))
+            .color(theme::TEXT),
+    );
+    theme::status(ui, theme::AMBER, t(playlibre_hub::HOST_WARNING));
+    match &state.hosts.list {
+        None => {
+            ui.spinner();
+        }
+        Some(list) if list.is_empty() => {
+            ui.label(RichText::new(t("Nobody else hosts this game.")).color(theme::MUTED));
+        }
+        Some(list) => {
+            for host in list.clone() {
+                let who = host.name.clone().unwrap_or_else(|| host.player_id.chars().take(10).collect());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&who).strong());
+                    let standing = if host.ranked {
+                        tf("standing {n}/100", &[("n", &((host.standing * 100.0).round() as i64))])
+                    } else {
+                        t("new host").to_owned()
+                    };
+                    let mut bits = vec![standing, tf("{n} servers now", &[("n", &host.servers)])];
+                    if host.uptime.dropped > 0 {
+                        bits.push(tf("{n} dropped this month", &[("n", &host.uptime.dropped)]));
+                    }
+                    ui.label(RichText::new(bits.join(" · ")).small().color(theme::MUTED));
+                    let mut saves = host.saves;
+                    if ui
+                        .add_enabled(!state.busy, egui::Checkbox::new(&mut saves, t("Saves data")))
+                        .on_hover_text(t(playlibre_hub::SAVES_WARNING))
+                        .changed()
+                    {
+                        let change =
+                            Change::Host { player: host.player_id.clone(), allow: true, warned: true, saves };
+                        let said =
+                            if saves { t("They can save now.") } else { t("They can no longer save.") };
+                        state.change(platform, game.game_id.clone(), change, said.to_owned());
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.busy,
+                            egui::Button::new(format!("{} {}", icon::USER_MINUS, t("Remove"))),
+                        )
+                        .on_hover_text(t("Their servers of this game shut down right away"))
+                        .clicked()
+                    {
+                        let change = Change::Host {
+                            player: host.player_id.clone(),
+                            allow: false,
+                            warned: false,
+                            saves: false,
+                        };
+                        state.change(
+                            platform,
+                            game.game_id.clone(),
+                            change,
+                            tf(
+                                "{name} can't host it any more; their servers were shut down.",
+                                &[("name", &who)],
+                            ),
+                        );
+                    }
+                    if ui.small_button(format!("{} {}", icon::FLAG, t("Report bad host"))).clicked() {
+                        state.hosts.reporting = Some((host.player_id.clone(), String::new()));
+                    }
+                });
+                if let Some((id, why)) = state.hosts.reporting.as_mut()
+                    && *id == host.player_id
+                {
+                    let (mut send, mut cancel) = (false, false);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(why)
+                                .hint_text(t("What did they do?"))
+                                .desired_width(300.0),
+                        );
+                        send = ui
+                            .add_enabled(!why.trim().is_empty(), egui::Button::new(t("Send report")))
+                            .clicked();
+                        cancel = ui.button(t("Cancel")).clicked();
+                    });
+                    let _ = id;
+                    if cancel {
+                        state.hosts.reporting = None;
+                    }
+                    if send && let Some((id, why)) = state.hosts.reporting.take() {
+                        report_host(state, platform, id, why, &game.title);
+                    }
+                }
+            }
+        }
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.hosts.name)
+                .hint_text(t("Account name"))
+                .desired_width(180.0),
+        );
+        ui.checkbox(&mut state.hosts.warned, t("I understand hosts get my server scripts"));
+        ui.checkbox(&mut state.hosts.saves, t("Let them save data"));
+    });
+    if state.hosts.saves {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut state.hosts.saves_warned, t(playlibre_hub::SAVES_WARNING));
+        });
+    }
+    let ready = !state.busy
+        && state.hosts.warned
+        && (!state.hosts.saves || state.hosts.saves_warned)
+        && !state.hosts.name.trim().is_empty();
+    if ui
+        .add_enabled(ready, egui::Button::new(format!("{} {}", icon::USER_PLUS, t("Let them host"))))
+        .clicked()
+    {
+        let name = state.hosts.name.trim().to_owned();
+        let change =
+            Change::Host { player: name.clone(), allow: true, warned: true, saves: state.hosts.saves };
+        state.hosts.name.clear();
+        state.change(
+            platform,
+            game.game_id.clone(),
+            change,
+            tf("{name} can host it now.", &[("name", &name)]),
+        );
+    }
+}
+
+/// A creator's report of a bad host of their game, for moderators.
+fn report_host(state: &mut MyGames, platform: &Platform, host_id: String, why: String, title: &str) {
+    state.busy = true;
+    let (client, out) = (platform.client(), state.done.clone());
+    let evidence = format!("Host of {title}");
+    std::thread::spawn(move || {
+        let result = crate::identity().and_then(|me| {
+            let reporter_id = me.player_id();
+            let time = playlibre_hub::hub_now_ms() / 1000;
+            let reason: String = why.trim().chars().take(300).collect();
+            let message =
+                playlibre_hub::report_message(&reporter_id, "host", &host_id, &reason, &evidence, time);
+            client.report(&playlibre_hub::Report {
+                signature: me.sign(&message),
+                reporter_id,
+                kind: "host".into(),
+                target: host_id,
+                reason,
+                evidence,
+                time,
+                server_id: None,
+            })
+        });
+        *out.lock().unwrap() =
+            Some(result.map(|()| t("Thanks, PlayLibre's moderators will look at it.").to_owned()));
     });
 }
 

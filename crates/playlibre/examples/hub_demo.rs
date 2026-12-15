@@ -143,6 +143,7 @@ fn main() {
             place: "{}".into(),
             author_id: None,
             author_signature: None,
+            host_place: None,
         })
         .expect("publishing works")
         .game_id;
@@ -190,6 +191,8 @@ fn main() {
                 game_id: Some((*game_id).into()),
                 host_id: Some(hosts[i].player_id()),
                 host_signature: Some(hosts[i].sign(&playlibre_hub::host_message(id, &secrets[i]))),
+                game_version: None,
+                reachable: None,
             };
             if let Err(e) = hub.heartbeat(&beat) {
                 println!("{name}: {e}");

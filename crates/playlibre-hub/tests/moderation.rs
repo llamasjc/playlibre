@@ -72,6 +72,7 @@ impl Player {
             evidence: String::new(),
             time,
             signature: sign(&self.key, &report_message(&self.id, "message", target, "rude", "", time)),
+            server_id: None,
         })
         .unwrap();
     }
@@ -86,6 +87,7 @@ impl Player {
             evidence: evidence.into(),
             time,
             signature: sign(&self.key, &report_message(&self.id, "player", who, "Bullying", evidence, time)),
+            server_id: None,
         })
     }
 

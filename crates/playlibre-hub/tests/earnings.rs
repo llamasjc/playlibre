@@ -38,6 +38,7 @@ fn publish(hub: &HubClient, key: &[u8; 32]) -> String {
         place: "{}".into(),
         author_id: Some(player_id_of(key)),
         author_signature: Some(sign(key, &publish_message(&secret))),
+        host_place: None,
     })
     .unwrap()
     .game_id

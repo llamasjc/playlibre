@@ -213,6 +213,7 @@ impl Platform {
                     reason: reason.into(),
                     evidence: String::new(),
                     time,
+                    server_id: None,
                 })
             });
             *out.lock().unwrap() = Some(result);

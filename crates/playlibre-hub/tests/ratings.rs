@@ -80,6 +80,7 @@ fn players_like_favorite_and_comment() {
             place: "{}".into(),
             author_id: Some(alice.id.clone()),
             author_signature: Some(sign(&alice.key, &playlibre_hub::publish_message(&publish_secret))),
+            host_place: None,
         })
         .unwrap()
         .game_id;
@@ -144,6 +145,7 @@ fn players_like_favorite_and_comment() {
             evidence: String::new(),
             time,
             signature: sign(&who.key, &report_message(&who.id, "comment", &target, "mean", "", time)),
+            server_id: None,
         })
         .unwrap();
     }

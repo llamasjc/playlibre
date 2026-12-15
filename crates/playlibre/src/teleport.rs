@@ -22,6 +22,8 @@ struct Going {
 #[derive(Default)]
 pub struct Teleporter {
     going: Option<Going>,
+    /// The community server players were last moved off, so it happens once.
+    rescued_from: Option<String>,
 }
 
 /// Where a teleport goes: the server to join and the game it is of.
@@ -31,6 +33,17 @@ pub struct Arrive {
 }
 
 impl Teleporter {
+    /// Moves this player off a community server that stopped onto one of
+    /// the Hub's own servers of `game_id`. `false` if already done for it.
+    pub fn rescue(&mut self, hub: &HubClient, server_id: &str, game_id: &str, signed_in: bool) -> bool {
+        if self.going.is_some() || self.rescued_from.as_deref() == Some(server_id) {
+            return false;
+        }
+        self.rescued_from = Some(server_id.to_owned());
+        self.going = Some(start(hub, game_id, &json!({}), signed_in));
+        true
+    }
+
     /// Run every frame. Answers the server to join once a teleport's has
     /// been found; `Err` says why one could not be.
     pub fn tick(

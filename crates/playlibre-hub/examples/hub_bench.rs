@@ -31,6 +31,8 @@ fn main() {
             game_id: None,
             host_id: None,
             host_signature: None,
+            game_version: None,
+            reachable: None,
         };
         client.heartbeat(&beat).unwrap();
     }

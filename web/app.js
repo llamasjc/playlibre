@@ -1029,7 +1029,7 @@ window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
 function render() {
   route = parseRoute();
   tabs();
-  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, donate: donatePage, credits: creditsPage };
+  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, 'hosting-terms': hostingTerms, donate: donatePage, credits: creditsPage };
   // An account that signed in with an easy password sees nothing else until it sets a new one.
   loadFamily();
   const needsBirthday = session && familyInfo && !familyInfo.loading && !familyInfo.error && !familyInfo.has_birthday;
@@ -1058,6 +1058,7 @@ const DESCRIPTIONS = {
   download: 'Download PlayLibre for Windows, macOS and Linux. Free and open source.',
   privacy: 'What PlayLibre keeps about you, why, and how to have it removed.',
   terms: 'The rules for using PlayLibre, and how to report copyright problems.',
+  'hosting-terms': 'The rules for running community servers for PlayLibre games.',
   donate: 'PlayLibre is free and open source. Donations are highly appreciated.',
   charts: 'The games people play most on PlayLibre, trending, top rated and new.',
   market: 'Hats, clothes, models and plugins on PlayLibre.',
@@ -2368,7 +2369,7 @@ function statsPage() {
 
 const mod = { board: null, error: null, busy: false, for: null, at: 0 };
 const HOURS = [[1, '1 hour'], [24, '1 day'], [168, '7 days'], [720, '30 days']];
-const KINDS = { player: 'Player', game: 'Game', item: 'Item', market: 'Marketplace', comment: 'Comment', message: 'Message', group: 'Group', post: 'Post', appeal: 'Appeal' };
+const KINDS = { player: 'Player', game: 'Game', item: 'Item', market: 'Marketplace', comment: 'Comment', message: 'Message', group: 'Group', post: 'Post', appeal: 'Appeal', server: 'Community server', host: 'Bad host' };
 const PENALTIES = { ban: 'Ban', mute: 'Mute', warning: 'Warning' };
 
 function loadModeration() {
@@ -2408,7 +2409,26 @@ function placeOf(q) {
   if (q.kind === 'game') return gameHrefOf(q.target);
   if (q.kind === 'comment') return gameHrefOf(q.place);
   if (q.kind === 'group' || q.kind === 'post') return `/group/${q.place}`;
+  if (q.kind === 'server' && q.place) return gameHrefOf(q.place);
   return null;
+}
+
+/** Where a report was made from: the community server and who hosts it. */
+function serverLine(server) {
+  if (!server) return null;
+  return el('div', { class: 'soft' }, 'On ', el('b', {}, server.name || server.server_id.slice(0, 8)),
+    server.game && ` (${server.game})`,
+    server.host_id && [', hosted by ', playerLink(server.host_id, server.host)]);
+}
+
+/** Shut down a community server, and stop its host hosting. */
+function hostButtons(serverId, hostId, reason) {
+  const banFor = pick([...HOURS, [0, 'Forever']]);
+  const why = () => reason.value.trim();
+  return el('div', { class: 'buttons' },
+    serverId && el('button', { class: 'chip', disabled: mod.busy, onclick: () => moderate('shut_down', { kind: 'server', target: serverId, reason: why() }, 'Shut down.') }, icon(ICON.lock), 'Shut down server'),
+    hostId && [banFor,
+      el('button', { class: 'chip', disabled: mod.busy, onclick: () => moderate('host_ban', { player_id: hostId, reason: why(), hours: Number(banFor.value) }, 'They can no longer host.') }, icon(ICON.lock), 'Stop hosting')]);
 }
 
 function reportCard(q) {
@@ -2426,6 +2446,7 @@ function reportCard(q) {
       q.hidden && el('span', { class: 'tag admin', style: 'margin-left:6px' }, 'Hidden')),
     q.text !== null && q.kind !== 'player' && el('div', { class: 'text' }, href ? el('a', { href }, q.text) : q.text),
     el('ul', { class: 'reasons soft' }, q.reports.map((r) => el('li', {}, `${r.reporter || 'Someone'}: ${r.reason} · ${ago(r.secs_ago)}`,
+      q.kind !== 'server' && serverLine(r.server),
       r.evidence && el('pre', {}, r.evidence),
       (r.chat || []).length > 0 && el('details', {}, el('summary', {}, `Chat (${r.chat.length})`),
         el('pre', {}, r.chat.map((l) => `${l.reported ? '> ' : ''}${l.from || l.from_id.slice(0, 8)}: ${l.text}`).join('\n')))))),
@@ -2433,6 +2454,7 @@ function reportCard(q) {
       reason,
       q.text !== null && q.kind !== 'player' && el('button', { class: 'chip', disabled: mod.busy, onclick: () => step('remove', {}, 'Removed.') }, icon(ICON.trash), 'Remove'),
       el('button', { class: 'chip', disabled: mod.busy, onclick: () => step('dismiss', {}, 'Dismissed.') }, icon(ICON.check), 'Dismiss')),
+    (q.kind === 'server' || q.kind === 'host') && hostButtons(q.kind === 'server' ? q.target : null, q.author_id, reason),
     q.author_id && el('div', { class: 'buttons' },
       el('button', { class: 'chip', disabled: mod.busy, onclick: () => step('warn', {}, 'Warned.') }, icon(ICON.bell), 'Warn'),
       muteFor,
@@ -2475,6 +2497,36 @@ function logRow(l) {
     l.text && el('div', { class: 'soft' }, l.text));
 }
 
+/** Servers players host: shut any down, stop a host hosting, or let them again. */
+function communityPanel(servers, bans) {
+  const name = el('input', { type: 'text', placeholder: 'Account name', maxlength: 40 });
+  const reason = el('input', { type: 'text', placeholder: 'Reason', maxlength: 300 });
+  const banFor = pick([...HOURS, [0, 'Forever']]);
+  const ban = () => {
+    const who = name.value.trim();
+    if (who) moderate('host_ban', { player_id: who, reason: reason.value.trim(), hours: Number(banFor.value) }, `${who} can no longer host.`);
+  };
+  return el('div', {},
+    el('h2', { class: 'section' }, `Community servers (${servers.filter((s) => s.live).length} live)`),
+    el('p', { class: 'note' }, 'Servers players host for games whose creators let them. Shutting one down ends it for everyone on it (they are moved to a PlayLibre server if there is one) and counts against its host.'),
+    servers.length ? servers.map((s) => {
+      const why = el('input', { type: 'text', placeholder: 'Reason', maxlength: 300 });
+      return el('div', { class: 'report-card' },
+        el('div', {},
+          el('b', {}, s.name), el('span', { class: 'soft' }, ' · '),
+          s.game_id ? el('a', { href: gameHrefOf(s.game_id) }, s.game) : el('span', {}, s.game),
+          el('span', { class: 'soft' }, ' · hosted by '), s.host_id ? playerLink(s.host_id, s.host) : el('span', { class: 'soft' }, 'nobody'),
+          s.shut ? el('span', { class: 'tag admin', style: 'margin-left:6px' }, 'Shut down') : !s.live && el('span', { class: 'soft' }, ' · ended')),
+        el('div', { class: 'soft' }, `${s.players} playing · standing ${Math.round(s.standing * 100)} · ${s.reports} ${s.reports === 1 ? 'report' : 'reports'} · seen ${ago(s.seen_secs_ago)}`),
+        s.shut && el('div', { class: 'soft' }, s.shut),
+        el('div', { class: 'buttons' }, why),
+        hostButtons(s.live && !s.shut ? s.server_id : null, s.host_id, why));
+    }) : el('div', { class: 'empty' }, 'No community servers.'),
+    el('h2', { class: 'subhead' }, `Not allowed to host (${bans.length})`),
+    el('div', { class: 'buttons' }, name, reason, banFor, el('button', { class: 'chip', disabled: mod.busy, onclick: ban }, icon(ICON.lock), 'Stop hosting')),
+    bans.map((p) => penaltyRow(p, 'host_unban', 'They can host again.')));
+}
+
 /** Who may add hats to the catalog: owners give Hat-Maker and take it away. */
 function hatMakersPanel(makers) {
   const name = el('input', { type: 'text', placeholder: 'Account name', maxlength: 40 });
@@ -2507,6 +2559,7 @@ function moderationPage() {
   out.push(el('div', { class: 'columns' },
     el('div', {}, el('h2', { class: 'subhead' }, `Banned (${b.banned.length})`), b.banned.map((p) => penaltyRow(p, 'unban', 'Unbanned.'))),
     el('div', {}, el('h2', { class: 'subhead' }, `Muted (${b.muted.length})`), b.muted.map((p) => penaltyRow(p, 'unmute', 'Unmuted.')))));
+  out.push(communityPanel(b.community || [], b.host_bans || []));
   out.push(hatMakersPanel(b.hat_makers || []));
   out.push(el('h2', { class: 'section' }, 'Log'));
   out.push(b.log.length ? b.log.map(logRow) : el('p', { class: 'soft' }, 'Nothing yet.'));
@@ -4843,7 +4896,7 @@ function privacy() {
   const mail = el('a', { href: `mailto:${CONTACT}` }, CONTACT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Privacy policy'),
-    p(el('span', { class: 'soft' }, 'Last updated 5 December 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 8 December 2026')),
     p('This policy covers the PlayLibre app, this website and the PlayLibre Hub (hub.playlibre.net), which keeps accounts, friends, games and server lists.'),
     h('What we keep'),
     list(
@@ -4856,7 +4909,8 @@ function privacy() {
       'Your friends and friend requests.',
       'Whether you are online, which game and server you are in, and when you were last online. Your friends see this.',
       'The time and IP address of your last 20 sign-ins, which your account page shows you so you can spot sign-ins that were not you.',
-      'Games and hats you publish, servers you host (their name, game, join code and player count) and anything you report.',
+      'Games and hats you publish, servers you host (their name, game, join code, player count, how long they ran and how they ended) and anything you report, with the server you were on when you reported a player.',
+      'Who played on community servers and for how long, to rank their hosts. Reports and how often a host\'s servers were shut down or stopped without warning count too.',
       'When and how long you play each published game, for 90 days, under a code that can\'t be tied to your account. Its creator sees only totals.'),
     p('Unless you turn off Share in the app, the app also sends the Hub: how often it is used, under a random code made for this install and not tied to your account, with its version and system, kept for 90 days; and, when it crashes, what went wrong, with emails, passwords, keys and your user folder taken out, kept for 90 days. Only whoever runs the Hub sees these, as totals. The website and browser player send their crashes the same way, unless your browser asks sites not to track you.'),
     p('When you press Send report, the app or page sends the Hub the game’s name, how fast it ran, the end of its log and what went wrong, with emails, passwords, keys and your user folder taken out, under the same random code, kept for 90 days. Only whoever runs the Hub sees these.'),
@@ -4866,6 +4920,7 @@ function privacy() {
       'No ads and no tracking.',
       'No cookies. This website keeps your signed-in key in your browser\'s storage until you sign out or close the tab.',
       'We don\'t sell or share your information. The only others who handle it do so for us: the server that hosts the Hub and website, and the mail service that sends account emails.'),
+    p('Community servers are run by other players on their own computers, not by us. When you join one, your device connects to the host\'s computer, so the host can see your IP address, as with any game you play on someone else\'s server. Voice chat is off on community servers. Servers marked PlayLibre are run by us and don\'t show your address to other players. Hosts must follow the ', el('a', { href: '/hosting-terms' }, 'hosting terms'), '.'),
     p('To stop abuse, the Hub counts requests from each IP address for a short time, in memory only. The Download page asks GitHub for the newest release, and downloads come from GitHub, under GitHub\'s own privacy policy.'),
     h('How long we keep it'),
     p('We keep your information while your account exists. Nightly backups are kept for 14 days. Servers drop off the list a few minutes after they stop.'),
@@ -4909,6 +4964,52 @@ function terms() {
     p('PlayLibre is provided as is, without warranty, and to the extent the law allows we are not liable for losses from using it. When these terms change, the new ones go on this page with a new date.'),
     h('Contact'),
     p(el('a', { href: `mailto:${CONTACT}` }, CONTACT)));
+}
+
+// --- Hosting terms -----------------------------------------------------------
+
+/** The version the app agrees to when it links a server; bump it with any change here. */
+const HOSTING_TERMS_VERSION = 1;
+
+function hostingTerms() {
+  const h = (text) => el('h2', { class: 'section' }, text);
+  const p = (...parts) => el('p', {}, ...parts);
+  const list = (...items) => el('ul', {}, items.map((i) => el('li', {}, i)));
+  const mail = el('a', { href: `mailto:${CONTACT}` }, CONTACT);
+  return el('div', { class: 'privacy' },
+    el('h1', { class: 'title' }, 'Hosting terms'),
+    p(el('span', { class: 'soft' }, `Version ${HOSTING_TERMS_VERSION}, 8 December 2026`)),
+    p('These terms are for anyone who runs a community server: a server for a PlayLibre game that runs on your own computer or rented server instead of ours. You agree to them when you turn on hosting in the app or link a server to your account. They add to the rules every player follows, and don\'t replace them.'),
+    h('Who may host'),
+    list(
+      'Only players a game\'s creator has picked may host that game. The creator can take that away at any time, and your servers for it stop right away with the message "Shut down by creator".',
+      'Every server is tied to your account and shown as Community, with your name on it. You are responsible for every server linked to your account, whoever runs the computer.',
+      'One person, one hosting account. Don\'t make extra accounts to host, to raise your ranking, or to get around a ban.',
+      'Your server must run the current version of PlayLibre and of the game. Servers on an older version are hidden until they update, which the app does by itself.'),
+    h('What you must not do'),
+    list(
+      'Change how a game plays, cheat for anyone, or run code the creator didn\'t publish.',
+      'Copy, share or sell the game\'s server code or anything else the creator sent your server. Hosts can read that code, so creators trust you with it.',
+      'Collect, keep, share or use players\' IP addresses or anything else you can see about them, other than what it takes to run the server. Don\'t use them to find, threaten or attack anyone.',
+      'Record or watch players beyond what the game itself does.',
+      'Take payment from players, sell items or advantages, or ask for anything in return for playing. Credits and purchases only go through PlayLibre.',
+      'Fake players, play time or reports to change your ranking or anyone else\'s.',
+      'Run a server that breaks the law where you or the players are.'),
+    h('Saved data'),
+    p('Community servers can\'t save players\' progress unless the game\'s creator turns saving on for you. Saved data always goes through the PlayLibre Hub. Never change or wipe a player\'s saved data except as the game itself does.'),
+    h('Ranking and uptime'),
+    p('Servers are ranked by how much time real, established players spend on them. New hosts start low, and climb as players stay. Reports, servers that stop without warning and servers moderators shut down all lower your ranking. Stop your server from the app so players can be moved first.'),
+    h('Reports and enforcement'),
+    list(
+      'Players can report your server, and every player report says which server it came from. Creators can report a bad host.',
+      'PlayLibre\'s moderators can shut down any community server at any time and stop any player hosting, for a time or for good, with or without notice.',
+      'Breaking these terms can also lead to the usual penalties on your account.'),
+    h('No promises'),
+    p('Hosting is free and runs on your own equipment and connection, at your own cost and risk. PlayLibre is provided as it is, and we can change or end community hosting at any time. You may stop hosting whenever you like.'),
+    h('Changes'),
+    p('When these terms change, the new version goes on this page, and the app asks you to agree again before your servers are listed.'),
+    h('Contact'),
+    p('Questions or reports about a host: ', mail));
 }
 
 // ---------------------------------------------------------------------------

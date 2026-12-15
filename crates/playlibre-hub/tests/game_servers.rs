@@ -65,6 +65,8 @@ fn announce(hub: &HubClient, call: &[String], players: u32) -> String {
         game_id: Some(flag(call, "--game").into()),
         host_id: Some(id.clone()),
         host_signature: Some(sign(&key, &host_message(&id, &secret))),
+        game_version: None,
+        reachable: None,
     })
     .unwrap();
     code
@@ -212,6 +214,7 @@ fn publish(hub: &HubClient, key: &[u8; 32], place: String) -> Result<String, Str
         description: String::new(),
         place,
         author_id: Some(player_id_of(key)),
+        host_place: None,
     })
     .map(|p| p.game_id)
 }

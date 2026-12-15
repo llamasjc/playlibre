@@ -41,6 +41,7 @@ fn publish(hub: &HubClient, key: &[u8; 32], game_id: Option<String>, title: &str
         place: format!(r#"{{"t":"{title}{}"}}"#, ms()),
         author_id: Some(player_id_of(key)),
         author_signature: Some(sign(key, &publish_message(&secret))),
+        host_place: None,
     })
     .unwrap()
     .game_id
