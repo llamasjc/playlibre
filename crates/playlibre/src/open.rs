@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use playlibre_instance::{InstanceId, InstanceTree, place};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, place};
 
 /// A game read from a file.
 pub struct Opened {
@@ -72,6 +72,39 @@ pub fn insert_model(
     let mut notes = report.summary();
     notes.extend(save_made_files(&report));
     Ok((made, notes))
+}
+
+/// Adds the animation in an animation file (a model file holding a
+/// keyframe sequence) to a game: the sequence goes in the server's storage
+/// and an `Animation` that plays it goes under `parent`. A file named after
+/// its asset number (`123.rbxm`) keeps that number, so scripts that play
+/// `rbxassetid://123` play it; any other gets an address of its own.
+/// Publishing puts it on the Hub for players. Returns the `Animation` and
+/// its address, or `None` for a model file that isn't an animation.
+pub fn add_animation(
+    tree: &mut InstanceTree,
+    path: &Path,
+    parent: InstanceId,
+) -> Result<Option<(InstanceId, String)>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    guarded(path, || {
+        if !playlibre_rbx::is_animation_file(&bytes) {
+            return Ok(None);
+        }
+        let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Animation");
+        let address = if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+            format!("rbxassetid://{name}")
+        } else {
+            let model = playlibre_rbx::animation_model(&bytes).ok_or("it holds no animation")?;
+            format!("{}{}.anim", playlibre_hub::ASSET_PREFIX, playlibre_hub::asset_hash(model.as_bytes()))
+        };
+        playlibre_rbx::import_animation(tree, &bytes, &address)?;
+        let animation = tree.create(ClassKind::Animation, name).map_err(|e| e.to_string())?;
+        tree.set(animation, Property::AnimationId, PropertyValue::String(address.clone()))
+            .map_err(|e| e.to_string())?;
+        tree.set_parent(animation, Some(parent)).map_err(|e| e.to_string())?;
+        Ok(Some((animation, address)))
+    })
 }
 
 /// Saves the models an import made (union shapes) where models are looked

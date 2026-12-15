@@ -542,7 +542,7 @@ pub fn asset_id(name: &str) -> Option<String> {
 }
 
 /// The folders asset files are looked for in: `assets` inside each folder.
-fn asset_folders() -> Vec<PathBuf> {
+pub fn asset_folders() -> Vec<PathBuf> {
     let folders = FOLDERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     folders.iter().map(|f| f.join("assets")).collect()
 }
@@ -571,6 +571,29 @@ pub fn bytes_for_kind(name: &str, endings: &[&str]) -> Option<Vec<u8>> {
         None => bytes_for(name),
     }
 }
+
+/// Where a game's animation files are: a Hub file (`asset://<hash>.anim`),
+/// fetched like pictures, or for an asset number, a file beside the game
+/// (`assets/<number>.rbxm`). See `playlibre_script::set_animation_files`.
+pub fn animation_file(name: &str) -> playlibre_script::AnimationFile {
+    use playlibre_script::AnimationFile;
+    let name = name.trim();
+    if name.get(..HUB_ASSET.len()).is_some_and(|p| p.eq_ignore_ascii_case(HUB_ASSET)) {
+        let fetching = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        return match bytes_for(name) {
+            Some(bytes) => AnimationFile::Ready(bytes),
+            None if fetching => AnimationFile::Waiting,
+            None => AnimationFile::Missing,
+        };
+    }
+    match asset_id(name).and_then(|id| find_asset(&id, ANIMATION_ENDINGS)) {
+        Some(bytes) => AnimationFile::Ready(bytes),
+        None => AnimationFile::Missing,
+    }
+}
+
+/// The endings an animation file beside a game may have.
+pub const ANIMATION_ENDINGS: &[&str] = &["anim", "rbxm", "rbxmx"];
 
 /// Decodes a PNG (or JPEG) into an image with 8-bit RGBA pixels.
 /// The widest or tallest picture decoded, and the most pixels in one. A

@@ -262,3 +262,58 @@ fn an_animation_saved_beside_the_place_plays() {
     let text: Vec<String> = log.into_iter().map(|l| l.text).collect();
     assert!(text.iter().any(|t| t == "saved 1.5"), "{text:?}");
 }
+
+/// An animation file dropped into a game goes in the server's storage for
+/// its address (a second copy replaces the first), and reads as a model
+/// players' computers can make the sequence from.
+#[test]
+fn an_animation_file_is_added_and_read_for_players() {
+    use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    let pose = |name: &str| {
+        InstanceBuilder::new("Pose")
+            .with_name(name)
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()))
+            .with_property("Weight", 1.0f32)
+    };
+    let keyframe = |time: f32| {
+        InstanceBuilder::new("Keyframe")
+            .with_property("Time", time)
+            .with_child(pose("HumanoidRootPart").with_child(pose("Torso").with_child(pose("Right Arm"))))
+    };
+    let asset = WeakDom::new(
+        InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name("Slash")
+                .with_child(keyframe(0.0))
+                .with_child(keyframe(0.75)),
+        ),
+    );
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &asset, asset.root().children()).unwrap();
+    assert!(playlibre_rbx::is_animation_file(&bytes));
+    let part = WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Part")));
+    let mut model = Vec::new();
+    rbx_binary::to_writer(&mut model, &part, part.root().children()).unwrap();
+    assert!(!playlibre_rbx::is_animation_file(&model));
+
+    let mut tree = InstanceTree::new();
+    let first = playlibre_rbx::import_animation(&mut tree, &bytes, "rbxassetid://55").unwrap();
+    let again = playlibre_rbx::import_animation(&mut tree, &bytes, "rbxassetid://55").unwrap();
+    let other = playlibre_rbx::import_animation(&mut tree, &bytes, "rbxassetid://56").unwrap();
+    assert_eq!(tree.is_destroyed(first), Ok(true));
+    let holder = tree.parent(again).unwrap().unwrap();
+    assert_eq!(tree.name(holder).unwrap(), playlibre_rbx::ANIMATIONS_FOLDER);
+    assert_eq!(tree.parent(holder).unwrap(), tree.service(playlibre_instance::ClassKind::ServerStorage));
+    assert_eq!(tree.children(holder).unwrap(), [again, other]);
+    assert!(playlibre_rbx::import_animation(&mut tree, &model, "rbxassetid://57").is_err());
+
+    let text = playlibre_rbx::animation_model(&bytes).unwrap();
+    assert!(!text.contains(playlibre_instance::ANIMATION_ASSET), "{text}");
+    let mut player = InstanceTree::new();
+    let ws = player.workspace();
+    let (made, _) = playlibre_instance::place::insert_model(&mut player, &text, ws).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(player.name(made[0]).unwrap(), "Slash");
+    assert_eq!(player.children(made[0]).unwrap().len(), 2);
+}

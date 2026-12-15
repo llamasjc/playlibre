@@ -723,24 +723,8 @@ impl<'a> Importer<'a> {
             self.report.notes.push(format!("The saved animation {number} couldn't be read."));
             return;
         };
-        let Some(sequence) = dom.descendants().find(|i| i.class == "KeyframeSequence") else { return };
-        let Some(storage) = tree.service(ClassKind::ServerStorage) else { return };
-        let holder = match tree.find_first_child(storage, ANIMATIONS_FOLDER) {
-            Ok(Some(f)) => f,
-            _ => {
-                let Ok(f) = tree.create(ClassKind::Folder, ANIMATIONS_FOLDER) else { return };
-                if tree.set_parent(f, Some(storage)).is_err() {
-                    return;
-                }
-                f
-            }
-        };
-        let mut importer = Importer::new(&dom);
-        let Some(made) = importer.instance(tree, sequence, holder) else { return };
-        importer.finish(tree);
-        let address = PropertyValue::String(format!("rbxassetid://{number}"));
-        let _ = tree.set_extra(made, playlibre_instance::ANIMATION_ASSET, Some(address));
-        self.report.instances += importer.report.instances;
+        let Some((_, made)) = keep_sequence(tree, &dom, &format!("rbxassetid://{number}")) else { return };
+        self.report.instances += made;
         self.report.animations += 1;
     }
 
@@ -1295,7 +1279,65 @@ impl<'a> Importer<'a> {
 pub const COLLISION_GROUPS: &str = "CollisionGroups";
 
 /// The folder in server storage animations saved beside a file go in.
-const ANIMATIONS_FOLDER: &str = "Animations from files";
+pub const ANIMATIONS_FOLDER: &str = "Animations from files";
+
+/// Brings the keyframe sequence in an animation file into the server's
+/// storage, marked as what animations with address `address` play.
+/// Returns it and how many instances were made.
+fn keep_sequence(tree: &mut InstanceTree, dom: &WeakDom, address: &str) -> Option<(InstanceId, usize)> {
+    let sequence = dom.descendants().find(|i| i.class == "KeyframeSequence")?;
+    let storage = tree.service(ClassKind::ServerStorage)?;
+    let holder = match tree.find_first_child(storage, ANIMATIONS_FOLDER) {
+        Ok(Some(f)) => f,
+        _ => {
+            let f = tree.create(ClassKind::Folder, ANIMATIONS_FOLDER).ok()?;
+            tree.set_parent(f, Some(storage)).ok()?;
+            f
+        }
+    };
+    // The same address again replaces the older sequence.
+    for old in tree.children(holder).map(<[InstanceId]>::to_vec).unwrap_or_default() {
+        if matches!(tree.get_extra(old, playlibre_instance::ANIMATION_ASSET), Ok(Some(PropertyValue::String(a))) if a == address)
+        {
+            let _ = tree.destroy(old);
+        }
+    }
+    let mut importer = Importer::new(dom);
+    let made = importer.instance(tree, sequence, holder)?;
+    importer.finish(tree);
+    let _ = tree.set_extra(
+        made,
+        playlibre_instance::ANIMATION_ASSET,
+        Some(PropertyValue::String(address.to_owned())),
+    );
+    Some((made, importer.report.instances))
+}
+
+/// Whether `bytes` is an animation file: one holding a keyframe sequence.
+pub fn is_animation_file(bytes: &[u8]) -> bool {
+    read_dom(bytes).is_ok_and(|dom| dom.descendants().any(|i| i.class == "KeyframeSequence"))
+}
+
+/// Adds the animation in an animation file to a game, so animations with
+/// address `address` play it (see [`ANIMATIONS_FOLDER`]). Returns the
+/// keyframe sequence.
+pub fn import_animation(tree: &mut InstanceTree, bytes: &[u8], address: &str) -> Result<InstanceId, String> {
+    let dom = read_dom(bytes).map_err(|e| e.to_string())?;
+    keep_sequence(tree, &dom, address)
+        .map(|(made, _)| made)
+        .ok_or_else(|| "it holds no animation (keyframe sequence)".to_owned())
+}
+
+/// The keyframe sequence in an animation file, as a PlayLibre model (see
+/// `playlibre_instance::place::save_model`). This is how players'
+/// computers read animation files (see `playlibre_script::set_animation_reader`).
+pub fn animation_model(bytes: &[u8]) -> Option<String> {
+    let dom = read_dom(bytes).ok()?;
+    let mut tree = InstanceTree::new();
+    let (made, _) = keep_sequence(&mut tree, &dom, "")?;
+    let _ = tree.set_extra(made, playlibre_instance::ANIMATION_ASSET, None);
+    playlibre_instance::place::save_model(&tree, made).ok()
+}
 
 const EXPANDED_TERRAIN: &str =
     "This place's terrain is kept online, so the file has no terrain to bring across.";

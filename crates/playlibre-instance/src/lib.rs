@@ -74,6 +74,14 @@ pub fn rich_cframe(value: &PropertyValue) -> Option<CFrame> {
 /// (`rbxassetid://123`) whose animations it plays. Scripts don't see it.
 pub const ANIMATION_ASSET: &str = "\u{1}AnimationAsset";
 
+/// Kept on the workspace of a published game: which file each animation
+/// address plays, as a JSON object from the address's key (the asset
+/// number, or the whole address) to a file name such as
+/// `asset://<hash>.anim`. Players' computers fetch the files from the Hub,
+/// since the sequences themselves stay in the server's storage. Scripts
+/// don't see it.
+pub const ANIMATION_FILES: &str = "\u{1}AnimationFiles";
+
 /// The collision group parts are in unless put in another.
 pub const DEFAULT_COLLISION_GROUP: &str = "Default";
 

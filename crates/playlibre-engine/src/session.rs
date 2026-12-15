@@ -439,6 +439,7 @@ impl PlaySession {
     pub(crate) fn empty(tree: SharedTree, role: NetRole) -> Result<Self, String> {
         let runtime = ScriptRuntime::new(tree.clone()).map_err(|e| format!("could not start Luau: {e}"))?;
         runtime.set_net_role(role);
+        playlibre_script::set_animation_files(Some(crate::pictures::animation_file));
         if let Some(devices) = NEXT_DEVICES.with(|n| n.take()) {
             runtime.set_devices(devices);
         }

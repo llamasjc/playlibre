@@ -19,6 +19,7 @@
 //! runtime.step(0.5);
 //! ```
 
+mod anim_files;
 mod animation;
 mod bindings;
 mod bus;
@@ -58,9 +59,16 @@ use std::rc::Rc;
 use mlua::Lua;
 use playlibre_instance::{InstanceId, InstanceTree, KeyCode, Vec3};
 
+pub use anim_files::{AnimationFile, set_animation_files, set_animation_reader};
 pub use debugger::{Frame, Pause, Step};
 #[cfg(not(target_arch = "wasm32"))]
 pub use kept::set_script_cache;
+
+/// The key animation addresses that mean the same animation share: the
+/// asset number of `rbxassetid://123` or `...?id=123`, else the address.
+pub fn animation_key(id: &str) -> String {
+    keyframes::id_key(id)
+}
 pub use mlua;
 #[cfg(target_os = "android")]
 pub use parallel::worker_tids;
