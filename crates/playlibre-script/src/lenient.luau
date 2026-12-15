@@ -7105,15 +7105,117 @@ add(methods, "Workspace", {
 		return 100
 	end,
 })
+-- Web requests (web.rs): checked and queued in Rust, fetched by the app,
+-- while the calling script waits. Off until the game's creator turns on
+-- "Allow web requests", and only for server scripts.
+local WEB_WAIT = 60
+local CONTENT_TYPES = {
+	ApplicationJson = "application/json",
+	ApplicationXml = "application/xml",
+	ApplicationUrlEncoded = "application/x-www-form-urlencoded",
+	TextPlain = "text/plain",
+	TextXml = "text/xml",
+}
+local CONTENT_TYPE_ORDER = { "ApplicationJson", "ApplicationXml", "ApplicationUrlEncoded", "TextPlain", "TextXml" }
+local function content_type(kind)
+	if kind == nil then
+		return CONTENT_TYPES.ApplicationJson
+	end
+	local name = typeof(kind) == "EnumItem" and kind.Name
+		or type(kind) == "number" and CONTENT_TYPE_ORDER[kind + 1]
+		or tostring(kind)
+	return CONTENT_TYPES[name] or error("Unable to cast " .. tostring(kind) .. " to HttpContentType", 3)
+end
+local function header_table(headers, what)
+	local list = {}
+	if headers == nil then
+		return list
+	end
+	if type(headers) ~= "table" then
+		error(what .. " must be a table of headers", 3)
+	end
+	for k, v in pairs(headers) do
+		list[tostring(k)] = tostring(v)
+	end
+	return list
+end
+local function web_call(method, url, headers, body)
+	if type(url) ~= "string" then
+		error("the URL must be a string", 3)
+	end
+	local ticket, why = L.web_send(method, url, headers, body)
+	if not ticket then
+		error(why, 0)
+	end
+	local waited = 0
+	while true do
+		local answer = L.web_poll(ticket)
+		if answer then
+			if answer.why then
+				-- Where the script called doesn't help with a network error.
+				error(answer.why, 0)
+			end
+			return answer
+		end
+		if waited > WEB_WAIT then
+			error("HttpError: Timedout", 0)
+		end
+		waited += task.wait()
+	end
+end
+local function web_body(answer)
+	if answer.status < 200 or answer.status >= 300 then
+		error("HTTP " .. answer.status .. " (" .. answer.message .. ")", 0)
+	end
+	return answer.body
+end
+add(getters, "HttpService", {
+	HttpEnabled = function()
+		return L.web_enabled()
+	end,
+})
+add(setters, "HttpService", {
+	HttpEnabled = function()
+		error("HttpEnabled can only be changed in the editor: Workspace, game settings, Allow web requests", 3)
+	end,
+})
 add(methods, "HttpService", {
-	GetAsync = function()
-		error("Http requests are not enabled", 0)
+	GetAsync = function(_, url, _nocache, headers)
+		return web_body(web_call("GET", url, header_table(headers, "headers")))
 	end,
-	PostAsync = function()
-		error("Http requests are not enabled", 0)
+	PostAsync = function(_, url, data, kind, _compress, headers)
+		local list = header_table(headers, "headers")
+		local has_type = false
+		for k in pairs(list) do
+			if string.lower(k) == "content-type" then
+				has_type = true
+			end
+		end
+		if not has_type then
+			list["Content-Type"] = content_type(kind)
+		end
+		return web_body(web_call("POST", url, list, tostring(data or "")))
 	end,
-	RequestAsync = function()
-		error("Http requests are not enabled", 0)
+	RequestAsync = function(_, options)
+		if type(options) ~= "table" then
+			error("RequestAsync expects a table of request options", 2)
+		end
+		local method = options.Method or "GET"
+		if type(method) ~= "string" then
+			error("Method must be a string", 2)
+		end
+		local body = options.Body
+		if body ~= nil and type(body) ~= "string" then
+			error("Body must be a string", 2)
+		end
+		local answer = web_call(string.upper(method), options.Url, header_table(options.Headers, "Headers"), body)
+		return {
+			Success = answer.status >= 200 and answer.status < 300,
+			StatusCode = answer.status,
+			StatusMessage = answer.message,
+			Headers = answer.headers,
+			Body = answer.body,
+		}
 	end,
 	GetSecret = function(_, key)
 		error("Can't find secret with given key: " .. tostring(key), 2)

@@ -84,6 +84,8 @@ pub(crate) struct WorldState {
     pub(crate) teleports: Teleports,
     pub(crate) invites: Invites,
     pub(crate) lookups: Lookups,
+    /// Web requests waiting for the app, and their answers.
+    pub(crate) web: crate::web::WebQueue,
 }
 
 /// Which game, place and server this is: `game.GameId`, `game.PlaceId`,

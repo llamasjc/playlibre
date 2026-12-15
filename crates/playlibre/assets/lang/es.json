@@ -555,5 +555,8 @@
  "Later": "Más tarde",
  "Install now": "Instalar ahora",
  "Restarting to update…": "Reiniciando para actualizar…",
- "PlayLibre will open again on its own in a few seconds.": "PlayLibre se volverá a abrir solo en unos segundos."
+ "PlayLibre will open again on its own in a few seconds.": "PlayLibre se volverá a abrir solo en unos segundos.",
+ "Game settings": "Ajustes del juego",
+ "Allow web requests": "Permitir solicitudes web",
+ "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "Permite que los scripts del servidor usen HttpService para llegar a sitios web, como webhooks y clasificaciones externas. Las computadoras de los jugadores nunca las envían, se rechazan las direcciones de redes privadas y cada servidor puede enviar como máximo {limit} por minuto."
 }

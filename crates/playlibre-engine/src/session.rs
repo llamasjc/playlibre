@@ -1283,6 +1283,21 @@ impl PlaySession {
         self.runtime.answer_bus(ticket, answer)
     }
 
+    /// Lets scripts' web requests out (see [`playlibre_script::ScriptRuntime::link_web`]).
+    pub fn link_web(&self) {
+        self.runtime.link_web()
+    }
+
+    /// Web requests scripts made, by ticket.
+    pub fn take_web_requests(&self) -> Vec<(u64, playlibre_script::web::WebRequest)> {
+        self.runtime.take_web_requests()
+    }
+
+    /// The answer to web request `ticket`.
+    pub fn answer_web(&self, ticket: u64, answer: playlibre_script::web::WebAnswer) {
+        self.runtime.answer_web(ticket, answer)
+    }
+
     /// Messages the game's other servers published.
     pub fn deliver_bus_messages(&mut self, messages: &[playlibre_script::playlibre_bus::Message]) {
         let errors = self.runtime.deliver_bus_messages(messages);

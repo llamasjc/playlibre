@@ -391,8 +391,17 @@ pub fn editor_ui(
                 if let Some(l) = lookups.as_mut() {
                     l.tick(session, account.as_deref());
                 }
+                let hub_address = editor.platform.hub_address.clone();
+                editor
+                    .platform
+                    .web
+                    .get_or_insert_with(|| crate::web_requests::WebRequests::new(&hub_address))
+                    .tick(session);
             }
-            None => editor.platform.lookups = None,
+            None => {
+                editor.platform.lookups = None;
+                editor.platform.web = None;
+            }
         }
         let code = invite_code(editor);
         editor.platform.invites.tick(engine.session.as_mut(), code.as_deref(), account.is_some());
@@ -2389,6 +2398,9 @@ fn properties(
         let _ = tree.set(id, property, value);
     }
     attributes_and_tags(ui, editor, tree, id, now, playing, actions);
+    if class == ClassKind::Workspace {
+        game_settings(ui, editor, tree, id, now, playing);
+    }
 
     let hint = class_hint(class);
     if let Some(hint) = hint {
@@ -2758,6 +2770,33 @@ pub(crate) fn class_hint(class: ClassKind) -> Option<&'static str> {
              characters die and loose parts are thrown.",
         ),
         _ => None,
+    }
+}
+
+/// Settings for the whole game, kept on the Workspace.
+fn game_settings(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    tree: &mut InstanceTree,
+    workspace: InstanceId,
+    now: f64,
+    playing: bool,
+) {
+    use playlibre_script::web::{HTTP_ENABLED, MAX_REQUESTS_PER_MINUTE};
+    ui.add_space(10.0);
+    ui.label(RichText::new(t("Game settings")).strong());
+    let mut allowed = matches!(tree.get_extra(workspace, HTTP_ENABLED), Ok(Some(PropertyValue::Bool(true))));
+    let changed = ui
+        .add_enabled(!playing, egui::Checkbox::new(&mut allowed, t("Allow web requests")))
+        .on_hover_text(tf(
+            "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.",
+            &[("limit", &MAX_REQUESTS_PER_MINUTE)],
+        ))
+        .changed();
+    if changed {
+        editor.history.begin_edit(tree, now);
+        editor.dirty = true;
+        let _ = tree.set_extra(workspace, HTTP_ENABLED, allowed.then_some(PropertyValue::Bool(true)));
     }
 }
 

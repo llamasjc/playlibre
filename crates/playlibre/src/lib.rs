@@ -143,6 +143,7 @@ mod viewport;
 mod viewport_frame;
 #[cfg(feature = "app")]
 mod voice;
+mod web_requests;
 #[cfg(feature = "app")]
 mod wine;
 
