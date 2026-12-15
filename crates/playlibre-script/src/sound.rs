@@ -3,6 +3,10 @@
 //! A sound plays while its `Playing` property is true; `Pause` and `Resume`
 //! only change that. `Play` and `Stop` also go back to the beginning, which
 //! the host learns from [`take_sound_restarts`].
+//!
+//! `SoundService:PlayLocalSound` plays a copy of a sound on this computer
+//! only, as it is when called: the sound itself doesn't change, and later
+//! changes to it don't reach the copy (see [`take_local_sounds`]).
 
 use mlua::{Lua, MultiValue, Value};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
@@ -66,6 +70,47 @@ pub(crate) fn index(lua: &Lua, class: ClassKind, key: &str) -> mlua::Result<Opti
         Some((_, registry, ..)) => Ok(Some(lua.named_registry_value(registry)?)),
         None => Ok(None),
     }
+}
+
+/// A sound `SoundService:PlayLocalSound` was asked to play: a copy of it as
+/// it was when called. It plays once, on this computer only, and nothing
+/// can stop it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalSound {
+    /// The sound it is a copy of (gone, if a script destroyed it since).
+    pub sound: InstanceId,
+    pub sound_id: String,
+    /// 0 to 10.
+    pub volume: f32,
+    pub speed: f32,
+}
+
+/// `SoundService:PlayLocalSound(sound)`.
+pub(crate) fn play_local(lua: &Lua, sound: Value) -> mlua::Result<()> {
+    let Some(id) = as_instance(&sound) else {
+        return Err(mlua::Error::runtime("PlayLocalSound needs a Sound"));
+    };
+    require_class(lua, id, ClassKind::Sound, "PlayLocalSound")?;
+    let copy = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        let number = |p| tree.get_number(id, p);
+        LocalSound {
+            sound: id,
+            sound_id: tree.get_string(id, Property::SoundId).unwrap_or_default(),
+            volume: number(Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32,
+            speed: number(Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0) as f32,
+        }
+    };
+    if !copy.sound_id.trim().is_empty() {
+        host(lua).world.borrow_mut().local_sounds.push(copy);
+    }
+    Ok(())
+}
+
+/// Takes the sounds `PlayLocalSound` started since the last call.
+pub(crate) fn take_local_sounds(lua: &Lua) -> Vec<LocalSound> {
+    std::mem::take(&mut host(lua).world.borrow_mut().local_sounds)
 }
 
 /// Takes the sounds that `Play` or `Stop` sent back to the beginning.

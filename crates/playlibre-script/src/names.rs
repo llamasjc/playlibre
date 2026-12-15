@@ -159,8 +159,6 @@ pub fn service_alias(name: &str) -> &str {
     match name {
         // Things that load first: playlibre loads everything up front.
         "ReplicatedFirst" => class_name(ClassKind::ReplicatedStorage),
-        // Sounds kept there play at their own volume, as sounds outside the world do.
-        "SoundService" => class_name(ClassKind::ReplicatedStorage),
         other => other,
     }
 }
@@ -1360,6 +1358,7 @@ pub fn class_name(class: ClassKind) -> &'static str {
         ClassKind::PlayerScripts => "PlayerScripts",
         ClassKind::ForceField => "ForceField",
         ClassKind::MaterialService => "MaterialService",
+        ClassKind::SoundService => "SoundService",
         ClassKind::Other => "Instance",
     }
 }
@@ -1841,7 +1840,6 @@ pub mod compat {
     pub const MARKETPLACE_SERVICE: &str = "MarketplaceService";
     pub const BADGE_SERVICE: &str = "BadgeService";
     pub const TELEPORT_SERVICE: &str = "TeleportService";
-    pub const SOUND_SERVICE: &str = "SoundService";
     pub const PHYSICS_SERVICE: &str = "PhysicsService";
     pub const GUI_SERVICE: &str = "GuiService";
     pub const TEXT_SERVICE: &str = "TextService";
@@ -1867,7 +1865,6 @@ pub mod compat {
     pub const TELEPORT: &str = "Teleport";
     pub const TELEPORT_ASYNC: &str = "TeleportAsync";
     pub const TELEPORT_TO_PLACE_INSTANCE: &str = "TeleportToPlaceInstance";
-    pub const PLAY_LOCAL_SOUND: &str = "PlayLocalSound";
     pub const REGISTER_COLLISION_GROUP: &str = "RegisterCollisionGroup";
     pub const COLLISION_GROUP_SET_COLLIDABLE: &str = "CollisionGroupSetCollidable";
     pub const COLLISION_GROUPS_ARE_COLLIDABLE: &str = "CollisionGroupsAreCollidable";

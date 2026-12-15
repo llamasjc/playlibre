@@ -357,6 +357,9 @@ pub enum ClassKind {
     /// for a material on parts that name them (or on every part of that
     /// material, when the service says so).
     MaterialService,
+    /// A service for sounds heard the same everywhere, such as music and
+    /// button clicks, and the sound groups that set their volume.
+    SoundService,
     /// An API-style class playlibre has no behaviour for, such as a
     /// Dialog or an AnimationController. Its real class name is kept in
     /// [`Property::OtherClass`], and scripts see it as that class.
@@ -489,6 +492,7 @@ impl ClassKind {
         ClassKind::PlayerScripts,
         ClassKind::ForceField,
         ClassKind::MaterialService,
+        ClassKind::SoundService,
         ClassKind::Other,
     ];
 
@@ -506,6 +510,7 @@ impl ClassKind {
         ClassKind::ServerStorage,
         ClassKind::StarterPlayer,
         ClassKind::MaterialService,
+        ClassKind::SoundService,
     ];
 
     /// Whether this class is one of the [`SERVICES`](Self::SERVICES).
@@ -1677,6 +1682,7 @@ impl ClassKind {
             ClassKind::PlayerScripts => "player_scripts",
             ClassKind::ForceField => "force_field",
             ClassKind::MaterialService => "material_service",
+            ClassKind::SoundService => "sound_service",
             ClassKind::Other => "other",
         }
     }

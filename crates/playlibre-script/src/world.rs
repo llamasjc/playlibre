@@ -76,6 +76,8 @@ pub(crate) struct WorldState {
     pub(crate) emits: Vec<(InstanceId, u32)>,
     /// Sounds that `Play` or `Stop` sent back to the beginning.
     pub(crate) sound_restarts: Vec<InstanceId>,
+    /// Sounds `SoundService:PlayLocalSound` started, as they were then.
+    pub(crate) local_sounds: Vec<crate::sound::LocalSound>,
     /// Tools that were just used (their `Activated` fired).
     pub(crate) swings: Vec<InstanceId>,
     pub(crate) badges: Badges,

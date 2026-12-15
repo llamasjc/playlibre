@@ -46,7 +46,8 @@ pub const EDIT_PORT: u16 = 7421;
 /// 4: guests give the share's password and wait to be let in.
 /// 5: the material service is edited together too.
 /// 6: Play starts the game for everyone.
-pub const EDIT_PROTOCOL: u64 = 6;
+/// 7: the sound service is edited together too.
+pub const EDIT_PROTOCOL: u64 = 7;
 
 /// What separates an edit password from the address or code before it:
 /// `192.168.1.20#abcde-fghij`.

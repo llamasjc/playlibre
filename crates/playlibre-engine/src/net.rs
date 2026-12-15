@@ -63,7 +63,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 12: moves go as quantized snapshots, sent as changes from what the
 ///     other side has acked (see [`snap`]).
 /// 13: vehicle seats have `ThrottleFloat` and `SteerFloat`.
-pub const PROTOCOL: u64 = 13;
+/// 14: the sound service (and the sounds and sound groups in it) is shared.
+pub const PROTOCOL: u64 = 14;
 /// Messages longer than this many bytes are sent compressed.
 const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -152,7 +153,7 @@ const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
 
 /// The services whose contents every computer sees.
-pub(crate) const SHARED: [ClassKind; 7] = [
+pub(crate) const SHARED: [ClassKind; 8] = [
     ClassKind::Workspace,
     ClassKind::Players,
     ClassKind::ReplicatedStorage,
@@ -160,6 +161,7 @@ pub(crate) const SHARED: [ClassKind; 7] = [
     ClassKind::Lighting,
     ClassKind::Teams,
     ClassKind::MaterialService,
+    ClassKind::SoundService,
 ];
 
 /// Classes that stay on the computer they are on: each has its own camera
@@ -5973,7 +5975,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (13, 9932919342294735934),
+            (14, 0),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

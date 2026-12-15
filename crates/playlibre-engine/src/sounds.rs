@@ -178,11 +178,10 @@ fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32, scale: f32)
     )
 }
 
-/// SoundService's `RolloffScale` from the game file (its things are kept
-/// in ReplicatedStorage), or 1.
+/// SoundService's `RolloffScale` (from the game file or a script), or 1.
 fn rolloff_scale(tree: &InstanceTree) -> f32 {
-    tree.service(ClassKind::ReplicatedStorage)
-        .and_then(|rs| match tree.get_extra(rs, ROLLOFF_SCALE) {
+    tree.service(ClassKind::SoundService)
+        .and_then(|service| match tree.get_extra(service, ROLLOFF_SCALE) {
             Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
             _ => None,
         })
@@ -191,6 +190,45 @@ fn rolloff_scale(tree: &InstanceTree) -> f32 {
 
 /// SoundService's property for how fast inverse roll-off falls.
 const ROLLOFF_SCALE: &str = "RolloffScale";
+
+/// What the sound groups a sound is in do to its volume: its `SoundGroup`'s
+/// `Volume`, times that of each sound group that group sits in. A sound
+/// that only sits inside a group, without naming it, isn't in it.
+pub fn group_volume(tree: &InstanceTree, sound: InstanceId) -> f32 {
+    let Ok(Some(PropertyValue::Ref(Some(mut group)))) = tree.get_extra(sound, SOUND_GROUP) else {
+        return 1.0;
+    };
+    let mut volume = 1.0;
+    // A few groups deep at most (and no going round in circles).
+    for _ in 0..8 {
+        if !is_sound_group(tree, group) {
+            break;
+        }
+        let own = match tree.get_extra(group, "Volume") {
+            Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n.clamp(0.0, 10.0) as f32,
+            _ => GROUP_VOLUME,
+        };
+        volume *= own;
+        match tree.parent(group) {
+            Ok(Some(parent)) => group = parent,
+            _ => break,
+        }
+    }
+    volume
+}
+
+/// A sound's property naming the sound group it is in.
+const SOUND_GROUP: &str = "SoundGroup";
+/// A sound group's `Volume` when nothing set it.
+const GROUP_VOLUME: f32 = 0.5;
+
+fn is_sound_group(tree: &InstanceTree, id: InstanceId) -> bool {
+    tree.class(id) == Ok(ClassKind::Folder)
+        && matches!(
+            tree.get_extra(id, playlibre_script::names::STAND_IN),
+            Ok(Some(PropertyValue::String(class))) if class == SOUND_GROUP
+        )
+}
 
 /// Where a sound comes from, if it comes from somewhere: the part it's in,
 /// or the attachment it's in.
@@ -606,7 +644,8 @@ pub struct SoundState {
     pub from: f32,
 }
 
-/// The sounds that can be heard: those in the workspace or under players.
+/// The sounds that can be heard: those in the workspace, under players
+/// or in the sound service (heard the same everywhere).
 pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(InstanceId, SoundState)> {
     sounds_heard(tree, listener, |_| true)
 }
@@ -619,6 +658,7 @@ pub fn sounds_heard(
 ) -> Vec<(InstanceId, SoundState)> {
     let mut roots = vec![tree.workspace()];
     roots.extend(tree.service(ClassKind::Players));
+    roots.extend(tree.service(ClassKind::SoundService));
     let scale = rolloff_scale(tree);
     let mut out = Vec::new();
     for root in roots {
@@ -628,7 +668,8 @@ pub fn sounds_heard(
                 continue;
             }
             let name = tree.get_string(id, Property::SoundId).unwrap_or_default();
-            let mut volume = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32;
+            let mut volume = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32
+                * group_volume(tree, id);
             let position = sound_position(tree, id).map(to_bevy);
             if let (Some(at), Some(listener)) = (position, listener) {
                 volume *= sound_falloff(tree, id, at.distance(listener), scale);
@@ -699,6 +740,8 @@ fn play_sounds(
     };
     // In the background: everything pauses, and carries on where it was after.
     if silent() {
+        // Nobody hears what PlayLocalSound starts now.
+        session.take_local_sounds();
         for voice in playing.voices.values() {
             if let Ok((plain, placed, _)) = sinks.get_mut(voice.entity) {
                 if let Some(sink) = plain {
@@ -724,6 +767,37 @@ fn play_sounds(
     }
     let camera = camera.iter().next();
     let listener = camera.map(|t| t.translation());
+    // Copies PlayLocalSound started: each plays once and then goes.
+    for copy in session.take_local_sounds() {
+        let (position, volume, effects) = {
+            let tree = engine.tree.borrow();
+            let id = copy.sound;
+            if tree.class(id) == Ok(ClassKind::Sound) {
+                let position = sound_position(&tree, id).map(to_bevy);
+                let mut volume = copy.volume * group_volume(&tree, id);
+                if let (Some(at), Some(listener)) = (position, listener) {
+                    volume *= sound_falloff(&tree, id, at.distance(listener), rolloff_scale(&tree));
+                }
+                (position, volume, crate::sound_effects::effects_on(&tree, id))
+            } else {
+                (None, copy.volume, Vec::new())
+            }
+        };
+        let Some(handle) = load(playing, &mut sources, &copy.sound_id, false, &effects) else { continue };
+        let placed = position.is_some();
+        let settings = PlaybackSettings {
+            mode: PlaybackMode::Despawn,
+            volume: Volume::Linear(if placed { volume * PLACED_GAIN } else { volume }),
+            speed: copy.speed,
+            spatial: placed,
+            spatial_scale: Some(SpatialScale::new(1.0)),
+            ..default()
+        };
+        let mut player = commands.spawn((AudioPlayer(handle), settings));
+        if let Some(at) = position {
+            player.insert(Transform::from_translation(around_ears(camera, at)));
+        }
+    }
     let sounds = sounds_heard(&engine.tree.borrow(), listener, |id| playing.voices.contains_key(&id));
     {
         let mut tree = engine.tree.borrow_mut();
@@ -805,29 +879,10 @@ fn play_sounds(
                 }
             }
             None if sound.playing => {
-                let key = if sound.effects.is_empty() {
-                    sound.name.clone()
-                } else {
-                    format!("{}\n{}\n{:?}", sound.name, sound.looped, sound.effects)
+                let Some(handle) = load(playing, &mut sources, &sound.name, sound.looped, &sound.effects)
+                else {
+                    continue;
                 };
-                let handle = playing
-                    .loaded
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let bytes = bytes_for(&sound.name);
-                        if bytes.is_none() && !sound.name.trim().is_empty() {
-                            warn!("couldn't find the sound {:?}", sound.name);
-                        }
-                        let bytes = bytes.map(|b| {
-                            if sound.effects.is_empty() {
-                                return b;
-                            }
-                            crate::sound_effects::apply(b.clone(), &sound.effects, sound.looped).unwrap_or(b)
-                        });
-                        bytes.map(|b| sources.add(AudioSource { bytes: b.into() }))
-                    })
-                    .clone();
-                let Some(handle) = handle else { continue };
                 if captioned {
                     heard.push((id, side));
                 }
@@ -954,6 +1009,35 @@ fn words(name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The loaded sound `name` (with `effects` worked in), loading it the first
+/// time; `None` when there's no such sound.
+fn load(
+    playing: &mut Playing,
+    sources: &mut Assets<AudioSource>,
+    name: &str,
+    looped: bool,
+    effects: &[crate::sound_effects::Effect],
+) -> Option<Handle<AudioSource>> {
+    let key = if effects.is_empty() { name.to_owned() } else { format!("{name}\n{looped}\n{effects:?}") };
+    playing
+        .loaded
+        .entry(key)
+        .or_insert_with(|| {
+            let bytes = bytes_for(name);
+            if bytes.is_none() && !name.trim().is_empty() {
+                warn!("couldn't find the sound {name:?}");
+            }
+            let bytes = bytes.map(|b| {
+                if effects.is_empty() {
+                    return b;
+                }
+                crate::sound_effects::apply(b.clone(), effects, looped).unwrap_or(b)
+            });
+            bytes.map(|b| sources.add(AudioSource { bytes: b.into() }))
+        })
+        .clone()
 }
 
 fn length_of(name: &str) -> Option<f64> {
