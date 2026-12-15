@@ -260,6 +260,9 @@ pub fn payout_needs(db: &Connection, player_id: &str) -> Vec<String> {
     if two_step.is_none() {
         needs.push("turn on two-step sign-in".into());
     }
+    if !crate::tax::has_tax_info(db, player_id) {
+        needs.push("give your tax details".into());
+    }
     needs
 }
 
@@ -974,13 +977,29 @@ mod tests {
         )
         .unwrap();
         let err = ask_payout(&db, "ann", 1000, "ann@example.com").unwrap_err().1;
-        assert!(err.contains("18") && err.contains("email") && err.contains("two-step"), "{err}");
+        assert!(
+            err.contains("18") && err.contains("email") && err.contains("two-step") && err.contains("tax"),
+            "{err}"
+        );
         db.execute("INSERT INTO family (player_id, born, settings) VALUES ('ann', '1990-01-01', '{}')", [])
             .unwrap();
         db.execute("INSERT INTO two_step (player_id, secret, last_step) VALUES ('ann', 'x', 0)", []).unwrap();
         db.execute(
             "INSERT INTO emails (player_id, email, verified) VALUES ('ann', seal('ann@example.com'), 1)",
             [],
+        )
+        .unwrap();
+        assert_eq!(payout_needs(&db, "ann"), vec!["give your tax details".to_owned()]);
+        crate::tax::set(
+            &db,
+            "ann",
+            &crate::TaxDetails {
+                legal_name: "Ann".into(),
+                country: "GB".into(),
+                address: "1 Road".into(),
+                tax_id: String::new(),
+                signed_name: "Ann".into(),
+            },
         )
         .unwrap();
         assert_eq!(payout_needs(&db, "ann"), Vec::<String>::new());

@@ -194,6 +194,11 @@ pub fn ban_until(db: &Connection, who: &str, reason: &str, until: Option<i64>) -
     if is_owner(db, &id) {
         return Err(format!("{who} is an owner; remove them as one first"));
     }
+    ban_player(db, &id, reason, until)?;
+    Ok(id)
+}
+
+pub(crate) fn ban_player(db: &Connection, id: &str, reason: &str, until: Option<i64>) -> Result<(), String> {
     db.execute(
         "INSERT INTO banned (player_id, reason, since, until) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(player_id) DO UPDATE SET reason = ?2, since = ?3, until = ?4",
@@ -202,9 +207,9 @@ pub fn ban_until(db: &Connection, who: &str, reason: &str, until: Option<i64>) -
     .map_err(|e| e.to_string())?;
     let _ = db.execute("DELETE FROM presence WHERE player_id = ?1", params![id]);
     let _ = db.execute("DELETE FROM web_presence WHERE player_id = ?1", params![id]);
-    let _ = crate::parties::leave(db, &id);
+    let _ = crate::parties::leave(db, id);
     let _ = db.execute("DELETE FROM servers WHERE host_id = ?1", params![id]);
-    Ok(id)
+    Ok(())
 }
 
 /// Renames `who` to `name`, if no one else has it. The old name is freed.

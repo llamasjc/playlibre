@@ -71,6 +71,7 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
 pub(crate) async fn put_asset(
     State(db): State<Db>,
     State(limits): State<Arc<Limits>>,
+    State(scanner): State<Option<Arc<crate::Scanner>>>,
     Extension(caller): Extension<Caller>,
     UrlPath(hash): UrlPath<String>,
     body: Bytes,
@@ -81,13 +82,14 @@ pub(crate) async fn put_asset(
     if body.len() > MAX_ASSET {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "that file is too big".into()));
     }
-    let db = db.lock().unwrap();
-    if has(&db, &hash) {
+    if has(&db.lock().unwrap(), &hash) {
         return Ok(StatusCode::NO_CONTENT);
     }
     if !limits.take(Limit::Asset, &caller.0) {
         return Err(too_many("files uploaded"));
     }
+    crate::scan::screen(scanner, &db, &body, "", &caller.0, "asset").await?;
+    let db = db.lock().unwrap();
     db.execute(
         "INSERT OR IGNORE INTO assets (hash, data, created) VALUES (?1, ?2, ?3)",
         params![hash, body.as_ref(), now()],

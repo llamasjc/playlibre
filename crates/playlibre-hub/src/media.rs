@@ -136,6 +136,7 @@ fn bad(why: impl Into<String>) -> Failure {
 
 pub(crate) async fn change_media(
     State(db): State<Db>,
+    State(scanner): State<Option<std::sync::Arc<crate::Scanner>>>,
     UrlPath(game_id): UrlPath<String>,
     Json(c): Json<MediaChange>,
 ) -> Result<Json<Vec<MediaRef>>, Failure> {
@@ -164,6 +165,9 @@ pub(crate) async fn change_media(
         let db = db.lock().unwrap();
         manage::owned(&db, &game_id, &c.player_id)?;
         fresh(&db, &c.player_id, &format!("media {game_id}"), c.time)?;
+    }
+    if let Some(b) = &bytes {
+        crate::scan::screen(scanner, &db, b, &c.player_id, "", &format!("game {game_id}")).await?;
     }
     let drawn = match bytes {
         Some(b) => {

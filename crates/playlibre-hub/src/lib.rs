@@ -47,6 +47,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
+mod account_data;
+pub use account_data::{CloseAccount, delete_message, my_data_message};
 mod analytics;
 pub use analytics::{Creator, DayStats, GameStats, KEEP_DAYS, creator_message, creator_stats, record};
 mod assets;
@@ -65,6 +67,11 @@ pub use badges::{
     MAX_BADGE_NAME, MAX_BADGES, PLATFORM_BADGES, PlatformBadge, award_message, badge_message, platform_badge,
 };
 mod copies;
+mod copyright;
+pub use copyright::{
+    Contact, CounterNotice, Notice, NoticeInfo, RESTORE_AFTER_DAYS, STRIKES_TO_BAN, counter_message,
+    notices_message,
+};
 mod data;
 pub use data::{
     DataChange, DataEdit, DataEntry, DataQuery, DataStoreInfo, DataTrade, DataTraded, DataView,
@@ -174,6 +181,8 @@ pub use recovery::{
     RECOVERY_CODES, RecoveryAsk, RecoveryCodes, ResetAsk, ResetFinish, SIGNED_OUT, Session, SessionInfo,
     SessionStart, SignOutEverywhere, recovery_message, session_message, sign_out_message,
 };
+mod scan;
+pub use scan::Scanner;
 pub mod scrub;
 mod seal;
 mod security;
@@ -181,6 +190,8 @@ mod serve;
 mod shop;
 mod social;
 mod stats;
+mod tax;
+pub use tax::{TaxDetails, TaxForm, tax_message};
 mod wallet;
 mod web_play;
 use limits::{Caller, Limit, Limits, too_many};
@@ -260,6 +271,7 @@ pub struct HubOptions {
     /// A moderation service to check messages with ([`Moderation::from_env`]).
     pub moderation: Option<Moderation>,
     pub stripe: Option<Stripe>,
+    pub scanner: Option<Scanner>,
 }
 
 /// How often hosts should announce themselves.
@@ -949,11 +961,18 @@ struct Hub {
     fleet: Option<Arc<fleet::Fleet>>,
     moderation: Option<Arc<Moderation>>,
     stripe: Option<Arc<Stripe>>,
+    scanner: Option<Arc<Scanner>>,
 }
 
 impl FromRef<Hub> for Option<Arc<Moderation>> {
     fn from_ref(hub: &Hub) -> Option<Arc<Moderation>> {
         hub.moderation.clone()
+    }
+}
+
+impl FromRef<Hub> for Option<Arc<Scanner>> {
+    fn from_ref(hub: &Hub) -> Option<Arc<Scanner>> {
+        hub.scanner.clone()
     }
 }
 
@@ -1155,6 +1174,9 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     media::create_tables(&db)?;
     follows::create_tables(&db)?;
     places::create_tables(&db)?;
+    copyright::create_tables(&db)?;
+    tax::create_tables(&db)?;
+    scan::create_tables(&db)?;
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
@@ -1201,6 +1223,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         fleet,
         moderation: options.moderation.map(Arc::new),
         stripe: options.stripe.map(Arc::new),
+        scanner: options.scanner.map(Arc::new),
     };
     // Look after the Hub's own game servers every few seconds.
     if let (Some(fleet), Ok(runtime)) = (hub.fleet.clone(), tokio::runtime::Handle::try_current()) {
@@ -1348,6 +1371,12 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/products/buy", post(products::buy_product))
         .route("/receipts/{id}/granted", post(products::mark_granted))
         .route("/reports", post(report))
+        .route("/copyright", post(copyright::send_notice))
+        .route("/copyright/{id}", get(copyright::mine))
+        .route("/copyright/{id}/counter", post(copyright::send_counter))
+        .route("/accounts/{id}/data", get(account_data::my_data))
+        .route("/accounts/close", post(account_data::close))
+        .route("/earnings/tax", post(tax::give))
         .route("/moderation", post(moderate::moderate))
         .route("/moderation/{id}", get(moderate::get_dashboard))
         .route("/accounts/warnings/seen", post(moderate::warnings_seen))
@@ -1458,7 +1487,8 @@ const GAMES: &str = "games g LEFT JOIN accounts a ON a.player_id = g.author_id
 fn hidden_sql(kind: &str, column: &str) -> String {
     format!(
         "((SELECT COUNT(*) FROM reports r WHERE r.kind = '{kind}' AND r.target = {column}) >= {HIDE_AFTER_REPORTS}
-          AND NOT EXISTS (SELECT 1 FROM cleared c WHERE c.kind = '{kind}' AND c.target = {column}))"
+          AND NOT EXISTS (SELECT 1 FROM cleared c WHERE c.kind = '{kind}' AND c.target = {column})
+         OR EXISTS (SELECT 1 FROM copyright_holds h WHERE h.kind = '{kind}' AND h.target = {column}))"
     )
 }
 
@@ -3097,6 +3127,30 @@ impl HubClient {
         body: &T,
     ) -> Result<R, String> {
         serde_json::from_str(&self.post_raw(path, body)?).map_err(|e| e.to_string())
+    }
+
+    pub fn close_account(&self, secret_key: &[u8; 32]) -> Result<(), String> {
+        let player_id = player_id_of(secret_key);
+        let time = social::now_ms();
+        let signature = sign(secret_key, &delete_message(&player_id, time));
+        self.post_raw("/accounts/close", &CloseAccount { player_id, time, signature }).map(|_| ())
+    }
+
+    pub fn my_data(&self, secret_key: &[u8; 32]) -> Result<String, String> {
+        let player_id = player_id_of(secret_key);
+        let time = social::now_ms();
+        let signature = sign(secret_key, &my_data_message(&player_id, time));
+        let request = self
+            .agent
+            .get(format!("{}/accounts/{player_id}/data", self.base))
+            .query("time", time.to_string())
+            .query("signature", signature)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        let value: serde_json::Value = self.answer(request)?;
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
     }
 
     pub fn set_birthday(&self, birthday: &Birthday) -> Result<Family, String> {
