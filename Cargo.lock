@@ -7286,6 +7286,7 @@ name = "playlibre-rbx"
 version = "0.1.39"
 dependencies = [
  "foldhash 0.2.0",
+ "itoa",
  "playlibre-engine",
  "playlibre-instance",
  "playlibre-script",
@@ -7295,6 +7296,7 @@ dependencies = [
  "rbx_reflection",
  "rbx_reflection_database",
  "rbx_xml",
+ "ryu",
  "serde_json",
 ]
 

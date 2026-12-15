@@ -5,6 +5,9 @@
 
 use std::collections::HashMap;
 
+/// For the maps used while reading a model, which only look things up.
+type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
+
 #[cfg(feature = "view")]
 use bevy::asset::RenderAssetUsages;
 #[cfg(feature = "view")]
@@ -33,32 +36,42 @@ fn index(token: Option<&str>, len: usize) -> Option<usize> {
 pub fn parse_obj(text: &str) -> Option<Model> {
     let (mut vs, mut vts, mut vns) = (Vec::new(), Vec::new(), Vec::new());
     let mut corners: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+    let mut face = Vec::new();
+    // The first numbers on a line (words that aren't numbers are passed
+    // over), and how many there were, up to three.
+    let numbers = |words: std::str::SplitWhitespace| -> ([f32; 3], usize) {
+        let mut n = ([0.0; 3], 0);
+        for x in words.filter_map(|w| w.parse::<f32>().ok()).take(3) {
+            n.0[n.1] = x;
+            n.1 += 1;
+        }
+        n
+    };
     for line in text.lines() {
         let mut words = line.split_whitespace();
-        let numbers = |words: std::str::SplitWhitespace| -> Vec<f32> {
-            words.filter_map(|w| w.parse::<f32>().ok()).collect()
-        };
         match words.next() {
             Some("v") => {
-                let n = numbers(words);
-                vs.push(Vec3::new(*n.first()?, *n.get(1)?, *n.get(2)?));
+                let (n, count) = numbers(words);
+                (count == 3).then_some(())?;
+                vs.push(Vec3::from_array(n));
             }
             Some("vt") => {
-                let n = numbers(words);
-                vts.push(Vec2::new(*n.first()?, n.get(1).copied().unwrap_or(0.0)));
+                let (n, count) = numbers(words);
+                (count >= 1).then_some(())?;
+                vts.push(Vec2::new(n[0], n[1]));
             }
             Some("vn") => {
-                let n = numbers(words);
-                vns.push(Vec3::new(*n.first()?, *n.get(1)?, *n.get(2)?));
+                let (n, count) = numbers(words);
+                (count == 3).then_some(())?;
+                vns.push(Vec3::from_array(n));
             }
             Some("f") => {
-                let face: Vec<_> = words
-                    .filter_map(|w| {
-                        let mut parts = w.split('/');
-                        let v = index(parts.next(), vs.len())?;
-                        Some((v, index(parts.next(), vts.len()), index(parts.next(), vns.len())))
-                    })
-                    .collect();
+                face.clear();
+                face.extend(words.filter_map(|w| {
+                    let mut parts = w.split('/');
+                    let v = index(parts.next(), vs.len())?;
+                    Some((v, index(parts.next(), vts.len()), index(parts.next(), vns.len())))
+                }));
                 for i in 1..face.len().saturating_sub(1) {
                     corners.extend([face[0], face[i], face[i + 1]]);
                 }
@@ -94,9 +107,14 @@ fn fit(corners: Vec<Corner>) -> Option<Model> {
     let centre = (lo + hi) / 2.0;
     // A flat side stays flat rather than becoming infinitely thin maths.
     let scale = Vec3::new(1.0 / size.x.max(1e-4), 1.0 / size.y.max(1e-4), 1.0 / size.z.max(1e-4));
-    let mut model = Model { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), size };
+    let mut model = Model {
+        positions: Vec::with_capacity(corners.len()),
+        normals: Vec::with_capacity(corners.len()),
+        uvs: Vec::with_capacity(corners.len()),
+        size,
+    };
     for tri in corners.as_chunks::<3>().0 {
-        let p: Vec<Vec3> = tri.iter().map(|c| (c.0 - centre) * scale).collect();
+        let p = tri.each_ref().map(|c| (c.0 - centre) * scale);
         let flat = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(Vec3::Y);
         for (corner, at) in tri.iter().zip(p) {
             model.positions.push(at.to_array());
@@ -207,7 +225,10 @@ pub fn parse(bytes: &[u8]) -> Option<Model> {
     } else if bytes.starts_with(b"CSG") {
         parse_union(bytes)
     } else {
-        parse_obj(&String::from_utf8_lossy(bytes))
+        match std::str::from_utf8(bytes) {
+            Ok(text) => parse_obj(text),
+            Err(_) => parse_obj(&String::from_utf8_lossy(bytes)),
+        }
     }
 }
 
@@ -264,7 +285,7 @@ type Welded = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Indices);
 /// kept once, with the triangles as indices into them.
 #[cfg(feature = "view")]
 fn weld(positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]]) -> Welded {
-    let mut seen: HashMap<[u32; 8], u32> = HashMap::with_capacity(positions.len() / 2);
+    let mut seen: FastMap<[u32; 8], u32> = FastMap::with_capacity(positions.len() / 2);
     let (mut p, mut n, mut t) = (Vec::new(), Vec::new(), Vec::new());
     let mut indices = Vec::with_capacity(positions.len());
     for (i, at) in positions.iter().enumerate() {
@@ -389,7 +410,7 @@ impl Model {
             IVec3::new(c(p[0]), c(p[1]), c(p[2]))
         };
         // Each box's corners averaged, so neighbouring triangles still meet.
-        let mut middles: HashMap<IVec3, (Vec3, f32)> = HashMap::new();
+        let mut middles: FastMap<IVec3, (Vec3, f32)> = FastMap::default();
         for p in &self.positions {
             let m = middles.entry(cell(*p)).or_insert((Vec3::ZERO, 0.0));
             m.0 += Vec3::from(*p);
@@ -410,7 +431,7 @@ impl Model {
                 IVec2::new((uv[0] * 8.0).floor() as i32, (uv[1] * 8.0).floor() as i32),
             )
         };
-        let mut looks: HashMap<(IVec3, i32, IVec2), Vec3> = HashMap::new();
+        let mut looks: FastMap<(IVec3, i32, IVec2), Vec3> = FastMap::default();
         for (i, n) in self.normals.iter().enumerate().take(self.positions.len()) {
             *looks.entry(key(i)).or_insert(Vec3::ZERO) += Vec3::from(*n);
         }
