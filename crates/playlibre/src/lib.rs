@@ -135,6 +135,7 @@ mod ui;
 mod union_shapes;
 #[cfg(feature = "app")]
 mod update;
+#[cfg(feature = "app")]
 mod update_notice;
 #[cfg(feature = "app")]
 mod url_handler;

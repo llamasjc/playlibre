@@ -539,7 +539,7 @@ fn browse_trace() {
         }
         traces.push(trace);
     }
-    for i in 0..traces[0].len() {
-        println!("TRACE {i},{:.1},{:.1}", traces[0][i], traces[1][i]);
+    for (i, (a, b)) in traces[0].iter().zip(&traces[1]).enumerate() {
+        println!("TRACE {i},{a:.1},{b:.1}");
     }
 }

@@ -3,6 +3,7 @@
 //! model is stretched to fit its part's Size, as a box would be; it still
 //! bumps into things as that box.
 
+#[cfg(feature = "view")]
 use std::collections::HashMap;
 
 /// For the maps used while reading a model, which only look things up.

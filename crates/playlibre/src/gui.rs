@@ -2789,7 +2789,6 @@ mod tests {
         for (_, r) in &boxes.rects {
             sum += (r.min.x + 3.0 * r.min.y + 5.0 * r.max.x + 7.0 * r.max.y) as f64;
         }
-        drop(frame);
         println!(
             "gui frame {ms:.2} ms (gui {:.2} ms, tessellate {:.2} ms), {} rects, {prims} prims, check {sum:.1}",
             draw_s * 1000.0 / (6 * n + 5) as f64,

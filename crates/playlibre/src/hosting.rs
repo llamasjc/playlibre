@@ -8,12 +8,18 @@
 //! Either way the server then runs as `playlibre server`, so the app's
 //! servers are the very same as the ones on a rented computer.
 
+#[cfg(feature = "app")]
 use std::io::BufRead;
 use std::path::PathBuf;
+#[cfg(feature = "app")]
 use std::process::{Child, Command, Stdio};
+#[cfg(feature = "app")]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "app")]
+use std::time::Instant;
 
+#[cfg(feature = "app")]
 use bevy_egui::egui::{self, RichText};
 
 use playlibre_hub::{HostKeyChange, HubClient};
@@ -90,10 +96,12 @@ pub fn wait_until_linked(
 
 /// Whether this computer can run servers from the app (phones and browsers
 /// can't start another copy of the app in the background).
+#[cfg(feature = "app")]
 pub const CAN_HOST: bool = !cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"));
 
 /// A community server the app started for this player, running as a
 /// separate `playlibre server` so it keeps going while they play.
+#[cfg(feature = "app")]
 pub struct HostedServer {
     pub game_id: String,
     pub title: String,
@@ -103,8 +111,10 @@ pub struct HostedServer {
 }
 
 /// How many lines of what the server says the app keeps.
+#[cfg(feature = "app")]
 const KEEP_LINES: usize = 400;
 
+#[cfg(feature = "app")]
 impl HostedServer {
     /// Links the app's server to `me` if it isn't yet, then starts it.
     pub fn start(
@@ -225,6 +235,7 @@ impl HostedServer {
     }
 }
 
+#[cfg(feature = "app")]
 impl Drop for HostedServer {
     fn drop(&mut self) {
         self.stop();
@@ -232,12 +243,15 @@ impl Drop for HostedServer {
 }
 
 /// Where the hosting terms are.
+#[cfg(feature = "app")]
 pub const TERMS_URL: &str = "https://playlibre.net/hosting-terms";
 
+#[cfg(feature = "app")]
 type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// Hosting, as the app keeps it between frames: what this player may host,
 /// and the server they run from the app.
+#[cfg(feature = "app")]
 #[derive(Default)]
 pub struct Host {
     info: Option<playlibre_hub::Hosting>,
@@ -256,6 +270,7 @@ pub struct Host {
     done: Slot<String>,
 }
 
+#[cfg(feature = "app")]
 impl Host {
     /// Asks the Hub again what this player may host (at most every 30
     /// seconds unless `now`).
