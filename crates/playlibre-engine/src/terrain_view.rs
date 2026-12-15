@@ -794,12 +794,8 @@ fn decode_done(bytes: &[u8], generation: u64) -> Option<Done> {
         let mut meshes = Vec::new();
         for _ in 0..r.u32()? {
             let m = *TERRAIN_MATERIALS.get(usize::from(r.u8()?))?;
-            let faces = Faces {
-                positions: r.floats()?,
-                normals: r.floats()?,
-                uvs: r.floats()?,
-                indices: r.u32s()?,
-            };
+            let faces =
+                Faces { positions: r.floats()?, normals: r.floats()?, uvs: r.floats()?, indices: r.u32s()? };
             meshes.push((m, mesh_of(faces)));
         }
         chunks.push((c, f, meshes));
@@ -1052,7 +1048,11 @@ mod speed {
                     let mut m: Vec<String> = meshes
                         .iter()
                         .map(|(m, mesh)| {
-                            format!("{m:?} {:?} {:?}", mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.indices())
+                            format!(
+                                "{m:?} {:?} {:?}",
+                                mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                                mesh.indices()
+                            )
                         })
                         .collect();
                     m.sort();

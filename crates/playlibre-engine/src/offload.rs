@@ -99,7 +99,11 @@ impl<'a> Reader<'a> {
         let raw = self.words()?;
         Some(
             raw.chunks_exact(4 * N)
-                .map(|b| std::array::from_fn(|i| f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])))
+                .map(|b| {
+                    std::array::from_fn(|i| {
+                        f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+                    })
+                })
                 .collect(),
         )
     }

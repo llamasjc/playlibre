@@ -41,7 +41,8 @@ pub fn setup() {
     let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
         let data = event.data();
         let kind = js_sys::Reflect::get(&data, &0.into()).ok().and_then(|k| k.as_f64());
-        let bytes = js_sys::Reflect::get(&data, &1.into()).ok().and_then(|b| b.dyn_into::<js_sys::Uint8Array>().ok());
+        let bytes =
+            js_sys::Reflect::get(&data, &1.into()).ok().and_then(|b| b.dyn_into::<js_sys::Uint8Array>().ok());
         match (kind, bytes) {
             (Some(kind), Some(bytes)) => {
                 if let Some(queue) = into.borrow_mut().get_mut(kind as usize) {

@@ -37,9 +37,9 @@ pub mod movers;
 pub mod net;
 pub mod npc;
 #[cfg(feature = "view")]
-pub mod offload;
-#[cfg(feature = "view")]
 pub mod occlusion;
+#[cfg(feature = "view")]
+pub mod offload;
 #[cfg(feature = "view")]
 mod on_top;
 mod own;
