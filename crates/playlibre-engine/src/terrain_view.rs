@@ -590,28 +590,7 @@ pub(crate) fn sync_terrain(
     drawn.version = Some(version);
     let empty = Voxels::default();
     let voxels = terrain.and_then(|t| tree.voxels(t).ok()).unwrap_or(&empty);
-    // A chunk is redrawn when it or a neighbour changed (its edge faces depend on them).
-    let now: HashMap<(i32, i32, i32), u64> =
-        voxels.chunks().map(|c| (c, voxels.chunk_fingerprint(c))).collect();
-    let changed: HashSet<(i32, i32, i32)> = now
-        .iter()
-        .filter(|(c, f)| drawn.chunks.get(c).map(|d| d.0) != Some(**f))
-        .map(|(c, _)| *c)
-        .chain(drawn.chunks.keys().filter(|c| !now.contains_key(c)).copied())
-        .collect();
-    let mut redraw = HashSet::new();
-    for c in &changed {
-        for d in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
-            redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
-        }
-    }
-    let chunks: Vec<((i32, i32, i32), u64)> = redraw
-        .into_iter()
-        .filter_map(|c| match now.get(&c) {
-            Some(f) => Some((c, *f)),
-            None => drawn.chunks.contains_key(&c).then_some((c, 0)),
-        })
-        .collect();
+    let chunks = to_redraw(voxels, drawn.chunks.iter().map(|(c, (f, _))| (*c, *f)));
     if chunks.is_empty() {
         return;
     }
@@ -631,6 +610,37 @@ pub(crate) fn sync_terrain(
     }
     let done = mesh_job(job);
     place_chunks(&mut drawn, done, &mut commands, &mut meshes, &mut materials, &textures, &look, &ready);
+}
+
+/// The chunks to mesh again, with their fingerprints (0: gone), given
+/// what's drawn now.
+fn to_redraw(
+    voxels: &Voxels,
+    drawn: impl Iterator<Item = ((i32, i32, i32), u64)>,
+) -> Vec<((i32, i32, i32), u64)> {
+    let drawn: HashMap<(i32, i32, i32), u64> = drawn.collect();
+    // A chunk is redrawn when it or a neighbour changed (its edge faces depend on them).
+    let now: HashMap<(i32, i32, i32), u64> =
+        voxels.chunks().map(|c| (c, voxels.chunk_fingerprint(c))).collect();
+    let changed: HashSet<(i32, i32, i32)> = now
+        .iter()
+        .filter(|(c, f)| drawn.get(c).copied() != Some(**f))
+        .map(|(c, _)| *c)
+        .chain(drawn.keys().filter(|c| !now.contains_key(c)).copied())
+        .collect();
+    let mut redraw = HashSet::new();
+    for c in &changed {
+        for d in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
+        }
+    }
+    redraw
+        .into_iter()
+        .filter_map(|c| match now.get(&c) {
+            Some(f) => Some((c, *f)),
+            None => drawn.contains_key(&c).then_some((c, 0)),
+        })
+        .collect()
 }
 
 struct Job {
@@ -1091,5 +1101,65 @@ mod speed {
             assert_eq!(drawn.len(), chunks.len());
         }
         println!("on every core: {best:.1} ms");
+        let drawn = draw_chunks(&v, &chunks);
+        let count = |water: bool| {
+            drawn
+                .iter()
+                .flat_map(|(_, f)| f.iter())
+                .filter(|(m, _)| (**m == Material::Water) == water)
+                .fold((0, 0), |(p, t), (_, f)| (p + f.positions.len(), t + f.indices.len() / 3))
+        };
+        let (ground, water) = (count(false), count(true));
+        println!(
+            "ground: {} points, {} triangles; water: {} points, {} triangles",
+            ground.0, ground.1, water.0, water.1
+        );
+    }
+    /// `cargo test --release -p playlibre-engine terrain_edit_speed -- --ignored --nocapture`:
+    /// digging a trench through the hills, one hole at a time. For each
+    /// hole: the time the game's own frame spends choosing chunks and
+    /// copying their cells (the part that holds up a frame), then the time
+    /// the meshing thread spends on them.
+    #[test]
+    #[ignore]
+    fn terrain_edit_speed() {
+        let mut v = hills();
+        let mut drawn: HashMap<(i32, i32, i32), u64> =
+            v.chunks().map(|c| (c, v.chunk_fingerprint(c))).collect();
+        let (mut frame, mut thread) = (Vec::new(), Vec::new());
+        let mut chunks = 0;
+        let edits = 60;
+        for i in 0..edits {
+            let x = 160.0 + i as f32 * 6.0;
+            let z = 700.0 + (i as f32 * 0.3).sin() * 40.0;
+            v.fill_ball(Vec3::new(x, 40.0, z), 8.0, None);
+            let began = web_time::Instant::now();
+            let redraw = to_redraw(&v, drawn.iter().map(|(c, f)| (*c, *f)));
+            let wanted: Vec<_> = redraw.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
+            let job = Job { generation: 0, voxels: v.copy_around(&wanted), chunks: redraw };
+            frame.push(began.elapsed().as_secs_f64() * 1000.0);
+            let began = web_time::Instant::now();
+            let done = mesh_job(job);
+            thread.push(began.elapsed().as_secs_f64() * 1000.0);
+            chunks += done.chunks.len();
+            for (c, f, _) in done.chunks {
+                if f == 0 {
+                    drawn.remove(&c);
+                } else {
+                    drawn.insert(c, f);
+                }
+            }
+        }
+        let show = |name: &str, t: &mut Vec<f64>| {
+            t.sort_by(f64::total_cmp);
+            let mean = t.iter().sum::<f64>() / t.len() as f64;
+            println!("{name}: mean {mean:.2} ms, median {:.2} ms, worst {:.2} ms", t[t.len() / 2], t[t.len() - 1]);
+        };
+        show("frame per edit", &mut frame);
+        show("meshing per edit", &mut thread);
+        println!("{:.1} chunks per edit", chunks as f64 / edits as f64);
+        for c in v.chunks() {
+            assert_eq!(drawn.get(&c), Some(&v.chunk_fingerprint(c)), "{c:?}");
+        }
     }
 }

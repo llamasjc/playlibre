@@ -27,3 +27,5 @@ workspace = true
 
 [dev-dependencies]
 playlibre-engine.workspace = true
+# Counts the memory examples/place_memory.rs measures.
+stats_alloc = "0.1"
