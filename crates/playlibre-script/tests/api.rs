@@ -1961,6 +1961,41 @@ fn a_ui_scale_scales_the_content_size_of_a_list() {
 }
 
 #[test]
+fn ui_scales_up_to_the_screen_gui_multiply_in_sizes() {
+    let rt = runtime();
+    rt.set_viewport(1000.0, 658.0);
+    run(
+        &rt,
+        r#"
+        local holder = Instance.new("Folder")
+        Instance.new("UIScale", holder).Scale = 3
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = holder
+        local outer = Instance.new("Frame")
+        outer.Size = UDim2.fromOffset(100, 40)
+        outer.Parent = gui
+        local inner = Instance.new("Frame")
+        inner.Size = UDim2.fromOffset(10, 20)
+        inner.Position = UDim2.fromOffset(10, 0)
+        inner.Parent = outer
+        print(inner.AbsoluteSize, inner.AbsolutePosition)
+        local a = Instance.new("UIScale")
+        a.Scale = 2
+        a.Parent = outer
+        local b = Instance.new("UIScale")
+        b.Scale = 0.5
+        b.Parent = inner
+        print(inner.AbsoluteSize, inner.AbsolutePosition)
+        a.Scale = 4
+        print(inner.AbsoluteSize)
+        b:Destroy()
+        print(inner.AbsoluteSize)
+    "#,
+    );
+    assert_eq!(printed(&rt), vec!["10, 20 10, 0", "10, 20 20, 0", "20, 40", "40, 80"]);
+}
+
+#[test]
 fn enum_items_read_from_properties_work_as_table_keys() {
     let rt = runtime();
     run(
