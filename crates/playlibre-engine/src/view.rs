@@ -4194,7 +4194,7 @@ pub fn decal_transform(
 
 /// Links a drawn decal or texture to its instance, with what its material shows.
 #[derive(Component)]
-struct DecalLink(InstanceId, DecalLook);
+struct DecalLink((InstanceId, u8), DecalLook);
 
 #[derive(Debug, Clone, PartialEq)]
 struct DecalLook {
@@ -4206,6 +4206,11 @@ struct DecalLook {
     /// How far a texture's picture is slid across and down (OffsetStudsU
     /// and OffsetStudsV), in tiles and only the part of a tile that shows.
     shift: Vec2,
+    /// The part of the picture shown, `[u, v, width, height]`, for a
+    /// piece of clothes (see [`crate::clothes`]).
+    crop: Option<[f32; 4]>,
+    /// How far in front of the part it is drawn.
+    bias: f32,
 }
 
 /// Loaded pictures for decals (tiling ones repeat at the edges), and one
@@ -4219,7 +4224,7 @@ struct DecalPictures {
 
 /// A decal's look, rounded to what can be told apart on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2]);
+struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2], Option<[i32; 4]>, u8);
 
 impl DecalKey {
     fn of(picture: &Handle<Image>, look: &DecalLook) -> Self {
@@ -4229,7 +4234,16 @@ impl DecalKey {
         let tiles = look.tiles.map(|v| [(v.x * 16.0).round() as u32, (v.y * 16.0).round() as u32]);
         // Slid to a 512th of a tile, finer than a picture's pixels show.
         let shift = [shift_step(look.shift.x), shift_step(look.shift.y)];
-        Self(picture.id(), [q(t.r), q(t.g), q(t.b)], q(look.transparency), tiles, shift)
+        let crop = look.crop.map(|c| c.map(|x| (x * 4096.0).round() as i32));
+        Self(
+            picture.id(),
+            [q(t.r), q(t.g), q(t.b)],
+            q(look.transparency),
+            tiles,
+            shift,
+            crop,
+            look.bias as u8,
+        )
     }
 }
 
@@ -4313,9 +4327,14 @@ fn sync_decals(
         sync.epoch = tree.touched_epoch();
         sync.structure = tree.workspace_structure();
         sync.fade = fade;
-        sync.ids = [ClassKind::Decal, ClassKind::Texture]
+        sync.ids = [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
             .into_iter()
             .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
+            .chain(
+                tree.descendants_of_class(tree.workspace(), ClassKind::Other)
+                    .into_iter()
+                    .filter(|id| crate::clothes::Layer::of(&tree, *id).is_some()),
+            )
             .collect();
     }
 
@@ -4334,9 +4353,57 @@ fn sync_decals(
         false
     };
     // Each decal looked at, and how it should be drawn (None: not at all).
-    let mut wanted: FastMap<InstanceId, Option<(Transform, DecalLook)>> = FastMap::default();
+    let mut wanted: FastMap<(InstanceId, u8), Option<(Transform, DecalLook)>> = FastMap::default();
     for &id in &sync.ids {
         let part = tree.parent(id).ok().flatten();
+        if let Some(layer) = crate::clothes::Layer::of(&tree, id) {
+            // Clothes: their picture cut up over the model's body parts.
+            let Some(model) = part else { continue };
+            let limbs: Vec<(crate::clothes::Limb, InstanceId)> = crate::clothes::Limb::ALL
+                .into_iter()
+                .filter_map(|l| Some((l, tree.find_first_child(model, l.name()).ok().flatten()?)))
+                .filter(|(_, p)| tree.class(*p).is_ok_and(|c| c.is_physical()))
+                .collect();
+            if !full && !touched.contains(&id) && !limbs.iter().any(|(_, p)| touched.contains(p)) {
+                continue;
+            }
+            let picture = layer.picture(&tree, id);
+            let tint = crate::clothes::Layer::tint(&tree, id);
+            let mut n = 0u8;
+            for (limb, p) in limbs {
+                for (face, crop) in crate::clothes::pieces(layer, limb) {
+                    let key = (id, n);
+                    n += 1;
+                    let look = (|| {
+                        let picture = picture.clone()?;
+                        let mut transparency =
+                            tree.get_number(p, Property::Transparency).unwrap_or(0.0) as f32;
+                        if transparency >= 0.999 {
+                            return None;
+                        }
+                        if own.fade > 0.0 && faded(p) {
+                            transparency = 1.0 - (1.0 - transparency) * (1.0 - own.fade);
+                        }
+                        let (pos, size) =
+                            (tree.get_vec3(p, Property::Position)?, tree.get_vec3(p, Property::Size)?);
+                        let orientation = tree.get_vec3(p, Property::Orientation).unwrap_or_default();
+                        let (transform, _) = decal_transform(pos, size, orientation, face);
+                        let look = DecalLook {
+                            picture,
+                            tint,
+                            transparency,
+                            tiles: None,
+                            crop: Some(crop),
+                            shift: Vec2::ZERO,
+                            bias: layer.depth_bias(),
+                        };
+                        Some((transform, look))
+                    })();
+                    wanted.insert(key, look);
+                }
+            }
+            continue;
+        }
         if !full && !touched.contains(&id) && !part.is_some_and(|p| touched.contains(&p)) {
             continue;
         }
@@ -4371,10 +4438,12 @@ fn sync_decals(
                 transparency,
                 tiles,
                 shift,
+                crop: None,
+                bias: 1.0,
             };
             Some((transform, look))
         })();
-        wanted.insert(id, look);
+        wanted.insert((id, 0), look);
     }
     drop(tree);
 
@@ -4419,15 +4488,20 @@ fn sync_decals(
                 base_color_texture: Some(picture),
                 alpha_mode: AlphaMode::Blend,
                 perceptual_roughness: 0.8,
-                uv_transform: match look.tiles {
-                    Some(tiles) => texture_uv(
+                uv_transform: match (look.crop, look.tiles) {
+                    (Some([u, v, w, h]), _) => bevy::math::Affine2::from_scale_angle_translation(
+                        Vec2::new(w, h),
+                        0.0,
+                        Vec2::new(u, v),
+                    ),
+                    (None, Some(tiles)) => texture_uv(
                         tiles,
                         Vec2::new(shift_step(look.shift.x) as f32, shift_step(look.shift.y) as f32) / 512.0,
                     ),
-                    None => bevy::math::Affine2::IDENTITY,
+                    (None, None) => bevy::math::Affine2::IDENTITY,
                 },
                 // Drawn over the part's own side rather than fighting it.
-                depth_bias: 1.0,
+                depth_bias: look.bias,
                 ..default()
             })
         });

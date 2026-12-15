@@ -14,6 +14,8 @@ pub mod character;
 pub mod chat;
 mod chunks;
 #[cfg(feature = "view")]
+mod clothes;
+#[cfg(feature = "view")]
 pub mod clouds;
 #[cfg(feature = "view")]
 mod clusters;
