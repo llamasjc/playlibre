@@ -1,7 +1,7 @@
 //! A game's own sky: skybox and sun/moon pictures kept on a Sky, and the
-//! clouds of a Clouds in Terrain, as the renderer reads them.
+//! clouds of a Clouds in Terrain (drawn by the volumetric clouds).
 
-use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
 fn add(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId) -> InstanceId {
     let id = tree.create(class, "x").unwrap();
@@ -63,34 +63,9 @@ fn skybox_sides_meet_edge_to_edge() {
 }
 
 #[test]
-fn clouds_in_terrain_cover_as_much_of_the_sky_as_asked() {
-    use playlibre_engine::sky_pictures::{cloud_look, cloud_pixels};
-    let mut tree = InstanceTree::new();
-    assert_eq!(cloud_look(&tree), None);
-    let terrain = tree.terrain_or_make().unwrap();
-    let clouds = tree.create(ClassKind::Other, "Clouds").unwrap();
-    tree.set(clouds, Property::OtherClass, PropertyValue::String("Clouds".into())).unwrap();
-    tree.set_parent(clouds, Some(terrain)).unwrap();
-    let look = cloud_look(&tree).expect("clouds");
-    assert_eq!((look.cover, look.density, look.colour), (0.5, 0.7, Color3::WHITE));
-    tree.set_extra(clouds, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
-    assert_eq!(cloud_look(&tree), None);
-    tree.set_extra(clouds, "Enabled", None).unwrap();
-    tree.set_extra(clouds, "Cover", Some(PropertyValue::Number(0.0))).unwrap();
-    assert_eq!(cloud_look(&tree), None, "no cover, no clouds");
-    for cover in [0.2, 0.5, 0.8] {
-        let pixels = cloud_pixels(cover, 1.0);
-        let cloudy = pixels.chunks(4).filter(|p| p[3] > 127).count() as f32 / (pixels.len() / 4) as f32;
-        assert!((cloudy - cover).abs() < 0.08, "cover {cover}: {cloudy}");
-    }
-    let thin = cloud_pixels(0.5, 0.0);
-    assert!(thin.chunks(4).all(|p| p[3] < 90), "thin clouds show the sky through");
-}
-
-#[test]
 fn scripts_can_set_a_skybox_and_clouds() {
     use playlibre_engine::session::PlaySession;
-    use playlibre_engine::sky_pictures::{cloud_look, skybox};
+    use playlibre_engine::sky_pictures::skybox;
     let mut tree = InstanceTree::new();
     let script = tree.create(ClassKind::Script, "Sky").unwrap();
     tree.set(
@@ -126,6 +101,6 @@ fn scripts_can_set_a_skybox_and_clouds() {
         playlibre_engine::view_effects::sky_look(&tree).unwrap().sun_picture.as_deref(),
         Some("rbxassetid://6")
     );
-    let clouds = cloud_look(&tree).expect("clouds");
-    assert!((clouds.cover - 0.8).abs() < 1e-6 && clouds.colour == Color3::new(1.0, 0.0, 0.0));
+    let clouds = playlibre_engine::clouds::cloud_cover(&tree).expect("clouds");
+    assert!((clouds.cover - 0.8).abs() < 1e-6);
 }

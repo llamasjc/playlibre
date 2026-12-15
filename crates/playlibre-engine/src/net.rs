@@ -5975,7 +5975,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (14, 0),
+            (14, 1265651906323957380),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

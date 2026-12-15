@@ -1,7 +1,6 @@
 //! A game's own sky: the six skybox pictures of a Sky (`SkyboxFt` and the
 //! rest, turned by `SkyboxOrientation`), its pictures of the sun and moon
-//! (`SunTextureId`, `MoonTextureId`), and the cloud layer of a `Clouds` in
-//! the workspace's Terrain (`Cover`, `Density`, `Color`).
+//! (`SunTextureId`, `MoonTextureId`). Clouds are drawn by `clouds.rs`.
 //!
 //! These have no property of their own in PlayLibre: a place file or a
 //! script keeps them on the object by name, so they are read from there.
@@ -10,12 +9,11 @@
 //! reference platform's built-in sky keeps PlayLibre's own sky.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use bevy::camera::visibility::NoFrustumCulling;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::ImageSampler;
 use bevy::prelude::*;
-use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, PropertyValue};
 
 use crate::view::{CameraRig, EngineState};
 use crate::view_effects::{SKY_DISTANCE, sky_look};
@@ -61,13 +59,6 @@ fn kept_text(tree: &InstanceTree, id: InstanceId, names: [&str; 2]) -> Option<St
     })
 }
 
-fn kept_number(tree: &InstanceTree, id: InstanceId, name: &str, default: f32) -> f32 {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n as f32,
-        _ => default,
-    }
-}
-
 /// The first Sky in Lighting.
 fn sky(tree: &InstanceTree) -> Option<InstanceId> {
     let lighting = tree.service(ClassKind::Lighting)?;
@@ -106,33 +97,6 @@ pub fn body_picture(tree: &InstanceTree, sky: InstanceId, body: Body) -> Option<
         Body::Sun => kept_text(tree, sky, ["SunTextureContent", "SunTextureId"]),
         Body::Moon => kept_text(tree, sky, ["MoonTextureContent", "MoonTextureId"]),
     }
-}
-
-/// What the cloud layer looks like.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CloudLook {
-    /// How much of the sky is covered, 0 to 1.
-    pub cover: f32,
-    /// How thick (how little shows through) the clouds are, 0 to 1.
-    pub density: f32,
-    pub colour: Color3,
-}
-
-/// The clouds the tree asks for: the first enabled `Clouds` in the
-/// workspace's Terrain, with any cover.
-pub fn cloud_look(tree: &InstanceTree) -> Option<CloudLook> {
-    let terrain = tree.terrain()?;
-    let clouds = tree.children(terrain).ok()?.iter().copied().find(|c| {
-        tree.get_str(*c, Property::OtherClass) == Some("Clouds")
-            && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
-    })?;
-    let cover = kept_number(tree, clouds, "Cover", 0.5).clamp(0.0, 1.0);
-    let density = kept_number(tree, clouds, "Density", 0.7).clamp(0.0, 1.0);
-    let colour = match tree.get_extra(clouds, "Color") {
-        Ok(Some(PropertyValue::Color3(c))) => c,
-        _ => Color3::WHITE,
-    };
-    (cover > 0.001).then_some(CloudLook { cover, density, colour })
 }
 
 /// Pictures read for the sky, by name. A picture that isn't there yet
@@ -320,223 +284,5 @@ pub(crate) fn sync_body_pictures(
                 .with_scale(Vec3::splat(width)),
         );
         visibility.set_if_neq(Visibility::Inherited);
-    }
-}
-
-/// The side of the square cloud picture, in pixels.
-const CLOUD_SIDE: u32 = 256;
-/// How many studs one copy of the cloud picture covers.
-const CLOUD_TILE: f32 = 2400.0;
-/// How high above the camera the cloud layer is, and how far it reaches.
-const CLOUD_HEIGHT: f32 = 900.0;
-const CLOUD_REACH: f32 = 24_000.0;
-/// How fast the clouds drift, in studs a second.
-const CLOUD_DRIFT: Vec2 = Vec2::new(6.0, 2.5);
-
-fn hash(x: u32, y: u32, salt: u32) -> f32 {
-    let mut h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ salt.wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^= h >> 15;
-    (h & 0xFF_FFFF) as f32 / 0x100_0000 as f32
-}
-
-/// Smooth noise at (x, y) in 0..1 (it repeats past the edges), on a grid
-/// of `cells` by `cells`.
-fn value_noise(x: f32, y: f32, cells: u32, salt: u32) -> f32 {
-    let (fx, fy) = (x * cells as f32, y * cells as f32);
-    let (ix, iy) = (fx.floor() as u32, fy.floor() as u32);
-    let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-    let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
-    let at = |i: u32, j: u32| hash(i % cells, j % cells, salt);
-    let top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * sx;
-    let bottom = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * sx;
-    top + (bottom - top) * sy
-}
-
-/// How cloudy each pixel of the cloud picture is, as its place in order
-/// from clearest (0) to cloudiest (1), so a Cover of 0.3 clouds over just
-/// the cloudiest 30% of the sky. Worked out once.
-fn cloud_ranks() -> &'static [f32] {
-    static RANKS: OnceLock<Vec<f32>> = OnceLock::new();
-    RANKS.get_or_init(|| {
-        let side = CLOUD_SIDE;
-        let mut noise = Vec::with_capacity((side * side) as usize);
-        for py in 0..side {
-            for px in 0..side {
-                let (x, y) = (px as f32 / side as f32, py as f32 / side as f32);
-                let mut n = 0.0;
-                let mut weight = 0.5;
-                for octave in 0..6 {
-                    n += weight * value_noise(x, y, 4 << octave, octave);
-                    weight *= 0.5;
-                }
-                noise.push(n);
-            }
-        }
-        let mut order: Vec<usize> = (0..noise.len()).collect();
-        order.sort_by(|a, b| noise[*a].total_cmp(&noise[*b]));
-        let mut ranks = vec![0.0; noise.len()];
-        let last = (noise.len() - 1) as f32;
-        for (place, i) in order.into_iter().enumerate() {
-            ranks[i] = place as f32 / last;
-        }
-        ranks
-    })
-}
-
-fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
-    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The cloud picture's pixels (RGBA) for this much cover and density:
-/// soft-edged, a little darker where the clouds are thickest.
-pub fn cloud_pixels(cover: f32, density: f32) -> Vec<u8> {
-    let edge = 1.0 - cover;
-    let soft = 0.12;
-    let thickness = 0.3 + 0.7 * density;
-    let mut out = Vec::with_capacity(cloud_ranks().len() * 4);
-    for &rank in cloud_ranks() {
-        let alpha = smoothstep(edge - soft, edge + soft, rank) * thickness;
-        let deep = smoothstep(edge, 1.0, rank) * density;
-        let shade = ((1.0 - 0.32 * deep) * 255.0) as u8;
-        let blue = ((1.0 - 0.25 * deep) * 255.0) as u8;
-        out.extend([shade, shade, blue, (alpha.min(1.0) * 255.0) as u8]);
-    }
-    out
-}
-
-/// The cloud layer: a wide disc over the camera, fading out towards the
-/// horizon, with the cloud picture repeated over it in world positions.
-fn cloud_mesh() -> Mesh {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::{Indices, PrimitiveTopology};
-    const RINGS: u32 = 16;
-    const SLICES: u32 = 48;
-    let mut positions = Vec::new();
-    let mut uvs = Vec::new();
-    let mut colours = Vec::new();
-    for r in 0..=RINGS {
-        // Rings crowd towards the middle, where the layer is seen close up.
-        let t = r as f32 / RINGS as f32;
-        let reach = t * t * CLOUD_REACH;
-        let fade = 1.0 - smoothstep(0.3, 1.0, reach / CLOUD_REACH);
-        for s in 0..=SLICES {
-            let a = s as f32 / SLICES as f32 * std::f32::consts::TAU;
-            let (x, z) = (reach * a.cos(), reach * a.sin());
-            positions.push([x, 0.0, z]);
-            uvs.push([x / CLOUD_TILE, z / CLOUD_TILE]);
-            colours.push([1.0, 1.0, 1.0, fade]);
-        }
-    }
-    let row = SLICES + 1;
-    let mut indices = Vec::new();
-    for r in 0..RINGS {
-        for s in 0..SLICES {
-            let (a, b) = (r * row + s, (r + 1) * row + s);
-            indices.extend([a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
-        .with_inserted_indices(Indices::U32(indices))
-}
-
-fn cloud_image(cover: f32, density: f32) -> Option<Image> {
-    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    crate::pictures::view_from_pixels(cloud_pixels(cover, density), CLOUD_SIDE, CLOUD_SIDE, sampler, false)
-}
-
-/// The clouds' colour now: their Color, lit by the time of day, warmed at
-/// sunrise and sunset.
-pub fn cloud_colour(colour: Color3, daylight: f32, glow: f32) -> LinearRgba {
-    let base = LinearRgba::from(Color::srgb(colour.r, colour.g, colour.b));
-    let lit = base * (0.12 + 0.88 * daylight);
-    let warm = LinearRgba::new(1.0, 0.45, 0.2, 1.0) * (0.3 + 0.5 * daylight);
-    lit.mix(&warm, glow * 0.45).with_alpha(1.0)
-}
-
-#[derive(Component)]
-pub(crate) struct CloudLayer;
-
-#[derive(Default)]
-pub(crate) struct ShownClouds {
-    shape: Option<(f32, f32)>,
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn sync_clouds(
-    engine: NonSend<EngineState>,
-    time: Res<Time>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    rigs: Query<&Transform, (With<CameraRig>, Without<CloudLayer>)>,
-    mut layers: Query<(Entity, &mut Transform, &MeshMaterial3d<StandardMaterial>), With<CloudLayer>>,
-    mut shown: Local<ShownClouds>,
-) {
-    let (clouds, look) = {
-        let tree = engine.tree.borrow();
-        (cloud_look(&tree), sky_look(&tree))
-    };
-    let Some(clouds) = clouds else {
-        for (entity, ..) in &layers {
-            commands.entity(entity).despawn();
-        }
-        shown.shape = None;
-        return;
-    };
-    // A new picture only when cover or density moved enough to see.
-    let shape = (clouds.cover, clouds.density);
-    let reshape = shown.shape.is_none_or(|(c, d)| (c - shape.0).abs() > 0.01 || (d - shape.1).abs() > 0.01);
-    if reshape && let Some(image) = cloud_image(clouds.cover, clouds.density) {
-        let picture = images.add(image);
-        match layers.iter().next() {
-            Some((_, _, material)) => {
-                if let Some(mut m) = materials.get_mut(&material.0) {
-                    m.base_color_texture = Some(picture);
-                }
-            }
-            None => {
-                commands.spawn((
-                    CloudLayer,
-                    Mesh3d(meshes.add(cloud_mesh())),
-                    MeshMaterial3d(materials.add(StandardMaterial {
-                        // Sorted behind see-through parts in the world.
-                        depth_bias: 20_000.0,
-                        ..sky_material(picture, AlphaMode::Blend)
-                    })),
-                    Transform::default(),
-                    bevy::light::NotShadowCaster,
-                    bevy::light::NotShadowReceiver,
-                    NoFrustumCulling,
-                ));
-            }
-        }
-        shown.shape = Some(shape);
-    }
-    let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
-    let (daylight, glow) = look.map_or((1.0, 0.0), |l| (l.daylight, l.glow));
-    let colour = Color::from(cloud_colour(clouds.colour, daylight, glow));
-    // The layer follows the camera, but its picture stays put in the world
-    // (drifting with the wind), so flying under it moves past the clouds.
-    let drift = Vec2::new(eye.x, eye.z) + CLOUD_DRIFT * time.elapsed_secs();
-    let uv = bevy::math::Affine2::from_translation(drift / CLOUD_TILE);
-    for (_, mut transform, material) in &mut layers {
-        transform.set_if_neq(Transform::from_translation(eye + Vec3::Y * CLOUD_HEIGHT));
-        if let Some(mut m) = materials.get_mut(&material.0) {
-            m.base_color = colour;
-            m.uv_transform = uv;
-        }
     }
 }

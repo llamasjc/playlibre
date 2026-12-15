@@ -26,7 +26,6 @@ pub(crate) fn build(app: &mut App) {
             sync_sky,
             crate::sky_pictures::sync_skybox,
             crate::sky_pictures::sync_body_pictures,
-            crate::sky_pictures::sync_clouds,
             sync_trails,
         )
             .after(EngineSet::Sync),

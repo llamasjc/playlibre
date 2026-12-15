@@ -156,10 +156,9 @@ fn world(dir: &std::path::Path, clock: f64) -> InstanceTree {
         return tree;
     }
     let terrain = tree.terrain_or_make().unwrap();
-    let clouds = tree.create(ClassKind::Other, "Clouds").unwrap();
-    tree.set(clouds, Property::OtherClass, PropertyValue::String("Clouds".into())).unwrap();
+    let clouds = tree.create(ClassKind::Clouds, "Clouds").unwrap();
     tree.set_parent(clouds, Some(terrain)).unwrap();
-    tree.set_extra(clouds, "Cover", Some(PropertyValue::Number(0.4))).unwrap();
+    tree.set(clouds, Property::Cover, PropertyValue::Number(0.4)).unwrap();
     tree
 }
 

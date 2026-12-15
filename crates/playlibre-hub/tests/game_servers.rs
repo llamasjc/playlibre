@@ -322,6 +322,8 @@ fn play_sends_players_to_the_closest_region() {
         game_id: Some("starter:Sample obby".into()),
         host_id: Some(id.clone()),
         host_signature: Some(sign(&key, &host_message(&id, &secret))),
+        game_version: None,
+        reachable: None,
     })
     .unwrap();
     assert_eq!(play("ticketaaaa", 120, 20).server_id.as_deref(), Some(id.as_str()));
