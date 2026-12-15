@@ -2237,11 +2237,11 @@ impl PlaySession {
                 self.avatars.iter().filter_map(|a| a.character.map(|c| c.model)).collect();
             let poses = self.npcs.before_physics(&mut tree, &mut self.physics, &player_models, dt);
             crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
-            let on_heads = crate::weld::pose_joints(&mut tree, dt);
+            let (on_heads, groups) = crate::weld::pose_joints_and_assemblies(&mut tree, dt);
             self.physics.set_on_heads(on_heads);
-            self.welds.before_physics(&tree, &mut self.physics);
+            self.welds.before_physics_with(&tree, &mut self.physics, &groups);
             let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, dt);
-            self.hinges.before_physics(&tree, &mut self.physics, dt, ties);
+            self.hinges.before_physics(&tree, &mut self.physics, dt, ties, &groups);
             for avatar in &self.avatars {
                 avatar.seating.hold(&tree, &mut self.physics, avatar.character);
             }

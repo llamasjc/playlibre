@@ -218,3 +218,44 @@ fn a_climbing_humanoid_says_so_and_its_climb_animation_plays() {
     let (_, legs) = session.runtime().animation_pose(humanoid).expect("climbing animation");
     assert!(legs);
 }
+
+#[test]
+fn many_walking_npcs_say_how_fast_they_run_and_gone_ones_stop() {
+    let mut session = session();
+    humanoid_script(
+        &session,
+        r#"
+        local seen = {}
+        local npcs = {}
+        for i = 1, 3 do
+            local npc = game:GetService("Players"):CreateHumanoidModelFromDescription(h:GetAppliedDescription(), h.RigType)
+            npc.Name = "Npc" .. i
+            npc.Parent = workspace
+            npc.HumanoidRootPart.CFrame = CFrame.new(i * 10, 3, 20)
+            npcs[i] = npc
+            seen[i] = { fastest = 0, last = -1, after = 0 }
+            npc.Humanoid.Running:Connect(function(speed)
+                seen[i].fastest = math.max(seen[i].fastest, speed)
+                seen[i].last = speed
+                if npc.Parent == nil then seen[i].after += 1 end
+            end)
+        end
+        npcs[1].Humanoid:MoveTo(Vector3.new(10, 0, 40))
+        npcs[3].Humanoid:MoveTo(Vector3.new(30, 0, 40))
+        task.delay(0.5, function() npcs[3]:Destroy() end)
+        task.delay(3, function()
+            for i = 1, 3 do
+                print(i, seen[i].fastest > 5, seen[i].last < 0.5, seen[i].after)
+            end
+        end)
+    "#,
+    );
+    let mut out = Vec::new();
+    for _ in 0..200 {
+        session.step(DT, CharacterInput::default());
+        out.extend(session.take_log().into_iter().map(|l| l.text).filter(|t| !t.is_empty()));
+    }
+    // The first walks there and stops, the second never walks, the third
+    // was taken out mid-walk and heard nothing after.
+    assert_eq!(out, ["1 true true 0", "2 false true 0", "3 true false 0"]);
+}
