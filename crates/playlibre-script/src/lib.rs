@@ -979,6 +979,12 @@ impl ScriptRuntime {
 
     /// Fires `player`'s character event with its new `model`.
     pub fn character_added(&self, player: InstanceId, model: InstanceId) -> Vec<ScriptError> {
+        if let Err(err) = lenient::watch_character(&self.lua, model) {
+            bindings::host(&self.lua)
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: "Outfits".to_owned(), message: err.to_string() });
+        }
         self.each(|lua| {
             bindings::fire_with_instance(lua, bindings::SignalKind::CharacterAdded(player), model)
         })

@@ -85,12 +85,15 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     lua.enable_jit(false);
     static LAYER: OnceLock<Vec<u8>> = OnceLock::new();
     static MORE: OnceLock<Vec<u8>> = OnceLock::new();
+    static OUTFITS: OnceLock<Vec<u8>> = OnceLock::new();
     let layer = load(lua, &LAYER, include_str!("lenient.luau"), "=playlibre.lenient");
     let more = load(lua, &MORE, include_str!("api.luau"), "=playlibre.api");
+    let outfits = load(lua, &OUTFITS, include_str!("outfits.luau"), "=playlibre.outfits");
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
     more?.call::<()>((layer.clone(), lua.globals()))?;
+    outfits?.call::<()>((layer.clone(), lua.globals()))?;
     layer.set(
         "enum_item",
         lua.create_function(|lua, (name, value, enum_type, enum_name): (String, i64, Value, String)| {
@@ -873,6 +876,13 @@ pub(crate) fn new_index(
         let _ = host.tree.borrow_mut().set_extra(id, key, None);
     }
     store(lua, instance_key(id), Value::UserData(obj), key, value, groups, in_database)
+}
+
+/// Puts accessories that scripts drop into the character `model` on it
+/// (see `watch` in outfits.luau).
+pub(crate) fn watch_character(lua: &Lua, model: InstanceId) -> mlua::Result<()> {
+    let watch: Function = layer(lua)?.get("watch_character")?;
+    watch.call::<()>(crate::bindings::push_instance(lua, model)?)
 }
 
 /// The lenient value of `key` on a service object (one that isn't an
