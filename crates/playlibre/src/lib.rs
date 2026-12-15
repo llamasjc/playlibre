@@ -113,6 +113,8 @@ mod server;
 mod shader_cache;
 mod shared_on_hub;
 #[cfg(feature = "app")]
+mod private_join;
+#[cfg(feature = "app")]
 mod smoke;
 #[cfg(feature = "app")]
 mod social;
@@ -599,6 +601,9 @@ fn open(args: Vec<String>) {
         update::start();
     }
     hub_assets::start(&playlibre_hub::hub_address());
+    if !smoke {
+        private_join::use_hub_relay(playlibre_hub::hub_address());
+    }
     if !MOBILE && !smoke {
         // Play buttons on the website open this copy of the app.
         url_handler::register();

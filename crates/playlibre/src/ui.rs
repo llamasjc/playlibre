@@ -2095,6 +2095,10 @@ fn game_logs(ctx: &egui::Context, editor: &mut Editor, engine: &mut EngineState)
     }
 }
 
+/// Why a player can't join a community server.
+const COMMUNITY_HIDDEN: &str = "Community servers are run by other players on their own computers, \
+     so they are only open to signed-in players 13 and over. Play on a PlayLibre server instead.";
+
 fn pause_settings(
     ui: &mut egui::Ui,
     editor: &mut Editor,
@@ -2108,6 +2112,8 @@ fn pause_settings(
             ui.add_space(10.0);
         }
         crate::voice::toggle(ui);
+        ui.add_space(6.0);
+        crate::private_join::toggle(ui, editor.platform.under_13());
         ui.add_space(10.0);
         crate::game_menu::access_picker(ui, true);
         if editor.platform.is_admin()
@@ -4792,11 +4798,21 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     ),
                     "Hosting".to_owned(),
                 ),
+                Action::Join { .. }
+                    if editor.platform.community_hidden()
+                        && editor.platform.social.joined.as_ref().is_some_and(crate::browse::is_community) =>
+                {
+                    editor.platform.social.joined = None;
+                    (Err(COMMUNITY_HIDDEN.to_owned()), String::new())
+                }
                 Action::Join { address, name } if playlibre_net::is_join_code(address) => {
                     let name =
                         me.as_deref().unwrap_or(if name.is_empty() { "Player" } else { name.as_str() });
+                    let private = editor
+                        .platform
+                        .private_join(editor.platform.social.joined.as_ref(), crate::private_join::on());
                     let tunnel = crate::identity().and_then(|me| {
-                        playlibre_net::JoinTunnel::start(&me, playlibre_net::Network::Internet, address)
+                        playlibre_net::JoinTunnel::start(&me, crate::private_join::network(private), address)
                     });
                     match tunnel {
                         Ok(tunnel) => {

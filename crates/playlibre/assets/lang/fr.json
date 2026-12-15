@@ -562,5 +562,8 @@
  "PlayLibre will open again on its own in a few seconds.": "PlayLibre se rouvrira tout seul dans quelques secondes.",
  "Game settings": "Paramètres du jeu",
  "Allow web requests": "Autoriser les requêtes web",
- "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "Permet aux scripts du serveur d'utiliser HttpService pour joindre des sites web, comme des webhooks ou des classements externes. Les ordinateurs des joueurs ne les envoient jamais, les adresses de réseaux privés sont refusées et chaque serveur peut en envoyer au plus {limit} par minute."
+ "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "Permet aux scripts du serveur d'utiliser HttpService pour joindre des sites web, comme des webhooks ou des classements externes. Les ordinateurs des joueurs ne les envoient jamais, les adresses de réseaux privés sont refusées et chaque serveur peut en envoyer au plus {limit} par minute.",
+ "Hide my IP address from community hosts": "Cacher mon adresse IP aux hôtes de la communauté",
+ "Join community servers through PlayLibre's relay, so whoever runs them never sees your address. It can add a little lag.": "Rejoindre les serveurs de la communauté via le relais de PlayLibre, pour que la personne qui les fait tourner ne voie jamais ton adresse. Cela peut ajouter un peu de latence.",
+ "You join through PlayLibre's relay, so whoever runs this server can't see your IP address.": "Tu passes par le relais de PlayLibre : la personne qui fait tourner ce serveur ne peut pas voir ton adresse IP."
 }

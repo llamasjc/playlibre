@@ -562,5 +562,8 @@
  "PlayLibre will open again on its own in a few seconds.": "PlayLibre 会在几秒后自动重新打开。",
  "Game settings": "游戏设置",
  "Allow web requests": "允许网络请求",
- "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "让服务器脚本使用 HttpService 访问网站，例如 webhook 和外部排行榜。玩家的电脑从不发送这些请求，私有网络地址会被拒绝，每台服务器每分钟最多发送 {limit} 个。"
+ "Lets server scripts use HttpService to reach websites, such as webhooks and outside leaderboards. Players' computers never send them, private network addresses are refused, and each server may send at most {limit} a minute.": "让服务器脚本使用 HttpService 访问网站，例如 webhook 和外部排行榜。玩家的电脑从不发送这些请求，私有网络地址会被拒绝，每台服务器每分钟最多发送 {limit} 个。",
+ "Hide my IP address from community hosts": "向社区服主隐藏我的 IP 地址",
+ "Join community servers through PlayLibre's relay, so whoever runs them never sees your address. It can add a little lag.": "通过 PlayLibre 的中继加入社区服务器，运行服务器的人永远看不到你的地址。可能会稍有延迟。",
+ "You join through PlayLibre's relay, so whoever runs this server can't see your IP address.": "你通过 PlayLibre 的中继加入，运行此服务器的人看不到你的 IP 地址。"
 }

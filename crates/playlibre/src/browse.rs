@@ -550,6 +550,9 @@ impl Platform {
             self.account_status = Some(result);
         }
         self.family.tick();
+        if self.community_hidden() {
+            self.servers.retain(|s| !is_community(s));
+        }
         let taken = self.security_found.lock().unwrap().take();
         match taken {
             Some(Ok(security)) => self.security = Some(security),
@@ -2333,6 +2336,30 @@ impl Platform {
     }
 
     /// The live servers the Hub listed last.
+    /// Whether community servers are kept from this player: under-13
+    /// accounts, and players whose age the app doesn't know (not signed in,
+    /// or their birthday not loaded yet). Those servers run on strangers'
+    /// computers, so children only play on PlayLibre's own and their
+    /// friends'.
+    pub fn community_hidden(&self) -> bool {
+        self.account.is_none() || self.family.family.as_ref().is_none_or(|f| f.under_13 || !f.has_birthday)
+    }
+
+    /// Whether the signed-in player is under 13, as the Hub says.
+    pub fn under_13(&self) -> bool {
+        self.family.family.as_ref().is_some_and(|f| f.under_13)
+    }
+
+    /// Whether joining goes through a relay only, so the host never sees
+    /// this player's address: always for community servers when the
+    /// player keeps their address private (the usual), and for anyone's
+    /// server but PlayLibre's own when the player is under 13.
+    pub fn private_join(&self, server: Option<&ServerInfo>, keep_private: bool) -> bool {
+        let official = server.is_some_and(|s| s.hub_server || s.kind == playlibre_hub::HostKind::Official);
+        let community = server.is_some_and(is_community);
+        !official && ((community && keep_private) || self.family.family.as_ref().is_some_and(|f| f.under_13))
+    }
+
     pub fn servers(&self) -> &[ServerInfo] {
         &self.servers
     }
@@ -2821,4 +2848,9 @@ pub(crate) fn ago(secs: i64) -> String {
         s => (s / 86_400, "day"),
     };
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// A server a player runs for their community, not one of PlayLibre's own.
+pub fn is_community(server: &ServerInfo) -> bool {
+    server.kind == playlibre_hub::HostKind::Community && !server.hub_server
 }

@@ -98,6 +98,9 @@ pub struct Social {
     presence_at: Option<Instant>,
     presence_sent: Option<(bool, Option<String>, Option<String>, String)>,
     pinger: Option<Pinger>,
+    /// Pings community hosts through a relay, so they don't learn this
+    /// player's address before they even join.
+    private_pinger: Option<Pinger>,
     pinged: HashMap<String, Instant>,
     /// The last signed time, so every one is newer.
     clock: i64,
@@ -123,14 +126,21 @@ impl Social {
     }
 
     /// The round trip to a server's host in milliseconds, once measured.
-    /// Asks for a new measure when the last one is old.
-    pub fn ping(&mut self, code: &str) -> Option<Result<u32, String>> {
-        if self.pinger.is_none() {
-            self.pinger = Pinger::start(Network::Internet).ok();
+    /// Asks for a new measure when the last one is old. `private` pings
+    /// through a relay, as a private join would go.
+    pub fn ping(&mut self, code: &str, private: bool) -> Option<Result<u32, String>> {
+        let (slot, network) = if private {
+            (&mut self.private_pinger, Network::Private)
+        } else {
+            (&mut self.pinger, Network::Internet)
+        };
+        if slot.is_none() {
+            *slot = Pinger::start(network).ok();
         }
-        let pinger = self.pinger.as_ref()?;
-        if self.pinged.get(code).is_none_or(|at| at.elapsed() > PING_EVERY) {
-            self.pinged.insert(code.to_owned(), Instant::now());
+        let pinger = slot.as_ref()?;
+        let key = format!("{}{code}", if private { "private:" } else { "" });
+        if self.pinged.get(&key).is_none_or(|at| at.elapsed() > PING_EVERY) {
+            self.pinged.insert(key, Instant::now());
             pinger.ping(code);
         }
         pinger.result(code).map(|r| r.map(|d| d.as_millis().max(1) as u32))

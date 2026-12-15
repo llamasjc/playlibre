@@ -503,7 +503,8 @@ fn server_row(ui: &mut egui::Ui, platform: &mut Platform, server: &ServerInfo, k
         .iter()
         .map(|f| (f.name.clone(), f.look.clone()))
         .collect();
-    let ping = platform.social.ping(&server.code);
+    let private = platform.private_join(Some(server), crate::private_join::on());
+    let ping = platform.social.ping(&server.code, private);
     let mut join = false;
     let frame = egui::Frame::new()
         .fill(if friends.is_empty() { theme::CARD } else { theme::CARD.lerp_to_gamma(theme::LINK, 0.14) })
@@ -566,6 +567,11 @@ fn server_row(ui: &mut egui::Ui, platform: &mut Platform, server: &ServerInfo, k
                                 t("Not enough players have played on this host's servers to rank them yet."),
                             );
                         }
+                    }
+                    if private {
+                        ui.label(RichText::new(icon::SHIELD_CHECK).small().color(theme::GREEN)).on_hover_text(t(
+                            "You join through PlayLibre's relay, so whoever runs this server can't see your IP address.",
+                        ));
                     }
                     if !server.hub_server
                         && ui.small_button(icon::FLAG).on_hover_text(t("Report this server")).clicked()
@@ -1216,7 +1222,8 @@ fn game_page(
             let mut keyed: Vec<(u32, ServerInfo)> = servers
                 .into_iter()
                 .map(|s| {
-                    let ms = match platform.social.ping(&s.code) {
+                    let private = platform.private_join(Some(&s), crate::private_join::on());
+                    let ms = match platform.social.ping(&s.code, private) {
                         Some(Ok(ms)) => ms,
                         _ => u32::MAX,
                     };
