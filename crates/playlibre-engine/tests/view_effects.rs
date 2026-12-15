@@ -60,6 +60,23 @@ fn tone_mapping_and_exposure_come_from_lighting() {
 }
 
 #[test]
+fn bloom_leaves_sunlit_parts_alone() {
+    // Sunlit white as the camera sees it: 10,000 lux over pi, at the
+    // default exposure.
+    let white = 10_000.0 / std::f32::consts::PI * bevy::camera::Exposure::default().exposure();
+    assert!((white - playlibre_engine::view_effects::SUNLIT_WHITE).abs() < 0.05, "sunlit white is {white}");
+    let mut tree = InstanceTree::new();
+    let lighting = tree.service(ClassKind::Lighting).unwrap();
+    let bloom = add(&mut tree, ClassKind::BloomEffect, lighting);
+    // The default threshold (2) is above anything the sun lights, even at
+    // Brightness 3 (1.5 times the sun).
+    let look = bloom_look(&tree).unwrap();
+    assert!(look.threshold > white * 1.5, "threshold {}", look.threshold);
+    tree.set(bloom, Property::Threshold, PropertyValue::Number(0.5)).unwrap();
+    assert!(bloom_look(&tree).unwrap().threshold < white, "a low threshold still makes sunlit parts glow");
+}
+
+#[test]
 fn atmosphere_thickens_with_density_and_haze() {
     let mut tree = InstanceTree::new();
     let lighting = tree.service(ClassKind::Lighting).unwrap();
