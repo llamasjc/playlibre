@@ -29,6 +29,8 @@ mod autosave;
 mod awards;
 #[cfg(feature = "app")]
 mod browse;
+#[cfg(all(test, feature = "app"))]
+mod browse_feel;
 #[cfg(feature = "app")]
 mod buy_credits;
 #[cfg(feature = "app")]
@@ -783,10 +785,19 @@ fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut last: Local<Option<std::time::Instant>>,
 ) {
-    const FRAME: std::time::Duration = std::time::Duration::from_micros(16_000);
-    let fast = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).is_some_and(|hz| hz >= 110_000);
-    if fast && let Some(rest) = last.and_then(|at| FRAME.checked_sub(at.elapsed())) {
-        std::thread::sleep(rest);
+    let hz = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).unwrap_or(60_000);
+    // A list following a finger or gliding on the menus gets every frame
+    // the screen can show.
+    let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
+    if hz >= 110_000 && !scrolling {
+        // Two of the screen's frames, less a little for the sleep running
+        // over: waiting a full 16 ms would sometimes miss the second one and
+        // show this frame one screen frame late, which judders.
+        let frame = std::time::Duration::from_micros(2_000_000_000 / hz as u64)
+            .saturating_sub(std::time::Duration::from_micros(1_500));
+        if let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed())) {
+            std::thread::sleep(rest);
+        }
     }
     *last = Some(std::time::Instant::now());
 }

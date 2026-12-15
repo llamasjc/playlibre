@@ -222,6 +222,12 @@ fn darker(c: Color32, k: f32) -> Color32 {
 /// Paints a game's [`blocks`] over `rect`: a little sky, the grass and the
 /// cubes, as big as fits in the middle.
 pub(crate) fn paint_blocks(painter: &egui::Painter, rect: egui::Rect, id: &str) {
+    // Thousands of points of bubbles and cubes: worked out once per game
+    // and size, then moved to where the tile is now.
+    theme::kept(painter, ("blocks", id), rect, |painter, rect| paint_blocks_now(painter, rect, id));
+}
+
+fn paint_blocks_now(painter: &egui::Painter, rect: egui::Rect, id: &str) {
     let (heights, colour) = blocks(id);
     theme::paint_bubbles(&painter.with_clip_rect(rect.shrink(0.5)), rect);
     let unit = (rect.width() / 8.0).min(rect.height() / 7.5);
@@ -403,7 +409,7 @@ impl Menu {
         let whole = ctx.viewport_rect();
         let back = ui.painter().with_clip_rect(whole);
         back.rect_filled(whole, 0.0, theme::BACK);
-        theme::paint_sky(&back, whole);
+        theme::kept(&back, "sky", whole, theme::paint_sky);
         // The top bar, a sheet of sky-tinted glass: the mark (Home), the
         // tabs, and on the right Search and who you play as.
         let phone = theme::is_phone(screen);
@@ -456,7 +462,8 @@ impl Menu {
             if shown < 1.0 {
                 ui.add_space(16.0 * (1.0 - shown));
             }
-            egui::ScrollArea::vertical().id_salt("home-page").auto_shrink([false, false]).show(ui, |ui| {
+            let area = egui::ScrollArea::vertical().scroll_source(crate::fling::menu_lists());
+            let page = area.id_salt("home-page").auto_shrink([false, false]).show(ui, |ui| {
                 let name = self.name.trim().to_owned();
                 if let Some(why) = platform.weak_password() {
                     platform.new_password_ui(ui, &why);
@@ -521,6 +528,9 @@ impl Menu {
                     crate::report::status(ui, error);
                 }
             });
+            #[cfg(test)]
+            crate::hub_home::seen("page", page.inner_rect, page.state.offset);
+            let _ = page;
         });
         if let Some(at) = self.donated {
             let left = 4.0 - (now - at) as f32;
