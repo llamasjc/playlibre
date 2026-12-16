@@ -219,3 +219,75 @@ fn reset_takes_off_other_accessories() {
     has(&log, "kept true");
     has(&log, "gone true");
 }
+
+fn labels(s: &PlaySession, eye: Vec3) -> Vec<playlibre_engine::labels::Label> {
+    let tree = s.runtime().tree().borrow();
+    let own = s.character().map(|c| c.model);
+    playlibre_engine::labels::labels(&tree, eye, s.local_player(), own)
+}
+
+/// Names and health bars over characters follow their humanoids'
+/// settings, and the player's own character has none.
+#[test]
+fn name_and_health_labels_follow_the_settings() {
+    let mut s = session();
+    run(
+        &mut s,
+        r#"
+        local function npc(name, x)
+            local m = character:Clone()
+            m.Name = name
+            for _, d in m:GetDescendants() do if d:IsA("BasePart") then d.Anchored = true end end
+            m.Parent = workspace
+            m:PivotTo(CFrame.new(x, 3, 30))
+            return m.Humanoid
+        end
+        npc("Guard", 0)
+        local hurt = npc("Hurt", 6); hurt.Health = 40
+        local hidden = npc("Hidden", -6); hidden.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        local short = npc("Short", 12); short.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.Subject
+        short.NameDisplayDistance = 5
+        local always = npc("Always", -12); always.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOn
+        always.DisplayName = "Captain"
+        local never = npc("Never", 18); never.Health = 10
+        never.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+        "#,
+        3,
+    );
+    let eye = Vec3::new(0.0, 5.0, 0.0);
+    let got = labels(&s, eye);
+    let tree = s.runtime().tree().clone();
+    let shown: Vec<(String, Option<String>, Option<f32>)> = got
+        .iter()
+        .map(|l| {
+            let model = tree.borrow().parent(l.humanoid).unwrap().unwrap();
+            (tree.borrow().name(model).unwrap().to_owned(), l.name.clone(), l.health)
+        })
+        .collect();
+    let find = |n: &str| shown.iter().find(|(m, _, _)| m == n).cloned();
+    assert_eq!(find("Guard"), Some(("Guard".into(), Some("Guard".into()), None)), "{shown:?}");
+    assert_eq!(find("Hurt"), Some(("Hurt".into(), Some("Hurt".into()), Some(0.4))), "{shown:?}");
+    assert_eq!(find("Hidden"), None, "{shown:?}");
+    assert_eq!(find("Short"), None, "too far for its own 5 studs: {shown:?}");
+    assert_eq!(find("Always"), Some(("Always".into(), Some("Captain".into()), Some(1.0))), "{shown:?}");
+    assert_eq!(find("Never").map(|f| f.2), Some(None), "{shown:?}");
+    assert!(shown.iter().all(|(m, _, _)| m != "Player1"), "no label on your own character: {shown:?}");
+
+    // The viewer's own name distance shortens everyone else's labels.
+    run(&mut s, "player.NameDisplayDistance = 10", 1);
+    let got = labels(&s, eye);
+    assert!(got.iter().all(|l| l.name.is_none()), "{got:?}");
+
+    // A wall hides labels behind it.
+    run(
+        &mut s,
+        r#"player.NameDisplayDistance = 100
+        local wall = Instance.new("Part")
+        wall.Anchored = true
+        wall.Size = Vector3.new(100, 30, 1)
+        wall.Position = Vector3.new(0, 5, 15)
+        wall.Parent = workspace"#,
+        1,
+    );
+    assert!(labels(&s, eye).is_empty(), "behind the wall");
+}

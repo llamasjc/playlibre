@@ -761,6 +761,15 @@ pub fn editor_ui(
                 if let Some(hit) = gui::billboards(ui, &tree_rc.borrow(), (cam, gt), gui_root, selected, &mut boxes) {
                     gui_hit = Some(hit);
                 }
+                // Names and health bars over other characters' heads.
+                if playing && let Some(session) = engine.session.as_ref() {
+                    let tree = tree_rc.borrow();
+                    let eye = gt.translation();
+                    let eye = playlibre_instance::Vec3::new(eye.x, eye.y, eye.z);
+                    let own = session.character().map(|c| c.model);
+                    let labels = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own);
+                    gui::overhead_labels(ui, (cam, gt), &labels);
+                }
             }
             // Nothing covers the 3D view unless the game's GUI says so below.
             playlibre_engine::view::VIEW_COVERED.store(false, std::sync::atomic::Ordering::Relaxed);
