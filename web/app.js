@@ -4977,6 +4977,7 @@ const COPYRIGHT = 'copyright@playlibre.net';
 const LEGAL = 'legal@playlibre.net';
 const STRIKES_TO_BAN = 3;
 const DMCA_AGENT = { name: '', address: '', phone: '' };
+const OPERATOR = { name: '', address: '', law: '' };
 
 function agentBlock() {
   const lines = [DMCA_AGENT.name, DMCA_AGENT.address, DMCA_AGENT.phone].filter(Boolean);
@@ -5126,8 +5127,9 @@ function terms() {
   const mail = () => el('a', { href: `mailto:${COPYRIGHT}` }, COPYRIGHT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Terms'),
-    p(el('span', { class: 'soft' }, 'Last updated 15 December 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 16 December 2026')),
     p('These terms cover the PlayLibre app, this website and the PlayLibre Hub. By making an account or using them you agree to them and to the ', el('a', { href: '/privacy' }, 'privacy policy'), '.'),
+    OPERATOR.name && p(`PlayLibre is run by ${[OPERATOR.name, OPERATOR.address].filter(Boolean).join(', ')}.`),
     h('Accounts'),
     p('Players under 13 need a parent\'s approval. Keep your password to yourself; you are responsible for what your account does.'),
     h('Your content'),
@@ -5145,10 +5147,15 @@ function terms() {
     h('Copyright'),
     p('Send copyright notices with the ', el('a', { href: '/copyright' }, 'copyright form'), ' or by email to our designated agent. Creators can answer a notice with a counter notice from the same page. Accounts with ', String(STRIKES_TO_BAN), ' notices upheld are closed.'),
     agentBlock(),
+    h('Illegal content'),
+    p('Anyone can report illegal content, with or without an account, by emailing ', el('a', { href: `mailto:${LEGAL}` }, LEGAL), ' with where it is and why it is illegal. Players can also use Report in the app or on the website. We tell you what we decided and why, and you can ask us to look again.'),
+    h('Closing accounts'),
+    p('You can close your account at any time on your profile. We can suspend or close accounts that break these terms; you are told why, and can appeal.'),
     h('Law enforcement'),
     p('Law enforcement requests go to ', el('a', { href: `mailto:${LEGAL}` }, LEGAL), '. We share account information only with valid legal process, except in an emergency involving danger of death or serious injury. We report child sexual abuse material to NCMEC.'),
     h('Other'),
     p('PlayLibre is provided as is, without warranty, and to the extent the law allows we are not liable for losses from using it. When these terms change, the new ones go on this page with a new date.'),
+    OPERATOR.law && p(`These terms are governed by the laws of ${OPERATOR.law}, without taking away protections your own country's law gives you.`),
     h('Contact'),
     p(el('a', { href: `mailto:${CONTACT}` }, CONTACT)));
 }

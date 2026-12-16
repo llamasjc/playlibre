@@ -17,6 +17,10 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Sign-in emails** when an account signs in from a new address.
 - **Sales tax:** Stripe Tax and Terms consent at checkout, when turned on.
 - **iOS privacy manifest**, `security.txt`, and checked backups.
+- **Security emails** when a password, email or two-step sign-in changes,
+  or an account is closed.
+- **Terms:** who runs PlayLibre, governing law, reporting illegal content
+  without an account, and closing accounts.
 - **Play in browser:** drawn with WebGPU where the browser has it, and
   WebGL 2 everywhere else.
 - **Dedicated servers:** the Hub's game servers are the app built without
