@@ -694,7 +694,11 @@ pub fn editor_ui(
     } else {
         editor.typing = None;
     }
-    let mut boxes = gui::TextBoxes { typing: editor.typing, ..Default::default() };
+    let mut boxes = gui::TextBoxes {
+        typing: editor.typing,
+        navigated: engine.session.as_ref().and_then(|s| s.gui_selected()),
+        ..Default::default()
+    };
     // Pictures are looked for beside the game, then in the games folder;
     // files named by asset number in an `assets` folder in any of these.
     let mut folders = Vec::new();
@@ -1037,6 +1041,13 @@ pub fn editor_ui(
             });
         session.set_mouse(ray);
     }
+    // A game's own pointer picture, drawn over everything while over the view.
+    let cursor_drawn = playing
+        && !editor.paused
+        && pointer
+            .zip(engine.session.as_ref().and_then(|s| s.mouse_icon()))
+            .is_some_and(|(at, icon)| over_view && gui::draw_cursor(&ctx, &icon, at));
+    playlibre_engine::view::CURSOR_DRAWN.store(cursor_drawn, std::sync::atomic::Ordering::Relaxed);
     let on_hotbar = hotbar_hit.iter().copied().find(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
 
     // GUI buttons: down when pressed on one, then up and a click when let go
@@ -1360,28 +1371,8 @@ fn text_field(
         actions.push(Action::FocusTextBox(None, false));
         return;
     };
-    let mut text = tree.get_string(id, Property::Text).unwrap_or_default().to_owned();
-    let size = tree.get_number(id, Property::TextSize).unwrap_or(14.0).max(1.0) as f32;
-    let c =
-        tree.get_color(id, Property::TextColor).unwrap_or(playlibre_instance::Color3::new(0.1, 0.16, 0.2));
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let hint = tree.get_string(id, Property::PlaceholderText).unwrap_or_default().to_owned();
-    let field = egui::TextEdit::singleline(&mut text)
-        .frame(egui::Frame::NONE)
-        .font(egui::FontId::proportional(size))
-        .text_color(Color32::from_rgb(byte(c.r), byte(c.g), byte(c.b)))
-        .hint_text(hint)
-        .horizontal_align(egui::Align::Center)
-        .vertical_align(egui::Align::Center);
-    let response = ui.put(rect, field);
-    if std::mem::take(&mut editor.focus_typing) {
-        response.request_focus();
-    }
-    if response.changed() {
-        let _ = tree.set(id, Property::Text, PropertyValue::String(text));
-    }
-    if response.lost_focus() {
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let focus = std::mem::take(&mut editor.focus_typing);
+    if let Some(enter) = gui::text_box_field(ui, tree, id, rect, focus) {
         actions.push(Action::FocusTextBox(None, enter));
     }
 }

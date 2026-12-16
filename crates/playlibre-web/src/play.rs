@@ -235,7 +235,8 @@ pub fn play_ui(
         web.typing = focused;
         web.focus_typing = focused.is_some();
     }
-    let mut boxes = gui::TextBoxes { typing: web.typing, ..Default::default() };
+    let mut boxes =
+        gui::TextBoxes { typing: web.typing, navigated: session.gui_selected(), ..Default::default() };
     let mut gui_hit: gui::GuiHit = None;
     let mut prompt_hits: Vec<(InstanceId, egui::Rect)> = Vec::new();
     let mut hotbar_hit: Vec<(usize, egui::Rect)> = Vec::new();
@@ -448,6 +449,11 @@ pub fn play_ui(
             }
         });
     session.set_mouse(ray);
+    // A game's own pointer picture, drawn over everything while over the view.
+    let cursor_drawn = !web.paused
+        && over_view
+        && pointer.zip(session.mouse_icon()).is_some_and(|(at, icon)| gui::draw_cursor(&ctx, &icon, at));
+    playlibre_engine::view::CURSOR_DRAWN.store(cursor_drawn, std::sync::atomic::Ordering::Relaxed);
     let on_hotbar = hotbar_hit.iter().copied().find(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
 
     // GUI buttons: down when pressed on one, then up and a click when let go
@@ -593,31 +599,8 @@ fn text_field(
         // It was hidden or removed: stop typing.
         return Some((None, false));
     };
-    let mut text = tree.get_string(id, Property::Text).unwrap_or_default().to_owned();
-    let size = tree.get_number(id, Property::TextSize).unwrap_or(14.0).max(1.0) as f32;
-    let c =
-        tree.get_color(id, Property::TextColor).unwrap_or(playlibre_instance::Color3::new(0.1, 0.16, 0.2));
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let hint = tree.get_string(id, Property::PlaceholderText).unwrap_or_default().to_owned();
-    let field = egui::TextEdit::singleline(&mut text)
-        .frame(egui::Frame::NONE)
-        .font(egui::FontId::proportional(size))
-        .text_color(Color32::from_rgb(byte(c.r), byte(c.g), byte(c.b)))
-        .hint_text(hint)
-        .horizontal_align(egui::Align::Center)
-        .vertical_align(egui::Align::Center);
-    let response = ui.put(rect, field);
-    if std::mem::take(&mut web.focus_typing) {
-        response.request_focus();
-    }
-    if response.changed() {
-        let _ = tree.set(id, Property::Text, PropertyValue::String(text));
-    }
-    if response.lost_focus() {
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
-        return Some((None, enter));
-    }
-    None
+    let focus = std::mem::take(&mut web.focus_typing);
+    gui::text_box_field(ui, tree, id, rect, focus).map(|enter| (None, enter))
 }
 
 /// Below the menu button: what was said, and a line to type in, opened

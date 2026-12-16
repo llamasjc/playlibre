@@ -1172,6 +1172,41 @@ impl ScriptRuntime {
         lenient::touch_controls_shown(&self.lua)
     }
 
+    /// The picture the mouse pointer should be drawn as, when a script
+    /// asked for one: UserInputService.MouseIcon, else the player's
+    /// Mouse.Icon, else the CursorIcon of the click detector the mouse is
+    /// over. `None` keeps the system pointer.
+    pub fn mouse_icon(&self) -> Option<String> {
+        let detectors = {
+            let tree = self.tree().borrow();
+            let detectors =
+                tree.descendants_of_class(tree.workspace(), playlibre_instance::ClassKind::ClickDetector);
+            detectors.iter().any(|&d| {
+                matches!(
+                    tree.get_extra(d, "CursorIcon"),
+                    Ok(Some(playlibre_instance::PropertyValue::String(s))) if !s.is_empty()
+                )
+            })
+        };
+        lenient::mouse_icon(&self.lua, detectors).filter(|s| !s.is_empty())
+    }
+
+    /// The GUI object a controller has selected (the GUI service's
+    /// SelectedObject), if any.
+    pub fn gui_selected(&self) -> Option<InstanceId> {
+        lenient::gui_selected(&self.lua)
+    }
+
+    /// Moves the controller's GUI selection: `"Up"`, `"Down"`, `"Left"` or
+    /// `"Right"` to the nearest selectable object that way (or the one its
+    /// NextSelection property names), `"Toggle"` to start (selecting the
+    /// first selectable object) or stop, and `"Clear"` to stop.
+    pub fn gui_navigate(&self, how: &str) -> Vec<ScriptError> {
+        let result = lenient::gui_navigate(&self.lua, how);
+        services::report(&self.lua, result);
+        bindings::take_errors(&self.lua)
+    }
+
     pub fn mouse_behavior(&self) -> MouseBehavior {
         let (name, shown) = lenient::mouse_behavior(&self.lua);
         let lock = match name.as_str() {

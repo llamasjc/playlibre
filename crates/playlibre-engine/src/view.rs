@@ -1149,6 +1149,10 @@ pub(crate) fn pack_mesh(mesh: &mut Mesh) {
 /// saves go to the game.
 pub static VIEW_COVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The host app drew a game's own mouse pointer picture this frame
+/// (UserInputService.MouseIcon and the like), so the system pointer hides.
+pub static CURSOR_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub static VIEW_FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set by the app while its own loading screen covers the whole view: the
@@ -3250,11 +3254,13 @@ fn forward_keys(
     mut rumbling: Local<bool>,
     mut pad_axes: Local<[Vec3; 4]>,
     mut labels_at: Local<f64>,
+    mut stick_was: Local<Option<crate::devices::NavDirection>>,
 ) {
     use playlibre_instance::UserInputType;
     let phone = cfg!(any(target_os = "android", target_os = "ios"));
     let engine = &mut *engine;
     let Some(session) = engine.session.as_mut() else {
+        crate::devices::GUI_NAVIGATING.store(false, std::sync::atomic::Ordering::Relaxed);
         screen.touches.clear();
         screen.presses.clear();
         screen.buttons.clear();
@@ -3308,6 +3314,7 @@ fn forward_keys(
     screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
+    gui_navigation(session, &capture, &keys, pads(), &mut stick_was);
     let pad = crate::devices::read_pads(pads());
     for (key, down) in crate::devices::pad_buttons(pads()) {
         if down {
@@ -3393,6 +3400,54 @@ fn forward_keys(
     engine.log.extend(session.take_log());
 }
 
+/// Moving round the game's GUI with a controller (the d-pad or left stick
+/// to move, A to press, B to stop, the back button to start or stop) or the
+/// keyboard (`\` to start or stop, the arrow keys to move, Enter to press).
+fn gui_navigation<'a>(
+    session: &mut crate::session::PlaySession,
+    capture: &InputCapture,
+    keys: &ButtonInput<KeyCode>,
+    gamepads: impl IntoIterator<Item = &'a Gamepad>,
+    stick_was: &mut Option<crate::devices::NavDirection>,
+) {
+    let nav = crate::devices::read_nav(gamepads);
+    let keyboard = !capture.keyboard;
+    if session.gui_selected().is_some() {
+        // The stick moves once each time it's pushed a new way.
+        let mut way = nav.step.or(nav.stick.filter(|w| *stick_was != Some(*w)));
+        if keyboard {
+            for (key, w) in ARROWS {
+                if keys.just_pressed(key) {
+                    way = Some(w);
+                }
+            }
+        }
+        if let Some(way) = way {
+            session.gui_navigate(way.name());
+        }
+        if nav.press || (keyboard && keys.just_pressed(KeyCode::Enter)) {
+            session.gui_press_selected();
+        }
+        if nav.back {
+            session.gui_navigate("Clear");
+        }
+    }
+    *stick_was = nav.stick;
+    if nav.toggle || (keyboard && keys.just_pressed(KeyCode::Backslash)) {
+        session.gui_navigate("Toggle");
+    }
+    let navigating = session.gui_selected().is_some();
+    crate::devices::GUI_NAVIGATING.store(navigating, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The arrow keys, and the way each moves round the GUI.
+const ARROWS: [(KeyCode, crate::devices::NavDirection); 4] = [
+    (KeyCode::ArrowUp, crate::devices::NavDirection::Up),
+    (KeyCode::ArrowDown, crate::devices::NavDirection::Down),
+    (KeyCode::ArrowLeft, crate::devices::NavDirection::Left),
+    (KeyCode::ArrowRight, crate::devices::NavDirection::Right),
+];
+
 /// WASD relative to where the camera faces, Space to jump.
 #[allow(clippy::too_many_arguments)]
 fn play_input(
@@ -3436,31 +3491,34 @@ fn play_input(
     if capture.keyboard || modes.keys_off {
         return;
     }
+    // While moving round the GUI the arrow keys are the GUI's.
+    let navigating = crate::devices::gui_navigating();
+    let pressed = |key: KeyCode| keys.pressed(key) && !(navigating && ARROWS.iter().any(|(k, _)| *k == key));
     // Relative to where the camera looks, flattened onto the ground.
     let forward = Vec3::new(look.x, 0.0, look.z).try_normalize().unwrap_or(Vec3::NEG_Z);
     let right = Vec3::new(-forward.z, 0.0, forward.x);
     let mut dir = Vec3::ZERO;
-    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+    if pressed(KeyCode::KeyW) || pressed(KeyCode::ArrowUp) {
         dir += forward;
     }
-    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+    if pressed(KeyCode::KeyS) || pressed(KeyCode::ArrowDown) {
         dir -= forward;
     }
-    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+    if pressed(KeyCode::KeyD) || pressed(KeyCode::ArrowRight) {
         dir += right;
     }
-    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+    if pressed(KeyCode::KeyA) || pressed(KeyCode::ArrowLeft) {
         dir -= right;
     }
     let dir = dir.normalize_or_zero();
     let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| {
-        (plus.iter().any(|k| keys.pressed(*k)) as i32 - minus.iter().any(|k| keys.pressed(*k)) as i32) as f32
+        (plus.iter().any(|k| pressed(*k)) as i32 - minus.iter().any(|k| pressed(*k)) as i32) as f32
     };
     if dir != Vec3::ZERO {
         input.0.move_dir = playlibre_instance::Vec3::new(dir.x, 0.0, dir.z);
         tilt(&mut input.0);
     }
-    input.0.jump |= keys.pressed(KeyCode::Space);
+    input.0.jump |= pressed(KeyCode::Space);
     let throttle = axis([KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
     let steer = axis([KeyCode::KeyD, KeyCode::ArrowRight], [KeyCode::KeyA, KeyCode::ArrowLeft]);
     if throttle != 0.0 {
@@ -3898,7 +3956,8 @@ fn lock_cursor(
         let lock = window.focused && (first || (turning && !WEB) || scripted != MouseLock::Free);
         let mode =
             if lock { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
-        let visible = !playing || (asked.shown && !first && !turning);
+        let drawn = CURSOR_DRAWN.load(std::sync::atomic::Ordering::Relaxed);
+        let visible = !playing || (asked.shown && !first && !turning && !drawn);
         if cursor.grab_mode != mode {
             cursor.grab_mode = mode;
         }

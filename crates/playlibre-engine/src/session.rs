@@ -1849,6 +1849,37 @@ impl PlaySession {
         self.runtime.mouse_behavior()
     }
 
+    /// The picture the mouse pointer is drawn as, if a script asked for one
+    /// (see [`playlibre_script::ScriptRuntime::mouse_icon`]).
+    pub fn mouse_icon(&self) -> Option<String> {
+        self.runtime.mouse_icon()
+    }
+
+    /// The GUI object a controller has selected (the GUI service's
+    /// SelectedObject), if any.
+    pub fn gui_selected(&self) -> Option<InstanceId> {
+        self.runtime.gui_selected()
+    }
+
+    /// Moves the controller's GUI selection (see
+    /// [`playlibre_script::ScriptRuntime::gui_navigate`]).
+    pub fn gui_navigate(&mut self, how: &str) {
+        let errors = self.runtime.gui_navigate(how);
+        self.collect(errors);
+    }
+
+    /// A controller's A button (or Enter) on the selected GUI object: a
+    /// button is clicked, a text box takes the keyboard.
+    pub fn gui_press_selected(&mut self) {
+        let Some(id) = self.gui_selected() else { return };
+        let class = self.runtime.tree().borrow().class(id);
+        match class {
+            Ok(c) if c.is_button() => self.click_button(id),
+            Ok(ClassKind::TextBox) => self.focus_text_box(Some(id), false),
+            _ => {}
+        }
+    }
+
     /// Whether the game wants the on-screen stick and jump button.
     pub fn touch_controls_shown(&self) -> bool {
         self.runtime.touch_controls_shown()
