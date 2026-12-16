@@ -1214,6 +1214,14 @@ fn stop_on_exit(
 ) {
     if exits.read().next().is_some() {
         ui::end_session(&mut engine, &mut editor);
+        // Leaving tells the host; the tunnel gets a moment to carry that
+        // and hang up before the app is gone, so the player leaves the
+        // game now and isn't left standing in it.
+        for tunnel in [editor.tunnel.take(), editor.edit_tunnel.take()].into_iter().flatten() {
+            if let Tunnel::Join(tunnel) = tunnel {
+                tunnel.close(std::time::Duration::from_millis(1500));
+            }
+        }
     }
 }
 

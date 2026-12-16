@@ -23,7 +23,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -311,6 +311,8 @@ struct Status {
     guests: Mutex<std::collections::HashMap<SocketAddr, String>>,
     /// Connections open through the tunnel, by the other computer's id.
     open: Mutex<std::collections::HashMap<String, usize>>,
+    /// The tunnel's thread has ended (its endpoint closed).
+    finished: AtomicBool,
 }
 
 /// Connections open through a host's tunnel at once, from everyone.
@@ -368,6 +370,7 @@ where
         .enable_all()
         .build()
         .map_err(|e| format!("could not start networking: {e}"))?;
+    let done = status.clone();
     std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
@@ -383,6 +386,7 @@ where
             });
             // Dropping the runtime cancels every connection still open.
             runtime.shutdown_timeout(Duration::from_millis(500));
+            done.finished.store(true, Ordering::Relaxed);
         })
         .map_err(|e| format!("could not start networking: {e}"))?;
     Ok(stop)
@@ -1000,6 +1004,25 @@ impl JoinTunnel {
     pub fn connected(&self) -> bool {
         self.status.connections.load(Ordering::Relaxed) > 0
     }
+
+    /// Hangs up politely, waiting at most about `limit`: what the game
+    /// said last (that the player is leaving) reaches the host, and the
+    /// host hears the connection end at once rather than when it times
+    /// out. For when the app is closing, which would otherwise cut the
+    /// tunnel off mid-way. Drop the game's own connection first.
+    pub fn close(self, limit: Duration) {
+        let until = std::time::Instant::now() + limit;
+        // The game hung up, so the tunnel ends once the host has too.
+        while self.connected() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = self.status.clone();
+        drop(self);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !status.finished.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1046,6 +1069,43 @@ mod tests {
         pinger.ping("lrx1notacode");
         std::thread::sleep(Duration::from_millis(300));
         assert!(pinger.result("lrx1notacode").unwrap().is_err());
+    }
+
+    #[test]
+    fn closing_a_join_tunnel_hangs_up_on_the_game_at_once() {
+        use std::io::{Read, Write};
+        // The hosted game: takes one connection and reads until it ends.
+        let game = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = game.local_addr().unwrap().port();
+        let host = HostTunnel::start(&Identity::generate(), Network::LocalOnly, port).unwrap();
+        let started = std::time::Instant::now();
+        let code = loop {
+            if let Some(code) = host.code() {
+                break code;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "no code");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let join = JoinTunnel::start(&Identity::generate(), Network::LocalOnly, &code).unwrap();
+        let mut player = std::net::TcpStream::connect(join.local_addr()).unwrap();
+        player.write_all(b"hello").unwrap();
+        let (mut at_game, _) = game.accept().unwrap();
+        at_game.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut got = [0u8; 5];
+        at_game.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        // The app closes: the game's connection first, then the tunnel.
+        player.write_all(b"bye").unwrap();
+        drop(player);
+        let closing = std::time::Instant::now();
+        join.close(Duration::from_millis(1500));
+        assert!(closing.elapsed() < Duration::from_secs(4), "closing took {:?}", closing.elapsed());
+        // Everything sent arrived, then the hang-up, without waiting for
+        // the connection to time out.
+        at_game.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut rest = Vec::new();
+        at_game.read_to_end(&mut rest).expect("the game heard the hang-up");
+        assert_eq!(rest, b"bye");
     }
 
     #[test]

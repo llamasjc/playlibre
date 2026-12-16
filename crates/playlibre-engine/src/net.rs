@@ -151,7 +151,7 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
-pub const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) const LOG_BACKLOG: usize = 5_000;
 const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
@@ -330,6 +330,8 @@ pub(crate) struct Conn {
     /// When something last came in, and when something last went out.
     heard: Instant,
     said: Instant,
+    /// When whole messages last came out of what had arrived.
+    progressed: Instant,
     /// Whether the other side sends keep-alives, so its silence means
     /// something.
     keeps_alive: bool,
@@ -476,6 +478,7 @@ impl Conn {
             safety: None,
             heard: Instant::now(),
             said: Instant::now(),
+            progressed: Instant::now(),
             keeps_alive: false,
             typed: false,
             lane: None,
@@ -499,13 +502,15 @@ impl Conn {
     }
 
     /// How long the other side has said nothing, counting only from when
-    /// everything it sent has been taken in (a computer busy with a big
-    /// world isn't reading, but the host isn't quiet).
+    /// this side last got through what it sent (a computer busy with a big
+    /// world isn't reading, but the host isn't quiet). Half a message left
+    /// over from a computer that went away mid-message doesn't count as
+    /// busy: nothing more of it is coming.
     fn silent_for(&self, now: Instant) -> Duration {
-        let busy = !self.wire_in.is_empty()
-            || !self.received.is_empty()
-            || self.parser.as_ref().is_some_and(|p| p.pending > 0);
-        if busy { Duration::ZERO } else { now.saturating_duration_since(self.heard) }
+        if self.parser.as_ref().is_some_and(|p| p.pending > 0) {
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(self.heard.max(self.progressed))
     }
 
     /// Whether the other side keeps alive and has been quiet for longer than `limit`.
@@ -866,6 +871,9 @@ impl Conn {
                 }
                 _ => {}
             }
+        }
+        if start > 0 || !messages.is_empty() {
+            self.progressed = Instant::now();
         }
         self.received.drain(..start);
         if self.closed {
@@ -1501,6 +1509,18 @@ pub(crate) struct Joined {
     moves_heard: bool,
     move_sent: Option<Instant>,
     fast_move: Option<(Instant, [f32; 7])>,
+}
+
+/// Leaving (Leave, closing the app, joining elsewhere) tells the host
+/// straight away, so the player doesn't stand in the game until their
+/// silence runs out.
+impl Drop for Joined {
+    fn drop(&mut self) {
+        if self.conn.ready() && !self.conn.closed {
+            self.conn.send(&json!({ "t": "bye" }));
+            self.conn.flush();
+        }
+    }
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -4511,6 +4531,12 @@ impl PlaySession {
                 if kind == "ka" {
                     peer.conn.keeps_alive = true;
                     continue;
+                }
+                // The player closed the game or the app: they leave now,
+                // not when their silence runs out.
+                if kind == "bye" {
+                    peer.conn.closed = true;
+                    break;
                 }
                 if kind == "got" {
                     peer.took(message.get("s").and_then(Json::as_u64).unwrap_or(0), now);

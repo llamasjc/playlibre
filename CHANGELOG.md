@@ -114,6 +114,10 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   part awake, render step bindings run after RenderStepped, a mouse button
   let go over a GUI is released, and lights fade in and out as they come
   and go instead of popping.
+- **Leaving games:** closing the app or leaving a joined game tells the
+  host at once, so the player leaves right away instead of standing in the
+  game. Players whose connection goes silent are let go after 10 seconds
+  (was 20), even when they vanish halfway through sending something.
 
 ## 0.1.39 (2026-12-06)
 
