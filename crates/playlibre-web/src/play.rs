@@ -268,6 +268,13 @@ pub fn play_ui(
                 {
                     gui_hit = Some(hit);
                 }
+                // Names and health bars over other characters' heads.
+                let tree = tree_rc.borrow();
+                let eye = gt.translation();
+                let eye = playlibre_instance::Vec3::new(eye.x, eye.y, eye.z);
+                let own = session.character().map(|c| c.model);
+                let labels = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own);
+                gui::overhead_labels(ui, (cam, gt), &labels);
             }
             playlibre_engine::view::VIEW_COVERED.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(root) = gui_root {
