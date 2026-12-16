@@ -180,3 +180,21 @@ fn a_sign_in_from_a_new_address_is_mailed() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(outbox.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn security_changes_are_mailed() {
+    let (_running, hub, outbox) = hub();
+    let key = [62u8; 32];
+    account(&hub, &outbox, &key, "careful", "correct horse battery");
+    outbox.lock().unwrap().clear();
+    hub.set_password(&seal_password_with(&key, "another long password", time() + 1, 19 * 1024, 2).unwrap())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        outbox.lock().unwrap().as_slice(),
+        [("careful@example.com".to_owned(), "password".to_owned())]
+    );
+    hub.close_account(&key).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(outbox.lock().unwrap().last().unwrap().1, "closed");
+}

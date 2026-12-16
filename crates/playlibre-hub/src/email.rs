@@ -333,7 +333,19 @@ pub(crate) async fn set_email(
         if known.is_none() {
             return Err((StatusCode::NOT_FOUND, "make the account first".into()));
         }
-        keep(&db, &mail, &set.player_id, &set.email)?
+        let old = email_of(&db, &set.player_id)
+            .filter(|(old, proved)| *proved && !old.eq_ignore_ascii_case(set.email.trim()));
+        let kept = keep(&db, &mail, &set.player_id, &set.email)?;
+        if let Some((old, _)) = old {
+            crate::security::notify_to(
+                &mail,
+                &old,
+                "email",
+                "Your PlayLibre email was changed",
+                "The email on your PlayLibre account was changed to another address.",
+            );
+        }
+        kept
     };
     post(mail, outgoing)
         .await

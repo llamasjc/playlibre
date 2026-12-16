@@ -262,10 +262,24 @@ pub struct CloseAccount {
     pub signature: String,
 }
 
-pub(crate) async fn close(State(db): State<Db>, Json(c): Json<CloseAccount>) -> Result<StatusCode, Failure> {
+pub(crate) async fn close(
+    State(db): State<Db>,
+    State(mail): State<std::sync::Arc<crate::Mail>>,
+    Json(c): Json<CloseAccount>,
+) -> Result<StatusCode, Failure> {
     check(&c.player_id, &delete_message(&c.player_id, c.time), &c.signature, c.time)?;
     let db = db.lock().unwrap();
+    let email = crate::email::email_of(&db, &c.player_id).filter(|(_, proved)| *proved);
     delete_account(&db, &c.player_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some((email, _)) = email {
+        crate::security::notify_to(
+            &mail,
+            &email,
+            "closed",
+            "Your PlayLibre account was closed",
+            "Your PlayLibre account and its data were deleted.",
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

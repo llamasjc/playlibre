@@ -361,6 +361,7 @@ pub(crate) fn check_password_set(set: &PasswordSet) -> Result<(), Failure> {
 
 pub(crate) async fn set_password(
     State(db): State<Db>,
+    State(mail): State<Arc<crate::Mail>>,
     Json(set): Json<PasswordSet>,
 ) -> Result<StatusCode, Failure> {
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
@@ -390,6 +391,16 @@ pub(crate) async fn set_password(
         return Err((StatusCode::CONFLICT, "a newer password is already set".into()));
     }
     store_password(&db, &set.player_id, &set).map_err(internal)?;
+    if last.is_some() {
+        crate::security::notify(
+            &db,
+            &mail,
+            &set.player_id,
+            "password",
+            "Your PlayLibre password was changed",
+            "The password on your PlayLibre account was changed.",
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
