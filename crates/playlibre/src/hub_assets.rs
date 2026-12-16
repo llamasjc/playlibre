@@ -31,6 +31,49 @@ fn start_at(hub: &str, dir: PathBuf) {
     let mut queue = QUEUE.lock().unwrap();
     queue.hub = hub.to_owned();
     pictures::set_hub_assets(dir, fetch);
+    pictures::set_library(look_up);
+}
+
+/// Library numbers waiting to be looked up on the Hub.
+static NUMBERS: Mutex<(VecDeque<String>, bool)> = Mutex::new((VecDeque::new(), false));
+
+fn look_up(number: String) {
+    let mut numbers = NUMBERS.lock().unwrap();
+    numbers.0.push_back(number);
+    if !numbers.1 {
+        numbers.1 = true;
+        std::thread::spawn(look_up_all);
+    }
+}
+
+/// Asks the Hub which file each library number is, one at a time.
+fn look_up_all() {
+    let client = HubClient::new(&QUEUE.lock().unwrap().hub);
+    loop {
+        let Some(number) = ({
+            let mut numbers = NUMBERS.lock().unwrap();
+            let next = numbers.0.pop_front();
+            numbers.1 = next.is_some();
+            next
+        }) else {
+            return;
+        };
+        let Ok(n) = number.parse::<u64>() else {
+            pictures::library_found(&number, None);
+            continue;
+        };
+        match client.library_item(n) {
+            Ok(item) => pictures::library_found(&number, item.map(|i| i.address())),
+            Err(_) => {
+                // Asked again later rather than counted as missing.
+                let number = number.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    pictures::library_retry(&number);
+                });
+            }
+        }
+    }
 }
 
 fn fetch(hash: String) {

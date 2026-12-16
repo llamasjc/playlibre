@@ -128,6 +128,7 @@ fn uploader_of(db: &Connection, kind: &str, target: &str) -> Option<String> {
         "game" => "SELECT author_id FROM games WHERE game_id = ?1",
         "item" => "SELECT creator_id FROM items WHERE item_id = ?1",
         "market" => "SELECT creator_id FROM market WHERE asset_id = ?1",
+        "asset" => "SELECT creator_id FROM library WHERE CAST(number AS TEXT) = ?1",
         _ => return None,
     };
     db.query_row(sql, params![target], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten()
@@ -509,5 +510,33 @@ mod tests {
         assert!(r.is_ok());
         reject(&db, r.unwrap(), "fair use").unwrap();
         assert!(file(&db, &Notice { good_faith: false, ..notice_for("g1") }).is_err());
+    }
+
+    #[test]
+    fn a_notice_holds_a_library_file() {
+        let db = crate::open_db(None).unwrap();
+        db.execute(
+            "INSERT INTO library (creator_id, kind, name, about, hash, ending, size, listed, created)
+             VALUES ('ann', 'image', 'Logo', '', 'h', 'png', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+        let shown = |db: &Connection| -> i64 {
+            db.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM library WHERE NOT {}",
+                    crate::hidden_sql("asset", "CAST(number AS TEXT)")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let id = file(&db, &Notice { kind: "asset".into(), ..notice_for("1") }).unwrap();
+        assert_eq!(notice(&db, id).unwrap().uploader_id, "ann");
+        assert_eq!(shown(&db), 1);
+        remove(&db, &Mail::Off, id).unwrap();
+        assert_eq!(shown(&db), 0);
+        assert!(file(&db, &Notice { kind: "asset".into(), ..notice_for("99") }).is_err());
     }
 }

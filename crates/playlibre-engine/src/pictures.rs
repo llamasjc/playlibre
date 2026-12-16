@@ -20,6 +20,9 @@
 //! (`rbxassetid://123`, or a web address ending `?id=123`). Those are
 //! looked for as `123.png` (or `.jpg`, or `123` with no ending) in an `assets` folder
 //! inside each of the folders, so a creator can drop in their own files.
+//! A number with no file beside the game is looked up in the creators'
+//! library on the Hub (see [`set_library`]): the Hub says which of its
+//! files the number is, and that file is fetched like any other Hub file.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -548,13 +551,124 @@ pub fn asset_folders() -> Vec<PathBuf> {
 }
 
 /// The file for asset number `id`: `id.ending` for the first of `endings`
-/// found, or else a file called just `id`.
+/// found, or else a file called just `id`, or else the creators' library
+/// file with that number (once the Hub has said which it is and it has
+/// arrived).
 pub fn find_asset(id: &str, endings: &[&str]) -> Option<Vec<u8>> {
+    beside_game(id, endings).or_else(|| match library_file(id) {
+        LibraryFile::Ready(bytes) => Some(bytes),
+        LibraryFile::Waiting | LibraryFile::Missing => None,
+    })
+}
+
+/// The file for asset number `id` in the game's own `assets` folders.
+fn beside_game(id: &str, endings: &[&str]) -> Option<Vec<u8>> {
     let folders = asset_folders();
     endings
         .iter()
         .find_map(|e| folders.iter().find_map(|dir| read_in(dir, &format!("{id}.{e}"))))
         .or_else(|| folders.iter().find_map(|dir| read_in(dir, id)))
+}
+
+/// Numbers looked up in the creators' library on the Hub.
+struct Library {
+    lookup: fn(String),
+    /// What the Hub said: the Hub file's address, or nothing by that number.
+    found: std::collections::HashMap<String, Option<String>>,
+    asked: std::collections::HashSet<String>,
+}
+
+static LIBRARY: Mutex<Option<Library>> = Mutex::new(None);
+
+/// The most numbers kept from the Hub's answers before they're forgotten.
+const LIBRARY_KEPT: usize = 20_000;
+
+/// Looks asset numbers with no file beside the game up in the creators'
+/// library: `lookup` is called once for each number (on whatever thread
+/// asked), and the answer comes back through [`library_found`].
+pub fn set_library(lookup: fn(String)) {
+    *LIBRARY.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Library { lookup, found: Default::default(), asked: Default::default() });
+}
+
+/// Whether `address` names a Hub file (`asset://<hash>.<ending>`).
+pub fn is_hub_address(address: &str) -> bool {
+    address.strip_prefix(HUB_ASSET).is_some_and(|rest| {
+        let (hash, ending) = rest.split_once('.').unwrap_or((rest, ""));
+        hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && ending.len() <= 8
+            && ending.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The Hub's answer for library number `number`: the address of its file
+/// (`asset://<hash>.<ending>`), or `None` when there is no such file.
+pub fn library_found(number: &str, address: Option<String>) {
+    {
+        let mut library = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(library) = library.as_mut() else { return };
+        if library.found.len() >= LIBRARY_KEPT {
+            library.found.clear();
+            library.asked.clear();
+        }
+        library.found.insert(number.to_owned(), address.filter(|a| is_hub_address(a)));
+    }
+    hub_asset_arrived();
+}
+
+/// Asking the Hub about `number` failed (no network, say): it is asked
+/// again the next time something wants it.
+pub fn library_retry(number: &str) {
+    {
+        let mut library = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(library) = library.as_mut() else { return };
+        library.asked.remove(number);
+    }
+    hub_asset_arrived();
+}
+
+/// The library file a number names, as far as is known now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryFile {
+    Ready(Vec<u8>),
+    /// Being looked up or fetched.
+    Waiting,
+    /// No such file, or no Hub to ask.
+    Missing,
+}
+
+/// The Hub address for library number `id`, once known.
+pub fn library_address(id: &str) -> Option<String> {
+    let library = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+    library.as_ref()?.found.get(id).cloned().flatten()
+}
+
+/// The creators' library file with number `id`, looking it up (and then
+/// fetching it) the first time.
+pub fn library_file(id: &str) -> LibraryFile {
+    if id.is_empty() || id.len() > 19 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return LibraryFile::Missing;
+    }
+    let address = {
+        let mut library = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(library) = library.as_mut() else { return LibraryFile::Missing };
+        match library.found.get(id) {
+            Some(Some(address)) => address.clone(),
+            Some(None) => return LibraryFile::Missing,
+            None => {
+                if library.asked.insert(id.to_owned()) {
+                    (library.lookup)(id.to_owned());
+                }
+                return LibraryFile::Waiting;
+            }
+        }
+    };
+    match address.strip_prefix(HUB_ASSET).and_then(hub_asset) {
+        Some(bytes) => LibraryFile::Ready(bytes),
+        None if HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()).is_some() => LibraryFile::Waiting,
+        None => LibraryFile::Missing,
+    }
 }
 
 /// A path relative to the folders or their `assets` folders.
@@ -586,9 +700,14 @@ pub fn animation_file(name: &str) -> playlibre_script::AnimationFile {
             None => AnimationFile::Missing,
         };
     }
-    match asset_id(name).and_then(|id| find_asset(&id, ANIMATION_ENDINGS)) {
-        Some(bytes) => AnimationFile::Ready(bytes),
-        None => AnimationFile::Missing,
+    let Some(id) = asset_id(name) else { return AnimationFile::Missing };
+    if let Some(bytes) = beside_game(&id, ANIMATION_ENDINGS) {
+        return AnimationFile::Ready(bytes);
+    }
+    match library_file(&id) {
+        LibraryFile::Ready(bytes) => AnimationFile::Ready(bytes),
+        LibraryFile::Waiting => AnimationFile::Waiting,
+        LibraryFile::Missing => AnimationFile::Missing,
     }
 }
 

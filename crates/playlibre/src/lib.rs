@@ -69,6 +69,8 @@ mod i18n;
 #[cfg(feature = "app")]
 mod images;
 #[cfg(feature = "app")]
+mod library;
+#[cfg(feature = "app")]
 mod loading;
 #[cfg(feature = "app")]
 mod market;

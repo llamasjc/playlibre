@@ -133,6 +133,12 @@ pub use limited::{
     RESALE_FEE, ResaleAction, ResaleChange, ResaleListing, TRADE_ITEMS, Trade, TradeAction, TradeChange,
     TradePiece, limited_message, resale_message, trade_message, trades_message,
 };
+mod library;
+pub use library::{
+    LIBRARY_PER_DAY, LIBRARY_PICTURE_SIDE, LibraryChange, LibraryItem, LibraryKind, LibraryUpload,
+    MAX_LIBRARY_ABOUT, MAX_LIBRARY_FILE, MAX_LIBRARY_NAME, check_library_file, library_change_message,
+    library_upload_message,
+};
 mod limits;
 mod manage;
 mod market;
@@ -1245,6 +1251,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     copyright::create_tables(&db)?;
     tax::create_tables(&db)?;
     scan::create_tables(&db)?;
+    library::create_tables(&db)?;
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
@@ -1337,6 +1344,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
     let squeezed = tower_http::compression::CompressionLayer::new();
     let shared = axum::extract::DefaultBodyLimit::max(MAX_MODEL * 3);
     let pictures = axum::extract::DefaultBodyLimit::max(media::MAX_UPLOAD * 2);
+    let library_files = axum::extract::DefaultBodyLimit::max(library::MAX_LIBRARY_FILE * 2);
     let saved = (
         tower_http::decompression::RequestDecompressionLayer::new(),
         axum::extract::DefaultBodyLimit::max(data::MAX_TRADE * 2 + 64 * 1024),
@@ -1373,6 +1381,9 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
                 .post(assets::put_asset)
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_ASSET + 1024)),
         )
+        .route("/library", get(library::list).post(library::upload).layer(library_files))
+        .route("/library/{number}", get(library::get_item).post(library::change))
+        .route("/creator/{id}/library", get(library::mine))
         .route("/official", get(assets::list_official))
         .route("/official/{name}", get(assets::official_place))
         .route("/accounts", get(find_people).post(update_account))
@@ -2199,11 +2210,11 @@ async fn report(
         return Err(too_many("reports"));
     }
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
-    if !["game", "item", "market", "comment", "message", "group", "post", "player", "server", "host"]
+    if !["game", "item", "market", "comment", "message", "group", "post", "player", "server", "host", "asset"]
         .contains(&report.kind.as_str())
     {
         return bad(
-            "only players, servers, games, items, marketplace items, comments, messages, groups and posts can be reported",
+            "only players, servers, games, items, marketplace items, library files, comments, messages, groups and posts can be reported",
         );
     }
     let server_id = report.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -2252,6 +2263,7 @@ async fn report(
         "host" => {
             "server_log WHERE host_id = ?1 AND game_id IN (SELECT game_id FROM games WHERE author_id = ?2)"
         }
+        "asset" => "library WHERE CAST(number AS TEXT) = ?1 AND removed = 0",
         _ => "messages WHERE message_id = ?1 AND to_id = ?2",
     };
     let exists: Option<i64> = db
@@ -2303,6 +2315,7 @@ pub fn reports(db: &Connection) -> Vec<Reported> {
                  CASE r.kind WHEN 'game' THEN (SELECT title FROM games WHERE game_id = r.target)
                              WHEN 'item' THEN (SELECT name FROM items WHERE item_id = r.target)
                              WHEN 'market' THEN (SELECT name FROM market WHERE asset_id = r.target)
+                             WHEN 'asset' THEN (SELECT name FROM library WHERE CAST(number AS TEXT) = r.target)
                              WHEN 'comment' THEN (SELECT text FROM game_comments WHERE comment_id = r.target)
                              WHEN 'group' THEN (SELECT name FROM groups WHERE group_id = r.target)
                              WHEN 'post' THEN (SELECT text FROM group_posts WHERE post_id = r.target)
@@ -2347,7 +2360,7 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
         "comment" => "DELETE FROM game_comments WHERE comment_id = ?1",
         "message" => "DELETE FROM messages WHERE message_id = ?1",
         "post" => "DELETE FROM group_posts WHERE post_id = ?1",
-        "group" | "market" => "",
+        "group" | "market" | "asset" => "",
         "server" => return community::shut_down(db, target, "taken down after reports", 0).map(|_| ()),
         "host" => return community::ban_host(db, target, "reported by a game's creator", 0),
         _ => return Err(format!("there are no {kind}s on a Hub")),
@@ -2355,6 +2368,7 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
     let gone = match kind {
         "group" => groups::delete_group(db, target),
         "market" => market::take_down(db, target),
+        "asset" => library::take_down(db, target),
         _ => db.execute(sql, params![target]),
     }
     .map_err(|e| e.to_string())?;

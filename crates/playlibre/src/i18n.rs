@@ -219,6 +219,7 @@ mod tests {
             include_str!("ui.rs"),
             include_str!("loading.rs"),
             include_str!("update_notice.rs"),
+            include_str!("library.rs"),
         ];
         let table = Language::Spanish.table();
         let mut missing = Vec::new();
