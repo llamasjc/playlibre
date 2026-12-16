@@ -237,7 +237,7 @@ Description=Back up the PlayLibre Hub
 [Service]
 Type=oneshot
 User=playlibre
-ExecStart=/bin/sh -c 'sqlite3 /var/lib/playlibre/hub.sqlite ".backup /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite" && find /var/lib/playlibre/backups -name "hub-*.sqlite" -mtime +14 -delete'
+ExecStart=/bin/sh -c 'f=/var/lib/playlibre/backups/hub-\$(date +%%F).sqlite; sqlite3 /var/lib/playlibre/hub.sqlite ".backup \$f" && sqlite3 "\$f" "PRAGMA integrity_check" | grep -qx ok && find /var/lib/playlibre/backups -name "hub-*.sqlite" -mtime +14 -delete'
 UNIT
 if [ -n "$BACKUP_TO" ]; then
     touch /etc/playlibre/rclone.conf

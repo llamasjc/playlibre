@@ -198,6 +198,31 @@ remote up with `sudo rclone config --config /etc/playlibre/rclone.conf`; a
 Uptime Kuma or Better Stack push URL every 5 minutes while the Hub answers,
 and `<url>/fail` when it doesn't.
 
+Each backup is checked with `PRAGMA integrity_check` before it is kept or
+copied. To restore one:
+
+```sh
+sudo systemctl stop playlibre-hub
+sudo -u playlibre cp /var/lib/playlibre/backups/hub-<date>.sqlite /var/lib/playlibre/hub.sqlite
+sudo rm -f /var/lib/playlibre/hub.sqlite-wal /var/lib/playlibre/hub.sqlite-shm
+sudo systemctl start playlibre-hub
+```
+
+On a new server, put `hub.key` back in `/var/lib/playlibre` (owned by
+`playlibre`, mode 600) before starting it.
+
+### Owners
+
+Owners need two-step sign-in on to moderate, see stats or make limited
+items. Players get an email when they sign in from a new address.
+
+### Sales tax and VAT
+
+`PLAYLIBRE_STRIPE_TAX=1` turns on Stripe Tax for Credits (turn it on in
+Stripe too, with your registrations); `PLAYLIBRE_STRIPE_TAX_CODE` sets the
+product's tax code. `PLAYLIBRE_STRIPE_TERMS=1` makes buyers accept the
+Terms at checkout (set the Terms URL in Stripe's public details first).
+
 ### Picture checks
 
 With `PLAYLIBRE_PHOTODNA_KEY` in `/etc/playlibre/mail.conf`, every uploaded

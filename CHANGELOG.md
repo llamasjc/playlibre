@@ -13,6 +13,10 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Picture checks:** uploads are checked with PhotoDNA when the Hub has a key.
 - **Hub servers:** offsite backups with rclone and uptime pings.
 - **Status page** on the website.
+- **Owners** need two-step sign-in to moderate.
+- **Sign-in emails** when an account signs in from a new address.
+- **Sales tax:** Stripe Tax and Terms consent at checkout, when turned on.
+- **iOS privacy manifest**, `security.txt`, and checked backups.
 - **Play in browser:** drawn with WebGPU where the browser has it, and
   WebGL 2 everywhere else.
 - **Dedicated servers:** the Hub's game servers are the app built without

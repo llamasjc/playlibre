@@ -583,6 +583,7 @@ jobs:
           app=Payload/PlayLibre.app
           mkdir -p "$app"
           cp target/aarch64-apple-ios/dist/playlibre "$app/"
+          cp packaging/ios/PrivacyInfo.xcprivacy "$app/"
           short=$(echo "$VERSION" | grep -oE '^[0-9]+(\.[0-9]+){0,2}' || true)
           plist="$RUNNER_TEMP/Info.plist"
           sed -e "s/@SHORT_VERSION@/${short:-0.0.1}/" -e "s/@BUILD@/$GITHUB_RUN_NUMBER/" packaging/ios/Info.plist > "$plist"

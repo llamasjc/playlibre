@@ -1,0 +1,5 @@
+Contact: https://github.com/llamasjc/playlibre/security/advisories/new
+Expires: 2027-12-01T00:00:00Z
+Policy: https://github.com/llamasjc/playlibre/blob/main/SECURITY.md
+Preferred-Languages: en
+Canonical: https://playlibre.net/.well-known/security.txt
