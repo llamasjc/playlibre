@@ -6708,23 +6708,6 @@ impl Stats {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_3d_view_reaches_past_a_cut_out() {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 390.0));
-        let safe = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(850.0, 390.0));
-        assert_eq!(full_bleed(safe, safe, screen), screen);
-        let beside_panel = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(600.0, 390.0));
-        assert_eq!(
-            full_bleed(beside_panel, safe, screen),
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 390.0))
-        );
-    }
-}
-
 /// Where a click or tap at `at` (in the UI's points) lands in the world,
 /// for click-to-move: the first solid thing under it that isn't the
 /// player's own character.
@@ -6749,4 +6732,21 @@ fn walk_point(
         },
     )?;
     Some(hit.position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_3d_view_reaches_past_a_cut_out() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 390.0));
+        let safe = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(850.0, 390.0));
+        assert_eq!(full_bleed(safe, safe, screen), screen);
+        let beside_panel = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(600.0, 390.0));
+        assert_eq!(
+            full_bleed(beside_panel, safe, screen),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 390.0))
+        );
+    }
 }

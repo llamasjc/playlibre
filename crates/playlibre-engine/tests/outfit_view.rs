@@ -154,9 +154,10 @@ fn classic_clothes_draw_on_the_body() {
         tree.set(floor, Property::Size, v(60.0, 1.0, 60.0)).unwrap();
         tree.set(floor, Property::Position, v(0.0, -0.5, 0.0)).unwrap();
         tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
-        let plain = Character::spawn_wearing(&mut tree, "Plain", None, Look::for_player(1));
+        let plain = Character::spawn_wearing(&mut tree, "Noob", None, Look::for_player(1));
         place(&mut tree, &plain, -3.0, 0.5);
-        let worn = Character::spawn_wearing(&mut tree, "Dressed", None, Look::for_player(1));
+        let worn = Character::spawn_wearing(&mut tree, "Builder", None, Look::for_player(1));
+        tree.set(worn.humanoid, Property::Health, PropertyValue::Number(35.0)).unwrap();
         place(&mut tree, &worn, 3.0, 0.5);
         if dressed {
             dress(&mut tree, &worn);
@@ -185,7 +186,8 @@ fn classic_clothes_draw_on_the_body() {
             std::thread::sleep(Duration::from_millis(10));
         }
         if let Some(path) = std::env::var_os("OUTFIT_SHOT") {
-            let path = std::path::PathBuf::from(format!("{}{suffix}.png", path.to_string_lossy()));
+            let base = path.to_string_lossy().to_string();
+            let path = std::path::PathBuf::from(format!("{base}{suffix}.png"));
             let target = app.world().resource::<Target>().0.clone();
             app.world_mut()
                 .spawn(bevy::render::view::screenshot::Screenshot::image(target))
@@ -193,6 +195,38 @@ fn classic_clothes_draw_on_the_body() {
             for _ in 0..10 {
                 app.update();
             }
+            // Where the name and health labels go on this picture, for
+            // laying the app's labels over it.
+            let world = app.world_mut();
+            let e = {
+                let mut cams = world.query::<(&Camera, &GlobalTransform)>();
+                cams.iter(world).next().unwrap().1.translation()
+            };
+            let labels = {
+                let engine = world.non_send::<EngineState>();
+                let tree = engine.tree.borrow();
+                playlibre_engine::labels::labels(
+                    &tree,
+                    playlibre_instance::Vec3::new(e.x, e.y, e.z),
+                    None,
+                    None,
+                )
+            };
+            let mut cams = world.query::<(&Camera, &GlobalTransform)>();
+            let (cam, gt) = cams.iter(world).next().unwrap();
+            let mut lines = String::new();
+            for l in labels {
+                if let Ok(p) = cam.world_to_viewport(gt, Vec3::new(l.at.x, l.at.y, l.at.z)) {
+                    lines += &format!(
+                        "{} {} {} {}\n",
+                        p.x,
+                        p.y,
+                        l.health.unwrap_or(-1.0),
+                        l.name.unwrap_or_default()
+                    );
+                }
+            }
+            std::fs::write(format!("{}{suffix}.labels", base), lines).unwrap();
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
