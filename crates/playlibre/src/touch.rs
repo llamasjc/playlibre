@@ -50,6 +50,18 @@ enum Finger {
     },
     /// On one of the game's buttons: the button has it.
     Gui,
+    /// Dragging a part with a DragDetector, now at `at`.
+    Drag {
+        at: Pos2,
+    },
+}
+
+/// What the finger dragging a part did: pressed on it, moved, or let go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragTouch {
+    Start(Pos2),
+    Move(Pos2),
+    End,
 }
 
 /// The fingers on the screen and what each is doing.
@@ -84,6 +96,8 @@ pub struct TouchPad {
     gui_fingers: HashSet<u64>,
     /// What those fingers did since last taken: which, where, and how.
     gui_taps: Vec<(u64, Pos2, GuiTap)>,
+    /// What the finger dragging a part did since last taken.
+    drags: Vec<DragTouch>,
 }
 
 /// What a finger that isn't the pointer did on the game's buttons.
@@ -177,6 +191,7 @@ impl TouchPad {
     /// Takes one touch event in a view of `view`. `on_gui` says whether a
     /// point is on one of the game's buttons or text boxes. Returns whether
     /// the controls or the game's buttons took the finger.
+    #[cfg(test)]
     pub fn touch(
         &mut self,
         id: u64,
@@ -185,8 +200,28 @@ impl TouchPad {
         view: Rect,
         on_gui: impl Fn(Pos2) -> bool,
     ) -> bool {
+        self.touch_or_drag(id, phase, pos, view, on_gui, |_| false)
+    }
+
+    /// [`touch`](Self::touch), where a finger going down where `drags`
+    /// says (on a part with a DragDetector) drags that part instead of
+    /// looking round.
+    pub fn touch_or_drag(
+        &mut self,
+        id: u64,
+        phase: TouchPhase,
+        pos: Pos2,
+        view: Rect,
+        on_gui: impl Fn(Pos2) -> bool,
+        drags: impl Fn(Pos2) -> bool,
+    ) -> bool {
         let taken = |f: Option<&Finger>| {
-            matches!(f, Some(Finger::Stick { .. } | Finger::Jump | Finger::Action | Finger::Gui))
+            matches!(
+                f,
+                Some(
+                    Finger::Stick { .. } | Finger::Jump | Finger::Action | Finger::Gui | Finger::Drag { .. }
+                )
+            )
         };
         let is_pointer = self.follow_pointer_finger(id, phase);
         let action_at = |pos: Pos2| {
@@ -216,6 +251,9 @@ impl TouchPad {
                     && !self.fingers.values().any(|f| matches!(f, Finger::Stick { .. }))
                 {
                     Finger::Stick { origin: pos, at: pos }
+                } else if !self.fingers.values().any(|f| matches!(f, Finger::Drag { .. })) && drags(pos) {
+                    self.drags.push(DragTouch::Start(pos));
+                    Finger::Drag { at: pos }
                 } else {
                     Finger::Look { at: pos }
                 };
@@ -229,6 +267,13 @@ impl TouchPad {
                     None => return false,
                     Some(Finger::Stick { at, .. }) => {
                         *at = pos;
+                        return true;
+                    }
+                    Some(Finger::Drag { at }) => {
+                        if *at != pos {
+                            *at = pos;
+                            self.drags.push(DragTouch::Move(pos));
+                        }
                         return true;
                     }
                     Some(Finger::Look { at }) => {
@@ -245,8 +290,14 @@ impl TouchPad {
             }
             TouchPhase::End | TouchPhase::Cancel => {
                 let finger = self.fingers.remove(&id);
-                if matches!(finger, Some(Finger::Stick { .. } | Finger::Jump | Finger::Action)) {
+                if matches!(
+                    finger,
+                    Some(Finger::Stick { .. } | Finger::Jump | Finger::Action | Finger::Drag { .. })
+                ) {
                     self.released = true;
+                }
+                if matches!(finger, Some(Finger::Drag { .. })) {
+                    self.drags.push(DragTouch::End);
                 }
                 if let Some(name) = self.held.remove(&id) {
                     self.presses.push((name, false));
@@ -340,10 +391,14 @@ impl TouchPad {
     /// so the press isn't a click on the world as well.
     pub fn has_pointer(&self) -> bool {
         self.released
-            || self
-                .fingers
-                .values()
-                .any(|f| matches!(f, Finger::Stick { .. } | Finger::Jump | Finger::Action))
+            || self.fingers.values().any(|f| {
+                matches!(f, Finger::Stick { .. } | Finger::Jump | Finger::Action | Finger::Drag { .. })
+            })
+    }
+
+    /// What the finger dragging a part did since last asked.
+    pub fn take_drags(&mut self) -> Vec<DragTouch> {
+        std::mem::take(&mut self.drags)
     }
 
     /// The action buttons pressed (true) or let go since last asked.
@@ -363,6 +418,9 @@ impl TouchPad {
 
     /// Lets go of every finger (when the game stops).
     pub fn reset(&mut self) {
+        if self.fingers.values().any(|f| matches!(f, Finger::Drag { .. })) {
+            self.drags.push(DragTouch::End);
+        }
         self.fingers.clear();
         self.held.clear();
         self.presses.clear();
@@ -377,7 +435,13 @@ impl TouchPad {
     /// Reads this frame's touches, then draws the controls over `view`.
     /// `gui` holds where the game's buttons and text boxes are, which keep
     /// their taps. Returns this frame's touches, for scripts.
-    pub fn show(&mut self, ctx: &egui::Context, view: Rect, gui: &[Rect]) -> Vec<Touched> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        view: Rect,
+        gui: &[Rect],
+        drags: impl Fn(Pos2) -> bool,
+    ) -> Vec<Touched> {
         self.released = false;
         let touches: Vec<(u64, TouchPhase, Pos2)> = ctx.input(|i| {
             i.events
@@ -390,7 +454,8 @@ impl TouchPad {
         });
         let mut touched = Vec::with_capacity(touches.len());
         for (id, phase, pos) in touches {
-            let taken = self.touch(id, phase, pos, view, |p| gui.iter().any(|r| r.contains(p)));
+            let taken =
+                self.touch_or_drag(id, phase, pos, view, |p| gui.iter().any(|r| r.contains(p)), &drags);
             touched.push((id, phase, pos, taken));
         }
         if !self.seen || self.hidden {
@@ -678,5 +743,30 @@ mod tests {
         for v in [phone, tablet] {
             assert!(v.contains(jump_center(v)) && !stick_zone(v).contains(jump_center(v)));
         }
+    }
+
+    #[test]
+    fn a_finger_on_a_draggable_part_drags_it_instead_of_looking() {
+        let v = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let mut pad = TouchPad::default();
+        let on_part = |p: Pos2| p.x > 600.0 && p.y < 300.0;
+        assert!(pad.touch_or_drag(1, TouchPhase::Start, Pos2::new(700.0, 200.0), v, |_| false, on_part));
+        assert!(pad.touch_or_drag(1, TouchPhase::Move, Pos2::new(760.0, 260.0), v, |_| false, on_part));
+        assert_eq!(pad.take_look(), Vec2::ZERO);
+        assert!(pad.has_pointer(), "the drag isn't also a click");
+        pad.touch_or_drag(1, TouchPhase::End, Pos2::new(760.0, 260.0), v, |_| false, on_part);
+        assert_eq!(
+            pad.take_drags(),
+            vec![
+                DragTouch::Start(Pos2::new(700.0, 200.0)),
+                DragTouch::Move(Pos2::new(760.0, 260.0)),
+                DragTouch::End
+            ]
+        );
+        // Elsewhere a finger still looks round.
+        pad.touch_or_drag(2, TouchPhase::Start, Pos2::new(700.0, 500.0), v, |_| false, on_part);
+        pad.touch_or_drag(2, TouchPhase::Move, Pos2::new(720.0, 500.0), v, |_| false, on_part);
+        assert_eq!(pad.take_look(), Vec2::new(20.0, 0.0));
+        assert!(pad.take_drags().is_empty());
     }
 }

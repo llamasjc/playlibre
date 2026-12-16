@@ -359,7 +359,39 @@ pub fn play_ui(
         web.touch.actions =
             crate::touch::lay_out_actions(central, &screen_touches.buttons, screen_touches.jump_hidden);
         let input_rects: Vec<egui::Rect> = boxes.inputs.iter().map(|(_, _, r)| *r).collect();
-        for (id, phase, pos, processed) in web.touch.show(&ctx, central, &input_rects) {
+        // A finger pressing on a part with a DragDetector drags it.
+        let ray_at = |p: egui::Pos2| {
+            let (cam, gt) = camera?;
+            cam.viewport_to_world(gt, Vec2::new(p.x, p.y)).ok()
+        };
+        let touched = {
+            let drags = |p: egui::Pos2| {
+                ray_at(p)
+                    .and_then(|ray| pick(&tree_rc.borrow(), ray))
+                    .is_some_and(|part| session.draggable(part))
+            };
+            web.touch.show(&ctx, central, &input_rects, drags)
+        };
+        for drag in web.touch.take_drags() {
+            match drag {
+                crate::touch::DragTouch::Start(p) => {
+                    if let Some(ray) = ray_at(p)
+                        && let Some(part) = pick(&tree_rc.borrow(), ray)
+                    {
+                        let (o, d) = cursor_ray(ray);
+                        session.drag_start(part, o, d, false);
+                    }
+                }
+                crate::touch::DragTouch::Move(p) => {
+                    if let Some(ray) = ray_at(p) {
+                        let (o, d) = cursor_ray(ray);
+                        session.drag_move(o, d, false);
+                    }
+                }
+                crate::touch::DragTouch::End => session.drag_end(),
+            }
+        }
+        for (id, phase, pos, processed) in touched {
             let phase = match phase {
                 egui::TouchPhase::Start => playlibre_script::TouchPhase::Began,
                 egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
@@ -504,6 +536,33 @@ pub fn play_ui(
             } else {
                 session.input_ended(input, on_ui);
             }
+        }
+    }
+
+    // Dragging parts with DragDetectors by mouse: press on one, move, let go.
+    if !web.touch.has_pointer() && !web.paused {
+        let (pressed, down, ctrl) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.ctrl));
+        let ray = pointer
+            .zip(camera)
+            .and_then(|(pos, (cam, gt))| cam.viewport_to_world(gt, Vec2::new(pos.x, pos.y)).ok());
+        if pressed
+            && !session.is_dragging()
+            && over_view
+            && gui_hit.is_none()
+            && on_hotbar.is_none()
+            && let Some(ray) = ray
+            && let Some(part) = pick(&tree_rc.borrow(), ray)
+        {
+            let (o, d) = cursor_ray(ray);
+            session.drag_start(part, o, d, ctrl);
+        } else if session.is_dragging() && down {
+            if let Some(ray) = ray {
+                let (o, d) = cursor_ray(ray);
+                session.drag_move(o, d, ctrl);
+            }
+        } else if session.is_dragging() && !down {
+            session.drag_end();
         }
     }
 
@@ -986,4 +1045,10 @@ fn ended(ctx: &egui::Context, why: &str) {
             },
         );
     });
+}
+
+/// A camera ray as the engine takes cursor rays: origin and unit direction.
+fn cursor_ray(ray: Ray3d) -> (V3, V3) {
+    let (o, d) = (ray.origin, ray.direction.as_vec3());
+    (V3::new(o.x, o.y, o.z), V3::new(d.x, d.y, d.z))
 }

@@ -404,6 +404,9 @@ pub struct PlaySession {
     local_sounds: Vec<playlibre_script::LocalSound>,
     /// The GUI objects under the pointer, outermost first.
     hovered: Vec<InstanceId>,
+    /// The part this computer's player is dragging with a DragDetector,
+    /// and whether the drag runs here (`RunLocally`, or this is the host).
+    dragging: Option<(InstanceId, bool)>,
     /// The workspace camera the view follows or obeys.
     pub(crate) camera: Option<InstanceId>,
     /// Walks that scripts started with `MoveTo`, and humanoids that died.
@@ -485,6 +488,7 @@ impl PlaySession {
             sound_restarts: Vec::new(),
             local_sounds: Vec::new(),
             hovered: Vec::new(),
+            dragging: None,
             camera: None,
             npcs: Default::default(),
             welds: Default::default(),
@@ -1233,6 +1237,97 @@ impl PlaySession {
             Some(index) => self.click_part_for(index, part),
             None => false,
         }
+    }
+
+    /// Whether pressing on `part` would drag it (it, or the model it is
+    /// in, has an enabled DragDetector).
+    pub fn draggable(&self, part: InstanceId) -> bool {
+        drag_detector(&self.runtime.tree().borrow(), part).is_some()
+    }
+
+    /// The player pressed on `part` along the cursor ray from `origin`
+    /// along `dir`; `key` says the mode-switch key (Ctrl) is down. Starts
+    /// a drag and returns true if the part has a DragDetector, so the app
+    /// keeps the press to itself (no camera turn) until [`drag_end`].
+    ///
+    /// [`drag_end`]: Self::drag_end
+    pub fn drag_start(&mut self, part: InstanceId, origin: Vec3, dir: Vec3, key: bool) -> bool {
+        self.drag_end();
+        let here = {
+            let tree = self.runtime.tree().borrow();
+            let Some(detector) = drag_detector(&tree, part) else { return false };
+            let local = matches!(tree.get_extra(detector, "RunLocally"), Ok(Some(PropertyValue::Bool(true))));
+            local || self.runtime.net_role() != NetRole::Client
+        };
+        self.dragging = Some((part, here));
+        self.drag_step(playlibre_script::DragPhase::Start, part, origin, dir, key);
+        true
+    }
+
+    /// The cursor moved while dragging.
+    pub fn drag_move(&mut self, origin: Vec3, dir: Vec3, key: bool) {
+        if let Some((part, _)) = self.dragging {
+            self.drag_step(playlibre_script::DragPhase::Move, part, origin, dir, key);
+        }
+    }
+
+    /// The player let go.
+    pub fn drag_end(&mut self) {
+        if let Some((part, _)) = self.dragging {
+            self.drag_step(playlibre_script::DragPhase::End, part, Vec3::ZERO, Vec3::ZERO, false);
+            self.dragging = None;
+        }
+    }
+
+    /// Whether this computer's player is dragging something.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    fn drag_step(
+        &mut self,
+        phase: playlibre_script::DragPhase,
+        part: InstanceId,
+        origin: Vec3,
+        dir: Vec3,
+        key: bool,
+    ) {
+        let Some((_, here)) = self.dragging else { return };
+        if !here {
+            self.send_to_server(crate::net::ClientSays::Drag { phase, part, origin, dir, key });
+            return;
+        }
+        let index = self.local();
+        self.drag_for(index, phase, part, origin, dir, key);
+    }
+
+    /// Runs one step of a drag for avatar `index` (or for nobody, in an
+    /// editor's test without a character).
+    pub(crate) fn drag_for(
+        &mut self,
+        index: Option<usize>,
+        phase: playlibre_script::DragPhase,
+        part: InstanceId,
+        origin: Vec3,
+        dir: Vec3,
+        key: bool,
+    ) {
+        let player = index.and_then(|i| self.avatars.get(i)).map(|a| a.player);
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let dir =
+            if finite(dir) && dir.length() > 1e-6 { dir / dir.length() } else { Vec3::new(0.0, -1.0, 0.0) };
+        let origin = if finite(origin) { origin } else { Vec3::ZERO };
+        let (detector, hit) = {
+            let tree = self.runtime.tree().borrow();
+            let Some(detector) = drag_detector(&tree, part) else { return };
+            let hit = playlibre_instance::geometry::raycast(&tree, origin, dir * 5000.0, |id| id == part)
+                .map(|h| h.position)
+                .or_else(|| tree.get_vec3(part, Property::Position))
+                .unwrap_or_default();
+            (detector, hit)
+        };
+        let errors = self.runtime.drag(detector, player, phase, part, hit, origin, dir, key);
+        self.collect(errors);
     }
 
     pub(crate) fn click_part_for(&mut self, index: usize, part: InstanceId) -> bool {
@@ -2349,7 +2444,8 @@ impl PlaySession {
             let (on_heads, groups) = crate::weld::pose_joints_and_assemblies(&mut tree, dt);
             self.physics.set_on_heads(on_heads);
             self.welds.before_physics_with(&tree, &mut self.physics, &groups);
-            let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, dt);
+            let goals = self.runtime.drag_goals();
+            let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, &goals, dt);
             self.hinges.before_physics(&tree, &mut self.physics, dt, ties, &groups);
             for avatar in &self.avatars {
                 avatar.seating.hold(&tree, &mut self.physics, avatar.character);
@@ -2387,6 +2483,7 @@ impl PlaySession {
             let (ended, died) = self.npcs.after_physics(&mut tree, &poses, dt, &anim);
             self.welds.after_physics(&mut tree);
             self.hinges.after_physics(&mut tree);
+            crate::sensors::update(&mut tree, &self.physics);
             for avatar in &mut self.avatars {
                 avatar.seating.after_physics(&mut tree, avatar.character);
                 // Touching a free seat sits the character down.
@@ -2713,6 +2810,28 @@ fn click_detector(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
                 tree.find_first_child_of_class(id, ClassKind::ClickDetector).ok().flatten()
         {
             return Some(detector);
+        }
+        at = tree.parent(id).ok().flatten();
+    }
+    None
+}
+
+/// The enabled DragDetector that dragging `part` uses: one inside the part,
+/// or inside a model it is in.
+fn drag_detector(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
+    if !tree.class(part).ok()?.is_physical() {
+        return None;
+    }
+    let mut at = Some(part);
+    while let Some(id) = at {
+        if id == part || tree.class(id).is_ok_and(|c| c != ClassKind::Workspace && c.is_a(ClassKind::Model)) {
+            let found = tree.children(id).ok()?.iter().copied().find(|c| {
+                playlibre_instance::surface::is_kept_class(tree, *c, "DragDetector")
+                    && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
+            });
+            if found.is_some() {
+                return found;
+            }
         }
         at = tree.parent(id).ok().flatten();
     }

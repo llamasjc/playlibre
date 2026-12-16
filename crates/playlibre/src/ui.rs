@@ -79,6 +79,11 @@ enum Action {
     Scroll(InstanceId, egui::Vec2, egui::Vec2),
     /// While playing: the player clicked a part in the world.
     ClickPart(InstanceId),
+    /// Press on a part with a DragDetector along a cursor ray (origin,
+    /// direction), Ctrl held or not; then move; then let go.
+    DragStart(InstanceId, playlibre_instance::Vec3, playlibre_instance::Vec3, bool),
+    DragMove(playlibre_instance::Vec3, playlibre_instance::Vec3, bool),
+    DragEnd,
     /// While playing: the player clicked a proximity prompt.
     TriggerPrompt(InstanceId),
     /// While playing: a mouse button went down (true) or up over the view.
@@ -956,7 +961,39 @@ pub fn editor_ui(
         editor.touch.actions =
             crate::touch::lay_out_actions(central, &screen_touches.buttons, screen_touches.jump_hidden);
         let input_rects: Vec<egui::Rect> = boxes.inputs.iter().map(|(_, _, r)| *r).collect();
-        for (id, phase, pos, processed) in editor.touch.show(&ctx, central, &input_rects) {
+        // A finger pressing on a part with a DragDetector drags it.
+        let drags = |p: egui::Pos2| {
+            let (Some(session), Ok((cam, gt, _, _))) = (engine.session.as_ref(), cameras.single()) else {
+                return false;
+            };
+            gui::ray_at(&ctx, (cam, gt), p)
+                .and_then(|ray| viewport::pick(&tree_rc.borrow(), ray))
+                .is_some_and(|part| session.draggable(part))
+        };
+        let touched = editor.touch.show(&ctx, central, &input_rects, drags);
+        for drag in editor.touch.take_drags() {
+            let ray = |p: egui::Pos2| {
+                let (cam, gt, _, _) = cameras.single().ok()?;
+                let ray = gui::ray_at(&ctx, (cam, gt), p)?;
+                Some((ray, cursor_ray(ray)))
+            };
+            match drag {
+                crate::touch::DragTouch::Start(p) => {
+                    if let Some((ray, (o, d))) = ray(p)
+                        && let Some(part) = viewport::pick(&tree_rc.borrow(), ray)
+                    {
+                        actions.push(Action::DragStart(part, o, d, false));
+                    }
+                }
+                crate::touch::DragTouch::Move(p) => {
+                    if let Some((_, (o, d))) = ray(p) {
+                        actions.push(Action::DragMove(o, d, false));
+                    }
+                }
+                crate::touch::DragTouch::End => actions.push(Action::DragEnd),
+            }
+        }
+        for (id, phase, pos, processed) in touched {
             let phase = match phase {
                 egui::TouchPhase::Start => playlibre_script::TouchPhase::Began,
                 egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
@@ -1136,7 +1173,8 @@ pub fn editor_ui(
         || on_hotbar.is_some()
         || prompt_hits.iter().any(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
     // Click-to-move: a click on the world (not a drag, nor on the game's
-    // GUI) walks the character there.
+    // GUI, nor a press on a part with a DragDetector) walks the character
+    // there.
     if playing
         && over_view
         && !on_ui
@@ -1144,6 +1182,7 @@ pub fn editor_ui(
         && !editor.touch.has_pointer()
         && let (Some(at), Some(session)) = (pointer, engine.session.as_ref())
         && session.movement_modes().click_to_move
+        && !session.is_dragging()
         && let Ok((cam, gt, _, _)) = cameras.single()
         && let Some(to) = walk_point(&ctx, (cam, gt), &tree_rc.borrow(), session, at)
     {
@@ -1276,6 +1315,36 @@ pub fn editor_ui(
                     }
                 }
             }
+        }
+    }
+
+    // Dragging parts with DragDetectors by mouse: press on one, move, let go.
+    if playing && !editor.touch.has_pointer() && !editor.paused {
+        let (pressed, down, ctrl) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.ctrl));
+        let dragging = engine.session.as_ref().is_some_and(PlaySession::is_dragging);
+        let ray = pointer
+            .zip(cameras.single().ok())
+            .and_then(|(pos, (cam, gt, _, _))| gui::ray_at(&ctx, (cam, gt), pos));
+        if pressed
+            && !dragging
+            && over_view
+            && gui_hit.is_none()
+            && on_hotbar.is_none()
+            && on_prompt.is_none()
+            && let Some(ray) = ray
+            && let Some(part) = viewport::pick(&tree_rc.borrow(), ray)
+            && engine.session.as_ref().is_some_and(|s| s.draggable(part))
+        {
+            let (o, d) = cursor_ray(ray);
+            actions.push(Action::DragStart(part, o, d, ctrl));
+        } else if dragging && down {
+            if let Some(ray) = ray {
+                let (o, d) = cursor_ray(ray);
+                actions.push(Action::DragMove(o, d, ctrl));
+            }
+        } else if dragging && !down {
+            actions.push(Action::DragEnd);
         }
     }
 
@@ -5680,6 +5749,21 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 Err(e) => log(engine, LogLevel::Error, format!("Could not clear saved data: {e}")),
             }
         }
+        Action::DragStart(part, o, d, key) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.drag_start(part, o, d, key);
+            }
+        }
+        Action::DragMove(o, d, key) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.drag_move(o, d, key);
+            }
+        }
+        Action::DragEnd => {
+            if let Some(session) = engine.session.as_mut() {
+                session.drag_end();
+            }
+        }
         Action::ClickPart(id) => {
             if let Some(session) = engine.session.as_mut() {
                 session.click_part(id);
@@ -6723,6 +6807,12 @@ fn walk_point(
         },
     )?;
     Some(hit.position)
+}
+
+/// A camera ray as the engine takes cursor rays: origin and unit direction.
+fn cursor_ray(ray: Ray3d) -> (playlibre_instance::Vec3, playlibre_instance::Vec3) {
+    let (o, d) = (ray.origin, ray.direction.as_vec3());
+    (playlibre_instance::Vec3::new(o.x, o.y, o.z), playlibre_instance::Vec3::new(d.x, d.y, d.z))
 }
 
 #[cfg(test)]

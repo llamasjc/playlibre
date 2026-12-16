@@ -7012,20 +7012,415 @@ add(methods, "Player", {
 	end,
 })
 
-for _, class in { "DragDetector", "UIDragDetector" } do
-	plain_signals(class, { "DragStart", "DragContinue", "DragEnd" })
-	add(methods, class, {
-		SetDragStyleFunction = NOOP,
-		SetPermissionPolicyFunction = NOOP,
-		AddConstraintFunction = function()
-			return { Disconnect = NOOP, Connected = true }
+plain_signals("UIDragDetector", { "DragStart", "DragContinue", "DragEnd" })
+add(methods, "UIDragDetector", {
+	SetDragStyleFunction = NOOP,
+	SetPermissionPolicyFunction = NOOP,
+	AddConstraintFunction = function()
+		return { Disconnect = NOOP, Connected = true }
+	end,
+	RemoveConstraintFunction = NOOP,
+	RestartDrag = NOOP,
+})
+
+-- DragDetector -----------------------------------------------------------------
+-- The engine tells L.drag_event where the player's cursor ray is as they
+-- press on a part with a DragDetector, move, and let go. Here that becomes
+-- motion (the drag style), limited (the Min/Max settings and constraint
+-- functions), and applied (the response style): an anchored or Geometric
+-- drag moves the object outright, a Physical one asks the engine to pull it
+-- (set_drag_goal), a Custom one only updates DragFrame.
+-- Both kept by the detector's key: scripts get a new object for it each time.
+do
+	local drag_fns = {} -- detector key -> functions
+	local drags = {} -- detector key -> the drag going on
+	local function drag_slot(det)
+		local key = L.key_of(det)
+		local t = drag_fns[key]
+		if not t then
+			t = { constraints = {} }
+			drag_fns[key] = t
+		end
+		return t
+	end
+	local function dprop(det, key, default)
+		local ok, v = pcall(function()
+			return det[key]
+		end)
+		if ok and v ~= nil then
+			return v
+		end
+		return default
+	end
+	local function item_name(v, default)
+		if typeof(v) == "EnumItem" then
+			return v.Name
+		elseif type(v) == "string" then
+			return (v:match("([%w_]+)$")) or default
+		elseif type(v) == "table" and v.Name then
+			return v.Name
+		end
+		return default
+	end
+	-- What a drag moves: the detector's part or model.
+	local function drag_object(det)
+		local p = det.Parent
+		if p and (p:IsA("BasePart") or p:IsA("Model")) then
+			return p
+		end
+		return nil
+	end
+	local function reference_frame(det, start)
+		local r = dprop(det, "ReferenceInstance", nil)
+		if typeof(r) == "Instance" then
+			if r:IsA("Attachment") then
+				return r.WorldCFrame, true
+			elseif r:IsA("PVInstance") then
+				return r:GetPivot(), true
+			end
+		end
+		if start then
+			return start, false
+		end
+		local o = drag_object(det)
+		return o and o:GetPivot() or CFrame.new(), false
+	end
+	local function anchored(o)
+		if o:IsA("BasePart") then
+			return o.Anchored
+		end
+		local p = o.PrimaryPart or o:FindFirstChildWhichIsA("BasePart", true)
+		return p == nil or p.Anchored
+	end
+	local function ray_plane(origin, dir, point, normal)
+		local d = dir:Dot(normal)
+		if math.abs(d) < 1e-4 then
+			return nil
+		end
+		local t = (point - origin):Dot(normal) / d
+		if t < 0 then
+			return nil
+		end
+		return origin + dir * t
+	end
+	-- Where the ray passes closest to the line through `point` along `axis`.
+	local function ray_line(origin, dir, point, axis)
+		local w = point - origin
+		local b = dir:Dot(axis)
+		local denom = 1 - b * b
+		if denom < 1e-5 then
+			return nil
+		end
+		local d, e = dir:Dot(w), axis:Dot(w)
+		local s = (b * d - e) / denom
+		return point + axis * s
+	end
+	local function clamp_axis(v, lo, hi)
+		if hi > lo then
+			return math.clamp(v, lo, hi)
+		end
+		return v
+	end
+	local function signed_angle(a, b, axis)
+		return math.atan2(axis:Dot(a:Cross(b)), a:Dot(b))
+	end
+
+	-- The motion this ray asks for, as the object's new pivot in the world,
+	-- or nil to stay put.
+	local function propose(det, d, origin, dir, key)
+		local style = item_name(dprop(det, "DragStyle", nil), "TranslatePlane")
+		if style == "BestForDevice" then
+			style = "TranslatePlaneOrLine"
+		end
+		if style == "TranslatePlaneOrLine" then
+			style = key and "TranslateLine" or "TranslatePlane"
+		elseif style == "TranslateLineOrPlane" then
+			style = key and "TranslatePlane" or "TranslateLine"
+		end
+		if style == "Scriptable" then
+			local fn = drag_slot(det).style
+			if not fn then
+				return nil
+			end
+			local ok, cf = pcall(fn, Ray.new(origin, dir))
+			if ok and typeof(cf) == "CFrame" then
+				return cf
+			end
+			if not ok then
+				warn(cf)
+			end
+			return nil
+		end
+		local ref = d.ref
+		local axis = ref:VectorToWorldSpace(d.axis)
+		axis = axis.Magnitude > 1e-6 and axis.Unit or Vector3.yAxis
+		if style == "RotateAxis" or style == "RotateTrackball" then
+			local centre = ref.Position
+			local angle, around
+			if style == "RotateAxis" then
+				local now = ray_plane(origin, dir, d.hit, axis) or d.last_hit
+				d.last_hit = now
+				local a = (d.hit - centre) - axis * (d.hit - centre):Dot(axis)
+				local b = (now - centre) - axis * (now - centre):Dot(axis)
+				if a.Magnitude < 1e-4 or b.Magnitude < 1e-4 then
+					return nil
+				end
+				angle = signed_angle(a, b, axis)
+				local lo, hi = dprop(det, "MinDragAngle", 0), dprop(det, "MaxDragAngle", 0)
+				angle = math.rad(clamp_axis(math.deg(angle), lo, hi))
+				around = axis
+			else
+				local radius = math.max((d.hit - centre).Magnitude, 0.5)
+				local function on_ball(o, r)
+					local oc = o - centre
+					local b = oc:Dot(r)
+					local c = oc:Dot(oc) - radius * radius
+					local disc = b * b - c
+					if disc >= 0 then
+						return o + r * (-b - math.sqrt(disc))
+					end
+					-- Outside the ball: the nearest point on it.
+					local near = o + r * (-b)
+					return centre + (near - centre).Unit * radius
+				end
+				local a = (on_ball(d.origin, d.dir) - centre)
+				local b = (on_ball(origin, dir) - centre)
+				local cross = a:Cross(b)
+				if cross.Magnitude < 1e-6 then
+					return d.start
+				end
+				around = cross.Unit
+				angle = signed_angle(a, b, around)
+			end
+			local turn = CFrame.new(centre) * CFrame.fromAxisAngle(around, angle) * CFrame.new(-centre)
+			return turn * d.start
+		end
+		local now
+		if style == "TranslateLine" then
+			now = ray_line(origin, dir, d.hit, axis)
+		elseif style == "TranslateViewPlane" then
+			now = ray_plane(origin, dir, d.hit, -d.dir)
+		else
+			now = ray_plane(origin, dir, d.hit, axis)
+		end
+		now = now or d.last_hit
+		d.last_hit = now
+		local moved = ref:VectorToObjectSpace(now - d.hit)
+		local lo = dprop(det, "MinDragTranslation", Vector3.zero)
+		local hi = dprop(det, "MaxDragTranslation", Vector3.zero)
+		moved = Vector3.new(clamp_axis(moved.X, lo.X, hi.X), clamp_axis(moved.Y, lo.Y, hi.Y), clamp_axis(moved.Z, lo.Z, hi.Z))
+		return CFrame.new(ref:VectorToWorldSpace(moved)) * d.start
+	end
+
+	local function apply_drag(det, d, pivot)
+		local ref = d.ref
+		-- DragFrame: the pivot in the reference frame (the start's, without a
+		-- ReferenceInstance), through the game's constraint functions.
+		local frame = ref:ToObjectSpace(pivot)
+		local list = {}
+		for _, c in drag_slot(det).constraints do
+			table.insert(list, c)
+		end
+		table.sort(list, function(a, b)
+			return a.priority > b.priority
+		end)
+		for _, c in list do
+			local ok, out = pcall(c.fn, frame)
+			if ok and typeof(out) == "CFrame" then
+				frame = out
+			elseif not ok then
+				warn(out)
+			end
+		end
+		pcall(function()
+			det.DragFrame = frame
+		end)
+		pivot = ref * frame
+		local response = item_name(dprop(det, "ResponseStyle", nil), "Physical")
+		local o = d.object
+		if response == "Custom" or not o or not o.Parent then
+			return
+		end
+		if response == "Geometric" or anchored(o) then
+			o:PivotTo(pivot)
+			return
+		end
+		-- Physical: pull the clicked part's grip point to where the motion
+		-- takes it; turn it too for the turning styles.
+		local part = d.part
+		local goal = pivot * d.start:ToObjectSpace(d.part_start)
+		local grip = d.grip
+		if dprop(det, "ApplyAtCenterOfMass", false) or d.turns then
+			grip = Vector3.zero
+		end
+		local target = goal * grip
+		local rx, ry, rz = goal:ToOrientation()
+		L.set_drag_goal(
+			det,
+			part,
+			grip,
+			target,
+			d.turns,
+			Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz)),
+			dprop(det, "Responsiveness", 10),
+			dprop(det, "MaxForce", 10000000),
+			dprop(det, "MaxTorque", 10000)
+		)
+	end
+
+	local function may_drag(det, player, part)
+		if not dprop(det, "Enabled", true) then
+			return false
+		end
+		local policy = item_name(dprop(det, "PermissionPolicy", nil), "Everybody")
+		if policy == "Nobody" then
+			return false
+		elseif policy == "Scriptable" then
+			local fn = drag_slot(det).permission
+			if fn then
+				local ok, yes = pcall(fn, player, part)
+				return ok and yes == true
+			end
+		end
+		local reach = dprop(det, "MaxActivationDistance", 32)
+		local char = player and player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root and part and (root.Position - part.Position).Magnitude - part.Size.Magnitude / 2 > reach then
+			return false
+		end
+		return true
+	end
+
+	-- One step of a drag: phase "start", "move" or "end". `moves` is false in
+	-- script VMs other than the main one, which only hear the events.
+	function L.drag_event(det, player, phase, part, hit, origin, dir, key, moves)
+		if phase == "start" then
+			if drags[L.key_of(det)] then
+				return
+			end
+			local o = drag_object(det)
+			if not o or not may_drag(det, player, part) then
+				return
+			end
+			local start = o:GetPivot()
+			local ref = reference_frame(det, start)
+			local style = item_name(dprop(det, "DragStyle", nil), "TranslatePlane")
+			local d = {
+				detector = det,
+				player = player,
+				object = o,
+				part = part,
+				start = start,
+				part_start = part.CFrame,
+				ref = ref,
+				axis = dprop(det, "Axis", Vector3.yAxis),
+				hit = hit,
+				last_hit = hit,
+				origin = origin,
+				dir = dir,
+				grip = part.CFrame:PointToObjectSpace(hit),
+				turns = style == "RotateAxis" or style == "RotateTrackball" or style == "Scriptable",
+			}
+			drags[L.key_of(det)] = d
+			local view = CFrame.lookAt(origin, origin + dir)
+			pcall(function()
+				det.DragFrame = ref:ToObjectSpace(start)
+			end)
+			det.DragStart:Fire(player, Ray.new(origin, dir), view, CFrame.new(hit), part, nil, key)
+			if moves then
+				apply_drag(det, d, start)
+			end
+		elseif phase == "move" then
+			local d = drags[L.key_of(det)]
+			if not d or d.player ~= player then
+				return
+			end
+			if not dprop(det, "Enabled", true) then
+				L.drag_event(det, player, "end", part, hit, origin, dir, key, moves)
+				return
+			end
+			-- With a ReferenceInstance the frame follows it as it moves.
+			local ref, given = reference_frame(det, d.start)
+			if given then
+				d.ref = ref
+			end
+			det.DragContinue:Fire(player, Ray.new(origin, dir), CFrame.lookAt(origin, origin + dir), nil, key)
+			if moves then
+				local pivot = propose(det, d, origin, dir, key)
+				if pivot then
+					apply_drag(det, d, pivot)
+				end
+			end
+		else
+			local d = drags[L.key_of(det)]
+			if not d or d.player ~= player then
+				return
+			end
+			drags[L.key_of(det)] = nil
+			L.clear_drag_goal(det)
+			det.DragEnd:Fire(player)
+		end
+	end
+
+	-- A player who leaves lets go of what they held.
+	function L.drag_player_left(player)
+		for key, d in drags do
+			if d.player == player then
+				local det = d.detector
+				drags[key] = nil
+				L.clear_drag_goal(det)
+				pcall(function()
+					det.DragEnd:Fire(player)
+				end)
+			end
+		end
+	end
+
+	plain_signals("DragDetector", { "DragStart", "DragContinue", "DragEnd" })
+	add(methods, "DragDetector", {
+		SetDragStyleFunction = function(self, fn)
+			drag_slot(self).style = fn
 		end,
-		RemoveConstraintFunction = NOOP,
+		SetPermissionPolicyFunction = function(self, fn)
+			drag_slot(self).permission = fn
+		end,
+		AddConstraintFunction = function(self, priority, fn)
+			local list = drag_slot(self).constraints
+			local entry = { priority = tonumber(priority) or 0, fn = fn }
+			list[entry] = entry
+			local conn = { Connected = true }
+			function conn.Disconnect()
+				conn.Connected = false
+				list[entry] = nil
+			end
+			conn.disconnect = conn.Disconnect
+			return conn
+		end,
+		RemoveConstraintFunction = function(self, fn)
+			local list = drag_slot(self).constraints
+			for k, e in list do
+				if e.fn == fn then
+					list[k] = nil
+				end
+			end
+		end,
 		GetReferenceFrame = function(self)
-			local p = self.Parent
-			return p and p:IsA("BasePart") and p.CFrame or CFrame.new()
+			local d = drags[L.key_of(self)]
+			if d then
+				return d.ref
+			end
+			return (reference_frame(self, nil))
 		end,
-		RestartDrag = NOOP,
+		RestartDrag = function(self)
+			local d = drags[L.key_of(self)]
+			if d and d.object then
+				d.start = d.object:GetPivot()
+				d.part_start = d.part.CFrame
+				d.hit = d.last_hit
+				d.ref = reference_frame(self, d.start)
+				d.axis = dprop(self, "Axis", Vector3.yAxis)
+			end
+		end,
 	})
 end
 

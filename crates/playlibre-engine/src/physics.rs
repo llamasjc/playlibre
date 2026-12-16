@@ -675,6 +675,16 @@ fn is_sail(tree: &InstanceTree, id: InstanceId) -> bool {
     )
 }
 
+/// Whether the workspace has fluid forces on (`FluidForces` set to
+/// Experimental): then air pushes on every loose part's faces.
+pub(crate) fn fluid_forces_on(tree: &InstanceTree) -> bool {
+    match tree.get_extra(tree.workspace(), "FluidForces") {
+        Ok(Some(PropertyValue::Number(n))) => n == 1.0,
+        Ok(Some(PropertyValue::String(s))) => s.ends_with("Experimental"),
+        _ => false,
+    }
+}
+
 fn sleep_cell(v: Vec3) -> (i32, i32, i32) {
     (floor_i32(v.x / SLEEP_CELL), floor_i32(v.y / SLEEP_CELL), floor_i32(v.z / SLEEP_CELL))
 }
@@ -1527,6 +1537,7 @@ impl Physics {
         let terrain = tree.terrain();
         // Parts a joint holds need a body there, whatever they are.
         let jointed: HashSet<InstanceId> = self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect();
+        let fluid = fluid_forces_on(tree);
         for body in bodies {
             let id = body.id;
             // A part with a model is several bodies here, but one part there.
@@ -1615,6 +1626,12 @@ impl Physics {
                 },
                 elasticity: made_of.elasticity,
                 sail: !character && is_sail(tree, id),
+                fluid: fluid
+                    && !character
+                    && !matches!(
+                        tree.get_extra(id, "EnableFluidForces"),
+                        Ok(Some(PropertyValue::Bool(false)))
+                    ),
             });
         }
         specs

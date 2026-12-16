@@ -42,10 +42,24 @@ pub struct Hinges {
     working: HashMap<InstanceId, (InstanceId, InstanceId)>,
     /// Each working slider, and its two attachments.
     sliders: HashMap<InstanceId, (InstanceId, InstanceId)>,
+    /// Each working torsion spring, and its two attachments.
+    bends: HashMap<InstanceId, (InstanceId, InstanceId)>,
+}
+
+/// Sets a number a constraint reports, as a property where its class has
+/// one and kept beside it where not.
+fn report(tree: &mut InstanceTree, id: InstanceId, p: Property, name: &str, value: f64) {
+    if tree.class(id).is_ok_and(|c| c.has_property(p)) {
+        if tree.get_number(id, p) != Some(value) {
+            let _ = tree.set(id, p, PropertyValue::Number(value));
+        }
+    } else if !matches!(tree.get_extra(id, name), Ok(Some(PropertyValue::Number(n))) if n == value) {
+        let _ = tree.set_extra(id, name, Some(PropertyValue::Number(value)));
+    }
 }
 
 /// How far Attachment1 is along Attachment0's X axis, in studs.
-fn slid(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> Option<f32> {
+pub(crate) fn slid(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> Option<f32> {
     let (f0, _) = attachment_frame(tree, a0)?;
     let (f1, _) = attachment_frame(tree, a1)?;
     Some((f1.pos - f0.pos).dot(f0.rot.x))
@@ -96,7 +110,7 @@ fn angle_between(a: &CFrame, b: &CFrame) -> f32 {
 }
 
 /// The shortest turn from `from` to `to`, in radians.
-fn wrap(a: f32) -> f32 {
+pub(crate) fn wrap(a: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     let a = (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
     if a <= -std::f32::consts::PI { a + tau } else { a }
@@ -142,7 +156,7 @@ fn ball_limits(tree: &InstanceTree, ball: InstanceId) -> (Option<f32>, Option<(f
 }
 
 /// The hinge angle now, in radians.
-fn angle_of(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> Option<f32> {
+pub(crate) fn angle_of(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> Option<f32> {
     let (f0, _) = attachment_frame(tree, a0)?;
     let (f1, _) = attachment_frame(tree, a1)?;
     Some(angle_between(&f0, &f1))
@@ -213,6 +227,7 @@ impl Hinges {
             self.working.insert(hinge, (a0, a1));
         }
         self.sliders.clear();
+        self.bends.clear();
         for class in [ClassKind::PrismaticConstraint, ClassKind::BallSocketConstraint] {
             for id in tree.descendants_of_class(ws, class) {
                 if tree.get_bool(id, Property::Enabled) != Some(true) {
@@ -239,7 +254,8 @@ impl Hinges {
                         let hi = number(tree, id, Property::UpperLimit);
                         (lo.min(hi), hi.max(lo))
                     });
-                    JointKind::Slider { limits }
+                    let drive = crate::kept_joints::slide_drive(tree, id, a0, a1, limits, dt);
+                    JointKind::Slider { limits, drive }
                 } else {
                     let (cone, twist) = ball_limits(tree, id);
                     JointKind::Ball { cone, twist }
@@ -254,25 +270,48 @@ impl Hinges {
                 });
             }
         }
+        for (id, kind, a0, a1) in crate::kept_joints::joints(tree, dt) {
+            let (Some((l0, p0)), Some((l1, p1))) = (attachment_local(tree, a0), attachment_local(tree, a1))
+            else {
+                continue;
+            };
+            let character = |p: InstanceId| tree.name(p) == Ok(names::character::ROOT_PART);
+            if p0 == p1 || welded(p0, p1) || character(p0) || character(p1) {
+                continue;
+            }
+            if matches!(kind, JointKind::Cylinder { .. } | JointKind::SlidingBall { .. }) {
+                self.sliders.insert(id, (a0, a1));
+            }
+            if matches!(kind, JointKind::Cylinder { .. }) {
+                self.working.insert(id, (a0, a1));
+            }
+            if matches!(kind, JointKind::Torsion { .. }) {
+                self.bends.insert(id, (a0, a1));
+            }
+            joints.push(JointSpec { id, part0: p0, part1: p1, frame0: frame(l0), frame1: frame(l1), kind });
+        }
         physics.set_joints(joints);
     }
 
     /// Reports every hinge's angle and slider's position. Call after the
     /// physics step.
     pub fn after_physics(&mut self, tree: &mut InstanceTree) {
+        let round = |v: f32| (v * 1000.0).round() as f64 / 1000.0;
         for (&hinge, &(a0, a1)) in &self.working {
             let Some(angle) = angle_of(tree, a0, a1) else { continue };
-            let degrees = (angle.to_degrees() * 1000.0).round() as f64 / 1000.0;
-            if tree.get_number(hinge, Property::CurrentAngle) != Some(degrees) {
-                let _ = tree.set(hinge, Property::CurrentAngle, PropertyValue::Number(degrees));
-            }
+            report(tree, hinge, Property::CurrentAngle, "CurrentAngle", round(angle.to_degrees()));
         }
         for (&slider, &(a0, a1)) in &self.sliders {
             let Some(at) = slid(tree, a0, a1) else { continue };
-            let studs = (at * 1000.0).round() as f64 / 1000.0;
-            if tree.get_number(slider, Property::CurrentPosition) != Some(studs) {
-                let _ = tree.set(slider, Property::CurrentPosition, PropertyValue::Number(studs));
-            }
+            report(tree, slider, Property::CurrentPosition, "CurrentPosition", round(at));
+        }
+        for (&spring, &(a0, a1)) in &self.bends {
+            let (Some((f0, _)), Some((f1, _))) = (attachment_frame(tree, a0), attachment_frame(tree, a1))
+            else {
+                continue;
+            };
+            let off = f0.rot.x.dot(f1.rot.x).clamp(-1.0, 1.0).acos();
+            report(tree, spring, Property::CurrentAngle, "CurrentAngle", round(off.to_degrees()));
         }
     }
 }

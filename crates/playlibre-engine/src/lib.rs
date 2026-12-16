@@ -33,6 +33,7 @@ mod grass;
 pub mod hinge;
 #[cfg(feature = "view")]
 mod impostors;
+mod kept_joints;
 pub mod labels;
 mod lane;
 pub mod mesh_files;
@@ -57,6 +58,7 @@ pub mod replay;
 mod rewind;
 mod rigid;
 pub mod seat;
+pub mod sensors;
 pub mod session;
 #[cfg(feature = "view")]
 pub mod skins;
