@@ -1,7 +1,8 @@
 //! Times play-session frames in a world with many parts:
 //! `cargo run -p playlibre-engine --example bench -- 2000`. A second number
 //! adds that many spinning parts, each turned by its own script every frame
-//! (as coins and spinners are): `-- 2000 300`.
+//! (as coins and spinners are): `-- 2000 300`. `BENCH_TERRAIN=1` adds terrain
+//! ground under the parts.
 
 use playlibre_engine::CharacterInput;
 use playlibre_engine::session::start_on;
@@ -39,6 +40,18 @@ fn main() {
         tree.set_parent(script, Some(id)).unwrap();
         let source = "local part = script.Parent\nwhile true do\n  task.wait()\n  part.CFrame = part.CFrame * CFrame.Angles(0, 0.05, 0)\n  part.Transparency = 0.5 + 0.5 * math.sin(os.clock())\nend\n";
         tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+    }
+    // BENCH_TERRAIN=1 puts terrain ground under it all, 512 studs across.
+    if std::env::var_os("BENCH_TERRAIN").is_some() {
+        let terrain = tree.terrain_or_make().unwrap();
+        let cells: Vec<_> = (-64..64)
+            .flat_map(|x| {
+                (-64..64).flat_map(move |z| {
+                    (-4..-1).map(move |y| ((x, y, z), Some(playlibre_instance::Material::Grass)))
+                })
+            })
+            .collect();
+        tree.edit_voxels(terrain, |v| v.set_cells(cells)).unwrap();
     }
     let began = std::time::Instant::now();
     let mut session = start_on(tree, true).unwrap();

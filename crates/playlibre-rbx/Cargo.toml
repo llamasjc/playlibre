@@ -26,4 +26,6 @@ itoa = "1"
 workspace = true
 
 [dev-dependencies]
+# Counts the memory examples/place_memory.rs measures.
+stats_alloc = "0.1"
 playlibre-engine.workspace = true

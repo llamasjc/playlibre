@@ -100,13 +100,19 @@ pub type Result<T> = std::result::Result<T, TreeError>;
 #[derive(Debug, Clone)]
 struct InstanceData {
     class: ClassKind,
-    name: String,
+    /// Kept inside the instance when short (almost every name is), so a
+    /// name needs no memory of its own.
+    name: compact_str::CompactString,
     parent: Option<InstanceId>,
     children: Vec<InstanceId>,
     parent_locked: bool,
     destroyed: bool,
-    /// Every property except `Name`, in [`ClassKind::properties`] order
-    /// (which property each is comes from the class, see [`prop_slot`]).
+    /// Which properties differ from the class's starting value: bit `n` is
+    /// the property in slot `n` (see [`prop_slot`]).
+    set: u32,
+    /// The values of the properties in `set`, in slot order. The others read
+    /// the class's shared starting values, so a part that only has its
+    /// place, size and colour set holds three values, not nineteen.
     props: Box<[PropertyValue]>,
     /// What most instances have none of, kept apart so they don't each
     /// carry room for it (a big map has tens of thousands of parts).
@@ -122,21 +128,21 @@ struct InstanceData {
 #[derive(Debug, Clone, Default)]
 struct Rare {
     /// Values scripts and the editor attach by name.
-    attributes: std::collections::BTreeMap<String, PropertyValue>,
+    attributes: crate::NamedValues,
     /// Properties of the API-style class that playlibre has no setting
     /// for, kept by their script name so files and scripts don't lose them.
-    extras: std::collections::BTreeMap<String, PropertyValue>,
+    extras: crate::NamedValues,
     /// Labels for grouping instances, kept sorted.
     tags: Vec<String>,
-    /// Properties few instances change (see [`Property::kept_apart`]),
-    /// once set.
-    apart: Vec<(Property, PropertyValue)>,
     /// A terrain's cells (empty for everything else).
-    voxels: crate::voxels::Voxels,
+    voxels: Option<Box<crate::voxels::Voxels>>,
 }
 
 /// What an instance without any of [`Rare`] reads.
 static NONE_RARE: std::sync::LazyLock<Rare> = std::sync::LazyLock::new(Rare::default);
+
+/// What anything but a terrain reads as its cells.
+static NO_VOXELS: std::sync::LazyLock<crate::voxels::Voxels> = std::sync::LazyLock::new(Default::default);
 
 /// Revisions come from one counter for every tree, so a revision number
 /// always means the same property values, even across undo snapshots.
@@ -148,16 +154,16 @@ fn next_revision() -> u64 {
 
 impl InstanceData {
     fn new(class: ClassKind, name: String) -> Self {
-        let props = starting_props(class).into();
         let revision = next_revision();
         Self {
             class,
-            name,
+            name: name.into(),
             parent: None,
             children: Vec::new(),
             parent_locked: false,
             destroyed: false,
-            props,
+            set: 0,
+            props: Box::default(),
             rare: None,
             revision,
             still: revision,
@@ -166,32 +172,46 @@ impl InstanceData {
     }
 
     #[inline]
-    fn prop_mut(&mut self, property: Property) -> Option<&mut PropertyValue> {
-        if property.kept_apart() {
-            let start = self.class.properties().contains(&property).then(|| apart_default(property))??;
-            let apart = &mut self.rare_mut().apart;
-            let at = match apart.iter().position(|(p, _)| *p == property) {
-                Some(at) => at,
-                None => {
-                    apart.push((property, start.clone()));
-                    apart.len() - 1
-                }
-            };
-            return Some(&mut apart[at].1);
+    fn prop(&self, property: Property) -> Option<&PropertyValue> {
+        let layouts = layouts();
+        let slot = layouts.slot(self.class, property)?;
+        let bit = 1u32 << slot;
+        if self.set & bit == 0 {
+            return layouts.starting(self.class).get(slot);
         }
-        self.props.get_mut(prop_slot(self.class, property)?)
+        self.props.get((self.set & (bit - 1)).count_ones() as usize)
     }
 
-    #[inline]
-    fn prop(&self, property: Property) -> Option<&PropertyValue> {
-        if property.kept_apart() {
-            if !self.class.properties().contains(&property) {
-                return None;
+    /// Writes the property in `slot`, returning whether its value changed.
+    /// A value equal to the class's starting one is not kept.
+    fn store(&mut self, slot: usize, value: PropertyValue) -> bool {
+        let bit = 1u32 << slot;
+        let at = (self.set & (bit - 1)).count_ones() as usize;
+        let start = &starting_props(self.class)[slot];
+        if self.set & bit != 0 {
+            if self.props[at] == value {
+                return false;
             }
-            let set = self.rare().apart.iter().find(|(p, _)| *p == property).map(|(_, v)| v);
-            return set.or_else(|| apart_default(property));
+            if value == *start {
+                let mut props = std::mem::take(&mut self.props).into_vec();
+                props.remove(at);
+                self.props = props.into_boxed_slice();
+                self.set &= !bit;
+            } else {
+                self.props[at] = value;
+            }
+            true
+        } else {
+            if value == *start {
+                return false;
+            }
+            let mut props = std::mem::take(&mut self.props).into_vec();
+            props.reserve_exact(1);
+            props.insert(at, value);
+            self.props = props.into_boxed_slice();
+            self.set |= bit;
+            true
         }
-        self.props.get(prop_slot(self.class, property)?)
     }
 
     #[inline]
@@ -204,68 +224,71 @@ impl InstanceData {
     }
 }
 
-fn apart_default(property: Property) -> Option<&'static PropertyValue> {
-    static STARTING: std::sync::LazyLock<Vec<(Property, PropertyValue)>> = std::sync::LazyLock::new(|| {
-        Property::ALL
-            .iter()
-            .filter(|p| p.kept_apart())
-            .filter_map(|p| ClassKind::Part.default_value(*p).map(|v| (*p, v)))
-            .collect()
-    });
-    STARTING.iter().find(|(p, _)| *p == property).map(|(_, v)| v)
+/// Where each class keeps its properties: a slot number for each property
+/// it has (bit `n` of [`InstanceData::set`] is slot `n`), and the value
+/// each slot starts with.
+struct Layouts {
+    /// One row of slot numbers a class, `stride` wide ([`NO_SLOT`] for a
+    /// property the class doesn't have).
+    stride: usize,
+    slots: Vec<u8>,
+    starting: Vec<Box<[PropertyValue]>>,
 }
 
-fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
-    use std::sync::OnceLock;
-    static STARTING: OnceLock<Vec<Box<[PropertyValue]>>> = OnceLock::new();
-    let all = STARTING.get_or_init(|| {
-        let mut all: Vec<Box<[PropertyValue]>> = Vec::new();
-        for &class in ClassKind::ALL.iter().chain(std::iter::once(&ClassKind::Other)) {
-            let n = class as usize;
-            if all.len() <= n {
-                all.resize(n + 1, Box::default());
-            }
-            all[n] = class
-                .properties()
-                .iter()
-                .filter(|p| **p != Property::Name && !p.kept_apart())
-                .filter_map(|p| class.default_value(*p))
-                .collect();
-        }
-        all
-    });
-    &all[class as usize]
-}
+const NO_SLOT: u8 = u8::MAX;
 
-/// Each class's property positions in [`InstanceData::props`].
-#[inline]
-fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
-    use std::sync::OnceLock;
-    // One flat table, a row of property positions for each class.
-    static SLOTS: OnceLock<(usize, Vec<u16>)> = OnceLock::new();
-    let (stride, slots) = SLOTS.get_or_init(|| {
+fn layouts() -> &'static Layouts {
+    static LAYOUTS: std::sync::OnceLock<Layouts> = std::sync::OnceLock::new();
+    LAYOUTS.get_or_init(|| {
         let classes = ClassKind::ALL.iter().chain(std::iter::once(&ClassKind::Other));
         let stride = classes.clone().flat_map(|c| c.properties()).map(|p| *p as usize + 1).max().unwrap_or(0);
         let rows = classes.clone().map(|c| *c as usize + 1).max().unwrap_or(0);
-        let mut slots = vec![u16::MAX; rows * stride];
+        let mut slots = vec![NO_SLOT; rows * stride];
+        let mut starting: Vec<Box<[PropertyValue]>> = vec![Box::default(); rows];
         for &class in classes {
-            let present = class
+            let present: Vec<(Property, PropertyValue)> = class
                 .properties()
                 .iter()
-                .filter(|p| **p != Property::Name && !p.kept_apart())
-                .filter(|p| class.default_value(**p).is_some());
-            for (i, p) in present.enumerate() {
-                slots[class as usize * stride + *p as usize] = i as u16;
+                .filter(|p| **p != Property::Name)
+                .filter_map(|p| Some((*p, class.default_value(*p)?)))
+                .collect();
+            // (An instance marks the values it has of its own with a bit each.)
+            assert!(present.len() <= 32, "{class:?} has more than 32 properties");
+            for (i, (p, _)) in present.iter().enumerate() {
+                slots[class as usize * stride + *p as usize] = i as u8;
             }
+            starting[class as usize] = present.into_iter().map(|(_, v)| v).collect();
         }
-        (stride, slots)
-    });
-    let p = property as usize;
-    if p >= *stride {
-        return None;
+        Layouts { stride, slots, starting }
+    })
+}
+
+impl Layouts {
+    #[inline]
+    fn slot(&self, class: ClassKind, property: Property) -> Option<usize> {
+        let p = property as usize;
+        if p >= self.stride {
+            return None;
+        }
+        let at = *self.slots.get(class as usize * self.stride + p)?;
+        (at != NO_SLOT).then_some(usize::from(at))
     }
-    let at = *slots.get(class as usize * stride + p)?;
-    (at != u16::MAX).then_some(usize::from(at))
+
+    #[inline]
+    fn starting(&self, class: ClassKind) -> &[PropertyValue] {
+        self.starting.get(class as usize).map_or(&[], |s| &s[..])
+    }
+}
+
+/// The values every instance of `class` starts with, one a slot.
+fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
+    layouts().starting(class)
+}
+
+/// `property`'s slot in instances of `class`.
+#[inline]
+fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
+    layouts().slot(class, property)
 }
 
 #[derive(Debug, Clone)]
@@ -615,6 +638,15 @@ impl InstanceTree {
         self.slots.len() - self.free.len()
     }
 
+    /// Gives back most of the spare room left after filling a tree in one go
+    /// (opening a game), keeping enough for the players and things a game
+    /// makes as it starts.
+    pub fn trim(&mut self) {
+        let len = self.slots.len();
+        self.slots.shrink_to(len + len / 16 + 256);
+        self.free.shrink_to_fit();
+    }
+
     fn alloc(&mut self, data: InstanceData) -> InstanceId {
         let number = data.class as usize;
         if self.kind_counts.len() <= number {
@@ -714,7 +746,7 @@ impl InstanceTree {
             let mut names = foldhash::HashMap::default();
             for child in &data.children {
                 if let Ok(c) = self.data(*child) {
-                    names.entry(c.name.clone()).or_insert(*child);
+                    names.entry(c.name.to_string()).or_insert(*child);
                 }
             }
             names
@@ -741,14 +773,37 @@ impl InstanceTree {
     /// All descendants of `id` in depth-first pre-order, not including `id`.
     pub fn descendants(&self, id: InstanceId) -> Result<Vec<InstanceId>> {
         let mut out = Vec::new();
-        let mut stack: Vec<InstanceId> = self.data(id)?.children.iter().rev().copied().collect();
-        while let Some(next) = stack.pop() {
-            out.push(next);
-            if let Ok(data) = self.data(next) {
-                stack.extend(data.children.iter().rev().copied());
+        self.visit_descendants(id, |d| out.push(d))?;
+        Ok(out)
+    }
+
+    /// Adds `id`'s descendants, in tree order, to the end of `out` (a list
+    /// kept between calls needs no new memory each time).
+    pub fn descendants_into(&self, id: InstanceId, out: &mut Vec<InstanceId>) -> Result<()> {
+        self.visit_descendants(id, |d| out.push(d))
+    }
+
+    /// Calls `visit` with each of `id`'s descendants, in tree order, without
+    /// making a list of them.
+    pub fn visit_descendants(&self, id: InstanceId, mut visit: impl FnMut(InstanceId)) -> Result<()> {
+        // Where the walk is in each level's children: as deep as the tree,
+        // which is rarely more than a few dozen.
+        let mut levels: smallvec::SmallVec<[(&[InstanceId], usize); 32]> = smallvec::SmallVec::new();
+        levels.push((&self.data(id)?.children, 0));
+        while let Some((children, at)) = levels.last_mut() {
+            let Some(&next) = children.get(*at) else {
+                levels.pop();
+                continue;
+            };
+            *at += 1;
+            visit(next);
+            if let Ok(data) = self.data(next)
+                && !data.children.is_empty()
+            {
+                levels.push((&data.children, 0));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Whether `id` is a strict descendant of `ancestor`.
@@ -917,7 +972,7 @@ impl InstanceTree {
     pub fn get(&self, id: InstanceId, property: Property) -> Result<PropertyValue> {
         let data = self.data(id)?;
         if property == Property::Name {
-            return Ok(PropertyValue::String(data.name.clone()));
+            return Ok(PropertyValue::String(data.name.to_string()));
         }
         data.prop(property).cloned().ok_or(TreeError::NoSuchProperty { class: data.class, property })
     }
@@ -934,7 +989,10 @@ impl InstanceTree {
         let changed = if property == Property::Name {
             match value {
                 PropertyValue::String(v) => {
-                    let renamed = replace(&mut data.name, v);
+                    let renamed = data.name != v;
+                    if renamed {
+                        data.name = v.into();
+                    }
                     if renamed {
                         let parent = data.parent;
                         self.children_renamed(parent);
@@ -944,8 +1002,8 @@ impl InstanceTree {
                 other => return Err(wrong_type(&other)),
             }
         } else {
-            let slot = data.prop_mut(property).ok_or(TreeError::NoSuchProperty { class, property })?;
-            if slot.kind_name() != value.kind_name() {
+            let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
+            if starting_props(class)[slot].kind_name() != value.kind_name() {
                 return Err(wrong_type(&value));
             }
             let value = match (property, value) {
@@ -1024,7 +1082,7 @@ impl InstanceTree {
                 (Property::Angle, PropertyValue::Number(n)) => PropertyValue::Number(n.clamp(0.0, 180.0)),
                 (_, v) => v,
             };
-            replace(slot, value)
+            data.store(slot, value)
         };
         if changed {
             let data = self.data_mut(id)?;
@@ -1087,7 +1145,7 @@ impl InstanceTree {
     }
 
     /// Every attribute on `id`, sorted by name.
-    pub fn attributes(&self, id: InstanceId) -> Result<&std::collections::BTreeMap<String, PropertyValue>> {
+    pub fn attributes(&self, id: InstanceId) -> Result<&crate::NamedValues> {
         Ok(&self.data(id)?.rare().attributes)
     }
 
@@ -1118,7 +1176,7 @@ impl InstanceTree {
 
     /// Every kept property playlibre has no setting for (see
     /// [`set_extra`](Self::set_extra)), sorted by name.
-    pub fn extras(&self, id: InstanceId) -> Result<&std::collections::BTreeMap<String, PropertyValue>> {
+    pub fn extras(&self, id: InstanceId) -> Result<&crate::NamedValues> {
         Ok(&self.data(id)?.rare().extras)
     }
 
@@ -1145,7 +1203,7 @@ impl InstanceTree {
 
     /// A terrain's cells.
     pub fn voxels(&self, id: InstanceId) -> Result<&crate::voxels::Voxels> {
-        Ok(&self.data(id)?.rare().voxels)
+        Ok(self.data(id)?.rare().voxels.as_deref().unwrap_or(&NO_VOXELS))
     }
 
     /// Changes a terrain's cells. Anything but a terrain is left alone.
@@ -1158,7 +1216,7 @@ impl InstanceTree {
         if data.class != ClassKind::Terrain {
             return Ok(None);
         }
-        let voxels = &mut data.rare_mut().voxels;
+        let voxels = data.rare_mut().voxels.get_or_insert_default();
         let before = voxels.version();
         let out = edit(voxels);
         if voxels.version() != before {
@@ -1469,11 +1527,13 @@ impl InstanceTree {
             kept.insert(class, (stamp, found.clone()));
             return found;
         }
-        self.descendants(ancestor)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| self.class(*id).is_ok_and(|c| c.is_a(class)))
-            .collect()
+        let mut found = Vec::new();
+        let _ = self.visit_descendants(ancestor, |id| {
+            if self.class(id).is_ok_and(|c| c.is_a(class)) {
+                found.push(id);
+            }
+        });
+        found
     }
 
     /// Whether `id` already waits unread in log `log`; if not, notes where
@@ -1655,17 +1715,9 @@ impl InstanceTree {
     }
 }
 
-fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
-    if *slot == value {
-        false
-    } else {
-        *slot = value;
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn part(tree: &mut InstanceTree, name: &str) -> InstanceId {

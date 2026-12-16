@@ -1696,8 +1696,8 @@ impl GraphicsQuality {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
-        if self.slow_for > 3.0 && self.level == 1 && self.squeeze > 0.6 {
-            self.squeeze = (self.squeeze - 0.15).max(0.6);
+        if self.slow_for > 3.0 && self.level == 1 && self.squeeze > self.squeeze_floor() {
+            self.squeeze = (self.squeeze - 0.15).max(self.squeeze_floor());
             self.slow_for = 0.0;
             self.fast_for = 0.0;
             return false;
@@ -1731,6 +1731,15 @@ impl GraphicsQuality {
         }
         false
     }
+
+    /// The least share of its usual pixels the 3D view squeezes down to
+    /// at level 1. A phone or tablet already draws fewer pixels than its
+    /// screen has (see [`GraphicsQuality::render_density`]), so it stops
+    /// sooner, at 0.7 of a pixel for each point.
+    fn squeeze_floor(&self) -> f32 {
+        if self.phone { 0.7 } else { 0.6 }
+    }
+
     fn index(&self) -> usize {
         usize::from(self.level.clamp(1, Self::MAX) - 1)
     }
@@ -1895,6 +1904,17 @@ impl GraphicsQuality {
         self.view_distance().min(if self.phone { 400.0 } else { 800.0 })
     }
 
+    /// How far from the camera, in studs, terrain is drawn with cells
+    /// twice as big across, and from how far four times (see
+    /// `terrain_view.rs`). A phone or tablet switches at half the distance.
+    pub fn terrain_detail(&self) -> (f32, f32) {
+        match (self.phone, self.level) {
+            (true, _) => (256.0, 512.0),
+            (false, 0..=7) => (512.0, 1024.0),
+            _ => (768.0, 1536.0),
+        }
+    }
+
     /// How far away parts are still drawn, in studs.
     pub fn view_distance(&self) -> f32 {
         Self::VIEW_DISTANCE[self.index()]
@@ -1915,10 +1935,12 @@ impl GraphicsQuality {
     /// On a phone or tablet, how many pixels the 3D view draws for each
     /// point of the screen (menus and text stay at the screen's own). A
     /// phone's screen packs in three or more; the 3D view looks much the
-    /// same at far fewer, and each one it skips is time saved. `None` on a
-    /// computer outside a browser: the 3D view draws every pixel.
+    /// same at far fewer, and each one it skips is time saved. A phone at
+    /// level 1, when frames are still slow there, goes on down to 0.7.
+    /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
         (self.phone || WEB).then_some(match self.level {
+            1 if self.phone => self.squeeze,
             1 | 2 => 1.0,
             3 | 4 => 1.25,
             5 | 6 => 1.5,
@@ -4742,6 +4764,22 @@ mod tests {
             cpu.frame(1.0 / 120.0);
         }
         assert_eq!(cpu.level, 1);
+    }
+
+    #[test]
+    fn slow_phones_draw_fewer_pixels_than_points_at_the_lowest_level() {
+        let mut q = GraphicsQuality::new(true, 1).phone();
+        assert_eq!(q.render_density(), Some(1.0));
+        for _ in 0..600 {
+            q.frame(0.2);
+        }
+        assert_eq!(q.level, 1);
+        assert_eq!(q.render_density(), Some(0.7));
+        for _ in 0..6000 {
+            q.frame(1.0 / 120.0);
+        }
+        assert!(q.level > 1);
+        assert!(q.render_density().unwrap() >= 1.0);
     }
 
     #[test]

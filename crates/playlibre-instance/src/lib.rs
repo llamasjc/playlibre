@@ -20,6 +20,7 @@ mod enums;
 pub mod geometry;
 pub mod lens;
 mod math;
+mod named;
 pub mod old_names;
 pub mod pathfind;
 pub mod physical;
@@ -90,6 +91,7 @@ fn names_default_group() -> String {
 }
 
 pub use math::{CFrame, Color3, Rotation, UDim, UDim2, Vec2, Vec3, floor_i32};
+pub use named::NamedValues;
 pub use property::{Property, PropertyValue};
 pub use serde_json;
 pub use tree::{Change, InstanceId, InstanceTree, MOST_INSTANCES, TreeError};

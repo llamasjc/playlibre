@@ -32,6 +32,8 @@ blake2 = "0.10"
 md-5 = "0.10"
 ruzstd = "0.9"
 blake3 = { version = "1", default-features = false }
+# Lists that are almost always one or two long, without memory of their own.
+smallvec = "1"
 
 # Luau's JIT only makes code for 64-bit processors. On 32-bit ARM it would do
 # nothing, and its code needs `__clear_cache`, which 32-bit Android doesn't

@@ -687,12 +687,6 @@ impl Property {
         }
     }
 
-    /// Whether instances keep this apart from their other properties, so
-    /// the many that never change it carry no room for it.
-    pub fn kept_apart(self) -> bool {
-        matches!(self, Property::Breakable | Property::BreakSpeed)
-    }
-
     /// The enumeration this property takes values from, if it is an enum property.
     pub fn enum_kind(self) -> Option<EnumKind> {
         match self {

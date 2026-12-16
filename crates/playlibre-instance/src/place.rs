@@ -480,6 +480,7 @@ pub fn load(text: &str) -> Result<(InstanceTree, LoadReport), PlaceError> {
         }
     }
     tree.drain_changes();
+    tree.trim();
     Ok((tree, report))
 }
 

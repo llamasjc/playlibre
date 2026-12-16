@@ -20,7 +20,7 @@
 //! Characters move on the host, so a joined player sees their own
 //! character's moves once the host has made them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 // Fast-hashing maps: the host looks every instance up in these each step,
 // and a joined computer every instance it is sent.
@@ -33,7 +33,7 @@ use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
-    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, Property, PropertyValue, Rotation,
+    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, NamedValues, Property, PropertyValue, Rotation,
     StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
@@ -1613,8 +1613,8 @@ pub(crate) struct Sent {
     parent: Option<InstanceId>,
     name: String,
     props: Vec<(Property, PropertyValue)>,
-    attributes: BTreeMap<String, PropertyValue>,
-    extras: BTreeMap<String, PropertyValue>,
+    attributes: NamedValues,
+    extras: NamedValues,
     tags: Vec<String>,
     /// The terrain cells' version (0 for anything without cells).
     voxels: u64,
@@ -1814,18 +1814,14 @@ impl OpWriter {
 
 /// Writes the changes between two maps of attributes (or extras): new and
 /// changed ones with their values, removed ones as `null`.
-fn write_map_changes(
-    map: &mut Vec<u8>,
-    old: Option<&BTreeMap<String, PropertyValue>>,
-    now: &BTreeMap<String, PropertyValue>,
-) {
+fn write_map_changes(map: &mut Vec<u8>, old: Option<&NamedValues>, now: &NamedValues) {
     for (name, value) in now {
         if old.and_then(|o| o.get(name)) != Some(value) {
             OpWriter::attribute(map, name, Some(value));
         }
     }
     if let Some(old) = old {
-        for name in old.keys().filter(|n| !now.contains_key(*n)) {
+        for name in old.keys().filter(|n| !now.contains_key(n)) {
             OpWriter::attribute(map, name, None);
         }
     }
