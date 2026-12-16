@@ -171,8 +171,9 @@ pub(crate) struct Rigid {
     /// something loose (with the chunk's fingerprint when it was made).
     terrain: Option<RigidBodyHandle>,
     terrain_chunks: HashMap<(i32, i32, i32), (u64, Option<ColliderHandle>)>,
-    /// The terrain version and the chunks wanted when they were last brought in line.
-    terrain_seen: Option<(u64, Vec<Chunk>)>,
+    /// The terrain version, and the chunks loose parts were in (with how
+    /// far round each to look), when they were last brought in line.
+    terrain_seen: Option<(u64, Vec<(Chunk, i32)>)>,
     grounded: HashSet<InstanceId>,
     ready: bool,
     /// Each joint, the spec it was made from, and the bodies it joins.
@@ -441,26 +442,33 @@ impl Rigid {
     fn sync_terrain(&mut self, voxels: Option<&Voxels>, specs: &[Spec]) {
         const REACH: i32 = 2;
         let voxels = voxels.filter(|v| !v.is_empty());
-        let mut wanted: HashSet<(i32, i32, i32)> = HashSet::new();
+        // Each loose part's chunk and how far round it to look. Many parts
+        // share a chunk, so these are gathered first and the chunks round
+        // them filled in once each (filling in 125 chunks for every part,
+        // every step, cost more than the rest of this together).
+        let mut centres: Vec<((i32, i32, i32), i32)> = Vec::new();
         if voxels.is_some() {
             for spec in specs.iter().filter(|s| matches!(s.role, Role::Dynamic | Role::Member { .. })) {
                 let reach = (spec.size.length() / CHUNK_STUDS) as i32 + REACH;
                 let (x, y, z) = cell_at(spec.pos);
-                let (cx, cy, cz) = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
-                for x in cx - reach..=cx + reach {
-                    for y in cy - reach..=cy + reach {
-                        for z in cz - reach..=cz + reach {
-                            wanted.insert((x, y, z));
-                        }
+                centres.push(((x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)), reach));
+            }
+        }
+        centres.sort_unstable();
+        centres.dedup();
+        let seen = (voxels.map_or(0, |v| v.version()), centres);
+        if self.terrain_seen.as_ref() == Some(&seen) {
+            return;
+        }
+        let mut wanted: HashSet<(i32, i32, i32)> = HashSet::new();
+        for &((cx, cy, cz), reach) in &seen.1 {
+            for x in cx - reach..=cx + reach {
+                for y in cy - reach..=cy + reach {
+                    for z in cz - reach..=cz + reach {
+                        wanted.insert((x, y, z));
                     }
                 }
             }
-        }
-        let mut wanted_list: Vec<_> = wanted.iter().copied().collect();
-        wanted_list.sort_unstable();
-        let seen = (voxels.map_or(0, |v| v.version()), wanted_list);
-        if self.terrain_seen.as_ref() == Some(&seen) {
-            return;
         }
         self.terrain_seen = Some(seen);
         // Chunks no longer near anything loose go.

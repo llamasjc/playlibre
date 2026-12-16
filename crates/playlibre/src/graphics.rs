@@ -51,8 +51,16 @@ fn crash_text(kind: &ErrorType, description: &str) -> String {
 /// The renderer's settings. `gles_only` draws with OpenGL ES alone and
 /// keeps storage buffers out of Bevy's hands; every other limit stays as
 /// the device has it.
+///
+/// Pipeline statistics stay off everywhere: the profiler (see
+/// `profiler.rs`) only reads each pass's time, and counting every vertex
+/// and pixel of every pass on top costs phone graphics chips, which draw
+/// the screen in tiles, more than it costs a computer's.
 fn settings(gles_only: bool) -> WgpuSettings {
-    let mut settings = WgpuSettings::default();
+    let mut settings = WgpuSettings {
+        disabled_features: Some(bevy::render::settings::WgpuFeatures::PIPELINE_STATISTICS_QUERY),
+        ..WgpuSettings::default()
+    };
     if gles_only {
         settings.backends = Some(Backends::GL);
         settings.constrained_limits = Some(WgpuLimits {
@@ -104,6 +112,15 @@ mod tests {
     fn a_lost_card_says_why() {
         let text = crash_text(&ErrorType::DeviceLost, " lost \n");
         assert!(text.starts_with("The graphics card stopped working (DeviceLost). lost"));
+    }
+
+    #[test]
+    fn passes_are_timed_but_not_counted() {
+        for gles_only in [false, true] {
+            let off = settings(gles_only).disabled_features.unwrap();
+            assert!(off.contains(bevy::render::settings::WgpuFeatures::PIPELINE_STATISTICS_QUERY));
+            assert!(!off.contains(bevy::render::settings::WgpuFeatures::TIMESTAMP_QUERY));
+        }
     }
 
     #[test]

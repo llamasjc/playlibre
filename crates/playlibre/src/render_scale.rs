@@ -32,7 +32,7 @@ pub struct RenderScale {
 /// `scale_factor` pixels a point: 1 is all of them.
 pub fn share(density: Option<f32>, scale_factor: f32) -> f32 {
     match density {
-        Some(d) if scale_factor > 0.0 => (d / scale_factor).clamp(0.35, 1.0),
+        Some(d) if scale_factor > 0.0 => (d / scale_factor).clamp(0.2, 1.0),
         _ => 1.0,
     }
 }
@@ -145,8 +145,10 @@ mod tests {
         assert_eq!(share(None, 2.0), 1.0);
         // A phone with three pixels a point draws half of them at 1.5.
         assert!((share(Some(1.5), 3.0) - 0.5).abs() < 1e-6);
+        // A slow phone at the lowest level goes below a pixel a point.
+        assert!((share(Some(0.7), 3.5) - 0.2).abs() < 1e-6);
         // Never more than the screen has, nor so few it looks smeared.
         assert_eq!(share(Some(2.0), 1.0), 1.0);
-        assert_eq!(share(Some(1.0), 4.0), 0.35);
+        assert_eq!(share(Some(0.5), 4.0), 0.2);
     }
 }
