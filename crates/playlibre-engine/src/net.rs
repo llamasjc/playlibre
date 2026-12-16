@@ -1599,6 +1599,15 @@ pub(crate) enum ClientSays {
         ended: bool,
     },
     Reset,
+    /// Pressed on, dragged or let go of a part with a DragDetector, along
+    /// a cursor ray.
+    Drag {
+        phase: playlibre_script::DragPhase,
+        part: InstanceId,
+        origin: Vec3,
+        dir: Vec3,
+        key: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -3997,6 +4006,20 @@ impl PlaySession {
                 Some(p) => json!({ "t": "prompt", "p": p, "ended": ended }),
                 None => return,
             },
+            ClientSays::Drag { phase, part, origin, dir, key } => match host_id(part) {
+                Some(p) => {
+                    let phase = match phase {
+                        playlibre_script::DragPhase::Start => 0,
+                        playlibre_script::DragPhase::Move => 1,
+                        playlibre_script::DragPhase::End => 2,
+                    };
+                    json!({
+                        "t": "drag", "p": p, "ph": phase, "k": key,
+                        "o": [origin.x, origin.y, origin.z], "d": [dir.x, dir.y, dir.z],
+                    })
+                }
+                None => return,
+            },
         };
         joined.conn.send(&message);
     }
@@ -4308,6 +4331,24 @@ impl PlaySession {
                     "click" => {
                         if let Some(part) = id_in(&message, "p", host.streaming.then_some(&peer.stream)) {
                             self.click_part_for(index, part);
+                        }
+                    }
+                    "drag" => {
+                        if let Some(part) = id_in(&message, "p", host.streaming.then_some(&peer.stream)) {
+                            let vec = |k: &str| {
+                                let a = message.get(k).and_then(Json::as_array);
+                                let n = |i: usize| {
+                                    a.and_then(|a| a.get(i)).and_then(Json::as_f64).unwrap_or(0.0) as f32
+                                };
+                                Vec3::new(n(0), n(1), n(2))
+                            };
+                            let phase = match message.get("ph").and_then(Json::as_u64) {
+                                Some(0) => playlibre_script::DragPhase::Start,
+                                Some(1) => playlibre_script::DragPhase::Move,
+                                _ => playlibre_script::DragPhase::End,
+                            };
+                            let key = message.get("k").and_then(Json::as_bool).unwrap_or(false);
+                            self.drag_for(Some(index), phase, part, vec("o"), vec("d"), key);
                         }
                     }
                     "prompt" => {
@@ -5538,7 +5579,8 @@ impl PlaySession {
                 playlibre_script::VelocityRequest::Spin(spin) => self.physics.set_angular_velocity(id, spin),
             }
         }
-        crate::movers::apply(t, &self.welds, &mut self.physics, dt);
+        let goals = self.runtime.drag_goals();
+        crate::movers::apply(t, &self.welds, &mut self.physics, &goals, dt);
     }
 
     fn move_own_character(

@@ -1016,7 +1016,10 @@ impl<'a> Importer<'a> {
         name: &str,
         value: &Variant,
     ) {
-        if !self.scriptable(file_class, name) {
+        // Fluid forces are switched on in the editor only, but the engine
+        // needs to know (scripts can read it, too).
+        let engine_reads = (file_class, name) == ("Workspace", "FluidForces");
+        if !engine_reads && !self.scriptable(file_class, name) {
             self.report.studio_only += 1;
             return;
         }

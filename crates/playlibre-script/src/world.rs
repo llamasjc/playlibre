@@ -25,6 +25,21 @@ pub enum VelocityRequest {
     Spin(Vec3),
 }
 
+/// Where a DragDetector with a Physical response wants the part a player
+/// is dragging: the engine pulls the part's `grip` point (in its own
+/// space) to `target`, and with `turn`, turns the part to that orientation
+/// (degrees, like a part's Orientation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragGoal {
+    pub part: InstanceId,
+    pub grip: Vec3,
+    pub target: Vec3,
+    pub turn: Option<Vec3>,
+    pub responsiveness: f32,
+    pub max_force: f32,
+    pub max_torque: f32,
+}
+
 /// Engine-owned state that scripts can read and ask to change.
 #[derive(Debug, Default)]
 pub(crate) struct WorldState {
@@ -33,6 +48,8 @@ pub(crate) struct WorldState {
     /// How fast every spinning part spins, as of the last physics step.
     spins: HashMap<InstanceId, Vec3>,
     requests: Vec<(InstanceId, VelocityRequest)>,
+    /// What each DragDetector being dragged with a Physical response wants.
+    pub(crate) drag_goals: HashMap<InstanceId, DragGoal>,
     owners: HashMap<InstanceId, InstanceId>,
     owner_requests: Vec<(InstanceId, Option<Option<InstanceId>>)>,
     /// The text box the player is typing into.

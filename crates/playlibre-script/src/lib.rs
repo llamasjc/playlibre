@@ -87,8 +87,17 @@ pub use net::{
 };
 pub use sound::LocalSound;
 pub use world::{
-    BadgeInfo, GameIdentity, JoinData, PassInfo, ProductInfo, ReceiptInfo, Teleport, VelocityRequest,
+    BadgeInfo, DragGoal, GameIdentity, JoinData, PassInfo, ProductInfo, ReceiptInfo, Teleport,
+    VelocityRequest,
 };
+
+/// Which step of a drag a [`ScriptRuntime::drag`] call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Move,
+    End,
+}
 
 /// What data stores hold: store, then key, then value.
 pub type SavedData =
@@ -974,7 +983,10 @@ impl ScriptRuntime {
     }
 
     pub fn player_removing(&self, player: InstanceId) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_with_instance(lua, bindings::SignalKind::PlayerRemoving, player))
+        self.each(|lua| {
+            let _ = lenient::drag_player_left(lua, player);
+            bindings::fire_with_instance(lua, bindings::SignalKind::PlayerRemoving, player)
+        })
     }
 
     /// Fires `player`'s character event with its new `model`.
@@ -1313,6 +1325,44 @@ impl ScriptRuntime {
 
     pub fn take_owner_requests(&self) -> Vec<(InstanceId, Option<Option<InstanceId>>)> {
         world::take_owner_requests(&self.lua)
+    }
+
+    /// Where the parts players drag with Physical DragDetectors should go.
+    pub fn drag_goals(&self) -> Vec<DragGoal> {
+        let vms = self.vms();
+        vms.iter()
+            .flat_map(|lua| {
+                bindings::host(lua).world.borrow().drag_goals.values().copied().collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// A player pressed on (`DragPhase::Start`), dragged over (`Move`) or
+    /// let go of (`End`) `part`, which belongs to `detector`: fires the
+    /// detector's events and moves what it drags. The cursor ray starts at
+    /// `origin` and points along `dir` (a unit vector); `hit` is where it
+    /// met the part on pressing. `key` says the mode-switch key is down.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag(
+        &self,
+        detector: InstanceId,
+        player: Option<InstanceId>,
+        phase: DragPhase,
+        part: InstanceId,
+        hit: playlibre_instance::Vec3,
+        origin: playlibre_instance::Vec3,
+        dir: playlibre_instance::Vec3,
+        key: bool,
+    ) -> Vec<ScriptError> {
+        let mut errors = Vec::new();
+        for (i, lua) in self.vms().iter().enumerate() {
+            let at = [hit, origin, dir];
+            if let Err(err) = lenient::drag_event(lua, detector, player, phase, part, at, key, i == 0) {
+                errors.push(ScriptError { script: "DragDetector".to_owned(), message: err.to_string() });
+            }
+            errors.extend(bindings::take_errors(lua));
+        }
+        errors
     }
 
     pub fn take_velocity_requests(&self) -> Vec<(InstanceId, VelocityRequest)> {

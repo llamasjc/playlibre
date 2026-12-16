@@ -281,7 +281,13 @@ fn as_joint(
 /// Applies every enabled mover and constraint in the workspace, and
 /// returns the ropes and springs to hand physics as joints. Call after
 /// [`Welds::before_physics`] and before [`Physics::step`].
-pub fn apply(tree: &InstanceTree, welds: &Welds, physics: &mut Physics, dt: f32) -> Vec<JointSpec> {
+pub fn apply(
+    tree: &InstanceTree,
+    welds: &Welds,
+    physics: &mut Physics,
+    drags: &[playlibre_script::DragGoal],
+    dt: f32,
+) -> Vec<JointSpec> {
     let mut joints = Vec::new();
     if dt <= 0.0 {
         return joints;
@@ -570,7 +576,123 @@ pub fn apply(tree: &InstanceTree, welds: &Welds, physics: &mut Physics, dt: f32)
             _ => {}
         }
     }
+    line_forces(tree, welds, physics, dt);
+    drag_pulls(tree, welds, physics, drags, up, dt);
     joints
+}
+
+/// Physical DragDetectors: pull the grip point of each dragged part to its
+/// goal like a stiff, damped spring (`Responsiveness`), holding its weight
+/// too, with up to `MaxForce`; turn it to its goal orientation, for
+/// turning drags, with up to `MaxTorque`. Pulling at a grip off the
+/// middle also turns the assembly, so it hangs from where it is held.
+fn drag_pulls(
+    tree: &InstanceTree,
+    welds: &Welds,
+    physics: &mut Physics,
+    drags: &[playlibre_script::DragGoal],
+    up: Vec3,
+    dt: f32,
+) {
+    for goal in drags {
+        if !tree.class(goal.part).is_ok_and(|c| c.is_physical())
+            || tree.is_destroyed(goal.part).unwrap_or(true)
+        {
+            continue;
+        }
+        let root = welds.root_for(goal.part);
+        if tree.get_bool(root, Property::Anchored) != Some(false) {
+            continue;
+        }
+        let mass: f32 = mass_of(tree, root) + welds.carried_by(root).map(|p| mass_of(tree, p)).sum::<f32>();
+        if mass.is_nan() || mass <= 0.0 {
+            continue;
+        }
+        let pos = vec(tree, goal.part, Property::Position);
+        let turn = part_turn(tree, goal.part);
+        let g = turn * bevy::math::Vec3::new(goal.grip.x, goal.grip.y, goal.grip.z);
+        let point = pos + Vec3::new(g.x, g.y, g.z);
+        let middle = vec(tree, root, Property::Position);
+        let arm = point - middle;
+        let inertia = inertia_of(tree, welds, root);
+        let v = physics.velocity(root);
+        let spin = physics.angular_velocity(root);
+        let at_point = v + spin.cross(arm);
+        let r = goal.responsiveness.max(0.01);
+        let wanted = at_point + spring_dv(point, at_point, goal.target, r * r, 2.0 * r, dt);
+        // As heavy as the grip feels: less than the whole mass when held
+        // off the middle, where some of the pull turns it instead.
+        let feel = 1.0 / (1.0 / mass + arm.dot(arm) / inertia);
+        let force = (wanted - at_point) * (feel / dt) + up * mass;
+        let force = clamp_length(force, goal.max_force);
+        physics.set_velocity(root, v + force * (dt / mass));
+        let twist = arm.cross(force) * (dt / inertia);
+        let most_spin = goal.max_torque * dt / inertia;
+        let mut spin = spin + twist;
+        if let Some(o) = goal.turn {
+            let off = turn_between(part_turn(tree, goal.part), crate::physics::orientation_quat(o));
+            let to = spin + spring_dv(Vec3::ZERO, spin, off, r * r, 2.0 * r, dt);
+            spin = spin + clamp_length(to - spin, most_spin);
+        }
+        physics.set_angular_velocity(root, spin);
+    }
+}
+
+/// `LineForce`s: each pushes Attachment0's assembly along the line to
+/// Attachment1 with `Magnitude` (a positive one pulls it towards
+/// Attachment1), divided by the distance squared with `InverseSquareLaw`
+/// (then at most `MaxForce`). It pushes at Attachment0, so it can turn the
+/// assembly too, or at its middle with `ApplyAtCenterOfMass`; with
+/// `ReactionForceEnabled` Attachment1's assembly is pushed back as hard.
+fn line_forces(tree: &InstanceTree, welds: &Welds, physics: &mut Physics, dt: f32) {
+    use crate::kept_joints::{kept_bool, kept_number, kept_ref};
+    for id in crate::kept_joints::kept_class(tree, "LineForce") {
+        if !kept_bool(tree, id, "Enabled", true) {
+            continue;
+        }
+        let a0 = kept_ref(tree, id, "Attachment0");
+        let a1 = kept_ref(tree, id, "Attachment1");
+        let (Some(e0), Some(e1)) = (end(tree, welds, a0), end(tree, welds, a1)) else { continue };
+        if e0.root == e1.root {
+            continue;
+        }
+        let d = e1.point - e0.point;
+        let dist = d.length();
+        if dist.is_nan() || dist <= 1e-4 {
+            continue;
+        }
+        let mut size = kept_number(tree, id, "Magnitude", 1000.0);
+        if kept_bool(tree, id, "InverseSquareLaw", false) {
+            size /= dist * dist;
+            let most = kept_number(tree, id, "MaxForce", f32::INFINITY).abs();
+            size = crate::clamp_lenient(size, -most, most);
+        }
+        if !size.is_finite() {
+            continue;
+        }
+        let force = d * (size / dist);
+        let middle = kept_bool(tree, id, "ApplyAtCenterOfMass", false);
+        let mut shove = |e: &End, force: Vec3| {
+            if e.inv_mass <= 0.0 {
+                return;
+            }
+            let v = physics.velocity(e.root);
+            physics.set_velocity(e.root, v + force * (e.inv_mass * dt));
+            if !middle {
+                let at = tree.get_vec3(e.root, Property::Position).unwrap_or(e.point);
+                let turn = (e.point - at).cross(force);
+                if turn.length() > 1e-6 {
+                    let spin = physics.angular_velocity(e.root);
+                    physics
+                        .set_angular_velocity(e.root, spin + turn * (dt / inertia_of(tree, welds, e.root)));
+                }
+            }
+        };
+        shove(&e0, force);
+        if kept_bool(tree, id, "ReactionForceEnabled", false) {
+            shove(&e1, force * -1.0);
+        }
+    }
 }
 
 #[cfg(test)]

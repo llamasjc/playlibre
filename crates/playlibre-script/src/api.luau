@@ -2100,9 +2100,38 @@ add(methods, "Controller", {
 	end,
 })
 
+-- The air's push on the sensor's part if it moved at `linear` and spun at
+-- `angular` (radians a second) at `cframe`: force and torque, each face
+-- the air meets pushed straight in by the square of how fast it meets it,
+-- as the engine pushes parts with fluid forces.
 add(methods, "FluidForceSensor", {
-	Evaluate = function()
-		return Vector3.zero, Vector3.zero
+	Evaluate = function(self, linear, angular, cframe)
+		local part = self.Parent
+		if not (part and part:IsA("BasePart")) then
+			return Vector3.zero, Vector3.zero
+		end
+		linear = typeof(linear) == "Vector3" and linear or part.AssemblyLinearVelocity
+		angular = typeof(angular) == "Vector3" and angular or part.AssemblyAngularVelocity
+		cframe = typeof(cframe) == "CFrame" and cframe or part.CFrame
+		local wind, air = workspace.GlobalWind, workspace.AirDensity
+		local size = part.Size
+		local force, torque = Vector3.zero, Vector3.zero
+		for _, face in {
+			{ cframe.RightVector, size.X / 2, size.Y * size.Z },
+			{ cframe.UpVector, size.Y / 2, size.X * size.Z },
+			{ cframe.LookVector, size.Z / 2, size.X * size.Y },
+		} do
+			local n, half, area = face[1], face[2], face[3]
+			local side = (linear - wind):Dot(n) >= 0 and 1 or -1
+			local arm = n * (half * side)
+			local meet = (linear + angular:Cross(arm) - wind):Dot(n) * side
+			if meet > 1e-3 then
+				local push = n * (-side * 0.5 * air * 10 * area * meet * meet)
+				force += push
+				torque += arm:Cross(push)
+			end
+		end
+		return force, torque
 	end,
 })
 

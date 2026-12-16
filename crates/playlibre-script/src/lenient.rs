@@ -576,6 +576,51 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // A Physical DragDetector's pull on the part being dragged (see `DragGoal`).
+    layer.set(
+        "set_drag_goal",
+        lua.create_function(
+            |lua,
+             (det, part, grip, target, turns, turn, resp, force, torque): (
+                Value,
+                Value,
+                Value,
+                Value,
+                bool,
+                Value,
+                f32,
+                f32,
+                f32,
+            )| {
+                let (Some(det), Some(part)) =
+                    (crate::bindings::as_instance(&det), crate::bindings::as_instance(&part))
+                else {
+                    return Ok(());
+                };
+                let vec = |v: &Value| crate::bindings::as_vector3(v).unwrap_or_default();
+                let goal = crate::world::DragGoal {
+                    part,
+                    grip: vec(&grip),
+                    target: vec(&target),
+                    turn: turns.then(|| vec(&turn)),
+                    responsiveness: if resp.is_finite() { resp.clamp(0.0, 1000.0) } else { 10.0 },
+                    max_force: if force.is_nan() { 0.0 } else { force.abs() },
+                    max_torque: if torque.is_nan() { 0.0 } else { torque.abs() },
+                };
+                crate::bindings::host(lua).world.borrow_mut().drag_goals.insert(det, goal);
+                Ok(())
+            },
+        )?,
+    )?;
+    layer.set(
+        "clear_drag_goal",
+        lua.create_function(|lua, det: Value| {
+            if let Some(det) = crate::bindings::as_instance(&det) {
+                crate::bindings::host(lua).world.borrow_mut().drag_goals.remove(&det);
+            }
+            Ok(())
+        })?,
+    )?;
     layer.set(
         "set_3d_rendering",
         lua.create_function(|_, on: bool| {
@@ -1022,6 +1067,41 @@ pub(crate) fn touch_event(
     // Lua numbers are doubles: keep the finger's number small enough to be exact.
     let id = (id % (1 << 40)) as f64;
     layer(lua)?.get::<Function>("touch_event")?.call((id, phase, x, y, processed, time))
+}
+
+/// One step of a player's drag (see `L.drag_event`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drag_event(
+    lua: &Lua,
+    detector: InstanceId,
+    player: Option<InstanceId>,
+    phase: crate::DragPhase,
+    part: InstanceId,
+    at: [Vec3; 3],
+    key: bool,
+    moves: bool,
+) -> mlua::Result<()> {
+    let detector = crate::bindings::push_instance(lua, detector)?;
+    let player = match player {
+        Some(p) => Value::UserData(crate::bindings::push_instance(lua, p)?),
+        None => Value::Nil,
+    };
+    let part = crate::bindings::push_instance(lua, part)?;
+    let phase = match phase {
+        crate::DragPhase::Start => "start",
+        crate::DragPhase::Move => "move",
+        crate::DragPhase::End => "end",
+    };
+    let [hit, origin, dir] = at.map(crate::bindings::vector_value);
+    layer(lua)?
+        .get::<Function>("drag_event")?
+        .call((detector, player, phase, part, hit, origin, dir, key, moves))
+}
+
+/// `player` left: they let go of anything they were dragging.
+pub(crate) fn drag_player_left(lua: &Lua, player: InstanceId) -> mlua::Result<()> {
+    let player = crate::bindings::push_instance(lua, player)?;
+    layer(lua)?.get::<Function>("drag_player_left")?.call(player)
 }
 
 /// `player` typed `text` in the chat box (see `L.player_chatted`).

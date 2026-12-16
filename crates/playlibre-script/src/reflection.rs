@@ -204,6 +204,14 @@ pub(crate) fn extra_from_lua(
         let number = db().enums.get(name)?.items.get(item.as_str())?;
         return Some(Some(P::Number(f64::from(*number))));
     }
+    // Links to other instances (a constraint's attachments) are kept as
+    // links, so the engine can follow them and saving keeps them.
+    if matches!(data_type, rbx_reflection::DataType::Value(rbx_types::VariantType::Ref)) {
+        return match value {
+            Value::Nil => Some(None),
+            _ => Some(Some(P::Ref(Some(crate::bindings::as_instance(value)?)))),
+        };
+    }
     if matches!(data_type, rbx_reflection::DataType::Value(rbx_types::VariantType::BrickColor)) {
         let Value::UserData(u) = value else { return None };
         let number: f64 = u.get("Number").ok()?;

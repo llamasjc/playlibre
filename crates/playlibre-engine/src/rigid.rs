@@ -45,8 +45,30 @@ pub enum JointKind {
     /// With limits, the hinge angle (radians) stays between them.
     Hinge { motor: Option<(f32, f32)>, servo: bool, limits: Option<(f32, f32)> },
     /// Part 1 slides along frame 0's X axis without turning, between the
-    /// limits (studs from frame 0) if there are any.
-    Slider { limits: Option<(f32, f32)> },
+    /// limits (studs from frame 0) if there are any, pushed at a speed
+    /// (studs a second) with up to a force by `drive`.
+    Slider { limits: Option<(f32, f32)>, drive: Option<(f32, f32)> },
+    /// A slider that also turns about its axis: `spin` drives the turn
+    /// like a hinge motor, and `angles` limits it (radians).
+    Cylinder {
+        limits: Option<(f32, f32)>,
+        drive: Option<(f32, f32)>,
+        spin: Option<(f32, f32)>,
+        angles: Option<(f32, f32)>,
+    },
+    /// A slider whose part also turns any way (a ball on a rail).
+    SlidingBall { limits: Option<(f32, f32)>, drive: Option<(f32, f32)> },
+    /// Frame 1's origin stays on the plane through frame 0 square to its
+    /// X axis; the part slides over it and turns freely.
+    Plane,
+    /// The origins held together and part 1 kept from twisting about the
+    /// shared X axis, like a drive shaft's joint; at most `cone` radians
+    /// of bend with limits.
+    Universal { cone: Option<f32> },
+    /// A ball joint whose spring turns part 1's X axis back in line with
+    /// frame 0's: torque `stiffness` per radian, `damping` per radian a
+    /// second, at most `most`; at most `cone` radians off with limits.
+    Torsion { stiffness: f32, damping: f32, most: f32, cone: Option<f32> },
     /// The two frames' origins held together; part 1 turns any way, or,
     /// with limits, at most `cone` radians off frame 0's X axis and twisted
     /// about it between the `twist` limits.
@@ -91,6 +113,9 @@ pub(crate) struct Spec {
     pub friction: f32,
     pub elasticity: f32,
     pub sail: bool,
+    /// Air pushes on each face it meets (`EnableFluidForces`, with the
+    /// workspace's fluid forces on): drag, and lift on a slanted face.
+    pub fluid: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,10 +215,31 @@ pub(crate) struct Rigid {
 pub(crate) const WATER_DENSITY: f32 = 1.0;
 /// How strongly water holds back what moves through it (per second, for
 /// something all the way under).
-const SAIL: f32 = 10.0;
+pub(crate) const SAIL: f32 = 10.0;
 const WATER_DRAG: f32 = 2.5;
 /// Points sampled along each side of a part to find how much of it is under water.
 const WATER_SAMPLES: usize = 3;
+
+/// A slider's limits along X (studs) and its push: a speed with up to a force.
+fn slide(joint: &mut GenericJoint, limits: Option<(f32, f32)>, drive: Option<(f32, f32)>) {
+    let [lo, hi] = limits.map_or([-1e6, 1e6], |(lo, hi)| [lo, hi]);
+    joint.set_limits(JointAxis::LinX, [lo, hi]);
+    let (speed, force) = drive.unwrap_or((0.0, 0.0));
+    joint.set_motor_model(JointAxis::LinX, MotorModel::ForceBased);
+    joint.set_motor_velocity(JointAxis::LinX, speed, if drive.is_some() { 1e6 } else { 0.0 });
+    joint.set_motor_max_force(JointAxis::LinX, force);
+}
+
+/// How far a joint's part may bend off frame 0's X axis (radians), or freely.
+fn bend_limits(joint: &mut GenericJoint, cone: Option<f32>) {
+    match cone {
+        Some(c) => {
+            joint.set_limits(JointAxis::AngY, [-c, c]);
+            joint.set_limits(JointAxis::AngZ, [-c, c]);
+        }
+        None => joint.limit_axes.remove(JointAxesMask::ANG_Y | JointAxesMask::ANG_Z),
+    }
+}
 
 /// How much of a part (as its box) is in terrain water, from 0 to 1, and the
 /// middle of the part that is. Each sample stands for a slice of the part's
@@ -510,12 +556,20 @@ impl Rigid {
     /// (plastic sits seven tenths under), a heavier one sinks slowly, and
     /// a boat rights itself. Water also holds back what moves through it.
     fn blow(&mut self, specs: &[Spec], wind: Vec3, air: f32) {
-        if wind == Vec3::ZERO || air <= 0.0 {
+        if air <= 0.0 {
             return;
         }
+        let still = wind == Vec3::ZERO;
         let wind = rv(wind);
         for spec in specs {
-            if !spec.sail || !matches!(spec.role, Role::Dynamic | Role::Member { .. }) {
+            if !matches!(spec.role, Role::Dynamic | Role::Member { .. }) {
+                continue;
+            }
+            if spec.fluid {
+                self.air_on_faces(spec, wind, air);
+                continue;
+            }
+            if !spec.sail || still {
                 continue;
             }
             let Some(entry) = self.parts.get(&spec.id) else { continue };
@@ -536,6 +590,41 @@ impl Rigid {
                 + (rot * GVec3::Y).dot(GVec3::new(along.x, along.y, along.z)).abs() * s.x * s.z
                 + (rot * GVec3::Z).dot(GVec3::new(along.x, along.y, along.z)).abs() * s.x * s.y;
             let push = flow * (0.5 * air * SAIL * area * speed);
+            body.add_force_at_point(push, at, true);
+        }
+    }
+
+    /// Air on a part with fluid forces: each of its box's faces that the
+    /// air meets is pushed straight in, by the square of how fast the air
+    /// meets it, at the face's middle. Moving through still air that
+    /// slows it; a face slanted to the air is pushed sideways too (lift),
+    /// so a wing holds up a plane and a dart flies point first.
+    fn air_on_faces(&mut self, spec: &Spec, wind: RVec, air: f32) {
+        let Some(entry) = self.parts.get(&spec.id) else { return };
+        let Some(body) = self.world.bodies.get_mut(entry.parent) else { return };
+        if !body.is_dynamic() {
+            return;
+        }
+        let rot = spec.rot();
+        let s = spec.size;
+        let centre = GVec3::new(spec.pos.x, spec.pos.y, spec.pos.z);
+        for (axis, half, area) in [
+            (GVec3::X, s.x * 0.5, s.y * s.z),
+            (GVec3::Y, s.y * 0.5, s.x * s.z),
+            (GVec3::Z, s.z * 0.5, s.x * s.y),
+        ] {
+            let normal = rot * axis;
+            let n = RVec::new(normal.x, normal.y, normal.z);
+            // The face the air meets: on the side the part moves towards.
+            let toward = (body.linvel() - wind).dot(n);
+            let side = if toward >= 0.0 { 1.0 } else { -1.0 };
+            let at = centre + normal * (half * side);
+            let at = RVec::new(at.x, at.y, at.z);
+            let meet = (body.velocity_at_point(at) - wind).dot(n) * side;
+            if meet <= 1e-3 {
+                continue;
+            }
+            let push = n * (-side * 0.5 * air * SAIL * area * meet * meet);
             body.add_force_at_point(push, at, true);
         }
     }
@@ -894,6 +983,20 @@ impl Rigid {
                 let mut joint = match spec.kind {
                     JointKind::Hinge { .. } => GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES),
                     JointKind::Slider { .. } => GenericJoint::new(JointAxesMask::LOCKED_PRISMATIC_AXES),
+                    JointKind::Cylinder { .. } => GenericJoint::new(
+                        JointAxesMask::LIN_Y
+                            | JointAxesMask::LIN_Z
+                            | JointAxesMask::ANG_Y
+                            | JointAxesMask::ANG_Z,
+                    ),
+                    JointKind::SlidingBall { .. } => {
+                        GenericJoint::new(JointAxesMask::LIN_Y | JointAxesMask::LIN_Z)
+                    }
+                    JointKind::Plane => GenericJoint::new(JointAxesMask::LIN_X),
+                    JointKind::Universal { .. } => {
+                        GenericJoint::new(JointAxesMask::LIN_AXES | JointAxesMask::ANG_X)
+                    }
+                    JointKind::Torsion { .. } => GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES),
                     JointKind::Ball { .. } => GenericJoint::new(JointAxesMask::LOCKED_SPHERICAL_AXES),
                     JointKind::Rope { length } | JointKind::Rod { length } => {
                         RopeJoint::new(length.max(0.01)).data
@@ -945,9 +1048,35 @@ impl Rigid {
                     );
                     joint.data.set_motor_max_force(JointAxis::AngX, torque);
                 }
-                JointKind::Slider { limits } => {
-                    let [lo, hi] = limits.map_or([-1e6, 1e6], |(lo, hi)| [lo, hi]);
-                    joint.data.set_limits(JointAxis::LinX, [lo, hi]);
+                JointKind::Slider { limits, drive } | JointKind::SlidingBall { limits, drive } => {
+                    slide(&mut joint.data, limits, drive);
+                }
+                JointKind::Cylinder { limits, drive, spin, angles } => {
+                    slide(&mut joint.data, limits, drive);
+                    match angles {
+                        Some((lo, hi)) => {
+                            joint.data.set_limits(JointAxis::AngX, [lo, hi]);
+                        }
+                        None => joint.data.limit_axes.remove(JointAxesMask::ANG_X),
+                    }
+                    let (speed, torque) = spin.unwrap_or((0.0, 0.0));
+                    joint.data.set_motor_model(JointAxis::AngX, MotorModel::ForceBased);
+                    joint.data.set_motor_velocity(
+                        JointAxis::AngX,
+                        speed,
+                        if spin.is_some() { 1e6 } else { 0.0 },
+                    );
+                    joint.data.set_motor_max_force(JointAxis::AngX, torque);
+                }
+                JointKind::Plane => {}
+                JointKind::Universal { cone } => bend_limits(&mut joint.data, cone),
+                JointKind::Torsion { stiffness, damping, most, cone } => {
+                    bend_limits(&mut joint.data, cone);
+                    for axis in [JointAxis::AngY, JointAxis::AngZ] {
+                        joint.data.set_motor_model(axis, MotorModel::ForceBased);
+                        joint.data.set_motor_position(axis, 0.0, stiffness, damping);
+                        joint.data.set_motor_max_force(axis, most);
+                    }
                 }
                 JointKind::Ball { cone, twist } => {
                     match cone {
