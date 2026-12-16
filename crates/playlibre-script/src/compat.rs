@@ -1511,10 +1511,37 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
             for name in ["PlayerOwnsBundle", "PlayerOwnsBundleAsync"] {
                 method(lua, &t, name, |_, _: MultiValue| Ok(false))?;
             }
-            for info in [GET_PRODUCT_INFO, "GetProductInfoAsync"] {
-                method(lua, &t, info, |lua, (id, kind): (Option<f64>, Value)| {
-                    product_info(lua, id.unwrap_or(0.0), &kind)
-                })?;
+            // An asset's info comes from the creators' library on the Hub,
+            // when the game can ask it.
+            let plain = lua.create_function(|lua, (id, kind): (Option<f64>, Value)| {
+                product_info(lua, id.unwrap_or(0.0), &kind)
+            })?;
+            let info: Function = lua
+                .load(
+                    "local plain, ask = ...
+                     return function(_, id, kind)
+                         local info = plain(id, kind)
+                         if info.AssetId ~= nil and type(id) == \"number\" and id >= 1 and id % 1 == 0 then
+                             local ok, found = ask(\"libinfo:\" .. string.format(\"%d\", id))
+                             if ok and type(found) == \"table\" then
+                                 info.Name = found.Name
+                                 info.Description = found.Description
+                                 info.AssetTypeId = found.AssetTypeId
+                                 info.IsPublicDomain = found.IsPublicDomain
+                                 info.Created = found.Created
+                                 info.Updated = found.Created
+                                 info.Creator.Id = found.CreatorId
+                                 info.Creator.CreatorTargetId = found.CreatorId
+                                 info.Creator.Name = found.CreatorName
+                             end
+                         end
+                         return info
+                     end",
+                )
+                .set_name("=MarketplaceService")
+                .call((plain, ask_hub(lua)?))?;
+            for name in [GET_PRODUCT_INFO, "GetProductInfoAsync"] {
+                t.set(name, info.clone())?;
             }
         }
         BADGE_SERVICE => badge_service(lua, &t)?,

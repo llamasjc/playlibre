@@ -82,8 +82,14 @@ pub(crate) async fn put_asset(
     if body.len() > MAX_ASSET {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "that file is too big".into()));
     }
-    if has(&db.lock().unwrap(), &hash) {
-        return Ok(StatusCode::NO_CONTENT);
+    {
+        let db = db.lock().unwrap();
+        if crate::library::blocked(&db, &hash) {
+            return Err((StatusCode::FORBIDDEN, "that file was taken down by a moderator".into()));
+        }
+        if has(&db, &hash) {
+            return Ok(StatusCode::NO_CONTENT);
+        }
     }
     if !limits.take(Limit::Asset, &caller.0) {
         return Err(too_many("files uploaded"));
@@ -138,7 +144,14 @@ pub(crate) async fn missing_assets(
     Json(hashes): Json<Vec<String>>,
 ) -> Json<Vec<String>> {
     let db = db.lock().unwrap();
-    Json(hashes.into_iter().take(4096).filter(|h| valid_hash(h) && !has(&db, h)).collect())
+    // A blocked file is never "missing": it isn't taken again (see `put_asset`).
+    Json(
+        hashes
+            .into_iter()
+            .take(4096)
+            .filter(|h| valid_hash(h) && !has(&db, h) && !crate::library::blocked(&db, h))
+            .collect(),
+    )
 }
 
 pub(crate) async fn list_official(State(db): State<Db>) -> Json<Vec<OfficialGame>> {

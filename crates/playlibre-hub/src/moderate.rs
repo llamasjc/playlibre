@@ -306,6 +306,9 @@ pub struct Dashboard {
     /// Players who may not host servers.
     #[serde(default)]
     pub host_bans: Vec<Penalty>,
+    /// The newest files put in the creators' library, to look over.
+    #[serde(default)]
+    pub uploads: Vec<crate::LibraryItem>,
 }
 
 /// A player who may add hats to the catalog.
@@ -446,6 +449,8 @@ fn content(db: &Connection, kind: &str, target: &str) -> Option<(String, Option<
         "market" => "SELECT name || CASE WHEN about = '' THEN '' ELSE ': ' || about END, creator_id, NULL
                      FROM market WHERE asset_id = ?1",
         "comment" => "SELECT text, player_id, game_id FROM game_comments WHERE comment_id = ?1",
+        "asset" => "SELECT kind || ': ' || name || CASE WHEN about = '' THEN '' ELSE ': ' || about END, creator_id,
+                    NULL FROM library WHERE CAST(number AS TEXT) = ?1",
         "message" => "SELECT unseal(text), from_id, NULL FROM messages WHERE message_id = ?1",
         "group" => "SELECT name || CASE WHEN about = '' THEN '' ELSE ': ' || about END,
                     (SELECT player_id FROM group_members m WHERE m.group_id = g.group_id AND m.role = 2), group_id
@@ -600,7 +605,8 @@ pub fn dashboard(db: &Connection) -> Dashboard {
             left_secs: until.map(|u| u - now),
         })
         .collect();
-    Dashboard { reports, banned, muted, log, appeals, hat_makers, community, host_bans }
+    let uploads = crate::library::recent_uploads(db, 60);
+    Dashboard { reports, banned, muted, log, appeals, hat_makers, community, host_bans, uploads }
 }
 
 fn log_entries(db: &Connection, filter: &str, player_id: &str, limit: i64) -> Vec<LogEntry> {

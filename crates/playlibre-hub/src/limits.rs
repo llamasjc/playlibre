@@ -43,6 +43,8 @@ pub(crate) enum Limit {
     BugReport,
     AssetGet,
     Picture,
+    /// Files put in the creators' library, per IP.
+    Library,
 }
 
 impl Limit {
@@ -67,6 +69,7 @@ impl Limit {
             Limit::BugReport => (10, 60 * MINUTE),
             Limit::AssetGet => (20_000, 60 * MINUTE),
             Limit::Picture => (600, 10 * MINUTE),
+            Limit::Library => (120, 60 * MINUTE),
         }
     }
 }

@@ -1041,3 +1041,35 @@ fn groups_and_friends_come_from_the_hub() {
         ["in true false", "rank 254 Admin Guest", "groups 1", "group Builders", "friends true", "list 1 1"]
     );
 }
+
+#[test]
+fn asset_info_comes_from_the_library() {
+    let rt = runtime();
+    rt.set_lookups_on(true);
+    run(
+        &rt,
+        r#"
+        local MarketplaceService = game:GetService("MarketplaceService")
+        task.spawn(function()
+            local info = MarketplaceService:GetProductInfo(12)
+            print(info.Name, info.Description, info.AssetTypeId, info.Creator.Name, info.Creator.Id, info.Created)
+            local none = MarketplaceService:GetProductInfo(13, Enum.InfoType.Asset)
+            print(none.Name == "", none.AssetId)
+        end)
+    "#,
+    );
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["libinfo:12"]);
+    rt.answer_lookup(
+        "libinfo:12",
+        Some(serde_json::json!({
+            "Name": "Shop sign", "Description": "A sign", "AssetTypeId": 13, "IsPublicDomain": true,
+            "Created": "2026-12-15T19:49:31Z", "CreatorId": 1000000042, "CreatorName": "Maker",
+        })),
+    );
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["libinfo:13"]);
+    rt.answer_lookup("libinfo:13", None);
+    play(&rt, 0.2);
+    assert_eq!(printed(&rt), ["Shop sign A sign 13 Maker 1000000042 2026-12-15T19:49:31Z", "true 13"]);
+}

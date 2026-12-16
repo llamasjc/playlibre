@@ -96,6 +96,7 @@ pub struct Menu {
     pub home: crate::hub_home::HomeState,
     pub groups: crate::groups::Groups,
     my_games: crate::my_games::MyGames,
+    library: crate::library::Library,
     shown: Option<(Tab, f64)>,
     donated: Option<f64>,
     part: Part,
@@ -132,6 +133,7 @@ impl Default for Menu {
             groups: crate::groups::Groups::default(),
             my_games: crate::my_games::MyGames::default(),
             update: crate::update_notice::Notice::default(),
+            library: crate::library::Library::default(),
         }
     }
 }
@@ -1050,6 +1052,7 @@ impl Menu {
         if let Some(game) = crate::my_games::my_games(&mut self.my_games, ui, platform) {
             pick = Some(Pick::Edit(game));
         }
+        crate::library::library(&mut self.library, ui, platform);
         pick
     }
 }

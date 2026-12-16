@@ -216,6 +216,7 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         "DELETE FROM moved WHERE old_id = ?1 OR new_id = ?1",
         "UPDATE market SET creator_id = '' WHERE creator_id = ?1",
         "UPDATE items SET creator_id = '' WHERE creator_id = ?1",
+        "UPDATE library SET creator_id = '', listed = 0 WHERE creator_id = ?1",
     ];
     for sql in others {
         let _ = db.execute(sql, params![player_id]);
@@ -306,8 +307,15 @@ mod tests {
             .unwrap();
         db.execute("INSERT INTO ledger (player_id, amount, reason, reference, time) VALUES ('ann', 5, 'buy', 'r', 0)", [])
             .unwrap();
+        db.execute(
+            "INSERT INTO library (creator_id, kind, name, about, hash, ending, size, listed, created)
+             VALUES ('ann', 'image', 'Logo', '', 'h', 'png', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
         let data = export(&db, "ann").unwrap();
         assert_eq!(data["accounts"][0]["name"], "Ann");
+        assert_eq!(data["library"][0]["name"], "Logo");
         assert_eq!(data["emails"][0]["email"], "ann@example.com");
         assert!(data["emails"][0].get("code").is_none());
         assert_eq!(data["friends"].as_array().unwrap().len(), 1);
@@ -317,6 +325,9 @@ mod tests {
         assert!(left.get("emails").is_none());
         assert!(left.get("friends").is_none());
         assert!(left.get("ledger").is_some());
+        assert!(left.get("library").is_none());
+        let kept = crate::library::library_item(&db, 1).expect("games keep the file");
+        assert!(!kept.listed && kept.creator_id.is_empty());
         let taken: i64 =
             db.query_row("SELECT COUNT(*) FROM released_names WHERE name = 'Ann'", [], |r| r.get(0)).unwrap();
         assert_eq!(taken, 1);

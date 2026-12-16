@@ -227,7 +227,7 @@ async function api(path, { method = 'GET', body, query } = {}) {
 
 const SESSION_KEY = 'playlibre.session';
 let session = loadSession();
-let lastSigned = { friends: 0, party: 0, account: 0, rate: 0, message: 0, group: 0, moderate: 0, wallet: 0, badge: 0, media: 0, follow: 0, server: 0, notes: 0, place: 0, privateServer: 0, block: 0, read: 0, data: 0 };
+let lastSigned = { friends: 0, party: 0, account: 0, rate: 0, message: 0, group: 0, moderate: 0, wallet: 0, badge: 0, media: 0, follow: 0, server: 0, notes: 0, place: 0, privateServer: 0, block: 0, read: 0, data: 0, library: 0 };
 
 function loadSession() {
   for (const store of [sessionStorage, localStorage]) {
@@ -1029,7 +1029,7 @@ window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
 function render() {
   route = parseRoute();
   tabs();
-  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, 'hosting-terms': hostingTerms, copyright: copyrightPage, status: statusPage, donate: donatePage, credits: creditsPage };
+  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, library: libraryPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, 'hosting-terms': hostingTerms, copyright: copyrightPage, status: statusPage, donate: donatePage, credits: creditsPage };
   // An account that signed in with an easy password sees nothing else until it sets a new one.
   loadFamily();
   const needsBirthday = session && familyInfo && !familyInfo.loading && !familyInfo.error && !familyInfo.has_birthday;
@@ -2371,7 +2371,7 @@ function statsPage() {
 
 const mod = { board: null, error: null, busy: false, for: null, at: 0 };
 const HOURS = [[1, '1 hour'], [24, '1 day'], [168, '7 days'], [720, '30 days']];
-const KINDS = { player: 'Player', game: 'Game', item: 'Item', market: 'Marketplace', comment: 'Comment', message: 'Message', group: 'Group', post: 'Post', appeal: 'Appeal', server: 'Community server', host: 'Bad host' };
+const KINDS = { player: 'Player', game: 'Game', item: 'Item', market: 'Marketplace', asset: 'Library file', comment: 'Comment', message: 'Message', group: 'Group', post: 'Post', appeal: 'Appeal', server: 'Community server', host: 'Bad host' };
 const PENALTIES = { ban: 'Ban', mute: 'Mute', warning: 'Warning' };
 
 function loadModeration() {
@@ -2409,6 +2409,7 @@ const playerLink = (id, name) => el('a', { href: `/user/${id}` }, el('b', {}, na
 function placeOf(q) {
   if (q.text === null) return null;
   if (q.kind === 'game') return gameHrefOf(q.target);
+  if (q.kind === 'asset') return `/library/${q.target}`;
   if (q.kind === 'comment') return gameHrefOf(q.place);
   if (q.kind === 'group' || q.kind === 'post') return `/group/${q.place}`;
   if (q.kind === 'server' && q.place) return gameHrefOf(q.place);
@@ -2562,6 +2563,7 @@ function moderationPage() {
     el('div', {}, el('h2', { class: 'subhead' }, `Banned (${b.banned.length})`), b.banned.map((p) => penaltyRow(p, 'unban', 'Unbanned.'))),
     el('div', {}, el('h2', { class: 'subhead' }, `Muted (${b.muted.length})`), b.muted.map((p) => penaltyRow(p, 'unmute', 'Unmuted.')))));
   out.push(communityPanel(b.community || [], b.host_bans || []));
+  out.push(uploadsPanel(b.uploads || []));
   out.push(hatMakersPanel(b.hat_makers || []));
   out.push(el('h2', { class: 'section' }, 'Log'));
   out.push(b.log.length ? b.log.map(logRow) : el('p', { class: 'soft' }, 'Nothing yet.'));
@@ -3542,7 +3544,8 @@ const GENRES = ['Racing', 'Fighting', 'Obby', 'Board and cards', 'Party', 'Tycoo
 const MAX_SCREENSHOTS = 6;
 
 async function sha256Hex(bytes) {
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  // `crypto` here is the vendored module, not the browser's.
+  const hash = crypto.sha256Bytes(bytes);
   return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -4328,6 +4331,245 @@ function marketPage() {
   return [...out, ...(assets ? assetList() : itemList())];
 }
 
+// ---------------------------------------------------------------------------
+// The creators' library: pictures, sounds, meshes and animations put on the
+// Hub once and used in any game by number (rbxassetid://<number>)
+// ---------------------------------------------------------------------------
+
+const LIBRARY_KINDS = { image: 'Picture', sound: 'Sound', mesh: 'Mesh', animation: 'Animation' };
+const LIBRARY_ENDINGS = { png: 'image', jpg: 'image', jpeg: 'image', ogg: 'sound', wav: 'sound', mp3: 'sound', obj: 'mesh', mesh: 'mesh', anim: 'animation', json: 'animation' };
+const LIBRARY_MAX = 10 * 1024 * 1024;
+const lib = { mine: null, loading: false, error: null, for: null, busy: false, editing: null, sure: null, browse: null, query: '', kind: '', browseFor: null, item: {}, draft: null };
+
+function libraryId(item) {
+  return `rbxassetid://${item.number}`;
+}
+
+function libraryFileUrl(item) {
+  return `${HUB}/assets/${item.hash}`;
+}
+
+function copyId(item) {
+  navigator.clipboard?.writeText(libraryId(item));
+  flash = { text: `Copied ${libraryId(item)}` };
+  render();
+}
+
+/** A look at a library file: the picture, a player for a sound, or its kind. */
+function libraryPreview(item, size = 64) {
+  if (item.kind === 'image') return el('img', { class: 'lib-thumb', src: libraryFileUrl(item), alt: item.name, width: size, height: size, loading: 'lazy' });
+  if (item.kind === 'sound') return el('audio', { controls: true, preload: 'none', src: libraryFileUrl(item) });
+  return el('div', { class: 'lib-thumb lib-kind', style: `width:${size}px;height:${size}px` }, LIBRARY_KINDS[item.kind] || item.kind);
+}
+
+function librarySize(n) {
+  return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`;
+}
+
+function loadMyLibrary(again) {
+  if (again) lib.for = null;
+  if (lib.loading || lib.for === session.playerId) return;
+  lib.loading = true;
+  const time = hubNow();
+  const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
+  api(`/creator/${session.playerId}/library`, { query: { time, signature } })
+    .then((r) => { lib.mine = r; lib.error = null; })
+    .catch((e) => { lib.error = e.message; })
+    .finally(() => { lib.loading = false; lib.for = session.playerId; if (route.name === 'creator') render(); });
+}
+
+async function uploadToLibrary() {
+  const d = lib.draft;
+  if (!d || lib.busy) return;
+  const name = d.name.trim();
+  const about = d.about.trim();
+  if (!name) { flash = { text: 'Give it a name.', kind: 'error' }; render(); return; }
+  lib.busy = true;
+  render();
+  try {
+    const bytes = new Uint8Array(await d.file.arrayBuffer());
+    if (bytes.length > LIBRARY_MAX) throw new Error('Files can be at most 10 MB.');
+    if (d.kind === 'animation' && bytes[0] !== 0x7b) throw new Error('Put .rbxm animations up from the PlayLibre app; it reads them.');
+    const time = Math.max(hubNow(), lastSigned.library + 1);
+    lastSigned.library = time;
+    const hash = await sha256Hex(bytes);
+    const signature = signText(secretKey(), `playlibre library\n${session.playerId}\n${time}\n${d.kind}\n${name}\n${about}\n${d.listed}\n${hash}`);
+    const item = await api('/library', {
+      method: 'POST', body: { player_id: session.playerId, time, kind: d.kind, name, about, listed: d.listed, file: base64Of(bytes), signature },
+    });
+    flash = { text: `Put up ${item.name}: use it as ${libraryId(item)}` };
+    lib.draft = null;
+    loadMyLibrary(true);
+  } catch (e) {
+    flash = { text: e.message, kind: 'error' };
+  } finally {
+    lib.busy = false;
+    render();
+  }
+}
+
+async function changeLibrary(item, fields, remove, said) {
+  if (lib.busy) return;
+  lib.busy = true;
+  render();
+  try {
+    const time = Math.max(hubNow(), lastSigned.library + 1);
+    lastSigned.library = time;
+    const name = fields.name.trim();
+    const about = fields.about.trim();
+    const signature = signText(secretKey(), `playlibre library change\n${session.playerId}\n${time}\n${item.number}\n${name}\n${about}\n${fields.listed}\n${remove}`);
+    await api(`/library/${item.number}`, { method: 'POST', body: { player_id: session.playerId, time, name, about, listed: fields.listed, remove, signature } });
+    flash = { text: said };
+    lib.editing = null;
+    lib.sure = null;
+    loadMyLibrary(true);
+  } catch (e) {
+    flash = { text: e.message, kind: 'error' };
+  } finally {
+    lib.busy = false;
+    render();
+  }
+}
+
+function libraryFields(f) {
+  const name = el('input', { type: 'text', maxlength: 50, value: f.name, placeholder: 'Name' });
+  name.addEventListener('input', () => { f.name = name.value; });
+  const about = el('textarea', { rows: 2, maxlength: 1000, placeholder: 'Description (optional)' }, f.about);
+  about.addEventListener('input', () => { f.about = about.value; });
+  const listed = el('input', { type: 'checkbox', checked: f.listed });
+  listed.addEventListener('change', () => { f.listed = listed.checked; });
+  return [name, about, el('label', { class: 'check' }, listed, ' Listed: others can find it when they look through the library')];
+}
+
+function libraryDraftPanel() {
+  const d = lib.draft;
+  if (!d) return null;
+  return el('div', { class: 'report-card' },
+    el('b', {}, `${LIBRARY_KINDS[d.kind]}: ${d.file.name}`),
+    libraryFields(d),
+    el('p', { class: 'note' }, 'Every file can be used by its number in any game. Moderators check files; breaking the rules can get an account banned.'),
+    el('div', { class: 'buttons' },
+      el('button', { class: 'btn small', disabled: lib.busy, onclick: uploadToLibrary }, icon(ICON.send), lib.busy ? 'Putting up…' : 'Put up'),
+      el('button', { class: 'chip', disabled: lib.busy, onclick: () => { lib.draft = null; render(); } }, 'Cancel')));
+}
+
+function myLibraryRow(item) {
+  const editing = lib.editing && lib.editing.number === item.number ? lib.editing : null;
+  const sure = lib.sure === item.number;
+  return el('div', { class: 'lib-row' },
+    libraryPreview(item),
+    el('div', { class: 'what' },
+      el('b', {}, item.name),
+      el('div', { class: 'soft' }, `${LIBRARY_KINDS[item.kind]} · ${librarySize(item.size)} · ${item.listed ? 'Listed' : 'Not listed'} · ${ago(item.created_secs_ago)}`),
+      el('code', {}, libraryId(item)),
+      editing && el('div', { class: 'report-card' }, libraryFields(editing),
+        el('div', { class: 'buttons' },
+          el('button', { class: 'btn small', disabled: lib.busy, onclick: () => changeLibrary(item, editing, false, 'Saved.') }, icon(ICON.check), 'Save'),
+          el('button', { class: 'chip', disabled: lib.busy, onclick: () => { if (sure) changeLibrary(item, editing, true, `Took ${item.name} out of the library.`); else { lib.sure = item.number; render(); } } },
+            icon(ICON.trash), sure ? 'Take it out? Games using it stop showing it.' : 'Take out')))),
+    el('div', { class: 'buttons' },
+      el('button', { class: 'chip', onclick: () => copyId(item) }, 'Copy number'),
+      el('button', { class: 'chip', onclick: () => { lib.sure = null; lib.editing = editing ? null : { number: item.number, name: item.name, about: item.about, listed: item.listed }; render(); } }, editing ? 'Close' : 'Edit')));
+}
+
+function myLibraryPage() {
+  loadMyLibrary();
+  const input = el('input', { type: 'file', accept: Object.keys(LIBRARY_ENDINGS).map((e) => `.${e}`).join(','), style: 'display:none' });
+  input.addEventListener('change', () => {
+    const file = input.files[0];
+    if (!file) return;
+    const kind = LIBRARY_ENDINGS[(file.name.split('.').pop() || '').toLowerCase()];
+    if (!kind) { flash = { text: "That kind of file can't go in the library.", kind: 'error' }; render(); return; }
+    lib.draft = { file, kind, name: file.name.replace(/\.[^.]*$/, '').slice(0, 50), about: '', listed: false };
+    render();
+  });
+  const out = [
+    el('a', { class: 'back', href: '/creator' }, icon(ICON.left), 'Create'),
+    el('div', { class: 'servers-head' }, el('h1', { class: 'title' }, 'Library'),
+      el('label', { class: 'chip', disabled: lib.busy }, input, icon(ICON.send), 'Put up a file'),
+      el('a', { class: 'chip', href: '/library' }, icon(ICON.search), 'Look through')),
+    el('p', { class: 'note' }, 'Put pictures (PNG, JPEG), sounds (OGG, WAV, MP3), meshes (OBJ) and animations on the Hub once, then use them in any game by number: type rbxassetid://<number> where a game asks for a picture, sound, mesh or animation, or set it from a script. Up to 10 MB each.'),
+    libraryDraftPanel(),
+  ];
+  if (lib.error) out.push(status(lib.error, 'error'));
+  if (!lib.mine) out.push(el('p', { class: 'soft' }, 'Loading…'));
+  else if (!lib.mine.length) out.push(el('div', { class: 'empty' }, 'Nothing in your library yet.'));
+  else out.push(el('div', { class: 'lib-list' }, lib.mine.map(myLibraryRow)));
+  return out;
+}
+
+function loadLibraryBrowse() {
+  const key = `${lib.query}|${lib.kind}`;
+  if (lib.browseFor === key) return;
+  lib.browseFor = key;
+  api('/library', { query: { q: lib.query, kind: lib.kind } })
+    .then((r) => { lib.browse = r; })
+    .catch((e) => { lib.browse = []; flash = { text: e.message, kind: 'error' }; })
+    .finally(() => route.name === 'library' && render());
+}
+
+function loadLibraryItem(number) {
+  if (lib.item[number]) return;
+  lib.item[number] = { loading: true };
+  api(`/library/${encodeURIComponent(number)}`)
+    .then((r) => { lib.item[number] = { item: r }; })
+    .catch((e) => { lib.item[number] = { error: e.status === 404 ? 'There is no library file with that number.' : e.message }; })
+    .finally(() => route.name === 'library' && render());
+}
+
+function libraryItemPage(number) {
+  loadLibraryItem(number);
+  const got = lib.item[number];
+  const out = [el('a', { class: 'back', href: '/library' }, icon(ICON.left), 'Library')];
+  if (!got || got.loading) return [...out, el('p', { class: 'soft' }, 'Loading…')];
+  if (got.error) return [...out, el('div', { class: 'empty' }, got.error)];
+  const item = got.item;
+  const mine = session && session.playerId === item.creator_id;
+  out.push(el('div', { class: 'lib-item' },
+    libraryPreview(item, 256),
+    el('div', {},
+      el('h1', { class: 'title' }, item.name),
+      el('div', { class: 'soft' }, LIBRARY_KINDS[item.kind], ' · by ', el('a', { href: `/user/${item.creator_id}` }, item.creator || item.creator_id.slice(0, 8)), ` · ${ago(item.created_secs_ago)}`),
+      item.about && el('p', {}, item.about),
+      el('p', {}, el('code', {}, libraryId(item))),
+      el('div', { class: 'buttons' },
+        el('button', { class: 'chip', onclick: () => copyId(item) }, 'Copy number'),
+        mine && el('a', { class: 'chip', href: '/creator/library' }, 'Manage'),
+        session && !mine && el('button', { class: 'chip', onclick: () => startReport('asset', String(item.number), item.name) }, icon(ICON.flag), 'Report')),
+      reportPanel('asset', String(item.number)))));
+  return out;
+}
+
+function libraryPage() {
+  if (route.id) return libraryItemPage(route.id);
+  loadLibraryBrowse();
+  const search = el('input', { type: 'search', placeholder: 'Search the library', value: lib.query });
+  search.addEventListener('keydown', (e) => { if (e.key === 'Enter') { lib.query = search.value.trim(); render(); } });
+  const out = [
+    el('div', { class: 'servers-head' }, el('h1', { class: 'title' }, 'Library'),
+      session && el('a', { class: 'chip', href: '/creator/library' }, icon(ICON.hammer), 'Your library')),
+    el('p', { class: 'note' }, 'Pictures, sounds, meshes and animations creators shared. Use any of them in a game by its number.'),
+    el('div', { class: 'buttons' }, search,
+      ['', ...Object.keys(LIBRARY_KINDS)].map((k) => el('button', { class: `chip${lib.kind === k ? ' on' : ''}`, onclick: () => { lib.kind = k; render(); } }, k ? LIBRARY_KINDS[k] : 'Everything'))),
+  ];
+  if (!lib.browse) out.push(el('p', { class: 'soft' }, 'Loading…'));
+  else if (!lib.browse.length) out.push(el('div', { class: 'empty' }, 'Nothing found.'));
+  else out.push(el('div', { class: 'lib-grid' }, lib.browse.map((item) => el('a', { class: 'lib-card', href: `/library/${item.number}` },
+    libraryPreview(item, 120), el('b', {}, item.name), el('span', { class: 'soft' }, `${LIBRARY_KINDS[item.kind]} · ${item.creator || ''}`)))));
+  return out;
+}
+
+function uploadsPanel(uploads) {
+  return el('div', {},
+    el('h2', { class: 'section' }, `New in the library (${uploads.length})`),
+    el('p', { class: 'note' }, 'The newest files creators put up. Taking one down also blocks the same file everywhere on the Hub.'),
+    uploads.length ? el('div', { class: 'lib-list' }, uploads.map((item) => el('div', { class: 'lib-row' },
+      libraryPreview(item),
+      el('div', { class: 'what' }, el('a', { href: `/library/${item.number}` }, el('b', {}, item.name)),
+        el('div', { class: 'soft' }, `${LIBRARY_KINDS[item.kind]} · `, playerLink(item.creator_id, item.creator), ` · ${ago(item.created_secs_ago)}`)),
+      el('div', { class: 'buttons' }, el('button', { class: 'chip', disabled: mod.busy, onclick: () => moderate('remove', { kind: 'asset', target: String(item.number), reason: 'Not allowed in the library' }, 'Taken down.') }, icon(ICON.trash), 'Take down'))))) : el('p', { class: 'soft' }, 'Nothing new.'));
+}
+
 function creatorPage() {
   if (!session) return needSignIn('Sign in to see how your games are played.');
   loadCreator();
@@ -4336,6 +4578,7 @@ function creatorPage() {
   const games = creator.result?.games || [];
   const out = [];
   if (route.id === 'earnings') return earningsPage();
+  if (route.id === 'library') return myLibraryPage();
   loadMine();
   if (route.id) {
     const g = games.find((x) => x.game_id === route.id);
@@ -4392,7 +4635,9 @@ function creatorPage() {
     return out;
   }
   out.push(el('div', { class: 'servers-head' }, el('h1', { class: 'title' }, 'Create'),
-    el('a', { class: 'chip', href: '/creator/earnings' }, icon(ICON.chart), 'Earnings')));
+    el('div', { class: 'buttons' },
+      el('a', { class: 'chip', href: '/creator/library' }, icon(ICON.hammer), 'Library'),
+      el('a', { class: 'chip', href: '/creator/earnings' }, icon(ICON.chart), 'Earnings'))));
   if (mine.error) out.push(status(mine.error, 'error'));
   if (!mine.list) out.push(el('p', { class: 'soft' }, 'Loading…'));
   else if (!mine.list.length) out.push(el('div', { class: 'empty' }, 'No published games yet.'));
@@ -5135,6 +5380,7 @@ function targetOf(link) {
   if (r.name === 'game' && r.key) return { kind: 'game', target: r.key };
   if (r.name === 'item' && r.id) return { kind: 'item', target: r.id };
   if (r.name === 'market' && r.id) return { kind: 'market', target: r.id };
+  if (r.name === 'library' && r.id) return { kind: 'asset', target: r.id };
   return null;
 }
 
@@ -5153,7 +5399,7 @@ const contactOf = (f) => ({ name: f.name.value.trim(), email: f.email.value.trim
 async function sendNotice(f) {
   const target = targetOf(f.link.value.trim());
   if (!target) {
-    notice.message = { text: 'Give a link to a game, item or marketplace page.', kind: 'error' };
+    notice.message = { text: 'Give a link to a game, item, marketplace or library page.', kind: 'error' };
     return render();
   }
   notice.busy = true;

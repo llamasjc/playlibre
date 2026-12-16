@@ -20,8 +20,11 @@ pub enum Picked {
     Unavailable,
 }
 
-/// File endings the picker offers, as a name and a list.
-const GAMES: (&str, &[&str]) = ("Games", &["lrx", "lrxr", "rbxl", "rbxlx", "rbxm", "rbxmx"]);
+/// File endings a picker offers, as a name and a list.
+pub type Filter = (&'static str, &'static [&'static str]);
+
+/// Game files.
+const GAMES: Filter = ("Games", &["lrx", "lrxr", "rbxl", "rbxlx", "rbxm", "rbxmx"]);
 
 /// An "open a file" window that may be showing.
 #[derive(Default)]
@@ -35,15 +38,21 @@ impl Picker {
         self.waiting.is_some()
     }
 
-    /// Shows the window, starting in `folder`. Does nothing if it's already showing.
+    /// Shows the window for a game file, starting in `folder`. Does
+    /// nothing if it's already showing.
     pub fn open(&mut self, folder: &Path) {
+        self.open_for(folder, "Open a game", GAMES);
+    }
+
+    /// Shows the window titled `title` for files `filter` allows.
+    pub fn open_for(&mut self, folder: &Path, title: &'static str, filter: Filter) {
         if self.waiting.is_some() {
             return;
         }
         let (send, receive) = channel();
         let folder = folder.to_path_buf();
         std::thread::spawn(move || {
-            let _ = send.send(pick(&folder));
+            let _ = send.send(pick(&folder, title, filter));
         });
         self.waiting = Some(receive);
     }
@@ -61,19 +70,18 @@ impl Picker {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn pick(_folder: &Path) -> Picked {
+fn pick(_folder: &Path, _title: &str, _filter: Filter) -> Picked {
     Picked::Unavailable
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn pick(folder: &Path) -> Picked {
+fn pick(folder: &Path, title: &str, filter: Filter) -> Picked {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(picked) = pick_with_command(folder) {
+    if let Some(picked) = pick_with_command(folder, title, filter) {
         return picked;
     }
-    let (name, endings) = GAMES;
-    let dialog =
-        rfd::FileDialog::new().set_title("Open a game").add_filter(name, endings).set_directory(folder);
+    let (name, endings) = filter;
+    let dialog = rfd::FileDialog::new().set_title(title).add_filter(name, endings).set_directory(folder);
     let started = std::time::Instant::now();
     match dialog.pick_file() {
         Some(path) => Picked::File(path),
@@ -85,16 +93,16 @@ fn pick(folder: &Path) -> Picked {
 
 /// Runs KDE's or GNOME's picker. None when neither is installed.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn pick_with_command(folder: &Path) -> Option<Picked> {
+fn pick_with_command(folder: &Path, title: &str, filter: Filter) -> Option<Picked> {
     use std::process::Command;
-    let (name, endings) = GAMES;
+    let (name, endings) = filter;
     let patterns: Vec<String> = endings.iter().map(|e| format!("*.{e}")).collect();
     let start = format!("{}/", folder.display());
     let filter = patterns.join(" ");
     let kde = || {
         Command::new("kdialog")
             .arg("--title")
-            .arg("Open a game")
+            .arg(title)
             .arg("--getopenfilename")
             .arg(&start)
             .arg(format!("{name} ({filter})"))
@@ -103,7 +111,7 @@ fn pick_with_command(folder: &Path) -> Option<Picked> {
     let gnome = || {
         Command::new("zenity")
             .arg("--file-selection")
-            .arg("--title=Open a game")
+            .arg(format!("--title={title}"))
             .arg(format!("--filename={start}"))
             .arg(format!("--file-filter={name} | {filter}"))
             .output()

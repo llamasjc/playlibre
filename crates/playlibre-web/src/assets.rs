@@ -43,6 +43,37 @@ pub fn start(hub: &str) {
     HUB.with_borrow_mut(|h| *h = hub.trim_end_matches('/').to_owned());
     // The folder is never used: a web page keeps them in memory.
     playlibre_engine::pictures::set_hub_assets(std::path::PathBuf::new(), fetch);
+    playlibre_engine::pictures::set_library(look_up);
+}
+
+/// Asks the Hub which of its files a creators' library number is.
+fn look_up(number: String) {
+    let url = HUB.with_borrow(|hub| format!("{hub}/library/{number}"));
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(window) = web_sys::window() else { return };
+        let response = match JsFuture::from(window.fetch_with_str(&url)).await {
+            Ok(r) => r.dyn_into::<web_sys::Response>().ok(),
+            Err(_) => None,
+        };
+        // A page has no quiet way to wait and ask again: a failed lookup
+        // counts as missing for this visit.
+        let Some(response) = response.filter(|r| r.ok()) else {
+            playlibre_engine::pictures::library_found(&number, None);
+            return;
+        };
+        let text = match response.text() {
+            Ok(p) => JsFuture::from(p).await.ok().and_then(|t| t.as_string()),
+            Err(_) => None,
+        };
+        let item: Option<playlibre_instance::serde_json::Value> =
+            text.and_then(|t| playlibre_instance::serde_json::from_str(&t).ok());
+        let address = item.and_then(|item| {
+            let hash = item.get("hash")?.as_str()?;
+            let ending = item.get("ending")?.as_str()?;
+            Some(format!("{}{hash}.{ending}", playlibre_engine::pictures::HUB_ASSET))
+        });
+        playlibre_engine::pictures::library_found(&number, address);
+    });
 }
 
 fn fetch(hash: String) {
