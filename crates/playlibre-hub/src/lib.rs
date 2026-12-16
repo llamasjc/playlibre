@@ -272,6 +272,7 @@ pub struct HubOptions {
     pub moderation: Option<Moderation>,
     pub stripe: Option<Stripe>,
     pub scanner: Option<Scanner>,
+    pub owners_need_two_step: bool,
 }
 
 /// How often hosts should announce themselves.
@@ -962,11 +963,18 @@ struct Hub {
     moderation: Option<Arc<Moderation>>,
     stripe: Option<Arc<Stripe>>,
     scanner: Option<Arc<Scanner>>,
+    owner_rule: owner::OwnerRule,
 }
 
 impl FromRef<Hub> for Option<Arc<Moderation>> {
     fn from_ref(hub: &Hub) -> Option<Arc<Moderation>> {
         hub.moderation.clone()
+    }
+}
+
+impl FromRef<Hub> for owner::OwnerRule {
+    fn from_ref(hub: &Hub) -> owner::OwnerRule {
+        hub.owner_rule
     }
 }
 
@@ -1224,6 +1232,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         moderation: options.moderation.map(Arc::new),
         stripe: options.stripe.map(Arc::new),
         scanner: options.scanner.map(Arc::new),
+        owner_rule: owner::OwnerRule(options.owners_need_two_step),
     };
     // Look after the Hub's own game servers every few seconds.
     if let (Some(fleet), Ok(runtime)) = (hub.fleet.clone(), tokio::runtime::Handle::try_current()) {

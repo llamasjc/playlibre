@@ -450,6 +450,7 @@ pub(crate) struct AdminQuery {
 
 pub(crate) async fn admin(
     State(db): State<Db>,
+    State(rule): State<owner::OwnerRule>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<AdminQuery>,
 ) -> Result<Json<Usage>, (StatusCode, String)> {
@@ -460,9 +461,7 @@ pub(crate) async fn admin(
         return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
     }
     let db = db.lock().unwrap();
-    if !owner::is_owner(&db, &id) {
-        return Err((StatusCode::FORBIDDEN, "only the Hub's owners can see this".into()));
-    }
+    owner::admin_check(&db, &id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))?;
     usage(&db, query.days.unwrap_or(30), now())
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

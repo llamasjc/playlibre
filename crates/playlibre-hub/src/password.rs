@@ -449,6 +449,7 @@ fn made_up_salt(db: &Connection, name: &str) -> SignInSalt {
 pub(crate) async fn sign_in(
     State(db): State<Db>,
     State(limits): State<Arc<Limits>>,
+    State(mail): State<Arc<crate::Mail>>,
     Extension(caller): Extension<Caller>,
     Json(attempt): Json<SignIn>,
 ) -> Result<Json<SignedIn>, Failure> {
@@ -485,6 +486,7 @@ pub(crate) async fn sign_in(
     }
     // Each sign-in is used once.
     super::social::fresh(&db, &player_id, "sign in", attempt.time)?;
+    crate::security::warn_new_place(&db, &mail, &player_id, &caller.0, attempt.device.as_deref());
     crate::security::record_sign_in(&db, &player_id, &caller.0);
     let session = crate::recovery::start_session(&db, &player_id, attempt.device.as_deref(), &caller.0);
     Ok(Json(SignedIn { player_id, sealed, session }))

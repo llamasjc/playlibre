@@ -59,6 +59,9 @@ pub struct Stripe {
     pub webhook_secret: String,
     pub site: String,
     pub api: String,
+    pub tax: bool,
+    pub tax_code: String,
+    pub terms: bool,
 }
 
 impl Stripe {
@@ -70,6 +73,9 @@ impl Stripe {
             webhook_secret: get("PLAYLIBRE_STRIPE_WEBHOOK_SECRET")?,
             site: get("PLAYLIBRE_SITE").unwrap_or_else(|| "https://playlibre.net".into()),
             api: get("PLAYLIBRE_STRIPE_API").unwrap_or_else(|| "https://api.stripe.com".into()),
+            tax: get("PLAYLIBRE_STRIPE_TAX").is_some_and(|v| v != "0"),
+            tax_code: get("PLAYLIBRE_STRIPE_TAX_CODE").unwrap_or_default(),
+            terms: get("PLAYLIBRE_STRIPE_TERMS").is_some_and(|v| v != "0"),
         })
     }
 
@@ -78,7 +84,7 @@ impl Stripe {
             ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
         let back = format!("{}/credits", self.site.trim_end_matches('/'));
         let name = format!("{} {}", pack.credits, wallet::CURRENCY);
-        let form = [
+        let mut form = vec![
             ("mode", "payment".to_owned()),
             ("success_url", format!("{back}?paid=1")),
             ("cancel_url", back),
@@ -90,6 +96,16 @@ impl Stripe {
             ("metadata[player_id]", player_id.to_owned()),
             ("metadata[pack]", pack.id.to_string()),
         ];
+        if self.tax {
+            form.push(("automatic_tax[enabled]", "true".into()));
+            form.push(("line_items[0][price_data][tax_behavior]", "exclusive".into()));
+            if !self.tax_code.is_empty() {
+                form.push(("line_items[0][price_data][product_data][tax_code]", self.tax_code.clone()));
+            }
+        }
+        if self.terms {
+            form.push(("consent_collection[terms_of_service]", "required".into()));
+        }
         let answer: serde_json::Value = agent
             .post(format!("{}/v1/checkout/sessions", self.api))
             .header("Authorization", format!("Bearer {}", self.key))

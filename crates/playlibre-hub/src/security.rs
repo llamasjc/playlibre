@@ -251,6 +251,43 @@ pub struct Security {
     pub standing: crate::Standing,
 }
 
+/// Emails the account when it signs in from an address it never signed in from before.
+pub(crate) fn warn_new_place(
+    db: &Connection,
+    mail: &std::sync::Arc<crate::Mail>,
+    player_id: &str,
+    from: &str,
+    device: Option<&str>,
+) {
+    let seen = db
+        .query_row(
+            "SELECT 1 FROM sign_ins WHERE player_id = ?1 AND from_addr = ?2",
+            params![player_id, from],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if seen {
+        return;
+    }
+    let Some((email, true)) = crate::email::email_of(db, player_id) else { return };
+    let device = device.unwrap_or("a device");
+    let body = format!(
+        "Hello,\n\nYour PlayLibre account just signed in on {device} from {from}.\n\nIf this wasn't you, \
+         reset your password and press Sign out everywhere on your profile.\n"
+    );
+    let mail = mail.clone();
+    let send = move || {
+        let _ = mail.send_letter(&email, "sign-in", "New sign-in to your PlayLibre account", &body);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(send)),
+        Err(_) => send(),
+    }
+}
+
 /// Remembers a sign-in on another computer.
 pub(crate) fn record_sign_in(db: &Connection, player_id: &str, from: &str) {
     let _ = db.execute(

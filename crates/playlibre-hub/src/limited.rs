@@ -190,6 +190,7 @@ fn refused(r: Refused) -> Failed {
 
 pub(crate) async fn make_limited(
     State(db): State<Db>,
+    State(rule): State<owner::OwnerRule>,
     UrlPath(id): UrlPath<String>,
     Json(m): Json<MakeLimited>,
 ) -> Result<Json<Limited>, Failed> {
@@ -204,6 +205,7 @@ pub(crate) async fn make_limited(
     if !owner::is_owner(&db, &m.player_id) {
         return Err((StatusCode::FORBIDDEN, "only PlayLibre makes limited items".into()));
     }
+    owner::admin_check(&db, &m.player_id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))?;
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if m.stock.is_none() && m.days.is_none() {
         return bad("give it a stock, a number of days on sale, or both");

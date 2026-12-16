@@ -164,6 +164,7 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         moderation: crate::Moderation::from_env(),
         stripe: crate::Stripe::from_env(),
         scanner: crate::Scanner::from_env(),
+        owners_need_two_step: true,
         ..Default::default()
     };
     match words.as_slice() {

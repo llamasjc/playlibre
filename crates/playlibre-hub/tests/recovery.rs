@@ -164,3 +164,19 @@ fn a_forgotten_password_is_reset_by_email() {
     assert_eq!(s.recovery_codes_left, 9);
     assert!(hub.finish_reset("cara", &code, Some(&codes[5]), "another new phrase", None).is_err());
 }
+
+#[test]
+fn a_sign_in_from_a_new_address_is_mailed() {
+    let (_running, hub, outbox) = hub();
+    account(&hub, &outbox, &[61u8; 32], "newplace", "correct horse battery");
+    outbox.lock().unwrap().clear();
+    hub.sign_in("newplace", "correct horse battery", None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        outbox.lock().unwrap().as_slice(),
+        [("newplace@example.com".to_owned(), "sign-in".to_owned())]
+    );
+    hub.sign_in("newplace", "correct horse battery", None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(outbox.lock().unwrap().len(), 1);
+}
