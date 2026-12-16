@@ -1024,8 +1024,26 @@ pub(crate) fn touch_tick(lua: &Lua, time: f64) -> mlua::Result<()> {
     layer(lua)?.get::<Function>("touch_tick")?.call(time)
 }
 
+/// The GUI object selected for moving round with a controller (the GUI
+/// service's SelectedObject), if any.
+pub(crate) fn gui_selected(lua: &Lua) -> Option<InstanceId> {
+    let v: Value = layer(lua).and_then(|l| l.get::<Function>("gui_selected")?.call(())).ok()?;
+    crate::bindings::as_instance(&v)
+}
+
+/// Moves the GUI selection: `"Up"`, `"Down"`, `"Left"` or `"Right"` to the
+/// next object that way, `"Toggle"` to start or stop, `"Clear"` to stop.
+pub(crate) fn gui_navigate(lua: &Lua, how: &str) -> mlua::Result<()> {
+    layer(lua)?.get::<Function>("gui_navigate")?.call(how)
+}
+
 pub(crate) fn touch_controls_shown(lua: &Lua) -> bool {
     layer(lua).and_then(|l| l.get::<Function>("touch_controls_shown")?.call(())).unwrap_or(true)
+}
+
+/// The picture the mouse pointer is drawn as (empty for the usual one).
+pub(crate) fn mouse_icon(lua: &Lua, detectors: bool) -> Option<String> {
+    layer(lua).and_then(|l| l.get::<Function>("mouse_icon")?.call(detectors)).ok()
 }
 
 pub(crate) fn mouse_behavior(lua: &Lua) -> (String, bool) {

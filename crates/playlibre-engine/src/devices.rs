@@ -6,6 +6,11 @@
 //! hand), X (the left button) uses a prompt, Y (the top one) takes out the
 //! first tool, the shoulder buttons swing the camera and the d-pad zooms.
 //! Scripts hear every button, stick and trigger as the first controller's.
+//!
+//! While a GUI object is selected (the GUI service's SelectedObject), the
+//! controller moves round the game's GUI instead: the d-pad and left stick
+//! go from object to object, A presses the selected one and B lets go. The
+//! back (select) button, or `\` on a keyboard, starts and stops that.
 
 #[cfg(feature = "view")]
 use bevy::input::gamepad::{Gamepad, GamepadButton};
@@ -102,6 +107,89 @@ pub struct PadInput {
     pub used: bool,
 }
 
+/// A GUI object is selected, so the controller (and the arrow keys) move
+/// round the GUI rather than the character. The engine sets it each frame.
+pub static GUI_NAVIGATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the controller moves round the GUI right now (see [`GUI_NAVIGATING`]).
+pub fn gui_navigating() -> bool {
+    GUI_NAVIGATING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A way to move from one GUI object to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl NavDirection {
+    /// The name scripts know it by (NextSelectionUp and so on).
+    pub fn name(self) -> &'static str {
+        match self {
+            NavDirection::Up => "Up",
+            NavDirection::Down => "Down",
+            NavDirection::Left => "Left",
+            NavDirection::Right => "Right",
+        }
+    }
+
+    /// The way a stick (x right, y up) points, once pushed well past the middle.
+    pub fn of_stick(v: Vec2) -> Option<NavDirection> {
+        if v.length() < 0.6 {
+            return None;
+        }
+        Some(if v.x.abs() > v.y.abs() {
+            if v.x > 0.0 { NavDirection::Right } else { NavDirection::Left }
+        } else if v.y > 0.0 {
+            NavDirection::Up
+        } else {
+            NavDirection::Down
+        })
+    }
+}
+
+/// What the controllers ask of the GUI this frame.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct PadNav {
+    /// A d-pad button pressed this frame.
+    pub step: Option<NavDirection>,
+    /// Where the left stick points (held, not just pushed).
+    pub stick: Option<NavDirection>,
+    /// A was pressed: press the selected object.
+    pub press: bool,
+    /// B was pressed: stop moving round the GUI.
+    pub back: bool,
+    /// The back (select) button was pressed: start or stop moving round the GUI.
+    pub toggle: bool,
+}
+
+/// Reads every connected controller for moving round the GUI.
+#[cfg(feature = "view")]
+pub fn read_nav<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> PadNav {
+    use GamepadButton as B;
+    let mut out = PadNav::default();
+    for pad in pads {
+        for (button, way) in [
+            (B::DPadUp, NavDirection::Up),
+            (B::DPadDown, NavDirection::Down),
+            (B::DPadLeft, NavDirection::Left),
+            (B::DPadRight, NavDirection::Right),
+        ] {
+            if pad.just_pressed(button) {
+                out.step = Some(way);
+            }
+        }
+        out.stick = out.stick.or(NavDirection::of_stick(pad.left_stick()));
+        out.press |= pad.just_pressed(B::South);
+        out.back |= pad.just_pressed(B::East);
+        out.toggle |= pad.just_pressed(B::Select);
+    }
+    out
+}
+
 #[cfg(feature = "view")]
 fn edge(pad: &Gamepad, button: GamepadButton) -> Option<bool> {
     if pad.just_pressed(button) {
@@ -161,6 +249,12 @@ pub fn read_pads<'a>(pads: impl IntoIterator<Item = &'a Gamepad>) -> PadInput {
     }
     out.stick = out.stick.clamp_length_max(1.0);
     out.look = out.look.clamp_length_max(1.0);
+    // Moving round the GUI: the stick, A and the d-pad are the GUI's.
+    if gui_navigating() {
+        out.stick = Vec2::ZERO;
+        out.jump = false;
+        out.zoom = 0.0;
+    }
     out
 }
 
@@ -253,6 +347,20 @@ mod tests {
         assert_eq!(read_pads([&p]).click, Some(false));
         // Nothing plugged in: nothing happens.
         assert_eq!(read_pads(std::iter::empty::<&Gamepad>()), PadInput::default());
+    }
+
+    #[test]
+    fn the_d_pad_and_stick_move_round_the_gui() {
+        let mut p = pad();
+        p.digital_mut().press(GamepadButton::DPadLeft);
+        p.digital_mut().press(GamepadButton::South);
+        p.analog_mut().set(GamepadInput::Axis(GamepadAxis::LeftStickY), -0.9);
+        let nav = read_nav([&p]);
+        assert_eq!(nav.step, Some(NavDirection::Left));
+        assert_eq!(nav.stick, Some(NavDirection::Down));
+        assert!(nav.press && !nav.back && !nav.toggle);
+        assert_eq!(NavDirection::of_stick(Vec2::new(0.3, 0.2)), None);
+        assert_eq!(NavDirection::of_stick(Vec2::new(0.9, 0.2)), Some(NavDirection::Right));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub struct TextBoxes {
     /// Every screen GUI object the pointer is over (where it shows), in
     /// the order drawn, for MouseEnter and MouseLeave.
     pub under: Vec<InstanceId>,
+    /// The object a controller has selected (the GUI service's
+    /// SelectedObject), drawn with a highlight round it.
+    pub navigated: Option<InstanceId>,
 }
 
 impl TextBoxes {
@@ -89,6 +92,18 @@ fn child_of_class(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Opti
 /// reads several for every object every frame.
 fn extra<'a>(tree: &'a InstanceTree, id: InstanceId, name: &str) -> Option<&'a PropertyValue> {
     tree.extras(id).ok()?.get(name)
+}
+
+/// The children of `id` made as a class PlayLibre keeps by name only
+/// (such as UIFlexItem or UIShadow).
+fn others_named<'a>(
+    tree: &'a InstanceTree,
+    id: InstanceId,
+    name: &'a str,
+) -> impl Iterator<Item = InstanceId> + 'a {
+    tree.children(id).unwrap_or_default().iter().copied().filter(move |&c| {
+        tree.class(c) == Ok(ClassKind::Other) && tree.get_str(c, Property::OtherClass) == Some(name)
+    })
 }
 
 /// An enumeration kept in an instance's extras, by its number.
@@ -489,6 +504,15 @@ fn arrange_now(
             .collect();
     }
     let sizes: Vec<egui::Vec2> = sized.iter().map(|(_, _, s)| *s).collect();
+    let flex: Vec<FlexItem> = sized.iter().map(|(c, _, _)| FlexItem::of(tree, *c)).collect();
+    if flow.flexes() || flex.iter().any(|f| f.set) {
+        let boxes = flow.flex(&sizes, &flex, rect.size());
+        return sized
+            .into_iter()
+            .zip(boxes)
+            .map(|((c, class, _), (at, size))| (c, class, Rect::from_min_size(rect.min + at, size)))
+            .collect();
+    }
     let spots = flow.place(&sizes, rect.size());
     sized
         .into_iter()
@@ -507,6 +531,48 @@ struct Flow {
     along: i64,
     across: i64,
     wraps: bool,
+    /// How spare room is shared out along the fill direction and across it
+    /// (HorizontalFlex and VerticalFlex, as UIFlexAlignment numbers them:
+    /// None = 0, Fill = 1, SpaceAround = 2, SpaceBetween = 3, SpaceEvenly = 4).
+    main_flex: i64,
+    cross_flex: i64,
+    /// ItemLineAlignment: Automatic = 0, Start = 1, Center = 2, End = 3,
+    /// Stretch = 4.
+    line_align: i64,
+}
+
+/// What a UIFlexItem inside a list's item asks of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FlexItem {
+    /// It has a UIFlexItem at all (that alone makes the list a flex one).
+    set: bool,
+    grow: f32,
+    shrink: f32,
+    /// Its own ItemLineAlignment (0 = the list's).
+    line_align: i64,
+}
+
+impl FlexItem {
+    fn of(tree: &InstanceTree, id: InstanceId) -> FlexItem {
+        let Some(item) = others_named(tree, id, "UIFlexItem").next() else { return FlexItem::default() };
+        // FlexMode: None = 0, Grow = 1, Shrink = 2, Fill = 3, Custom = 4.
+        let (grow, shrink) = match extra_enum(tree, item, "FlexMode").unwrap_or(0) {
+            1 => (1.0, 0.0),
+            2 => (0.0, 1.0),
+            3 => (1.0, 1.0),
+            4 => (
+                extra_number(tree, item, "GrowRatio").unwrap_or(0.0).max(0.0),
+                extra_number(tree, item, "ShrinkRatio").unwrap_or(0.0).max(0.0),
+            ),
+            _ => (0.0, 0.0),
+        };
+        FlexItem {
+            set: true,
+            grow,
+            shrink,
+            line_align: extra_enum(tree, item, "ItemLineAlignment").unwrap_or(0),
+        }
+    }
 }
 
 impl Flow {
@@ -522,7 +588,144 @@ impl Flow {
         let h_align = extra_enum(tree, list, "HorizontalAlignment").unwrap_or(1);
         let v_align = extra_enum(tree, list, "VerticalAlignment").unwrap_or(1);
         let (along, across) = if horizontal { (h_align, v_align) } else { (v_align, h_align) };
-        Flow { horizontal, gap, along, across, wraps: extra_bool(tree, list, "Wraps", false) }
+        let h_flex = extra_enum(tree, list, "HorizontalFlex").unwrap_or(0);
+        let v_flex = extra_enum(tree, list, "VerticalFlex").unwrap_or(0);
+        let (main_flex, cross_flex) = if horizontal { (h_flex, v_flex) } else { (v_flex, h_flex) };
+        Flow {
+            horizontal,
+            gap,
+            along,
+            across,
+            wraps: extra_bool(tree, list, "Wraps", false),
+            main_flex,
+            cross_flex,
+            line_align: extra_enum(tree, list, "ItemLineAlignment").unwrap_or(0),
+        }
+    }
+
+    /// Whether the list itself asks for flex layout.
+    fn flexes(&self) -> bool {
+        self.main_flex != 0 || self.cross_flex != 0 || self.line_align != 0
+    }
+
+    fn vec(&self, along: f32, across: f32) -> egui::Vec2 {
+        if self.horizontal { egui::vec2(along, across) } else { egui::vec2(across, along) }
+    }
+
+    /// Flex layout: where each item goes, from the top left of a box of
+    /// `area`, and how big it ends up. Items with room to spare grow by
+    /// their grow ratios (every item, under Fill), and shrink by their
+    /// shrink ratios when the line is too long; what is left is spread by
+    /// the Space modes. Across the line each item is aligned, or stretched,
+    /// by its own or the list's ItemLineAlignment.
+    fn flex(
+        &self,
+        sizes: &[egui::Vec2],
+        items: &[FlexItem],
+        area: egui::Vec2,
+    ) -> Vec<(egui::Vec2, egui::Vec2)> {
+        let place = |align: i64, free: f32| match align {
+            0 => free / 2.0,
+            2 => free,
+            _ => 0.0,
+        };
+        // Leading space and extra gap for `free` spare room over `n` items or lines.
+        let spread = |mode: i64, free: f32, n: usize, align: i64| -> (f32, f32) {
+            let n = n.max(1) as f32;
+            match mode {
+                2 if free > 0.0 => (free / (2.0 * n), free / n),
+                3 if free > 0.0 && n > 1.0 => (0.0, free / (n - 1.0)),
+                4 if free > 0.0 => (free / (n + 1.0), free / (n + 1.0)),
+                _ => (place(align, free), 0.0),
+            }
+        };
+        let room = self.along(area);
+        let lines = self.lines(sizes, room);
+        let mut out = vec![(egui::Vec2::ZERO, egui::Vec2::ZERO); sizes.len()];
+        let mut alongs: Vec<f32> = sizes.iter().map(|s| self.along(*s)).collect();
+        for line in &lines {
+            let free = room - self.length(&sizes[line.clone()]);
+            let fill = self.main_flex == 1;
+            if free > 0.0 {
+                let grow = |i: usize| {
+                    if items[i].set {
+                        items[i].grow
+                    } else if fill {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                };
+                let total: f32 = line.clone().map(grow).sum();
+                if total > 0.0 {
+                    for i in line.clone() {
+                        alongs[i] += free * grow(i) / total;
+                    }
+                }
+            } else if free < 0.0 {
+                let shrink = |i: usize| {
+                    let r = if items[i].set {
+                        items[i].shrink
+                    } else if fill {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    r * self.along(sizes[i])
+                };
+                let total: f32 = line.clone().map(shrink).sum();
+                if total > 0.0 {
+                    for i in line.clone() {
+                        alongs[i] = (alongs[i] + free * shrink(i) / total).max(0.0);
+                    }
+                }
+            }
+        }
+        // Across: one line has the whole box; several each have their tallest.
+        let mut crosses: Vec<f32> = if lines.len() == 1 {
+            vec![self.across(area)]
+        } else {
+            lines
+                .iter()
+                .map(|l| sizes[l.clone()].iter().map(|s| self.across(*s)).fold(0.0, f32::max))
+                .collect()
+        };
+        let block = |c: &[f32]| c.iter().sum::<f32>() + self.gap * c.len().saturating_sub(1) as f32;
+        let mut cross_free = if lines.len() == 1 { 0.0 } else { self.across(area) - block(&crosses) };
+        if self.cross_flex == 1 && cross_free > 0.0 {
+            let each = cross_free / crosses.len() as f32;
+            crosses.iter_mut().for_each(|c| *c += each);
+            cross_free = 0.0;
+        }
+        let (mut cross_at, cross_gap) = spread(self.cross_flex, cross_free, lines.len(), self.across);
+        for (line, cross) in lines.iter().zip(&crosses) {
+            let used: f32 =
+                line.clone().map(|i| alongs[i]).sum::<f32>() + self.gap * line.len().saturating_sub(1) as f32;
+            let (mut cursor, extra_gap) = spread(self.main_flex, room - used, line.len(), self.along);
+            for i in line.clone() {
+                let mut across = self.across(sizes[i]);
+                let how = if items[i].line_align != 0 { items[i].line_align } else { self.line_align };
+                let off = match how {
+                    1 => 0.0,
+                    2 => (cross - across) / 2.0,
+                    3 => cross - across,
+                    4 => {
+                        across = *cross;
+                        0.0
+                    }
+                    // Automatic: stretched under Fill across, else the list's alignment.
+                    _ if self.cross_flex == 1 => {
+                        across = *cross;
+                        0.0
+                    }
+                    _ => place(self.across, cross - across),
+                };
+                out[i] = (self.vec(cursor, cross_at + off), self.vec(alongs[i], across.max(0.0)));
+                cursor += alongs[i] + self.gap + extra_gap;
+            }
+            cross_at += cross + self.gap + cross_gap;
+        }
+        out
     }
 
     fn along(&self, s: egui::Vec2) -> f32 {
@@ -1526,6 +1729,21 @@ fn draw_children_now(
         // The child and what's in it are under its own UI scale too.
         let k = scale * own_scale(tree, child);
         boxes.rects.push((child, r));
+        // A canvas group draws itself and everything in it as one picture:
+        // faded by GroupTransparency, tinted by GroupColor3, cut to its box.
+        let group = canvas_group(tree, child);
+        let group_painter;
+        let painter = match group {
+            Some((_, fade)) => {
+                let mut p = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+                p.multiply_opacity(fade);
+                group_painter = p;
+                &group_painter
+            }
+            None => painter,
+        };
+        let first_shape =
+            group.map(|_| painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx()));
         // Only what shows (inside any clipping frame) can be pointed at.
         let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
         let takes_input = class.is_button()
@@ -1547,11 +1765,15 @@ fn draw_children_now(
         let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
         let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
         let turned = matches!(extra(tree, child, "Rotation"), Some(&PropertyValue::Number(n)) if n != 0.0);
-        let reach = if turned {
+        let shadows = shadows_of(tree, child, r, k);
+        let mut reach = if turned {
             Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
         } else {
             r.expand(border.max(0.0) + stroke.map_or(0.0, |s| s.1.max(0.0)) + 2.0)
         };
+        for shadow in &shadows {
+            reach = reach.union(shadow.rect.expand(shadow.blur));
+        }
         if class == ClassKind::TextBox {
             boxes.found.push((child, r));
         }
@@ -1562,6 +1784,7 @@ fn draw_children_now(
             let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
             // A solid frame over the whole screen hides the 3D view (see `COVER`).
             if alpha >= 0.999
+                && group.is_none_or(|(_, fade)| fade >= 0.999)
                 && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
                 && r.expand(1.0).contains_rect(COVER.get().0)
                 && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
@@ -1571,6 +1794,9 @@ fn draw_children_now(
             let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
             if class.is_button() && hovered {
                 background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
+            }
+            for shadow in shadows.iter().filter(|s| s.shape && !s.inset) {
+                shadow.draw_behind(painter, r, round);
             }
             if alpha > 0.0 {
                 match gradient_of(tree, child) {
@@ -1584,6 +1810,9 @@ fn draw_children_now(
                 let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
                 let side = stroke_side(extra_enum(tree, child, "BorderMode"));
                 painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), side);
+            }
+            for shadow in shadows.iter().filter(|s| s.shape && s.inset) {
+                shadow.draw_inside(painter, r, round);
             }
             let (boxed, side) = stroke_mode(tree, child);
             let on_text = is_text(class) && !boxed;
@@ -1630,6 +1859,24 @@ fn draw_children_now(
                 let outline = stroke.filter(|_| on_text).or_else(|| {
                     text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
                 });
+                for shadow in shadows.iter().filter(|s| !s.shape) {
+                    // A text shadow is the text again, moved and in the shadow's colour.
+                    let [cr, cg, cb, ca] = shadow.colour.to_srgba_unmultiplied();
+                    let faded = (ca as f32 / 255.0) * text_alpha;
+                    let colour = Color32::from_rgba_unmultiplied(cr, cg, cb, (faded * 255.0).round() as u8);
+                    draw_text(
+                        painter,
+                        r.translate(shadow.offset),
+                        tree,
+                        child,
+                        inner.translate(shadow.offset),
+                        text.clone(),
+                        size,
+                        colour,
+                        None,
+                        k,
+                    );
+                }
                 draw_text(
                     painter,
                     r,
@@ -1642,6 +1889,17 @@ fn draw_children_now(
                     outline,
                     k,
                 );
+            }
+            if boxes.navigated == Some(child) {
+                // A light ring with a dark edge, seen on any background.
+                let ring = r.expand(2.0 * k.max(0.5));
+                painter.rect_stroke(
+                    ring,
+                    round + 2.0,
+                    Stroke::new(4.0, Color32::from_rgb(20, 24, 32)),
+                    StrokeKind::Outside,
+                );
+                painter.rect_stroke(ring, round + 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
             }
             if selected == Some(child) {
                 painter.rect_stroke(
@@ -1704,6 +1962,9 @@ fn draw_children_now(
                 let thumb = Rect::from_min_size(Pos2::new(thumb_x, track.min.y), egui::vec2(thumb_w, bar));
                 painter.rect_filled(thumb.shrink(2.0), bar / 2.0, thumb_colour);
             }
+            if let (Some((tint, _)), Some(start)) = (group, first_shape) {
+                tint_since(painter, start, tint);
+            }
             continue;
         }
         let inside = if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
@@ -1713,8 +1974,282 @@ fn draw_children_now(
             draw_children(painter, tree, child, r, k, pointer, selected, hit, boxes)
         };
         add(inside, &mut reaches);
+        if let (Some((tint, _)), Some(start)) = (group, first_shape) {
+            tint_since(painter, start, tint);
+        }
     }
     unseen.then_some(reaches)
+}
+
+/// While playing, the text field over the text box `id` being typed into,
+/// drawn at `rect` (where the box was drawn). Typing writes straight into
+/// the box's Text. A MultiLine box takes Enter as a new line and lets go
+/// only when the player clicks away or presses Escape; a box whose
+/// TextEditable is off can be focused but not changed. Returns whether
+/// Enter was pressed once the box lets go of the keyboard.
+pub fn text_box_field(
+    ui: &mut egui::Ui,
+    tree: &mut InstanceTree,
+    id: InstanceId,
+    rect: Rect,
+    focus: bool,
+) -> Option<bool> {
+    use playlibre_instance::{EnumValue, TextXAlignment, TextYAlignment};
+    let mut text = tree.get_string(id, Property::Text).unwrap_or_default().to_owned();
+    let size = tree.get_number(id, Property::TextSize).unwrap_or(14.0).max(1.0) as f32;
+    let c = tree.get_color(id, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
+    let hint = tree.get_string(id, Property::PlaceholderText).unwrap_or_default().to_owned();
+    let multi_line = extra_bool(tree, id, "MultiLine", false);
+    let editable = extra_bool(tree, id, "TextEditable", true);
+    let wrapped = tree.get_bool(id, Property::TextWrapped) == Some(true);
+    let halign = match tree.get_enum(id, Property::TextXAlignment) {
+        Some(EnumValue::TextXAlignment(TextXAlignment::Left)) => egui::Align::LEFT,
+        Some(EnumValue::TextXAlignment(TextXAlignment::Right)) => egui::Align::RIGHT,
+        _ => egui::Align::Center,
+    };
+    let valign = match tree.get_enum(id, Property::TextYAlignment) {
+        Some(EnumValue::TextYAlignment(TextYAlignment::Top)) => egui::Align::TOP,
+        Some(EnumValue::TextYAlignment(TextYAlignment::Bottom)) => egui::Align::BOTTOM,
+        _ => egui::Align::Center,
+    };
+    let font = egui::FontId::proportional(size);
+    let colour = color(c, 1.0);
+    // Lines wrap at the box's edge only when its TextWrapped is on.
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+        let width = if wrapped { width } else { f32::INFINITY };
+        let mut job = egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), colour, width);
+        job.halign = halign;
+        ui.ctx().fonts_mut(|f| f.layout_job(job))
+    };
+    let field = if multi_line {
+        egui::TextEdit::multiline(&mut text).desired_rows(1).layouter(&mut layouter)
+    } else {
+        egui::TextEdit::singleline(&mut text)
+    };
+    let field = field
+        .frame(egui::Frame::NONE)
+        .font(egui::FontId::proportional(size))
+        .text_color(colour)
+        .hint_text(hint)
+        .desired_width(rect.width())
+        .margin(egui::Margin::ZERO)
+        .horizontal_align(halign)
+        .vertical_align(valign);
+    let response = ui.put(rect, field);
+    if focus {
+        response.request_focus();
+    }
+    if response.changed() && editable {
+        // A one-line box never holds a new line, even pasted.
+        if !multi_line && text.contains(['\n', '\r']) {
+            text = text.replace(['\r', '\n'], " ");
+        }
+        let _ = tree.set(id, Property::Text, PropertyValue::String(text));
+    }
+    response.lost_focus().then(|| !multi_line && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+}
+
+/// A canvas group's tint (GroupColor3) and how much of it shows
+/// (1 - GroupTransparency), or `None` for anything else.
+pub fn canvas_group(tree: &InstanceTree, id: InstanceId) -> Option<(Color3, f32)> {
+    if !matches!(
+        tree.get_extra(id, playlibre_script::names::STAND_IN),
+        Ok(Some(PropertyValue::String(s))) if s == "CanvasGroup"
+    ) {
+        return None;
+    }
+    let tint = extra_color(tree, id, "GroupColor3").unwrap_or(Color3::WHITE);
+    let fade = 1.0 - extra_number(tree, id, "GroupTransparency").unwrap_or(0.0).clamp(0.0, 1.0);
+    Some((tint, fade))
+}
+
+/// Multiplies the colour of everything drawn on `painter`'s layer since
+/// `start` by `tint`.
+fn tint_since(painter: &egui::Painter, start: egui::layers::ShapeIdx, tint: Color3) {
+    if tint == Color3::WHITE {
+        return;
+    }
+    let [r, g, b] = [tint.r, tint.g, tint.b].map(|v| v.clamp(0.0, 1.0));
+    let tinted = move |c: &mut Color32| {
+        let by = |v: u8, k: f32| (v as f32 * k).round() as u8;
+        *c = Color32::from_rgba_premultiplied(by(c.r(), r), by(c.g(), g), by(c.b(), b), c.a());
+    };
+    painter.ctx().graphics_mut(|layers| {
+        let list = layers.entry(painter.layer_id());
+        for i in start.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                egui::epaint::shape_transform::adjust_colors(&mut s.shape, tinted);
+            });
+        }
+    });
+}
+
+/// A UIShadow inside a GUI object, worked out for where it was drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shadow {
+    /// Shape mode (the object's box); otherwise Text mode (its text).
+    shape: bool,
+    /// Drawn on top of and inside the object rather than behind it.
+    inset: bool,
+    /// Where the shadow's box is (moved by Offset, grown by Spread). For an
+    /// inset shadow, the edge it falls inwards from.
+    rect: Rect,
+    offset: egui::Vec2,
+    blur: f32,
+    colour: Color32,
+    /// Off: the part right behind the object is left out.
+    behind: bool,
+}
+
+/// The enabled UIShadows inside `id` (drawn at `r`, under UI scale `k`),
+/// lowest ZIndex first.
+fn shadows_of(tree: &InstanceTree, id: InstanceId, r: Rect, k: f32) -> Vec<Shadow> {
+    let mut found: Vec<(f32, Shadow)> = Vec::new();
+    for s in others_named(tree, id, "UIShadow") {
+        if !extra_bool(tree, s, "Enabled", true) {
+            continue;
+        }
+        let udim2_of = |name: &str| match tree.get_extra(s, name) {
+            Ok(Some(PropertyValue::UDim2(u))) => u,
+            _ => UDim2::default(),
+        };
+        let size = Vec2::new(r.width(), r.height());
+        let offset = res2(udim2_of("Offset"), size, k);
+        let spread = res2(udim2_of("Spread"), size, k);
+        let blur = match tree.get_extra(s, "BlurRadius") {
+            Ok(Some(PropertyValue::UDim(u))) => res1(u, r.width().min(r.height()), k).max(0.0),
+            _ => 0.0,
+        };
+        let c = extra_color(tree, s, "Color").unwrap_or(Color3::new(0.0, 0.0, 0.0));
+        let alpha = 1.0 - extra_number(tree, s, "Transparency").unwrap_or(0.0).clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let inset = extra_bool(tree, s, "Inset", false);
+        let moved = r.translate(egui::vec2(offset.x, offset.y));
+        let spread = egui::vec2(spread.x, spread.y);
+        let rect = if inset { moved.shrink2(spread) } else { moved.expand2(spread) };
+        let shadow = Shadow {
+            shape: extra_enum(tree, s, "Mode").unwrap_or(0) == 0,
+            inset,
+            rect,
+            offset: egui::vec2(offset.x, offset.y),
+            blur,
+            colour: color(c, alpha),
+            behind: extra_bool(tree, s, "ShowBehindParent", true),
+        };
+        found.push((extra_number(tree, s, "ZIndex").unwrap_or(-1.0), shadow));
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, s)| s).collect()
+}
+
+impl Shadow {
+    /// Under an object drawn at `r` with corners `round`: a soft-edged
+    /// copy of its box.
+    fn draw_behind(&self, painter: &egui::Painter, r: Rect, round: f32) {
+        let grown = round + (self.rect.width() - r.width()).max(0.0) / 2.0;
+        let shape = egui::epaint::RectShape::filled(self.rect, grown.max(0.0), self.colour)
+            .with_blur_width(self.blur);
+        if self.behind {
+            painter.add(shape);
+            return;
+        }
+        // Left out right behind the object: drawn in the four strips round it.
+        let clip = painter.clip_rect();
+        let outer = self.rect.expand(self.blur).union(r);
+        let strips = [
+            Rect::from_min_max(outer.min, Pos2::new(outer.max.x, r.min.y)),
+            Rect::from_min_max(Pos2::new(outer.min.x, r.max.y), outer.max),
+            Rect::from_min_max(Pos2::new(outer.min.x, r.min.y), Pos2::new(r.min.x, r.max.y)),
+            Rect::from_min_max(Pos2::new(r.max.x, r.min.y), Pos2::new(outer.max.x, r.max.y)),
+        ];
+        for strip in strips {
+            let cut = strip.intersect(clip);
+            if cut.is_positive() {
+                painter.with_clip_rect(cut).add(shape.clone());
+            }
+        }
+    }
+
+    /// On top of an object drawn at `r`: shade falling inwards from its
+    /// edges. The edge (moved by Offset, pulled in by Spread) is fully
+    /// shaded, and so is any strip Offset leaves between it and the
+    /// object's side; from the edge inwards the shade fades over BlurRadius.
+    /// Drawn as rings of a mesh, so it stays inside rounded corners.
+    fn draw_inside(&self, painter: &egui::Painter, r: Rect, round: f32) {
+        let [cr, cg, cb, ca] = self.colour.to_srgba_unmultiplied();
+        let shade = |k: f32| Color32::from_rgba_unmultiplied(cr, cg, cb, (ca as f32 * k).round() as u8);
+        let mut rings = vec![(rounded_outline(r, round), shade(1.0))];
+        let steps = if self.blur > 0.0 { (self.blur / 2.0).ceil().clamp(2.0, 24.0) as usize } else { 0 };
+        let most = self.rect.width().min(self.rect.height()) / 2.0;
+        for i in 0..=steps {
+            let t = if steps == 0 { 0.0 } else { i as f32 / steps as f32 };
+            let d = (self.blur * t).min(most.max(0.0));
+            let ring = self.rect.shrink(d);
+            let left = (1.0 - t) * (1.0 - t);
+            rings.push((
+                rounded_outline(ring, (round - d).max(0.0)),
+                shade(if steps == 0 { 1.0 } else { left }),
+            ));
+        }
+        if steps == 0 {
+            // A hard edge: nothing inside it.
+            rings.push((rings[1].0.clone(), Color32::TRANSPARENT));
+        }
+        let mut mesh = egui::Mesh::default();
+        let n = rings[0].0.len() as u32;
+        for (points, colour) in &rings {
+            for p in points {
+                mesh.colored_vertex(*p, *colour);
+            }
+        }
+        for ring in 0..rings.len() as u32 - 1 {
+            let (a, b) = (ring * n, (ring + 1) * n);
+            for j in 0..n {
+                let k = (j + 1) % n;
+                mesh.add_triangle(a + j, a + k, b + k);
+                mesh.add_triangle(a + j, b + k, b + j);
+            }
+        }
+        painter.with_clip_rect(r.intersect(painter.clip_rect())).add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Draws a game's own mouse pointer picture (`icon`, an image name as
+/// MouseIcon holds it) centred on `at`, at the picture's own size in game
+/// pixels (at most 128). Returns whether it was drawn: a picture that
+/// can't be loaded leaves the system pointer.
+pub fn draw_cursor(ctx: &egui::Context, icon: &str, at: Pos2) -> bool {
+    let Some((texture, picture)) = crate::images::texture(ctx, icon) else { return false };
+    let px = gui_px(ctx);
+    let longest = picture.x.max(picture.y).max(1.0);
+    let size = picture * (128.0 / longest).min(1.0) * px;
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("game-cursor")));
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    painter.image(texture, Rect::from_center_size(at, size), uv, Color32::WHITE);
+    true
+}
+
+/// Points round a rectangle with corners rounded by `radius`, clockwise
+/// from the top right corner, always the same number of them.
+fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    const STEPS: usize = 8;
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let corners = [
+        (Pos2::new(rect.max.x - r, rect.min.y + r), -90.0_f32),
+        (Pos2::new(rect.max.x - r, rect.max.y - r), 0.0),
+        (Pos2::new(rect.min.x + r, rect.max.y - r), 90.0),
+        (Pos2::new(rect.min.x + r, rect.min.y + r), 180.0),
+    ];
+    let mut out = Vec::with_capacity(4 * (STEPS + 1));
+    for (centre, start) in corners {
+        for i in 0..=STEPS {
+            let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
+            out.push(centre + egui::vec2(a.cos(), a.sin()) * r);
+        }
+    }
+    out
 }
 
 /// A gradient over a GUI object's background: its two end colours and
@@ -2612,6 +3147,125 @@ mod tests {
         assert_eq!(under[0], (Some(button), Some(button)), "pressed on the button");
         assert_eq!(under[1], (Some(button), Some(button)), "still on it as the finger lifts");
         assert_eq!(under[2].0, None, "and gone the frame after");
+    }
+
+    /// A class PlayLibre keeps by name (UIFlexItem, UIShadow) inside `parent`.
+    fn other(tree: &mut InstanceTree, parent: InstanceId, class: &str) -> InstanceId {
+        let id = gui(tree, ClassKind::Other, parent, class);
+        set(tree, id, Property::OtherClass, PropertyValue::String(class.into()));
+        id
+    }
+
+    /// A row 400 wide and 100 tall holding three 50 by 20 boxes in a
+    /// horizontal list; returns the tree, the row, the list and the boxes.
+    fn flex_row() -> (InstanceTree, InstanceId, InstanceId, Vec<InstanceId>) {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let row = gui(&mut tree, ClassKind::Frame, root, "Row");
+        set(&mut tree, row, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 400.0, 0.0, 100.0)));
+        let list = gui(&mut tree, ClassKind::UIListLayout, row, "List");
+        set(
+            &mut tree,
+            list,
+            Property::FillDirection,
+            PropertyValue::Enum(playlibre_instance::EnumValue::FillDirection(
+                playlibre_instance::FillDirection::Horizontal,
+            )),
+        );
+        let boxes: Vec<_> = (0..3)
+            .map(|i| {
+                let b = gui(&mut tree, ClassKind::Frame, row, &format!("B{i}"));
+                set(&mut tree, b, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 50.0, 0.0, 20.0)));
+                b
+            })
+            .collect();
+        (tree, row, list, boxes)
+    }
+
+    fn rects_of(tree: &InstanceTree, row: InstanceId, boxes: &[InstanceId]) -> Vec<Rect> {
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 100.0));
+        let placed = arrange(tree, row, area);
+        boxes.iter().map(|b| placed.iter().find(|(c, _, _)| c == b).unwrap().2).collect()
+    }
+
+    #[test]
+    fn flex_lists_share_out_spare_room() {
+        let (mut tree, row, list, boxes) = flex_row();
+        let n = |v: f64| Some(PropertyValue::Number(v));
+        // No flex: packed at the left, as before.
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!([r[0].min.x, r[1].min.x, r[2].min.x], [0.0, 50.0, 100.0]);
+        // SpaceBetween: ends on the edges, equal gaps (250 spare / 2).
+        tree.set_extra(list, "HorizontalFlex", n(3.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!([r[0].min.x, r[1].min.x, r[2].min.x], [0.0, 175.0, 350.0]);
+        // SpaceEvenly: four equal spaces of 62.5.
+        tree.set_extra(list, "HorizontalFlex", n(4.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!([r[0].min.x, r[1].min.x, r[2].min.x], [62.5, 175.0, 287.5]);
+        // SpaceAround: half spaces at the ends.
+        tree.set_extra(list, "HorizontalFlex", n(2.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert!((r[0].min.x - 250.0 / 6.0).abs() < 1e-3);
+        // Fill: all three grow alike to fill the row.
+        tree.set_extra(list, "HorizontalFlex", n(1.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert!(r.iter().all(|r| (r.width() - 400.0 / 3.0).abs() < 1e-3));
+        assert!((r[2].max.x - 400.0).abs() < 1e-3);
+        // Across (VerticalFlex Fill): stretched to the row's height.
+        tree.set_extra(list, "VerticalFlex", n(1.0)).unwrap();
+        assert!(rects_of(&tree, row, &boxes).iter().all(|r| r.height() == 100.0));
+    }
+
+    #[test]
+    fn flex_items_grow_shrink_and_align_themselves() {
+        let (mut tree, row, _list, boxes) = flex_row();
+        let n = |v: f64| Some(PropertyValue::Number(v));
+        // The middle box grows twice as fast as the last; the first doesn't.
+        let a = other(&mut tree, boxes[1], "UIFlexItem");
+        tree.set_extra(a, "FlexMode", n(4.0)).unwrap();
+        tree.set_extra(a, "GrowRatio", n(2.0)).unwrap();
+        let b = other(&mut tree, boxes[2], "UIFlexItem");
+        tree.set_extra(b, "FlexMode", n(1.0)).unwrap();
+        // ...and sits in the middle of the row's height, stretched.
+        tree.set_extra(b, "ItemLineAlignment", n(2.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!(r[0].width(), 50.0);
+        assert!((r[1].width() - (50.0 + 250.0 * 2.0 / 3.0)).abs() < 1e-3);
+        assert!((r[2].width() - (50.0 + 250.0 / 3.0)).abs() < 1e-3);
+        assert_eq!(r[2].min.y, 40.0, "centred across the line");
+        assert_eq!(r[0].min.y, 0.0, "the others at the top");
+        // Too long a row: only shrinkable boxes give way.
+        for b in &boxes {
+            set(&mut tree, *b, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 200.0, 0.0, 20.0)));
+        }
+        tree.set_extra(b, "FlexMode", n(2.0)).unwrap();
+        tree.set_extra(a, "FlexMode", n(0.0)).unwrap();
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!([r[0].width(), r[1].width(), r[2].width()], [200.0, 200.0, 0.0]);
+    }
+
+    #[test]
+    fn shadows_follow_their_settings() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let card = gui(&mut tree, ClassKind::Frame, root, "Card");
+        let s = other(&mut tree, card, "UIShadow");
+        tree.set_extra(s, "Offset", Some(PropertyValue::UDim2(UDim2::new(0.0, 4.0, 0.1, 0.0)))).unwrap();
+        tree.set_extra(s, "Spread", Some(PropertyValue::UDim2(UDim2::new(0.0, 2.0, 0.0, 2.0)))).unwrap();
+        tree.set_extra(s, "BlurRadius", Some(PropertyValue::UDim(UDim::new(0.5, 0.0)))).unwrap();
+        tree.set_extra(s, "Transparency", Some(PropertyValue::Number(0.5))).unwrap();
+        let r = Rect::from_min_size(Pos2::new(10.0, 10.0), egui::vec2(100.0, 50.0));
+        let found = shadows_of(&tree, card, r, 1.0);
+        assert_eq!(found.len(), 1);
+        let sh = found[0];
+        assert!(sh.shape && !sh.inset && sh.behind);
+        assert_eq!(sh.rect, Rect::from_min_max(Pos2::new(12.0, 13.0), Pos2::new(116.0, 67.0)));
+        assert_eq!(sh.blur, 25.0, "half the shorter side");
+        assert_eq!(sh.colour.a(), 128);
+        // Off, or fully see-through: nothing.
+        tree.set_extra(s, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
+        assert!(shadows_of(&tree, card, r, 1.0).is_empty());
     }
 
     #[test]

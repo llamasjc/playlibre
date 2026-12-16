@@ -5545,7 +5545,9 @@ local SERVICE_EXTRAS = {
 			InspectPlayerFromUserId = NOOP,
 			InspectPlayerFromHumanoidDescription = NOOP,
 			CloseInspectMenu = NOOP,
-			Select = NOOP,
+			Select = function(_, parent)
+				L.gui_select_in(parent)
+			end,
 			AddSelectionParent = NOOP,
 			RemoveSelectionGroup = NOOP,
 			GetEmotesMenuOpen = returns(false),
@@ -5725,7 +5727,11 @@ function L.service_extra_set(name, key, value)
 	if (def and def.props and def.props[key] ~= nil) or s.values[key] ~= nil then
 		local stored = value == nil and NIL or value
 		if s.values[key] ~= stored then
+			local before = s.values[key]
 			s.values[key] = stored
+			if name == "GuiService" and key == "SelectedObject" then
+				L.gui_selection_moved(before, value)
+			end
 			L.fire_changed(key_id, key)
 		end
 		return true
@@ -6558,6 +6564,11 @@ add(methods, "WorldModel", {
 		end
 	end,
 })
+-- Buttons and text boxes can be selected with a controller; other GUI
+-- objects only once a script says so.
+for _, class in ipairs({ "TextButton", "ImageButton", "TextBox" }) do
+	add(props, class, { Selectable = true })
+end
 add(props, "VideoFrame", { Playing = false, TimeLength = 0, TimePosition = 0, Volume = 1, Looped = false })
 add(getters, "VideoFrame", {
 	IsLoaded = function()
@@ -10237,6 +10248,247 @@ function L.player_module(kind)
 		}
 	end
 	return player_modules[kind]
+end
+
+------------------------------------------------------------------------------
+-- Moving round the GUI with a controller
+--
+-- GuiService.SelectedObject is the GUI object a controller (or the arrow
+-- keys, after `\`) has selected. The engine asks for it each frame to draw
+-- it highlighted, and calls `gui_navigate` for the d-pad, the left stick,
+-- the back button and B. Moving goes to the object the selected one's
+-- NextSelectionUp (Down, Left, Right) names when it can be selected, or
+-- else to the nearest selectable object that way on screen.
+------------------------------------------------------------------------------
+
+local GUI_SERVICE = "service:GuiService"
+
+-- Whether `obj` shows: it and everything it's in are visible, up to an
+-- enabled ScreenGui in the local player's GUI.
+local function gui_shown(obj)
+	local o = obj
+	while o do
+		if o:IsA("ScreenGui") then
+			local holder = o.Parent
+			return o.Enabled and holder ~= nil and holder:IsA("PlayerGui")
+		elseif o:IsA("GuiObject") then
+			if not o.Visible then
+				return false
+			end
+		else
+			return false
+		end
+		o = o.Parent
+	end
+	return false
+end
+
+local function gui_selectable(obj)
+	if typeof(obj) ~= "Instance" or not obj:IsA("GuiObject") then
+		return false
+	end
+	local ok, yes = pcall(function()
+		local size = obj.AbsoluteSize
+		return obj.Selectable and obj.Interactable ~= false and size.X > 0 and size.Y > 0
+	end)
+	return ok and yes and gui_shown(obj)
+end
+
+-- Every selectable object inside `root` (the player's whole GUI when nil).
+local function gui_choices(root)
+	if root == nil then
+		local player = game:GetService("Players").LocalPlayer
+		root = player and player:FindFirstChildOfClass("PlayerGui")
+	end
+	local list = {}
+	if typeof(root) ~= "Instance" then
+		return list
+	end
+	for _, d in ipairs(root:GetDescendants()) do
+		if gui_selectable(d) then
+			table.insert(list, d)
+		end
+	end
+	return list
+end
+
+-- The one to start on: lowest SelectionOrder, then highest, then leftmost.
+local function gui_first(list)
+	local best
+	local function key(o)
+		local at = o.AbsolutePosition
+		return o.SelectionOrder or 0, at.Y, at.X
+	end
+	for _, o in ipairs(list) do
+		if best == nil then
+			best = o
+		else
+			local a1, a2, a3 = key(o)
+			local b1, b2, b3 = key(best)
+			if a1 < b1 or (a1 == b1 and (a2 < b2 or (a2 == b2 and a3 < b3))) then
+				best = o
+			end
+		end
+	end
+	return best
+end
+
+local function gui_set_selected(obj)
+	L.service_extra_set("GuiService", "SelectedObject", obj)
+end
+
+function L.gui_selection_moved(before, now)
+	if typeof(before) == "Instance" and before ~= now then
+		pcall(function()
+			before.SelectionLost:Fire()
+		end)
+	end
+	if typeof(now) == "Instance" and before ~= now then
+		pcall(function()
+			now.SelectionGained:Fire()
+		end)
+	end
+end
+
+-- GuiService:Select(parent): the first selectable object inside `parent`.
+function L.gui_select_in(parent)
+	local found = gui_first(gui_choices(parent))
+	if found then
+		gui_set_selected(found)
+	end
+end
+
+function L.gui_selected()
+	local s = store[GUI_SERVICE]
+	local v = s and s.values.SelectedObject
+	if typeof(v) ~= "Instance" or not gui_shown(v) then
+		return nil
+	end
+	return v
+end
+
+local GUI_WAYS = {
+	Up = function(d)
+		return -d.Y, d.X
+	end,
+	Down = function(d)
+		return d.Y, d.X
+	end,
+	Left = function(d)
+		return -d.X, d.Y
+	end,
+	Right = function(d)
+		return d.X, d.Y
+	end,
+}
+
+function L.gui_navigate(how)
+	local s = slot(GUI_SERVICE)
+	local enabled = s.values.GuiNavigationEnabled
+	local auto = s.values.AutoSelectGuiEnabled
+	local current = L.gui_selected()
+	if how == "Clear" then
+		gui_set_selected(nil)
+		return
+	end
+	if how == "Toggle" then
+		if current then
+			gui_set_selected(nil)
+		elseif enabled ~= false and auto ~= false then
+			L.gui_select_in(nil)
+		end
+		return
+	end
+	local way = GUI_WAYS[how]
+	if not way or not current or enabled == false then
+		return
+	end
+	local named = current["NextSelection" .. how]
+	if gui_selectable(named) then
+		gui_set_selected(named)
+		return
+	end
+	local function middle(o)
+		return o.AbsolutePosition + o.AbsoluteSize / 2
+	end
+	local from = middle(current)
+	local best, best_score
+	for _, o in ipairs(gui_choices(nil)) do
+		if o ~= current then
+			local ahead, aside = way(middle(o) - from)
+			if ahead > 1 then
+				local score = ahead + 2 * math.abs(aside)
+				if best_score == nil or score < best_score then
+					best, best_score = o, score
+				end
+			end
+		end
+	end
+	if best then
+		gui_set_selected(best)
+	end
+end
+
+------------------------------------------------------------------------------
+-- The mouse pointer's picture
+--
+-- UserInputService.MouseIcon wins, then the local player's Mouse.Icon, then
+-- the CursorIcon of the click detector (or drag detector) the mouse is
+-- over. The host app draws it in place of the system pointer.
+------------------------------------------------------------------------------
+
+local function icon_text(v)
+	if typeof(v) == "Content" then
+		v = v.Uri
+	end
+	if type(v) == "string" and v ~= "" then
+		return v
+	end
+	return nil
+end
+
+-- Asking the mouse what it points at casts a ray, so it's only done when
+-- some click detector has a cursor (`detectors`, from the engine).
+function L.mouse_icon(detectors)
+	local uis = store["service:UserInputService"]
+	if uis then
+		if uis.values.MouseIconEnabled == false then
+			return ""
+		end
+		local own = icon_text(uis.values.MouseIcon)
+		if own then
+			return own
+		end
+	end
+	local ok, m = pcall(mouse)
+	if not ok or m == nil then
+		return ""
+	end
+	local got, icon = pcall(function()
+		return icon_text(m.Icon)
+	end)
+	if got and icon then
+		return icon
+	end
+	if not detectors then
+		return ""
+	end
+	local found = ""
+	pcall(function()
+		local at = m.Target
+		while at and at ~= workspace do
+			local detector = at:FindFirstChildWhichIsA("ClickDetector")
+			if detector then
+				found = icon_text(detector.CursorIcon) or ""
+				return
+			end
+			at = at.Parent
+			if at and not at:IsA("Model") then
+				return
+			end
+		end
+	end)
+	return found
 end
 
 L.parts = {
