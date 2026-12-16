@@ -3411,7 +3411,10 @@ fn play_input(
     }
     // A controller's left stick and the on-screen stick walk (and drive).
     let pad = crate::devices::read_pads(gamepads.iter().filter(|_| !in_menu.0));
-    let stick = (pad.stick + touch.stick).clamp_length_max(1.0);
+    // A game can hand walking over to its scripts (`Scriptable`).
+    let modes = engine.session.as_ref().map(|s| s.movement_modes()).unwrap_or_default();
+    let on_screen = if modes.touch_off { Vec2::ZERO } else { touch.stick };
+    let stick = (pad.stick + on_screen).clamp_length_max(1.0);
     let look = rigs.iter().next().map(|(t, _)| t.forward().as_vec3()).unwrap_or(Vec3::NEG_Z);
     let walk = crate::devices::walk_direction(stick, look);
     // In first person the character faces where the camera looks.
@@ -3430,7 +3433,7 @@ fn play_input(
         input.move_dir.y = (look.y * flat.dot(ahead)).clamp(-1.0, 1.0);
     };
     tilt(&mut input.0);
-    if capture.keyboard {
+    if capture.keyboard || modes.keys_off {
         return;
     }
     // Relative to where the camera looks, flattened onto the ground.

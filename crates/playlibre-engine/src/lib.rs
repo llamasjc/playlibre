@@ -31,9 +31,9 @@ mod etc;
 #[cfg(feature = "view")]
 mod grass;
 pub mod hinge;
-pub mod labels;
 #[cfg(feature = "view")]
 mod impostors;
+pub mod labels;
 mod lane;
 pub mod mesh_files;
 pub mod movers;

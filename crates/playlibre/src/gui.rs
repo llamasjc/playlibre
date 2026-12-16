@@ -246,7 +246,11 @@ pub fn overhead_labels(
             let size = egui::vec2(64.0, 7.0);
             let bar = Rect::from_center_size(Pos2::new(p.x, y - size.y / 2.0), size);
             painter.rect_filled(bar.expand(1.0), 2.0, Color32::from_black_alpha(170));
-            let (r, g) = if health > 0.5 { ((2.0 - 2.0 * health) * 255.0, 255.0) } else { (255.0, health * 2.0 * 255.0) };
+            let (r, g) = if health > 0.5 {
+                ((2.0 - 2.0 * health) * 255.0, 255.0)
+            } else {
+                (255.0, health * 2.0 * 255.0)
+            };
             let fill = Color32::from_rgb(r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, 60);
             let mut left = bar;
             left.set_width(bar.width() * health);
@@ -256,7 +260,13 @@ pub fn overhead_labels(
         if let Some(name) = &label.name {
             let font = egui::FontId::proportional(15.0);
             let at = Pos2::new(p.x, y);
-            painter.text(at + egui::vec2(1.0, 1.0), Align2::CENTER_BOTTOM, name, font.clone(), Color32::from_black_alpha(200));
+            painter.text(
+                at + egui::vec2(1.0, 1.0),
+                Align2::CENTER_BOTTOM,
+                name,
+                font.clone(),
+                Color32::from_black_alpha(200),
+            );
             painter.text(at, Align2::CENTER_BOTTOM, name, font, Color32::WHITE);
         }
     }

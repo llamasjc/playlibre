@@ -63,7 +63,11 @@ fn viewer_distances(tree: &InstanceTree, viewer: Option<InstanceId>) -> (f64, f6
 /// The player whose character `model` is.
 fn player_of(tree: &InstanceTree, model: InstanceId) -> Option<InstanceId> {
     let players = tree.service(ClassKind::Players)?;
-    tree.children(players).ok()?.iter().copied().find(|p| tree.get_ref(*p, Property::Character) == Some(model))
+    tree.children(players)
+        .ok()?
+        .iter()
+        .copied()
+        .find(|p| tree.get_ref(*p, Property::Character) == Some(model))
 }
 
 /// Whether two players are on different teams.
@@ -78,7 +82,12 @@ fn enemies(tree: &InstanceTree, a: Option<InstanceId>, b: Option<InstanceId>) ->
 
 /// The labels to draw for a player viewing from `eye`. `viewer` is the
 /// viewing player and `own` their character, which gets no label.
-pub fn labels(tree: &InstanceTree, eye: Vec3, viewer: Option<InstanceId>, own: Option<InstanceId>) -> Vec<Label> {
+pub fn labels(
+    tree: &InstanceTree,
+    eye: Vec3,
+    viewer: Option<InstanceId>,
+    own: Option<InstanceId>,
+) -> Vec<Label> {
     let humanoids = tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid);
     if humanoids.is_empty() {
         return Vec::new();
@@ -86,7 +95,8 @@ pub fn labels(tree: &InstanceTree, eye: Vec3, viewer: Option<InstanceId>, own: O
     let (viewer_names, viewer_health) = viewer_distances(tree, viewer);
     let mut out = Vec::new();
     for h in humanoids {
-        let Some(model) = tree.parent(h).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model)) else {
+        let Some(model) = tree.parent(h).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model))
+        else {
             continue;
         };
         if Some(model) == own {
@@ -104,7 +114,8 @@ pub fn labels(tree: &InstanceTree, eye: Vec3, viewer: Option<InstanceId>, own: O
         else {
             continue;
         };
-        let (Some(pos), Some(size)) = (tree.get_vec3(head, Property::Position), tree.get_vec3(head, Property::Size))
+        let (Some(pos), Some(size)) =
+            (tree.get_vec3(head, Property::Position), tree.get_vec3(head, Property::Size))
         else {
             continue;
         };
@@ -143,7 +154,8 @@ pub fn labels(tree: &InstanceTree, eye: Vec3, viewer: Option<InstanceId>, own: O
         }
         let at = pos + Vec3::new(0.0, size.y / 2.0 + ABOVE_HEAD, 0.0);
         let occlusion = number(tree, h, "NameOcclusion").unwrap_or(2.0);
-        let hides = occlusion != NO_OCCLUSION && (occlusion != ENEMY_OCCLUSION || enemies(tree, viewer, player));
+        let hides =
+            occlusion != NO_OCCLUSION && (occlusion != ENEMY_OCCLUSION || enemies(tree, viewer, player));
         if hides {
             let solid = |p: InstanceId| {
                 !tree.is_descendant_of(p, model).unwrap_or(false)

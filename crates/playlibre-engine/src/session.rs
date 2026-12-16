@@ -358,6 +358,19 @@ impl FrameTimes {
     }
 }
 
+/// How a game lets its player move (see [`PlaySession::movement_modes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MovementModes {
+    /// Clicking the world walks there (`DevComputerMovementMode.ClickToMove`).
+    pub click_to_move: bool,
+    /// Tapping the world walks there (`DevTouchMovementMode.ClickToMove`).
+    pub tap_to_move: bool,
+    /// The keys don't walk: scripts move the character (`Scriptable`).
+    pub keys_off: bool,
+    /// The on-screen stick doesn't walk (`Scriptable`).
+    pub touch_off: bool,
+}
+
 pub struct PlaySession {
     pub(crate) frame_times: FrameTimes,
     pub(crate) runtime: ScriptRuntime,
@@ -1839,6 +1852,40 @@ impl PlaySession {
     /// Whether the game wants the on-screen stick and jump button.
     pub fn touch_controls_shown(&self) -> bool {
         self.runtime.touch_controls_shown()
+    }
+
+    /// How the game lets the player move (`DevComputerMovementMode` and
+    /// `DevTouchMovementMode`: the player's, else the starter player's).
+    pub fn movement_modes(&self) -> MovementModes {
+        let tree = self.runtime.tree().borrow();
+        let number = |id: Option<InstanceId>, key: &str| match id.map(|id| tree.get_extra(id, key)) {
+            Some(Ok(Some(PropertyValue::Number(n)))) if n > 0.0 => Some(n),
+            _ => None,
+        };
+        let player = self.local_player();
+        let starter = tree.service(ClassKind::StarterPlayer);
+        let pick = |key| number(player, key).or_else(|| number(starter, key)).unwrap_or(0.0);
+        let computer = pick("DevComputerMovementMode");
+        let touch = pick("DevTouchMovementMode");
+        MovementModes {
+            click_to_move: computer == 2.0,
+            tap_to_move: touch == 4.0,
+            keys_off: computer == 3.0,
+            touch_off: touch == 5.0,
+        }
+    }
+
+    /// Walks the player's own character to `at` (click-to-move), as
+    /// `Humanoid:MoveTo` would; steering stops it.
+    pub fn walk_to(&mut self, at: Vec3) {
+        let Some(c) = self.local().and_then(|i| self.avatars[i].character) else { return };
+        {
+            use playlibre_script::names::character::{WALK_OFFSET, WALK_TO_PART};
+            let mut tree = self.runtime.tree().borrow_mut();
+            let _ = tree.set_extra(c.humanoid, WALK_TO_PART, None);
+            let _ = tree.set_extra(c.humanoid, WALK_OFFSET, None);
+        }
+        self.npcs.request(c.humanoid, Some(at));
     }
 
     /// Tells scripts where each screen GUI object was drawn: its top left

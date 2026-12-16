@@ -83,6 +83,8 @@ enum Action {
     TriggerPrompt(InstanceId),
     /// While playing: a mouse button went down (true) or up over the view.
     Mouse(playlibre_script::UserInput, bool, bool),
+    /// While playing: click- or tap-to-move asked the character to walk here.
+    WalkTo(playlibre_instance::Vec3),
     /// While playing: the right mouse button went down (true) or up on a GUI button.
     PressButton2(InstanceId, bool),
     /// While playing: the right mouse button went down and up on the same GUI button.
@@ -1097,6 +1099,15 @@ pub fn editor_ui(
                 {
                     actions.push(Action::PressButton(id, false));
                     actions.push(Action::ClickButton(id));
+                } else if under.is_none()
+                    && playing
+                    && in_view(at)
+                    && let Some(session) = engine.session.as_ref()
+                    && session.movement_modes().tap_to_move
+                    && let Ok((cam, gt, _, _)) = cameras.single()
+                    && let Some(to) = walk_point(&ctx, (cam, gt), &tree_rc.borrow(), session, at)
+                {
+                    actions.push(Action::WalkTo(to));
                 }
             }
             crate::touch::GuiTap::Cancel => {
@@ -1113,6 +1124,20 @@ pub fn editor_ui(
     let on_ui = boxes.input.is_some()
         || on_hotbar.is_some()
         || prompt_hits.iter().any(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
+    // Click-to-move: a click on the world (not a drag, nor on the game's
+    // GUI) walks the character there.
+    if playing
+        && over_view
+        && !on_ui
+        && ctx.input(|i| i.pointer.primary_clicked())
+        && !editor.touch.has_pointer()
+        && let (Some(at), Some(session)) = (pointer, engine.session.as_ref())
+        && session.movement_modes().click_to_move
+        && let Ok((cam, gt, _, _)) = cameras.single()
+        && let Some(to) = walk_point(&ctx, (cam, gt), &tree_rc.borrow(), session, at)
+    {
+        actions.push(Action::WalkTo(to));
+    }
     if playing {
         ctx.input(|i| {
             for (button, input) in [
@@ -5639,6 +5664,11 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 session.trigger_prompt(id);
             }
         }
+        Action::WalkTo(at) => {
+            if let Some(session) = engine.session.as_mut() {
+                session.walk_to(at);
+            }
+        }
         Action::Mouse(input, down, processed) => {
             if let Some(session) = engine.session.as_mut() {
                 session.gui_input(input, down);
@@ -6693,4 +6723,30 @@ mod tests {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 390.0))
         );
     }
+}
+
+/// Where a click or tap at `at` (in the UI's points) lands in the world,
+/// for click-to-move: the first solid thing under it that isn't the
+/// player's own character.
+fn walk_point(
+    ctx: &egui::Context,
+    view: (&bevy::prelude::Camera, &bevy::prelude::GlobalTransform),
+    tree: &playlibre_instance::InstanceTree,
+    session: &PlaySession,
+    at: egui::Pos2,
+) -> Option<playlibre_instance::Vec3> {
+    let ray = gui::ray_at(ctx, view, at)?;
+    let dir = ray.direction.as_vec3() * 2000.0;
+    let from = playlibre_instance::Vec3::new(ray.origin.x, ray.origin.y, ray.origin.z);
+    let own = session.character().map(|c| c.model);
+    let hit = playlibre_instance::geometry::raycast(
+        tree,
+        from,
+        playlibre_instance::Vec3::new(dir.x, dir.y, dir.z),
+        |p| {
+            own.is_none_or(|m| !tree.is_descendant_of(p, m).unwrap_or(false))
+                && tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.99
+        },
+    )?;
+    Some(hit.position)
 }

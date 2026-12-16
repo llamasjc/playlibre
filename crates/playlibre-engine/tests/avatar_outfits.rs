@@ -291,3 +291,42 @@ fn name_and_health_labels_follow_the_settings() {
     );
     assert!(labels(&s, eye).is_empty(), "behind the wall");
 }
+
+/// A game set to click-to-move walks the character to where the player
+/// clicks; Scriptable hands the keys over to the game's scripts.
+#[test]
+fn click_to_move_walks_there() {
+    let mut s = session();
+    assert_eq!(s.movement_modes(), Default::default());
+    run(
+        &mut s,
+        "game:GetService('StarterPlayer').DevComputerMovementMode = Enum.DevComputerMovementMode.ClickToMove",
+        1,
+    );
+    assert!(s.movement_modes().click_to_move);
+    run(&mut s, "player.DevTouchMovementMode = Enum.DevTouchMovementMode.ClickToMove", 1);
+    assert!(s.movement_modes().tap_to_move);
+    let root = s.character().unwrap().root;
+    s.walk_to(Vec3::new(15.0, 0.0, 10.0));
+    for _ in 0..240 {
+        s.step(DT, CharacterInput::default());
+    }
+    let at = s.runtime().tree().borrow().get_vec3(root, Property::Position).unwrap();
+    assert!((at.x - 15.0).abs() < 1.5 && (at.z - 10.0).abs() < 1.5, "walked there: {at:?}");
+    run(&mut s, "player.DevComputerMovementMode = Enum.DevComputerMovementMode.Scriptable", 1);
+    assert!(s.movement_modes().keys_off && !s.movement_modes().click_to_move);
+}
+
+/// A game that locks the camera in first person keeps it there.
+#[test]
+fn games_can_force_first_person() {
+    let mut s = session();
+    run(&mut s, "game:GetService('StarterPlayer').CameraMode = Enum.CameraMode.LockFirstPerson", 1);
+    assert!(s.runtime().camera_settings().0);
+    run(
+        &mut s,
+        "game:GetService('StarterPlayer').CameraMode = Enum.CameraMode.Classic; player.CameraMode = Enum.CameraMode.LockFirstPerson",
+        1,
+    );
+    assert!(s.runtime().camera_settings().0);
+}
