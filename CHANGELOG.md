@@ -5,6 +5,22 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Your data:** download everything the Hub keeps about you, or close
+  your account, from your profile or the app.
+- **Copyright:** a form for copyright notices and counter notices; three
+  notices upheld ban the account.
+- **Cash outs** need tax details first.
+- **Picture checks:** uploads are checked with PhotoDNA when the Hub has a key.
+- **Hub servers:** offsite backups with rclone and uptime pings.
+- **Status page** on the website.
+- **Owners** need two-step sign-in to moderate.
+- **Sign-in emails** when an account signs in from a new address.
+- **Sales tax:** Stripe Tax and Terms consent at checkout, when turned on.
+- **iOS privacy manifest**, `security.txt`, and checked backups.
+- **Security emails** when a password, email or two-step sign-in changes,
+  or an account is closed.
+- **Terms:** who runs PlayLibre, governing law, reporting illegal content
+  without an account, and closing accounts.
 - **Play in browser:** drawn with WebGPU where the browser has it, and
   WebGL 2 everywhere else.
 - **Dedicated servers:** the Hub's game servers are the app built without

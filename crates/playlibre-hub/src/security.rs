@@ -160,6 +160,7 @@ pub(crate) fn check_code(db: &Connection, player_id: &str, code: Option<&str>) -
 
 pub(crate) async fn set_two_step(
     State(db): State<Db>,
+    State(mail): State<std::sync::Arc<crate::Mail>>,
     Json(set): Json<TwoStepSet>,
 ) -> Result<Json<crate::recovery::RecoveryCodes>, (StatusCode, String)> {
     if !verify(&set.player_id, &two_step_message(&set), &set.signature) {
@@ -200,6 +201,14 @@ pub(crate) async fn set_two_step(
             db.execute("DELETE FROM two_step WHERE player_id = ?1", params![set.player_id])
                 .map_err(internal)?;
             crate::recovery::forget_recovery_codes(&db, &set.player_id);
+            notify(
+                &db,
+                &mail,
+                &set.player_id,
+                "two-step-off",
+                "Two-step sign-in was turned off",
+                "Two-step sign-in was turned off on your PlayLibre account.",
+            );
             Ok(Json(crate::recovery::RecoveryCodes::default()))
         }
     }
@@ -249,6 +258,67 @@ pub struct Security {
     pub recovery_codes_left: u32,
     #[serde(default)]
     pub standing: crate::Standing,
+}
+
+/// Emails the account when it signs in from an address it never signed in from before.
+pub(crate) fn warn_new_place(
+    db: &Connection,
+    mail: &std::sync::Arc<crate::Mail>,
+    player_id: &str,
+    from: &str,
+    device: Option<&str>,
+) {
+    let seen = db
+        .query_row(
+            "SELECT 1 FROM sign_ins WHERE player_id = ?1 AND from_addr = ?2",
+            params![player_id, from],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if seen {
+        return;
+    }
+    let device = device.unwrap_or("a device");
+    notify(
+        db,
+        mail,
+        player_id,
+        "sign-in",
+        "New sign-in to your PlayLibre account",
+        &format!("Your PlayLibre account just signed in on {device} from {from}."),
+    );
+}
+
+const NOT_YOU: &str =
+    "If this wasn't you, reset your password and press Sign out everywhere on your profile.";
+
+/// Emails the account's proved address about a change to its security.
+pub(crate) fn notify(
+    db: &Connection,
+    mail: &std::sync::Arc<crate::Mail>,
+    player_id: &str,
+    code: &str,
+    subject: &str,
+    what: &str,
+) {
+    if let Some((email, true)) = crate::email::email_of(db, player_id) {
+        notify_to(mail, &email, code, subject, what);
+    }
+}
+
+pub(crate) fn notify_to(mail: &std::sync::Arc<crate::Mail>, to: &str, code: &str, subject: &str, what: &str) {
+    let (mail, to, code, subject) = (mail.clone(), to.to_owned(), code.to_owned(), subject.to_owned());
+    let body = format!("Hello,\n\n{what}\n\n{NOT_YOU}\n");
+    let send = move || {
+        let _ = mail.send_letter(&to, &code, &subject, &body);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(send)),
+        Err(_) => send(),
+    }
 }
 
 /// Remembers a sign-in on another computer.

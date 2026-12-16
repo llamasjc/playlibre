@@ -204,6 +204,11 @@ pub struct Platform {
     out_password: String,
     out_code: String,
     moved_done: Slot<String>,
+    close_name: String,
+    close_done: Slot<String>,
+    data_done: Slot<String>,
+    data_status: Option<Result<String, String>>,
+    ctx_copy: Option<String>,
     /// The catalog: things to wear that people made.
     pub items: Vec<Item>,
     fetched_items: Slot<Vec<Item>>,
@@ -329,6 +334,11 @@ impl Default for Platform {
             out_password: String::new(),
             out_code: String::new(),
             moved_done: Arc::default(),
+            close_name: String::new(),
+            close_done: Arc::default(),
+            data_done: Arc::default(),
+            data_status: None,
+            ctx_copy: None,
             items: Vec::new(),
             fetched_items: Arc::default(),
             shop_query: ShopQuery::default(),
@@ -578,6 +588,28 @@ impl Platform {
                     self.account_changed(Ok(said));
                 }
                 Err(e) => self.two_step_status = Some(Err(e)),
+            }
+        }
+        let taken = self.close_done.lock().unwrap().take();
+        if let Some(result) = taken {
+            self.password_busy = false;
+            match result {
+                Ok(said) => {
+                    self.close_name.clear();
+                    let done = crate::accounts::signed_out().map(|()| said);
+                    self.account_changed(done);
+                }
+                Err(e) => self.data_status = Some(Err(e)),
+            }
+        }
+        let taken = self.data_done.lock().unwrap().take();
+        if let Some(result) = taken {
+            match result {
+                Ok(json) => {
+                    self.ctx_copy = Some(json);
+                    self.data_status = Some(Ok("Copied.".to_owned()));
+                }
+                Err(e) => self.data_status = Some(Err(e)),
             }
         }
         let taken = self.reset_done.lock().unwrap().take();
@@ -1748,6 +1780,32 @@ impl Platform {
         });
     }
 
+    fn close_account(&mut self) {
+        if self.password_busy {
+            return;
+        }
+        self.password_busy = true;
+        self.data_status = None;
+        let client = self.client();
+        let out = self.close_done.clone();
+        std::thread::spawn(move || {
+            let result = crate::identity()
+                .and_then(|me| client.close_account(&me.secret_bytes()))
+                .map(|()| "Account closed.".to_owned());
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn fetch_my_data(&mut self) {
+        self.data_status = None;
+        let client = self.client();
+        let out = self.data_done.clone();
+        std::thread::spawn(move || {
+            let result = crate::identity().and_then(|me| client.my_data(&me.secret_bytes()));
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
     fn ask_reset(&mut self) {
         if self.password_busy {
             return;
@@ -1963,6 +2021,32 @@ impl Platform {
                     self.sign_out_everywhere();
                 }
             });
+        }
+        if let Some(json) = self.ctx_copy.take() {
+            ui.ctx().copy_text(json);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Your data").strong());
+        ui.horizontal(|ui| {
+            if ui.button("Copy my data").clicked() {
+                self.fetch_my_data();
+            }
+        });
+        let name = self.account.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Type your name to close your account");
+            ui.add(egui::TextEdit::singleline(&mut self.close_name).desired_width(120.0));
+            let ready = !name.is_empty() && self.close_name.trim() == name && !self.password_busy;
+            if ui.add_enabled(ready, egui::Button::new("Close account")).clicked() {
+                self.close_account();
+            }
+        });
+        match &self.data_status {
+            Some(Ok(said)) => {
+                ui.colored_label(crate::theme::GREEN, said);
+            }
+            Some(Err(why)) => crate::report::error(ui, why),
+            None => {}
         }
     }
 

@@ -66,6 +66,16 @@ pub const HUB_HELP: &str = "\
   payouts off
   payouts paid <id> [reference]
   payouts refuse <id> <reason> gives the Credits back
+  tax <year>                   payouts paid that year, with tax details, as CSV
+  copyright [all]              list copyright notices
+  copyright remove <id>        take it down (a strike for its creator)
+  copyright reject <id> [why]
+  copyright restore <id>       put it back after a counter notice
+  flagged [all]                list pictures PhotoDNA matched
+  flagged save <id> <file>     write one out for a report
+  flagged reported <id> <ref>  note its NCMEC report number
+  close <name>                 delete an account and its data
+  data <name>                  everything kept about an account, as JSON
 ";
 
 struct Flags {
@@ -163,6 +173,8 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         stripe: crate::Stripe::from_env(),
         relay_port: flags.get("--relay").map(|p| p.parse()).transpose().map_err(|_| "--relay needs a port number")?,
         relay_url: flags.get("--relay-url").map(|u| u.trim().trim_end_matches('/').to_owned()),
+        scanner: crate::Scanner::from_env(),
+        owners_need_two_step: true,
         ..Default::default()
     };
     match words.as_slice() {
@@ -382,6 +394,119 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
                     p.payout_id, name, p.credits, p.cents / 100, p.cents % 100, p.details, p.state, p.asked_secs_ago / 86_400, p.note
                 );
             }
+            Ok(())
+        }
+        ["tax", year] => {
+            let year: i32 = year.parse().map_err(|_| format!("{year} is not a year"))?;
+            let db = crate::open_db(Some(&data))?;
+            let field = |t: &str| format!("\"{}\"", t.replace('"', "\"\"").replace('\n', ", "));
+            println!("player_id,name,form,legal_name,country,address,tax_id,payouts,usd");
+            for t in crate::tax::year(&db, year) {
+                let name: String = db
+                    .query_row("SELECT name FROM accounts WHERE player_id = ?1", [&t.player_id], |r| r.get(0))
+                    .unwrap_or_default();
+                println!(
+                    "{},{},{},{},{},{},{},{},{}.{:02}",
+                    t.player_id,
+                    field(&name),
+                    t.form,
+                    field(&t.details.legal_name),
+                    t.details.country,
+                    field(&t.details.address),
+                    field(&t.details.tax_id),
+                    t.payouts,
+                    t.cents / 100,
+                    t.cents % 100
+                );
+            }
+            Ok(())
+        }
+        ["copyright", which @ ..] if which.is_empty() || which == ["all"] => {
+            let db = crate::open_db(Some(&data))?;
+            let list = crate::copyright::notices(&db, which.is_empty());
+            if list.is_empty() {
+                println!("No copyright notices.");
+            }
+            for n in list {
+                println!(
+                    "{} [{}] {} {} by {} ({} strike(s)), {} days ago",
+                    n.notice_id,
+                    n.state,
+                    n.kind,
+                    n.target,
+                    n.uploader_id,
+                    crate::copyright::strikes(&db, &n.uploader_id),
+                    (crate::now() - n.time) / 86_400
+                );
+                println!("    from {} <{}>, {}, {}", n.claimant.name, n.claimant.email, n.claimant.address, n.claimant.phone);
+                println!("    {}", n.work.replace('\n', "\n    "));
+                if let Some(c) = &n.counter {
+                    println!("    counter: {} <{}>, {}, {}", c.name, c.email, c.address, c.phone);
+                    println!("    {}", n.counter_reason.replace('\n', "\n    "));
+                }
+            }
+            Ok(())
+        }
+        ["copyright", "remove", id] => {
+            let id = id.parse().map_err(|_| format!("{id} is not a notice"))?;
+            let banned = crate::copyright::remove(&crate::open_db(Some(&data))?, &options.mail, id)?;
+            println!("Taken down.{}", if banned { " Its creator is banned as a repeat infringer." } else { "" });
+            Ok(())
+        }
+        ["copyright", "reject", id, why @ ..] => {
+            let id = id.parse().map_err(|_| format!("{id} is not a notice"))?;
+            crate::copyright::reject(&crate::open_db(Some(&data))?, id, &why.join(" "))?;
+            println!("Rejected.");
+            Ok(())
+        }
+        ["copyright", "restore", id] => {
+            let id = id.parse().map_err(|_| format!("{id} is not a notice"))?;
+            crate::copyright::restore(&crate::open_db(Some(&data))?, id, crate::now())?;
+            println!("Put back.");
+            Ok(())
+        }
+        ["flagged", which @ ..] if which.is_empty() || which == ["all"] => {
+            let list = crate::scan::flagged(&crate::open_db(Some(&data))?, !which.is_empty());
+            if list.is_empty() {
+                println!("Nothing flagged.");
+            }
+            for f in list {
+                println!(
+                    "{} {} by {} from {} ({}), {} days ago {}",
+                    f.flag_id,
+                    f.hash,
+                    if f.uploader_id.is_empty() { "?" } else { &f.uploader_id },
+                    if f.from_addr.is_empty() { "?" } else { &f.from_addr },
+                    f.place,
+                    (crate::now() - f.time) / 86_400,
+                    f.report
+                );
+            }
+            Ok(())
+        }
+        ["flagged", "save", id, file] => {
+            let id = id.parse().map_err(|_| format!("{id} is not a flagged picture"))?;
+            let bytes = crate::scan::evidence(&crate::open_db(Some(&data))?, id)?;
+            std::fs::write(file, bytes).map_err(|e| format!("could not write {file}: {e}"))?;
+            Ok(())
+        }
+        ["flagged", "reported", id, report] => {
+            let id = id.parse().map_err(|_| format!("{id} is not a flagged picture"))?;
+            crate::scan::reported(&crate::open_db(Some(&data))?, id, report)?;
+            Ok(())
+        }
+        ["close", who] => {
+            let db = crate::open_db(Some(&data))?;
+            let id = crate::owner::resolve(&db, who)?;
+            crate::account_data::delete_account(&db, &id)?;
+            println!("{who} is closed.");
+            Ok(())
+        }
+        ["data", who] => {
+            let db = crate::open_db(Some(&data))?;
+            let id = crate::owner::resolve(&db, who)?;
+            let all = crate::account_data::export(&db, &id).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?);
             Ok(())
         }
         ["rename", who, name] => {

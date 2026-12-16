@@ -26,6 +26,8 @@ export const ROUTES = {
   privacy: { title: 'Privacy policy', params: [] },
   terms: { title: 'Terms', params: [] },
   'hosting-terms': { title: 'Hosting terms', params: [] },
+  copyright: { title: 'Copyright', params: [] },
+  status: { title: 'Status', params: [] },
   donate: { title: 'Donate', params: [] },
   credits: { title: 'Buy Credits', params: [] },
   moderation: { title: 'Moderation', params: [] },

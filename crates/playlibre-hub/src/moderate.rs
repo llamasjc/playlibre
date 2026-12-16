@@ -831,14 +831,11 @@ pub(crate) struct Signed {
     signature: String,
 }
 
-fn moderator(db: &Connection, id: &str, signed: bool) -> Result<(), Failure> {
+fn moderator(db: &Connection, id: &str, signed: bool, rule: owner::OwnerRule) -> Result<(), Failure> {
     if !signed {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    if !owner::is_owner(db, id) || owner::is_banned(db, id) {
-        return Err((StatusCode::FORBIDDEN, "only the Hub's owners can moderate".into()));
-    }
-    Ok(())
+    owner::admin_check(db, id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))
 }
 
 fn fresh(time: i64) -> Result<(), Failure> {
@@ -850,18 +847,23 @@ fn fresh(time: i64) -> Result<(), Failure> {
 
 pub(crate) async fn get_dashboard(
     State(db): State<Db>,
+    State(rule): State<owner::OwnerRule>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<Signed>,
 ) -> Result<Json<Dashboard>, Failure> {
     let db = db.lock().unwrap();
-    moderator(&db, &id, verify(&id, &moderation_message(&id, q.time), &q.signature))?;
+    moderator(&db, &id, verify(&id, &moderation_message(&id, q.time), &q.signature), rule)?;
     fresh(q.time)?;
     Ok(Json(dashboard(&db)))
 }
 
-pub(crate) async fn moderate(State(db): State<Db>, Json(c): Json<ModChange>) -> Result<StatusCode, Failure> {
+pub(crate) async fn moderate(
+    State(db): State<Db>,
+    State(rule): State<owner::OwnerRule>,
+    Json(c): Json<ModChange>,
+) -> Result<StatusCode, Failure> {
     let db = db.lock().unwrap();
-    moderator(&db, &c.moderator_id, verify(&c.moderator_id, &moderate_message(&c), &c.signature))?;
+    moderator(&db, &c.moderator_id, verify(&c.moderator_id, &moderate_message(&c), &c.signature), rule)?;
     fresh(c.time)?;
     let last: Option<i64> = db
         .query_row("SELECT MAX(signed) FROM mod_log WHERE moderator_id = ?1", params![c.moderator_id], |r| {

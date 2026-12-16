@@ -361,6 +361,7 @@ pub(crate) fn check_password_set(set: &PasswordSet) -> Result<(), Failure> {
 
 pub(crate) async fn set_password(
     State(db): State<Db>,
+    State(mail): State<Arc<crate::Mail>>,
     Json(set): Json<PasswordSet>,
 ) -> Result<StatusCode, Failure> {
     let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
@@ -390,6 +391,16 @@ pub(crate) async fn set_password(
         return Err((StatusCode::CONFLICT, "a newer password is already set".into()));
     }
     store_password(&db, &set.player_id, &set).map_err(internal)?;
+    if last.is_some() {
+        crate::security::notify(
+            &db,
+            &mail,
+            &set.player_id,
+            "password",
+            "Your PlayLibre password was changed",
+            "The password on your PlayLibre account was changed.",
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -449,6 +460,7 @@ fn made_up_salt(db: &Connection, name: &str) -> SignInSalt {
 pub(crate) async fn sign_in(
     State(db): State<Db>,
     State(limits): State<Arc<Limits>>,
+    State(mail): State<Arc<crate::Mail>>,
     Extension(caller): Extension<Caller>,
     Json(attempt): Json<SignIn>,
 ) -> Result<Json<SignedIn>, Failure> {
@@ -485,6 +497,7 @@ pub(crate) async fn sign_in(
     }
     // Each sign-in is used once.
     super::social::fresh(&db, &player_id, "sign in", attempt.time)?;
+    crate::security::warn_new_place(&db, &mail, &player_id, &caller.0, attempt.device.as_deref());
     crate::security::record_sign_in(&db, &player_id, &caller.0);
     let session = crate::recovery::start_session(&db, &player_id, attempt.device.as_deref(), &caller.0);
     Ok(Json(SignedIn { player_id, sealed, session }))

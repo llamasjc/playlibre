@@ -1029,7 +1029,7 @@ window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
 function render() {
   route = parseRoute();
   tabs();
-  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, 'hosting-terms': hostingTerms, donate: donatePage, credits: creditsPage };
+  const views = { home, game, games: game, charts: chartsPage, profile, creator: creatorPage, market: marketPage, item: itemPage, search: searchPage, notifications: notificationsPage, friends: friendsPage, groups: groupsPage, group: groupPage, messages: messagesPage, moderation: moderationPage, stats: statsPage, avatar, user, 'sign-in': signInPage, create: createPage, download, password: passwordPage, privacy, terms, 'hosting-terms': hostingTerms, copyright: copyrightPage, status: statusPage, donate: donatePage, credits: creditsPage };
   // An account that signed in with an easy password sees nothing else until it sets a new one.
   loadFamily();
   const needsBirthday = session && familyInfo && !familyInfo.loading && !familyInfo.error && !familyInfo.has_birthday;
@@ -1059,6 +1059,8 @@ const DESCRIPTIONS = {
   privacy: 'What PlayLibre keeps about you, why, and how to have it removed.',
   terms: 'The rules for using PlayLibre, and how to report copyright problems.',
   'hosting-terms': 'The rules for running community servers for PlayLibre games.',
+  copyright: 'Report content that infringes your copyright, or answer a notice.',
+  status: 'Whether the PlayLibre Hub is up.',
   donate: 'PlayLibre is free and open source. Donations are highly appreciated.',
   charts: 'The games people play most on PlayLibre, trending, top rated and new.',
   market: 'Hats, clothes, models and plugins on PlayLibre.',
@@ -3002,6 +3004,7 @@ function profile() {
     security(),
     standingPanel(),
     parentPanel(),
+    ...dataPanel(),
     el('div', { class: 'form-actions', style: 'margin-top:18px' }, el('button', { class: 'chip', onclick: signOut }, icon(ICON.signOut), 'Sign out')),
   ];
 }
@@ -3146,6 +3149,56 @@ function devicesPanel() {
   if (devicesMessage) {
     out.push(status(devicesMessage.text, devicesMessage.kind || ''));
     devicesMessage = null;
+  }
+  return out;
+}
+
+const closing = { name: '', busy: false, message: null };
+
+async function downloadMyData() {
+  const time = hubNow();
+  const signature = signText(secretKey(), `playlibre my data\n${session.playerId}\n${time}`);
+  try {
+    const all = await api(`/accounts/${session.playerId}/data`, { query: { time, signature } });
+    const link = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(all, null, 2)], { type: 'application/json' })), download: 'playlibre-data.json' });
+    link.click();
+    URL.revokeObjectURL(link.href);
+  } catch (e) {
+    closing.message = { text: e.message, kind: 'error' };
+    render();
+  }
+}
+
+async function closeAccount() {
+  closing.busy = true;
+  render();
+  const time = hubNow();
+  const signature = signText(secretKey(), `playlibre delete account\n${session.playerId}\n${time}`);
+  try {
+    await api('/accounts/close', { method: 'POST', body: { player_id: session.playerId, time, signature } });
+    closing.name = '';
+    closing.busy = false;
+    signOut();
+    flash = { text: 'Account closed.' };
+    render();
+  } catch (e) {
+    closing.busy = false;
+    closing.message = { text: e.message, kind: 'error' };
+    render();
+  }
+}
+
+function dataPanel() {
+  const name = el('input', { type: 'text', placeholder: data.me.name, value: closing.name, style: 'max-width:180px' });
+  const close = el('button', { class: 'chip', disabled: closing.busy || closing.name !== data.me.name, onclick: closeAccount }, 'Close account');
+  name.addEventListener('input', () => { closing.name = name.value; close.disabled = closing.busy || name.value !== data.me.name; });
+  const out = [el('h2', { class: 'section' }, 'Your data'),
+    el('div', { class: 'search' }, el('button', { class: 'chip', onclick: downloadMyData }, 'Download my data')),
+    el('p', { class: 'soft' }, 'Type your name to close your account.'),
+    el('div', { class: 'search' }, name, close)];
+  if (closing.message) {
+    out.push(status(closing.message.text, closing.message.kind));
+    closing.message = null;
   }
   return out;
 }
@@ -3992,6 +4045,43 @@ function loadEarnings(again) {
     .finally(() => { earned.loading = false; earned.for = session.playerId; if (route.name === 'creator') render(); });
 }
 
+async function giveTax(form) {
+  earned.busy = true;
+  render();
+  const details = Object.fromEntries(['legal_name', 'country', 'address', 'tax_id', 'signed_name'].map((k) => [k, form[k].value.trim()]));
+  const time = walletTime();
+  const signature = signText(secretKey(), `playlibre tax\n${session.playerId}\n${details.legal_name}\n${details.country}\n${details.address}\n${details.tax_id}\n${details.signed_name}\n${time}`);
+  try {
+    await api('/earnings/tax', { method: 'POST', body: { player_id: session.playerId, details, time, signature } });
+    flash = { text: 'Saved.' };
+    loadEarnings(true);
+  } catch (e) {
+    flash = { text: e.message, kind: 'error' };
+  }
+  earned.busy = false;
+  render();
+}
+
+function taxPanel() {
+  const field = (label, input) => el('label', { class: 'field' }, el('span', {}, label), input);
+  const form = {
+    legal_name: el('input', { type: 'text', maxlength: 200, autocomplete: 'name' }),
+    country: el('input', { type: 'text', maxlength: 2, placeholder: 'US', autocomplete: 'country', style: 'max-width:80px' }),
+    address: el('textarea', { rows: 2, maxlength: 500, autocomplete: 'street-address' }),
+    tax_id: el('input', { type: 'text', maxlength: 40, autocomplete: 'off' }),
+    signed_name: el('input', { type: 'text', maxlength: 200 }),
+  };
+  return el('div', { class: 'form manage' },
+    el('h2', { class: 'section' }, 'Tax details'),
+    field('Legal name', form.legal_name),
+    field('Country', form.country),
+    field('Address', form.address),
+    field('Tax id (SSN or EIN in the US)', form.tax_id),
+    el('p', { class: 'soft' }, 'Under penalties of perjury, I certify that these details are correct and that I am the person named (Form W-9 in the US, W-8BEN elsewhere).'),
+    field('Signature (full name)', form.signed_name),
+    el('div', { class: 'form-actions' }, el('button', { class: 'btn go small', disabled: earned.busy, onclick: () => giveTax(form) }, icon(ICON.check), 'Save')));
+}
+
 async function cashOut(amount, details) {
   earned.busy = true;
   render();
@@ -4012,6 +4102,7 @@ function cashOutPanel(e) {
   if (!e.payouts_on) return [...out, el('p', { class: 'soft' }, 'Not available yet.')];
   out.push(el('p', { class: 'soft' }, `${money(e.cents_per_thousand)} per 1,000 Credits through ${e.provider}. At least ${credits(e.minimum)}. You can cash out ${credits(e.payable)}.`));
   if (e.needs.length) out.push(status(`First ${e.needs.join(', ')}.`));
+  if (e.needs.includes('give your tax details')) out.push(taxPanel());
   else if (!e.payouts.some((p) => p.state === 'waiting')) {
     const amount = el('input', { type: 'number', min: e.minimum, max: e.payable, value: e.payable });
     const details = el('input', { type: 'text', maxlength: 200, placeholder: `Your ${e.provider} email or account` });
@@ -4983,7 +5074,7 @@ function privacy() {
   const mail = el('a', { href: `mailto:${CONTACT}` }, CONTACT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Privacy policy'),
-    p(el('span', { class: 'soft' }, 'Last updated 15 December 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 16 December 2026')),
     p('This policy covers the PlayLibre app, this website and the PlayLibre Hub (hub.playlibre.net), which keeps accounts, friends, games and server lists.'),
     h('What we keep'),
     list(
@@ -4992,6 +5083,8 @@ function privacy() {
       'Your email address, if you add one, and whether you proved it. We use it only to send codes and messages about your account.',
       'Your birthday, and for players under 13, a parent\'s email and their settings.',
       'Credits you buy, spend and earn. Payments go through Stripe; we never see your card.',
+      'If you cash out: your legal name, country, address and tax id, locked so only whoever runs the Hub can read them, kept as long as tax law requires.',
+      'Copyright notices about content you published, and counter notices you send.',
       'Two-step sign-in, if you turn it on: the secret your code app uses.',
       'Your friends and friend requests.',
       'Whether you are online, which game and server you are in, and when you were last online. Your friends see this.',
@@ -5006,13 +5099,14 @@ function privacy() {
     list(
       'No ads and no tracking.',
       'No cookies. This website keeps your signed-in key in your browser\'s storage until you sign out or close the tab.',
-      'We don\'t sell or share your information. The only others who handle it do so for us: the server that hosts the Hub and website, and the mail service that sends account emails.'),
+      'We don\'t sell your information. The only others who handle it do so for us: the server that hosts the Hub and website, the storage that keeps our backups, the mail service that sends account emails, Stripe for payments, PayPal for cash outs, and Microsoft PhotoDNA, which checks uploaded pictures against known child abuse images.'),
     p('Community servers are run by other players on their own computers, not by us, and only signed-in players 13 and over can see or join them. The app joins them through our relay, so the host sees the relay\'s address instead of your IP address. You can turn that off under Profile (Hide my IP address from community hosts) for a little less lag; then your device connects to the host\'s computer directly and the host can see your IP address. Players under 13 always go through the relay on servers other players run. Our relay passes the game along encrypted and can\'t read it; it keeps nothing. Voice chat is off on community servers. Servers marked PlayLibre are run by us and don\'t show your address to other players. Hosts must follow the ', el('a', { href: '/hosting-terms' }, 'hosting terms'), '.'),
+    p('We share information with law enforcement only when the law requires it or someone is in danger, and we report child abuse images to NCMEC as US law requires. When you send a copyright notice, the creator gets a copy with your name and email; a counter notice goes to the person who sent the notice.'),
     p('To stop abuse, the Hub counts requests from each IP address for a short time, in memory only. The Download page asks GitHub for the newest release, and downloads come from GitHub, under GitHub\'s own privacy policy.'),
     h('How long we keep it'),
-    p('We keep your information while your account exists. Nightly backups are kept for 14 days. Servers drop off the list a few minutes after they stop.'),
+    p('We keep your information while your account exists. Nightly backups are kept for 14 days, on the Hub\'s server and in separate storage. Servers drop off the list a few minutes after they stop. When you close your account, records of payments, cash outs, tax details, bans and copyright notices are kept as long as the law requires.'),
     h('Your choices'),
-    p('You can change your name, avatar, about, email and password at any time on the Avatar and Profile pages or in the app. To get a copy of your information, or to have your account and everything in it deleted, email ', mail, ' from the address on your account, or tell us your name and player number. We answer within 30 days.'),
+    p('You can change your name, avatar, about, email and password at any time on the Avatar and Profile pages or in the app. To get a copy of your information, press Download my data on your ', el('a', { href: '/profile' }, 'profile'), ' (Copy my data in the app). To delete your account and everything in it, press Close account there. You can also email ', mail, ' from the address on your account; we answer within 30 days.'),
     h('Children'),
     p('Players under 13 need a parent\'s approval. Until a parent approves with the code we email them, chat, messages and friend requests stay off. Parents can change these settings with their PIN, and can email ', mail.cloneNode(true), ' to see, stop or delete their child\'s information.'),
     h('Changes'),
@@ -5022,6 +5116,151 @@ function privacy() {
 }
 
 const COPYRIGHT = 'copyright@playlibre.net';
+const LEGAL = 'legal@playlibre.net';
+const STRIKES_TO_BAN = 3;
+const DMCA_AGENT = { name: '', address: '', phone: '' };
+const OPERATOR = { name: '', address: '', law: '' };
+
+function agentBlock() {
+  const lines = [DMCA_AGENT.name, DMCA_AGENT.address, DMCA_AGENT.phone].filter(Boolean);
+  return el('p', {}, ...lines.flatMap((l) => [l, el('br')]), el('a', { href: `mailto:${COPYRIGHT}` }, COPYRIGHT));
+}
+
+const notice = { busy: false, message: null, mine: null, for: null, open: null };
+
+function targetOf(link) {
+  const path = (() => { try { return new URL(link, location.origin).pathname; } catch { return ''; } })();
+  const r = routeOf(path);
+  if (r.name === 'games' && r.number) return { kind: 'game', target: r.number };
+  if (r.name === 'game' && r.key) return { kind: 'game', target: r.key };
+  if (r.name === 'item' && r.id) return { kind: 'item', target: r.id };
+  if (r.name === 'market' && r.id) return { kind: 'market', target: r.id };
+  return null;
+}
+
+function contactFields(f) {
+  const field = (label, input) => el('label', { class: 'field' }, el('span', {}, label), input);
+  return [
+    field('Full name', f.name = el('input', { type: 'text', maxlength: 200, autocomplete: 'name' })),
+    field('Email', f.email = el('input', { type: 'email', maxlength: 254, autocomplete: 'email' })),
+    field('Address', f.address = el('textarea', { rows: 2, maxlength: 500, autocomplete: 'street-address' })),
+    field('Phone', f.phone = el('input', { type: 'tel', maxlength: 40, autocomplete: 'tel' })),
+  ];
+}
+
+const contactOf = (f) => ({ name: f.name.value.trim(), email: f.email.value.trim(), address: f.address.value.trim(), phone: f.phone.value.trim() });
+
+async function sendNotice(f) {
+  const target = targetOf(f.link.value.trim());
+  if (!target) {
+    notice.message = { text: 'Give a link to a game, item or marketplace page.', kind: 'error' };
+    return render();
+  }
+  notice.busy = true;
+  render();
+  try {
+    const id = await api('/copyright', { method: 'POST', body: { ...target, contact: contactOf(f), work: f.work.value.trim(), good_faith: f.faith.checked, accurate: f.accurate.checked, signed_name: f.signed.value.trim() } });
+    notice.message = { text: `Sent. Notice ${id}.` };
+  } catch (e) {
+    notice.message = { text: e.message, kind: 'error' };
+  }
+  notice.busy = false;
+  render();
+}
+
+function loadNotices() {
+  if (!session || notice.for === session.playerId) return;
+  notice.for = session.playerId;
+  const time = hubNow();
+  const signature = signText(secretKey(), `playlibre copyright\n${session.playerId}\n${time}`);
+  api(`/copyright/${session.playerId}`, { query: { time, signature } })
+    .then((list) => { notice.mine = list; })
+    .catch(() => { notice.mine = []; })
+    .finally(() => { if (route.name === 'copyright') render(); });
+}
+
+async function sendCounter(id, f) {
+  notice.busy = true;
+  render();
+  const body = { player_id: session.playerId, contact: contactOf(f), reason: f.reason.value.trim(), consent: f.consent.checked, signed_name: f.signed.value.trim(), time: hubNow() };
+  const c = body.contact;
+  body.signature = signText(secretKey(), `playlibre counter notice\n${id}\n${body.player_id}\n${c.name}\n${c.email}\n${c.address}\n${c.phone}\n${body.reason}\n${body.consent}\n${body.signed_name}\n${body.time}`);
+  try {
+    await api(`/copyright/${id}/counter`, { method: 'POST', body });
+    notice.message = { text: 'Counter notice sent.' };
+    notice.open = null;
+    notice.for = null;
+  } catch (e) {
+    notice.message = { text: e.message, kind: 'error' };
+  }
+  notice.busy = false;
+  render();
+}
+
+function counterForm(n) {
+  const f = {};
+  const field = (label, input) => el('label', { class: 'field' }, el('span', {}, label), input);
+  return el('div', { class: 'form manage' },
+    ...contactFields(f),
+    field('Why it was a mistake', f.reason = el('textarea', { rows: 3, maxlength: 2000 })),
+    el('label', {}, f.consent = el('input', { type: 'checkbox' }), ' I swear, under penalty of perjury, that I have a good faith belief the material was removed or disabled as a result of mistake or misidentification. I consent to the jurisdiction of the federal district court for my address (or, outside the US, any judicial district in which PlayLibre may be found), and I will accept service of process from the person who sent the notice.'),
+    field('Signature (full name)', f.signed = el('input', { type: 'text', maxlength: 200 })),
+    el('div', { class: 'form-actions' }, el('button', { class: 'btn go small', disabled: notice.busy, onclick: () => sendCounter(n.notice_id, f) }, 'Send counter notice')));
+}
+
+function copyrightPage() {
+  const f = {};
+  const field = (label, input) => el('label', { class: 'field' }, el('span', {}, label), input);
+  const out = [el('h1', { class: 'title' }, 'Copyright'),
+    el('p', {}, 'Report content on PlayLibre that infringes your copyright. Notices go to our designated agent and a copy goes to the creator.'),
+    agentBlock(),
+    el('h2', { class: 'section' }, 'Send a notice'),
+    el('div', { class: 'form manage' },
+      ...contactFields(f),
+      field('The work you own', f.work = el('textarea', { rows: 3, maxlength: 2000 })),
+      field('Link to the content on PlayLibre', f.link = el('input', { type: 'url', maxlength: 500 })),
+      el('label', {}, f.faith = el('input', { type: 'checkbox' }), ' I have a good faith belief that use of the material in the manner complained of is not authorized by the copyright owner, its agent, or the law.'),
+      el('label', {}, f.accurate = el('input', { type: 'checkbox' }), ' The information in this notice is accurate, and under penalty of perjury, I am the owner, or authorized to act on behalf of the owner, of an exclusive right that is allegedly infringed.'),
+      field('Signature (full name)', f.signed = el('input', { type: 'text', maxlength: 200 })),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn go small', disabled: notice.busy, onclick: () => sendNotice(f) }, 'Send notice')))];
+  if (notice.message) {
+    out.push(status(notice.message.text, notice.message.kind));
+    notice.message = null;
+  }
+  if (session) {
+    loadNotices();
+    const list = notice.mine || [];
+    if (list.length) {
+      out.push(el('h2', { class: 'section' }, 'Notices about your content'));
+      for (const n of list) {
+        out.push(el('div', { class: 'person' },
+          el('div', { class: 'what' }, el('b', {}, `${n.notice_id} · ${n.kind} ${n.target}`), el('small', { class: 'soft' }, `${n.claimant.name} · ${n.state}`)),
+          n.state === 'removed' && el('div', { class: 'buttons' }, el('button', { class: 'chip', onclick: () => { notice.open = n.notice_id; render(); } }, 'Counter notice'))));
+        if (notice.open === n.notice_id) out.push(counterForm(n));
+      }
+    }
+  }
+  return out;
+}
+
+const hubState = { at: 0, result: null };
+
+function statusPage() {
+  if (Date.now() - hubState.at > 30000) {
+    hubState.at = Date.now();
+    const started = performance.now();
+    api('/').then((r) => { hubState.result = { ok: true, ms: Math.round(performance.now() - started), ...r }; })
+      .catch((e) => { hubState.result = { ok: false, error: e.message }; })
+      .finally(() => { if (route.name === 'status') render(); });
+  }
+  const r = hubState.result;
+  const out = [el('h1', { class: 'title' }, 'Status')];
+  if (!r) return [...out, el('p', { class: 'soft' }, 'Checking…')];
+  if (!r.ok) return [...out, status(`The Hub isn't answering: ${r.error}`, 'error')];
+  out.push(el('p', { style: 'color:var(--green)' }, icon(ICON.check), ' The Hub is up'),
+    el('div', { class: 'tiles' }, [[`${r.ms} ms`, 'Answer'], [count(r.servers), 'Servers'], [count(r.players), 'Players'], [r.version, 'Version']].map(([v, l]) => el('div', {}, el('b', {}, v), el('span', { class: 'caps' }, l)))));
+  return out;
+}
 
 function terms() {
   const h = (text) => el('h2', { class: 'section' }, text);
@@ -5030,8 +5269,9 @@ function terms() {
   const mail = () => el('a', { href: `mailto:${COPYRIGHT}` }, COPYRIGHT);
   return el('div', { class: 'privacy' },
     el('h1', { class: 'title' }, 'Terms'),
-    p(el('span', { class: 'soft' }, 'Last updated 5 December 2026')),
+    p(el('span', { class: 'soft' }, 'Last updated 16 December 2026')),
     p('These terms cover the PlayLibre app, this website and the PlayLibre Hub. By making an account or using them you agree to them and to the ', el('a', { href: '/privacy' }, 'privacy policy'), '.'),
+    OPERATOR.name && p(`PlayLibre is run by ${[OPERATOR.name, OPERATOR.address].filter(Boolean).join(', ')}.`),
     h('Accounts'),
     p('Players under 13 need a parent\'s approval. Keep your password to yourself; you are responsible for what your account does.'),
     h('Your content'),
@@ -5042,13 +5282,22 @@ function terms() {
       'No harassment, hate, sexual content, scams or cheating.',
       'No asking players for passwords or personal information.'),
     p('We can remove content and suspend accounts that break these rules.'),
-    h('Credits'),
-    p('Credits are a licence to use PlayLibre features, not money. They have no cash value, can\'t be refunded except where the law requires, and can change or end. Cash outs, if offered, are at our discretion.'),
+    h('Credits and purchases'),
+    p('Credits are a licence to use PlayLibre features, not money. They have no cash value and can\'t be sold or traded outside PlayLibre. Prices are shown before you pay, in US dollars, and payments go through Stripe.'),
+    p('Credits and items are delivered as soon as you pay, so purchases are final once delivered, except where the law gives you a right to a refund. If a purchase didn\'t arrive or you were charged by mistake, email ', el('a', { href: `mailto:${CONTACT}` }, CONTACT), ' within 30 days. Credits from a payment that is refunded or charged back are taken back.'),
+    p('Cash outs, if offered, are at our discretion, need your tax details and are paid in US dollars.'),
     h('Copyright'),
-    p('To report content that infringes your copyright, email ', mail(), ' with: your contact details, the work, a link to the content, a statement that you believe in good faith the use is not authorised, a statement that the notice is accurate and, under penalty of perjury, that you are the owner or authorised to act for them, and your signature.'),
-    p('If your content was removed by mistake, send a counter notice to the same address with your contact details, the removed content, a statement under penalty of perjury that it was removed by mistake, your consent to the jurisdiction of your local federal court, and your signature. Accounts that repeatedly infringe are closed.'),
+    p('Send copyright notices with the ', el('a', { href: '/copyright' }, 'copyright form'), ' or by email to our designated agent. Creators can answer a notice with a counter notice from the same page. Accounts with ', String(STRIKES_TO_BAN), ' notices upheld are closed.'),
+    agentBlock(),
+    h('Illegal content'),
+    p('Anyone can report illegal content, with or without an account, by emailing ', el('a', { href: `mailto:${LEGAL}` }, LEGAL), ' with where it is and why it is illegal. Players can also use Report in the app or on the website. We tell you what we decided and why, and you can ask us to look again.'),
+    h('Closing accounts'),
+    p('You can close your account at any time on your profile. We can suspend or close accounts that break these terms; you are told why, and can appeal.'),
+    h('Law enforcement'),
+    p('Law enforcement requests go to ', el('a', { href: `mailto:${LEGAL}` }, LEGAL), '. We share account information only with valid legal process, except in an emergency involving danger of death or serious injury. We report child sexual abuse material to NCMEC.'),
     h('Other'),
     p('PlayLibre is provided as is, without warranty, and to the extent the law allows we are not liable for losses from using it. When these terms change, the new ones go on this page with a new date.'),
+    OPERATOR.law && p(`These terms are governed by the laws of ${OPERATOR.law}, without taking away protections your own country's law gives you.`),
     h('Contact'),
     p(el('a', { href: `mailto:${CONTACT}` }, CONTACT)));
 }

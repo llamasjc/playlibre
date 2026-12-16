@@ -49,6 +49,25 @@ pub(crate) fn is_banned(db: &Connection, player_id: &str) -> bool {
     .is_some()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OwnerRule(pub bool);
+
+pub(crate) fn admin_check(db: &Connection, player_id: &str, rule: OwnerRule) -> Result<(), String> {
+    if !is_owner(db, player_id) || is_banned(db, player_id) {
+        return Err("only the Hub's owners can do this".into());
+    }
+    let two_step = db
+        .query_row("SELECT 1 FROM two_step WHERE player_id = ?1", params![player_id], |_| Ok(()))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if rule.0 && !two_step {
+        return Err("owners need two-step sign-in on".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn is_owner(db: &Connection, player_id: &str) -> bool {
     db.query_row("SELECT 1 FROM owners WHERE player_id = ?1", params![player_id], |_| Ok(()))
         .optional()
@@ -194,6 +213,11 @@ pub fn ban_until(db: &Connection, who: &str, reason: &str, until: Option<i64>) -
     if is_owner(db, &id) {
         return Err(format!("{who} is an owner; remove them as one first"));
     }
+    ban_player(db, &id, reason, until)?;
+    Ok(id)
+}
+
+pub(crate) fn ban_player(db: &Connection, id: &str, reason: &str, until: Option<i64>) -> Result<(), String> {
     db.execute(
         "INSERT INTO banned (player_id, reason, since, until) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(player_id) DO UPDATE SET reason = ?2, since = ?3, until = ?4",
@@ -202,9 +226,9 @@ pub fn ban_until(db: &Connection, who: &str, reason: &str, until: Option<i64>) -
     .map_err(|e| e.to_string())?;
     let _ = db.execute("DELETE FROM presence WHERE player_id = ?1", params![id]);
     let _ = db.execute("DELETE FROM web_presence WHERE player_id = ?1", params![id]);
-    let _ = crate::parties::leave(db, &id);
+    let _ = crate::parties::leave(db, id);
     let _ = db.execute("DELETE FROM servers WHERE host_id = ?1", params![id]);
-    Ok(id)
+    Ok(())
 }
 
 /// Renames `who` to `name`, if no one else has it. The old name is freed.
@@ -236,5 +260,22 @@ pub fn unban(db: &Connection, who: &str) -> Result<(), String> {
         Ok(0) => Err(format!("{who} is not banned")),
         Ok(_) => Ok(()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn owners_may_need_two_step() {
+        let db = crate::open_db(None).unwrap();
+        db.execute("INSERT INTO owners (player_id, since) VALUES ('boss', 0)", []).unwrap();
+        assert!(admin_check(&db, "boss", OwnerRule(false)).is_ok());
+        assert!(admin_check(&db, "boss", OwnerRule(true)).is_err());
+        assert!(admin_check(&db, "someone", OwnerRule(false)).is_err());
+        db.execute("INSERT INTO two_step (player_id, secret, last_step) VALUES ('boss', 'x', 0)", [])
+            .unwrap();
+        assert!(admin_check(&db, "boss", OwnerRule(true)).is_ok());
     }
 }

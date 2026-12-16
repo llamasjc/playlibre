@@ -542,3 +542,17 @@ fn a_detailed_catalog_hat_can_be_worn_and_drawn() {
         .unwrap();
     assert!(r.body_mut().read_to_vec().unwrap().starts_with(b"\x89PNG"));
 }
+
+#[test]
+fn players_get_their_data_and_close_their_account() {
+    let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let hub = HubClient::new(&running.url());
+    let key = [21u8; 32];
+    claim(&hub, &key, "Leaver", time()).unwrap();
+    assert!(hub.my_data(&key).unwrap().contains("Leaver"));
+    hub.close_account(&key).unwrap();
+    let left: serde_json::Value = serde_json::from_str(&hub.my_data(&key).unwrap()).unwrap();
+    assert!(left.get("accounts").is_none());
+    assert!(hub.close_account(&key).is_err());
+    assert!(claim(&hub, &[23u8; 32], "Leaver", time()).is_err());
+}
