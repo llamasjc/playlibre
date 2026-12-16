@@ -4800,7 +4800,12 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 ),
                 Action::Join { .. }
                     if editor.platform.community_hidden()
-                        && editor.platform.social.joined.as_ref().is_some_and(crate::browse::is_community) =>
+                        && editor
+                            .platform
+                            .social
+                            .joined
+                            .as_ref()
+                            .is_some_and(crate::browse::is_community) =>
                 {
                     editor.platform.social.joined = None;
                     (Err(COMMUNITY_HIDDEN.to_owned()), String::new())

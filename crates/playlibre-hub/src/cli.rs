@@ -171,7 +171,11 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         starters: flags.get("--starters").map(PathBuf::from),
         moderation: crate::Moderation::from_env(),
         stripe: crate::Stripe::from_env(),
-        relay_port: flags.get("--relay").map(|p| p.parse()).transpose().map_err(|_| "--relay needs a port number")?,
+        relay_port: flags
+            .get("--relay")
+            .map(|p| p.parse())
+            .transpose()
+            .map_err(|_| "--relay needs a port number")?,
         relay_url: flags.get("--relay-url").map(|u| u.trim().trim_end_matches('/').to_owned()),
         scanner: crate::Scanner::from_env(),
         owners_need_two_step: true,
