@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::camera::RenderTarget;
@@ -7,7 +6,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::ExitCondition;
-use playlibre_engine::character::{Body, Character, Clothing, Look, Pose};
+use playlibre_engine::character::{Character, Look, Pose};
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, PartLink, RenderPlugin};
 use playlibre_instance::skin;
 use playlibre_instance::{
@@ -120,10 +119,6 @@ fn a_mesh_file_brings_its_bones_and_weights() {
     assert!(model.indices.iter().all(|i| (*i as usize) < model.positions.len()));
 }
 
-fn clothes(name: &str, rgb: [u8; 3], sleeves: bool) -> Option<Arc<Clothing>> {
-    Some(Arc::new(Clothing { name: name.into(), color: Color3::from_rgb8(rgb[0], rgb[1], rgb[2]), sleeves }))
-}
-
 fn place(tree: &mut InstanceTree, c: &Character, x: f32, swing: f32) {
     let v = |x, y, z| PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z));
     tree.set(c.root, Property::Position, v(x, 3.0, 0.0)).unwrap();
@@ -133,7 +128,6 @@ fn place(tree: &mut InstanceTree, c: &Character, x: f32, swing: f32) {
 
 struct Scene {
     tree: InstanceTree,
-    smooth: Character,
     brick: Character,
     tail: InstanceId,
     tip: InstanceId,
@@ -151,14 +145,6 @@ fn scene(dir: &std::path::Path) -> Scene {
     tree.set(floor, Property::Position, v(0.0, -0.5, 0.0)).unwrap();
     tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
 
-    let look = Look {
-        body: Body::Smooth,
-        shirt: clothes("Red top", [210, 60, 60], true),
-        pants: clothes("Jeans", [40, 70, 150], false),
-        ..Look::for_player(1)
-    };
-    let smooth = Character::spawn_wearing(&mut tree, "Smooth", None, look);
-    place(&mut tree, &smooth, -3.5, 0.6);
     let brick = Character::spawn_wearing(&mut tree, "Brick", None, Look::for_player(1));
     place(&mut tree, &brick, 3.5, 0.6);
 
@@ -188,7 +174,7 @@ fn scene(dir: &std::path::Path) -> Scene {
         tip,
         CFrame::new(playlibre_instance::Vec3::ZERO, Rotation::about_z(1.0)),
     );
-    Scene { tree, smooth, brick, tail, tip }
+    Scene { tree, brick, tail, tip }
 }
 
 #[derive(Resource)]
@@ -219,10 +205,10 @@ fn shown(app: &mut App, id: InstanceId) -> bool {
 
 #[test]
 #[ignore = "draws with the machine's graphics; run by hand"]
-fn smooth_bodies_layers_and_bones_draw_skinned() {
+fn bones_draw_skinned() {
     let dir = std::env::temp_dir().join(format!("playlibre-skin-view-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let Scene { tree, smooth, brick, tail, tip } = scene(&dir);
+    let Scene { tree, brick, tail, tip } = scene(&dir);
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -249,11 +235,7 @@ fn smooth_bodies_layers_and_bones_draw_skinned() {
         let world = app.world_mut();
         world.query::<&SkinnedMesh>().iter(world).count()
     };
-    assert_eq!(skinned, 4, "the body, its two layers and the tail");
-    for limb in smooth.limbs.parts().into_iter().take(5).chain([smooth.head]) {
-        assert!(!shown(&mut app, limb), "a smooth body's limbs are drawn by its skin");
-    }
-    assert!(shown(&mut app, smooth.limbs.left_eye));
+    assert_eq!(skinned, 1);
     for limb in brick.limbs.parts().into_iter().chain([brick.head]) {
         assert!(shown(&mut app, limb), "brick bodies are as they were");
     }
@@ -291,7 +273,6 @@ fn smooth_bodies_layers_and_bones_draw_skinned() {
     {
         let engine = app.world_mut().non_send_mut::<EngineState>();
         let mut tree = engine.tree.borrow_mut();
-        tree.set(smooth.limbs.torso, Property::Transparency, PropertyValue::Number(1.0)).unwrap();
         skin::set_bone_transform(&mut tree, tip, CFrame::IDENTITY);
     }
     settle(&mut app);

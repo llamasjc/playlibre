@@ -51,15 +51,8 @@ pub fn render(look: &Look, shot: Shot, width: u32, height: u32) -> Picture {
     let up = back.cross(right);
     let distance = 40.0;
     let mut tris = Vec::new();
-    let smooth = look.body == crate::Body::Smooth;
     for (i, piece) in parts.iter().enumerate() {
-        if smooth && i < 6 {
-            continue;
-        }
         mesh(piece, i as u16, &mut tris);
-    }
-    if smooth {
-        smooth_tris(look, parts.len() as u16, &mut tris);
     }
     let framed: Vec<Vec3> = parts
         .iter()
@@ -294,41 +287,6 @@ fn scaled(p: &Piece) -> Vec3 {
             Vec3::new(s.x, d, d)
         }
         _ => s,
-    }
-}
-
-fn smooth_tris(look: &Look, first: u16, out: &mut Vec<Tri>) {
-    use crate::smooth;
-    let worn = look.worn();
-    let by_bone = [worn.torso, worn.skin, worn.arms, worn.arms, worn.legs, worn.legs];
-    let mut layers = vec![(smooth::body(), None, 0.0)];
-    if let Some(pants) = &look.pants {
-        layers.push((smooth::pants(), Some(pants.color), 2.0 * playlibre_instance::skin::LAYER_GAP));
-    }
-    if let Some(shirt) = &look.shirt {
-        layers.push((
-            smooth::shirt(shirt.sleeves),
-            Some(shirt.color),
-            3.0 * playlibre_instance::skin::LAYER_GAP,
-        ));
-    }
-    for (n, (m, color, lift)) in layers.into_iter().enumerate() {
-        let at = |i: u32| {
-            let i = i as usize;
-            (m.positions[i] + smooth::MIDDLE + m.normals[i] * lift, m.normals[i])
-        };
-        for t in m.indices.as_chunks::<3>().0 {
-            let c = [at(t[0]), at(t[1]), at(t[2])];
-            let bone = m.joints[t[0] as usize][0] as usize;
-            out.push(Tri {
-                p: c.map(|c| c.0),
-                n: c.map(|c| c.1),
-                color: color.unwrap_or(by_bone[bone.min(5)]),
-                neon: false,
-                alpha: 1.0,
-                piece: first + n as u16,
-            });
-        }
     }
 }
 

@@ -9,8 +9,8 @@ use playlibre_script::names::character as names;
 
 use crate::physics::Physics;
 pub use playlibre_avatar::{
-    ARM_SIZE, ARM_TOP, Avatar, Body, BodyColors, Clothing, CustomHat, EYE_AT, EYE_SIZE, HEAD_AT, HEAD_SIZE,
-    HIP, Hat, HatPart, HatPiece, LEG_SIZE, Look, NECK, SHOULDER, TORSO_AT, TORSO_SIZE, Worn, avatar, color,
+    ARM_SIZE, ARM_TOP, Avatar, BodyColors, Clothing, CustomHat, EYE_AT, EYE_SIZE, HEAD_AT, HEAD_SIZE, HIP,
+    Hat, HatPart, HatPiece, LEG_SIZE, Look, NECK, SHOULDER, TORSO_AT, TORSO_SIZE, Worn, avatar, color,
     look_of,
 };
 
@@ -138,61 +138,6 @@ pub fn wear_custom_hat(tree: &mut InstanceTree, model: InstanceId, hat: &CustomH
     Some(accessory)
 }
 
-pub const SMOOTH_BODY: &str = "Body";
-
-fn is_skin_part(tree: &InstanceTree, id: InstanceId) -> bool {
-    tree.class(id).is_ok_and(|c| c.is_physical())
-        && tree.get_str(id, Property::MeshId).is_some_and(playlibre_avatar::smooth::is_builtin)
-}
-
-fn skin_part(
-    tree: &mut InstanceTree,
-    name: &str,
-    mesh: &str,
-    color: Color3,
-    parent: InstanceId,
-) -> Option<InstanceId> {
-    let id = tree.create(ClassKind::Part, name).ok()?;
-    set(tree, id, Property::Size, PropertyValue::Vec3(playlibre_avatar::smooth::SIZE));
-    set(tree, id, Property::Color, PropertyValue::Color3(color));
-    set(tree, id, Property::Anchored, PropertyValue::Bool(true));
-    set(tree, id, Property::CanCollide, PropertyValue::Bool(false));
-    set(tree, id, Property::CanTouch, PropertyValue::Bool(false));
-    set(tree, id, Property::CanQuery, PropertyValue::Bool(false));
-    set(tree, id, Property::MeshId, PropertyValue::String(mesh.into()));
-    tree.set_parent(id, Some(parent)).ok()?;
-    Some(id)
-}
-
-pub fn wear_body(tree: &mut InstanceTree, model: InstanceId, look: &Look) {
-    use playlibre_avatar::smooth;
-    for child in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {
-        if is_skin_part(tree, child) {
-            let _ = tree.destroy(child);
-        }
-    }
-    if look.body != Body::Smooth {
-        return;
-    }
-    let _ = skin_part(tree, SMOOTH_BODY, smooth::BODY, Color3::WHITE, model);
-    let layers = [
-        (&look.pants, smooth::PANTS, 1.0),
-        (
-            &look.shirt,
-            if look.shirt.as_ref().is_some_and(|s| s.sleeves) { smooth::SLEEVES } else { smooth::SHIRT },
-            2.0,
-        ),
-    ];
-    for (worn, mesh, order) in layers {
-        let Some(worn) = worn else { continue };
-        let Ok(accessory) = tree.create(ClassKind::Accessory, worn.name.as_str()) else { continue };
-        let _ = tree.set_parent(accessory, Some(model));
-        if let Some(handle) = skin_part(tree, "Handle", mesh, worn.color, accessory) {
-            playlibre_instance::skin::add_wrap_layer(tree, handle, order);
-        }
-    }
-}
-
 /// Gives `model` a body colours object holding `look`'s colours with its
 /// clothes on, and a `Shirt` and `Pants` for the catalog clothes it wears
 /// (which scripts look for).
@@ -225,20 +170,7 @@ fn add_body_colors(tree: &mut InstanceTree, model: InstanceId, look: &Look) {
 /// its accessories' parts on the head, turned the way it is.
 fn dress(tree: &mut InstanceTree, model: InstanceId, head: InstanceId, limbs: &Limbs) {
     let Ok(children) = tree.children(model).map(<[InstanceId]>::to_vec) else { return };
-    let skin_at = part_cframe(tree, limbs.torso)
-        .map(|t| t * CFrame::new(playlibre_avatar::smooth::MIDDLE - TORSO_AT, Rotation::IDENTITY));
     for child in children {
-        if let Some(at) = skin_at {
-            if is_skin_part(tree, child) {
-                place_at(tree, child, at);
-            } else if tree.class(child) == Ok(ClassKind::Accessory) {
-                for part in tree.children(child).map(<[InstanceId]>::to_vec).unwrap_or_default() {
-                    if is_skin_part(tree, part) {
-                        place_at(tree, part, at);
-                    }
-                }
-            }
-        }
         match tree.class(child) {
             Ok(ClassKind::BodyColors) => {
                 for (property, part) in [
@@ -825,7 +757,6 @@ impl Character {
         }
         add_body_colors(tree, model, &look);
         wear(tree, model, &look);
-        wear_body(tree, model, &look);
         let character = Character { model, root, head, humanoid, limbs };
         character.pose(tree, Pose::default());
         character
@@ -844,7 +775,6 @@ impl Character {
         }
         add_body_colors(tree, self.model, &look);
         wear(tree, self.model, &look);
-        wear_body(tree, self.model, &look);
         self.pose(tree, Pose::default());
     }
 
@@ -1217,15 +1147,7 @@ pub fn fall_apart(
     let mut stuck = vec![limbs.left_eye, limbs.right_eye];
     for child in tree.children(model).map(|c| c.to_vec()).unwrap_or_default() {
         if tree.class(child) == Ok(ClassKind::Accessory) {
-            for part in tree.descendants_of_class(child, ClassKind::Part) {
-                if is_skin_part(tree, part) {
-                    set(tree, part, Property::Transparency, PropertyValue::Number(1.0));
-                } else {
-                    stuck.push(part);
-                }
-            }
-        } else if is_skin_part(tree, child) {
-            set(tree, child, Property::Transparency, PropertyValue::Number(1.0));
+            stuck.extend(tree.descendants_of_class(child, ClassKind::Part));
         }
     }
     let together = keeps_joints(tree, model);
