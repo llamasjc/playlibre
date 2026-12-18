@@ -21,7 +21,6 @@ pub struct SkinModel {
     pub indices: Vec<u32>,
     pub bones: Vec<(String, CFrame)>,
     pub size: Vec3,
-    pub tinted: bool,
 }
 
 fn pv(v: playlibre_instance::Vec3) -> Vec3 {
@@ -30,21 +29,6 @@ fn pv(v: playlibre_instance::Vec3) -> Vec3 {
 
 fn iv(v: Vec3) -> playlibre_instance::Vec3 {
     playlibre_instance::Vec3::new(v.x, v.y, v.z)
-}
-
-pub fn builtin(name: &str) -> Option<SkinModel> {
-    let m = playlibre_avatar::smooth::mesh(name)?;
-    Some(SkinModel {
-        positions: m.positions.into_iter().map(pv).collect(),
-        normals: m.normals.into_iter().map(pv).collect(),
-        uvs: m.uvs,
-        joints: m.joints,
-        weights: m.weights,
-        indices: m.indices,
-        bones: m.bones.into_iter().map(|(n, at)| (n, CFrame::new(at, Rotation::IDENTITY))).collect(),
-        size: pv(playlibre_avatar::smooth::SIZE),
-        tinted: name.trim() == playlibre_avatar::smooth::BODY,
-    })
 }
 
 pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
@@ -130,15 +114,11 @@ pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
         indices,
         bones,
         size: hi - lo,
-        tinted: false,
     })
 }
 
 pub fn load(name: &str) -> Option<SkinModel> {
     let name = name.trim();
-    if let Some(m) = builtin(name) {
-        return Some(m);
-    }
     let name = name.strip_suffix(crate::view::NATURAL).unwrap_or(name);
     let lower = name.to_ascii_lowercase();
     let bytes = if crate::pictures::asset_id(name).is_some() {
@@ -171,7 +151,7 @@ impl SkinModel {
             .iter()
             .map(|n| (*n / scale.max(Vec3::splat(1e-4))).normalize_or(Vec3::Y).to_array())
             .collect();
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs.clone())
@@ -180,28 +160,7 @@ impl SkinModel {
                 VertexAttributeValues::Uint16x4(self.joints.clone()),
             )
             .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, self.weights.clone())
-            .with_inserted_indices(Indices::U32(self.indices.clone()));
-        if self.tinted {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0f32; 4]; self.positions.len()]);
-        }
-        mesh
-    }
-
-    pub fn colors(&self, by_bone: &[[f32; 4]]) -> Vec<[f32; 4]> {
-        self.joints
-            .iter()
-            .zip(&self.weights)
-            .map(|(j, w)| {
-                let mut c = [0f32; 4];
-                for k in 0..4 {
-                    let b = by_bone.get(j[k] as usize).copied().unwrap_or([1.0; 4]);
-                    for (o, v) in c.iter_mut().zip(b) {
-                        *o += v * w[k];
-                    }
-                }
-                c
-            })
-            .collect()
+            .with_inserted_indices(Indices::U32(self.indices.clone()))
     }
 }
 
@@ -227,8 +186,6 @@ struct View {
     scale: Vec3,
     lift: f32,
     mesh: Handle<Mesh>,
-    tint: Vec<[f32; 4]>,
-    clear: Option<(AssetId<StandardMaterial>, Handle<StandardMaterial>)>,
     bound: u64,
 }
 
@@ -246,11 +203,6 @@ impl Skins {
             Some(File::Ready(m)) => return Some(m.clone()),
             Some(File::Loading(_)) => return None,
             None => {}
-        }
-        if let Some(m) = builtin(name) {
-            let m = Some(Arc::new(m));
-            self.files.insert(name.to_owned(), File::Ready(m.clone()));
-            return Some(m);
         }
         let owned = name.to_owned();
         let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
@@ -320,7 +272,6 @@ pub(crate) fn draw_skins(
     mut skins: ResMut<Skins>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut parts: PartQuery,
     changed: Query<Entity, (With<PartLink>, Changed<PartMeshFile>)>,
@@ -371,8 +322,7 @@ pub(crate) fn draw_skins(
             continue;
         }
         let part = link.0;
-        let builtin = playlibre_avatar::smooth::is_builtin(&file.0);
-        let scale = if builtin { Vec3::ONE } else { transform.scale / model.size.max(Vec3::splat(1e-4)) };
+        let scale = transform.scale / model.size.max(Vec3::splat(1e-4));
         let lift = skin::layer_lift(&tree, part).unwrap_or(0.0);
         let rest = model.rest(scale);
         let mesh = meshes.add(model.to_mesh(scale, lift));
@@ -410,8 +360,6 @@ pub(crate) fn draw_skins(
                 scale,
                 lift,
                 mesh,
-                tint: Vec::new(),
-                clear: None,
                 bound: tree.workspace_structure(),
             },
         );
@@ -430,11 +378,7 @@ pub(crate) fn draw_skins(
                 && let Some(mut m) = meshes.get_mut(&view.mesh)
             {
                 view.lift = lift;
-                let mut fresh = view.model.to_mesh(view.scale, lift);
-                if let Some(old) = m.attribute(Mesh::ATTRIBUTE_COLOR).cloned() {
-                    fresh.insert_attribute(Mesh::ATTRIBUTE_COLOR, old);
-                }
-                *m = fresh;
+                *m = view.model.to_mesh(view.scale, lift);
             }
         }
         let Ok((_, _, appearance, transform, _)) = parts.get(*entity) else { continue };
@@ -453,34 +397,7 @@ pub(crate) fn draw_skins(
             }
         }
         let layered = view.lift > 0.0;
-        let mut alpha_low = false;
-        if view.model.tinted {
-            let by_bone: Vec<[f32; 4]> = view
-                .follows
-                .iter()
-                .map(|f| match f {
-                    Follow::Part(p) => entities
-                        .0
-                        .get(p)
-                        .and_then(|e| parts.get(*e).ok())
-                        .map(|(_, _, a, _, _)| {
-                            let c = a.color.to_linear();
-                            [c.red, c.green, c.blue, 1.0 - a.transparency]
-                        })
-                        .unwrap_or([1.0; 4]),
-                    _ => [1.0; 4],
-                })
-                .collect();
-            alpha_low = by_bone.iter().any(|c| c[3] < 0.999);
-            if by_bone != view.tint {
-                if let Some(mut m) = meshes.get_mut(&view.mesh) {
-                    m.insert_attribute(Mesh::ATTRIBUTE_COLOR, view.model.colors(&by_bone));
-                }
-                view.tint = by_bone;
-            }
-        }
-        let all_clear = view.model.tinted && view.tint.iter().all(|c| c[3] <= 0.001);
-        let shown = appearance.transparency < 0.999 && !all_clear;
+        let shown = appearance.transparency < 0.999;
         if !layered && shown {
             for f in &view.follows {
                 if let Follow::Part(p) = f
@@ -493,23 +410,9 @@ pub(crate) fn draw_skins(
         hide.push(*entity);
         let (base, tag) =
             part_materials.get(*entity).map(|(m, t)| (m.0.clone(), t.cloned())).unwrap_or_default();
-        let material = if alpha_low {
-            match &view.clear {
-                Some((id, h)) if *id == base.id() => h.clone(),
-                _ => {
-                    let mut m = materials.get(&base).cloned().unwrap_or_default();
-                    m.alpha_mode = AlphaMode::Blend;
-                    let h = materials.add(m);
-                    view.clear = Some((base.id(), h.clone()));
-                    h
-                }
-            }
-        } else {
-            base
-        };
         if let Ok((mut m, mut v)) = drawn.get_mut(view.drawn) {
-            if m.0 != material {
-                m.0 = material;
+            if m.0 != base {
+                m.0 = base;
             }
             let wanted = if shown { Visibility::Inherited } else { Visibility::Hidden };
             v.set_if_neq(wanted);
@@ -528,43 +431,5 @@ pub(crate) fn draw_skins(
         if let Ok((_, _, _, _, mut v)) = parts.get_mut(e) {
             v.set_if_neq(Visibility::Hidden);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_body_bends_where_its_limbs_go() {
-        let m = builtin(playlibre_avatar::smooth::BODY).unwrap();
-        assert!(m.tinted);
-        let rest = m.rest(Vec3::ONE);
-        let mut now = rest.clone();
-        let arm = m.bones.iter().position(|(n, _)| n == "Right Arm").unwrap();
-        now[arm] = CFrame::new(rest[arm].pos + playlibre_instance::Vec3::new(0.0, 0.0, -3.0), rest[arm].rot);
-        let moved = m
-            .positions
-            .iter()
-            .zip(&m.joints)
-            .zip(&m.weights)
-            .filter(|((_, j), w)| j[0] as usize == arm && w[0] > 0.99)
-            .map(|((p, j), w)| skin::skin_point(iv(*p), *j, *w, &rest, &now))
-            .next()
-            .unwrap();
-        assert!(moved.z < -2.0);
-        let colors = m.colors(&[[1.0, 0.0, 0.0, 1.0]; 6]);
-        assert!(colors.iter().all(|c| (c[0] - 1.0).abs() < 1e-5));
-    }
-
-    #[test]
-    fn layers_sit_outside_the_body() {
-        let m = builtin(playlibre_avatar::smooth::SHIRT).unwrap();
-        let mesh = m.to_mesh(Vec3::ONE, 0.1);
-        let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
-            panic!()
-        };
-        assert!((Vec3::from_array(p[0]) - m.positions[0]).length() > 0.09);
-        assert!(mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_some());
     }
 }

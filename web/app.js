@@ -766,8 +766,6 @@ function readItem(item) {
   return { name: typeof item.name === 'string' ? [...item.name].slice(0, 40).join('') : 'Hat', parts: out, json: item };
 }
 
-const BODIES = ['Brick', 'Smooth'];
-
 /** A look from the Hub, with anything missing taken from `usual` (`Look::from_json`). */
 function readLook(look, name, usual = usualLook(name)) {
   const colour = (key) => {
@@ -781,7 +779,6 @@ function readLook(look, name, usual = usualLook(name)) {
     item: look?.item === undefined ? usual.item : readItem(look.item) || undefined,
     shirt_item: readClothing(look?.shirt_item) || undefined,
     pants_item: readClothing(look?.pants_item) || undefined,
-    body: typeof look?.body === 'string' ? (BODIES.find((b) => b.toLowerCase() === look.body.toLowerCase()) || 'Brick') : usual.body || 'Brick',
   };
 }
 
@@ -791,7 +788,6 @@ function lookJson(l) {
   if (l.item) out.item = l.item.json;
   if (l.shirt_item) out.shirt_item = l.shirt_item;
   if (l.pants_item) out.pants_item = l.pants_item;
-  if (l.body && l.body !== 'Brick') out.body = l.body;
   return out;
 }
 
@@ -2950,8 +2946,6 @@ function avatar() {
   if (avatarTab === 'body') {
     panel = [
       el('div', { class: 'caps' }, 'Skin'), swatches('skin', AVATAR.skins),
-      el('div', { class: 'caps' }, 'Shape'),
-      el('div', { class: 'owns' }, BODIES.map((b) => tile((look.body || 'Brick') === b, lookPicture({ ...look, body: b, item: undefined, hat: 'No hat' }, 'body', 84), b, () => { look.body = b; changed(); }))),
     ];
   } else if (avatarTab === 'hat') {
     const hats = owned.map((item) => [item, readItem(item.data)]).filter(([, hat]) => hat);

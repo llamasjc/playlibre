@@ -5,7 +5,6 @@ use playlibre_instance::{
 };
 
 mod picture;
-pub mod smooth;
 pub use picture::{Picture, Shot, render};
 
 pub const HEAD_SIZE: Vec3 = Vec3::new(1.6, 1.4, 1.4);
@@ -428,28 +427,6 @@ impl From<BodyColors> for Worn {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Body {
-    #[default]
-    Brick,
-    Smooth,
-}
-
-impl Body {
-    pub const ALL: [Body; 2] = [Body::Brick, Body::Smooth];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Body::Brick => "Brick",
-            Body::Smooth => "Smooth",
-        }
-    }
-
-    pub fn named(name: &str) -> Body {
-        Body::ALL.into_iter().find(|b| b.name().eq_ignore_ascii_case(name)).unwrap_or_default()
-    }
-}
-
 /// How a player looks: their body colours and what they wear.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
@@ -462,7 +439,6 @@ pub struct Look {
     pub shirt: Option<std::sync::Arc<Clothing>>,
     /// Trousers from the catalog, worn instead of the trousers colour.
     pub pants: Option<std::sync::Arc<Clothing>>,
-    pub body: Body,
 }
 
 impl Look {
@@ -475,7 +451,6 @@ impl Look {
             item: None,
             shirt: None,
             pants: None,
-            body: Body::Brick,
         }
     }
 
@@ -512,9 +487,6 @@ impl Look {
         }
         if let Some(pants) = &self.pants {
             json["pants_item"] = pants.to_json();
-        }
-        if self.body != Body::Brick {
-            json["body"] = self.body.name().into();
         }
         json
     }
@@ -553,7 +525,6 @@ impl Look {
                 Some(item) => Clothing::from_json(item).map(std::sync::Arc::new),
                 None => fallback.pants,
             },
-            body: value.get("body").and_then(|b| b.as_str()).map_or(fallback.body, Body::named),
         }
     }
 }
