@@ -5610,12 +5610,25 @@ impl PlaySession {
         held: &[InstanceId],
     ) {
         let tree = self.runtime.tree().clone();
+        let requests = self.runtime.take_move_requests();
         let Some(c) = self.avatars[index].character else {
             joined.owning = false;
             return;
         };
         joined.own_model = Some(c.model);
         let mut input = input;
+        let mut walks_ended = Vec::new();
+        for (humanoid, target) in requests {
+            if humanoid == c.humanoid {
+                walks_ended.extend(self.npcs.request(humanoid, target).map(|h| (h, false)));
+            }
+        }
+        self.npcs.follow_parts(&tree.borrow());
+        if input.move_dir.x != 0.0 || input.move_dir.z != 0.0 {
+            walks_ended.extend(self.npcs.request(c.humanoid, None).map(|h| (h, false)));
+        } else if let Some(pos) = tree.borrow().get_vec3(c.root, Property::Position) {
+            input.move_dir = self.npcs.input_for(c.humanoid, pos).move_dir;
+        }
         self.runtime.watch_moves(Some(c.root));
         let warped = self.runtime.take_watched_moved();
         joined.owning = {
@@ -5654,6 +5667,12 @@ impl PlaySession {
             }
             owning
         };
+        walks_ended
+            .extend(self.npcs.finish_walks(&tree.borrow(), dt, |h| (h == c.humanoid).then_some(c.root)));
+        for (humanoid, reached) in walks_ended {
+            let errors = self.runtime.move_finished(humanoid, reached);
+            self.collect(errors);
+        }
         self.pose_character(index, input, dt);
         if !joined.owning {
             return;
