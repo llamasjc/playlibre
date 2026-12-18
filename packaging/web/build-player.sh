@@ -112,9 +112,11 @@ build() {
 }
 build playlibre_web
 build playlibre_web_webgpu --no-default-features --features webgpu
-cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$out/"
-gzip -9kf "$out/NotoSansSC-Regular.otf"
-zstd -19 -qf "$out/NotoSansSC-Regular.otf"
-if command -v brotli >/dev/null; then brotli -q 11 -f "$out/NotoSansSC-Regular.otf"; fi
+cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
+for f in "$out/NotoSansSC-Regular.otf" "$out/emoji.bin"; do
+    gzip -9kf "$f"
+    zstd -19 -qf "$f"
+    if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
+done
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"
 ls -l "$out"

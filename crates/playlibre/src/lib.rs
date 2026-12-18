@@ -38,6 +38,8 @@ mod command;
 #[cfg(feature = "app")]
 mod debugging;
 #[cfg(feature = "app")]
+mod emoji;
+#[cfg(feature = "app")]
 mod file_picker;
 #[cfg(feature = "app")]
 mod fling;
@@ -732,7 +734,7 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPostUpdateSet::EndPass)
             .before(bevy::camera::CameraUpdateSystems),
     )
-    .add_systems(EguiPrimaryContextPass, (pad_menu::follow_focus, ui::editor_ui).chain())
+    .add_systems(EguiPrimaryContextPass, (pad_menu::follow_focus, ui::editor_ui, emoji::draw).chain())
     .init_resource::<pad_menu::PadFocus>()
     .add_systems(
         PreUpdate,

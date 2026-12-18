@@ -15,6 +15,8 @@
 #![cfg(target_arch = "wasm32")]
 
 mod assets;
+#[path = "../../playlibre/src/emoji.rs"]
+mod emoji;
 mod i18n;
 mod play;
 mod report;
@@ -127,7 +129,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
         .add_systems(Startup, setup_ui_camera)
-        .add_systems(EguiPrimaryContextPass, play::play_ui)
+        .add_systems(EguiPrimaryContextPass, (play::play_ui, emoji::draw).chain())
         .add_systems(Update, game_menu::apply_access)
         .add_systems(Last, forward_log)
         .run();
