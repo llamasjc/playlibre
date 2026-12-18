@@ -1727,3 +1727,41 @@ fn characters_glide_when_the_host_steps_in_bursts() {
     let most = steps.iter().copied().fold(0.0, f32::max);
     assert!(most < 16.0 * DT * 2.0, "jumped {most} studs in a frame");
 }
+
+#[test]
+fn a_joined_players_local_script_walks_them_with_move_to() {
+    let mut tree = game();
+    let scripts = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        scripts,
+        "Walk",
+        r#"
+        local char = game.Players.LocalPlayer.Character or game.Players.LocalPlayer.CharacterAdded:Wait()
+        local hum = char:WaitForChild("Humanoid")
+        task.wait(1)
+        local root = char.HumanoidRootPart
+        hum:MoveTo(root.Position + Vector3.new(0, 0, 12))
+        local reached = hum.MoveToFinished:Wait()
+        local look = root.CFrame.LookVector
+        print(("walked %s %.1f"):format(tostring(reached), look.Z))
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..900 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        seen.extend(printed(&mut guest).into_iter().filter(|t| t.starts_with("walked")));
+        if !seen.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(seen, ["walked true 1.0"]);
+}

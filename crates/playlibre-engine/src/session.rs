@@ -410,7 +410,7 @@ pub struct PlaySession {
     /// The workspace camera the view follows or obeys.
     pub(crate) camera: Option<InstanceId>,
     /// Walks that scripts started with `MoveTo`, and humanoids that died.
-    npcs: crate::npc::Npcs,
+    pub(crate) npcs: crate::npc::Npcs,
     /// Parts that welds hold together.
     pub(crate) welds: crate::weld::Welds,
     pub(crate) owners: crate::own::Owners,
