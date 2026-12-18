@@ -26,8 +26,8 @@
   --red: rgb(204, 46, 46);
   --amber: rgb(196, 122, 0);
   --corner: 5px;
-  --display: "Selawik", "Atkinson Hyperlegible", system-ui, sans-serif;
-  --body: "Selawik", "Atkinson Hyperlegible", system-ui, sans-serif;
+  --display: "Selawik", "Atkinson Hyperlegible", system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+  --body: "Selawik", "Atkinson Hyperlegible", system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
   --gloss: linear-gradient(rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.2) 50%, rgba(255, 255, 255, 0) 51%);
   --pane: rgba(255, 255, 255, 0.9);
   --pane-shadow: 0 4px 16px rgba(10, 40, 80, 0.18);

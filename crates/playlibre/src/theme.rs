@@ -96,6 +96,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     add("atkinson", include_bytes!("../assets/fonts/AtkinsonHyperlegible-Regular.ttf"));
     add("plex-mono", include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"));
     add("phosphor", egui_phosphor::variants::bytes::bold::FONT);
+    add("emoji", crate::emoji::FONT);
     #[cfg(not(target_arch = "wasm32"))]
     add("noto-sc", include_bytes!("../assets/fonts/NotoSansSC-Regular.otf"));
     add("dejavu-symbols", include_bytes!("../assets/fonts/DejaVuSans-Symbols.ttf"));
@@ -114,7 +115,8 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     let fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let symbols = symbol_font().map(|data| fonts.font_data.insert("symbols".to_owned(), data)).is_some();
     let family = |first: &str| {
-        let mut list = vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned()];
+        let mut list =
+            vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned(), "emoji".to_owned()];
         if sc {
             list.push("noto-sc".to_owned());
         }
@@ -129,7 +131,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
         list
     };
     let proportional = family("selawik");
-    let mut mono = vec!["plex-mono".to_owned(), "phosphor".to_owned()];
+    let mut mono = vec!["plex-mono".to_owned(), "phosphor".to_owned(), "emoji".to_owned()];
     if sc {
         mono.push("noto-sc".to_owned());
     }

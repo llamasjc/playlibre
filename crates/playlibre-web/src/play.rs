@@ -165,6 +165,7 @@ pub fn play_ui(
         ctx.request_repaint();
         return Ok(());
     }
+    crate::assets::emoji();
     if crate::assets::chinese_font() {
         crate::theme::reload_fonts(&ctx);
     }

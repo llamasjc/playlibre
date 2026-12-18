@@ -17,6 +17,7 @@ license, and the full texts are included with the files named.
 | [IBM Plex Mono](https://github.com/IBM/plex) | IBM Corp. | OFL 1.1 | `crates/playlibre/assets/fonts/IBMPlexMono-OFL.txt` |
 | [DejaVu Sans](https://dejavu-fonts.github.io) | Bitstream, Inc.; DejaVu authors | Bitstream Vera / public domain | `crates/playlibre/assets/fonts/DejaVuSans-LICENSE.txt` |
 | [Phosphor](https://phosphoricons.com) | Romet Tagobert | MIT | `web/fonts/Phosphor-LICENSE.txt` |
+| [Twemoji](https://github.com/jdecked/twemoji) | Twitter, Inc.; Jason Sofonia & Justine De Caires | CC-BY 4.0 | `crates/playlibre/assets/emoji/Twemoji-LICENSE.txt` |
 
 Every other Rust crate PlayLibre uses is listed in `Cargo.lock`, under
 MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode-3.0 or a similar

@@ -11,6 +11,26 @@ thread_local! {
     static HUB: RefCell<String> = const { RefCell::new(String::new()) };
     static FETCHING: Cell<usize> = const { Cell::new(0) };
     static FONT: Cell<u8> = const { Cell::new(0) };
+    static EMOJI: Cell<bool> = const { Cell::new(false) };
+}
+
+fn version() -> String {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector("meta[name=\"playlibre-player\"]").ok().flatten())
+        .and_then(|m| m.get_attribute("content"))
+        .unwrap_or_default()
+}
+
+pub fn emoji() {
+    if EMOJI.replace(true) {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async {
+        if let Some(bytes) = get(&format!("/player/emoji.bin?v={}", version())).await {
+            crate::emoji::add(bytes);
+        }
+    });
 }
 
 pub fn chinese_font() -> bool {
@@ -18,12 +38,7 @@ pub fn chinese_font() -> bool {
         0 => {
             FONT.set(1);
             wasm_bindgen_futures::spawn_local(async {
-                let version = web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.query_selector("meta[name=\"playlibre-player\"]").ok().flatten())
-                    .and_then(|m| m.get_attribute("content"))
-                    .unwrap_or_default();
-                if let Some(bytes) = get(&format!("/player/NotoSansSC-Regular.otf?v={version}")).await {
+                if let Some(bytes) = get(&format!("/player/NotoSansSC-Regular.otf?v={}", version())).await {
                     crate::theme::add_chinese(bytes);
                     FONT.set(2);
                 }
