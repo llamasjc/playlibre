@@ -1579,11 +1579,13 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         .build(),
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((
-        SkyFill,
-        DirectionalLight { illuminance: 0.0, shadow_maps_enabled: false, ..default() },
-        Transform::from_xyz(0.0, 1.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
-    ));
+    if !WEBGL {
+        commands.spawn((
+            SkyFill,
+            DirectionalLight { illuminance: 0.0, shadow_maps_enabled: false, ..default() },
+            Transform::from_xyz(0.0, 1.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+        ));
+    }
     commands.insert_resource(ClearColor(Color::srgb(0.42, 0.66, 0.96)));
 }
 
@@ -2582,7 +2584,7 @@ pub fn night_ambient(
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
 
-const SKY_FILL: f32 = 0.35;
+const SKY_FILL: f32 = if WEBGL { 0.0 } else { 0.35 };
 
 /// How much of the outdoor ambient is left at midnight.
 const NIGHT_OUTDOOR: f32 = 0.55;
