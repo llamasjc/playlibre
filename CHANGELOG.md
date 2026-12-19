@@ -3,6 +3,22 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.57 (2026-12-19)
+
+- **Updates** install before anything else when the app opens.
+- **Community servers:** the server ships for Windows, macOS and ARM, hosts
+  must be linked with current Terms, and server time stays in step on slow
+  computers.
+- **Terms:** new accounts agree to them, and chat off is respected in
+  comments and group posts.
+- **Website:** your own games open in the editor in PlayLibre.
+- **Play in browser:** faster engine build, sky light from above, sharper
+  fading sun shadows and steadier textures.
+- **Game menus:** a dark mode setting, and the blue loading screen is back.
+- **Tools** welded into a hand swing with it when joined.
+- **Frame rate on computers:** mailbox present mode capped at the screen's
+  rate, and auto quality no longer turns on TAA when it lowers resolution.
+
 ## 0.1.56 (2026-12-19)
 
 - **Fixes:** the Hub server and dedicated servers build again.
