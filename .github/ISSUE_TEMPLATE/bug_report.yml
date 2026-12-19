@@ -22,7 +22,7 @@ body:
     attributes:
       label: Version
       description: Shown at the bottom right of the home screen and in the window title.
-      placeholder: 0.1.56
+      placeholder: 0.1.57
     validations:
       required: true
   - type: dropdown
