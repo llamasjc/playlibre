@@ -869,7 +869,12 @@ fn pause_menu(
         ctx,
         |ui| {
             let (rect, response) = ui.allocate_exact_size(view.size(), egui::Sense::click());
-            ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 40, 80, 110));
+            let shade = if theme::dark() {
+                Color32::from_black_alpha(130)
+            } else {
+                Color32::from_rgba_unmultiplied(10, 40, 80, 110)
+            };
+            ui.painter().rect_filled(rect, 0.0, shade);
             if response.clicked() && web.confirm.take().is_none() {
                 web.paused = false;
             }
@@ -883,7 +888,8 @@ fn pause_menu(
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            theme::panel().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
+            theme::game_style(ui);
+            theme::game_panel().inner_margin(egui::Margin::same(margin)).show(ui, |ui| {
                 ui.set_width(width);
                 if let Some(ask) = web.confirm {
                     let (question, yes, kind, glyph) = match ask {
@@ -896,7 +902,9 @@ fn pause_menu(
                         ),
                     };
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(question).font(theme::light(24.0)).color(theme::HEADING));
+                        ui.label(
+                            RichText::new(question).font(theme::light(24.0)).color(theme::game_heading()),
+                        );
                     });
                     ui.add_space(14.0);
                     ui.columns(2, |c| {
@@ -968,7 +976,9 @@ fn pause_menu(
                                 None => web.paused = false,
                             }
                         }
-                        ui.vertical_centered(|ui| ui.label(RichText::new(key).small().color(theme::MUTED)));
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(key).small().color(theme::game_muted()))
+                        });
                     }
                 });
             });
@@ -1003,10 +1013,10 @@ fn menu_players(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) 
                 theme::display_bold(13.0),
                 Color32::WHITE,
             );
-            let text = RichText::new(name).color(theme::TEXT);
+            let text = RichText::new(name).color(theme::game_text());
             ui.label(if mine { text.strong() } else { text });
             if mine {
-                ui.label(RichText::new("You").small().color(theme::MUTED));
+                ui.label(RichText::new("You").small().color(theme::game_muted()));
             }
         });
     }
@@ -1024,13 +1034,19 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
         .fixed_pos(egui::pos2(rect.right() - 12.0, rect.top() + 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).fill(theme::see_through(248, 252, 255, 230)).show(ui, |ui| {
+            theme::game_style(ui);
+            let fill = if theme::dark() {
+                theme::see_through(25, 27, 29, 180)
+            } else {
+                theme::see_through(248, 252, 255, 230)
+            };
+            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(rect.height() * 0.6).show(ui, |ui| {
                     egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
                         if !columns.is_empty() {
                             ui.label("");
                             for c in &columns {
-                                ui.label(RichText::new(c).strong().color(theme::HEADING));
+                                ui.label(RichText::new(c).strong().color(theme::game_heading()));
                             }
                             ui.end_row();
                         }
@@ -1043,13 +1059,15 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
                                         tree.name(*t).unwrap_or("?").to_owned(),
                                         crate::game_menu::team_colour(tree, *t).unwrap_or(Color32::WHITE),
                                     ),
-                                    None => ("Neutral".to_owned(), theme::MUTED),
+                                    None => ("Neutral".to_owned(), theme::game_muted()),
                                 };
                                 ui.label(RichText::new(label).strong().color(color));
                                 ui.end_row();
                             }
                             let mine = me == Some(name.as_str());
-                            let text = RichText::new(name).color(if mine {
+                            let text = RichText::new(name).color(if theme::dark() {
+                                theme::CORE_TEXT
+                            } else if mine {
                                 theme::ACCENT_DEEP
                             } else {
                                 theme::TEXT
@@ -1061,7 +1079,11 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
                                     .find(|(n, _)| n == c)
                                     .map(|(_, v)| v.as_str())
                                     .unwrap_or("-");
-                                ui.label(RichText::new(v).color(theme::AMBER));
+                                ui.label(RichText::new(v).color(if theme::dark() {
+                                    theme::CORE_TEXT
+                                } else {
+                                    theme::AMBER
+                                }));
                             }
                             ui.end_row();
                         }

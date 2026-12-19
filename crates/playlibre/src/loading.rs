@@ -165,8 +165,12 @@ fn draw(
     title: Option<&str>,
     by: Option<&str>,
 ) {
-    let top = Color32::from_rgb(36, 38, 40);
-    let bottom = Color32::from_rgb(18, 19, 21);
+    let dark = theme::dark();
+    let (top, bottom, lit) = if dark {
+        (Color32::from_rgb(36, 38, 40), Color32::from_rgb(18, 19, 21), Color32::WHITE)
+    } else {
+        (Color32::from_rgb(14, 30, 58), Color32::from_rgb(6, 12, 26), theme::ACCENT)
+    };
     let mut back = egui::Mesh::default();
     back.colored_vertex(rect.left_top(), fade_color(top, alpha));
     back.colored_vertex(rect.right_top(), fade_color(top, alpha));
@@ -200,11 +204,7 @@ fn draw(
     let ring = Cube { yaw: -t * 0.7, pitch: 0.55, size: unit * 1.65, stretch: 1.0 };
     let ring_center = center - vec2(0.0, unit * 0.1);
     let glow = 0.5 + 0.5 * (t * 2.0).sin();
-    ring.edges(
-        painter,
-        ring_center,
-        Stroke::new(1.5, fade_color(Color32::WHITE, alpha * (0.35 + 0.35 * glow))),
-    );
+    ring.edges(painter, ring_center, Stroke::new(1.5, fade_color(lit, alpha * (0.35 + 0.35 * glow))));
 
     // The little cubes going round: the ones on the far side first, so the
     // big cube hides them, then the big cube, then the near ones over it.
@@ -256,7 +256,7 @@ fn draw(
             pos2((left + w).min(bar.right()), bar.bottom()),
         )
     };
-    painter.rect_filled(shown, 2.0, fade_color(Color32::WHITE, alpha));
+    painter.rect_filled(shown, 2.0, fade_color(lit, alpha));
 }
 
 struct Cube {
@@ -312,7 +312,7 @@ impl Cube {
             let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
             [l[0] / n, l[1] / n, l[2] / n]
         };
-        let base = Color32::from_rgb(160, 162, 164);
+        let base = if theme::dark() { Color32::from_rgb(160, 162, 164) } else { theme::ACCENT };
         // The faces go in as plain triangles and the edges as separate
         // lines, never as outlined polygons: as the cube turns, a face seen
         // almost side-on is a sliver with needle-sharp corners, and egui

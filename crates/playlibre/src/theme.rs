@@ -263,6 +263,38 @@ pub fn is_phone(screen: Rect) -> bool {
     screen.height() < 500.0 || screen.width() < 700.0
 }
 
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_dark(on: bool) {
+    DARK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn game_style(ui: &mut egui::Ui) {
+    if dark() {
+        ui.style_mut().visuals = core_visuals();
+    }
+}
+
+pub fn game_panel() -> egui::Frame {
+    if dark() { core_panel() } else { panel() }
+}
+
+pub fn game_text() -> Color32 {
+    if dark() { CORE_TEXT } else { TEXT }
+}
+
+pub fn game_heading() -> Color32 {
+    if dark() { CORE_TEXT } else { HEADING }
+}
+
+pub fn game_muted() -> Color32 {
+    if dark() { CORE_MUTED } else { MUTED }
+}
+
 pub const CORE_PANEL: Color32 = Color32::from_rgb(25, 27, 29);
 pub const CORE_TEXT: Color32 = Color32::WHITE;
 pub const CORE_MUTED: Color32 = Color32::from_rgb(189, 190, 190);

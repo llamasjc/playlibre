@@ -125,10 +125,13 @@ pub fn graphics_picker(ui: &mut egui::Ui, quality: &mut playlibre_engine::view::
         for level in 1..=GraphicsQuality::MAX {
             let (rect, response) = ui.allocate_exact_size(bar, egui::Sense::click());
             let on = level <= quality.level;
-            let colour = match (on, quality.auto) {
-                (true, false) => theme::CORE_TEXT,
-                (true, true) => theme::CORE_MUTED,
-                _ => Color32::from_rgb(78, 80, 82),
+            let colour = match (on, quality.auto, theme::dark()) {
+                (true, false, true) => theme::CORE_TEXT,
+                (true, true, true) => theme::CORE_MUTED,
+                (false, _, true) => Color32::from_rgb(78, 80, 82),
+                (true, false, false) => theme::ACCENT,
+                (true, true, false) => theme::MUTED,
+                (false, _, false) => theme::LINE,
             };
             let height = bar.y * (0.4 + 0.6 * f32::from(level) / f32::from(GraphicsQuality::MAX));
             let fill =
@@ -190,17 +193,24 @@ pub struct Access {
     pub colours: ColourBlindness,
     pub captions: bool,
     pub scale: f32,
+    pub dark: bool,
 }
 
 impl Default for Access {
     fn default() -> Self {
-        Self { colours: ColourBlindness::None, captions: false, scale: 1.0 }
+        Self { colours: ColourBlindness::None, captions: false, scale: 1.0, dark: false }
     }
 }
 
 impl Access {
     pub fn to_text(self) -> String {
-        format!("colours={}\ncaptions={}\nscale={}\n", self.colours.key(), self.captions, self.scale)
+        format!(
+            "colours={}\ncaptions={}\nscale={}\ndark={}\n",
+            self.colours.key(),
+            self.captions,
+            self.scale,
+            self.dark
+        )
     }
 
     pub fn from_text(text: &str) -> Self {
@@ -211,6 +221,7 @@ impl Access {
             match key.trim() {
                 "colours" => access.colours = ColourBlindness::from_key(value),
                 "captions" => access.captions = value == "true",
+                "dark" => access.dark = value == "true",
                 "scale" => {
                     if let Ok(n) = value.parse::<f32>()
                         && n.is_finite()
@@ -252,6 +263,7 @@ pub fn access_picker(ui: &mut egui::Ui, scale: bool) {
         });
     }
     ui.checkbox(&mut access.captions, t("Captions"));
+    ui.checkbox(&mut access.dark, t("Dark mode"));
     if access != was {
         crate::save_access(access);
     }
@@ -266,6 +278,7 @@ pub fn apply_access(
     >,
 ) {
     let access = crate::access();
+    theme::set_dark(access.dark);
     if let Some(mut colours) = colours
         && *colours != access.colours
     {
@@ -326,7 +339,7 @@ mod tests {
 
     #[test]
     fn access_kept_as_text() {
-        let access = Access { colours: ColourBlindness::Tritanopia, captions: true, scale: 1.25 };
+        let access = Access { colours: ColourBlindness::Tritanopia, captions: true, scale: 1.25, dark: true };
         assert_eq!(Access::from_text(&access.to_text()), access);
         assert_eq!(Access::from_text("scale=9\njunk"), Access { scale: 1.5, ..Access::default() });
         assert_eq!(Access::from_text(""), Access::default());
