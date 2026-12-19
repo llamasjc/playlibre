@@ -745,7 +745,7 @@ fn open(args: Vec<String>) {
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
     .add_systems(
         Update,
-        (update_title, toggle_fullscreen, fit_window, remember_window, game_menu::apply_access),
+        (update_title, toggle_fullscreen, fit_window, match_window, remember_window, game_menu::apply_access),
     )
     .add_systems(Last, stop_on_exit);
     app.add_systems(Last, pace_menus);
@@ -969,6 +969,35 @@ fn fit_window(
         }
         window.resolution.set_physical_resolution(w.min(room.0) as u32, h.min(room.1) as u32);
         window.position = bevy::window::WindowPosition::Centered(bevy::window::MonitorSelection::Current);
+    }
+}
+
+#[cfg(feature = "app")]
+fn match_window(
+    _main_thread: bevy::ecs::system::NonSendMarker,
+    mut off: Local<u32>,
+    mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
+) {
+    if MOBILE {
+        return;
+    }
+    let Ok((entity, mut window)) = windows.single_mut() else { return };
+    let Some(size) =
+        bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
+    else {
+        return;
+    };
+    if size.width == 0
+        || size.height == 0
+        || (window.physical_width(), window.physical_height()) == (size.width, size.height)
+    {
+        *off = 0;
+        return;
+    }
+    *off += 1;
+    if *off >= 30 {
+        *off = 0;
+        window.resolution.set_physical_resolution(size.width, size.height);
     }
 }
 
