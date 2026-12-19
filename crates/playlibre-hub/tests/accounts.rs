@@ -29,6 +29,7 @@ fn claim_with_email(
         work: Some(playlibre_hub::account_work(&id, name)),
         email: email.map(str::to_owned),
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
         player_id: id,
         name: name.into(),
         about: String::new(),
@@ -324,6 +325,7 @@ fn new_accounts_need_the_bot_check_and_whoever_runs_the_hub_verifies_people() {
         work: None,
         email: None,
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
     };
     assert!(hub.update_account(&account).unwrap_err().contains("bot check"));
     account.work = Some(playlibre_hub::account_work(&id, "someone_else"));
@@ -485,6 +487,7 @@ fn avatar_pictures_are_drawn_again_when_the_look_changes() {
         work: None,
         email: None,
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
         player_id: id.clone(),
         name: "Pic".into(),
         about: String::new(),
@@ -527,6 +530,7 @@ fn a_detailed_catalog_hat_can_be_worn_and_drawn() {
         work: None,
         email: None,
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
         player_id: id.clone(),
         name: "Detail".into(),
         about: String::new(),
@@ -555,4 +559,32 @@ fn players_get_their_data_and_close_their_account() {
     assert!(left.get("accounts").is_none());
     assert!(hub.close_account(&key).is_err());
     assert!(claim(&hub, &[23u8; 32], "Leaver", time()).is_err());
+}
+
+#[test]
+fn a_new_account_agrees_to_the_terms() {
+    let dir = std::env::temp_dir().join(format!("playlibre-terms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let running = start("127.0.0.1:0".parse().unwrap(), Some(&dir.join("hub.sqlite"))).unwrap();
+    let hub = HubClient::new(&running.url());
+    let key = [21u8; 32];
+    let id = player_id_of(&key);
+    let look = serde_json::json!({});
+    let now = time();
+    let mut account = AccountUpdate {
+        work: Some(playlibre_hub::account_work(&id, "terry")),
+        email: None,
+        under_13: false,
+        terms: 0,
+        player_id: id.clone(),
+        name: "terry".into(),
+        about: String::new(),
+        look: look.clone(),
+        time: now,
+        signature: sign(&key, &account_message(&id, "terry", "", &look, now)),
+    };
+    assert!(hub.update_account(&account).unwrap_err().contains("Terms"));
+    account.terms = playlibre_hub::TERMS_VERSION;
+    hub.update_account(&account).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

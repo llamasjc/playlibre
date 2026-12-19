@@ -164,6 +164,7 @@ pub struct Platform {
     /// A password being set for the account, typed twice.
     password: String,
     password_again: String,
+    agreed_terms: bool,
     /// Signing in to an account with its name and password.
     sign_in_name: String,
     signing_in: Option<String>,
@@ -301,6 +302,7 @@ impl Default for Platform {
             account_status: None,
             password: String::new(),
             password_again: String::new(),
+            agreed_terms: false,
             sign_in_name: String::new(),
             signing_in: None,
             signed_in_as: None,
@@ -1305,6 +1307,7 @@ impl Platform {
                     work: None,
                     email: None,
                     under_13: false,
+                    terms: 0,
                     signature: me.sign(&message),
                     player_id,
                     name,
@@ -1367,6 +1370,7 @@ impl Platform {
                     work: new.then(|| playlibre_hub::account_work(&player_id, &name)),
                     email: email.clone(),
                     under_13,
+                    terms: if new { playlibre_hub::TERMS_VERSION } else { 0 },
                     signature: me.sign(&message),
                     player_id,
                     name: name.clone(),
@@ -2314,10 +2318,23 @@ impl Platform {
                 "Add your email too: the Hub mails it a code to prove it's yours. No one else sees it."
                     .to_owned(),
             )
+        } else if let Some(problem) = self.family.problem() {
+            Some(problem)
+        } else if !self.agreed_terms {
+            Some("Agree to the Terms first.".to_owned())
         } else {
-            self.family.problem()
+            None
         };
         let valid = problem.is_none();
+        if self.account.is_none() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.checkbox(&mut self.agreed_terms, "I agree to the ");
+                if ui.link("Terms").clicked() {
+                    crate::report::open_url("https://playlibre.net/terms");
+                }
+            });
+        }
         ui.horizontal(|ui| {
             let label = if self.account.is_some() { "Save changes" } else { "Make an account" };
             if ui.add_enabled(valid && !self.account_busy, egui::Button::new(label)).clicked() {
@@ -2333,16 +2350,6 @@ impl Platform {
                 ui.spinner();
             }
         });
-        if self.account.is_none() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.weak("By making an account you agree to the ");
-                if ui.link("Terms").clicked() {
-                    crate::report::open_url("https://playlibre.net/terms");
-                }
-                ui.weak(".");
-            });
-        }
         if let Some(problem) = problem.filter(|_| !name.is_empty()) {
             ui.colored_label(crate::theme::AMBER, problem);
         }

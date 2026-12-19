@@ -25,6 +25,7 @@ fn claim(hub: &HubClient, key: &[u8; 32], name: &str) -> String {
         work: Some(playlibre_hub::account_work(&id, name)),
         email: None,
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
         signature: sign(key, &account_message(&id, name, "", &look, time)),
         player_id: id.clone(),
         name: name.into(),

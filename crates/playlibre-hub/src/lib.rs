@@ -549,7 +549,13 @@ pub struct AccountUpdate {
     /// A new account under 13 gives a parent's email with its birthday instead.
     #[serde(default)]
     pub under_13: bool,
+    /// The version of the Terms a new account agreed to.
+    #[serde(default)]
+    pub terms: u32,
 }
+
+/// The version of the Terms new accounts must agree to.
+pub const TERMS_VERSION: u32 = 1;
 
 /// What a player signs to change their account.
 pub fn account_message(
@@ -1215,6 +1221,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     number_accounts(&db).map_err(|e| format!("could not number the Hub's accounts: {e}"))?;
     let _ = db.execute("ALTER TABLE accounts ADD COLUMN user_id INTEGER", []);
     let _ = db.execute("CREATE INDEX IF NOT EXISTS accounts_user_id ON accounts(user_id)", []);
+    let _ = db.execute("ALTER TABLE accounts ADD COLUMN terms INTEGER", []);
     take_founder_hats(&db).map_err(|e| format!("could not check founder hats: {e}"))?;
     social::create_tables(&db)?;
     parties::create_tables(&db)?;
@@ -1988,6 +1995,9 @@ fn save_account(
     {
         return bad("that doesn't look like an email address");
     }
+    if old_name.is_none() && account.terms < TERMS_VERSION {
+        return bad("a new account needs the Terms agreed to (update PlayLibre if it didn't ask)");
+    }
     if old_name.is_none() && !security::work_done(&account.player_id, &account.name, account.work) {
         return bad("a new account needs the bot check worked out (update PlayLibre)");
     }
@@ -2004,10 +2014,10 @@ fn save_account(
     }
     db.execute("DELETE FROM released_names WHERE name = ?1", params![account.name]).map_err(internal)?;
     db.execute(
-        "INSERT INTO accounts (player_id, name, about, look, signed_at, created, number)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(number), -1) + 1 FROM accounts))
+        "INSERT INTO accounts (player_id, name, about, look, signed_at, created, number, terms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(number), -1) + 1 FROM accounts), ?7)
          ON CONFLICT(player_id) DO UPDATE SET name = ?2, about = ?3, look = ?4, signed_at = ?5",
-        params![account.player_id, account.name, about, look, account.time, now],
+        params![account.player_id, account.name, about, look, account.time, now, account.terms],
     )
     .map_err(internal)?;
     // A new account's email: kept, and a code mailed to prove it.
@@ -2052,7 +2062,7 @@ async fn share_item(
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
     if !owner::is_hat_maker(&db, &item.creator_id) {
-        return Err((StatusCode::FORBIDDEN, "only Hat-Makers can add to the catalog for now".into()));
+        return Err((StatusCode::FORBIDDEN, "only Hat-Makers can add to the catalog".into()));
     }
     let item_id = new_game_id();
     db.execute(

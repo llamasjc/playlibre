@@ -32,6 +32,7 @@ fn account(hub: &HubClient, outbox: &Outbox, key: &[u8; 32], name: &str, passwor
         work: Some(playlibre_hub::account_work(&id, name)),
         email: Some(format!("{name}@example.com")),
         under_13: false,
+        terms: playlibre_hub::TERMS_VERSION,
         player_id: id.clone(),
         name: name.into(),
         about: String::new(),
