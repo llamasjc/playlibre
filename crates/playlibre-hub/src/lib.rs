@@ -2640,6 +2640,9 @@ async fn heartbeat(
         }
         kind => kind,
     };
+    if kind == HostKind::Community && !host_id.as_deref().is_some_and(|id| fleet::is_fleet(&db, id)) {
+        community::may_list(&db, host_id.as_deref()).map_err(|why| (StatusCode::FORBIDDEN, why))?;
+    }
     let account_id = checked.account_id.clone();
     let name = if beat.name.trim().is_empty() { "Unnamed server".to_owned() } else { clip(&beat.name) };
     let game = if beat.game.trim().is_empty() { "Untitled game".to_owned() } else { clip(&beat.game) };

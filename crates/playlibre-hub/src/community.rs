@@ -257,6 +257,29 @@ pub(crate) fn may_host(db: &Connection, host_id: &str, game_id: &str) -> Result<
         .into())
 }
 
+/// Whether a community server signed with `key` may be listed.
+pub(crate) fn may_list(db: &Connection, key: Option<&str>) -> Result<(), String> {
+    let host: Option<String> = key.and_then(|key| {
+        db.query_row("SELECT host_id FROM host_keys WHERE server_key = ?1", params![key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    });
+    let Some(host) = host else {
+        return Err("link this server to your account first (playlibre server prints a link code)".into());
+    };
+    let terms: u32 = db
+        .query_row("SELECT version FROM host_terms WHERE host_id = ?1", params![host], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if terms < HOST_TERMS_VERSION {
+        return Err("agree to the new hosting terms: link this server again from the app".into());
+    }
+    Ok(())
+}
+
 /// The game's current version, if it's a published game.
 pub(crate) fn current_version(db: &Connection, game_id: &str) -> Option<i64> {
     db.query_row("SELECT version FROM games WHERE game_id = ?1", params![game_id], |r| r.get(0))
@@ -833,24 +856,27 @@ pub(crate) fn link(db: &Connection, c: &HostKeyChange) -> Result<(), Failure> {
         return refuse("that key belongs to an account");
     }
     match linked {
-        Some(h) if h == c.host_id => return Ok(()),
+        Some(h) if h == c.host_id => {}
         Some(_) => return refuse("that server is linked to someone else; they have to unlink it first"),
-        None => {}
+        None => {
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM host_keys WHERE host_id = ?1", params![c.host_id], |r| {
+                    r.get(0)
+                })
+                .map_err(internal)?;
+            if count as usize >= MAX_HOST_KEYS {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("you can link up to {MAX_HOST_KEYS} server computers; unlink one first"),
+                ));
+            }
+            db.execute(
+                "INSERT INTO host_keys (server_key, host_id, time) VALUES (?1, ?2, ?3)",
+                params![c.server_key, c.host_id, now()],
+            )
+            .map_err(internal)?;
+        }
     }
-    let count: i64 = db
-        .query_row("SELECT COUNT(*) FROM host_keys WHERE host_id = ?1", params![c.host_id], |r| r.get(0))
-        .map_err(internal)?;
-    if count as usize >= MAX_HOST_KEYS {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("you can link up to {MAX_HOST_KEYS} server computers; unlink one first"),
-        ));
-    }
-    db.execute(
-        "INSERT INTO host_keys (server_key, host_id, time) VALUES (?1, ?2, ?3)",
-        params![c.server_key, c.host_id, now()],
-    )
-    .map_err(internal)?;
     db.execute(
         "INSERT INTO host_terms (host_id, version, time) VALUES (?1, ?2, ?3)
          ON CONFLICT(host_id) DO UPDATE SET version = MAX(version, ?2), time = ?3",

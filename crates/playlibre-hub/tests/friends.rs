@@ -202,7 +202,7 @@ fn published_games_count_their_players() {
                 code: String::new(),
                 players,
                 max_players: 10,
-                kind: HostKind::Community,
+                kind: HostKind::Player,
                 game_id: Some(published.game_id.clone()),
                 host_id: None,
                 host_signature: None,

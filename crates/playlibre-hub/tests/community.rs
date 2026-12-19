@@ -125,8 +125,12 @@ fn creators_pick_hosts_and_hosts_follow_the_rules() {
     hub.change_host_key(&change).unwrap();
     assert_eq!(hub.key_owner(&server_id).unwrap().host.as_deref(), Some("Hoster"));
 
-    // Not let host it yet: no listing, no place.
     let secret = new_secret();
+    let stranger = [78u8; 32];
+    assert!(hub.heartbeat(&beat(&stranger, &secret, "starter:obby", None)).unwrap_err().contains("link"));
+    hub.heartbeat(&beat(&server, &secret, "starter:obby", None)).unwrap();
+
+    // Not let host it yet: no listing, no place.
     assert!(hub.heartbeat(&beat(&server, &secret, &game_id, Some(1))).unwrap_err().contains("creator"));
     let proof = || DownloadProof::new(&game_id, server_id.clone(), |m| sign(&server, m));
     assert!(hub.download(&game_id, Some(&proof())).is_err());

@@ -21,9 +21,11 @@ usage:
   playlibre server <game.lrx>   host a game with no window
   playlibre server --game <id>  host a published game (or starter:<name>) from
                                the Hub, with no window, as a community server
-                               (the game's creator must let you host it; the
-                               first time, it prints a link code to paste into
-                               the app under Create > Hosting)
+                               (the game's creator must let you host it)
+                               Servers on the Hub must be linked to your
+                               account: the first time, it prints a link code
+                               to paste into the app under Create > Hosting,
+                               where you agree to the hosting terms
       --port <n>               game port on this network (default 7420)
       --name <text>            name shown in Online (default: the file name)
       --no-hub                 don't list it on the Hub (join codes still work)
@@ -198,26 +200,26 @@ fn serve_once(
             let game = Path::new(path)
                 .file_stem()
                 .map_or("Untitled game".into(), |s| s.to_string_lossy().into_owned());
-            (game, text, Path::new(path).with_file_name("server-identity.key"), flags.get("--game-id"))
+            let key = Path::new(path).with_file_name("server-identity.key");
+            if let HubUse::At(address) = &hub
+                && !flags.has("--official")
+            {
+                let key = flags.get("--key").map_or_else(|| key.clone(), PathBuf::from);
+                let identity = Identity::load_or_create(&key)
+                    .map_err(|e| format!("could not load {}: {e}", key.display()))?;
+                link(address, &identity, stop)?;
+            }
+            (game, text, key, flags.get("--game-id"))
         }
         (None, Some(id)) => {
             let key =
                 flags.get("--key").map_or_else(|| data_dir().join("server-identity.key"), PathBuf::from);
             let identity = Identity::load_or_create(&key)
                 .map_err(|e| format!("could not load {}: {e}", key.display()))?;
-            // A published game hosted by a player: its server is tied to
-            // their account (the Hub's own servers are its already).
             if let HubUse::At(address) = &hub
                 && !flags.has("--official")
-                && !id.starts_with("starter:")
             {
-                let host = crate::hosting::wait_until_linked(
-                    &HubClient::new(address),
-                    &identity,
-                    &mut |line| println!("{line}"),
-                    stop,
-                )?;
-                println!("This server is linked to {host}.");
+                link(address, &identity, stop)?;
             }
             let (game, text, who, version) = game_by_id(id, place_id, &hub, &identity)?;
             game_version = version;
@@ -264,6 +266,17 @@ fn serve_once(
         let _ = std::fs::write("/proc/self/oom_score_adj", "500");
     }
     run(settings, &mut |line| println!("{line}"), stop)
+}
+
+fn link(address: &str, identity: &Identity, stop: &AtomicBool) -> Result<(), String> {
+    let host = crate::hosting::wait_until_linked(
+        &HubClient::new(address),
+        identity,
+        &mut |line| println!("{line}"),
+        stop,
+    )?;
+    println!("This server is linked to {host}.");
+    Ok(())
 }
 
 /// Why a server stopped.

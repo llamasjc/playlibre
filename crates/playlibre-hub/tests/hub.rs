@@ -29,19 +29,15 @@ fn hosts_announce_and_players_find_them() {
     assert_eq!(client.status().unwrap().servers, 0);
 
     let (a, b, c) = (new_secret(), new_secret(), new_secret());
-    client.heartbeat(&beat("official", &a, HostKind::Official, 9)).unwrap();
     client.heartbeat(&beat("player", &b, HostKind::Player, 2)).unwrap();
-    client.heartbeat(&beat("community", &c, HostKind::Community, 1)).unwrap();
+    assert!(client.heartbeat(&beat("official", &a, HostKind::Official, 9)).is_err());
+    assert!(client.heartbeat(&beat("community", &c, HostKind::Community, 1)).is_err());
 
-    // Community hosts come first. A server only lists as Official when one
-    // of the Hub's owners signs it (see tests/accounts.rs), so this one is
-    // listed as a Community server, and comes first for having more players.
     let list = client.servers("").unwrap();
     let ids: Vec<&str> = list.iter().map(|s| s.server_id.as_str()).collect();
-    assert_eq!(ids, ["official", "community", "player"]);
-    assert_eq!(list[0].kind, HostKind::Community);
-    assert_eq!(list[1].code, "lrx1community");
-    assert_eq!(client.status().unwrap().players, 12);
+    assert_eq!(ids, ["player"]);
+    assert_eq!(list[0].code, "lrx1player");
+    assert_eq!(client.status().unwrap().players, 2);
 
     // Someone else cannot take over a listed server.
     assert!(client.heartbeat(&beat("player", &new_secret(), HostKind::Player, 0)).is_err());
@@ -53,7 +49,7 @@ fn hosts_announce_and_players_find_them() {
     assert!(client.servers("nothing like this").unwrap().is_empty());
 
     client.remove("player", &b).unwrap();
-    assert_eq!(client.servers("").unwrap().len(), 2);
+    assert!(client.servers("").unwrap().is_empty());
 }
 
 #[test]
