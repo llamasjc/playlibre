@@ -576,6 +576,7 @@ pub fn run(
 
     let frame = Duration::from_secs_f64(1.0 / 60.0);
     let mut next = Instant::now();
+    let mut last = Instant::now() - frame;
     let mut announced = false;
     let mut hub_said = None;
     let mut empty_since = Instant::now();
@@ -589,8 +590,11 @@ pub fn run(
     while !stop.load(Ordering::Relaxed) {
         // A crash inside one step ends this server tidily (its listing is
         // taken down and the reason said), not with a bare panic.
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(0.1);
+        last = now;
         let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session.step(frame.as_secs_f32(), CharacterInput::default())
+            session.step(dt, CharacterInput::default())
         }));
         if let Err(why) = stepped {
             let why = why
@@ -651,7 +655,8 @@ pub fn run(
                             Some((v, at)) if v == current => at,
                             _ => {
                                 say(format!(
-                                    "Version {current} of the game is out (this server runs {ours}). It is hidden                                      from the list and starts again with it once its players leave, or in 5 minutes."
+                                    "Version {current} of the game is out (this server runs {ours}). It is hidden \
+                                     from the list and starts again with it once its players leave, or in 5 minutes."
                                 ));
                                 update_seen = Some((current, Instant::now()));
                                 Instant::now()
