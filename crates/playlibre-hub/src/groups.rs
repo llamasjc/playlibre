@@ -924,6 +924,9 @@ pub(crate) async fn change_group(
             let Some(text) = crate::filter::clean(text) else {
                 return Err(bad("that post isn't OK to share"));
             };
+            let Some(text) = crate::family::public_text(&db, me, text) else {
+                return Err((StatusCode::FORBIDDEN, "chat is off for this account".into()));
+            };
             let text = text.as_str();
             if text.chars().count() > MAX_POST {
                 return Err(bad(&format!("a post is up to {MAX_POST} letters")));

@@ -39,6 +39,7 @@ impl Player {
             work: Some(playlibre_hub::account_work(&self.id, name)),
             email: None,
             under_13: false,
+            terms: playlibre_hub::TERMS_VERSION,
         })
         .unwrap();
     }

@@ -165,6 +165,7 @@ fn players_claim_names_and_their_signed_games_show_them() {
             work: Some(playlibre_hub::account_work(id, name)),
             email: None,
             under_13: false,
+            terms: playlibre_hub::TERMS_VERSION,
         }
     };
     client.update_account(&account(&alice_key, &alice, "Alice", now)).unwrap();

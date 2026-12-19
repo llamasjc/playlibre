@@ -373,6 +373,8 @@ async function work(playerId, name, progress) {
   }
 }
 
+const TERMS_VERSION = 1;
+
 /** Makes a new account with a password, as the app does, and signs in. */
 async function createAccount(name, password, email, onStep, [born, parent]) {
   const secret = random(32);
@@ -384,7 +386,7 @@ async function createAccount(name, password, email, onStep, [born, parent]) {
   const about = '';
   const signature = signText(secret, `playlibre account\n${playerId}\n${name}\n${about}\n${canonical(look)}\n${time}`);
   onStep('Claiming your name…');
-  await api('/accounts', { method: 'POST', body: { player_id: playerId, name, about, look, time, signature, work: nonce, email, under_13: !email && Boolean(parent) } });
+  await api('/accounts', { method: 'POST', body: { player_id: playerId, name, about, look, time, signature, work: nonce, email, under_13: !email && Boolean(parent), terms: TERMS_VERSION } });
   lastSigned.account = time;
   onStep('Locking your account with your password…');
   await setPassword(secret, playerId, password);
@@ -5041,6 +5043,7 @@ function createPage() {
   const emailField = el('label', { class: 'field' }, el('span', {}, "Email (kept private: we mail it a code to prove it's yours)"), email);
   const birthday = birthdayFields((kid) => { emailField.style.display = kid ? 'none' : ''; });
   const remember = el('input', { type: 'checkbox', checked: true });
+  const agree = el('input', { type: 'checkbox' });
   const message = el('div', {}, from && status(`There's no account called ${from.name} yet. Type the password again to make it.`, 'wait'));
   const go = el('button', { class: 'btn go', type: 'submit' }, icon(ICON.userPlus), 'Make my account');
   const form = el('form', { class: 'narrow' },
@@ -5050,7 +5053,7 @@ function createPage() {
     ...birthday.nodes,
     emailField,
     el('label', { class: 'check' }, remember, 'Keep me signed in on this computer'),
-    el('p', { class: 'soft' }, 'By making an account you agree to the ', el('a', { href: '/terms' }, 'Terms'), '.'),
+    el('label', { class: 'check' }, agree, 'I agree to the ', el('a', { href: '/terms' }, 'Terms')),
     el('div', { class: 'form-actions' }, go),
     message);
   form.addEventListener('submit', async (e) => {
@@ -5066,7 +5069,8 @@ function createPage() {
       ? 'A name is 3 to 20 letters, digits or underscores, with at least one letter.'
       : passwordProblem(password.value, n) || (password.value !== again.value ? "The passwords don't match." : null)
         || birthday.check()
-        || (birthday.under13() || validEmail(email.value) ? null : 'Type your email: the Hub mails it a code to prove it is yours.');
+        || (birthday.under13() || validEmail(email.value) ? null : 'Type your email: the Hub mails it a code to prove it is yours.')
+        || (agree.checked ? null : 'Agree to the Terms first.');
     if (problem) return say(problem, 'error');
     go.disabled = true;
     try {

@@ -356,6 +356,9 @@ pub(crate) async fn add_comment(
     let Some(text) = crate::filter::clean(text) else {
         return Err((StatusCode::BAD_REQUEST, "that comment isn't allowed".into()));
     };
+    let Some(text) = crate::family::public_text(&db, &new.player_id, text) else {
+        return Err((StatusCode::FORBIDDEN, "chat is off for this account".into()));
+    };
     let now = now();
     db.execute(
         "INSERT INTO game_comments (game_id, player_id, text, time) VALUES (?1, ?2, ?3, ?4)",

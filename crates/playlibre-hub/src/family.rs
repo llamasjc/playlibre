@@ -357,6 +357,14 @@ pub fn may_message(db: &Connection, from_id: &str, to_id: &str) -> bool {
     allows(to, from_id, to_id) && allows(from, to_id, from_id)
 }
 
+pub(crate) fn public_text(db: &Connection, player_id: &str, text: String) -> Option<String> {
+    match chat_level(db, player_id) {
+        Chat::Off => None,
+        Chat::Strict => Some(crate::strict_filter(&text)),
+        Chat::Standard => Some(text),
+    }
+}
+
 pub fn may_friend(db: &Connection, player_id: &str) -> bool {
     settings_of(db, player_id).friend_requests
 }
