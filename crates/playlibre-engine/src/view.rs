@@ -1579,6 +1579,11 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         .build(),
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    commands.spawn((
+        SkyFill,
+        DirectionalLight { illuminance: 0.0, shadow_maps_enabled: false, ..default() },
+        Transform::from_xyz(0.0, 1.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+    ));
     commands.insert_resource(ClearColor(Color::srgb(0.42, 0.66, 0.96)));
 }
 
@@ -1594,6 +1599,9 @@ fn cylinder_mesh(sides: u32) -> Mesh {
 /// The world's main light, moved by the time of day.
 #[derive(Component)]
 struct Sun;
+
+#[derive(Component)]
+struct SkyFill;
 
 /// How much the 3D view draws, like the reference platform's graphics quality: 1 is the
 /// least and 10 everything. On automatic it steps down when frames come
@@ -1667,6 +1675,7 @@ impl GraphicsQuality {
     }
 
     const SETTLE: f32 = 3.0;
+    const LOOK_FLOOR: u8 = 4;
     const RETRY: f32 = 30.0;
     const RETRY_MAX: f32 = 300.0;
 
@@ -1766,6 +1775,15 @@ impl GraphicsQuality {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
+        if self.slow_for > 4.0
+            && self.level == 1
+            && self.squeeze <= self.squeeze_floor()
+            && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
+        {
+            self.look = Some(look - 1);
+            self.hold(Self::SETTLE);
+            return true;
+        }
         if self.slow_for > 3.0 && self.level == 1 && self.squeeze > self.squeeze_floor() {
             self.squeeze = (self.squeeze - 0.15).max(self.squeeze_floor());
             self.slow_for = 0.0;
@@ -1821,12 +1839,16 @@ impl GraphicsQuality {
 
     /// Shadow cascades, and the size of each one's map.
     pub fn shadow_detail(&self) -> (usize, usize) {
-        if self.phone || WEBGL {
+        if self.phone {
             return if self.look() >= 8 { (2, 2048) } else { (1, 1024) };
         }
+        if WEBGL {
+            return (1, if self.look() >= 7 { 4096 } else { 2048 });
+        }
         match self.look() {
-            0..=5 => (1, 1024),
-            6 => (2, 1024),
+            0..=4 => (1, 1024),
+            5 => (1, 2048),
+            6 => (2, 2048),
             7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
@@ -1842,7 +1864,7 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.look() < if self.phone { 8 } else { 7 } {
+        if self.look() < if self.phone { 8 } else { 5 } {
             bevy::light::ShadowFilteringMethod::Hardware2x2
         } else {
             bevy::light::ShadowFilteringMethod::Gaussian
@@ -1854,10 +1876,13 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        match (self.phone || WEBGL, self.look()) {
+        if WEBGL && !self.phone {
+            return far.min(if self.look() >= 8 { 220.0 } else { 150.0 });
+        }
+        match (self.phone, self.look()) {
             (true, 0..=7) => far.min(160.0),
-            (false, 0..=7) => far.min(350.0),
-            _ if WEBGL => far.min(300.0),
+            (false, 0..=6) => far.min(200.0),
+            (false, 7) => far.min(350.0),
             _ => far,
         }
     }
@@ -2238,10 +2263,11 @@ fn sky_reflection(
     bevy::light::EnvironmentMapLight { diffuse_map: dark.diffuse_map, ..gradient }.with_intensity(intensity)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_lighting(
     engine: NonSend<EngineState>,
-    mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
+    mut sun: Query<(&mut DirectionalLight, &mut Transform), (With<Sun>, Without<SkyFill>)>,
+    mut fill: Query<&mut DirectionalLight, (With<SkyFill>, Without<Sun>)>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
@@ -2319,7 +2345,9 @@ fn update_lighting(
     // platform: a game that keeps Ambient bright has bright nights. 0.5 grey
     // is the normal amount; coloured ambient tints the shadows.
     let strongest = tint.r.max(tint.g).max(tint.b);
-    let ambient_brightness = 400.0 * strongest * 5.0 * exposure;
+    let ambient_total = 400.0 * strongest * 5.0 * exposure;
+    let ambient_brightness = ambient_total * (1.0 - SKY_FILL);
+    let fill_lux = ambient_total * SKY_FILL * 2.0 * std::f32::consts::PI;
     // By day the sky's blue tints the shadows a hint. Only a hint, and none
     // at night: the ambient colour is the game's, and a stronger sky tint
     // made shaded sides grey-blue whatever colour they were.
@@ -2421,6 +2449,25 @@ fn update_lighting(
             *transform = wanted;
         }
     }
+    let zenith = look.zenith.to_srgba();
+    let top = zenith.red.max(zenith.green).max(zenith.blue).max(0.01);
+    let blue = 0.3 * look.daylight;
+    let fill_colour = shifted(
+        Color::srgb(
+            1.0 - blue + blue * zenith.red / top,
+            1.0 - blue + blue * zenith.green / top,
+            1.0 - blue + blue * zenith.blue / top,
+        ),
+        shift_bottom,
+    );
+    for mut light in &mut fill {
+        if (light.illuminance - fill_lux).abs() > 0.5 {
+            light.illuminance = fill_lux;
+        }
+        if light.color != fill_colour {
+            light.color = fill_colour;
+        }
+    }
     if clear.0 != sky {
         clear.0 = sky;
     }
@@ -2436,7 +2483,7 @@ fn update_lighting(
         }
         return;
     }
-    let shine = ambient_brightness * 1.5 * specular;
+    let shine = ambient_total * 1.5 * specular;
     reflected.update(&mut images, &mut commands, &mut cameras, &look, shine);
 }
 
@@ -2534,6 +2581,8 @@ pub fn night_ambient(
 
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
+
+const SKY_FILL: f32 = 0.35;
 
 /// How much of the outdoor ambient is left at midnight.
 const NIGHT_OUTDOOR: f32 = 0.55;
@@ -3170,7 +3219,7 @@ fn use_mesh_textures(
                         let pool =
                             bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
                         let task = pool.spawn(async move {
-                            crate::picture_stream::load_start(&name, bevy::image::ImageSampler::linear())
+                            crate::picture_stream::load_start(&name, crate::pictures::sharp_sampler(false))
                         });
                         cache.loading.insert(texture.0.clone(), task);
                     }
@@ -4490,7 +4539,6 @@ fn sync_decals(
     mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
     own: Res<SelfFade>,
 ) {
-    use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
     let Some(meshes) = meshes else { return };
     let tree = engine.tree.borrow();
 
@@ -4656,15 +4704,7 @@ fn sync_decals(
                 .loaded
                 .entry(key)
                 .or_insert_with(|| {
-                    let sampler = if look.tiles.is_some() {
-                        ImageSampler::Descriptor(ImageSamplerDescriptor {
-                            address_mode_u: ImageAddressMode::Repeat,
-                            address_mode_v: ImageAddressMode::Repeat,
-                            ..ImageSamplerDescriptor::linear()
-                        })
-                    } else {
-                        ImageSampler::linear()
-                    };
+                    let sampler = crate::pictures::sharp_sampler(look.tiles.is_some());
                     let (image, full) = crate::picture_stream::load_start(&look.picture, sampler.clone())?;
                     let handle = images.add(image);
                     stream.add(handle.id(), &look.picture, sampler, images.get(&handle)?, full);

@@ -26,7 +26,7 @@ impl Plugin for EffectsPlugin {
         app.init_resource::<Emitters>()
             .init_resource::<StageMaterials>()
             .init_resource::<Highlights>()
-            .add_plugins(crate::on_top::OnTopPlugin)
+            .add_plugins((crate::on_top::OnTopPlugin, crate::shadow_fade::ShadowFadePlugin))
             .add_systems(Startup, setup_effect_meshes)
             .add_systems(Update, (update_particles, sync_highlights).after(EngineSet::Sync));
     }

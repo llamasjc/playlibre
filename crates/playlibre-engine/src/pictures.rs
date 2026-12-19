@@ -814,6 +814,21 @@ pub fn full_side(width: u32, height: u32) -> u32 {
 }
 
 #[cfg(feature = "view")]
+pub fn sharp_sampler(repeat: bool) -> ImageSampler {
+    let mode = if repeat {
+        bevy::image::ImageAddressMode::Repeat
+    } else {
+        bevy::image::ImageAddressMode::ClampToEdge
+    };
+    ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+        address_mode_u: mode,
+        address_mode_v: mode,
+        anisotropy_clamp: 8,
+        ..bevy::image::ImageSamplerDescriptor::linear()
+    })
+}
+
+#[cfg(feature = "view")]
 pub fn decode_for_view_at(bytes: &[u8], sampler: ImageSampler, side: u32) -> Option<(Image, u32)> {
     let image = decode(bytes, ImageSampler::Default)?;
     let (width, height) = (image.width(), image.height());
