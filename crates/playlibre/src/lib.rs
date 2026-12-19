@@ -697,6 +697,11 @@ fn open(args: Vec<String>) {
                     } else {
                         bevy::window::WindowMode::Windowed
                     },
+                    present_mode: if MOBILE {
+                        bevy::window::PresentMode::AutoVsync
+                    } else {
+                        bevy::window::PresentMode::Mailbox
+                    },
                     // iPhones and iPads: no status bar, the home bar fades away
                     // while playing, and swipes in from an edge reach the game
                     // first (a second swipe still goes home), as in other games.
@@ -765,9 +770,9 @@ fn open(args: Vec<String>) {
                 100,
             )),
         })
-        .add_systems(Last, cap_frame_rate)
         .add_systems(Update, follow_lifecycle);
     }
+    app.add_systems(Last, cap_frame_rate);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(
         PreUpdate,
@@ -819,7 +824,12 @@ fn cap_frame_rate(
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.
     let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
-    if let Some(frame) = power::frame_time(saving, hz, scrolling)
+    let frame = if MOBILE {
+        power::frame_time(saving, hz, scrolling)
+    } else {
+        Some(std::time::Duration::from_micros(950_000_000 / hz.max(1) as u64))
+    };
+    if let Some(frame) = frame
         && let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed()))
     {
         std::thread::sleep(rest);
