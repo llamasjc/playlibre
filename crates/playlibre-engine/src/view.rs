@@ -1616,7 +1616,7 @@ pub struct GraphicsQuality {
     /// Automatic turned edge smoothing off; it stays off until a manual pick.
     smoothing_dropped: bool,
     look: Option<u8>,
-    applied: Option<(u8, u8, bool)>,
+    applied: Option<(u8, bool)>,
     upscaled: bool,
     /// A phone or tablet: see [`GraphicsQuality::phone`].
     phone: bool,
@@ -1910,7 +1910,7 @@ impl GraphicsQuality {
     }
 
     pub fn temporal(&self) -> bool {
-        self.upscaled && !self.software && !WEB && self.look() >= 3
+        self.upscaled && !self.auto && !self.software && !WEB && self.look() >= 3
     }
 
     pub fn sharpen(&self) -> bool {
@@ -2048,13 +2048,13 @@ fn auto_quality(
     }
     let look = quality.look();
     let upscaled = quality.upscaled;
-    if quality.applied == Some((quality.level, look, upscaled)) {
+    if quality.applied == Some((look, upscaled)) {
         return;
     }
     if quality.auto && look < 4 {
         quality.smoothing_dropped = true;
     }
-    quality.applied = Some((quality.level, look, upscaled));
+    quality.applied = Some((look, upscaled));
     LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let oit = quality.sorted_glass()
         && gpu.is_some_and(|(adapter, device)| {
@@ -5153,6 +5153,9 @@ mod tests {
         let mut low = GraphicsQuality::new(false, 2);
         low.set_upscaled(true);
         assert!(!low.temporal() && low.sharpen());
+        let mut auto = GraphicsQuality::new(true, 8);
+        auto.set_upscaled(true);
+        assert!(!auto.temporal() && auto.sharpen());
     }
 
     #[test]
