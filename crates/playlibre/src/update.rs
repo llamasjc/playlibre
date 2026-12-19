@@ -219,11 +219,36 @@ pub fn on_start(_args: &[String]) {
     }
 }
 
+/// Before anything else runs: an update left from last time, or a newer one
+/// out now, is installed and the new version opened with the same arguments.
+pub fn first(args: &[String]) {
+    if !enabled() || !kind().is_some_and(|k| k != Kind::Android) {
+        return;
+    }
+    if let Some(s) = staged().filter(|s| newer(&s.version, VERSION)) {
+        let tried = std::fs::read_to_string(dir().join("tried")).unwrap_or_default();
+        if tries(&tried, &s.version) >= TRIES {
+            return;
+        }
+        *READY.lock().unwrap() = Some(s);
+    } else {
+        CHECKING.store(true, Ordering::SeqCst);
+        checked_with(Duration::from_secs(5));
+    }
+    let Some(s) = READY.lock().unwrap().clone() else { return };
+    if let Err(why) = install(&s, args) {
+        eprintln!("note: could not update: {why}");
+    }
+}
+
 pub fn start() {
     if !enabled() {
         return;
     }
     std::thread::spawn(|| {
+        if CHECKED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(30 * 60));
+        }
         loop {
             fetch();
             std::thread::sleep(Duration::from_secs(30 * 60));
@@ -239,7 +264,11 @@ fn fetch() {
 }
 
 fn checked() {
-    match check() {
+    checked_with(Duration::from_secs(15));
+}
+
+fn checked_with(wait: Duration) {
+    match check(wait) {
         Ok(found) => {
             *FAILED.lock().unwrap() = None;
             if let Some(s) = found {
@@ -355,12 +384,11 @@ pub fn download_page() -> &'static str {
 
 pub fn restart() -> Result<(), String> {
     let s = READY.lock().unwrap().clone().ok_or("No update is ready")?;
-    install(&s)
+    install(&s, &[])
 }
 
-fn get_small(url: &str) -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+fn get_small(url: &str, wait: Duration) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(wait)).build().into();
     let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
     response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
 }
@@ -417,9 +445,9 @@ fn fresh(json: &serde_json::Value, now: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn check() -> Result<Option<Staged>, String> {
-    let manifest = get_small(&format!("{RELEASES}/latest/download/latest.json"))?;
-    let sig = get_small(&format!("{RELEASES}/latest/download/latest.json.sig"))?;
+fn check(wait: Duration) -> Result<Option<Staged>, String> {
+    let manifest = get_small(&format!("{RELEASES}/latest/download/latest.json"), wait)?;
+    let sig = get_small(&format!("{RELEASES}/latest/download/latest.json.sig"), wait)?;
     verify(&manifest, &sig)?;
     let json: serde_json::Value = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
     fresh(&json, unix_now())?;
@@ -460,16 +488,14 @@ fn check() -> Result<Option<Staged>, String> {
     Ok(Some(Staged { version, file }))
 }
 
-fn install(s: &Staged) -> Result<(), String> {
+fn install(s: &Staged, args: &[String]) -> Result<(), String> {
     let kind = kind().ok_or("not installed")?;
     // The browser downloads the new app; this one keeps running.
     #[cfg(target_os = "android")]
     if kind == Kind::Android {
         return android::open(&s.file.to_string_lossy());
     }
-    if kind != Kind::Deb {
-        note_try(&s.version);
-    }
+    note_try(&s.version);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     match kind {
         Kind::Windows => {
@@ -498,7 +524,12 @@ fn install(s: &Staged) -> Result<(), String> {
                 return Err(e.to_string());
             }
             let _ = std::fs::remove_dir_all(&old);
-            Command::new("open").arg("-n").arg(&app).spawn().map_err(|e| e.to_string())?;
+            let mut open = Command::new("open");
+            open.arg("-n").arg(&app);
+            if !args.is_empty() {
+                open.arg("--args").args(args);
+            }
+            open.spawn().map_err(|e| e.to_string())?;
         }
         Kind::AppImage => {
             let path = PathBuf::from(std::env::var_os("APPIMAGE").ok_or("no AppImage")?);
@@ -511,15 +542,16 @@ fn install(s: &Staged) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
             std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-            Command::new(&path).spawn().map_err(|e| e.to_string())?;
+            Command::new(&path).args(args).spawn().map_err(|e| e.to_string())?;
         }
         Kind::Android => {}
         Kind::Deb => {
             Command::new("sh")
                 .arg("-c")
-                .arg("pkexec apt-get install -y --allow-downgrades \"$1\" && exec /usr/bin/playlibre")
+                .arg("f=$1; shift; pkexec apt-get install -y --allow-downgrades \"$f\"; exec /usr/bin/playlibre \"$@\"")
                 .arg("sh")
                 .arg(&s.file)
+                .args(args)
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
