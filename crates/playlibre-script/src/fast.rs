@@ -24,6 +24,7 @@ pub(crate) struct Members {
     reads: RefCell<Vec<Names>>,
     writes: RefCell<Vec<Names>>,
     kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
+    methods: RefCell<foldhash::HashSet<usize>>,
 }
 
 impl Members {
@@ -48,6 +49,10 @@ impl Members {
 
     pub(crate) fn note_write(&self, class: ClassKind, key: &str, property: Property) {
         Self::note(&self.writes, class, key, property);
+    }
+
+    fn is_method(&self, key: &[u8]) -> bool {
+        self.methods.borrow().contains(&(key.as_ptr() as usize))
     }
 
     fn is_a(&self, class: ClassKind, name: &[u8]) -> Option<bool> {
@@ -136,6 +141,20 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 ffi::lua_pushlightuserdata(state, meta);
                 ffi::lua_pushcclosurek(state, f, name.as_ptr(), 4, None);
                 ffi::lua_rawsetfield(state, 5, name.as_ptr());
+            }
+            {
+                let props: foldhash::HashSet<&str> =
+                    Property::ALL.iter().map(|p| names::property_name(*p)).collect();
+                let mut methods = (*(host as *const Host)).fast.methods.borrow_mut();
+                ffi::lua_pushnil(state);
+                while ffi::lua_next(state, 5) != 0 {
+                    if let Some(k) = text_at(state, -2)
+                        && !std::str::from_utf8(k).is_ok_and(|k| props.contains(k))
+                    {
+                        methods.insert(k.as_ptr() as usize);
+                    }
+                    ffi::lua_pop(state, 1);
+                }
             }
             ffi::lua_setreadonly(state, 5, methods_readonly);
             ffi::lua_rawgetfield(state, 4, c"__mlua_index".as_ptr());
@@ -309,6 +328,14 @@ unsafe fn push_with(state: *mut ffi::lua_State, value: Read, types: c_int) -> bo
 
 unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
     unsafe {
+        let host = &*(ffi::lua_touserdata(state, HOST) as *const Host);
+        if key(state).is_some_and(|k| host.fast.is_method(k)) {
+            ffi::lua_settop(state, 2);
+            ffi::lua_pushvalue(state, 2);
+            if ffi::lua_rawget(state, METHODS) != ffi::LUA_TNIL {
+                return 1;
+            }
+        }
         if let Some((id, host)) = instance(state)
             && let Some(key) = key(state)
             && let Some(value) = read(host, id, key)

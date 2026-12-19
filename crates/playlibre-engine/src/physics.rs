@@ -728,8 +728,8 @@ struct Rest {
 /// Steps a part must stand still before it falls asleep.
 const SLEEP_STEPS: u32 = 20;
 /// How far a part may drift (studs, degrees) and still count as still.
-const STILL_MOVE: f32 = 0.01;
-const STILL_TURN: f32 = 0.2;
+const STILL_MOVE: f32 = 0.05;
+const STILL_TURN: f32 = 1.0;
 /// Below this speed (studs or radians a second) a part on something is
 /// settling: the solver leaves resting parts a little speed it never uses.
 const REST_SPEED: f32 = 0.5;
@@ -1148,6 +1148,11 @@ impl Physics {
         self.rest.get(&root).is_some_and(|r| r.still >= SLEEP_STEPS)
     }
 
+    /// A loose part settling, moved a hair by the solver: it wakes nothing.
+    fn settling(&self, id: InstanceId) -> bool {
+        self.velocity(id).length() < REST_SPEED && self.spins.get(&id).is_none_or(|v| v.length() < REST_SPEED)
+    }
+
     /// Wakes `id`'s welded group (something pushed it).
     fn wake(&mut self, id: InstanceId) {
         let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
@@ -1187,13 +1192,15 @@ impl Physics {
         let moved: Vec<InstanceId> = moved
             .iter()
             .copied()
-            .filter(|id| {
-                self.rest.contains_key(id)
-                    || tree.is_destroyed(*id).unwrap_or(true)
-                    || tree.get_bool(*id, Property::CanCollide) != Some(false)
+            .filter(|id| match self.rest.get(id) {
+                Some(r) => r.still >= SLEEP_STEPS || !self.settling(*id),
+                None => {
+                    tree.is_destroyed(*id).unwrap_or(true)
+                        || tree.get_bool(*id, Property::CanCollide) != Some(false)
+                }
             })
             .collect();
-        let all = epoch != self.moved_read.0 || moved.len() > 4096;
+        let all = epoch != self.moved_read.0 || moved.len() > 16384;
         let mut woken = Vec::new();
         if !all && self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
             let bounds = |id: InstanceId, grow: f32| {
@@ -1244,12 +1251,6 @@ impl Physics {
                         continue;
                     }
                     woken.push(*id);
-                } else if self.rest.contains_key(id)
-                    && self.velocity(*id).length() < REST_SPEED
-                    && self.spins.get(id).is_none_or(|v| v.length() < REST_SPEED)
-                {
-                    // (A loose part settling, moved a hair by the solver, wakes nothing.)
-                    continue;
                 }
                 let Some((lo, hi)) = bounds(*id, 1.0) else { continue };
                 let meets = |(s, slo, shi): &&Sleeper| {
@@ -1359,7 +1360,9 @@ impl Physics {
             .filter_map(|id| {
                 let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
                 let speed = self.velocity(root).length();
-                (speed > 0.3 || self.held.contains(&id)).then(|| bounds(id, speed * 0.1 + 0.5)).flatten()
+                (speed > REST_SPEED || self.held.contains(&id))
+                    .then(|| bounds(id, speed * 0.1 + 0.5))
+                    .flatten()
             })
             .collect();
         for id in sleepers {

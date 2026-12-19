@@ -264,8 +264,8 @@ impl UserData for CollectionService {
             get_tags(lua, instance_arg(&inst, methods::GET_TAGS)?)
         });
         m.add_method(methods::GET_TAGGED, |lua, _, tag: String| {
-            let ids = host(lua).tree.borrow().tagged(&tag);
-            ids.into_iter().map(|id| push_instance(lua, id)).collect::<mlua::Result<Vec<_>>>()
+            let ids = host(lua).tree.borrow().tagged_shared(&tag);
+            ids.iter().map(|&id| push_instance(lua, id)).collect::<mlua::Result<Vec<_>>>()
         });
         m.add_method(methods::GET_INSTANCE_ADDED_SIGNAL, |lua, _, tag: String| {
             Ok(Signal(SignalKind::TagAdded(intern(lua, &tag))))
