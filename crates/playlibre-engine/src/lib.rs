@@ -32,7 +32,6 @@ mod etc;
 mod grass;
 pub mod hinge;
 #[cfg(feature = "view")]
-mod impostors;
 mod kept_joints;
 pub mod labels;
 mod lane;

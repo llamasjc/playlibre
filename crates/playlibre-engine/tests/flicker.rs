@@ -33,6 +33,11 @@ fn map() -> (InstanceTree, Vec<InstanceId>) {
     tree.set(spawn, Property::Position, v(-70.0, 0.5, -70.0)).unwrap();
     tree.set(spawn, Property::Size, v(6.0, 1.0, 6.0)).unwrap();
     tree.set(spawn, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    // Drifting clouds are meant to move.
+    let terrain = tree.terrain_or_make().unwrap();
+    let clouds = tree.create(ClassKind::Clouds, "Clouds").unwrap();
+    tree.set_parent(clouds, Some(terrain)).unwrap();
+    tree.set(clouds, Property::Enabled, PropertyValue::Bool(false)).unwrap();
     let mut nudged = Vec::new();
     for i in 0..400 {
         let id = tree.create(ClassKind::Part, "Brick").unwrap();

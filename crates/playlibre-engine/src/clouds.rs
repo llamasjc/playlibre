@@ -1,5 +1,5 @@
-//! Clouds: a layer high over the world, marched through in a shader on a
-//! ball round the camera. Phones, tablets and the browser get one flat layer.
+//! Clouds: one flat layer high over the world, drawn in a shader on a ball
+//! round the camera.
 
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::camera::visibility::NoFrustumCulling;
@@ -24,8 +24,6 @@ const RADIUS: f32 = 50_000.0;
 /// The layer's bottom and top, in studs.
 const BOTTOM: f32 = 900.0;
 const TOP: f32 = 2100.0;
-/// How much light a stud of full cloud stops.
-const THICKNESS: f32 = 0.03;
 
 /// What the clouds look like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -287,9 +285,8 @@ fn sync_clouds(
             crate::view::sky_at(read(Property::ClockTime, 14.0), read(Property::Brightness, 2.0)),
         )
     };
-    let detail = quality.as_ref().map_or(Some((24, 3)), |q| q.clouds());
-    let shown = cover.zip(detail);
-    let Some((cover, (steps, light_steps))) = shown else {
+    let shown = cover.filter(|_| quality.as_ref().is_none_or(|q| q.clouds()));
+    let Some(cover) = shown else {
         for (_, mut visibility, _) in &mut balls {
             visibility.set_if_neq(Visibility::Hidden);
         }
@@ -302,9 +299,9 @@ fn sync_clouds(
         light_colour: linear(sky.light_colour).truncate().extend(strength),
         horizon: linear(sky.horizon),
         zenith: linear(sky.zenith),
-        shape: Vec4::new(cover.cover, cover.density, time.elapsed_secs(), steps as f32),
-        tint: linear(cover.colour).truncate().extend(light_steps as f32),
-        layer: Vec4::new(BOTTOM, TOP, THICKNESS, 0.0),
+        shape: Vec4::new(cover.cover, cover.density, time.elapsed_secs(), 0.0),
+        tint: linear(cover.colour).truncate().extend(0.0),
+        layer: Vec4::new(BOTTOM, TOP, 0.0, 0.0),
     };
     if let Ok((mut transform, mut visibility, handle)) = balls.single_mut() {
         transform.translation = eye;
