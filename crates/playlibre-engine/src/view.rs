@@ -260,11 +260,6 @@ pub fn cluster_counts() -> (usize, usize, usize) {
     crate::clusters::counts()
 }
 
-/// Far models with a picture, and how many are drawn as one.
-pub fn impostor_counts() -> (usize, usize) {
-    crate::impostors::counts()
-}
-
 /// Clusters formed and broken up since the last call.
 pub fn cluster_churn() -> (usize, usize) {
     crate::clusters::take_churn()
@@ -569,7 +564,7 @@ type PartPieces = (
 /// This does a full pass each frame, which is fine for hundreds of parts.
 /// It will move to the tree's change journal when worlds get bigger.
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
-type MainCamera = (With<Camera3d>, Without<PartLink>, Without<crate::impostors::ShotCamera>);
+type MainCamera = (With<Camera3d>, Without<PartLink>);
 
 fn sync_parts(
     engine: NonSend<EngineState>,
@@ -1049,7 +1044,6 @@ impl Plugin for RenderPlugin {
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
-                    crate::impostors::update,
                     forget_unused_materials,
                 )
                     .chain(),
@@ -1075,7 +1069,6 @@ impl Plugin for RenderPlugin {
         crate::tint::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
-        crate::impostors::build(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -1201,6 +1194,30 @@ pub(crate) struct MaterialTextures {
     snow: Handle<Image>,
     /// Ripples, scrolled along on terrain water so it is seen to flow.
     pub(crate) water: Handle<Image>,
+    ground: [Handle<Image>; 4],
+}
+
+impl MaterialTextures {
+    /// The pixel texture terrain of `material` is drawn with.
+    pub(crate) fn ground(&self, material: Material) -> Option<Handle<Image>> {
+        let i = match material {
+            Material::Water => return None,
+            Material::Sand | Material::Salt | Material::Sandstone | Material::Limestone => 1,
+            Material::Rock
+            | Material::Slate
+            | Material::Basalt
+            | Material::Granite
+            | Material::Cobblestone
+            | Material::Pebble
+            | Material::CrackedLava
+            | Material::Concrete
+            | Material::Asphalt
+            | Material::Pavement => 2,
+            Material::Snow | Material::Ice | Material::Glacier => 3,
+            _ => 0,
+        };
+        Some(self.ground[i].clone())
+    }
 }
 
 /// A unit ramp: full height at +Z, sloping down to -Z.
@@ -1290,14 +1307,50 @@ fn fbm(u: f32, v: f32, cells: u32, octaves: u32, seed: u32) -> f32 {
 /// Pixels across a surface texture (one covers 8 studs: 32 a stud).
 const TEXTURE_SIZE: u32 = 256;
 
+/// Coarse pixels across a terrain texture, which covers 8 studs.
+const GROUND_SIZE: u32 = 64;
+
+/// A terrain texture: a coarse pixel per eighth of a stud, kept sharp by
+/// drawing each one 4 by 4, with a faint line round each 4-stud cell.
+fn ground_texture(shade: impl Fn(u32, u32) -> f32) -> Image {
+    let fine = GROUND_SIZE * 4;
+    make_sized_texture(fine, |u, v| {
+        let (x, y) = ((u * GROUND_SIZE as f32) as u32, (v * GROUND_SIZE as f32) as u32);
+        let cell = GROUND_SIZE / 2;
+        let line = x % cell == 0 || y % cell == 0;
+        shade(x, y) * if line { 0.9 } else { 1.0 }
+    })
+}
+
+fn ground_textures() -> [Image; 4] {
+    let grass = ground_texture(|x, y| {
+        let patch = fbm(x as f32 / GROUND_SIZE as f32, y as f32 / GROUND_SIZE as f32, 4, 2, 43);
+        0.78 + noise(x, y, 47) * 0.16 + patch * 0.1
+    });
+    let sand = ground_texture(|x, y| {
+        let patch = fbm(x as f32 / GROUND_SIZE as f32, y as f32 / GROUND_SIZE as f32, 3, 2, 53);
+        0.86 + noise(x, y, 59) * 0.08 + patch * 0.06
+    });
+    let rock = ground_texture(|x, y| {
+        let blotch = fbm(x as f32 / GROUND_SIZE as f32, y as f32 / GROUND_SIZE as f32, 4, 3, 61);
+        let fine = noise(x / 2, y / 2, 67);
+        0.68 + blotch * 0.22 + fine * 0.1
+    });
+    let snow = ground_texture(|x, y| 0.93 + noise(x, y, 71) * 0.07);
+    [grass, sand, rock, snow]
+}
+
 /// A greyscale texture that tints the part's colour, made from `shade`
 /// (given where in the texture, 0 to 1 each way), smooth and with
 /// mipmaps so it stays calm far away.
 fn make_texture(shade: impl Fn(f32, f32) -> f32) -> Image {
+    make_sized_texture(TEXTURE_SIZE, shade)
+}
+
+fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
     use bevy::asset::RenderAssetUsages;
     use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-    let size = TEXTURE_SIZE;
     let mut level: Vec<f32> = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         for x in 0..size {
@@ -1419,6 +1472,7 @@ fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
         rock: images.add(rock),
         snow: images.add(snow),
         water: images.add(water),
+        ground: ground_textures().map(|i| images.add(i)),
     }
 }
 
@@ -1507,7 +1561,13 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
     commands.spawn((
         Sun,
         bevy::camera::visibility::RenderLayers::from_layers(&[0, SHADOW_LAYER]),
-        DirectionalLight { illuminance: 9_000.0, shadow_maps_enabled: true, ..default() },
+        DirectionalLight {
+            illuminance: 9_000.0,
+            shadow_maps_enabled: true,
+            shadow_depth_bias: 0.08,
+            shadow_normal_bias: 3.0,
+            ..default()
+        },
         // Three shadow cascades instead of four: each one draws every part
         // again, which a big map can't afford.
         bevy::light::CascadeShadowConfigBuilder {
@@ -1751,20 +1811,20 @@ impl GraphicsQuality {
     }
 
     fn index(&self) -> usize {
-        usize::from(self.level.clamp(1, Self::MAX) - 1)
+        usize::from(self.look().clamp(1, Self::MAX) - 1)
     }
 
     /// Whether the sun casts shadows.
     pub fn shadows(&self) -> bool {
-        self.level >= 5
+        self.look() >= 5
     }
 
     /// Shadow cascades, and the size of each one's map.
     pub fn shadow_detail(&self) -> (usize, usize) {
         if self.phone || WEBGL {
-            return if self.level >= 8 { (2, 2048) } else { (1, 1024) };
+            return if self.look() >= 8 { (2, 2048) } else { (1, 1024) };
         }
-        match self.level {
+        match self.look() {
             0..=5 => (1, 1024),
             6 => (2, 1024),
             7 => (2, 2048),
@@ -1794,7 +1854,7 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        match (self.phone || WEBGL, self.level) {
+        match (self.phone || WEBGL, self.look()) {
             (true, 0..=7) => far.min(160.0),
             (false, 0..=7) => far.min(350.0),
             _ if WEBGL => far.min(300.0),
@@ -1805,14 +1865,14 @@ impl GraphicsQuality {
     /// Whether shiny parts reflect the sky. A phone or tablet below level 5
     /// leaves it out.
     pub fn sky_reflections(&self) -> bool {
-        !self.phone || self.level >= 5
+        !self.phone || self.look() >= 5
     }
 
     /// How soon small parts stop being drawn while playing, as a share of
     /// the usual distance: a phone or tablet at the lower levels leaves
     /// them out sooner, where they are only a few pixels anyway.
     pub fn small_part_reach(&self) -> f32 {
-        match (self.phone, self.level) {
+        match (self.phone, self.look()) {
             (true, 0..=3) => 0.5,
             (true, 4..=6) => 0.7,
             _ => 1.0,
@@ -1823,12 +1883,12 @@ impl GraphicsQuality {
     /// rough copy (see [`crate::mesh_files::Model::simplified`]); sooner on
     /// a phone or tablet below level 8.
     pub fn far_model(&self) -> f32 {
-        if self.phone && self.level < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
+        if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
     }
 
     /// Whether edges are smoothed (MSAA).
     pub fn smoothing(&self) -> bool {
-        self.level >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
+        self.look() >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
     }
 
     fn look(&self) -> u8 {
@@ -1863,7 +1923,7 @@ impl GraphicsQuality {
     }
 
     pub fn sorted_glass(&self) -> bool {
-        !self.phone && !self.software && self.look() >= 6
+        false
     }
 
     pub fn bloom(&self) -> bool {
@@ -1874,21 +1934,9 @@ impl GraphicsQuality {
         self.look() >= if self.phone { 8 } else { 4 }
     }
 
-    /// How the clouds are drawn: steps through them and towards the sun, or
-    /// `Some((0, 0))` for one flat layer. `None` draws none.
-    pub fn clouds(&self) -> Option<(u32, u32)> {
-        let level = self.look();
-        if level <= 1 || self.software {
-            return None;
-        }
-        if self.phone || WEB || level <= 3 {
-            return Some((0, 0));
-        }
-        Some(match level {
-            4..=6 => (24, 3),
-            7 | 8 => (40, 4),
-            _ => (64, 6),
-        })
+    /// Whether clouds are drawn.
+    pub fn clouds(&self) -> bool {
+        !self.software
     }
 
     /// How many point and spot lights are drawn (the nearest ones).
@@ -1901,7 +1949,7 @@ impl GraphicsQuality {
 
     /// How many of the particles emitters ask for are sent out.
     pub fn particles(&self) -> f32 {
-        Self::PARTICLES[self.index()]
+        Self::PARTICLES[usize::from(self.level.clamp(1, Self::MAX) - 1)]
     }
 
     /// How far away emitters still send out particles, in studs.
@@ -1918,7 +1966,7 @@ impl GraphicsQuality {
     /// twice as big across, and from how far four times (see
     /// `terrain_view.rs`). A phone or tablet switches at half the distance.
     pub fn terrain_detail(&self) -> (f32, f32) {
-        match (self.phone, self.level) {
+        match (self.phone, self.look()) {
             (true, _) => (256.0, 512.0),
             (false, 0..=7) => (512.0, 1024.0),
             _ => (768.0, 1536.0),
@@ -1934,11 +1982,12 @@ impl GraphicsQuality {
         if self.phone {
             return 1.0;
         }
-        match self.level {
-            1 => 0.5 * self.squeeze,
-            2 => 0.65,
-            3 => 0.8,
-            _ => 1.0,
+        match (self.auto, self.level) {
+            (_, 1) => 0.5 * self.squeeze,
+            (false, 2) => 0.65,
+            (false, 3) => 0.8,
+            (false, _) => 1.0,
+            (true, level) => (0.5 + 0.1 * f32::from(level)).min(1.0),
         }
     }
 
@@ -1994,7 +2043,7 @@ fn auto_quality(
     } else {
         quality.frame((time.delta_secs() - step.0).max(0.0));
     }
-    if !quality.auto || busy || quality.look.is_none() {
+    if !quality.auto || quality.look.is_none() {
         quality.look = Some(quality.level);
     }
     let look = quality.look();
@@ -2270,7 +2319,7 @@ fn update_lighting(
     // platform: a game that keeps Ambient bright has bright nights. 0.5 grey
     // is the normal amount; coloured ambient tints the shadows.
     let strongest = tint.r.max(tint.g).max(tint.b);
-    let ambient_brightness = 400.0 * strongest * 2.0 * exposure;
+    let ambient_brightness = 400.0 * strongest * 5.0 * exposure;
     // By day the sky's blue tints the shadows a hint. Only a hint, and none
     // at night: the ambient colour is the game's, and a stronger sky tint
     // made shaded sides grey-blue whatever colour they were.

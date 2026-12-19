@@ -36,7 +36,7 @@ fn bloom_and_colour_correction_come_from_lighting() {
     tree.set(cc, Property::Saturation, PropertyValue::Number(0.4)).unwrap();
     tree.set(cc, Property::Contrast, PropertyValue::Number(-0.5)).unwrap();
     let g = grading(&tree);
-    assert_eq!(g.global.post_saturation, 1.4, "not stacked on the default's 1.3");
+    assert_eq!(g.global.post_saturation, 1.4, "not stacked on the default's");
     assert_eq!(g.midtones.contrast, base_grading().midtones.contrast * 0.5);
     tree.set(cc, Property::TintColor, PropertyValue::Color3(Color3::new(1.0, 0.8, 0.6))).unwrap();
     assert!(grading(&tree).global.temperature > 0.0, "an orange tint warms the picture");
@@ -46,15 +46,15 @@ fn bloom_and_colour_correction_come_from_lighting() {
 fn tone_mapping_and_exposure_come_from_lighting() {
     let mut tree = InstanceTree::new();
     let lighting = tree.service(ClassKind::Lighting).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
+    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
     assert_eq!(exposure_compensation(&tree), 0.0);
     let cg = add(&mut tree, ClassKind::Other, lighting);
     tree.set(cg, Property::OtherClass, PropertyValue::String("ColorGradingEffect".into())).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
+    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
     tree.set_extra(cg, "TonemapperPreset", Some(PropertyValue::Number(1.0))).unwrap();
     assert_eq!(tonemapping(&tree), Tonemapping::ReinhardLuminance);
     tree.set_extra(cg, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
+    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
     tree.set_extra(lighting, "ExposureCompensation", Some(PropertyValue::Number(9.0))).unwrap();
     assert_eq!(exposure_compensation(&tree), 3.0);
 }

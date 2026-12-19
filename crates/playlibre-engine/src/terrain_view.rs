@@ -722,6 +722,14 @@ fn mesh_of(mut faces: Faces, middle: Vec3) -> Mesh {
     mesh
 }
 
+fn ground_material(look: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
+    let mut out = material_for(look, textures);
+    if let Some(t) = textures.ground(look.material) {
+        out.base_color_texture = Some(t);
+    }
+    out
+}
+
 /// The colour each terrain material is drawn in.
 pub fn terrain_color(material: Material) -> Color {
     let (r, g, b) = match material {
@@ -1418,7 +1426,7 @@ fn place_chunks(
             let handle = drawn
                 .materials
                 .entry(material)
-                .or_insert_with(|| materials.add(material_for(&look(material), textures)))
+                .or_insert_with(|| materials.add(ground_material(&look(material), textures)))
                 .clone();
             let middle = match whose {
                 Ok((chunk, _)) => chunk_middle(chunk, material),
@@ -1441,6 +1449,9 @@ fn place_chunks(
             } else {
                 let level = level.unwrap_or(0);
                 e.insert((TerrainLevel(level), level_range(level, ranges)));
+                if level > 0 {
+                    e.insert(bevy::light::NotShadowCaster);
+                }
             }
             let e = e.id();
             swap.new.push(e);

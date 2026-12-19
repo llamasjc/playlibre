@@ -83,7 +83,7 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
 
 pub fn base_grading() -> ColorGrading {
     let mut out = ColorGrading::default();
-    out.global.post_saturation = 1.3;
+    out.global.post_saturation = 1.15;
     // Contrast pivots on mid grey in linear light, so any contrast in the
     // shadows pushes everything darker than a quarter grey to pure black:
     // night scenes and shaded sides lost all their colour. Only the
@@ -114,7 +114,7 @@ pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
     let retro = grading_effect(tree).is_some_and(
         |id| matches!(tree.get_extra(id, "TonemapperPreset"), Ok(Some(PropertyValue::Number(n))) if n == 1.0),
     );
-    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::AcesFitted }
+    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::TonyMcMapface }
 }
 
 /// Lighting's ExposureCompensation, in stops.
