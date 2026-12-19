@@ -89,7 +89,8 @@ pub fn pose_joints_and_assemblies(
     tree: &mut InstanceTree,
     dt: f32,
 ) -> (Vec<InstanceId>, Vec<Vec<InstanceId>>) {
-    let (_, on_heads, groups) = pose_joints_with(tree, dt, &|_| true);
+    let ws = tree.workspace();
+    let (_, on_heads, groups) = pose_joints_with(tree, dt, &|_| true, ws);
     (on_heads, groups)
 }
 
@@ -102,19 +103,26 @@ pub fn pose_joints_of(
     dt: f32,
     ours: &dyn Fn(InstanceId) -> bool,
 ) -> (Vec<InstanceId>, Vec<InstanceId>) {
-    let (held, on_heads, _) = pose_joints_with(tree, dt, ours);
+    let ws = tree.workspace();
+    let (held, on_heads, _) = pose_joints_with(tree, dt, ours, ws);
     (held, on_heads)
+}
+
+/// Puts the parts of ours that joints inside `model` hold back where those
+/// joints say, after the body in `model` was posed again.
+pub fn pose_joints_within(tree: &mut InstanceTree, model: InstanceId, ours: &dyn Fn(InstanceId) -> bool) {
+    pose_joints_with(tree, 0.0, ours, model);
 }
 
 fn pose_joints_with(
     tree: &mut InstanceTree,
     dt: f32,
     ours: &dyn Fn(InstanceId) -> bool,
+    within: InstanceId,
 ) -> (Vec<InstanceId>, Vec<InstanceId>, Vec<Vec<InstanceId>>) {
     let mut held = Vec::new();
     let mut on_heads = Vec::new();
-    let ws = tree.workspace();
-    let motors = tree.descendants_of_class(ws, ClassKind::Motor6D);
+    let motors = tree.descendants_of_class(within, ClassKind::Motor6D);
     for motor in motors.into_iter().filter(|m| ours(*m)) {
         let now = tree.get_number(motor, Property::CurrentAngle).unwrap_or(0.0);
         let want = tree.get_number(motor, Property::DesiredAngle).unwrap_or(0.0);
@@ -129,7 +137,7 @@ fn pose_joints_with(
     let mut bodies: HashSet<InstanceId> = HashSet::new();
     let mut rigs = HashMap::new();
     for class in [ClassKind::Weld, ClassKind::Motor6D] {
-        for joint in tree.descendants_of_class(ws, class) {
+        for joint in tree.descendants_of_class(within, class) {
             // A character's own joints: the engine poses its body itself.
             if tree.get_bool(joint, Property::Enabled) != Some(true)
                 || crate::character::is_body_joint_with(tree, joint, &mut rigs)
@@ -155,13 +163,13 @@ fn pose_joints_with(
         }
     }
     if links.is_empty() {
-        return (held, on_heads, assemblies_with(tree, &mut rigs));
+        return (held, on_heads, assemblies_with(tree, within, &mut rigs));
     }
     // Parts a `WeldConstraint` holds together, both ways: one a weld or
     // motor moves takes the others along, as they sit now (a pickaxe welded
     // into a hand by its handle brings its head with it).
     let mut rigid: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
-    for joint in tree.descendants_of_class(ws, ClassKind::WeldConstraint) {
+    for joint in tree.descendants_of_class(within, ClassKind::WeldConstraint) {
         if tree.get_bool(joint, Property::Enabled) != Some(true) {
             continue;
         }
@@ -174,7 +182,7 @@ fn pose_joints_with(
             rigid.entry(b).or_default().push(a);
         }
     }
-    let groups = assemblies_with(tree, &mut rigs);
+    let groups = assemblies_with(tree, within, &mut rigs);
     for parts in &groups {
         let parts = parts.as_slice();
         let root = root_of(tree, parts);
@@ -256,12 +264,16 @@ fn pose_joints_with(
 /// The groups of parts that enabled welds in the workspace join, each with
 /// two or more parts.
 pub fn assemblies(tree: &InstanceTree) -> Vec<Vec<InstanceId>> {
-    assemblies_with(tree, &mut HashMap::new())
+    assemblies_with(tree, tree.workspace(), &mut HashMap::new())
 }
 
 /// [`assemblies`], remembering in `rigs` which models are bodies (see
 /// [`crate::character::is_body_joint_with`]).
-fn assemblies_with(tree: &InstanceTree, rigs: &mut HashMap<InstanceId, bool>) -> Vec<Vec<InstanceId>> {
+fn assemblies_with(
+    tree: &InstanceTree,
+    within: InstanceId,
+    rigs: &mut HashMap<InstanceId, bool>,
+) -> Vec<Vec<InstanceId>> {
     let ws = tree.workspace();
     let in_world = |p: InstanceId| {
         tree.class(p).is_ok_and(|c| c.is_physical())
@@ -279,7 +291,7 @@ fn assemblies_with(tree: &InstanceTree, rigs: &mut HashMap<InstanceId, bool>) ->
         parent.insert(x, r);
         r
     }
-    let welds = JOINT_CLASSES.iter().flat_map(|&c| tree.descendants_of_class(ws, c));
+    let welds = JOINT_CLASSES.iter().flat_map(|&c| tree.descendants_of_class(within, c));
     for weld in welds {
         if tree.get_bool(weld, Property::Enabled) != Some(true)
             || crate::character::is_body_joint_with(tree, weld, rigs)
