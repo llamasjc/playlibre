@@ -24,6 +24,7 @@ or the [latest release](https://github.com/llamasjc/playlibre/releases/latest):
 - **Mac:** `playlibre-…-macos-universal.dmg`
 - **Linux:** `playlibre-…-linux-x86_64.AppImage` or `.deb` (`-aarch64-` for ARM)
 - **Android:** `playlibre-…-android.apk`
+- **Community server:** `playlibre-server-…`, then `playlibre-server server --game <id>`
 
 The app updates itself. Games can also be played in the browser at
 [playlibre.net](https://playlibre.net).

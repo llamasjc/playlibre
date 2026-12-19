@@ -178,7 +178,7 @@ cargo build --release -p playlibre --no-default-features
 ```
 
 It needs no graphics or sound libraries, to build or to run. Releases carry
-it as `playlibre-server-linux-x86_64`.
+it as `playlibre-server-<system>` (Linux, Windows and macOS, x86_64 and ARM).
 
 When a game's script calls `TeleportService:ReserveServer`, its server
 reserves the code on the Hub (`POST /reserve`). Play starts a server for a
