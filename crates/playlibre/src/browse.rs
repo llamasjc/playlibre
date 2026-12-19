@@ -73,6 +73,7 @@ enum WalletAction {
 pub struct Downloaded {
     pub path: std::path::PathBuf,
     pub host: bool,
+    pub edit: bool,
 }
 
 fn is_me(player_id: Option<&str>) -> bool {
@@ -2560,8 +2561,11 @@ impl Platform {
         let game = game.clone();
         let out = self.downloaded.clone();
         std::thread::spawn(move || {
-            let result =
-                crate::hub_assets::get_official(&client, &game).map(|path| Downloaded { path, host });
+            let result = crate::hub_assets::get_official(&client, &game).map(|path| Downloaded {
+                path,
+                host,
+                edit: false,
+            });
             *out.lock().unwrap() = Some(result);
         });
     }
@@ -2594,17 +2598,66 @@ impl Platform {
             let cached = path.exists()
                 && std::fs::read_to_string(&stamp).is_ok_and(|v| v.trim() == version.to_string());
             let result = if cached {
-                Ok(Downloaded { path, host })
+                Ok(Downloaded { path, host, edit: false })
             } else {
                 match client.download(&id, proof.as_ref()) {
                     Ok(text) => crate::hub_assets::write(&path, &text).map(|()| {
                         let _ = std::fs::write(&stamp, version.to_string());
-                        Downloaded { path, host }
+                        Downloaded { path, host, edit: false }
                     }),
-                    Err(_) if offline && path.exists() => Ok(Downloaded { path, host }),
+                    Err(_) if offline && path.exists() => Ok(Downloaded { path, host, edit: false }),
                     Err(e) => Err(e),
                 }
             };
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
+    pub fn get_to_edit(&mut self, game_id: &str) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let hub = self.client().url().to_owned();
+        let known = read_published();
+        let title = known
+            .values()
+            .find(|m| m["hub"] == hub.as_str() && m["game_id"] == game_id)
+            .and_then(|m| m["title"].as_str())
+            .unwrap_or(game_id)
+            .to_owned();
+        self.downloading = Some(title);
+        self.playing_mine = true;
+        self.download_error = None;
+        let client = self.client();
+        let id = game_id.to_owned();
+        let out = self.downloaded.clone();
+        std::thread::spawn(move || {
+            let result = crate::identity().and_then(|me| {
+                let player = me.player_id();
+                let time = playlibre_hub::hub_now_ms();
+                let mine = client.my_games(
+                    &player,
+                    time,
+                    &me.sign(&playlibre_hub::creator_message(&player, time)),
+                )?;
+                let game = mine
+                    .into_iter()
+                    .find(|g| g.game_id == id)
+                    .ok_or_else(|| "That isn't one of your games.".to_owned())?;
+                let proof = playlibre_hub::DownloadProof::new(&id, me.player_id(), |m| me.sign(m));
+                let text = client.download(&id, Some(&proof))?;
+                let path = edit_path(&crate::games_dir(), &game.title);
+                crate::hub_assets::write(&path, &text)?;
+                let mut known = read_published();
+                known.insert(
+                    path.display().to_string(),
+                    json!({ "hub": hub, "game_id": id, "title": game.title }),
+                );
+                std::fs::create_dir_all(data_dir())
+                    .and_then(|_| std::fs::write(published_file(), Json::Object(known).to_string()))
+                    .map_err(|e| e.to_string())?;
+                Ok(Downloaded { path, host: false, edit: true })
+            });
             *out.lock().unwrap() = Some(result);
         });
     }
@@ -2885,6 +2938,18 @@ fn publish_games(hub: &str, mine: Vec<GameInfo>) -> Vec<PublishGame> {
         games.push(PublishGame { game_id: id.to_owned(), title, description: String::new() });
     }
     games
+}
+
+fn edit_path(dir: &std::path::Path, title: &str) -> std::path::PathBuf {
+    let safe: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
+    let safe = match safe.trim() {
+        "" => "game",
+        s => s,
+    };
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{safe}.lrx") } else { format!("{safe} {n}.lrx") }))
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 pub(crate) fn published_files(hub: &str) -> std::collections::HashMap<String, std::path::PathBuf> {

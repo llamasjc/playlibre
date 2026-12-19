@@ -683,6 +683,14 @@ fn follow_link(state: &mut HomeState, platform: &mut Platform, list: &[Entry], n
     }
     let key = match &pending.launch {
         Launch::Join(code) => return Some(Pick::Join { code: code.clone(), name: name.to_owned() }),
+        Launch::Edit(game_id) => {
+            let local = crate::browse::published_files(platform.client().url()).remove(game_id);
+            match local.filter(|path| path.exists()) {
+                Some(path) => return Some(Pick::Edit(Game::File(path))),
+                None => platform.get_to_edit(game_id),
+            }
+            return None;
+        }
         Launch::Play(key) | Launch::Private { game: key, .. } => key.clone(),
     };
     let Some(entry) = list.iter().find(|e| e.key == key).filter(|_| platform.listed()) else {
@@ -998,7 +1006,13 @@ fn start(
     let mut pick = None;
     if let Some(done) = platform.take_download() {
         let game = Game::File(done.path);
-        pick = Some(if done.host { Pick::Host(game) } else { Pick::Play(game) });
+        pick = Some(if done.edit {
+            Pick::Edit(game)
+        } else if done.host {
+            Pick::Host(game)
+        } else {
+            Pick::Play(game)
+        });
     }
     let list = entries(platform);
     if let Some(launched) = follow_link(state, platform, &list, name) {
