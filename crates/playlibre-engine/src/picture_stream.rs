@@ -5,7 +5,7 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 
-pub const START_SIDE: u32 = 128;
+pub const START_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 128 } else { 512 };
 pub const MIN_SIDE: u32 = 32;
 const LOADS: usize = 2;
 const EVERY: f32 = 0.25;
@@ -31,7 +31,14 @@ struct Streamed {
 impl Default for PictureStream {
     fn default() -> Self {
         let phone = cfg!(any(target_os = "android", target_os = "ios"));
-        Self { budget: if phone { 128 << 20 } else { 768 << 20 }, pictures: HashMap::new(), since: EVERY }
+        let budget = if phone {
+            128 << 20
+        } else if cfg!(target_arch = "wasm32") {
+            512 << 20
+        } else {
+            768 << 20
+        };
+        Self { budget, pictures: HashMap::new(), since: EVERY }
     }
 }
 
@@ -192,7 +199,7 @@ pub fn stream_pictures(
         let p = stream.pictures.get_mut(id).unwrap();
         p.want = want;
         let up = want > p.side;
-        let down = want < p.side && (over || want * 4 <= p.side);
+        let down = want < p.side && over;
         if (up || down) && p.loading.is_none() {
             moves.push(((want as f32 / p.side as f32).ln().abs(), *id, want));
         }

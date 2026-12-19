@@ -59,6 +59,8 @@ pub mod seat;
 pub mod sensors;
 pub mod session;
 #[cfg(feature = "view")]
+mod shadow_fade;
+#[cfg(feature = "view")]
 pub mod skins;
 #[cfg(feature = "view")]
 pub mod sky_pictures;
