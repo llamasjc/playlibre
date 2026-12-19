@@ -105,6 +105,55 @@ pub struct Web {
     pub(crate) warm: crate::warm::Warm,
     pub(crate) frames: u32,
     pub(crate) sending: crate::game_menu::Sending,
+    pub(crate) stats: Stats,
+}
+
+#[derive(Default)]
+pub(crate) struct Stats {
+    shown: bool,
+    frames: u32,
+    seconds: f32,
+    text: String,
+}
+
+impl Stats {
+    fn update(&mut self, session: &mut playlibre_engine::PlaySession, dt: f32, quality: &GraphicsQuality) {
+        self.frames += 1;
+        self.seconds += dt;
+        if self.seconds < 0.5 {
+            return;
+        }
+        let t = session.take_frame_times();
+        let per = |s: f64| if t.frames > 0 { s * 1000.0 / f64::from(t.frames) } else { 0.0 };
+        let fps = self.frames as f32 / self.seconds;
+        let frame = 1000.0 / fps.max(0.01);
+        let step = per(t.step_seconds());
+        let (shown, _, clusters) = playlibre_engine::view::cluster_counts();
+        self.text = format!(
+            "{fps:.0} FPS ({frame:.1} ms)\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\nfrom the host {:.1} ms, into the world {:.1} ms\ndrawing and the rest {:.1} ms\n{} instances, {shown} parts shown, {clusters} clusters\ngraphics {}{}",
+            per(t.scripts),
+            per(t.change_events),
+            per(t.physics),
+            per(t.other),
+            per(t.receive),
+            per(t.apply),
+            f64::from(frame) - step,
+            session.runtime().tree().borrow().len(),
+            quality.level,
+            if quality.auto { " (auto)" } else { "" },
+        );
+        self.frames = 0;
+        self.seconds = 0.0;
+    }
+
+    fn draw(&self, ctx: &egui::Context) {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stats")));
+        let at = ctx.content_rect().left_bottom() + egui::vec2(8.0, -8.0);
+        let galley = painter.layout_no_wrap(self.text.clone(), egui::FontId::monospace(12.0), Color32::WHITE);
+        let rect = egui::Align2::LEFT_BOTTOM.anchor_size(at, galley.size()).expand(5.0);
+        painter.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
+        painter.galley(rect.min + egui::vec2(5.0, 5.0), galley, Color32::WHITE);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,7 +276,14 @@ pub fn play_ui(
             if !web.paused && i.consume_key(Modifiers::NONE, Key::Tab) {
                 web.players_shown = !web.players_shown;
             }
+            if i.consume_key(Modifiers::SHIFT, Key::F1) || i.consume_key(Modifiers::SHIFT, Key::F11) {
+                web.stats.shown = !web.stats.shown;
+            }
         });
+    }
+    if web.stats.shown {
+        web.stats.update(session, time.delta_secs(), &quality);
+        web.stats.draw(&ctx);
     }
     let gui_root = session.player_gui();
     // A script may have moved the keyboard to another text box, or away.
