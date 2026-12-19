@@ -574,8 +574,6 @@ fn use_documents() {
 }
 
 pub fn run() {
-    #[cfg(feature = "app")]
-    report::catch_panics();
     #[cfg(target_os = "ios")]
     use_documents();
     #[cfg(feature = "app")]
@@ -583,10 +581,17 @@ pub fn run() {
     #[cfg(not(feature = "app"))]
     let phone_args = Vec::new;
     let args: Vec<String> = if MOBILE { phone_args() } else { std::env::args().skip(1).collect() };
-    if matches!(
+    let terminal = matches!(
         args.first().map(String::as_str),
-        Some("server" | "shapes" | "test" | "help" | "--help" | "-h")
-    ) {
+        Some("server" | "starters" | "shapes" | "test" | "help" | "--help" | "-h")
+    );
+    #[cfg(feature = "app")]
+    if !MOBILE && !terminal && smoke::seconds().is_none() {
+        let _ = std::panic::catch_unwind(|| update::first(&args));
+    }
+    #[cfg(feature = "app")]
+    report::catch_panics();
+    if terminal {
         attach_terminal();
     }
     if server::dispatch(&args) {
