@@ -3,6 +3,10 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.56 (2026-12-19)
+
+- **Fixes:** the Hub server and dedicated servers build again.
+
 ## 0.1.55 (2026-12-19)
 
 - **Emoji** are drawn in colour.
