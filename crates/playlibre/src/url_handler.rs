@@ -16,6 +16,7 @@ use std::time::Instant;
 pub enum Launch {
     Join(String),
     Play(String),
+    Edit(String),
     /// A private server: the game and the server's code.
     Private {
         game: String,
@@ -61,6 +62,7 @@ pub fn parse(link: &str) -> Option<Launch> {
     match action.to_ascii_lowercase().as_str() {
         "join" => Some(Launch::Join(value.to_owned())),
         "play" => Some(Launch::Play(value.to_owned())),
+        "edit" => Some(Launch::Edit(value.to_owned())),
         "private" => {
             let (game, code) = value.rsplit_once(':')?;
             Some(Launch::Private { game: game.to_owned(), code: code.to_owned() })
@@ -193,6 +195,7 @@ mod tests {
             parse("playlibre://private/x7k2q%3Aabc"),
             Some(Launch::Private { game: "x7k2q".into(), code: "abc".into() })
         );
+        assert_eq!(parse("playlibre://edit/x7k2q"), Some(Launch::Edit("x7k2q".into())));
         assert_eq!(parse("playlibre:join/a%2Fb"), Some(Launch::Join("a/b".into())));
         assert_eq!(parse("playlibre://join/caf%C3%A9"), Some(Launch::Join("café".into())));
     }

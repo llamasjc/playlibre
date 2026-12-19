@@ -4594,7 +4594,9 @@ function creatorPage() {
       el('div', { class: 'mini' }, gameIcon(64, 64, info.game_id, info)),
       el('div', {}, el('h1', { class: 'title' }, info.title),
         el('div', { class: 'soft' }, `${info.private ? 'Private' : 'Public'} · version ${info.version} · ${ago(info.updated_secs_ago)}`)),
-      !info.private && el('a', { class: 'chip', href: gameHrefOf(info.game_id, info.number, info.title) }, icon(ICON.play), 'View')));
+      el('div', { class: 'buttons' },
+        el('button', { class: 'chip', onclick: () => launch(appLink('edit', info.game_id), `Opening ${info.title}.`) }, icon(ICON.hammer), 'Edit'),
+        !info.private && el('a', { class: 'chip', href: gameHrefOf(info.game_id, info.number, info.title) }, icon(ICON.play), 'View'))));
     out.push(el('div', { class: 'hats' }, [['', 'Numbers'], ['settings', 'Settings'], ['hosts', 'Hosts'], ['passes', 'Passes'], ['products', 'Products'], ['versions', 'Versions'], ['badges', 'Badges'], ['data', 'Data']].map(([t, label]) =>
       el('a', { class: `chip${tab === t ? ' on' : ''}`, href: t ? `${base}/${t}` : base }, label))));
     if (tab === 'settings') { out.push(settingsTab(info)); return out; }
