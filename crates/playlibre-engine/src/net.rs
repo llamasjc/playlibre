@@ -5674,6 +5674,9 @@ impl PlaySession {
             self.collect(errors);
         }
         self.pose_character(index, input, dt);
+        crate::weld::pose_joints_within(&mut tree.borrow_mut(), c.model, &|id| {
+            !joined.back.contains_key(&id)
+        });
         if !joined.owning {
             return;
         }

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{
-    ClassKind, EnumValue, InstanceId, InstanceTree, ModelStreamingMode, Property, PropertyValue,
-    StreamOutBehavior, Vec3,
+    CFrame, ClassKind, EnumValue, InstanceId, InstanceTree, ModelStreamingMode, Property, PropertyValue,
+    Rotation, StreamOutBehavior, Vec3,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -1396,6 +1396,70 @@ fn a_tool_a_joined_players_script_welds_into_the_hand_shows_there() {
     let head = at(tree.find_first_child(tool, "PickHead").unwrap().unwrap());
     assert!((handle - arm).length() < 2.0, "the handle is at {handle:?}, the hand at {arm:?}");
     assert!((head - handle).length() < 1.4, "the head is at {head:?}, the handle at {handle:?}");
+}
+
+/// A joined player's script swings the arm holding a welded pickaxe: the
+/// pickaxe stays in the hand on every frame, not a frame behind it.
+#[test]
+fn a_welded_tool_stays_in_a_swinging_hand() {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(100.0, 1.0, 100.0));
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let source = r#"
+        local char = game:GetService("Players").LocalPlayer.CharacterAdded:Wait()
+        local hand = char:WaitForChild("Right Arm")
+        local shoulder = char:FindFirstChild("Right Shoulder", true)
+        local tool = Instance.new("Model")
+        tool.Name = "HeldPickaxe"
+        local handle = Instance.new("Part")
+        handle.Name = "Handle"
+        handle.Size = Vector3.new(0.2, 2.6, 0.2)
+        handle.CanCollide = false
+        handle.Massless = true
+        handle.Parent = tool
+        local w = Instance.new("Weld")
+        w.Part0, w.Part1 = hand, handle
+        w.C0 = CFrame.new(0, -hand.Size.Y / 2 + 0.1, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+        w.C1 = CFrame.new(0, -0.95, 0)
+        w.Parent = handle
+        tool.Parent = char
+        local t = 0
+        game:GetService("RunService").PreSimulation:Connect(function(dt)
+            t += dt
+            shoulder.Transform = CFrame.Angles(0, 0, 3 * math.sin(t * 8))
+        end)
+    "#;
+    code(&mut tree, ClassKind::LocalScript, starter, "Pickaxe", source);
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        g.character().is_some_and(|c| find(g, |_| c.model, "HeldPickaxe").is_some())
+    });
+    let mut worst = 0.0f32;
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        let character = guest.character().unwrap();
+        let tree = guest.runtime().tree().borrow();
+        let cf = |id| {
+            CFrame::new(
+                tree.get_vec3(id, Property::Position).unwrap(),
+                Rotation::from_orientation(tree.get_vec3(id, Property::Orientation).unwrap()),
+            )
+        };
+        let arm = tree.find_first_child(character.model, "Right Arm").unwrap().unwrap();
+        let tool = tree.find_first_child(character.model, "HeldPickaxe").unwrap().unwrap();
+        let handle = tree.find_first_child(tool, "Handle").unwrap().unwrap();
+        let weld = tree.find_first_child_of_class(handle, ClassKind::Weld).unwrap().unwrap();
+        let want = cf(arm)
+            * playlibre_engine::weld::joint_offset(&tree, weld, false)
+            * playlibre_engine::weld::joint_offset(&tree, weld, true).inverse();
+        worst = worst.max((want.pos - cf(handle).pos).length());
+    }
+    assert!(worst < 0.05, "the handle was {worst} from the hand");
 }
 
 /// The host tells joined computers what its clock reads, so a moment the
