@@ -31,7 +31,6 @@ mod etc;
 #[cfg(feature = "view")]
 mod grass;
 pub mod hinge;
-#[cfg(feature = "view")]
 mod kept_joints;
 pub mod labels;
 mod lane;
