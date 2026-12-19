@@ -270,6 +270,10 @@ $('game').addEventListener('mousedown', (e) => {
   if (e.button === 1) e.preventDefault();
 });
 
+addEventListener('keydown', (e) => {
+  if (e.key === 'F1' || (e.shiftKey && e.key === 'F11')) e.preventDefault();
+});
+
 async function main() {
   const gameId = new URLSearchParams(location.search).get('game') || '';
   if (!gameId) {
