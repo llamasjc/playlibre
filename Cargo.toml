@@ -102,6 +102,51 @@ opt-level = 3
 [profile.web.package.glam]
 opt-level = 3
 
+[profile.web.package.mlua]
+opt-level = 3
+
+[profile.web.package.mlua-sys]
+opt-level = 3
+
+[profile.web.package.bevy_ecs]
+opt-level = 3
+
+[profile.web.package.bevy_render]
+opt-level = 3
+
+[profile.web.package.bevy_pbr]
+opt-level = 3
+
+[profile.web.package.bevy_camera]
+opt-level = 3
+
+[profile.web.package.bevy_light]
+opt-level = 3
+
+[profile.web.package.bevy_transform]
+opt-level = 3
+
+[profile.web.package.bevy_core_pipeline]
+opt-level = 3
+
+[profile.web.package.bevy_tasks]
+opt-level = 3
+
+[profile.web.package.wgpu]
+opt-level = 3
+
+[profile.web.package.wgpu-core]
+opt-level = 3
+
+[profile.web.package.wgpu-hal]
+opt-level = 3
+
+[profile.web.package.egui]
+opt-level = 3
+
+[profile.web.package.epaint]
+opt-level = 3
+
 [profile.ci]
 inherits = "release"
 lto = false
