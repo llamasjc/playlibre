@@ -103,6 +103,15 @@ fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
     }
 }
 
+/// Whether a living humanoid moves `root`.
+fn walks(tree: &InstanceTree, root: InstanceId) -> bool {
+    tree.parent(root)
+        .ok()
+        .flatten()
+        .and_then(|model| tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten())
+        .is_some_and(|h| tree.get_number(h, Property::Health).is_some_and(|hp| hp > 0.0))
+}
+
 /// Turns an orientation in degrees (Y, then X, then Z) into a rotation.
 /// How far a humanoid's legs reach below its root part: the reference platform's
 /// `HipHeight` for an R15 rig, else the lowest of the rig's other parts.
@@ -217,6 +226,9 @@ struct Body {
     hip: f32,
     /// The steepest ground it stands on, as the cosine of the slope.
     slope: f32,
+    /// A living humanoid's root: its humanoid slows it on the ground, so
+    /// its velocity is left as walking made it.
+    walks: bool,
 }
 
 impl Body {
@@ -1131,6 +1143,7 @@ impl Physics {
                         sim: false,
                         hip: 0.0,
                         slope: GENTLE,
+                        walks: false,
                     });
                 }
             }
@@ -1491,6 +1504,7 @@ impl Physics {
                         sim,
                         hip: 0.0,
                         slope: GENTLE,
+                        walks: false,
                     }));
                     continue;
                 }
@@ -1526,6 +1540,7 @@ impl Physics {
                 sim,
                 hip,
                 slope: if character { max_slope(tree, id) } else { GENTLE },
+                walks: character && !anchored && !held && walks(tree, id),
             });
         }
         out
@@ -2224,8 +2239,9 @@ impl Physics {
 
             if grounded {
                 self.grounded.insert(id);
-                // Ground friction for loose parts, once a frame so walking
-                // is as fast at a low frame rate.
+            }
+            if grounded && !bodies[i].walks {
+                // Ground friction, once a frame so it's the same at any frame rate.
                 let damp = (1.0 - 8.0 * slowing).max(0.0);
                 v.x *= damp;
                 v.z *= damp;

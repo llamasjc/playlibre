@@ -73,3 +73,18 @@ fn a_disabled_animate_script_stops_them() {
     let lift = jump_lift(&mut session);
     assert!(lift < rest + 0.2, "{rest} {lift}");
 }
+
+#[test]
+fn walking_speed_reads_the_same_at_a_low_frame_rate() {
+    for fps in [60.0, 15.0] {
+        let mut session = session();
+        let walk = CharacterInput { move_dir: Vec3::new(0.0, 0.0, -1.0), ..Default::default() };
+        for _ in 0..(fps as usize) {
+            session.step(1.0 / fps, walk);
+        }
+        let root = session.character().unwrap().root;
+        let v = session.physics().velocity(root);
+        let speed = (v.x * v.x + v.z * v.z).sqrt();
+        assert!((speed - 16.0).abs() < 0.5, "{fps} fps: {speed}");
+    }
+}

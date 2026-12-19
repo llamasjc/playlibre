@@ -94,6 +94,9 @@ fn an_added_accessory_sits_on_the_head() {
     for _ in 0..60 {
         s.step(DT, forward);
     }
+    for _ in 0..30 {
+        s.step(DT, CharacterInput::default());
+    }
     let log = run(&mut s, &format!("{HAT}\nprint('after walk', on_head(character.Cap.Handle))"), 1);
     has(&log, "after walk 0.5 0.0");
 }
