@@ -3,7 +3,18 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
-## Unreleased
+## 0.1.55 (2026-12-19)
+
+- **Emoji** are drawn in colour.
+- **Avatars:** the smooth body option is gone.
+- **Look:** steadier lighting and terrain, and frame stats with Shift+F1 in
+  the browser player.
+- **Speed:** resting parts sleep, and `GetTagged` and method calls are
+  faster.
+- **Fixes:** characters no longer jump when the host catches up, local
+  scripts can walk a joined player with `MoveTo`, walking speed holds at low
+  frame rates, and the window follows its real size when a resize is
+  refused.
 
 - **Your data:** download everything the Hub keeps about you, or close
   your account, from your profile or the app.
