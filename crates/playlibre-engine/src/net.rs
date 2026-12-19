@@ -1128,6 +1128,8 @@ pub(crate) struct Hosting {
     /// When joined computers were last told the host's clock.
     clock_told: Option<Instant>,
     rewind: crate::rewind::Rewind,
+    /// The moment this step's moves are stamped with (see [`step_stamp`]).
+    stamp: Option<f64>,
 }
 
 impl Drop for Hosting {
@@ -1948,6 +1950,18 @@ fn host_clock() -> f64 {
     BEGAN.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// How far behind the host's clock a step's stamp may fall.
+const STAMP_SLACK: f64 = 0.1;
+
+/// The moment a step that took `dt` of game time is stamped with, after
+/// one stamped `last`: steps run in a burst (a slow frame caught up) are
+/// still spaced `dt` apart, as they were played, rather than all stamped
+/// at once.
+fn step_stamp(last: Option<f64>, dt: f64) -> f64 {
+    let now = host_clock();
+    last.map_or(now, |last| (last + dt).max(now - STAMP_SLACK).min(now))
+}
+
 /// `clock` as written in messages: to a tenth of a millisecond.
 fn clock_json(clock: f64) -> f64 {
     (clock * 10_000.0).round() / 10_000.0
@@ -1978,8 +1992,7 @@ struct StepChanges {
 }
 
 impl StepChanges {
-    fn new(replicator: &mut Replicator, ops: Vec<Op>) -> Self {
-        let clock = host_clock();
+    fn new(replicator: &mut Replicator, ops: Vec<Op>, clock: f64) -> Self {
         let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
         Self { step, clock, ops, motion, settled, fast: None, at: None }
@@ -3546,6 +3559,7 @@ impl PlaySession {
             recent_log: VecDeque::new(),
             clock_told: None,
             rewind: Default::default(),
+            stamp: None,
         }));
         Ok(session)
     }
@@ -4471,7 +4485,7 @@ impl PlaySession {
         let undo = {
             let mut t = tree.borrow_mut();
             t.take_changes(&mut self.changes);
-            rewind.back_to(&mut t, seen, host_clock(), skip)
+            rewind.back_to(&mut t, seen, rewind.newest().unwrap_or_else(host_clock), skip)
         };
         let out = act(self);
         crate::rewind::Rewind::undo(&mut tree.borrow_mut(), undo, &mut self.changes);
@@ -4505,8 +4519,9 @@ impl PlaySession {
     }
 
     /// Sends joined computers what changed this step and what scripts sent them.
-    pub(crate) fn serve_outgoing(&mut self) {
+    pub(crate) fn serve_outgoing(&mut self, dt: f32) {
         let Link::Host(mut host) = std::mem::take(&mut self.link) else { return };
+        host.stamp = Some(step_stamp(host.stamp, f64::from(dt)));
         let tree = self.runtime.tree().clone();
         let messages = self.runtime.take_net_messages();
         let mut said = std::mem::take(&mut self.voice.relay);
@@ -4583,7 +4598,7 @@ impl PlaySession {
             self.link = Link::Host(host);
             return;
         }
-        host.rewind.record(&tree.borrow(), host_clock());
+        host.rewind.record(&tree.borrow(), host.stamp.unwrap_or_else(host_clock));
         let mut teleports = std::mem::take(&mut host.teleports);
         teleports.extend(self.find_teleports());
         if host.streaming {
@@ -4616,7 +4631,7 @@ impl PlaySession {
         }
         let mut changes = host.replicator.as_mut().map(|r| {
             let ops = r.delta(&tree.borrow());
-            StepChanges::new(r, ops)
+            StepChanges::new(r, ops, host.stamp.unwrap_or_else(host_clock))
         });
         let centres: HashMap<InstanceId, Vec3> = {
             let t = tree.borrow();
@@ -4749,10 +4764,15 @@ impl PlaySession {
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
                 // Moves seen while sending the world are in it already.
-                peer.stream.take_motion(host_clock());
+                peer.stream.take_motion(host.stamp.unwrap_or_else(host_clock));
             } else if !wait {
                 let ops = peer.stream.delta_streamed(&t, &focus);
-                StepChanges::new(&mut peer.stream, ops).send(peer, host.udp.as_ref(), now, None);
+                StepChanges::new(&mut peer.stream, ops, host.stamp.unwrap_or_else(host_clock)).send(
+                    peer,
+                    host.udp.as_ref(),
+                    now,
+                    None,
+                );
             }
             if !wait {
                 for out in std::mem::take(&mut peer.held) {

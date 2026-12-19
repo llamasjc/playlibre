@@ -41,6 +41,11 @@ fn put(tree: &mut InstanceTree, part: InstanceId, (pos, turn): Place) {
 }
 
 impl Rewind {
+    /// When the newest poses were recorded.
+    pub(crate) fn newest(&self) -> Option<f64> {
+        self.frames.back().map(|f| f.at)
+    }
+
     pub(crate) fn record(&mut self, tree: &InstanceTree, at: f64) {
         let mut poses = Vec::new();
         for humanoid in tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid) {

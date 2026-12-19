@@ -2141,7 +2141,7 @@ impl PlaySession {
         self.simulate(dt, input);
         self.send_teleports();
         if self.runtime.net_role() == NetRole::Server {
-            self.serve_outgoing();
+            self.serve_outgoing(dt);
         }
     }
 
