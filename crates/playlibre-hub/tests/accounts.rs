@@ -215,7 +215,7 @@ fn whoever_runs_the_hub_bans_accounts_and_names_its_owners() {
     // Owners can't be banned by mistake.
     assert!(ban(&db, "Admin", "oops").is_err());
 
-    // Official servers only from owners; anyone else's are listed as Community.
+    // Official servers only from owners.
     let official = |key: &[u8; 32], id: &str| {
         let secret = playlibre_hub::new_secret();
         Heartbeat {
@@ -235,13 +235,13 @@ fn whoever_runs_the_hub_bans_accounts_and_names_its_owners() {
         }
     };
     hub.heartbeat(&official(&alice, "mine")).unwrap();
-    hub.heartbeat(&official(&eve, "hers")).unwrap();
+    assert!(hub.heartbeat(&official(&eve, "hers")).is_err());
     let kind = |id: &str| hub.servers("").unwrap().into_iter().find(|s| s.server_id == id).map(|s| s.kind);
     assert_eq!(kind("mine"), Some(HostKind::Official));
     let admin_host =
         |id: &str| hub.servers("").unwrap().into_iter().find(|s| s.server_id == id).unwrap().admin_host;
-    assert!(admin_host("mine") && !admin_host("hers"));
-    assert_eq!(kind("hers"), Some(HostKind::Community));
+    assert!(admin_host("mine"));
+    assert_eq!(kind("hers"), None);
 
     ban(&db, "eve", "spam").unwrap();
     assert!(claim(&hub, &eve, "eve", now + 1).unwrap_err().contains("banned"));

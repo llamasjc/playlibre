@@ -75,8 +75,8 @@ pub fn wait_until_linked(
             Ok(_) if !told => {
                 say(format!(
                     "This server isn't linked to a PlayLibre account yet. In the PlayLibre app, open Create, \
-                     then Hosting, press Link a server computer and paste this link code:\n\n{}\n\n\
-                     Waiting for it to be linked…",
+                     then Hosting, press Link a server computer, paste this link code and agree to the \
+                     hosting terms:\n\n{}\n\nWaiting for it to be linked…",
                     link_code(identity)
                 ));
                 told = true;
@@ -129,17 +129,15 @@ impl HostedServer {
         let server =
             Identity::load_or_create(&key).map_err(|e| format!("could not load {}: {e}", key.display()))?;
         let linked = client.key_owner(&server.player_id())?;
-        if linked.host_id.as_deref() != Some(me.player_id().as_str()) {
-            if linked.host_id.is_some() {
-                // Linked to an account this computer used before: unlinking
-                // needs that account, so start with a new server identity.
-                let _ = std::fs::remove_file(&key);
-                let server = Identity::load_or_create(&key)
-                    .map_err(|e| format!("could not load {}: {e}", key.display()))?;
-                change_link(client, me, &link_code(&server), true)?;
-            } else {
-                change_link(client, me, &link_code(&server), true)?;
-            }
+        if linked.host_id.is_some() && linked.host_id.as_deref() != Some(me.player_id().as_str()) {
+            // Linked to an account this computer used before: unlinking
+            // needs that account, so start with a new server identity.
+            let _ = std::fs::remove_file(&key);
+            let server = Identity::load_or_create(&key)
+                .map_err(|e| format!("could not load {}: {e}", key.display()))?;
+            change_link(client, me, &link_code(&server), true)?;
+        } else {
+            change_link(client, me, &link_code(&server), true)?;
         }
         let program = std::env::current_exe().map_err(|e| format!("could not find the app: {e}"))?;
         let mut command = Command::new(program);
