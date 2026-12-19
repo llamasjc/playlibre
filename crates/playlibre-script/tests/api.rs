@@ -2259,3 +2259,34 @@ fn a_models_pivot_follows_its_primary_parts_pivot_offset() {
     );
     assert_eq!(printed(&rt), vec!["5, 0, 7", "1, 2, 3 1, 3, 3"]);
 }
+
+#[test]
+fn tagged_order_follows_moves_and_sit_stays_a_property() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local CollectionService = game:GetService("CollectionService")
+        local a, b = Instance.new("Folder", workspace), Instance.new("Folder", workspace)
+        a.Name, b.Name = "A", "B"
+        local x, y = Instance.new("Part", a), Instance.new("Part", b)
+        x.Name, y.Name = "X", "Y"
+        x:AddTag("T") y:AddTag("T")
+        local function names()
+            local out = {}
+            for _, p in CollectionService:GetTagged("T") do table.insert(out, p.Name) end
+            return table.concat(out, ",")
+        end
+        print(names())
+        a.Parent = nil
+        a.Parent = workspace
+        print(names())
+        y:Destroy()
+        print(names())
+        local h = Instance.new("Humanoid")
+        local seat = Instance.new("Seat")
+        print(type(h.Sit), type(seat.Sit))
+    "#,
+    );
+    assert_eq!(printed(&rt), vec!["X,Y", "Y,X", "X", "boolean function"]);
+}

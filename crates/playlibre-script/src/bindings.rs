@@ -3951,7 +3951,7 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
         if !sets_heard {
             return;
         }
-        let count = host(lua).tree.borrow().tagged(tag).len();
+        let count = host(lua).tree.borrow().tagged_shared(tag).len();
         if (added && count == 1) || (!added && count == 0) {
             let event = if added { "TagAdded" } else { "TagRemoved" };
             let args = lua.create_string(tag).map(|t| MultiValue::from_iter([Value::String(t)]));

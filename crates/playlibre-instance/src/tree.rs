@@ -326,6 +326,8 @@ pub struct InstanceTree {
     /// Each tag and the instances that carry it (some may have been
     /// destroyed since), so finding tagged instances doesn't walk the game.
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
+    tag_changes: u64,
+    tagged_cache: Cache<TaggedCache>,
     /// Bumped whenever something in the workspace is reparented or destroyed
     /// (or something moves in or out of it).
     structure: u64,
@@ -357,6 +359,8 @@ pub struct InstanceTree {
 /// read the game in parallel).
 #[derive(Default)]
 struct Cache<T>(std::sync::Mutex<T>);
+
+type TaggedCache = foldhash::HashMap<String, (u64, std::sync::Arc<[InstanceId]>)>;
 
 impl<T> Cache<T> {
     fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
@@ -552,6 +556,8 @@ impl InstanceTree {
             read_up_to: Default::default(),
             changes: Vec::new(),
             tag_index: Default::default(),
+            tag_changes: 0,
+            tagged_cache: Default::default(),
             structure: 0,
             structure_all: 0,
             destroys: 0,
@@ -665,6 +671,7 @@ impl InstanceTree {
         };
         for tag in tags.into_iter().flatten() {
             self.tag_index.entry(tag).or_default().insert(id);
+            self.tag_changes += 1;
         }
         id
     }
@@ -870,6 +877,13 @@ impl InstanceTree {
         if from != Place::Nowhere || to != Place::Nowhere {
             let mut moved = vec![id];
             moved.extend(self.descendants(id).unwrap_or_default());
+            if !self.tag_index.is_empty()
+                && moved
+                    .iter()
+                    .any(|m| self.data(*m).is_ok_and(|d| d.rare.as_ref().is_some_and(|r| !r.tags.is_empty())))
+            {
+                self.tag_changes += 1;
+            }
             let moved: Vec<(InstanceId, usize)> = moved
                 .into_iter()
                 .filter_map(|each| self.data(each).ok().map(|d| (each, d.class as usize)))
@@ -955,6 +969,7 @@ impl InstanceTree {
             for tag in slot.data.as_ref().map(|d| d.rare().tags.as_slice()).unwrap_or_default() {
                 if let Some(set) = self.tag_index.get_mut(tag) {
                     set.remove(id);
+                    self.tag_changes += 1;
                 }
             }
             if let Some(count) = slot.data.as_ref().and_then(|d| self.kind_counts.get_mut(d.class as usize)) {
@@ -1262,6 +1277,7 @@ impl InstanceTree {
         if let Err(at) = tags.binary_search_by(|t| t.as_str().cmp(tag)) {
             tags.insert(at, tag.to_owned());
             self.tag_index.entry(tag.to_owned()).or_default().insert(id);
+            self.tag_changes += 1;
             let data = self.data_mut(id)?;
             data.revision = next_revision();
             data.still = data.revision;
@@ -1279,6 +1295,7 @@ impl InstanceTree {
             if let Some(set) = self.tag_index.get_mut(tag) {
                 set.remove(&id);
             }
+            self.tag_changes += 1;
             let data = self.data_mut(id)?;
             data.revision = next_revision();
             data.still = data.revision;
@@ -1290,6 +1307,27 @@ impl InstanceTree {
 
     /// Every live instance in the game (under the root) with `tag`, in tree order.
     pub fn tagged(&self, tag: &str) -> Vec<InstanceId> {
+        self.tagged_shared(tag).to_vec()
+    }
+
+    /// [`tagged`](Self::tagged), kept until a tagged instance comes, goes or moves.
+    pub fn tagged_shared(&self, tag: &str) -> std::sync::Arc<[InstanceId]> {
+        let stamp = self.tag_changes;
+        if let Some((at, ids)) = self.tagged_cache.borrow_mut().get(tag)
+            && *at == stamp
+        {
+            return ids.clone();
+        }
+        let ids: std::sync::Arc<[InstanceId]> = self.find_tagged(tag).into();
+        let mut cache = self.tagged_cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(tag.to_owned(), (stamp, ids.clone()));
+        ids
+    }
+
+    fn find_tagged(&self, tag: &str) -> Vec<InstanceId> {
         let Some(set) = self.tag_index.get(tag) else { return Vec::new() };
         let mut found: Vec<(Vec<usize>, InstanceId)> = Vec::new();
         let mut places: foldhash::HashMap<InstanceId, usize> = Default::default();
