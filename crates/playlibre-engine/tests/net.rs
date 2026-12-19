@@ -1660,3 +1660,70 @@ fn a_part_the_host_moves_once_is_where_the_host_put_it_for_local_scripts() {
     }
     assert_eq!(seen, ["arm at 22.00 3.00"]);
 }
+
+/// A host that falls behind plays its steps in bursts to catch up: a
+/// character it moves still glides on a joined computer, never jumping.
+#[test]
+fn characters_glide_when_the_host_steps_in_bursts() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Walker",
+        r#"
+        local model = Instance.new("Model")
+        model.Name = "Walker"
+        local root = Instance.new("Part")
+        root.Name = "HumanoidRootPart"
+        root.Size = Vector3.new(1, 1, 0.5)
+        root.Position = Vector3.new(30, 2, 0)
+        root.Parent = model
+        local humanoid = Instance.new("Humanoid")
+        humanoid.WalkSpeed = 16
+        humanoid.Parent = model
+        model.PrimaryPart = root
+        model.Parent = workspace
+        while true do
+            humanoid:MoveTo(Vector3.new(30, 1, 40))
+            humanoid.MoveToFinished:Wait()
+            humanoid:MoveTo(Vector3.new(30, 1, -40))
+            humanoid.MoveToFinished:Wait()
+        end
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bo")
+            .unwrap();
+    let begin = std::time::Instant::now();
+    let mut seen = Vec::new();
+    for frame in 0..360u32 {
+        let due = begin + std::time::Duration::from_secs_f32(frame as f32 * DT);
+        if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        if frame % 6 == 0 {
+            for _ in 0..6 {
+                host.step(DT, CharacterInput::default());
+            }
+        }
+        guest.step(DT, CharacterInput::default());
+        let tree = guest.runtime().tree().borrow();
+        let root = tree
+            .find_first_child(tree.workspace(), "Walker")
+            .ok()
+            .flatten()
+            .and_then(|m| tree.find_first_child(m, "HumanoidRootPart").ok().flatten());
+        seen.push(root.and_then(|r| tree.get_vec3(r, Property::Position)));
+    }
+    let steps: Vec<f32> = seen[120..]
+        .windows(2)
+        .filter_map(|w| Some(Vec3::new(w[1]?.x - w[0]?.x, 0.0, w[1]?.z - w[0]?.z).length()))
+        .collect();
+    assert!(steps.len() > 200, "the walker never arrived");
+    let most = steps.iter().copied().fold(0.0, f32::max);
+    assert!(most < 16.0 * DT * 2.0, "jumped {most} studs in a frame");
+}
