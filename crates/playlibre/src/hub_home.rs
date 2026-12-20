@@ -1034,6 +1034,10 @@ fn start(
 }
 
 fn getting(ui: &mut egui::Ui, platform: &Platform) {
+    if let Some(why) = platform.download_error() {
+        ui.add_space(8.0);
+        crate::report::error(ui, why);
+    }
     if let Some(title) = platform.downloading() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {

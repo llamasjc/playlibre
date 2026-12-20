@@ -179,9 +179,74 @@ fn register_now() -> Result<(), String> {
     Ok(())
 }
 
+static ARRIVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub static RAISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn port_file() -> std::path::PathBuf {
+    crate::server::data_dir().join("links.port")
+}
+
+pub fn hand_over(link: &str) -> bool {
+    use std::io::{BufRead, Write};
+    let Some(port) = std::fs::read_to_string(port_file()).ok().and_then(|p| p.trim().parse::<u16>().ok())
+    else {
+        return false;
+    };
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    if writeln!(stream, "playlibre-link {link}").is_err() {
+        return false;
+    }
+    let mut answer = String::new();
+    std::io::BufReader::new(stream).read_line(&mut answer).is_ok() && answer.trim() == "ok"
+}
+
+pub fn listen() {
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else { return };
+    let Ok(at) = listener.local_addr() else { return };
+    if std::fs::create_dir_all(crate::server::data_dir())
+        .and_then(|()| std::fs::write(port_file(), at.port().to_string()))
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut line = String::new();
+            let Ok(reader) = stream.try_clone() else { continue };
+            if std::io::BufReader::new(std::io::Read::take(reader, 8192)).read_line(&mut line).is_err() {
+                continue;
+            }
+            let Some(link) = line.trim().strip_prefix("playlibre-link ").filter(|l| is_link(l)) else {
+                continue;
+            };
+            ARRIVED.lock().unwrap().push(link.to_owned());
+            RAISE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = writeln!(stream, "ok");
+        }
+    });
+}
+
+pub fn take_arrived() -> Vec<String> {
+    std::mem::take(&mut *ARRIVED.lock().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_copy_takes_links() {
+        listen();
+        assert!(hand_over("playlibre://edit/x7k2q%3A12"));
+        assert_eq!(take_arrived(), ["playlibre://edit/x7k2q%3A12"]);
+    }
 
     #[test]
     fn reads_links_from_the_website() {

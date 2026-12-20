@@ -535,6 +535,13 @@ pub fn editor_ui(
     let wrong_version = engine.session.as_ref().is_some_and(PlaySession::wrong_version);
     let idle = !editor.dirty && ((editor.menu.open && engine.session.is_none()) || wrong_version);
     editor.menu.update.prompt(&ctx, idle);
+    for link in crate::url_handler::take_arrived() {
+        if let Some(launch) = crate::url_handler::parse(&link) {
+            editor.menu.open = true;
+            editor.menu.tab = crate::menu::Tab::Home;
+            editor.menu.home.launch = Some(crate::url_handler::PendingLaunch::new(launch));
+        }
+    }
     if editor.menu.open {
         capture.pointer = true;
         capture.keyboard = true;
