@@ -615,6 +615,13 @@ fn open(args: Vec<String>) {
     // A launch check from CI leaves updates, usage pings and the
     // computer's settings alone (see `smoke`).
     let smoke = smoke::seconds().is_some();
+    if !MOBILE
+        && !smoke
+        && let Some(link) = args.first().filter(|a| url_handler::is_link(a))
+        && url_handler::hand_over(link)
+    {
+        return;
+    }
     if !MOBILE && !smoke {
         update::on_start(&args);
     }
@@ -628,6 +635,7 @@ fn open(args: Vec<String>) {
     if !MOBILE && !smoke {
         // Play buttons on the website open this copy of the app.
         url_handler::register();
+        url_handler::listen();
         // Typing `playlibre` in a terminal opens this copy too.
         command::install();
     }
@@ -997,6 +1005,14 @@ fn match_window(
         return;
     }
     let Ok((entity, mut window)) = windows.single_mut() else { return };
+    if url_handler::RAISE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        bevy::winit::WINIT_WINDOWS.with_borrow(|all| {
+            if let Some(w) = all.get_window(entity) {
+                w.set_minimized(false);
+                w.focus_window();
+            }
+        });
+    }
     let Some(size) =
         bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
     else {

@@ -2564,6 +2564,10 @@ impl Platform {
         self.downloading.as_deref()
     }
 
+    pub fn download_error(&self) -> Option<&str> {
+        self.download_error.as_deref()
+    }
+
     /// Play: asks the Hub for one of its own servers of `game_id` (it finds
     /// one with room or starts one), in the background. The answer comes
     /// from [`take_found`](Self::take_found).
