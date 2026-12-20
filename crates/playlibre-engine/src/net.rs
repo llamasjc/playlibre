@@ -3505,14 +3505,30 @@ impl PlaySession {
         saved_data: Option<&str>,
         play_here: bool,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| format!("could not host on port {port}: {e}"))?;
+        Self::host_on("0.0.0.0", tree, port, saved_data, play_here)
+    }
+
+    /// [`host`](Self::host) on a free port only this computer can reach,
+    /// with no player of its own.
+    pub fn host_here_only(tree: SharedTree, saved_data: Option<&str>) -> Result<Self, String> {
+        Self::host_on("127.0.0.1", tree, 0, saved_data, false)
+    }
+
+    fn host_on(
+        ip: &str,
+        tree: SharedTree,
+        port: u16,
+        saved_data: Option<&str>,
+        play_here: bool,
+    ) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind((ip, port)).map_err(|e| format!("could not host on port {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         // The datagram lane, on the same port number. Without it everything
         // goes over the connections, as it did before there was one.
         let udp = listener
             .local_addr()
-            .and_then(|a| UdpSocket::bind(("0.0.0.0", a.port())))
+            .and_then(|a| UdpSocket::bind((ip, a.port())))
             .and_then(|u| u.set_nonblocking(true).map(|()| u))
             .ok();
         let mut session = Self::start_inner(tree, play_here, saved_data, NetRole::Server)?;
