@@ -824,11 +824,7 @@ fn cap_frame_rate(
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.
     let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
-    let frame = if MOBILE {
-        power::frame_time(saving, hz, scrolling)
-    } else {
-        Some(std::time::Duration::from_micros(950_000_000 / hz.max(1) as u64))
-    };
+    let frame = if MOBILE { power::frame_time(saving, hz, scrolling) } else { None };
     if let Some(frame) = frame
         && let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed()))
     {
