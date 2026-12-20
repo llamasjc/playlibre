@@ -217,6 +217,10 @@ pub enum Dialog {
         search: String,
         filled: bool,
         confirm: bool,
+        place: Option<i64>,
+        place_name: String,
+        named: bool,
+        opened: Option<i64>,
     },
     /// Editing a game together: share this one, or join someone's.
     EditTogether {

@@ -136,6 +136,7 @@ enum Action {
         title: String,
         description: String,
         target: Option<String>,
+        place: Option<(i64, String)>,
     },
 }
 
@@ -719,6 +720,11 @@ pub fn editor_ui(
     crate::images::set_folders(folders);
     if editor.picker.is_open() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    match editor.platform.take_edit() {
+        Some(Ok(path)) => actions.push(Action::Open(path)),
+        Some(Err(why)) => editor.platform.publish_status = Some(Err(why)),
+        None => {}
     }
     match editor.picker.poll() {
         Some(crate::file_picker::Picked::File(path)) => actions.push(Action::Open(path)),
@@ -1727,7 +1733,11 @@ fn open_save_as(editor: &mut Editor) {
 }
 
 fn publish_key(editor: &Editor, title: &str) -> String {
-    editor.file.as_ref().map_or_else(|| format!("untitled:{title}"), |f| f.display().to_string())
+    file_key(editor.file.as_deref(), title)
+}
+
+fn file_key(file: Option<&std::path::Path>, title: &str) -> String {
+    file.map_or_else(|| format!("untitled:{title}"), |f| f.display().to_string())
 }
 
 fn open_publish(editor: &mut Editor) {
@@ -1736,7 +1746,9 @@ fn open_publish(editor: &mut Editor) {
         .as_ref()
         .and_then(|f| f.file_stem())
         .map_or_else(|| t("My game").to_owned(), |s| s.to_string_lossy().into_owned());
-    let linked = crate::browse::published_game(editor.platform.client().url(), &publish_key(editor, &title));
+    let hub = editor.platform.client().url().to_owned();
+    let linked = crate::browse::published_game(&hub, &publish_key(editor, &title));
+    let opened = crate::browse::published_place(&hub, &publish_key(editor, &title));
     let target = linked.clone().or_else(|| editor.prefs.last_game.clone());
     editor.platform.publish_status = None;
     editor.platform.publish_games = None;
@@ -1749,6 +1761,10 @@ fn open_publish(editor: &mut Editor) {
         search: String::new(),
         filled: false,
         confirm: false,
+        place: opened,
+        place_name: String::new(),
+        named: false,
+        opened,
     });
 }
 
@@ -3800,6 +3816,11 @@ fn list_places() -> Vec<PathBuf> {
 }
 
 fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) {
+    if let Some(Dialog::Publish { target: Some(game_id), .. }) = &editor.dialog {
+        let game_id = game_id.clone();
+        editor.platform.load_places(&game_id);
+    }
+    let file = editor.file.clone();
     let Some(dialog) = editor.dialog.as_mut() else { return };
     if let Dialog::Join { address, name } = dialog {
         let mut close = false;
@@ -3838,7 +3859,20 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
         }
         return;
     }
-    if let Dialog::Publish { title, description, target, linked, search, filled, confirm } = dialog {
+    if let Dialog::Publish {
+        title,
+        description,
+        target,
+        linked,
+        search,
+        filled,
+        confirm,
+        place,
+        place_name,
+        named,
+        opened,
+    } = dialog
+    {
         let mut close = false;
         let busy = editor.platform.is_publishing();
         if let Some(id) = editor.platform.published_game.take() {
@@ -3846,7 +3880,13 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
             *target = Some(id.clone());
             *linked = Some(id);
             *filled = true;
+            let key = file_key(file.as_deref(), title);
+            *opened = crate::browse::published_place(editor.platform.client().url(), &key);
+            *place = *opened;
         }
+        let hub = editor.platform.client().url().to_owned();
+        let all_places = editor.platform.publish_places.clone();
+        let mut open_place = None;
         let games = editor.platform.publish_games.as_deref();
         if let Some(games) = games
             && !*filled
@@ -3887,6 +3927,7 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                             .request_focus();
                             if ui.selectable_label(target.is_none(), t("New game")).clicked() {
                                 *target = None;
+                                *place = None;
                                 *confirm = false;
                             }
                             match games {
@@ -3897,6 +3938,9 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                                     {
                                         let on = target.as_deref() == Some(game.game_id.as_str());
                                         if ui.selectable_label(on, &game.title).clicked() {
+                                            if !on {
+                                                *place = None;
+                                            }
                                             *target = Some(game.game_id.clone());
                                             *title = game.title.clone();
                                             *description = game.description.clone();
@@ -3911,12 +3955,83 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                         },
                     );
                     ui.end_row();
-                    ui.label(t("Title"));
-                    ui.add(egui::TextEdit::singleline(title).char_limit(60));
-                    ui.end_row();
-                    ui.label(t("About it"));
-                    ui.add(egui::TextEdit::multiline(description).desired_rows(3).char_limit(2000));
-                    ui.end_row();
+                    if let Some(game_id) = target.clone() {
+                        let places = all_places
+                            .as_ref()
+                            .filter(|(id, _)| *id == game_id)
+                            .map(|(_, list)| list.clone());
+                        let current = *place;
+                        let is = move |p: &playlibre_hub::PlaceInfo| match current {
+                            None => p.start,
+                            Some(id) => p.place_id == id,
+                        };
+                        if let Some(list) = &places
+                            && !*named
+                        {
+                            *named = true;
+                            if let Some(p) = list.iter().find(|p| is(p) && !p.start) {
+                                *place_name = p.name.clone();
+                            }
+                        }
+                        ui.label(t("Place"));
+                        ui.horizontal(|ui| {
+                            let shown = match (*place, &places) {
+                                (Some(0), _) => t("New place").to_owned(),
+                                (_, Some(list)) => {
+                                    list.iter().find(|p| is(p)).map_or("…".to_owned(), |p| p.name.clone())
+                                }
+                                _ => "…".to_owned(),
+                            };
+                            egui::ComboBox::from_id_salt("publish-place")
+                                .selected_text(shown)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for p in places.iter().flatten() {
+                                        if ui.selectable_label(is(p), &p.name).clicked() {
+                                            *place = (!p.start).then_some(p.place_id);
+                                            *place_name =
+                                                if p.start { String::new() } else { p.name.clone() };
+                                            *confirm = false;
+                                        }
+                                    }
+                                    if ui.selectable_label(*place == Some(0), t("New place")).clicked() {
+                                        *place = Some(0);
+                                        place_name.clear();
+                                        *confirm = false;
+                                    }
+                                });
+                            if *place != Some(0)
+                                && (*target != *linked || *place != *opened)
+                                && ui.add_enabled(!busy, egui::Button::new(t("Open"))).clicked()
+                            {
+                                let key = match *place {
+                                    Some(id) => format!("{game_id}:{id}"),
+                                    None => game_id.clone(),
+                                };
+                                let local = crate::browse::published_files(&hub)
+                                    .remove(&key)
+                                    .filter(|path| path.exists());
+                                match local {
+                                    Some(path) => actions.push(Action::Open(path)),
+                                    None => open_place = Some((game_id.clone(), *place)),
+                                }
+                                close = true;
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if place.is_some() {
+                        ui.label(t("Name"));
+                        ui.add(egui::TextEdit::singleline(place_name).char_limit(50));
+                        ui.end_row();
+                    } else {
+                        ui.label(t("Title"));
+                        ui.add(egui::TextEdit::singleline(title).char_limit(60));
+                        ui.end_row();
+                        ui.label(t("About it"));
+                        ui.add(egui::TextEdit::multiline(description).desired_rows(3).char_limit(2000));
+                        ui.end_row();
+                    }
                     ui.label(t("By"));
                     ui.label(editor.platform.name.trim());
                     ui.end_row();
@@ -3934,13 +4049,18 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                     None => {}
                 }
                 if *confirm {
-                    ui.colored_label(
-                        theme::AMBER,
-                        tf("Publish over {game}?", &[("game", &chosen_title.as_deref().unwrap_or(title))]),
-                    );
+                    let over = match place {
+                        Some(_) => place_name.as_str(),
+                        None => chosen_title.as_deref().unwrap_or(title),
+                    };
+                    ui.colored_label(theme::AMBER, tf("Publish over {game}?", &[("game", &over)]));
                 }
                 ui.horizontal(|ui| {
-                    let ready = !busy && !title.trim().is_empty();
+                    let named = match place {
+                        Some(_) => !place_name.trim().is_empty(),
+                        None => !title.trim().is_empty(),
+                    };
+                    let ready = !busy && named && (place.is_none() || target.is_some());
                     let send = ui
                         .add_enabled(
                             ready,
@@ -3949,7 +4069,8 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                         .clicked()
                         || (ready && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)));
                     if send {
-                        if target.is_some() && *target != *linked && !*confirm {
+                        let other = *target != *linked || (*place != *opened && *place != Some(0));
+                        if target.is_some() && other && !*confirm {
                             *confirm = true;
                         } else {
                             *confirm = false;
@@ -3957,6 +4078,7 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                                 title: title.trim().to_owned(),
                                 description: description.trim().to_owned(),
                                 target: target.clone(),
+                                place: place.map(|id| (id, place_name.trim().to_owned())),
                             });
                         }
                     }
@@ -3970,6 +4092,9 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                 });
             },
         );
+        if let Some((game_id, place)) = open_place {
+            editor.platform.get_to_edit(&game_id, place);
+        }
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             editor.dialog = None;
         }
@@ -5155,7 +5280,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 Err(why) => log(engine, LogLevel::Error, format!("That can't be a hat: {why}")),
             }
         }
-        Action::Publish { title, description, target } => {
+        Action::Publish { title, description, target, place: as_place } => {
             if playing {
                 return;
             }
@@ -5165,7 +5290,12 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     if target.is_some() {
                         editor.prefs.last_game = target.clone();
                     }
-                    editor.platform.publish(key, target, title, description, text);
+                    match (as_place, target) {
+                        (Some((place_id, name)), Some(game_id)) => {
+                            editor.platform.publish_place(key, game_id, place_id, name, text)
+                        }
+                        (_, target) => editor.platform.publish(key, target, title, description, text),
+                    }
                 }
                 Err(e) => editor.platform.publish_status = Some(Err(format!("Could not save the game: {e}"))),
             }
