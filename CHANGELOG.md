@@ -3,6 +3,14 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.58 (2026-12-20)
+
+- **Frame rate on computers:** no longer capped at the screen's rate, and
+  auto quality turns off shadows before lowering resolution.
+- **Shadows** reach further, on computers and in the browser.
+- **Textures:** pictures drawn with TextureContent show, so the factory
+  floor has its texture again.
+
 ## 0.1.57 (2026-12-19)
 
 - **Updates** install before anything else when the app opens.
