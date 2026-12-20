@@ -4360,12 +4360,16 @@ fn replay_bar(ctx: &egui::Context, session: &mut PlaySession, view: egui::Rect, 
         });
 }
 
-pub(crate) fn end_session(engine: &mut EngineState, editor: &Editor) -> bool {
+pub(crate) fn end_session(engine: &mut EngineState, editor: &mut Editor) -> bool {
     let Some(mut session) = engine.session.take() else { return false };
     engine.tree = session.runtime().tree().clone();
     session.stop();
     let lines = session.take_log();
     engine.log.extend(lines);
+    if let Some(server) = editor.local_server.take() {
+        engine.log.extend(server.finish());
+        return true;
+    }
     // A joined game's data is kept by whoever hosts it.
     if session.is_joined() {
         return true;
@@ -4394,6 +4398,9 @@ pub(crate) fn resume(engine: &mut EngineState, editor: &mut Editor, now: f64) {
 const KEEP_DATA_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn keep_data(engine: &mut EngineState, editor: &mut Editor) {
+    if let Some(server) = &editor.local_server {
+        engine.log.extend(server.take_log());
+    }
     let Some(session) = engine.session.as_ref() else {
         editor.data_kept = None;
         return;
@@ -4412,15 +4419,17 @@ fn keep_data(engine: &mut EngineState, editor: &mut Editor) {
 }
 
 fn write_data(editor: &Editor, session: &PlaySession) -> std::io::Result<()> {
-    let json = session.save_data();
-    let path = data_path(editor);
+    write_json(&data_path(editor), &session.save_data())
+}
+
+pub(crate) fn write_json(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     if json.trim() == "{}" && !path.exists() {
         return Ok(());
     }
     let part = path.with_extension("json.part");
     path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
     std::fs::write(&part, json)?;
-    std::fs::rename(&part, &path)
+    std::fs::rename(&part, path)
 }
 
 /// Sends this frame's edits to the people editing with us and takes in theirs.
@@ -5083,6 +5092,32 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                         me.as_deref().unwrap_or(if name.is_empty() { "Player" } else { name.as_str() });
                     // The session says where it is joining.
                     (PlaySession::join(engine.tree.clone(), address, name), String::new())
+                }
+                Action::Play if editor.menu.open => {
+                    let name = me.as_deref().unwrap_or(playlibre_engine::session::LOCAL_PLAYER_NAME);
+                    let identity = playlibre_script::GameIdentity {
+                        private_server_id: server_id(&data_path(editor)),
+                        ..Default::default()
+                    };
+                    let tree = engine.tree.borrow().clone();
+                    match crate::local_server::LocalServer::start(
+                        tree,
+                        saved,
+                        Some(identity),
+                        data_path(editor),
+                    ) {
+                        Ok(server) => {
+                            let joined =
+                                PlaySession::join(engine.tree.clone(), &server.address.to_string(), name);
+                            if joined.is_ok() {
+                                editor.local_server = Some(server);
+                            } else {
+                                engine.log.extend(server.finish());
+                            }
+                            (joined, "Playing".to_owned())
+                        }
+                        Err(e) => (Err(e), String::new()),
+                    }
                 }
                 _ => (
                     match saved {

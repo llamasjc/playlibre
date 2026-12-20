@@ -75,6 +75,8 @@ mod library;
 #[cfg(feature = "app")]
 mod loading;
 #[cfg(feature = "app")]
+mod local_server;
+#[cfg(feature = "app")]
 mod market;
 #[cfg(feature = "app")]
 mod menu;
@@ -298,6 +300,7 @@ pub struct Editor {
     pub focus_typing: bool,
     /// While hosting or joining by code: the connection over the internet.
     pub tunnel: Option<Tunnel>,
+    pub local_server: Option<local_server::LocalServer>,
     /// Coming back to a joined game whose connection dropped.
     pub rejoin: Rejoin,
     pub data_kept: Option<std::time::Instant>,
@@ -463,6 +466,7 @@ impl Default for Editor {
             typing: None,
             focus_typing: false,
             tunnel: None,
+            local_server: None,
             rejoin: Rejoin::default(),
             data_kept: None,
             resume_play: false,
@@ -1054,10 +1058,10 @@ fn remember_window(
 fn stop_on_exit(
     mut exits: MessageReader<AppExit>,
     mut engine: NonSendMut<EngineState>,
-    editor: NonSend<Editor>,
+    mut editor: NonSendMut<Editor>,
 ) {
     if exits.read().next().is_some() {
-        ui::end_session(&mut engine, &editor);
+        ui::end_session(&mut engine, &mut editor);
     }
 }
 
