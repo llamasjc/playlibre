@@ -4942,18 +4942,20 @@ add(getters, "MeshPart", {
 		return stored(s, "__texture", { SourceType = "Uri", Uri = self.TextureID })
 	end,
 })
-for _, name in ipairs({ "TextureContent", "ColorMapContent" }) do
-	add(setters, "Decal", {
-		[name] = function(self, v, s)
-			s.values.__texture = v
-			self.Texture = picture_of(v)
-		end,
-	})
-	add(getters, "Decal", {
-		[name] = function(self, s)
-			return stored(s, "__texture", { SourceType = "Uri", Uri = self.Texture })
-		end,
-	})
+for _, class in ipairs({ "Decal", "Texture" }) do
+	for _, name in ipairs({ "TextureContent", "ColorMapContent" }) do
+		add(setters, class, {
+			[name] = function(self, v, s)
+				s.values.__texture = v
+				self.Texture = picture_of(v)
+			end,
+		})
+		add(getters, class, {
+			[name] = function(self, s)
+				return stored(s, "__texture", { SourceType = "Uri", Uri = self.Texture })
+			end,
+		})
+	end
 end
 
 

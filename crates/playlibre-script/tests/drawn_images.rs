@@ -55,3 +55,27 @@ fn pixels_drawn_in_heartbeat_show_that_frame() {
         assert_eq!(drawn.rgba[0], frame, "frame {frame}'s pixels show in frame {frame}");
     }
 }
+
+#[test]
+fn a_texture_shows_the_pixels_a_script_wrote() {
+    let rt = ScriptRuntime::new_with_tree(playlibre_instance::InstanceTree::new()).unwrap();
+    rt.run(
+        "Map",
+        r#"
+        local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(1, 1) })
+        local b = buffer.create(4)
+        buffer.writeu32(b, 0, 0xff00ff00)
+        img:WritePixelsBuffer(Vector2.zero, Vector2.new(1, 1), b)
+        local t = Instance.new("Texture")
+        t.TextureContent = Content.fromObject(img)
+        print(t.Texture)
+        print(t.TextureContent.Object == img)
+        "#,
+    )
+    .unwrap();
+    assert!(rt.step(0.1).is_empty());
+    let out = rt.take_output();
+    let drawn = playlibre_script::drawn::image(&out[0].text).expect("the texture names a drawn picture");
+    assert_eq!(drawn.rgba, [0, 255, 0, 255]);
+    assert_eq!(out[1].text, "true");
+}
