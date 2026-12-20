@@ -3,7 +3,7 @@ use bevy::shader::{Shader, Source};
 
 const MARK: &str = "fn fetch_directional_shadow(";
 const END: &str = "        }\n    }\n    return shadow;\n}";
-const FADED: &str = "        }\n    }\n    let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;\n    return mix(shadow, 1.0, smoothstep(0.6 * last, last, -view_z));\n}";
+const FADED: &str = "        }\n    }\n    let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;\n    return mix(shadow, 1.0, smoothstep(0.4 * last, last, -view_z));\n}";
 
 pub(crate) struct ShadowFadePlugin;
 

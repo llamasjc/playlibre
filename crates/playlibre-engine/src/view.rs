@@ -1677,7 +1677,8 @@ impl GraphicsQuality {
     }
 
     const SETTLE: f32 = 3.0;
-    const LOOK_FLOOR: u8 = 4;
+    const LOOK_FLOOR: u8 = 3;
+    const LOOK_AT: u8 = 3;
     const RETRY: f32 = 30.0;
     const RETRY_MAX: f32 = 300.0;
 
@@ -1777,9 +1778,8 @@ impl GraphicsQuality {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
-        if self.slow_for > 4.0
-            && self.level == 1
-            && self.squeeze <= self.squeeze_floor()
+        if self.slow_for > 2.0
+            && self.level <= Self::LOOK_AT
             && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
         {
             self.look = Some(look - 1);
@@ -1845,13 +1845,11 @@ impl GraphicsQuality {
             return if self.look() >= 8 { (2, 2048) } else { (1, 1024) };
         }
         if WEBGL {
-            return (1, if self.look() >= 7 { 4096 } else { 2048 });
+            return (1, if self.look() >= 6 { 4096 } else { 2048 });
         }
         match self.look() {
             0..=4 => (1, 1024),
-            5 => (1, 2048),
-            6 => (2, 2048),
-            7 => (2, 2048),
+            5..=7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
         }
@@ -1879,12 +1877,12 @@ impl GraphicsQuality {
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
         if WEBGL && !self.phone {
-            return far.min(if self.look() >= 8 { 220.0 } else { 150.0 });
+            return far.min(if self.look() >= 6 { 300.0 } else { 200.0 });
         }
         match (self.phone, self.look()) {
             (true, 0..=7) => far.min(160.0),
-            (false, 0..=6) => far.min(200.0),
-            (false, 7) => far.min(350.0),
+            (false, 0..=5) => far.min(400.0),
+            (false, 6 | 7) => far.min(600.0),
             _ => far,
         }
     }
@@ -5111,6 +5109,20 @@ mod tests {
         }
         assert_eq!(fixed.level, 1);
         assert!(!fixed.shadows() && !fixed.smoothing() && fixed.lights() == 0);
+    }
+
+    #[test]
+    fn auto_quality_drops_shadows_before_most_pixels() {
+        let mut q = GraphicsQuality::new(true, 6);
+        q.look = Some(6);
+        for _ in 0..(40 * 30) {
+            q.frame(1.0 / 30.0);
+            if !q.shadows() {
+                break;
+            }
+        }
+        assert!(!q.shadows());
+        assert!(q.render_share() >= 0.6, "{}", q.render_share());
     }
 
     #[test]
