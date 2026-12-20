@@ -291,11 +291,12 @@ impl Rotation {
     /// Back to an orientation in degrees (Y, then X, then Z), rounded to remove float noise.
     pub fn to_orientation(self) -> Vec3 {
         let (m02, m12, m22) = (self.z.x as f64, self.z.y as f64, self.z.z as f64);
-        let (m00, m10, m11, m20) = (self.x.x as f64, self.x.y as f64, self.y.y as f64, self.x.z as f64);
+        let (m00, m20) = (self.x.x as f64, self.x.z as f64);
         let cx = m02.hypot(m22);
-        let x = (-m12).atan2(cx);
-        let (y, z) = if cx > 1e-9 { (m02.atan2(m22), m10.atan2(m11)) } else { ((-m20).atan2(m00), 0.0) };
-        let (x, y, z) = (x as f32, y as f32, z as f32);
+        let x = (-m12).atan2(cx) as f32;
+        let y = if cx > 1e-4 { m02.atan2(m22) } else { (-m20).atan2(m00) } as f32;
+        let rest = (Rotation::about_y(y) * Rotation::about_x(x)).transpose() * self;
+        let z = rest.x.y.atan2(rest.x.x);
         let round = |r: f32| {
             let d = (r.to_degrees() * 1000.0).round() / 1000.0;
             if d == 0.0 {
@@ -488,6 +489,27 @@ mod tests {
         // A quarter turn around Y points the X axis at -Z.
         let r = Rotation::from_orientation(Vec3::new(0.0, 90.0, 0.0));
         assert!(close(r.x, Vec3::new(0.0, 0.0, -1.0)));
+    }
+
+    #[test]
+    fn orientation_round_trips_near_straight_up() {
+        let c0 = Rotation::about_x(-90f32.to_radians()) * Rotation::about_z(180f32.to_radians());
+        let mut kept = c0.to_orientation();
+        for i in 0..600 {
+            let now = Rotation::from_orientation(kept);
+            let want = c0 * Rotation::about_z(0.05 * (i as f32 * 0.1).sin());
+            kept = now.slerp(want, 0.45).to_orientation();
+            let back = Rotation::from_orientation(kept);
+            assert!((back.x - c0.x).length() < 0.1 && (back.z - c0.z).length() < 0.1, "{i} {kept:?}");
+        }
+        for (x, y, z) in
+            [(1e-4f32, 0.3f32, 2e-5f32), (-3e-6, 1.2, 1e-6), (2e-7, -2.0, 0.0), (5e-5, 0.0, -1.0)]
+        {
+            let r = Rotation::about_y(y) * Rotation::about_x(-90f32.to_radians() + x) * Rotation::about_z(z);
+            let back = Rotation::from_orientation(r.to_orientation());
+            let off = (back.x - r.x).length() + (back.y - r.y).length() + (back.z - r.z).length();
+            assert!(off < 1e-3, "{x} {y} {z}: {off}");
+        }
     }
 
     #[test]
