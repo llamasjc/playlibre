@@ -3526,7 +3526,7 @@ function placesPanel(g) {
     el('p', { class: 'note' }, 'More places for this game, such as a lobby and its levels. Scripts send players between them with TeleportService and the place number, which game.PlaceId gives in each place. Saved data is shared by all of them.'),
     !list ? el('p', { class: 'soft' }, 'Loading…') : el('div', { class: 'versions' }, list.map((p) => el('div', { class: 'person' },
       el('div', { class: 'what' }, el('b', {}, p.start ? `${p.name} (start)` : p.name), el('small', { class: 'soft' }, `Place ${p.place_id} · v${p.version} · ${size(p.size)}`)),
-      el('div', { class: 'buttons' }, p.start
+      el('div', { class: 'buttons' }, el('button', { class: 'chip', onclick: () => launch(appLink('edit', p.start ? g.game_id : `${g.game_id}:${p.place_id}`), `Opening ${p.name}.`) }, icon(ICON.hammer), 'Edit'), p.start
         ? el('span', { class: 'soft' }, 'Changes when you publish')
         : [replace(p), el('button', { class: 'chip', disabled: mine.busy, onclick: () => changePlace(g, p.place_id, p.name, null, `Removed ${p.name}.`) }, icon(ICON.trash), 'Remove')])))),
     el('div', { class: 'form manage' },

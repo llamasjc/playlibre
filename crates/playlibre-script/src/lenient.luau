@@ -5238,7 +5238,12 @@ local SERVICES = {
 				return part
 			end,
 			GetGamePlacesAsync = function()
-				return empty_pages()
+				local id = game.GameId
+				if type(id) ~= "number" or id <= 0 then
+					return empty_pages()
+				end
+				local _, places = L.ask_hub("places:" .. whole(id))
+				return list_pages(type(places) == "table" and places or {})
 			end,
 			GetBundleDetailsAsync = function()
 				error("bundles aren't available in playlibre", 2)

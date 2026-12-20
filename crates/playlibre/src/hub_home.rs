@@ -683,11 +683,14 @@ fn follow_link(state: &mut HomeState, platform: &mut Platform, list: &[Entry], n
     }
     let key = match &pending.launch {
         Launch::Join(code) => return Some(Pick::Join { code: code.clone(), name: name.to_owned() }),
-        Launch::Edit(game_id) => {
-            let local = crate::browse::published_files(platform.client().url()).remove(game_id);
+        Launch::Edit(key) => {
+            let local = crate::browse::published_files(platform.client().url()).remove(key);
             match local.filter(|path| path.exists()) {
                 Some(path) => return Some(Pick::Edit(Game::File(path))),
-                None => platform.get_to_edit(game_id),
+                None => match key.rsplit_once(':').and_then(|(g, p)| Some((g, p.parse().ok()?))) {
+                    Some((game_id, place_id)) => platform.get_to_edit(game_id, Some(place_id)),
+                    None => platform.get_to_edit(key, None),
+                },
             }
             return None;
         }

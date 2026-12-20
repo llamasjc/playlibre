@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{
     AccountUpdate, Announcer, GameInfo, HostKind, HostSigner, HubClient, Item, Listing, NewItem,
-    OfficialGame, Profile, Publish, Report, ServerInfo,
+    OfficialGame, PlaceChange, PlaceInfo, Profile, Publish, Report, ServerInfo, place_message,
 };
 use playlibre_instance::serde_json::{self, Value as Json, json};
 
@@ -120,6 +120,7 @@ pub struct Platform {
     downloading: Option<String>,
     downloaded: Slot<Downloaded>,
     download_error: Option<String>,
+    editing: bool,
     pub playing_mine: bool,
     /// Play, asking the Hub for one of its own servers: the game's title,
     /// and the join code once there is one (`None`: the Hub runs none).
@@ -136,6 +137,8 @@ pub struct Platform {
     publish_games_slot: Slot<Vec<GameInfo>>,
     publish_games_loading: bool,
     pub publish_status: Option<Result<String, String>>,
+    pub publish_places: Option<(String, Vec<PlaceInfo>)>,
+    publish_places_slot: Slot<(String, Vec<PlaceInfo>)>,
     /// This player's account on the Hub: the name and words to claim, and
     /// what the Hub last said.
     pub account_name: String,
@@ -270,6 +273,7 @@ impl Default for Platform {
             downloading: None,
             downloaded: Arc::default(),
             download_error: None,
+            editing: false,
             playing_mine: false,
             finding: None,
             found: Arc::default(),
@@ -282,6 +286,8 @@ impl Default for Platform {
             publish_games_slot: Arc::default(),
             publish_games_loading: false,
             publish_status: None,
+            publish_places: None,
+            publish_places_slot: Arc::default(),
             account_name: String::new(),
             account_about: String::new(),
             account_hub: None,
@@ -671,6 +677,12 @@ impl Platform {
             }));
             self.publish_games = None;
             self.load_publish_games();
+            if let Some((game_id, _)) = self.publish_places.take() {
+                self.load_places(&game_id);
+            }
+        }
+        if let Some(Ok(places)) = self.publish_places_slot.lock().unwrap().take() {
+            self.publish_places = Some(places);
         }
         if let Some(result) = self.publish_games_slot.lock().unwrap().take() {
             self.publish_games_loading = false;
@@ -774,6 +786,78 @@ impl Platform {
         });
     }
 
+    pub fn load_places(&mut self, game_id: &str) {
+        if self.publish_places.as_ref().is_some_and(|(id, _)| id == game_id) {
+            return;
+        }
+        self.publish_places = None;
+        let client = self.client();
+        let id = game_id.to_owned();
+        let out = self.publish_places_slot.clone();
+        std::thread::spawn(move || {
+            let result = client.places(&id).map(|places| (id, places));
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
+    pub fn publish_place(
+        &mut self,
+        key: String,
+        game_id: String,
+        place_id: i64,
+        name: String,
+        place: String,
+    ) {
+        if self.publishing {
+            return;
+        }
+        self.publishing = true;
+        self.publish_status = None;
+        let client = self.client();
+        let hub = client.url().to_owned();
+        let out = self.published.clone();
+        std::thread::spawn(move || {
+            let result = crate::identity().and_then(|me| {
+                let place = crate::hub_assets::upload(&client, &place)?;
+                let mut change = PlaceChange {
+                    player_id: me.player_id(),
+                    time: playlibre_hub::hub_now_ms(),
+                    place_id,
+                    name: name.clone(),
+                    place: Some(place),
+                    signature: String::new(),
+                };
+                change.signature = me.sign(&place_message(&change.player_id, &game_id, &change));
+                let places = client.change_place(&game_id, &change)?;
+                let done = match place_id {
+                    0 => places.iter().filter(|p| p.name == name).max_by_key(|p| p.place_id),
+                    id => places.iter().find(|p| p.place_id == id),
+                }
+                .ok_or("The Hub didn't keep the place.")?;
+                let mut known = read_published();
+                let title = known
+                    .values()
+                    .find(|m| m["hub"] == hub.as_str() && m["game_id"] == game_id.as_str())
+                    .and_then(|m| m["title"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                known.insert(
+                    key,
+                    json!({ "hub": hub, "game_id": game_id, "title": title, "place_id": done.place_id }),
+                );
+                let _ = std::fs::create_dir_all(data_dir())
+                    .and_then(|_| std::fs::write(published_file(), Json::Object(known).to_string()));
+                let said = if done.version == 1 {
+                    format!("Added {}.", done.name)
+                } else {
+                    format!("Version {} of {} is out.", done.version, done.name)
+                };
+                Ok((said, game_id.clone()))
+            });
+            *out.lock().unwrap() = Some(result);
+        });
+    }
+
     pub fn publish(
         &mut self,
         key: String,
@@ -806,8 +890,8 @@ impl Platform {
             let secret = target.as_deref().and_then(|id| {
                 known
                     .values()
-                    .find(|m| m["hub"] == hub.as_str() && m["game_id"] == id)
-                    .and_then(|m| m["secret"].as_str())
+                    .filter(|m| m["hub"] == hub.as_str() && m["game_id"] == id)
+                    .find_map(|m| m["secret"].as_str())
                     .map(str::to_owned)
             });
             let me = crate::identity().ok();
@@ -848,7 +932,10 @@ impl Platform {
             }
             let said = result.map(|done| {
                 for m in known.values_mut() {
-                    if m["hub"] == hub.as_str() && m["game_id"] == done.game_id.as_str() {
+                    if m["hub"] == hub.as_str()
+                        && m["game_id"] == done.game_id.as_str()
+                        && m["place_id"].is_null()
+                    {
                         m["secret"] = json!(game.secret);
                     }
                 }
@@ -2409,10 +2496,21 @@ impl Platform {
         self.publishing
     }
 
+    pub fn take_edit(&mut self) -> Option<Result<std::path::PathBuf, String>> {
+        if !self.editing {
+            return None;
+        }
+        let result = self.downloaded.lock().unwrap().take()?;
+        self.downloading = None;
+        self.editing = false;
+        Some(result.map(|done| done.path))
+    }
+
     /// A published game that has finished downloading, to play.
     pub fn take_download(&mut self) -> Option<Downloaded> {
         let result = self.downloaded.lock().unwrap().take()?;
         self.downloading = None;
+        self.editing = false;
         match result {
             Ok(done) => Some(done),
             Err(e) => {
@@ -2613,10 +2711,11 @@ impl Platform {
         });
     }
 
-    pub fn get_to_edit(&mut self, game_id: &str) {
+    pub fn get_to_edit(&mut self, game_id: &str, place_id: Option<i64>) {
         if self.downloading.is_some() {
             return;
         }
+        self.editing = true;
         let hub = self.client().url().to_owned();
         let known = read_published();
         let title = known
@@ -2644,15 +2743,36 @@ impl Platform {
                     .into_iter()
                     .find(|g| g.game_id == id)
                     .ok_or_else(|| "That isn't one of your games.".to_owned())?;
-                let proof = playlibre_hub::DownloadProof::new(&id, me.player_id(), |m| me.sign(m));
-                let text = client.download(&id, Some(&proof))?;
-                let path = edit_path(&crate::games_dir(), &game.title);
+                let place = match place_id {
+                    Some(place_id) => Some(
+                        client
+                            .places(&id)?
+                            .into_iter()
+                            .find(|p| p.place_id == place_id)
+                            .ok_or_else(|| "That game has no such place.".to_owned())?,
+                    ),
+                    None => None,
+                };
+                let (text, path, record) = match place.filter(|p| !p.start) {
+                    Some(place) => {
+                        let for_id = playlibre_hub::place_download_id(place.place_id);
+                        let proof = playlibre_hub::DownloadProof::new(&for_id, me.player_id(), |m| me.sign(m));
+                        let text = client.download_place(place.place_id, Some(&proof))?;
+                        let path = edit_path(&crate::games_dir(), &format!("{} {}", game.title, place.name));
+                        let record =
+                            json!({ "hub": hub, "game_id": id, "title": game.title, "place_id": place.place_id });
+                        (text, path, record)
+                    }
+                    None => {
+                        let proof = playlibre_hub::DownloadProof::new(&id, me.player_id(), |m| me.sign(m));
+                        let text = client.download(&id, Some(&proof))?;
+                        let path = edit_path(&crate::games_dir(), &game.title);
+                        (text, path, json!({ "hub": hub, "game_id": id, "title": game.title }))
+                    }
+                };
                 crate::hub_assets::write(&path, &text)?;
                 let mut known = read_published();
-                known.insert(
-                    path.display().to_string(),
-                    json!({ "hub": hub, "game_id": id, "title": game.title }),
-                );
+                known.insert(path.display().to_string(), record);
                 std::fs::create_dir_all(data_dir())
                     .and_then(|_| std::fs::write(published_file(), Json::Object(known).to_string()))
                     .map_err(|e| e.to_string())?;
@@ -2956,8 +3076,18 @@ pub(crate) fn published_files(hub: &str) -> std::collections::HashMap<String, st
     read_published()
         .into_iter()
         .filter(|(key, m)| m["hub"] == hub && !key.starts_with("untitled:"))
-        .filter_map(|(key, m)| Some((m["game_id"].as_str()?.to_owned(), std::path::PathBuf::from(key))))
+        .filter_map(|(key, m)| {
+            let place = match m["place_id"].as_i64() {
+                Some(id) => format!(":{id}"),
+                None => String::new(),
+            };
+            Some((format!("{}{place}", m["game_id"].as_str()?), std::path::PathBuf::from(key)))
+        })
         .collect()
+}
+
+pub(crate) fn published_place(hub: &str, key: &str) -> Option<i64> {
+    read_published().get(key).filter(|m| m["hub"] == hub).and_then(|m| m["place_id"].as_i64())
 }
 
 /// The reasons a game or hat can be reported for.

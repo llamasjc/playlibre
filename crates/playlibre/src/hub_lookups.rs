@@ -198,6 +198,13 @@ fn look_up(hub: &HubClient, key: &str, account: Option<String>) -> Option<Value>
                 "CreatorName": item.creator.unwrap_or_default(),
             }))
         }
+        "places" => {
+            let game = hub.game(rest).ok()?;
+            let places = hub.places(&game.game_id).ok()?;
+            Some(Value::Array(
+                places.into_iter().map(|p| json!({ "Name": p.name, "PlaceId": p.place_id })).collect(),
+            ))
+        }
         "asset" => {
             let data = hub.market_data(rest).ok()?;
             (data.kind == AssetKind::Model).then_some(Value::String(data.data))

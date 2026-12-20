@@ -196,6 +196,7 @@ mod tests {
             Some(Launch::Private { game: "x7k2q".into(), code: "abc".into() })
         );
         assert_eq!(parse("playlibre://edit/x7k2q"), Some(Launch::Edit("x7k2q".into())));
+        assert_eq!(parse("playlibre://edit/x7k2q%3A12"), Some(Launch::Edit("x7k2q:12".into())));
         assert_eq!(parse("playlibre:join/a%2Fb"), Some(Launch::Join("a/b".into())));
         assert_eq!(parse("playlibre://join/caf%C3%A9"), Some(Launch::Join("café".into())));
     }

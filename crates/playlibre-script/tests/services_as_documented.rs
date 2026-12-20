@@ -623,6 +623,33 @@ fn teleports_wait_for_the_host_and_places_know_who_they_are() {
 }
 
 #[test]
+fn game_places_come_from_the_hub() {
+    let rt = runtime();
+    rt.set_game_identity(playlibre_script::GameIdentity { game_id: 3, place_id: 40, ..Default::default() });
+    rt.set_lookups_on(true);
+    run(
+        &rt,
+        r#"
+        task.spawn(function()
+            local pages = game:GetService("AssetService"):GetGamePlacesAsync()
+            for _, p in pages:GetCurrentPage() do
+                print(p.Name, p.PlaceId)
+            end
+            print(pages.IsFinished)
+        end)
+    "#,
+    );
+    play(&rt, 0.2);
+    assert_eq!(rt.take_lookups(), ["places:3"]);
+    rt.answer_lookup(
+        "places:3",
+        Some(serde_json::json!([{ "Name": "Start", "PlaceId": 40 }, { "Name": "Level 2", "PlaceId": 41 }])),
+    );
+    play(&rt, 0.2);
+    assert_eq!(printed(&rt), ["Start 40", "Level 2 41", "true"]);
+}
+
+#[test]
 fn products_prompt_the_host_and_receipts_go_to_process_receipt() {
     use playlibre_instance::{Property, PropertyValue};
     let rt = runtime();
