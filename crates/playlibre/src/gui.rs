@@ -1568,8 +1568,7 @@ fn stroke_of(tree: &InstanceTree, id: InstanceId) -> Option<(Color32, f32)> {
 }
 
 /// An image label's or button's picture, tinted and scaled as it says.
-/// Draws an image object's picture: round when it has a UI corner, and
-/// turned by its Rotation (degrees, clockwise, about its middle).
+/// Draws an image object's picture: round when it has a UI corner.
 fn draw_image(
     painter: &egui::Painter,
     tree: &InstanceTree,
@@ -1613,16 +1612,8 @@ fn draw_image(
     if alpha <= 0.0 {
         return;
     }
-    let rotation = match extra(tree, id, "Rotation") {
-        Some(&PropertyValue::Number(r)) => r as f32,
-        _ => 0.0,
-    };
-    let painter = painter.with_clip_rect(if rotation == 0.0 {
-        rect.intersect(painter.clip_rect())
-    } else {
-        painter.clip_rect()
-    });
-    if round <= 0.0 && rotation == 0.0 {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    if round <= 0.0 {
         painter.image(texture, at, uv, color(tint, alpha));
         return;
     }
@@ -1643,12 +1634,6 @@ fn draw_image(
             outline.push(centre + egui::vec2(a.cos(), a.sin()) * r);
         }
     }
-    let middle = rect.center();
-    let (sin, cos) = rotation.to_radians().sin_cos();
-    let place = |p: Pos2| {
-        let d = p - middle;
-        middle + egui::vec2(d.x * cos - d.y * sin, d.x * sin + d.y * cos)
-    };
     let uv_of = |p: Pos2| {
         let f = (p - at.min) / at.size();
         egui::pos2(uv.min.x + f.x * uv.width(), uv.min.y + f.y * uv.height())
@@ -1656,9 +1641,9 @@ fn draw_image(
     let tint = color(tint, alpha);
     let mut mesh = egui::Mesh::with_texture(texture);
     let centre = shape.center();
-    mesh.vertices.push(egui::epaint::Vertex { pos: place(centre), uv: uv_of(centre), color: tint });
+    mesh.vertices.push(egui::epaint::Vertex { pos: centre, uv: uv_of(centre), color: tint });
     for p in &outline {
-        mesh.vertices.push(egui::epaint::Vertex { pos: place(*p), uv: uv_of(*p), color: tint });
+        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: uv_of(*p), color: tint });
     }
     let n = outline.len() as u32;
     for i in 0..n {
@@ -1790,6 +1775,14 @@ fn draw_children_now(
         };
         let first_shape =
             group.map(|_| painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx()));
+        let rotation = match extra(tree, child, "Rotation") {
+            Some(&PropertyValue::Number(n)) if n != 0.0 => n as f32,
+            _ => 0.0,
+        };
+        let turn = (rotation != 0.0).then(|| {
+            let start = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+            (start, painter.clip_rect())
+        });
         // Only what shows (inside any clipping frame) can be pointed at.
         let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
         let takes_input = class.is_button()
@@ -1810,7 +1803,7 @@ fn draw_children_now(
 
         let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
         let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
-        let turned = matches!(extra(tree, child, "Rotation"), Some(&PropertyValue::Number(n)) if n != 0.0);
+        let turned = turn.is_some();
         let shadows = shadows_of(tree, child, r, k);
         let mut reach = if turned {
             Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
@@ -2011,6 +2004,10 @@ fn draw_children_now(
             if let (Some((tint, _)), Some(start)) = (group, first_shape) {
                 tint_since(painter, start, tint);
             }
+            if let Some((start, clip)) = turn {
+                turn_since(painter, start, rotation, r.center(), clip);
+                add(None, &mut reaches);
+            }
             continue;
         }
         let inside = if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
@@ -2022,6 +2019,10 @@ fn draw_children_now(
         add(inside, &mut reaches);
         if let (Some((tint, _)), Some(start)) = (group, first_shape) {
             tint_since(painter, start, tint);
+        }
+        if let Some((start, clip)) = turn {
+            turn_since(painter, start, rotation, r.center(), clip);
+            add(None, &mut reaches);
         }
     }
     unseen.then_some(reaches)
@@ -2125,6 +2126,39 @@ fn tint_since(painter: &egui::Painter, start: egui::layers::ShapeIdx, tint: Colo
         for i in start.0..list.next_idx().0 {
             list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
                 egui::epaint::shape_transform::adjust_colors(&mut s.shape, tinted);
+            });
+        }
+    });
+}
+
+fn turn_since(
+    painter: &egui::Painter,
+    start: egui::layers::ShapeIdx,
+    degrees: f32,
+    centre: Pos2,
+    clip: Rect,
+) {
+    let ctx = painter.ctx();
+    let font_size = ctx.fonts(|f| f.font_image_size());
+    let mut tess = egui::epaint::Tessellator::new(
+        ctx.pixels_per_point(),
+        ctx.tessellation_options(|o| *o),
+        font_size,
+        Vec::new(),
+    );
+    let rot = egui::emath::Rot2::from_angle(degrees.to_radians());
+    ctx.graphics_mut(|layers| {
+        let list = layers.entry(painter.layer_id());
+        for i in start.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                if matches!(s.shape, egui::Shape::Callback(_)) {
+                    return;
+                }
+                let mut mesh = egui::Mesh::default();
+                tess.tessellate_shape(std::mem::replace(&mut s.shape, egui::Shape::Noop), &mut mesh);
+                mesh.rotate(rot, centre);
+                s.shape = egui::Shape::mesh(mesh);
+                s.clip_rect = clip;
             });
         }
     });
@@ -2886,6 +2920,51 @@ mod tests {
         assert_eq!(canvas_size(&tree, list, frame, 1.0), egui::vec2(200.0, 100.0), "fixed: the frame's size");
         tree.set_extra(list, "AutomaticCanvasSize", Some(PropertyValue::Number(2.0))).unwrap();
         assert_eq!(canvas_size(&tree, list, frame, 1.0), egui::vec2(200.0, 500.0), "grows to hold ten rows");
+    }
+
+    #[test]
+    fn a_turned_frame_turns_what_is_in_it() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
+        let hammer = gui(&mut tree, ClassKind::Frame, screen, "Hammer");
+        set(&mut tree, hammer, Property::GuiSize, u2(0.0, 12.0, 0.0, 128.0));
+        set(&mut tree, hammer, Property::GuiPosition, u2(0.0, 200.0, 0.0, 200.0));
+        set(&mut tree, hammer, Property::BackgroundTransparency, PropertyValue::Number(1.0));
+        let head = gui(&mut tree, ClassKind::Frame, hammer, "Head");
+        set(&mut tree, head, Property::GuiSize, u2(1.0, 0.0, 0.0, 16.0));
+        set(&mut tree, head, Property::GuiPosition, u2(0.0, 0.0, 1.0, -16.0));
+        set(&mut tree, head, Property::BackgroundColor, PropertyValue::Color3(Color3::new(1.0, 0.0, 0.0)));
+        set(&mut tree, head, Property::BackgroundTransparency, PropertyValue::Number(0.0));
+        let ctx = egui::Context::default();
+        let head_at = |tree: &InstanceTree| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut boxes = TextBoxes::default();
+            let out = ctx.run_ui(input, |ui| {
+                draw(ui, tree, root, ui.max_rect(), None, &mut boxes);
+            });
+            let mut found = Rect::NOTHING;
+            for clipped in ctx.tessellate(out.shapes, out.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive {
+                    for v in mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.color.r() > 200 && v.color.g() < 50 && v.color.a() == 255)
+                    {
+                        found.extend_with(v.pos);
+                    }
+                }
+            }
+            found.center()
+        };
+        let straight = head_at(&tree);
+        tree.set_extra(hammer, "Rotation", Some(PropertyValue::Number(90.0))).unwrap();
+        let moved = head_at(&tree) - straight;
+        assert!((moved - egui::vec2(-56.0, -56.0)).length() < 1.0, "{moved:?}");
     }
 
     #[test]
