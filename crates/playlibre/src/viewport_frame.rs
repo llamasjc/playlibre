@@ -22,6 +22,28 @@ const MAX_SIDE: usize = 256;
 const SAMPLES: usize = 3;
 /// Frames whose picture went unused this many draws let it go.
 const FORGET_AFTER: u64 = 600;
+/// Frames shown fainter than this (1 - ImageTransparency) draw nothing.
+const FAINT: f32 = 0.05;
+/// Seconds of picture making a frame may spend; once one picture has been
+/// made, the rest wait for later frames, so a screen full of new pictures
+/// fills in over a few frames instead of stalling one.
+const BUDGET: f64 = 0.004;
+
+thread_local! {
+    /// The drawing pass the budget is for, and how much of it was used.
+    static SPENT: std::cell::Cell<(u64, f64)> = const { std::cell::Cell::new((0, 0.0)) };
+}
+
+fn within_budget(pass: u64) -> bool {
+    let (at, spent) = SPENT.get();
+    at != pass || spent < BUDGET
+}
+
+fn spend(pass: u64, began: std::time::Instant) {
+    let (at, spent) = SPENT.get();
+    let spent = if at == pass { spent } else { 0.0 };
+    SPENT.set((pass, spent + began.elapsed().as_secs_f64()));
+}
 
 struct Made {
     signature: u64,
@@ -134,6 +156,13 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         Ok(Some(PropertyValue::Number(t))) => 1.0 - t as f32,
         _ => 1.0,
     };
+    // A picture this faint can't be seen, so it isn't made: games keep
+    // nearly see-through frames full of models around to load them early
+    // ("warming" them), and drawing those on the processor took up to a
+    // quarter of a second a frame.
+    if image_alpha < FAINT {
+        return;
+    }
 
     let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -189,24 +218,35 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         if now.is_multiple_of(120) {
             made.retain(|_, m| now - m.used < FORGET_AFTER);
         }
+        let pass = painter.ctx().cumulative_pass_nr();
         if let Some(m) = made.get_mut(&id) {
             m.used = now;
-            if m.signature != signature {
+            // Over this frame's budget the old picture stays up a little
+            // longer, and is made again on a later frame.
+            if m.signature != signature && within_budget(pass) {
+                let began = std::time::Instant::now();
                 m.handle.set(
                     render(&solids, cam_cf, fov, w, h, ambient, light, light_dir),
                     egui::TextureOptions::LINEAR,
                 );
+                spend(pass, began);
                 m.signature = signature;
             }
-            return m.handle.id();
+            return Some(m.handle.id());
         }
+        if !within_budget(pass) {
+            return None;
+        }
+        let began = std::time::Instant::now();
         let image = render(&solids, cam_cf, fov, w, h, ambient, light, light_dir);
+        spend(pass, began);
         let handle =
             painter.ctx().load_texture(format!("viewport:{id:?}"), image, egui::TextureOptions::LINEAR);
         let tex = handle.id();
         made.insert(id, Made { signature, handle, used: now });
-        tex
+        Some(tex)
     });
+    let Some(texture) = texture else { return };
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
     let colour = egui::Color32::from_rgba_unmultiplied(to(tint.r), to(tint.g), to(tint.b), to(image_alpha));
@@ -528,5 +568,63 @@ mod tests {
         assert_eq!(at(22, 20).a(), 0, "a block would fill the top corner");
         let edge = (0..64).map(|x| at(x, 32).a()).find(|a| *a > 0 && *a < 255);
         assert!(edge.is_some(), "edges are smoothed");
+    }
+
+    /// A screen of ViewportFrames, each with a camera and a wall of blocks
+    /// in front of it; the first one is almost see-through.
+    fn frames_scene(count: usize) -> (InstanceTree, Vec<InstanceId>) {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let mut frames = Vec::new();
+        for f in 0..count {
+            let frame = tree.create(ClassKind::Frame, format!("View{f}")).unwrap();
+            tree.set_parent(frame, Some(root)).unwrap();
+            let stand_in = Some(PropertyValue::String("ViewportFrame".into()));
+            tree.set_extra(frame, playlibre_script::names::STAND_IN, stand_in).unwrap();
+            if f == 0 {
+                tree.set_extra(frame, "ImageTransparency", Some(PropertyValue::Number(0.98))).unwrap();
+            }
+            let camera = tree.create(ClassKind::Camera, "Camera").unwrap();
+            tree.set_parent(camera, Some(frame)).unwrap();
+            for i in 0..30 {
+                let block = tree.create(ClassKind::Part, format!("Block{i}")).unwrap();
+                let at = Vec3::new((i % 6) as f32 * 2.0 - 5.0, (i / 6) as f32 * 2.0 - 4.0, -12.0);
+                tree.set(block, Property::Position, PropertyValue::Vec3(at)).unwrap();
+                tree.set(block, Property::Size, PropertyValue::Vec3(Vec3::new(2.2, 2.2, 2.2))).unwrap();
+                tree.set_parent(block, Some(frame)).unwrap();
+            }
+            frames.push(frame);
+        }
+        (tree, frames)
+    }
+
+    #[test]
+    fn faint_frames_draw_nothing_and_new_pictures_fill_in_over_frames() {
+        let (tree, frames) = frames_scene(6);
+        let ctx = egui::Context::default();
+        let made = |ids: &[InstanceId]| {
+            MADE.with_borrow(|(_, m)| ids.iter().filter(|id| m.contains_key(id)).count())
+        };
+        let mut after_first = 0;
+        for pass in 0..30 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (i, frame) in frames.iter().enumerate() {
+                    // Big frames: each picture takes longer than the budget.
+                    let at = egui::pos2(i as f32 * 310.0, 0.0);
+                    draw(
+                        ui.painter(),
+                        &tree,
+                        *frame,
+                        egui::Rect::from_min_size(at, egui::vec2(300.0, 300.0)),
+                    );
+                }
+            });
+            if pass == 0 {
+                after_first = made(&frames[1..]);
+            }
+        }
+        assert_eq!(made(&frames[..1]), 0, "an almost see-through frame makes no picture");
+        assert!((1..5).contains(&after_first), "one frame makes only some of the pictures: {after_first}");
+        assert_eq!(made(&frames[1..]), 5, "the rest follow on later frames");
     }
 }

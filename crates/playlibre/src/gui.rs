@@ -3620,8 +3620,8 @@ mod tests {
         let at = Vec3::new(at.x, at.y, at.z);
         let eye = Transform::from_translation(at + Vec3::new(0.0, 8.0, 16.0)).looking_at(at, Vec3::Y);
         let mut cam = Camera::default();
-        cam.computed.clip_from_view =
-            Mat4::perspective_infinite_reverse_rh(70f32.to_radians(), 16.0 / 9.0, 0.1);
+        let lens = PerspectiveProjection { fov: 70f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() };
+        cam.computed.clip_from_view = bevy::camera::CameraProjection::get_clip_from_view(&lens);
         cam.computed.target_info =
             Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(1920, 1080), scale_factor: 1.0 });
         Some((cam, GlobalTransform::from(eye)))
