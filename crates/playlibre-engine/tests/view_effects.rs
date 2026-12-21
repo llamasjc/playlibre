@@ -46,24 +46,24 @@ fn bloom_and_colour_correction_come_from_lighting() {
 fn tone_mapping_and_exposure_come_from_lighting() {
     let mut tree = InstanceTree::new();
     let lighting = tree.service(ClassKind::Lighting).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
+    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
     assert_eq!(exposure_compensation(&tree), 0.0);
     let cg = add(&mut tree, ClassKind::Other, lighting);
     tree.set(cg, Property::OtherClass, PropertyValue::String("ColorGradingEffect".into())).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
+    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
     tree.set_extra(cg, "TonemapperPreset", Some(PropertyValue::Number(1.0))).unwrap();
     assert_eq!(tonemapping(&tree), Tonemapping::ReinhardLuminance);
     tree.set_extra(cg, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
-    assert_eq!(tonemapping(&tree), Tonemapping::TonyMcMapface);
+    assert_eq!(tonemapping(&tree), Tonemapping::AcesFitted);
     tree.set_extra(lighting, "ExposureCompensation", Some(PropertyValue::Number(9.0))).unwrap();
     assert_eq!(exposure_compensation(&tree), 3.0);
 }
 
 #[test]
 fn bloom_leaves_sunlit_parts_alone() {
-    // Sunlit white as the camera sees it: 10,000 lux over pi, at the
-    // default exposure.
-    let white = 10_000.0 / std::f32::consts::PI * bevy::camera::Exposure::default().exposure();
+    // Sunlit white as the camera sees it: 10,000 lux at half strength over
+    // pi, at the default exposure.
+    let white = 5_000.0 / std::f32::consts::PI * bevy::camera::Exposure::default().exposure();
     assert!((white - playlibre_engine::view_effects::SUNLIT_WHITE).abs() < 0.05, "sunlit white is {white}");
     let mut tree = InstanceTree::new();
     let lighting = tree.service(ClassKind::Lighting).unwrap();

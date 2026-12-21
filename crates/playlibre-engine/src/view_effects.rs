@@ -54,19 +54,19 @@ pub struct BloomLook {
     pub additive: bool,
 }
 
-pub const NEON_BLOOM: BloomLook = BloomLook { intensity: 0.25, spread: 0.3, threshold: 1.2, additive: true };
+pub const NEON_BLOOM: BloomLook = BloomLook { intensity: 0.25, spread: 0.3, threshold: 2.0, additive: true };
 
 /// How bright a white surface in full sun is before tone mapping, at the
-/// default Lighting.Brightness of 2: the sun's 10,000 lux, spread over the
-/// surface (divided by pi) and scaled by the camera's default exposure
-/// (EV100 9.7). A bloom's Threshold counts in these units, so 1 is sunlit
+/// default Lighting.Brightness of 2: the sun's 10,000 lux at half strength
+/// (see `SCENE_LIGHT`), spread over the surface (divided by pi) and scaled
+/// by the camera's default exposure (EV100 9.7). A bloom's Threshold counts in these units, so 1 is sunlit
 /// white and the default of 2 only catches what is twice as bright.
 ///
 /// Thresholds used to be 0.6 of the number given, so the default became
 /// 1.2, below every sunlit part: sunny scenes got a soft glow round all
 /// their bright parts, and small parts such as a robot arm looked lifted
 /// off the ground.
-pub const SUNLIT_WHITE: f32 = 3.19;
+pub const SUNLIT_WHITE: f32 = 1.6;
 
 /// The bloom the tree asks for, if any.
 pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
@@ -114,7 +114,7 @@ pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
     let retro = grading_effect(tree).is_some_and(
         |id| matches!(tree.get_extra(id, "TonemapperPreset"), Ok(Some(PropertyValue::Number(n))) if n == 1.0),
     );
-    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::TonyMcMapface }
+    if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::AcesFitted }
 }
 
 /// Lighting's ExposureCompensation, in stops.

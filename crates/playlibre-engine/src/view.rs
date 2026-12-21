@@ -1565,8 +1565,8 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         DirectionalLight {
             illuminance: 9_000.0,
             shadow_maps_enabled: true,
-            shadow_depth_bias: 0.08,
-            shadow_normal_bias: 3.0,
+            shadow_depth_bias: 0.3,
+            shadow_normal_bias: 6.0,
             ..default()
         },
         // Three shadow cascades instead of four: each one draws every part
@@ -1850,7 +1850,8 @@ impl GraphicsQuality {
         }
         match self.look() {
             0..=4 => (1, 1024),
-            5..=7 => (2, 2048),
+            5 | 6 => (1, 2048),
+            7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
         }
@@ -1865,7 +1866,7 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.look() < if self.phone { 8 } else { 5 } {
+        if self.look() < if self.phone { 8 } else { 7 } {
             bevy::light::ShadowFilteringMethod::Hardware2x2
         } else {
             bevy::light::ShadowFilteringMethod::Gaussian
@@ -1882,8 +1883,8 @@ impl GraphicsQuality {
         }
         match (self.phone, self.look()) {
             (true, 0..=7) => far.min(160.0),
-            (false, 0..=5) => far.min(400.0),
-            (false, 6 | 7) => far.min(600.0),
+            (false, 0..=6) => far.min(250.0),
+            (false, 7) => far.min(600.0),
             _ => far,
         }
     }
@@ -2339,7 +2340,7 @@ fn update_lighting(
     let look = sky_at(clock, brightness);
     let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
     // Exposure brightens (or darkens) everything, a stop at a time.
-    let exposure = 2f32.powf(exposure);
+    let exposure = 2f32.powf(exposure) * SCENE_LIGHT;
     let illuminance = look.illuminance * exposure;
     let tint = night_ambient(tint.0, tint.1, look.daylight);
     // The ambient colour lights every face the same, as in the reference
@@ -2583,6 +2584,11 @@ pub fn night_ambient(
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
 
+/// How strongly the sun and sky light the world: at full strength sunlit
+/// parts came out about three times too bright and the tone mapping
+/// washed every colour out.
+const SCENE_LIGHT: f32 = 0.5;
+
 const SKY_FILL: f32 = if WEBGL { 0.0 } else { 0.35 };
 
 /// How much of the outdoor ambient is left at midnight.
@@ -2599,7 +2605,7 @@ pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre
     (colour, density)
 }
 
-const NEON_GLOW: f32 = 1.6;
+const NEON_GLOW: f32 = 3.0;
 
 pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
     let mut alpha = (1.0 - appearance.transparency).clamp(0.0, 1.0);
