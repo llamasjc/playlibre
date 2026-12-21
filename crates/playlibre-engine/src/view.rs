@@ -1058,6 +1058,7 @@ impl Plugin for RenderPlugin {
                     .after(EngineSet::Sync),
             )
             .add_systems(Update, (sync_lights, draw_blasts, sync_ropes, sync_decals).after(EngineSet::Sync))
+            .add_plugins(MaterialPlugin::<DecalMaterial>::default())
             .add_systems(Update, cover_view)
             .add_systems(Update, crate::terrain_view::sync_terrain.after(EngineSet::Sync))
             .add_systems(Update, update_lighting.after(EngineSet::Sync))
@@ -4436,6 +4437,42 @@ pub fn decal_transform(
 #[derive(Component)]
 struct DecalLink((InstanceId, u8), DecalLook);
 
+const DECAL_FIRST: f32 = 1.0e5;
+
+type DecalMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, DecalDepth>;
+
+#[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
+#[bind_group_data(DecalDepthKey)]
+struct DecalDepth {
+    bias: i32,
+}
+
+#[repr(C)]
+#[derive(Eq, PartialEq, Hash, Copy, Clone)]
+struct DecalDepthKey {
+    bias: i32,
+}
+
+impl From<&DecalDepth> for DecalDepthKey {
+    fn from(depth: &DecalDepth) -> Self {
+        Self { bias: depth.bias }
+    }
+}
+
+impl bevy::pbr::MaterialExtension for DecalDepth {
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if let Some(depth) = descriptor.depth_stencil.as_mut() {
+            depth.bias.constant = key.bind_group_data.bias;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct DecalLook {
     picture: String,
@@ -4451,6 +4488,7 @@ struct DecalLook {
     crop: Option<[f32; 4]>,
     /// How far in front of the part it is drawn.
     bias: f32,
+    first: bool,
 }
 
 /// Loaded pictures for decals (tiling ones repeat at the edges), and one
@@ -4459,12 +4497,12 @@ struct DecalLook {
 struct DecalPictures {
     seen: crate::pictures::Seen,
     loaded: HashMap<(String, bool), Option<Handle<Image>>>,
-    materials: HashMap<DecalKey, Handle<StandardMaterial>>,
+    materials: HashMap<DecalKey, Handle<DecalMaterial>>,
 }
 
 /// A decal's look, rounded to what can be told apart on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2], Option<[i32; 4]>, u8);
+struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2], Option<[i32; 4]>, u8, bool);
 
 impl DecalKey {
     fn of(picture: &Handle<Image>, look: &DecalLook) -> Self {
@@ -4483,6 +4521,7 @@ impl DecalKey {
             shift,
             crop,
             look.bias as u8,
+            look.first,
         )
     }
 }
@@ -4530,13 +4569,13 @@ fn sync_decals(
     engine: NonSend<EngineState>,
     mut commands: Commands,
     meshes: Option<Res<PartMeshes>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<DecalMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<DecalPictures>,
     mut editable: ResMut<DrawnImages>,
     mut stream: ResMut<crate::picture_stream::PictureStream>,
     mut sync: Local<DecalSync>,
-    mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<DecalMaterial>)>,
     own: Res<SelfFade>,
 ) {
     let Some(meshes) = meshes else { return };
@@ -4577,6 +4616,12 @@ fn sync_decals(
             .collect();
     }
 
+    let see_through = |part: InstanceId| {
+        matches!(
+            tree.get_enum(part, Property::Material),
+            Some(EnumValue::Material(Material::Glass | Material::ForceField))
+        )
+    };
     let faded = |part: InstanceId| {
         let Some(model) = own.model else { return false };
         let mut at = tree.parent(part).ok().flatten();
@@ -4635,6 +4680,7 @@ fn sync_decals(
                             crop: Some(crop),
                             shift: Vec2::ZERO,
                             bias: layer.depth_bias(),
+                            first: transparency < 0.01 && !see_through(p),
                         };
                         Some((transform, look))
                     })();
@@ -4663,9 +4709,13 @@ fn sync_decals(
             let tiles = texture.then(|| extent / per);
             let shift = if texture { texture_shift(&tree, id, per) } else { Vec2::ZERO };
             let mut transparency = tree.get_number(id, Property::Transparency).unwrap_or(0.0) as f32;
-            if own.fade > 0.0 && faded(part) {
+            let faded = own.fade > 0.0 && faded(part);
+            if faded {
                 transparency = 1.0 - (1.0 - transparency) * (1.0 - own.fade);
             }
+            let first = !faded
+                && tree.get_number(part, Property::Transparency).unwrap_or(0.0) < 0.01
+                && !see_through(part);
             let picture = tree.get_string(id, Property::Texture).unwrap_or_default();
             let picture = picture.trim();
             if picture.is_empty() || transparency >= 0.999 {
@@ -4679,6 +4729,7 @@ fn sync_decals(
                 shift,
                 crop: None,
                 bias: 1.0,
+                first,
             };
             Some((transform, look))
         })();
@@ -4695,7 +4746,7 @@ fn sync_decals(
         crate::pictures::Forget::Nothing => {}
     }
     let pictures = &mut *pictures;
-    let mut material_for = |look: &DecalLook| -> Option<Handle<StandardMaterial>> {
+    let mut material_for = |look: &DecalLook| -> Option<Handle<DecalMaterial>> {
         let key = (look.picture.clone(), look.tiles.is_some());
         let picture = if look.picture.starts_with(playlibre_script::drawn::PREFIX) {
             editable.get(&look.picture, &mut images)?
@@ -4714,7 +4765,7 @@ fn sync_decals(
         };
         let handle = pictures.materials.entry(DecalKey::of(&picture, look)).or_insert_with(|| {
             let t = look.tint;
-            materials.add(StandardMaterial {
+            let base = StandardMaterial {
                 base_color: Color::srgba(t.r, t.g, t.b, (1.0 - look.transparency).clamp(0.0, 1.0)),
                 base_color_texture: Some(picture),
                 alpha_mode: AlphaMode::Blend,
@@ -4731,10 +4782,11 @@ fn sync_decals(
                     ),
                     (None, None) => bevy::math::Affine2::IDENTITY,
                 },
-                // Drawn over the part's own side rather than fighting it.
-                depth_bias: look.bias,
+                depth_bias: if look.first { look.bias - DECAL_FIRST } else { look.bias },
                 ..default()
-            })
+            };
+            // Drawn over the part's own side rather than fighting it.
+            materials.add(DecalMaterial { base, extension: DecalDepth { bias: look.bias as i32 } })
         });
         Some(handle.clone())
     };
@@ -4780,7 +4832,7 @@ fn sync_decals(
     // look for every step) are let go once there are many of them.
     let count = drawn.iter().len() + spawned.len();
     if pictures.materials.len() > 2 * count + 64 {
-        let used: FastSet<AssetId<StandardMaterial>> =
+        let used: FastSet<AssetId<DecalMaterial>> =
             drawn.iter().map(|(_, _, _, m)| m.0.id()).chain(spawned).collect();
         pictures.materials.retain(|_, m| used.contains(&m.id()));
     }
