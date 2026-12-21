@@ -3,6 +3,15 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.61 (2026-12-21)
+
+- **Frame rate:** automatic graphics aims at 200fps on computers, physics
+  and script calls are faster, events for added parts fire faster, and
+  bloom is cheaper and off when nothing glows.
+- **Play in browser:** no longer crashes in the factory game, and the
+  whole player is built for speed.
+- **Fixes:** no more white flashes in the intro.
+
 ## 0.1.60 (2026-12-21)
 
 - **Lighting:** brighter colours and cheaper shadows.
