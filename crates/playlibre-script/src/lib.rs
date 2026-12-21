@@ -1444,10 +1444,13 @@ impl ScriptRuntime {
             .vms()
             .iter()
             .flat_map(|lua| {
-                let host = bindings::host(lua);
-                let times: Vec<_> =
-                    host.script_time.borrow().iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect();
-                times
+                let mut merged: foldhash::HashMap<Rc<str>, (f64, u64)> = Default::default();
+                for (name, secs, runs) in bindings::host(lua).script_time.borrow().values() {
+                    let entry = merged.entry(name.clone()).or_default();
+                    entry.0 += secs;
+                    entry.1 += runs;
+                }
+                merged.into_iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect::<Vec<_>>()
             })
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));

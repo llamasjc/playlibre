@@ -165,7 +165,9 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     )?;
     layer.set(
         "key_of",
-        lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,
+        lua.create_function(|lua, obj: Value| {
+            Ok(crate::bindings::as_instance(&obj).map(|id| instance_key(lua, id)))
+        })?,
     )?;
     layer.set(
         "restart_sound",
@@ -361,7 +363,9 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     layer.set("ask_hub", crate::compat::ask_hub(lua)?)?;
     layer.set(
         "key_of",
-        lua.create_function(|_, obj: Value| Ok(crate::bindings::as_instance(&obj).map(instance_key)))?,
+        lua.create_function(|lua, obj: Value| {
+            Ok(crate::bindings::as_instance(&obj).map(|id| instance_key(lua, id)))
+        })?,
     )?;
     layer.set(
         "set_page_at",
@@ -794,13 +798,23 @@ fn groups(lua: &Lua, class: ClassKind, other: Option<&str>) -> mlua::Result<Tabl
 
 /// Drops what scripts kept on destroyed instances.
 pub(crate) fn forget(lua: &Lua, ids: &[InstanceId]) {
+    let keys: Vec<String> = {
+        let mut kept = crate::bindings::host(lua).lenient_keys.borrow_mut();
+        if kept.is_empty() {
+            return;
+        }
+        ids.iter().filter(|id| kept.remove(id)).map(|id| id.to_bits().to_string()).collect()
+    };
+    if keys.is_empty() {
+        return;
+    }
     let Ok(layer) = layer(lua) else { return };
     let Ok(forget) = layer.get::<Function>("forget") else { return };
-    let keys: Vec<String> = ids.iter().map(|id| instance_key(*id)).collect();
     let _ = forget.call::<()>(keys);
 }
 
-fn instance_key(id: InstanceId) -> String {
+fn instance_key(lua: &Lua, id: InstanceId) -> String {
+    crate::bindings::host(lua).lenient_keys.borrow_mut().insert(id);
     id.to_bits().to_string()
 }
 
@@ -814,7 +828,7 @@ pub(crate) fn actor_receive(
     let receive: Function = layer(lua)?.get("actor_receive")?;
     let mut all = crate::net::decode_args(lua, args)?;
     all.push_front(Value::String(lua.create_string(topic)?));
-    all.push_front(Value::String(lua.create_string(instance_key(actor))?));
+    all.push_front(Value::String(lua.create_string(instance_key(lua, actor))?));
     receive.call::<()>(all)
 }
 
@@ -896,7 +910,8 @@ pub(crate) fn index(
         return crate::reflection::extra_to_lua(lua, &api_name, key, kept).map(Some);
     }
     let other = (api_name != names::class_name(class)).then_some(api_name.as_str());
-    if let Some(found) = lookup(lua, instance_key(id), Value::UserData(obj), key, groups(lua, class, other)?)?
+    if let Some(found) =
+        lookup(lua, instance_key(lua, id), Value::UserData(obj), key, groups(lua, class, other)?)?
     {
         return Ok(Some(found));
     }
@@ -925,7 +940,7 @@ pub(crate) fn new_index(
             if kept {
                 let _ = host.tree.borrow_mut().set_extra(id, key, None);
             }
-            return store(lua, instance_key(id), Value::UserData(obj), key, value, groups, in_database);
+            return store(lua, instance_key(lua, id), Value::UserData(obj), key, value, groups, in_database);
         }
         // Plain values are kept on the instance, so saving keeps them.
         let plain = crate::reflection::extra_from_lua(&api_name, key, &value)
@@ -937,7 +952,7 @@ pub(crate) fn new_index(
         }
         let _ = host.tree.borrow_mut().set_extra(id, key, None);
     }
-    store(lua, instance_key(id), Value::UserData(obj), key, value, groups, in_database)
+    store(lua, instance_key(lua, id), Value::UserData(obj), key, value, groups, in_database)
 }
 
 /// Puts accessories that scripts drop into the character `model` on it
@@ -1049,7 +1064,7 @@ pub(crate) fn service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> {
 /// The event that fires when member `key` of an instance changes, for
 /// members that aren't saved properties.
 pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<Value> {
-    layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(id), key))
+    layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(lua, id), key))
 }
 
 /// Fires [`changed_signal`] for `key`, if a script asked for it.
@@ -1067,7 +1082,7 @@ pub(crate) fn input_action_changed(lua: &Lua, object: &Value) -> mlua::Result<()
 }
 
 pub(crate) fn fire_changed(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
-    layer(lua)?.get::<Function>("fire_changed")?.call((instance_key(id), key))
+    layer(lua)?.get::<Function>("fire_changed")?.call((instance_key(lua, id), key))
 }
 
 /// Hands the pictures scripts drew since the last call to the renderer.
@@ -1200,7 +1215,7 @@ pub(crate) fn fire_service_event(
 }
 
 pub(crate) fn fire_mouse(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
-    layer(lua)?.get::<Function>("fire_mouse")?.call((instance_key(id), key))
+    layer(lua)?.get::<Function>("fire_mouse")?.call((instance_key(lua, id), key))
 }
 
 pub(crate) fn prompt_shown(lua: &Lua, prompt: InstanceId, shown: bool) -> Vec<crate::ScriptError> {
@@ -1238,7 +1253,7 @@ pub(crate) fn audio_ended(lua: &Lua, id: InstanceId) -> mlua::Result<()> {
 
 pub(crate) fn fire_event(lua: &Lua, id: InstanceId, key: &str, args: MultiValue) -> mlua::Result<()> {
     let mut all = MultiValue::new();
-    all.push_back(Value::String(lua.create_string(instance_key(id))?));
+    all.push_back(Value::String(lua.create_string(instance_key(lua, id))?));
     all.push_back(Value::String(lua.create_string(key)?));
     all.extend(args);
     layer(lua)?.get::<Function>("fire_event")?.call::<()>(all)
