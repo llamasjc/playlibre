@@ -3209,7 +3209,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             wait_mark(),
             mark_value(&DESYNC_MARK),
             mark_value(&SYNC_MARK),
-            lua.create_function(|lua, ()| Ok(host(lua).lanes.is_lane() && !crate::parallel::active()))?,
+            lua.create_function(|lua, ()| {
+                Ok(!cfg!(target_arch = "wasm32") && host(lua).lanes.is_lane() && !crate::parallel::active())
+            })?,
             lua.create_function(|_, ()| Ok(crate::parallel::active()))?,
         ))?;
     lua.set_named_registry_value(SIGNAL_WAIT_FN, signal_wait)?;
