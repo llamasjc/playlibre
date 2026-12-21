@@ -1191,6 +1191,17 @@ fn overlap_params(params: Option<Value>, member: &str) -> mlua::Result<OverlapPa
     }
 }
 
+fn filtered(tree: &playlibre_instance::InstanceTree, filter: &[InstanceId], part: InstanceId) -> bool {
+    let mut current = Some(part);
+    while let Some(id) = current {
+        if filter.contains(&id) {
+            return true;
+        }
+        current = tree.parent(id).ok().flatten();
+    }
+    false
+}
+
 /// The parts overlapping `region` that `params` lets through, leaving out `skip`.
 fn query(
     lua: &Lua,
@@ -1203,7 +1214,7 @@ fn query(
         let host = host(lua);
         let tree = host.tree.borrow();
         let listed = |part: InstanceId| {
-            params.filter.iter().any(|f| *f == part || tree.is_descendant_of(part, *f).unwrap_or(false))
+            !params.filter.is_empty() && filtered(&tree, &params.filter, part)
         };
         let limit = if params.max_parts == 0 { usize::MAX } else { params.max_parts };
         let keep = |part: InstanceId| {
@@ -1293,7 +1304,7 @@ fn workspace_raycast(
         let tree = host.tree.borrow();
         let terrain = server.as_ref().and(tree.terrain());
         let listed = |part: InstanceId| {
-            params.filter.iter().any(|f| *f == part || tree.is_descendant_of(part, *f).unwrap_or(false))
+            !params.filter.is_empty() && filtered(&tree, &params.filter, part)
         };
         let keep = |part: InstanceId| {
             tree.get_bool(part, Property::CanQuery) != Some(false)
