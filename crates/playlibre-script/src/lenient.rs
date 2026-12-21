@@ -829,6 +829,16 @@ fn lookup(lua: &Lua, key_id: String, obj: Value, key: &str, groups: Table) -> ml
     Ok(found.then_some(value))
 }
 
+fn has_setter(lua: &Lua, class: &str, groups: &Table, key: &str) -> mlua::Result<bool> {
+    let host = crate::bindings::host(lua);
+    if let Some(&known) = host.setters.borrow().get(class).and_then(|keys| keys.get(key)) {
+        return Ok(known);
+    }
+    let found: bool = layer(lua)?.get::<Function>("has_setter")?.call((groups.clone(), key))?;
+    host.setters.borrow_mut().entry(class.to_owned()).or_default().insert(key.to_owned(), found);
+    Ok(found)
+}
+
 fn store(
     lua: &Lua,
     key_id: String,
@@ -910,19 +920,19 @@ pub(crate) fn new_index(
     let kept = host.tree.borrow().get_extra(id, key).ok().flatten().is_some();
     let in_database = crate::reflection::has_property(&api_name, key);
     if kept || in_database {
+        if has_setter(lua, &api_name, &groups, key)? {
+            // The layer has its own handling: it owns the value.
+            if kept {
+                let _ = host.tree.borrow_mut().set_extra(id, key, None);
+            }
+            return store(lua, instance_key(id), Value::UserData(obj), key, value, groups, in_database);
+        }
         // Plain values are kept on the instance, so saving keeps them.
         let plain = crate::reflection::extra_from_lua(&api_name, key, &value)
             .or_else(|| crate::items::rich_from_lua(lua, &value).map(Some));
         if let Some(plain) = plain {
-            let has_setter: bool = layer(lua)?.get::<Function>("has_setter")?.call((groups.clone(), key))?;
-            if has_setter {
-                // The layer has its own handling: it owns the value.
-                let _ = host.tree.borrow_mut().set_extra(id, key, None);
-                store(lua, instance_key(id), Value::UserData(obj), key, value, groups, false)?;
-            } else {
-                let _ = host.tree.borrow_mut().set_extra(id, key, plain);
-                fire_changed(lua, id, key)?;
-            }
+            let _ = host.tree.borrow_mut().set_extra(id, key, plain);
+            fire_changed(lua, id, key)?;
             return Ok(true);
         }
         let _ = host.tree.borrow_mut().set_extra(id, key, None);
