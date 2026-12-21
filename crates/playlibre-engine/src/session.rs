@@ -799,8 +799,13 @@ impl PlaySession {
         let Some(gui) = avatar.gui.filter(|_| !avatar.remote) else { return };
         let copies: Vec<InstanceId> = {
             let mut t = tree.borrow_mut();
-            let resets =
-                |t: &InstanceTree, id: InstanceId| t.get_bool(id, Property::ResetOnSpawn) != Some(false);
+            let resets = |t: &InstanceTree, id: InstanceId| match t.class(id) {
+                Ok(ClassKind::ScreenGui | ClassKind::BillboardGui | ClassKind::SurfaceGui) => {
+                    t.get_bool(id, Property::ResetOnSpawn) != Some(false)
+                }
+                Ok(ClassKind::LocalScript | ClassKind::Script) => true,
+                _ => false,
+            };
             if respawn {
                 let old: Vec<InstanceId> =
                     t.children(gui).unwrap_or_default().iter().copied().filter(|c| resets(&t, *c)).collect();

@@ -747,6 +747,44 @@ fn a_respawned_guis_old_script_stops() {
 }
 
 #[test]
+fn a_folder_made_in_the_player_gui_stays_after_a_respawn() {
+    let mut tree = world();
+    let sps = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let local = tree.create(ClassKind::LocalScript, "Signs").unwrap();
+    tree.set_parent(local, Some(sps)).unwrap();
+    let source = r#"
+        local pg = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+        local folder = Instance.new("Folder")
+        folder.Name = "Signs"
+        folder.Parent = pg
+        local sign = Instance.new("BillboardGui")
+        sign.Parent = folder
+        local hud = Instance.new("ScreenGui")
+        hud.Name = "Hud"
+        hud.Parent = pg
+    "#;
+    tree.set(local, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let players = tree.service(ClassKind::Players).unwrap();
+    tree.set(players, Property::RespawnTime, PropertyValue::Number(0.2)).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..10 {
+        session.step(DT, CharacterInput::default());
+    }
+    let first = session.character().unwrap().model;
+    session.runtime().run("kill", "workspace.Player1.Humanoid.Health = 0").unwrap();
+    for _ in 0..60 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert_ne!(session.character().unwrap().model, first, "respawned");
+    let gui = session.player_gui().unwrap();
+    let t = session.runtime().tree().clone();
+    let t = t.borrow();
+    let folder = t.find_first_child(gui, "Signs").unwrap().expect("the folder is still there");
+    assert_eq!(t.children(folder).unwrap().len(), 1);
+    assert!(t.find_first_child(gui, "Hud").unwrap().is_none(), "the screen GUI reset");
+}
+
+#[test]
 fn starter_player_sets_speeds_and_the_fall_height_is_the_workspaces() {
     let mut tree = world();
     let starter = tree.service(ClassKind::StarterPlayer).unwrap();
