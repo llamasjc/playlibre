@@ -176,6 +176,13 @@ pub(crate) fn save_graphics(auto: bool, level: u8) {
     }
 }
 
+/// Browsers always draw in step with the screen: there is no VSync choice.
+pub(crate) fn vsync_choice() -> Option<bool> {
+    None
+}
+
+pub(crate) fn save_vsync(_: bool) {}
+
 fn touch_screen() -> bool {
     web_sys::window()
         .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())

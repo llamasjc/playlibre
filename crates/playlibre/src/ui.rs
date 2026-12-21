@@ -6643,6 +6643,10 @@ struct SpeedReport {
     ui_seconds: f64,
     sync_seconds: f64,
     render_seconds: f64,
+    /// The main thread's busy seconds, and the render thread's seconds
+    /// waiting for the screen (see [`crate::profiler::Split`]).
+    main_seconds: f64,
+    wait_seconds: f64,
     step: playlibre_engine::FrameTimes,
     scripts_before: std::collections::HashMap<String, (f64, u64)>,
 }
@@ -6687,7 +6691,7 @@ impl Stats {
                 let _ = session.take_frame_times();
                 let _ = session.physics_mut().take_timing();
                 let _ = playlibre_engine::view::take_sync_seconds();
-                let _ = crate::profiler::take_render_ms();
+                let _ = crate::profiler::take_split();
                 let _ = playlibre_engine::net::take_net_bytes();
                 self.frames = 0;
                 self.seconds = 0.0;
@@ -6715,18 +6719,24 @@ impl Stats {
         let frames = f64::from(self.frames.max(1));
         let sync = playlibre_engine::view::take_sync_seconds();
         r.sync_seconds += sync;
-        let render = crate::profiler::take_render_ms();
+        let split = crate::profiler::take_split();
+        let render = split.render;
         r.render_seconds += render / 1000.0 * frames;
+        r.main_seconds += split.main / 1000.0 * frames;
+        r.wait_seconds += split.screen_wait / 1000.0 * frames;
         let ui_ms = (r.ui_seconds - self.ui_mark) * 1000.0 / frames;
         self.ui_mark = r.ui_seconds;
         self.text = format!(
-            "{fps:.0} FPS ({:.1} ms a frame)\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\ndrawing and the rest {:.1} ms",
+            "{fps:.0} FPS ({:.1} ms a frame)\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\ndrawing and the rest {:.1} ms, of it waiting for the screen {:.1}\nprocessor busy: main thread {:.1} ms, render thread {:.1} ms",
             1000.0 / fps.max(0.01),
             per(t.scripts),
             per(t.change_events),
             per(t.physics),
             per(t.other),
             (1000.0 / fps.max(0.01)) as f64 - step,
+            split.screen_wait,
+            split.main,
+            split.render,
         );
         if t.receive + t.apply > 0.0 {
             self.text.push_str(&format!(
@@ -6738,7 +6748,7 @@ impl Stats {
             ));
         }
         self.text.push_str(&format!(
-            "\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms, render thread {render:.1} ms",
+            "\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms",
             sync * 1000.0 / frames
         ));
         let (shown, _, clusters) = playlibre_engine::view::cluster_counts();
@@ -6894,8 +6904,19 @@ impl Stats {
                 t.most_waiting,
             );
         }
-        let _ = writeln!(out, "drawing and the rest {:.1} ms a frame", frame_ms as f64 - step);
         let frames = f64::from(r.frames.max(1));
+        let _ = writeln!(
+            out,
+            "drawing and the rest {:.1} ms a frame, of it waiting for the screen {:.1} ms",
+            frame_ms as f64 - step,
+            r.wait_seconds * 1000.0 / frames,
+        );
+        let _ = writeln!(
+            out,
+            "processor busy: main thread {:.1} ms a frame, render thread {:.1} ms (they run side by side; the slower one sets the FPS)",
+            r.main_seconds * 1000.0 / frames,
+            r.render_seconds * 1000.0 / frames,
+        );
         let _ = writeln!(
             out,
             "  of which: copying parts to the 3D view {:.1} ms, building the screen's UI {:.1} ms, render thread {:.1} ms",

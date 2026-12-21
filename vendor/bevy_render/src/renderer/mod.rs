@@ -120,7 +120,9 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
+                    let asked = std::time::Instant::now();
                     window.present(&render_queue);
+                    add_screen_wait(asked.elapsed());
                     window.needs_initial_present = false;
                 }
             }
@@ -385,4 +387,21 @@ pub async fn initialize_renderer(
         #[cfg(feature = "raw_vulkan_init")]
         additional_vulkan_features,
     )
+}
+
+/// Nanoseconds the render thread spent waiting for the screen (getting the
+/// next picture to draw into, and handing one over) since the last
+/// [`take_screen_wait`]. With vsync on this is mostly time spent waiting for
+/// the screen's next refresh, not work. Other waits on the render thread
+/// (for the graphics card to catch up, say) can add theirs with
+/// [`add_screen_wait`], so they don't count as work either.
+static SCREEN_WAIT_NANOS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn add_screen_wait(waited: core::time::Duration) {
+    SCREEN_WAIT_NANOS.fetch_add(waited.as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Seconds spent waiting for the screen since the last call.
+pub fn take_screen_wait() -> f64 {
+    SCREEN_WAIT_NANOS.swap(0, core::sync::atomic::Ordering::Relaxed) as f64 / 1e9
 }

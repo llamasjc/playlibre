@@ -33,6 +33,8 @@
  "Ask them for the edit code, or their address then # and the edit password.": "向对方索取编辑码，或其地址加上 # 和编辑密码。",
  "Attributes": "属性值",
  "Auto": "自动",
+ "VSync": "垂直同步",
+ "Waits for the screen's refresh: no tearing, but no more frames a second than the screen shows.": "等待屏幕刷新：画面不会撕裂，但每秒帧数不会超过屏幕的刷新率。",
  "Avatar": "形象",
  "Back to the usual look": "恢复默认外观",
  "Ball": "球体",

@@ -36,7 +36,7 @@ pub struct Occlusion {
     height: usize,
     levels: Vec<(usize, usize, Vec<f32>)>,
     corners: Vec<f32>,
-    candidates: Vec<Entity>,
+    candidates: Vec<Candidate>,
     picked: Vec<(f32, Entity)>,
     frame: u32,
 }
@@ -54,6 +54,19 @@ impl Default for Occlusion {
             frame: 0,
         }
     }
+}
+
+/// A block big enough to hide things, as it was when last gathered: where
+/// it is and how big, to rank it each frame without looking it up. The
+/// ones ranked highest are looked up again (where they are now, whether
+/// they are still opaque and shown) before they are drawn.
+#[derive(Clone, Copy)]
+struct Candidate {
+    entity: Entity,
+    center: Vec3A,
+    radius: f32,
+    /// Its two longest sides multiplied.
+    area: f32,
 }
 
 pub(crate) fn build(app: &mut App) {
@@ -292,7 +305,9 @@ fn cull(
     }
     let eye = Eye { view: at.affine().inverse(), sx: p.x_axis.x, sy: p.y_axis.y, near: p.w_axis.z.max(0.01) };
     let small = cfg!(target_arch = "wasm32") || quality.as_ref().is_some_and(|q| q.is_phone());
-    let width = if small { 64 } else { 96 };
+    // Coarse on purpose: drawing the blocks into it is most of this
+    // system's time, and it grows with the number of cells.
+    let width = if small { 48 } else { 64 };
     let height = ((width as f32 * eye.sx / eye.sy).round() as usize).clamp(16, 128);
     state.resize(width, height);
 
@@ -302,40 +317,59 @@ fn cull(
             let mut sides = transform.scale().abs().to_array();
             sides.sort_unstable_by(f32::total_cmp);
             if geometry.0 == PartShape::Block && file.0.is_empty() && sides[1] >= MIN_SIDE {
-                state.candidates.push(entity);
+                state.candidates.push(Candidate {
+                    entity,
+                    center: transform.translation_vec3a(),
+                    radius: transform.radius_vec3a(Vec3A::splat(0.5)),
+                    area: sides[1] * sides[2],
+                });
             }
         }
     }
     state.frame = state.frame.wrapping_add(1);
 
+    // Rank every candidate from what was gathered (cheap), then look up only
+    // the best ones until enough are found that can still hide things.
+    let most = if small { 24 } else { 48 };
+    let eye_at = at.translation_vec3a();
+    let mut ranked: Vec<(f32, usize)> = Vec::with_capacity(state.candidates.len().min(4096));
+    for (k, c) in state.candidates.iter().enumerate() {
+        let z = -eye.view.transform_point3a(c.center).z;
+        if z + c.radius <= eye.near {
+            continue;
+        }
+        if let Some((r, _)) = eye.sphere_rect(c.center, c.radius)
+            && (r[2] < -1.0 || r[0] > 1.0 || r[3] < -1.0 || r[1] > 1.0)
+        {
+            continue;
+        }
+        let away = (c.center - eye_at).length().max(1.0);
+        ranked.push((c.area / (away * away), k));
+    }
+    let take = (most * 3).min(ranked.len());
+    if ranked.len() > take {
+        ranked.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0));
+        ranked.truncate(take);
+    }
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     state.picked.clear();
-    for &entity in &state.candidates {
+    for (score, k) in ranked {
+        if state.picked.len() >= most {
+            break;
+        }
+        let entity = state.candidates[k].entity;
         let Ok((transform, look, inherited, geometry, file, surface)) = blockers.get(entity) else {
             continue;
         };
         if !opaque_block(geometry, file, surface, look) || !(inherited.get() || clusters.merged(entity)) {
             continue;
         }
-        let mut sides = transform.scale().abs().to_array();
-        sides.sort_unstable_by(f32::total_cmp);
         let center = transform.translation_vec3a();
         let radius = transform.radius_vec3a(Vec3A::splat(0.5));
-        let z = -eye.view.transform_point3a(center).z;
-        if z + radius <= eye.near {
+        if -eye.view.transform_point3a(center).z + radius <= eye.near {
             continue;
         }
-        if let Some((r, _)) = eye.sphere_rect(center, radius)
-            && (r[2] < -1.0 || r[0] > 1.0 || r[3] < -1.0 || r[1] > 1.0)
-        {
-            continue;
-        }
-        let away = (center - at.translation_vec3a()).length().max(1.0);
-        state.picked.push((sides[1] * sides[2] / (away * away), entity));
-    }
-    let most = if small { 24 } else { 48 };
-    if state.picked.len() > most {
-        state.picked.select_nth_unstable_by(most, |a, b| b.0.total_cmp(&a.0));
-        state.picked.truncate(most);
+        state.picked.push((score, entity));
     }
 
     state.levels[0].2.fill(f32::INFINITY);
@@ -376,9 +410,14 @@ fn cull(
             None => true,
         }
     };
-    let keep: Vec<bool> = list
-        .par_chunk_map(ComputeTaskPool::get(), 512, |_, chunk| chunk.iter().map(shown).collect::<Vec<_>>())
-        .concat();
+    // Short lists are quicker here than handed to the other threads, which
+    // are often busy with other systems.
+    let keep: Vec<bool> = if list.len() < 4096 {
+        list.iter().map(shown).collect()
+    } else {
+        list.par_chunk_map(ComputeTaskPool::get(), 1024, |_, chunk| chunk.iter().map(shown).collect::<Vec<_>>())
+            .concat()
+    };
     let mut at = 0;
     list.retain(|_| {
         at += 1;
