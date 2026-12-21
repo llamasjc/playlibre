@@ -422,6 +422,7 @@ pub(crate) struct Host {
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
     pub(crate) fast: crate::fast::Members,
+    pub(crate) setters: RefCell<foldhash::HashMap<String, foldhash::HashMap<String, bool>>>,
     /// Scripts already compiled, by a hash of their name and source (with
     /// both kept to check), so copies of a script start without compiling.
     compiled: RefCell<foldhash::HashMap<u64, (String, String, Function)>>,
@@ -758,14 +759,16 @@ fn spawn_named(
         Some(thread) if thread.reset(func.clone()).is_ok() => thread,
         _ => lua.create_thread(func)?,
     };
-    if let Some(err) = resume(lua, thread.clone(), args, script, owner) {
-        host(lua).errors.borrow_mut().push(err);
-    } else if !thread.is_resumable() {
-        let host = host(lua);
-        let mut spare = host.spare_threads.borrow_mut();
-        if spare.len() < 64 {
-            spare.push(thread);
+    match resume_returning(lua, thread.clone(), args, script, owner) {
+        Err(err) => host(lua).errors.borrow_mut().push(err),
+        Ok(Some(_)) => {
+            let host = host(lua);
+            let mut spare = host.spare_threads.borrow_mut();
+            if spare.len() < 64 {
+                spare.push(thread);
+            }
         }
+        Ok(None) => {}
     }
     Ok(())
 }
@@ -2871,6 +2874,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),
+        setters: Default::default(),
         compiled: RefCell::new(Default::default()),
         to_compile: RefCell::new(std::collections::VecDeque::new()),
         thread_cost: RefCell::new(Default::default()),

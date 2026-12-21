@@ -246,6 +246,13 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         return plain(&tree, id).map(|c| Read::Static(names::class_name(c)));
     }
     let class = tree.class(id).ok()?;
+    if key == b"CurrentCamera" && class == ClassKind::Workspace {
+        return tree.find_first_child_of_class(id, ClassKind::Camera).ok()?.map(Read::Instance);
+    }
+    if key == b"ViewportSize" && class == ClassKind::Camera {
+        let size = crate::parallel::readings().map_or_else(|| host.world.borrow().viewport, |r| r.viewport);
+        return Some(Read::Vector2(size));
+    }
     if key == b"CFrame" {
         if !crate::bindings::has_cframe(class) {
             return None;
