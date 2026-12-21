@@ -907,9 +907,12 @@ struct Memo {
     /// Counts drawing passes, to forget what hasn't been used for a while.
     pass: u64,
     prints: foldhash::HashMap<InstanceId, u64>,
-    /// Which tree the prints are of (its address), its structure count
-    /// then and how far into its change log they had read.
-    synced: Option<(usize, u64, usize)>,
+    /// The parent each printed child had when its parent was printed, so
+    /// that a child moving away reprints the parent it left.
+    parents: foldhash::HashMap<InstanceId, InstanceId>,
+    /// Which tree the prints are of (its address), and how far into its
+    /// touched and moved logs they had read.
+    synced: Option<(usize, usize, usize)>,
     sizes: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
@@ -970,7 +973,12 @@ fn sizes_off() {
 
 /// The print of `id` from its own revision and its children's prints,
 /// printing children that have none yet.
-fn print_one(tree: &InstanceTree, id: InstanceId, prints: &mut foldhash::HashMap<InstanceId, u64>) -> u64 {
+fn print_one(
+    tree: &InstanceTree,
+    id: InstanceId,
+    prints: &mut foldhash::HashMap<InstanceId, u64>,
+    parents: &mut foldhash::HashMap<InstanceId, InstanceId>,
+) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = foldhash::fast::FixedState::with_seed(0x9e37).build_hasher();
     h.write_u64(id.to_bits());
@@ -979,8 +987,9 @@ fn print_one(tree: &InstanceTree, id: InstanceId, prints: &mut foldhash::HashMap
     for &c in tree.children(id).unwrap_or_default() {
         let child = match prints.get(&c) {
             Some(p) => *p,
-            None => print_one(tree, c, prints),
+            None => print_one(tree, c, prints, parents),
         };
+        parents.insert(c, id);
         h.write_u64(child);
     }
     let print = h.finish();
@@ -989,18 +998,46 @@ fn print_one(tree: &InstanceTree, id: InstanceId, prints: &mut foldhash::HashMap
 }
 
 /// Brings the kept prints up to date with `tree` (see [`Memo`]).
+///
+/// Changed objects come from the touched log, and objects that moved to
+/// another parent (or were destroyed) from the moved log; each one, the
+/// parent it was printed under and everything they're in are printed
+/// again. (Starting over whenever anything anywhere was reparented made
+/// every pass a full reprint in games that make and remove parts all the
+/// time.)
 fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
-    let at = (tree as *const InstanceTree as usize, tree.game_structure(), tree.touched_len());
+    let at = (tree as *const InstanceTree as usize, tree.touched_len(), tree.moved_len());
     let fresh = match m.synced {
-        Some((addr, structure, read)) if addr == at.0 && structure == at.1 && read <= at.2 => {
+        Some((addr, read, moved_read)) if addr == at.0 && read <= at.1 && moved_read <= at.2 => {
             let (epoch, touched) = tree.touched_since(read);
-            if epoch != tree.touched_epoch() || touched.len() > 4 * m.prints.len() + 256 {
+            let (moved_epoch, moved) = tree.moved_since(moved_read);
+            if epoch != tree.touched_epoch()
+                || moved_epoch != tree.moved_epoch()
+                || touched.len() + moved.len() > 4 * m.prints.len() + 256
+            {
                 true
             } else {
+                let mut seeds: Vec<InstanceId> = touched.to_vec();
+                for &id in moved {
+                    if let Some(old) = m.parents.get(&id).copied() {
+                        seeds.push(old);
+                    }
+                    match tree.parent(id).ok().flatten() {
+                        Some(now) => {
+                            seeds.push(now);
+                            seeds.push(id);
+                        }
+                        // Destroyed or taken out: nothing draws it now.
+                        None => {
+                            m.prints.remove(&id);
+                            m.parents.remove(&id);
+                        }
+                    }
+                }
                 // Each changed object and everything it's in, innermost first.
                 let mut dirty: Vec<(usize, InstanceId)> = Vec::new();
                 let mut seen = foldhash::HashSet::default();
-                for &t in touched {
+                for t in seeds {
                     let mut cur = Some(t);
                     while let Some(id) = cur.filter(|id| m.prints.contains_key(id)) {
                         if !seen.insert(id) {
@@ -1018,7 +1055,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
                 }
                 dirty.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
                 for (_, id) in dirty {
-                    print_one(tree, id, &mut m.prints);
+                    print_one(tree, id, &mut m.prints, &mut m.parents);
                 }
                 false
             }
@@ -1027,6 +1064,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
     };
     if fresh {
         m.prints.clear();
+        m.parents.clear();
     }
     m.synced = Some(at);
 }
@@ -1035,7 +1073,8 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
 fn print_tree(tree: &InstanceTree, root: InstanceId) {
     MEMO.with_borrow_mut(|m| {
         if m.on && !m.prints.contains_key(&root) {
-            print_one(tree, root, &mut m.prints);
+            let Memo { prints, parents, .. } = m;
+            print_one(tree, root, prints, parents);
         }
     });
 }
@@ -3562,6 +3601,32 @@ mod tests {
         (tree, root, clock.unwrap(), list)
     }
 
+    /// A camera behind and above the first character in the world, looking
+    /// at it, as the player's view would be.
+    fn eye_view(
+        tree: &InstanceTree,
+        root: &mut Option<InstanceId>,
+    ) -> Option<(bevy::prelude::Camera, bevy::prelude::GlobalTransform)> {
+        use bevy::prelude::*;
+        if root.is_none_or(|r| tree.parent(r).ok().flatten().is_none()) {
+            *root = tree
+                .descendants(tree.workspace())
+                .ok()?
+                .into_iter()
+                .find(|p| tree.name(*p) == Ok("HumanoidRootPart"));
+        }
+        let root = (*root)?;
+        let at = tree.get_vec3(root, Property::Position)?;
+        let at = Vec3::new(at.x, at.y, at.z);
+        let eye = Transform::from_translation(at + Vec3::new(0.0, 8.0, 16.0)).looking_at(at, Vec3::Y);
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view =
+            Mat4::perspective_infinite_reverse_rh(70f32.to_radians(), 16.0 / 9.0, 0.1);
+        cam.computed.target_info =
+            Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(1920, 1080), scale_factor: 1.0 });
+        Some((cam, GlobalTransform::from(eye)))
+    }
+
     /// A real game's screens: `GUI_PLACE=<place file>` is played (scripts,
     /// no drawing) for `GUI_WARM` frames (default 600), then its players'
     /// screens are drawn `GUI_FRAMES` times (default 300) while the game
@@ -3622,14 +3687,27 @@ mod tests {
         let shown = |boxes: &TextBoxes| boxes.rects.len();
         let mut most = 0;
         let (mut gui_s, mut tess_s, mut step_s, mut worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut boards_s = 0.0f64;
+        let mut eye_root = None;
         for _ in 0..frames {
             let t = std::time::Instant::now();
             session.step(dt, playlibre_engine::CharacterInput::default());
             let t1 = std::time::Instant::now();
+            let view = eye_view(&shared.borrow(), &mut eye_root)
+                .filter(|_| std::env::var_os("GUI_NO_WORLD").is_none());
+            let mut world_s = 0.0;
             let out = ctx.run_ui(input(), |ui| {
                 boxes = TextBoxes::default();
+                if let Some((cam, gt)) = &view {
+                    let w = std::time::Instant::now();
+                    let t = shared.borrow();
+                    surfaces(ui, &t, (cam, gt), None);
+                    billboards(ui, &t, (cam, gt), Some(root), None, &mut boxes);
+                    world_s = w.elapsed().as_secs_f64();
+                }
                 draw(ui, &shared.borrow(), root, ui.max_rect(), None, &mut boxes);
             });
+            boards_s += world_s;
             let t2 = std::time::Instant::now();
             let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
             step_s += (t1 - t).as_secs_f64();
@@ -3640,8 +3718,9 @@ mod tests {
         }
         let per = |s: f64| s * 1000.0 / frames as f64;
         println!(
-            "place gui {:.2} ms a frame (slowest {:.1}), tessellate {:.2} ms, game step {:.2} ms; {} instances, {} rects (up to {most})",
+            "place gui {:.2} ms a frame (billboards + surface GUIs {:.2}, slowest {:.1}), tessellate {:.2} ms, game step {:.2} ms; {} instances, {} rects (up to {most})",
             per(gui_s),
+            per(boards_s),
             worst * 1000.0,
             per(tess_s),
             per(step_s),
