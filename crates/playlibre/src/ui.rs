@@ -776,13 +776,19 @@ pub fn editor_ui(
                 && cam.is_active
             {
                 let selected = if playing { None } else { editor.selection };
-                if let Some(hit) = gui::surfaces(ui, &tree_rc.borrow(), (cam, gt), selected) {
+                let timed = std::time::Instant::now();
+                let surfaced = gui::surfaces(ui, &tree_rc.borrow(), (cam, gt), selected);
+                ui_part(UiPart::Surfaces, timed);
+                if let Some(hit) = surfaced {
                     gui_hit = Some(hit);
                     if hit.1.is_button() {
                         boxes.input = Some(hit);
                     }
                 }
-                if let Some(hit) = gui::billboards(ui, &tree_rc.borrow(), (cam, gt), gui_root, selected, &mut boxes) {
+                let timed = std::time::Instant::now();
+                let boarded = gui::billboards(ui, &tree_rc.borrow(), (cam, gt), gui_root, selected, &mut boxes);
+                ui_part(UiPart::Billboards, timed);
+                if let Some(hit) = boarded {
                     gui_hit = Some(hit);
                 }
                 // Names and health bars over other characters' heads.
@@ -791,8 +797,10 @@ pub fn editor_ui(
                     let eye = gt.translation();
                     let eye = playlibre_instance::Vec3::new(eye.x, eye.y, eye.z);
                     let own = session.character().map(|c| c.model);
+                    let timed = std::time::Instant::now();
                     let labels = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own);
                     gui::overhead_labels(ui, (cam, gt), &labels);
+                    ui_part(UiPart::Labels, timed);
                 }
             }
             // Nothing covers the 3D view unless the game's GUI says so below.
@@ -802,8 +810,10 @@ pub fn editor_ui(
             }
             if let Some(root) = gui_root {
                 let selected = if playing { None } else { editor.selection };
-                if let Some(hit) = gui::draw(ui, &tree_rc.borrow(), root, ui.max_rect(), selected, &mut boxes)
-                {
+                let timed = std::time::Instant::now();
+                let drawn = gui::draw(ui, &tree_rc.borrow(), root, ui.max_rect(), selected, &mut boxes);
+                ui_part(UiPart::Screens, timed);
+                if let Some(hit) = drawn {
                     gui_hit = Some(hit);
                 }
                 if let Some(session) = engine.session.as_mut() {
@@ -1405,6 +1415,9 @@ pub fn editor_ui(
         }
     }
     editor.stats.report.ui_seconds += ui_began.elapsed().as_secs_f64();
+    for (sum, part) in editor.stats.report.ui_parts.iter_mut().zip(take_ui_parts()) {
+        *sum += part;
+    }
     Ok(())
 }
 
@@ -6632,6 +6645,29 @@ pub struct Stats {
     logging: bool,
 }
 
+/// Parts of building the screen's UI timed on their own, for the speed
+/// report: the game's screens, billboards, surface GUIs and the names over
+/// characters' heads. The rest is the app's own menus and panels.
+#[derive(Clone, Copy)]
+enum UiPart {
+    Screens,
+    Billboards,
+    Surfaces,
+    Labels,
+}
+
+static UI_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn ui_part(part: UiPart, since: std::time::Instant) {
+    UI_PARTS[part as usize]
+        .fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Seconds spent on each [`UiPart`] since the last call.
+fn take_ui_parts() -> [f64; 4] {
+    UI_PARTS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9)
+}
+
 /// What `speed.txt` sums up: the last few seconds of play.
 #[derive(Default)]
 struct SpeedReport {
@@ -6647,6 +6683,8 @@ struct SpeedReport {
     /// waiting for the screen (see [`crate::profiler::Split`]).
     main_seconds: f64,
     wait_seconds: f64,
+    /// Seconds on each [`UiPart`].
+    ui_parts: [f64; 4],
     step: playlibre_engine::FrameTimes,
     scripts_before: std::collections::HashMap<String, (f64, u64)>,
 }
@@ -6920,6 +6958,12 @@ impl Stats {
             (r.sync_seconds + playlibre_engine::view::take_sync_seconds()) * 1000.0 / frames,
             r.ui_seconds * 1000.0 / frames,
             r.render_seconds * 1000.0 / frames,
+        );
+        let [screens, boards, surfaces, labels] = r.ui_parts.map(|s| s * 1000.0 / frames);
+        let _ = writeln!(
+            out,
+            "  the screen's UI: game screens {screens:.1} ms, billboards {boards:.1}, surface GUIs {surfaces:.1}, names over heads {labels:.1}, menus and panels {:.1}",
+            (r.ui_seconds * 1000.0 / frames - screens - boards - surfaces - labels).max(0.0),
         );
         for p in crate::profiler::passes().iter().take(8) {
             let _ = match p.gpu {

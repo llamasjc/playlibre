@@ -88,14 +88,14 @@ struct Pieces(HashMap<(InstanceId, InstanceId), Entity>);
 /// big model has a thousand of them).
 #[derive(Resource, Default)]
 struct Kept {
-    /// The tree's address and shape, and where its log of changed
-    /// instances was read up to.
+    /// The tree's address, and where its log of changed instances was read
+    /// up to.
     tree: usize,
-    structure: u64,
     epoch: u64,
     read: usize,
-    /// Each highlight in its slot, and whether it is hidden behind things.
-    slots: Vec<(InstanceId, bool)>,
+    /// Each highlight in its slot, whether it is hidden behind things, and
+    /// its parts.
+    slots: Vec<(InstanceId, bool, Vec<InstanceId>)>,
     /// The highlights and their parts, and the parts' drawn entities.
     watched: HashSet<InstanceId>,
     drawn: Vec<Entity>,
@@ -225,13 +225,22 @@ fn sync_highlights(
     }
 
     // Nothing the pieces were made from changed: keep them as they are.
-    let slots: Vec<(InstanceId, bool)> = wanted.iter().map(|w| (w.0, w.3)).collect();
+    // (The parts are looked for every time: a busy game moves something in
+    // the tree every frame.)
+    let slots: Vec<(InstanceId, bool, Vec<InstanceId>)> = wanted
+        .iter()
+        .map(|&(id, _, _, occluded, target)| {
+            let mut parts =
+                if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
+            parts.extend(tree.descendants_of_class(target, ClassKind::Part));
+            (id, occluded, parts)
+        })
+        .collect();
     let at = std::ptr::from_ref(&*tree) as usize;
     let (epoch, touched) = tree.touched_since(kept.read);
     let read = tree.touched_len();
     let same = kept.valid
         && kept.tree == at
-        && kept.structure == tree.game_structure()
         && kept.epoch == epoch
         && kept.slots == slots
         && !touched.iter().any(|id| kept.watched.contains(id))
@@ -245,13 +254,11 @@ fn sync_highlights(
     let mut watched_drawn: Vec<Entity> = Vec::new();
     let mut undrawn: Vec<InstanceId> = Vec::new();
     let mut seen: HashSet<(InstanceId, InstanceId)> = HashSet::new();
-    for (i, (id, _, _, occluded, target)) in wanted.into_iter().enumerate() {
+    for (i, (id, occluded, parts)) in slots.iter().enumerate() {
+        let (id, occluded) = (*id, *occluded);
         let slot = i + 1;
         watched.insert(id);
-        let mut parts =
-            if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
-        parts.extend(tree.descendants_of_class(target, ClassKind::Part));
-        for part in parts {
+        for &part in parts {
             watched.insert(part);
             match entities.as_ref().and_then(|e| e.0.get(&part)) {
                 Some(e) => watched_drawn.push(*e),
@@ -318,17 +325,7 @@ fn sync_highlights(
         commands.entity(*entity).despawn();
         false
     });
-    *kept = Kept {
-        tree: at,
-        structure: tree.game_structure(),
-        epoch,
-        read,
-        slots,
-        watched,
-        drawn: watched_drawn,
-        undrawn,
-        valid: true,
-    };
+    *kept = Kept { tree: at, epoch, read, slots, watched, drawn: watched_drawn, undrawn, valid: true };
 }
 
 fn extract(
