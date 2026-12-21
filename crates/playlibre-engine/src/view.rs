@@ -2796,6 +2796,11 @@ impl SharedMaterials {
             .clone()
     }
 
+    /// Whether any part drawn is neon.
+    pub(crate) fn glows(&self) -> bool {
+        self.0.iter().any(|(key, handle)| key.2 == Material::Neon && in_use(handle))
+    }
+
     pub(crate) fn holds(&self, appearance: &PartAppearance, handle: &Handle<StandardMaterial>) -> bool {
         self.0.get(&LookKey::of(appearance)) == Some(handle)
     }

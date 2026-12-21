@@ -200,11 +200,17 @@ fn sync_screen_effects(
     mut shown: Local<Option<BloomLook>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
+    shared: Option<Res<crate::view::SharedMaterials>>,
+    mut neon: Local<(u32, bool)>,
 ) {
     let tree = engine.tree.borrow();
+    if neon.0.is_multiple_of(30) {
+        neon.1 = shared.as_ref().is_none_or(|s| s.glows());
+    }
+    neon.0 = neon.0.wrapping_add(1);
     let wanted = match bloom_look(&tree) {
         Some(look) if quality.as_ref().is_none_or(|q| q.bloom()) => Some(look),
-        _ => quality.as_ref().is_none_or(|q| q.neon_bloom()).then_some(NEON_BLOOM),
+        _ => (neon.1 && quality.as_ref().is_none_or(|q| q.neon_bloom())).then_some(NEON_BLOOM),
     }
     .filter(|_| glow_works(device.as_deref()));
     let grade = grading(&tree);
@@ -225,6 +231,7 @@ fn sync_screen_effects(
                         } else {
                             BloomCompositeMode::EnergyConserving
                         },
+                        max_mip_dimension: 256,
                         ..Bloom::NATURAL
                     });
                 }
