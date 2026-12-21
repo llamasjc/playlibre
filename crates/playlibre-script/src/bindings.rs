@@ -3702,39 +3702,27 @@ pub(crate) fn stop_script(lua: &Lua, id: InstanceId) {
     }
 }
 
-/// Whether a script sits where scripts of its kind run: a `Script` in the
-/// workspace or the server script service, a `LocalScript` in a player's
-/// scripts, GUI, backpack or character.
-fn runs_where_it_is(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> bool {
-    let Ok(class) = tree.class(id) else { return false };
-    let mut at = tree.parent(id).ok().flatten();
-    while let Some(a) = at {
-        let Ok(c) = tree.class(a) else { return false };
-        match class {
-            ClassKind::Script if matches!(c, ClassKind::Workspace | ClassKind::ServerScriptService) => {
-                return true;
-            }
-            ClassKind::LocalScript
-                if matches!(c, ClassKind::PlayerScripts | ClassKind::PlayerGui | ClassKind::Backpack) =>
-            {
-                return true;
-            }
-            ClassKind::LocalScript if c == ClassKind::Model => {
-                let players = tree.service(ClassKind::Players);
-                let is_character = players.is_some_and(|ps| {
-                    tree.children(ps)
-                        .map(|cs| cs.iter().any(|p| tree.get_ref(*p, Property::Character) == Some(a)))
-                        .unwrap_or(false)
-                });
-                if is_character {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        at = tree.parent(a).ok().flatten();
+/// The player whose local scripts run on this computer. A joined computer
+/// waits until the host has said which player it is: before that the
+/// first player in the list is someone else (the host's own player), whose
+/// scripts must never start here.
+fn script_owner(lua: &Lua) -> Option<InstanceId> {
+    let role = crate::net::role(lua);
+    if role == crate::net::NetRole::Client {
+        return host(lua).net.borrow().local_player;
     }
-    false
+    crate::services::local_player(lua)
+}
+
+/// Whether a script sits where scripts of its kind run on this computer
+/// (see [`script_homes`]).
+fn runs_here(
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+    role: crate::net::NetRole,
+    me: Option<InstanceId>,
+) -> bool {
+    tree.class(id).is_ok_and(|class| script_homes(tree, id, role, me).contains(&class))
 }
 
 /// Queues the scripts that were put where they run (a cloned script
@@ -3756,7 +3744,7 @@ fn queue_moved_scripts(lua: &Lua, changes: &[Change]) {
         return;
     }
     let role = crate::net::role(lua);
-    let me = crate::services::local_player(lua);
+    let me = script_owner(lua);
     let host = host(lua);
     let tree = host.tree.borrow();
     let running = host.running_scripts.borrow();
@@ -3768,7 +3756,6 @@ fn queue_moved_scripts(lua: &Lua, changes: &[Change]) {
                 if !running.contains(&id)
                     && !queue.contains(&id)
                     && tree.get_bool(id, Property::Disabled) != Some(true)
-                    && runs_where_it_is(&tree, id)
                 {
                     queue.push(id);
                 }
@@ -3820,6 +3807,11 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
         return Vec::new();
     }
     let queued = std::mem::take(&mut *host(lua).to_start.borrow_mut());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let role = crate::net::role(lua);
+    let me = script_owner(lua);
     let mut errors = Vec::new();
     for id in queued {
         let source = {
@@ -3829,7 +3821,7 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
             if !alive
                 || tree.get_bool(id, Property::Disabled) == Some(true)
                 || host.running_scripts.borrow().contains(&id)
-                || !runs_where_it_is(&tree, id)
+                || !runs_here(&tree, id, role, me)
             {
                 continue;
             }
