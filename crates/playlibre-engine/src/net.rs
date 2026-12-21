@@ -5750,6 +5750,7 @@ impl PlaySession {
             self.avatars.push(avatar);
             self.runtime.set_local_player(Some(player));
             let index = self.avatars.len() - 1;
+            self.run_first_scripts();
             self.copy_starter_gui(index, false);
             let name = tree.borrow().name(player).unwrap_or("").to_owned();
             self.info(format!("Joined as {name}"));

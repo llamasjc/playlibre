@@ -607,6 +607,9 @@ impl PlaySession {
         if !remote && self.runtime.net_role() != NetRole::Solo {
             self.runtime.set_local_player(Some(player));
         }
+        if !remote {
+            self.run_first_scripts();
+        }
         self.copy_starter_gui(index, false);
         self.copy_player_scripts(index);
         auto_assign_team(&mut tree.borrow_mut(), player);
@@ -824,6 +827,28 @@ impl PlaySession {
         };
         for copy in copies {
             let errors = self.runtime.run_local_scripts(copy);
+            self.collect(errors);
+        }
+    }
+
+    pub(crate) fn run_first_scripts(&mut self) {
+        let first: Vec<InstanceId> = {
+            let t = self.runtime.tree().borrow();
+            let Some(storage) = t.service(ClassKind::ReplicatedStorage) else { return };
+            t.children(storage)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|c| {
+                    matches!(
+                        t.get_extra(*c, playlibre_instance::REPLICATED_FIRST),
+                        Ok(Some(PropertyValue::Bool(true)))
+                    )
+                })
+                .collect()
+        };
+        for id in first {
+            let errors = self.runtime.run_local_scripts(id);
             self.collect(errors);
         }
     }

@@ -416,7 +416,19 @@ impl Importer<'_> {
                             );
                         }
                         importer.properties(tree, inst, service);
+                        let before = tree.children(service).map(<[InstanceId]>::len).unwrap_or(0);
                         importer.children(tree, inst, service);
+                        if inst.class == "ReplicatedFirst" {
+                            let made =
+                                tree.children(service).map(|c| c[before..].to_vec()).unwrap_or_default();
+                            for id in made {
+                                let _ = tree.set_extra(
+                                    id,
+                                    playlibre_instance::REPLICATED_FIRST,
+                                    Some(PropertyValue::Bool(true)),
+                                );
+                            }
+                        }
                     }
                     // The place allows web requests: the same game setting here.
                     None if inst.class == "HttpService" => {
