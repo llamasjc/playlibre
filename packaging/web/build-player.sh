@@ -99,7 +99,7 @@ build() {
     cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
     wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
     local wasm="$out/${name}_bg.wasm"
-    "$binaryen/bin/wasm-opt" -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+    "$binaryen/bin/wasm-opt" -O4 --low-memory-unused --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
         --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
         "$wasm" -o "$wasm.opt"
     mv "$wasm.opt" "$wasm"

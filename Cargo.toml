@@ -80,72 +80,11 @@ strip = true
 # in many pieces, so it is quick and small enough for any runner. The
 # nightly workflow builds the real release settings.
 # The browser player (crates/playlibre-web): `packaging/web/build-player.sh`.
-# Smaller downloads matter there, so no debug info.
 [profile.web]
 inherits = "release"
 strip = true
 lto = "fat"
 codegen-units = 1
-
-[profile.web.package."*"]
-opt-level = "s"
-
-[profile.web.package.rapier3d]
-opt-level = 3
-
-[profile.web.package.parry3d]
-opt-level = 3
-
-[profile.web.package.nalgebra]
-opt-level = 3
-
-[profile.web.package.glam]
-opt-level = 3
-
-[profile.web.package.mlua]
-opt-level = 3
-
-[profile.web.package.mlua-sys]
-opt-level = 3
-
-[profile.web.package.bevy_ecs]
-opt-level = 3
-
-[profile.web.package.bevy_render]
-opt-level = 3
-
-[profile.web.package.bevy_pbr]
-opt-level = 3
-
-[profile.web.package.bevy_camera]
-opt-level = 3
-
-[profile.web.package.bevy_light]
-opt-level = 3
-
-[profile.web.package.bevy_transform]
-opt-level = 3
-
-[profile.web.package.bevy_core_pipeline]
-opt-level = 3
-
-[profile.web.package.bevy_tasks]
-opt-level = 3
-
-[profile.web.package.wgpu]
-opt-level = 3
-
-[profile.web.package.wgpu-core]
-opt-level = 3
-
-[profile.web.package.wgpu-hal]
-opt-level = 3
-
-[profile.web.package.egui]
-opt-level = 3
-
-[profile.web.package.epaint]
-opt-level = 3
 
 [profile.ci]
 inherits = "release"
