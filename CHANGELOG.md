@@ -3,6 +3,22 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.59 (2026-12-21)
+
+- **Places:** publish to and open any of a game's places from the editor.
+- **Create:** website links open in the app that's already running, and
+  download errors show on Home.
+- **Frame rate:** the game's server runs on its own thread when playing
+  from Home.
+- **Characters** no longer spin when looking straight up or down.
+- **Camera:** pressing V no longer breaks it.
+- **Highlights** are a flat fill with a thin outline.
+- **GUI:** turned frames turn what's in them.
+- **See-through parts** draw over textures and decals, so blueprints show.
+- **Chests and buildings** open, as ReplicatedFirst scripts run first.
+- **PlayerGui** folders stay on respawn, so drill bars and accumulator
+  charge show.
+
 ## 0.1.58 (2026-12-20)
 
 - **Frame rate on computers:** no longer capped at the screen's rate, and
