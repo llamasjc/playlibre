@@ -874,6 +874,13 @@ pub(crate) fn index(
     key: &str,
 ) -> mlua::Result<Option<Value>> {
     let api_name = api_class(lua, id, class);
+    if class == ClassKind::Camera && key == "Focus" {
+        let follow = crate::bindings::host(lua).tree.borrow().get_extra(id, names::CAMERA_FOCUS);
+        if let Ok(Some(PropertyValue::Vec3(p))) = follow {
+            let cf = playlibre_instance::CFrame::new(p, playlibre_instance::Rotation::IDENTITY);
+            return Ok(Some(Value::UserData(lua.create_userdata(crate::types::LuaCFrame(cf))?)));
+        }
+    }
     let kept = crate::bindings::host(lua).tree.borrow().get_extra(id, key).ok().flatten();
     if let Some(kept) = kept {
         return crate::reflection::extra_to_lua(lua, &api_name, key, kept).map(Some);
