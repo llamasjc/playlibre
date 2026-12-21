@@ -713,14 +713,10 @@ fn open(args: Vec<String>) {
                     } else {
                         bevy::window::WindowMode::Windowed
                     },
-                    present_mode: if MOBILE {
-                        bevy::window::PresentMode::AutoVsync
-                    } else {
-                        bevy::window::PresentMode::Mailbox
-                    },
                     // iPhones and iPads: no status bar, the home bar fades away
                     // while playing, and swipes in from an edge reach the game
                     // first (a second swipe still goes home), as in other games.
+                    present_mode: present_mode(),
                     prefers_status_bar_hidden: MOBILE,
                     prefers_home_indicator_hidden: MOBILE,
                     preferred_screen_edges_deferring_system_gestures: if MOBILE {
@@ -771,7 +767,15 @@ fn open(args: Vec<String>) {
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
     .add_systems(
         Update,
-        (update_title, toggle_fullscreen, fit_window, match_window, remember_window, game_menu::apply_access),
+        (
+            update_title,
+            toggle_fullscreen,
+            fit_window,
+            match_window,
+            remember_window,
+            game_menu::apply_access,
+            apply_vsync,
+        ),
     )
     .add_systems(Last, stop_on_exit);
     app.add_systems(Last, pace_menus);
@@ -862,6 +866,52 @@ fn load_graphics() -> playlibre_engine::view::GraphicsQuality {
         Err(_) => playlibre_engine::view::GraphicsQuality::default(),
     };
     if MOBILE { quality.phone() } else { quality }
+}
+
+/// Whether frames wait for the screen's refresh (VSync), kept in `vsync`
+/// beside the settings. Off unless the player turns it on, so computers
+/// draw as many frames as they can; phones always wait for the screen,
+/// which saves their battery and is all their screens show anyway.
+#[cfg(feature = "app")]
+static VSYNC: std::sync::LazyLock<std::sync::atomic::AtomicBool> = std::sync::LazyLock::new(|| {
+    let text = std::fs::read_to_string(server::data_dir().join("vsync")).unwrap_or_default();
+    std::sync::atomic::AtomicBool::new(text.trim() == "on")
+});
+
+#[cfg(feature = "app")]
+pub(crate) fn vsync() -> bool {
+    MOBILE || VSYNC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The VSync setting where the player has the choice (not on phones).
+#[cfg(feature = "app")]
+pub(crate) fn vsync_choice() -> Option<bool> {
+    (!MOBILE).then(vsync)
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn save_vsync(on: bool) {
+    VSYNC.store(on, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(server::data_dir());
+    let _ = std::fs::write(server::data_dir().join("vsync"), if on { "on" } else { "off" });
+}
+
+#[cfg(feature = "app")]
+fn present_mode() -> bevy::window::PresentMode {
+    // Mailbox shows the newest finished frame at each refresh without
+    // tearing; where the driver lacks it, Bevy falls back to drawing
+    // straight away (Immediate), then to VSync.
+    if vsync() { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+}
+
+#[cfg(feature = "app")]
+fn apply_vsync(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
+    let mode = present_mode();
+    for mut window in &mut windows {
+        if window.present_mode != mode {
+            window.present_mode = mode;
+        }
+    }
 }
 
 #[cfg(feature = "app")]

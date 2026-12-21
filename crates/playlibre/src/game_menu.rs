@@ -146,6 +146,18 @@ pub fn graphics_picker(ui: &mut egui::Ui, quality: &mut playlibre_engine::view::
         quality.set(auto, level);
         crate::save_graphics(auto, level);
     }
+    if let Some(mut on) = crate::vsync_choice() {
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut on, t("VSync"))
+            .on_hover_text(t(
+                "Waits for the screen's refresh: no tearing, but no more frames a second than the screen shows.",
+            ))
+            .changed()
+        {
+            crate::save_vsync(on);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

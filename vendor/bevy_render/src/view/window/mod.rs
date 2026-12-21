@@ -312,7 +312,10 @@ pub fn prepare_windows(
         };
 
         let surface = &surface_data.surface;
-        match surface.get_current_texture() {
+        let asked = std::time::Instant::now();
+        let current = surface.get_current_texture();
+        crate::renderer::add_screen_wait(asked.elapsed());
+        match current {
             wgpu::CurrentSurfaceTexture::Success(surface_texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
                 window.set_swapchain_texture(surface_texture);

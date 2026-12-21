@@ -14,6 +14,20 @@ static RENDER_NANOS: AtomicU64 = AtomicU64::new(0);
 static RENDER_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PASSES: Mutex<Vec<Pass>> = Mutex::new(Vec::new());
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+static MAIN_NANOS: AtomicU64 = AtomicU64::new(0);
+static MAIN_FRAMES: AtomicU64 = AtomicU64::new(0);
+static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs before everything else in a frame on the main thread.
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct FrameStart;
+
+/// Runs after everything else in a frame on the main thread.
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct FrameEnd;
+
+#[derive(Resource, Default)]
+struct MainBegan(Option<Instant>);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pass {
@@ -27,6 +41,13 @@ struct Began(Option<Instant>);
 
 pub fn add(app: &mut App) {
     app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (read_passes, count_drawn));
+    app.init_schedule(FrameStart).init_schedule(FrameEnd).init_resource::<MainBegan>();
+    {
+        let mut order = app.world_mut().resource_mut::<bevy::app::MainScheduleOrder>();
+        order.insert_before(First, FrameStart);
+        order.insert_after(Last, FrameEnd);
+    }
+    app.add_systems(FrameStart, main_began).add_systems(FrameEnd, main_ended);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.init_resource::<Began>().add_systems(
             Render,
@@ -45,15 +66,47 @@ fn began(mut at: ResMut<Began>) {
 fn ended(mut at: ResMut<Began>) {
     if let Some(at) = at.0.take() {
         RENDER_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        WAIT_NANOS.fetch_add(
+            (bevy::render::renderer::take_screen_wait() * 1e9) as u64,
+            Ordering::Relaxed,
+        );
         RENDER_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// The render thread's average milliseconds a frame since the last call.
-pub fn take_render_ms() -> f64 {
-    let nanos = RENDER_NANOS.swap(0, Ordering::Relaxed);
-    let frames = RENDER_FRAMES.swap(0, Ordering::Relaxed);
-    if frames == 0 { 0.0 } else { nanos as f64 / 1e6 / frames as f64 }
+fn main_began(mut at: ResMut<MainBegan>) {
+    at.0 = Some(Instant::now());
+}
+
+fn main_ended(mut at: ResMut<MainBegan>) {
+    if let Some(at) = at.0.take() {
+        MAIN_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        MAIN_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Where a frame's time went, in milliseconds a frame, since the last call.
+/// The main thread (game step, UI, copying parts to the 3D view) and the
+/// render thread run side by side, so the slower of the two sets the frame
+/// rate. `screen_wait` is the render thread's time waiting for the screen
+/// (with VSync on, for its next refresh): waiting, not work.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Split {
+    pub main: f64,
+    pub render: f64,
+    pub screen_wait: f64,
+}
+
+pub fn take_split() -> Split {
+    let per = |nanos: u64, frames: u64| if frames == 0 { 0.0 } else { nanos as f64 / 1e6 / frames as f64 };
+    let render_frames = RENDER_FRAMES.swap(0, Ordering::Relaxed);
+    let render_all = per(RENDER_NANOS.swap(0, Ordering::Relaxed), render_frames);
+    let wait = per(WAIT_NANOS.swap(0, Ordering::Relaxed), render_frames);
+    Split {
+        main: per(MAIN_NANOS.swap(0, Ordering::Relaxed), MAIN_FRAMES.swap(0, Ordering::Relaxed)),
+        render: (render_all - wait).max(0.0),
+        screen_wait: wait.min(render_all),
+    }
 }
 
 /// The render passes, slowest first, in milliseconds.
