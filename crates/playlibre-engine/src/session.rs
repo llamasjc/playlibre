@@ -2471,7 +2471,7 @@ impl PlaySession {
                 self.avatars.iter().filter_map(|a| a.character.map(|c| c.model)).collect();
             let poses = self.npcs.before_physics(&mut tree, &mut self.physics, &player_models, dt);
             crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
-            let (on_heads, groups) = crate::weld::pose_joints_and_assemblies(&mut tree, dt);
+            let (_, on_heads, groups) = self.welds.pose_joints(&mut tree, dt, &|_| true);
             self.physics.set_on_heads(on_heads);
             self.welds.before_physics_with(&tree, &mut self.physics, &groups);
             let goals = self.runtime.drag_goals();

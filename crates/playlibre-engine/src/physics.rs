@@ -665,6 +665,8 @@ pub struct Physics {
     /// Sleeping parts by cell, rebuilt only when a part falls asleep somewhere
     /// new (parts woken since are still listed, and skipped).
     sleep_grid: SleepGrid,
+    ticks: u64,
+    floors: std::cell::RefCell<HashMap<InstanceId, (u64, playlibre_instance::Material)>>,
 }
 
 type Sleeper = (InstanceId, Vec3, Vec3);
@@ -1059,6 +1061,21 @@ impl Physics {
                 body.water = Some(tree.name(body.id) != Ok(names::character::ROOT_PART));
             }
         }
+    }
+
+    pub(crate) fn floor_of(
+        &self,
+        root: InstanceId,
+        find: impl FnOnce() -> playlibre_instance::Material,
+    ) -> playlibre_instance::Material {
+        if let Some((at, m)) = self.floors.borrow().get(&root)
+            && *at == self.ticks
+        {
+            return *m;
+        }
+        let m = find();
+        self.floors.borrow_mut().insert(root, (self.ticks, m));
+        m
     }
 
     /// Whether `id` ended the last step resting on something.
@@ -1722,6 +1739,9 @@ impl Physics {
     /// One tick of `dt` seconds.
     fn tick(&mut self, tree: &mut InstanceTree, dt: f32, slowing: f32) -> StepResult {
         self.blends.clear();
+        self.ticks += 1;
+        let ticks = self.ticks;
+        self.floors.get_mut().retain(|_, (at, _)| *at + 1 >= ticks);
         let mut clock = web_time::Instant::now();
         let mut lap = || {
             let now = web_time::Instant::now();
