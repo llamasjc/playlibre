@@ -192,7 +192,7 @@ fn glow_works(device: Option<&bevy::render::renderer::RenderDevice>) -> bool {
         })
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn sync_screen_effects(
     engine: NonSend<EngineState>,
     mut commands: Commands,

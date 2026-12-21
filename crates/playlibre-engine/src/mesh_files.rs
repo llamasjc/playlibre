@@ -479,7 +479,7 @@ impl Model {
         };
         let mut seen = std::collections::HashSet::new();
         let mut indices = Vec::new();
-        for t in self.positions.chunks_exact(3) {
+        for t in self.positions.as_chunks::<3>().0 {
             let i = [index(t[0], &mut corners), index(t[1], &mut corners), index(t[2], &mut corners)];
             if i[0] == i[1] || i[1] == i[2] || i[0] == i[2] {
                 continue;
