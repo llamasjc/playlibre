@@ -30,6 +30,8 @@ pub mod effects;
 mod etc;
 #[cfg(feature = "view")]
 mod grass;
+#[cfg(feature = "view")]
+mod highlights;
 pub mod hinge;
 mod kept_joints;
 pub mod labels;
@@ -42,8 +44,6 @@ pub mod npc;
 pub mod occlusion;
 #[cfg(feature = "view")]
 pub mod offload;
-#[cfg(feature = "view")]
-mod on_top;
 mod own;
 pub mod physics;
 #[cfg(feature = "view")]

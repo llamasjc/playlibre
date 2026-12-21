@@ -1,0 +1,725 @@
+//! Highlights: a screen mask of the parts, filled flat and outlined at a fixed width.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use bevy::asset::{embedded_asset, load_embedded_asset};
+use bevy::camera::Viewport;
+use bevy::core_pipeline::FullscreenShader;
+use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_transparent_pass_3d};
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::ecs::entity::EntityHash;
+use bevy::ecs::system::SystemParamItem;
+use bevy::ecs::system::lifetimeless::SRes;
+use bevy::math::FloatOrd;
+use bevy::mesh::skinning::SkinnedMesh;
+use bevy::mesh::{MeshTag, MeshVertexBufferLayoutRef};
+use bevy::pbr::{
+    DrawMesh, MeshInputUniform, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
+    MeshPipelineViewLayoutKey, MeshUniform, RenderMeshInstances, SetMeshBindGroup, SetMeshViewBindGroup,
+    SetMeshViewEmptyBindGroup, ViewKeyCache,
+};
+use bevy::platform::collections::HashSet;
+use bevy::prelude::*;
+use bevy::render::batching::gpu_preprocessing::{
+    IndirectParametersMetadata, UntypedPhaseIndirectParametersBuffers, batch_and_prepare_sorted_render_phase,
+};
+use bevy::render::batching::{GetBatchData, GetFullBatchData};
+use bevy::render::camera::ExtractedCamera;
+use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::mesh::RenderMesh;
+use bevy::render::mesh::allocator::MeshAllocator;
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_phase::{
+    AddRenderCommand, CachedRenderPipelinePhaseItem, DrawFunctionId, DrawFunctions, PhaseItem,
+    PhaseItemExtraIndex, SetItemPipeline, SortedPhaseItem, SortedRenderPhasePlugin, ViewSortedRenderPhases,
+    sort_phase_system,
+};
+use bevy::render::render_resource::binding_types::{texture_2d, uniform_buffer};
+use bevy::render::render_resource::{
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
+    ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, FragmentState, LoadOp,
+    MultisampleState, Operations, PipelineCache, PrimitiveState, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline,
+    SpecializedMeshPipelineError, SpecializedMeshPipelines, SpecializedRenderPipeline,
+    SpecializedRenderPipelines, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, UniformBuffer, VertexState,
+};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::sync_world::MainEntity;
+use bevy::render::texture::{CachedTexture, TextureCache};
+use bevy::render::view::{ExtractedView, Msaa, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget};
+use bevy::render::{
+    Extract, GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderStartup, RenderSystems,
+};
+use bevy::shader::Shader;
+use nonmax::NonMaxU32;
+use playlibre_instance::{ClassKind, InstanceId, Property};
+
+use crate::view::{EngineState, PartEntities, PartLink, PartMeshes};
+
+pub(crate) const SLOTS: usize = 32;
+
+const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+#[derive(Component, Clone, Copy, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub(crate) struct HighlightPiece {
+    occluded: bool,
+}
+
+#[derive(Resource, Clone, Default)]
+pub(crate) struct HighlightLooks {
+    fill: [Vec4; SLOTS],
+    line: [Vec4; SLOTS],
+    shown: bool,
+}
+
+#[derive(bevy::ecs::schedule::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Painted;
+
+#[derive(Resource, Default)]
+struct Pieces(HashMap<(InstanceId, InstanceId), Entity>);
+
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<HighlightLooks>().init_resource::<Pieces>().add_systems(
+        PostUpdate,
+        sync_highlights
+            .after(crate::clusters::cluster_parts)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
+    if app.get_sub_app(RenderApp).is_none() {
+        return;
+    }
+    embedded_asset!(app, "highlight_mask.wesl");
+    embedded_asset!(app, "highlight.wesl");
+    app.add_plugins((
+        ExtractComponentPlugin::<HighlightPiece>::default(),
+        SortedRenderPhasePlugin::<MaskItem, MeshPipeline>::new(RenderDebugFlags::default()),
+    ));
+    let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+    render_app
+        .init_gpu_resource::<SpecializedMeshPipelines<MaskPipeline>>()
+        .init_gpu_resource::<SpecializedRenderPipelines<PaintPipeline>>()
+        .init_resource::<DrawFunctions<MaskItem>>()
+        .init_resource::<ViewSortedRenderPhases<MaskItem>>()
+        .init_resource::<HighlightLooks>()
+        .init_gpu_resource::<PaintUniform>()
+        .add_render_command::<MaskItem, DrawMask>()
+        .add_systems(RenderStartup, init_pipelines.after(MeshPipelineSystems))
+        .add_systems(ExtractSchedule, extract)
+        .add_systems(
+            Render,
+            (
+                queue_pieces.in_set(RenderSystems::QueueMeshes),
+                sort_phase_system::<MaskItem>.in_set(RenderSystems::PhaseSort),
+                batch_and_prepare_sorted_render_phase::<MaskItem, MaskPipeline>
+                    .in_set(RenderSystems::PrepareResources),
+                prepare_masks.in_set(RenderSystems::PrepareResources),
+            ),
+        )
+        .add_systems(Core3d, draw_mask.after(main_transparent_pass_3d).in_set(Core3dSystems::MainPass))
+        .add_systems(Core3d, paint.after(tonemapping).in_set(Painted).in_set(Core3dSystems::PostProcess));
+}
+
+fn linear(c: Vec3, transparency: f32) -> Vec4 {
+    let l = LinearRgba::from(Color::srgb(c.x, c.y, c.z));
+    Vec4::new(l.red, l.green, l.blue, (1.0 - transparency).clamp(0.0, 1.0))
+}
+
+type PartView = (&'static Mesh3d, &'static Transform, Has<SkinnedMesh>);
+
+#[allow(clippy::too_many_arguments)]
+fn sync_highlights(
+    engine: NonSend<EngineState>,
+    part_meshes: Option<Res<PartMeshes>>,
+    entities: Option<Res<PartEntities>>,
+    drawn: Query<PartView, With<PartLink>>,
+    mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
+    mut pieces: ResMut<Pieces>,
+    mut looks: ResMut<HighlightLooks>,
+    mut commands: Commands,
+    time: Res<Time>,
+) {
+    let Some(part_meshes) = part_meshes else { return };
+    let hidden = crate::view::view_hidden();
+    let tree = engine.tree.borrow();
+    let mut wanted: Vec<(InstanceId, Vec4, Vec4, bool, Vec<InstanceId>)> = Vec::new();
+    if !hidden {
+        let shimmer = (time.elapsed_secs() * 5.0).sin() * 0.5 + 0.5;
+        for id in tree.descendants_of_class(tree.workspace(), ClassKind::ForceField) {
+            if tree.get_bool(id, Property::Visible) == Some(false) {
+                continue;
+            }
+            let Some(target) = tree.parent(id).ok().flatten() else { continue };
+            let parts = tree.descendants_of_class(target, ClassKind::Part);
+            wanted.push((
+                id,
+                linear(Vec3::new(0.55, 0.8, 1.0), 0.62 + shimmer * 0.25),
+                linear(Vec3::new(0.75, 0.92, 1.0), 0.1 + shimmer * 0.5),
+                true,
+                parts,
+            ));
+        }
+        for id in tree.descendants_of_class(tree.root(), ClassKind::Highlight) {
+            if tree.get_bool(id, Property::Enabled) != Some(true) {
+                continue;
+            }
+            let Some(target) = tree.get_ref(id, Property::Adornee).or_else(|| tree.parent(id).ok().flatten())
+            else {
+                continue;
+            };
+            if !tree.is_descendant_of(target, tree.workspace()).unwrap_or(false) {
+                continue;
+            }
+            let mut parts =
+                if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
+            parts.extend(tree.descendants_of_class(target, ClassKind::Part));
+            wanted.push((
+                id,
+                linear(
+                    crate::effects::colour(&tree, id, Property::FillColor),
+                    crate::effects::num(&tree, id, Property::FillTransparency, 0.5),
+                ),
+                linear(
+                    crate::effects::colour(&tree, id, Property::OutlineColor),
+                    crate::effects::num(&tree, id, Property::OutlineTransparency, 0.0),
+                ),
+                !crate::effects::highlight_on_top(&tree, id),
+                parts,
+            ));
+        }
+    }
+    wanted.sort_by_key(|w| w.0);
+    wanted.truncate(SLOTS - 1);
+    *looks = HighlightLooks { shown: !wanted.is_empty(), ..default() };
+    let mut seen: HashSet<(InstanceId, InstanceId)> = HashSet::new();
+    for (i, (id, fill, line, occluded, parts)) in wanted.into_iter().enumerate() {
+        let slot = i + 1;
+        looks.fill[slot] = fill;
+        looks.line[slot] = line;
+        for part in parts {
+            if tree.get_number(part, Property::Transparency).unwrap_or(0.0) >= 0.99 {
+                continue;
+            }
+            let own = entities
+                .as_ref()
+                .and_then(|e| e.0.get(&part))
+                .and_then(|e| drawn.get(*e).ok())
+                .filter(|(_, _, skinned)| !skinned)
+                .map(|(mesh, transform, _)| (mesh.0.clone(), *transform));
+            let Some((mesh, transform)) = own.or_else(|| {
+                let shape = crate::view::part_shape(&tree, part);
+                let size = crate::view::drawn_size(&tree, part, tree.get_vec3(part, Property::Size)?);
+                let transform = crate::view::part_transform(
+                    tree.get_vec3(part, Property::Position)?,
+                    size,
+                    tree.get_vec3(part, Property::Orientation).unwrap_or_default(),
+                    shape,
+                );
+                Some((part_meshes.get(shape), transform))
+            }) else {
+                continue;
+            };
+            let key = (id, part);
+            seen.insert(key);
+            let tag = MeshTag::new(slot as u32);
+            let piece = HighlightPiece { occluded };
+            if let Some(entity) = pieces.0.get(&key)
+                && let Ok((mut m, mut t, mut g, mut p)) = copies.get_mut(*entity)
+            {
+                if m.0 != mesh {
+                    m.0 = mesh;
+                }
+                t.set_if_neq(transform);
+                if g.value != tag.value {
+                    *g = tag;
+                }
+                if p.occluded != occluded {
+                    *p = piece;
+                }
+                continue;
+            }
+            let entity = commands
+                .spawn((
+                    Mesh3d(mesh),
+                    transform,
+                    tag,
+                    piece,
+                    bevy::light::NotShadowCaster,
+                    Visibility::Visible,
+                ))
+                .id();
+            pieces.0.insert(key, entity);
+        }
+    }
+    pieces.0.retain(|key, entity| {
+        if seen.contains(key) {
+            return true;
+        }
+        commands.entity(*entity).despawn();
+        false
+    });
+}
+
+fn extract(
+    mut commands: Commands,
+    looks: Extract<Res<HighlightLooks>>,
+    cameras: Extract<Query<(Entity, &Camera), With<Camera3d>>>,
+    mut phases: ResMut<ViewSortedRenderPhases<MaskItem>>,
+    mut live: Local<HashSet<RetainedViewEntity>>,
+) {
+    commands.insert_resource(looks.clone());
+    live.clear();
+    if looks.shown {
+        for (entity, camera) in &cameras {
+            if camera.is_active {
+                let view = RetainedViewEntity::new(entity.into(), None, 0);
+                phases.prepare_for_new_frame(view);
+                live.insert(view);
+            }
+        }
+    }
+    phases.retain(|view, _| live.contains(view));
+}
+
+#[derive(Resource)]
+struct MaskPipeline {
+    mesh_pipeline: MeshPipeline,
+    shader: Handle<Shader>,
+}
+
+#[derive(Resource)]
+struct PaintPipeline {
+    layout: BindGroupLayoutDescriptor,
+    fullscreen: FullscreenShader,
+    shader: Handle<Shader>,
+}
+
+#[derive(Resource, Default)]
+struct PaintUniform(UniformBuffer<PaintLooks>);
+
+#[derive(Clone, Default, ShaderType)]
+struct PaintLooks {
+    fill: [Vec4; SLOTS],
+    line: [Vec4; SLOTS],
+}
+
+fn init_pipelines(
+    mut commands: Commands,
+    mesh_pipeline: Res<MeshPipeline>,
+    fullscreen: Res<FullscreenShader>,
+    assets: Res<AssetServer>,
+) {
+    commands.insert_resource(MaskPipeline {
+        mesh_pipeline: mesh_pipeline.clone(),
+        shader: load_embedded_asset!(assets.as_ref(), "highlight_mask.wesl"),
+    });
+    let layout = BindGroupLayoutDescriptor::new(
+        "highlight",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                uniform_buffer::<PaintLooks>(false),
+            ),
+        ),
+    );
+    commands.insert_resource(PaintPipeline {
+        layout,
+        fullscreen: fullscreen.clone(),
+        shader: load_embedded_asset!(assets.as_ref(), "highlight.wesl"),
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MaskKey {
+    mesh: MeshPipelineKey,
+    occluded: bool,
+}
+
+impl SpecializedMeshPipeline for MaskPipeline {
+    type Key = MaskKey;
+
+    fn specialize(
+        &self,
+        key: MaskKey,
+        layout: &MeshVertexBufferLayoutRef,
+    ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
+        let buffers = vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
+        let view_layout = self.mesh_pipeline.get_view_layout(MeshPipelineViewLayoutKey::from(key.mesh));
+        Ok(RenderPipelineDescriptor {
+            label: Some("highlight mask".into()),
+            layout: vec![
+                view_layout.main_layout,
+                view_layout.empty_layout,
+                self.mesh_pipeline.mesh_layouts.model_only.clone(),
+            ],
+            vertex: VertexState { shader: self.shader.clone(), buffers, ..default() },
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                targets: vec![Some(ColorTargetState {
+                    format: MASK_FORMAT,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
+            primitive: PrimitiveState {
+                topology: key.mesh.primitive_topology(),
+                strip_index_format: key.mesh.strip_index_format(),
+                cull_mode: None,
+                ..default()
+            },
+            depth_stencil: Some(DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(if key.occluded {
+                    CompareFunction::GreaterEqual
+                } else {
+                    CompareFunction::Always
+                }),
+                stencil: default(),
+                bias: default(),
+            }),
+            multisample: MultisampleState { count: key.mesh.msaa_samples(), ..default() },
+            ..default()
+        })
+    }
+}
+
+impl SpecializedRenderPipeline for PaintPipeline {
+    type Key = TextureFormat;
+
+    fn specialize(&self, format: TextureFormat) -> RenderPipelineDescriptor {
+        RenderPipelineDescriptor {
+            label: Some("highlight".into()),
+            layout: vec![self.layout.clone()],
+            vertex: self.fullscreen.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
+                ..default()
+            }),
+            ..default()
+        }
+    }
+}
+
+type DrawMask =
+    (SetItemPipeline, SetMeshViewBindGroup<0>, SetMeshViewEmptyBindGroup<1>, SetMeshBindGroup<2>, DrawMesh);
+
+struct MaskItem {
+    entity: (Entity, MainEntity),
+    pipeline: CachedRenderPipelineId,
+    draw_function: DrawFunctionId,
+    batch_range: Range<u32>,
+    extra_index: PhaseItemExtraIndex,
+    indexed: bool,
+}
+
+impl PhaseItem for MaskItem {
+    fn entity(&self) -> Entity {
+        self.entity.0
+    }
+
+    fn main_entity(&self) -> MainEntity {
+        self.entity.1
+    }
+
+    fn draw_function(&self) -> DrawFunctionId {
+        self.draw_function
+    }
+
+    fn batch_range(&self) -> &Range<u32> {
+        &self.batch_range
+    }
+
+    fn batch_range_mut(&mut self) -> &mut Range<u32> {
+        &mut self.batch_range
+    }
+
+    fn extra_index(&self) -> PhaseItemExtraIndex {
+        self.extra_index.clone()
+    }
+
+    fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+        (&mut self.batch_range, &mut self.extra_index)
+    }
+}
+
+impl SortedPhaseItem for MaskItem {
+    type SortKey = FloatOrd;
+
+    fn sort_key(&self) -> FloatOrd {
+        FloatOrd(0.0)
+    }
+
+    fn sort(_: &mut indexmap::IndexMap<(Entity, MainEntity), MaskItem, EntityHash>) {}
+
+    fn recalculate_sort_keys(
+        _: &mut indexmap::IndexMap<(Entity, MainEntity), Self, EntityHash>,
+        _: &ExtractedView,
+    ) {
+    }
+
+    fn indexed(&self) -> bool {
+        self.indexed
+    }
+}
+
+impl CachedRenderPipelinePhaseItem for MaskItem {
+    fn cached_pipeline(&self) -> CachedRenderPipelineId {
+        self.pipeline
+    }
+}
+
+fn mesh_uniform(
+    (instances, allocator): &SystemParamItem<<MaskPipeline as GetBatchData>::Param>,
+    main_entity: MainEntity,
+) -> Option<MeshUniform> {
+    let RenderMeshInstances::CpuBuilding(ref instances) = **instances else { return None };
+    let instance = instances.get(&main_entity)?;
+    let first_vertex = allocator.mesh_vertex_slice(&instance.mesh_asset_id()).map_or(0, |s| s.range.start);
+    let metadata = allocator.mesh_metadata_slice(&instance.mesh_asset_id()).map(|s| s.range.start);
+    Some(MeshUniform::new(
+        &instance.transforms,
+        first_vertex,
+        instance.material_bindings_index().slot,
+        None,
+        None,
+        None,
+        Some(instance.tag()),
+        metadata,
+    ))
+}
+
+impl GetBatchData for MaskPipeline {
+    type Param = (SRes<RenderMeshInstances>, SRes<MeshAllocator>);
+    type BatchSetCompareData = AssetId<Mesh>;
+    type BatchCompareData = ();
+    type BufferData = MeshUniform;
+
+    fn get_batch_data(
+        param: &SystemParamItem<Self::Param>,
+        (_, main_entity): (Entity, MainEntity),
+    ) -> Option<(MeshUniform, Option<(AssetId<Mesh>, ())>)> {
+        Some((mesh_uniform(param, main_entity)?, None))
+    }
+}
+
+impl GetFullBatchData for MaskPipeline {
+    type BufferInputData = MeshInputUniform;
+
+    fn get_index_and_compare_data(
+        (instances, _): &SystemParamItem<Self::Param>,
+        main_entity: MainEntity,
+    ) -> Option<(NonMaxU32, Option<(AssetId<Mesh>, ())>)> {
+        let RenderMeshInstances::GpuBuilding(ref instances) = **instances else { return None };
+        let instance = instances.get(&main_entity)?;
+        Some((
+            NonMaxU32::new(instance.gpu_specific.current_uniform_index())?,
+            instance.should_batch().then_some((instance.mesh_asset_id(), ())),
+        ))
+    }
+
+    fn get_binned_batch_data(
+        param: &SystemParamItem<Self::Param>,
+        main_entity: MainEntity,
+    ) -> Option<MeshUniform> {
+        mesh_uniform(param, main_entity)
+    }
+
+    fn write_batch_indirect_parameters_metadata(
+        indexed: bool,
+        base_output_index: u32,
+        batch_set_index: Option<NonMaxU32>,
+        buffers: &mut UntypedPhaseIndirectParametersBuffers,
+        offset: u32,
+    ) {
+        let metadata = IndirectParametersMetadata {
+            base_output_index,
+            batch_set_index: batch_set_index.map_or(!0, u32::from),
+            mesh_index: 0,
+            early_instance_count: 0,
+            late_instance_count: 0,
+        };
+        if indexed {
+            buffers.indexed.set(offset, metadata);
+        } else {
+            buffers.non_indexed.set(offset, metadata);
+        }
+    }
+
+    fn get_binned_index(_: &SystemParamItem<Self::Param>, _: MainEntity) -> Option<NonMaxU32> {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_pieces(
+    draw_functions: Res<DrawFunctions<MaskItem>>,
+    mut pipelines: ResMut<SpecializedMeshPipelines<MaskPipeline>>,
+    cache: Res<PipelineCache>,
+    pipeline: Res<MaskPipeline>,
+    render_meshes: Res<RenderAssets<RenderMesh>>,
+    instances: Res<RenderMeshInstances>,
+    mut phases: ResMut<ViewSortedRenderPhases<MaskItem>>,
+    views: Query<&ExtractedView>,
+    view_keys: Res<ViewKeyCache>,
+    pieces: Query<(Entity, &MainEntity, &HighlightPiece)>,
+) {
+    let draw = draw_functions.read().id::<DrawMask>();
+    for view in &views {
+        let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue };
+        let Some(&view_key) = view_keys.get(&view.retained_view_entity) else { continue };
+        for (entity, main_entity, piece) in &pieces {
+            let Some(instance) = instances.render_mesh_queue_data(*main_entity) else { continue };
+            let Some(mesh) = render_meshes.get(instance.mesh_asset_id()) else { continue };
+            let key = MaskKey {
+                mesh: view_key
+                    | MeshPipelineKey::from_primitive_topology_and_strip_index(
+                        mesh.primitive_topology(),
+                        mesh.index_format(),
+                    ),
+                occluded: piece.occluded,
+            };
+            let Ok(id) = pipelines.specialize(&cache, &pipeline, key, &mesh.layout) else { continue };
+            phase.add_transient(MaskItem {
+                entity: (entity, *main_entity),
+                pipeline: id,
+                draw_function: draw,
+                batch_range: 0..1,
+                extra_index: PhaseItemExtraIndex::None,
+                indexed: mesh.indexed(),
+            });
+        }
+    }
+}
+
+#[derive(Component)]
+struct Mask {
+    samples: Option<CachedTexture>,
+    resolved: CachedTexture,
+}
+
+#[derive(Component)]
+struct PaintPipelineId(CachedRenderPipelineId);
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_masks(
+    mut commands: Commands,
+    mut textures: ResMut<TextureCache>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    looks: Res<HighlightLooks>,
+    mut uniform: ResMut<PaintUniform>,
+    cache: Res<PipelineCache>,
+    mut paints: ResMut<SpecializedRenderPipelines<PaintPipeline>>,
+    paint: Option<Res<PaintPipeline>>,
+    views: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa)>,
+) {
+    let Some(paint) = paint else { return };
+    if !looks.shown {
+        for (entity, ..) in &views {
+            commands.entity(entity).remove::<(Mask, PaintPipelineId)>();
+        }
+        return;
+    }
+    uniform.0.set(PaintLooks { fill: looks.fill, line: looks.line });
+    uniform.0.write_buffer(&device, &queue);
+    for (entity, camera, view, msaa) in &views {
+        let Some(size) = camera.physical_target_size else { continue };
+        let mut texture = |label: &'static str, samples: u32| {
+            textures.get(
+                &device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size: Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: TextureDimension::D2,
+                    format: MASK_FORMAT,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let samples = (msaa.samples() > 1).then(|| texture("highlight mask samples", msaa.samples()));
+        let resolved = texture("highlight mask", 1);
+        let id = paints.specialize(&cache, &paint, view.target_format);
+        commands.entity(entity).insert((Mask { samples, resolved }, PaintPipelineId(id)));
+    }
+}
+
+fn draw_mask(
+    world: &World,
+    view: ViewQuery<(&ExtractedCamera, &ExtractedView, &ViewDepthStencilTexture, &Mask)>,
+    phases: Res<ViewSortedRenderPhases<MaskItem>>,
+    mut ctx: RenderContext,
+) {
+    let entity = view.entity();
+    let (camera, extracted, depth, mask) = view.into_inner();
+    let Some(phase) = phases.get(&extracted.retained_view_entity) else { return };
+    let (target, resolve_target) = match &mask.samples {
+        Some(samples) => (&samples.default_view, Some(&*mask.resolved.default_view)),
+        None => (&mask.resolved.default_view, None),
+    };
+    let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("highlight mask"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target,
+            ops: Operations { load: LoadOp::Clear(default()), store: StoreOp::Store },
+        })],
+        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some(viewport) = Viewport::from_viewport_and_override(camera.viewport.as_ref(), None) {
+        pass.set_camera_viewport(&viewport);
+    }
+    if !phase.items.is_empty()
+        && let Err(err) = phase.render(&mut pass, world, entity)
+    {
+        error!("highlight mask: {err:?}");
+    }
+}
+
+fn paint(
+    view: ViewQuery<(&ViewTarget, &Mask, &PaintPipelineId)>,
+    pipeline: Res<PaintPipeline>,
+    cache: Res<PipelineCache>,
+    uniform: Res<PaintUniform>,
+    mut ctx: RenderContext,
+) {
+    let (target, mask, id) = view.into_inner();
+    let Some(render_pipeline) = cache.get_render_pipeline(id.0) else { return };
+    let Some(binding) = uniform.0.binding() else { return };
+    let post = target.post_process_write();
+    let bind_group = ctx.render_device().create_bind_group(
+        Some("highlight"),
+        &cache.get_bind_group_layout(&pipeline.layout),
+        &BindGroupEntries::sequential((post.source, &mask.resolved.default_view, binding)),
+    );
+    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+        label: Some("highlight"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: post.destination,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations::default(),
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(render_pipeline);
+    pass.set_bind_group(0, &bind_group, &[]);
+    pass.draw(0..3, 0..1);
+}
