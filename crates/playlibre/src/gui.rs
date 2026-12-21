@@ -2468,6 +2468,57 @@ pub fn draw_prompt(
 
 /// Draws every enabled billboard in the world at its part, facing the
 /// camera, and returns the topmost GUI object under the pointer.
+/// How many frames a billboard's "is something in front of it" answer is
+/// kept: each answer is a ray through the world, and a game with a hundred
+/// boards (health bars over every building) spent milliseconds a frame on
+/// them. A board shows or hides at most this many frames late.
+const BLOCKED_FOR: u64 = 6;
+
+thread_local! {
+    /// Each billboard's last answer, and the frame it was found in.
+    static BLOCKED: std::cell::RefCell<std::collections::HashMap<InstanceId, (u64, bool)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Whether something stands in front of a billboard or surface GUI, as
+/// `cast` finds it, kept for [`BLOCKED_FOR`] frames.
+fn blocked_kept(frame: u64, board: InstanceId, cast: impl FnOnce() -> bool) -> bool {
+    if let Some((then, blocked)) = BLOCKED.with_borrow(|b| b.get(&board).copied())
+        && frame.wrapping_sub(then) < BLOCKED_FOR
+    {
+        return blocked;
+    }
+    let blocked = cast();
+    BLOCKED.with_borrow_mut(|b| {
+        // Boards long gone are let go now and then.
+        if b.len() > 4096 {
+            b.retain(|_, (then, _)| frame.wrapping_sub(*then) < BLOCKED_FOR);
+        }
+        b.insert(board, (frame, blocked));
+    });
+    blocked
+}
+
+/// Whether something solid stands between the eye and a billboard at `at`
+/// on `part` (the part's own model doesn't count).
+fn board_blocked(
+    frame: u64,
+    tree: &InstanceTree,
+    board: InstanceId,
+    part: InstanceId,
+    at: Vec3,
+    eye: bevy::prelude::Vec3,
+) -> bool {
+    blocked_kept(frame, board, || {
+        let model = tree.parent(part).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model));
+        let own =
+            |p: InstanceId| p == part || model.is_some_and(|m| tree.is_descendant_of(p, m).unwrap_or(false));
+        let eye = Vec3::new(eye.x, eye.y, eye.z);
+        let solid = |p: InstanceId| tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01;
+        playlibre_instance::geometry::raycast(tree, eye, (at - eye) * 0.98, |p| !own(p) && solid(p)).is_some()
+    })
+}
+
 pub fn billboards(
     ui: &egui::Ui,
     tree: &InstanceTree,
@@ -2534,23 +2585,10 @@ pub fn billboards(
             continue;
         }
         // Hidden behind other parts unless it's always on top.
-        if tree.get_bool(board, Property::AlwaysOnTop) != Some(true) {
-            // The part's own model (such as the character a name tag is on) doesn't count.
-            let model = tree.parent(part).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model));
-            let own = |p: InstanceId| {
-                p == part || model.is_some_and(|m| tree.is_descendant_of(p, m).unwrap_or(false))
-            };
-            let toward = at - Vec3::new(eye.x, eye.y, eye.z);
-            let solid = |p: InstanceId| tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01;
-            let blocked = playlibre_instance::geometry::raycast(
-                tree,
-                Vec3::new(eye.x, eye.y, eye.z),
-                toward * 0.98,
-                |p| !own(p) && solid(p),
-            );
-            if blocked.is_some() {
-                continue;
-            }
+        if tree.get_bool(board, Property::AlwaysOnTop) != Some(true)
+            && board_blocked(ui.ctx().cumulative_pass_nr(), tree, board, part, at, eye)
+        {
+            continue;
         }
         boxes.rects.push((board, rect));
         if selected == Some(board) {
@@ -2687,8 +2725,10 @@ pub fn surfaces(
             let part = tree.get_ref(board, Property::Adornee).or_else(|| tree.parent(board).ok().flatten());
             let from = Vec3::new(eye.x, eye.y, eye.z);
             let toward = Vec3::new(centre.x, centre.y, centre.z) - from;
-            if playlibre_instance::geometry::raycast(tree, from, toward * 0.98, |p| Some(p) != part).is_some()
-            {
+            if blocked_kept(ctx.cumulative_pass_nr(), board, || {
+                playlibre_instance::geometry::raycast(tree, from, toward * 0.98, |p| Some(p) != part)
+                    .is_some()
+            }) {
                 continue;
             }
         }
@@ -3520,6 +3560,94 @@ mod tests {
             set(&mut tree, l, Property::Text, PropertyValue::String(format!("Stat {i}: {}", i * 7)));
         }
         (tree, root, clock.unwrap(), list)
+    }
+
+    /// A real game's screens: `GUI_PLACE=<place file>` is played (scripts,
+    /// no drawing) for `GUI_WARM` frames (default 600), then its players'
+    /// screens are drawn `GUI_FRAMES` times (default 300) while the game
+    /// keeps playing. `GUI_EDITS` changes its scripts first, as the place
+    /// probe's `PP_EDITS` does.
+    #[test]
+    #[ignore]
+    fn place_gui_frame_time() {
+        let Some(path) = std::env::var_os("GUI_PLACE") else {
+            eprintln!("set GUI_PLACE to a place file");
+            return;
+        };
+        let env = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let mut tree = playlibre_rbx::open(std::path::Path::new(&path)).expect("the place opens").0;
+        if let Some(file) = std::env::var_os("GUI_EDITS") {
+            let edits = std::fs::read_to_string(file).expect("GUI_EDITS is a file");
+            let edits: Vec<(String, String)> = edits
+                .lines()
+                .filter_map(|l| l.split_once(" ==> "))
+                .map(|(old, new)| (old.replace("\\n", "\n"), new.replace("\\n", "\n")))
+                .collect();
+            for id in tree.descendants(tree.root()).unwrap() {
+                let Some(source) = tree.get_string(id, Property::Source) else { continue };
+                let changed = edits.iter().fold(source.clone(), |s, (old, new)| s.replace(old.as_str(), new));
+                if changed != source {
+                    tree.set(id, Property::Source, PropertyValue::String(changed)).unwrap();
+                }
+            }
+        }
+        // As if the 3D view were on screen (games wait for it before showing
+        // their screens).
+        playlibre_script::RENDERING_3D.store(true, std::sync::atomic::Ordering::Relaxed);
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(tree));
+        let mut session =
+            playlibre_engine::PlaySession::start(shared.clone(), true).expect("the game starts");
+        session.load_characters_now();
+        let dt = 1.0 / 60.0;
+        for _ in 0..env("GUI_WARM", 600) {
+            session.step(dt, playlibre_engine::CharacterInput::default());
+        }
+        let root = session.player_gui().expect("a player's screens");
+        // GUI_ALL=1 turns every screen on, as if every menu were open.
+        if std::env::var_os("GUI_ALL").is_some() {
+            let mut t = shared.borrow_mut();
+            for c in t.children(root).unwrap().to_vec() {
+                if t.class(c) == Ok(ClassKind::ScreenGui) {
+                    t.set(c, Property::Enabled, PropertyValue::Bool(true)).unwrap();
+                }
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+            ..Default::default()
+        };
+        let mut boxes = TextBoxes::default();
+        let frames = env("GUI_FRAMES", 300);
+        let shown = |boxes: &TextBoxes| boxes.rects.len();
+        let mut most = 0;
+        let (mut gui_s, mut tess_s, mut step_s, mut worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for _ in 0..frames {
+            let t = std::time::Instant::now();
+            session.step(dt, playlibre_engine::CharacterInput::default());
+            let t1 = std::time::Instant::now();
+            let out = ctx.run_ui(input(), |ui| {
+                boxes = TextBoxes::default();
+                draw(ui, &shared.borrow(), root, ui.max_rect(), None, &mut boxes);
+            });
+            let t2 = std::time::Instant::now();
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            step_s += (t1 - t).as_secs_f64();
+            gui_s += (t2 - t1).as_secs_f64();
+            worst = worst.max((t2 - t1).as_secs_f64());
+            most = most.max(shown(&boxes));
+            tess_s += t2.elapsed().as_secs_f64();
+        }
+        let per = |s: f64| s * 1000.0 / frames as f64;
+        println!(
+            "place gui {:.2} ms a frame (slowest {:.1}), tessellate {:.2} ms, game step {:.2} ms; {} instances, {} rects (up to {most})",
+            per(gui_s),
+            worst * 1000.0,
+            per(tess_s),
+            per(step_s),
+            shared.borrow().len(),
+            boxes.rects.len()
+        );
     }
 
     #[test]
