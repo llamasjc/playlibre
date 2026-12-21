@@ -929,6 +929,22 @@ fn tools_equip_activate_and_read_the_mouse() {
 }
 
 #[test]
+fn the_mouse_keeps_its_place_when_off_the_view() {
+    use playlibre_script::MouseRay;
+    let rt = runtime();
+    add_player(&rt, "Sam");
+    rt.set_mouse(Some(MouseRay {
+        origin: Vec3::new(0.0, 10.0, 0.0),
+        direction: Vec3::new(0.0, -1.0, 0.0),
+        x: 100.0,
+        y: 50.0,
+    }));
+    rt.set_mouse(None);
+    run(&rt, "print(game:GetService('UserInputService'):GetMouseLocation())");
+    assert_eq!(printed(&rt), vec!["100, 50"]);
+}
+
+#[test]
 fn the_mouse_tells_older_scripts_which_keys_go_down() {
     use playlibre_instance::KeyCode;
     use playlibre_script::UserInput;

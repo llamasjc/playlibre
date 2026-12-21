@@ -390,6 +390,9 @@ pub(crate) fn activate(lua: &Lua, tool: InstanceId, down: bool) {
 }
 
 pub(crate) fn set_mouse(lua: &Lua, ray: Option<crate::MouseRay>) {
+    if let Some(ray) = ray {
+        host(lua).mouse_at.set((ray.x, ray.y));
+    }
     host(lua).mouse.set(ray);
 }
 
@@ -429,8 +432,8 @@ impl UserData for Mouse {
                 None => Ok(Value::Nil),
             }
         });
-        fields.add_field_method_get(mouse::X, |lua, _| Ok(host(lua).mouse.get().map_or(0.0, |m| m.x)));
-        fields.add_field_method_get(mouse::Y, |lua, _| Ok(host(lua).mouse.get().map_or(0.0, |m| m.y)));
+        fields.add_field_method_get(mouse::X, |lua, _| Ok(host(lua).mouse_at.get().0));
+        fields.add_field_method_get(mouse::Y, |lua, _| Ok(host(lua).mouse_at.get().1));
         fields.add_field_method_get(names::events::BUTTON1_DOWN, |_, _| {
             Ok(Signal(SignalKind::MouseButton1Down))
         });
