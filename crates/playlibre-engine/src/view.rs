@@ -1608,8 +1608,8 @@ struct SkyFill;
 
 /// How much the 3D view draws, like the reference platform's graphics quality: 1 is the
 /// least and 10 everything. On automatic it steps down when frames come
-/// slower than the screen shows them (up to 60 a second) and back up once
-/// there is room again.
+/// slower than it aims for (200 a second on computers, the screen's rate up
+/// to 60 on phones) and back up once there is room again.
 #[derive(Resource, Debug)]
 pub struct GraphicsQuality {
     pub auto: bool,
@@ -1748,9 +1748,9 @@ impl GraphicsQuality {
         self.average = average;
     }
 
-    /// The frame rate automatic aims for: the screen's, at most 60.
+    /// The frame rate automatic aims for: on a phone the screen's, at most 60.
     pub fn set_target(&mut self, fps: f32) {
-        self.target = fps.clamp(24.0, 60.0);
+        self.target = fps.clamp(24.0, if self.phone { 60.0 } else { COMPUTER_FPS });
     }
 
     /// Counts one frame of `dt` seconds; returns whether the level changed.
@@ -2056,8 +2056,10 @@ fn auto_quality(
     mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig), With<Sun>>,
     mut commands: Commands,
 ) {
-    if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
-        let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if !WEB && !quality.is_phone() && cap == 0 {
+        quality.set_target(COMPUTER_FPS);
+    } else if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
         let fps = hz as f32 / 1000.0;
         quality.set_target(if cap > 0 { fps.min(cap as f32) } else { fps });
     }
@@ -4105,6 +4107,8 @@ fn hide_self_in_first_person(
 }
 
 const WEB: bool = cfg!(target_arch = "wasm32");
+
+const COMPUTER_FPS: f32 = 200.0;
 const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
 
 /// The most lights drawn with WebGL 2 (see [`GraphicsQuality::lights`]).
