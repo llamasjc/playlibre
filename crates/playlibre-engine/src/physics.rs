@@ -2200,7 +2200,6 @@ impl Physics {
                                 vel -= n * into;
                             }
                             if n.y > slope.min(0.3) {
-                                grounded = true;
                                 on_part = true;
                             }
                         }

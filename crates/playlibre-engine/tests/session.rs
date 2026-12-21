@@ -66,6 +66,25 @@ fn character_spawns_on_the_spawn_and_walks() {
 }
 
 #[test]
+fn holding_jump_against_a_steep_wall_does_not_climb_it() {
+    let mut tree = world();
+    let wall =
+        part(&mut tree, ClassKind::Part, "Wall", Vec3::new(20.0, 0.0, 0.0), Vec3::new(4.0, 200.0, 40.0));
+    tree.set(wall, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, 0.0, -20.0))).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    let character = session.character().unwrap();
+    let tree = session.runtime().tree().clone();
+    tree.borrow_mut().set(character.humanoid, Property::WalkSpeed, PropertyValue::Number(48.0)).unwrap();
+    let run = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), jump: true, ..Default::default() };
+    let mut peak: f32 = 0.0;
+    for _ in 0..300 {
+        session.step(DT, run);
+        peak = peak.max(tree.borrow().get_vec3(character.root, Property::Position).unwrap().y);
+    }
+    assert!(peak < 15.0, "climbed the wall: peak {peak}");
+}
+
+#[test]
 fn kill_brick_kills_and_the_character_respawns() {
     let mut tree = world();
     part(&mut tree, ClassKind::Part, "Lava", Vec3::new(10.0, 0.5, 0.0), Vec3::new(4.0, 1.0, 4.0));
