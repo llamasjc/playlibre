@@ -1375,6 +1375,9 @@ fn workspace_raycast(
 /// The player on this computer: the one the engine named, else (in a game
 /// on one computer) the first one in the players service.
 pub(crate) fn local_player(lua: &Lua) -> Option<InstanceId> {
+    if let Some(readings) = crate::parallel::readings() {
+        return readings.local_player;
+    }
     let host = host(lua);
     {
         let net = host.net.borrow();

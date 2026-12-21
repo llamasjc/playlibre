@@ -37,6 +37,7 @@ pub(crate) struct Readings {
     pub(crate) viewport: Vec2,
     /// What `workspace:GetServerTimeNow()` adds to this computer's clock.
     pub(crate) server_ahead: f64,
+    pub(crate) local_player: Option<playlibre_instance::InstanceId>,
 }
 
 thread_local! {
