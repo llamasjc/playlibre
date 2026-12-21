@@ -154,6 +154,7 @@ fn linear(c: Vec3, transparency: f32) -> Vec4 {
 }
 
 type PartView = (&'static Mesh3d, &'static Transform, Has<SkinnedMesh>);
+type Moved = (With<PartLink>, Or<(Changed<Transform>, Changed<Mesh3d>)>);
 
 #[allow(clippy::too_many_arguments)]
 fn sync_highlights(
@@ -162,7 +163,7 @@ fn sync_highlights(
     entities: Option<Res<PartEntities>>,
     drawn: Query<PartView, With<PartLink>>,
     mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
-    moved: Query<(), (With<PartLink>, Or<(Changed<Transform>, Changed<Mesh3d>)>)>,
+    moved: Query<(), Moved>,
     mut pieces: ResMut<Pieces>,
     mut looks: ResMut<HighlightLooks>,
     mut kept: ResMut<Kept>,
