@@ -349,6 +349,9 @@ impl Watchdog {
     }
 }
 
+/// Each script's name, seconds run and times resumed, by its key.
+type ScriptTimes = foldhash::HashMap<usize, (Rc<str>, f64, u64)>;
+
 /// Host state stored in the VM's app data.
 pub(crate) struct Host {
     /// How much memory the game's scripts may use (see [`crate::MEMORY_LIMIT`]).
@@ -419,7 +422,7 @@ pub(crate) struct Host {
     /// Scripts enabled while the game runs, started on the next step.
     to_start: Shared<Vec<InstanceId>>,
     /// How long each script has run, and how many times it was resumed.
-    pub(crate) script_time: RefCell<foldhash::HashMap<usize, (Rc<str>, f64, u64)>>,
+    pub(crate) script_time: RefCell<ScriptTimes>,
     fire_cache: RefCell<Option<FireCache>>,
     pub(crate) lenient_keys: RefCell<foldhash::HashSet<InstanceId>>,
     /// Finished threads kept to run the next handler in.

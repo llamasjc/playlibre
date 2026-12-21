@@ -109,7 +109,7 @@ impl<'a> Reader<'a> {
     }
     pub fn u32s(&mut self) -> Option<Vec<u32>> {
         let raw = self.words()?;
-        Some(raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Some(raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
     fn words(&mut self) -> Option<&'a [u8]> {
         let n = (self.u32()? as usize).checked_mul(4)?;

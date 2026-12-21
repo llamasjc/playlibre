@@ -1213,9 +1213,7 @@ fn query(
     let found = {
         let host = host(lua);
         let tree = host.tree.borrow();
-        let listed = |part: InstanceId| {
-            !params.filter.is_empty() && filtered(&tree, &params.filter, part)
-        };
+        let listed = |part: InstanceId| !params.filter.is_empty() && filtered(&tree, &params.filter, part);
         let limit = if params.max_parts == 0 { usize::MAX } else { params.max_parts };
         let keep = |part: InstanceId| {
             Some(part) != skip
@@ -1303,9 +1301,7 @@ fn workspace_raycast(
         let host = host(lua);
         let tree = host.tree.borrow();
         let terrain = server.as_ref().and(tree.terrain());
-        let listed = |part: InstanceId| {
-            !params.filter.is_empty() && filtered(&tree, &params.filter, part)
-        };
+        let listed = |part: InstanceId| !params.filter.is_empty() && filtered(&tree, &params.filter, part);
         let keep = |part: InstanceId| {
             tree.get_bool(part, Property::CanQuery) != Some(false)
                 && (!params.more.respect_can_collide

@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 struct Cores {
     count: usize,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fast: Vec<usize>,
 }
 
@@ -11,7 +12,11 @@ fn cores() -> &'static Cores {
         let all = std::thread::available_parallelism().map_or(2, |n| n.get());
         let fast = find_fast();
         let count = if fast.is_empty() { all } else { fast.len().min(all) };
-        Cores { count: count.max(1), fast }
+        Cores {
+            count: count.max(1),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            fast,
+        }
     })
 }
 
