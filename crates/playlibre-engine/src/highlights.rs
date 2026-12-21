@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use bevy::anti_alias::contrast_adaptive_sharpening::cas;
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::Viewport;
 use bevy::core_pipeline::FullscreenShader;
@@ -120,7 +121,10 @@ pub(crate) fn build(app: &mut App) {
             ),
         )
         .add_systems(Core3d, draw_mask.after(main_transparent_pass_3d).in_set(Core3dSystems::MainPass))
-        .add_systems(Core3d, paint.after(tonemapping).in_set(Painted).in_set(Core3dSystems::PostProcess));
+        .add_systems(
+            Core3d,
+            paint.after(tonemapping).after(cas).in_set(Painted).in_set(Core3dSystems::PostProcess),
+        );
 }
 
 fn linear(c: Vec3, transparency: f32) -> Vec4 {
