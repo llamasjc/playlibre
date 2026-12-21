@@ -83,8 +83,29 @@ pub(crate) struct Painted;
 #[derive(Resource, Default)]
 struct Pieces(HashMap<(InstanceId, InstanceId), Entity>);
 
+/// What the pieces were last made from, so a frame where none of it changed
+/// skips going through every highlighted part again (a highlight over a
+/// big model has a thousand of them).
+#[derive(Resource, Default)]
+struct Kept {
+    /// The tree's address and shape, and where its log of changed
+    /// instances was read up to.
+    tree: usize,
+    structure: u64,
+    epoch: u64,
+    read: usize,
+    /// Each highlight in its slot, and whether it is hidden behind things.
+    slots: Vec<(InstanceId, bool)>,
+    /// The highlights and their parts, and the parts' drawn entities.
+    watched: HashSet<InstanceId>,
+    drawn: Vec<Entity>,
+    /// Parts that had no drawn entity yet (copied from the tree instead).
+    undrawn: Vec<InstanceId>,
+    valid: bool,
+}
+
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<HighlightLooks>().init_resource::<Pieces>().add_systems(
+    app.init_resource::<HighlightLooks>().init_resource::<Pieces>().init_resource::<Kept>().add_systems(
         PostUpdate,
         sync_highlights
             .after(crate::clusters::cluster_parts)
@@ -141,15 +162,19 @@ fn sync_highlights(
     entities: Option<Res<PartEntities>>,
     drawn: Query<PartView, With<PartLink>>,
     mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
+    moved: Query<(), (With<PartLink>, Or<(Changed<Transform>, Changed<Mesh3d>)>)>,
     mut pieces: ResMut<Pieces>,
     mut looks: ResMut<HighlightLooks>,
+    mut kept: ResMut<Kept>,
     mut commands: Commands,
     time: Res<Time>,
 ) {
     let Some(part_meshes) = part_meshes else { return };
     let hidden = crate::view::view_hidden();
     let tree = engine.tree.borrow();
-    let mut wanted: Vec<(InstanceId, Vec4, Vec4, bool, Vec<InstanceId>)> = Vec::new();
+    // Each highlight: its id, fill, outline, whether things hide it, and
+    // what it is on (its parts are found below, only when needed).
+    let mut wanted: Vec<(InstanceId, Vec4, Vec4, bool, InstanceId)> = Vec::new();
     if !hidden {
         let shimmer = (time.elapsed_secs() * 5.0).sin() * 0.5 + 0.5;
         for id in tree.descendants_of_class(tree.workspace(), ClassKind::ForceField) {
@@ -157,13 +182,12 @@ fn sync_highlights(
                 continue;
             }
             let Some(target) = tree.parent(id).ok().flatten() else { continue };
-            let parts = tree.descendants_of_class(target, ClassKind::Part);
             wanted.push((
                 id,
                 linear(Vec3::new(0.55, 0.8, 1.0), 0.62 + shimmer * 0.25),
                 linear(Vec3::new(0.75, 0.92, 1.0), 0.1 + shimmer * 0.5),
                 true,
-                parts,
+                target,
             ));
         }
         for id in tree.descendants_of_class(tree.root(), ClassKind::Highlight) {
@@ -177,9 +201,6 @@ fn sync_highlights(
             if !tree.is_descendant_of(target, tree.workspace()).unwrap_or(false) {
                 continue;
             }
-            let mut parts =
-                if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
-            parts.extend(tree.descendants_of_class(target, ClassKind::Part));
             wanted.push((
                 id,
                 linear(
@@ -191,19 +212,51 @@ fn sync_highlights(
                     crate::effects::num(&tree, id, Property::OutlineTransparency, 0.0),
                 ),
                 !crate::effects::highlight_on_top(&tree, id),
-                parts,
+                target,
             ));
         }
     }
     wanted.sort_by_key(|w| w.0);
     wanted.truncate(SLOTS - 1);
     *looks = HighlightLooks { shown: !wanted.is_empty(), ..default() };
+    for (i, (_, fill, line, ..)) in wanted.iter().enumerate() {
+        looks.fill[i + 1] = *fill;
+        looks.line[i + 1] = *line;
+    }
+
+    // Nothing the pieces were made from changed: keep them as they are.
+    let slots: Vec<(InstanceId, bool)> = wanted.iter().map(|w| (w.0, w.3)).collect();
+    let at = std::ptr::from_ref(&*tree) as usize;
+    let (epoch, touched) = tree.touched_since(kept.read);
+    let read = tree.touched_len();
+    let same = kept.valid
+        && kept.tree == at
+        && kept.structure == tree.game_structure()
+        && kept.epoch == epoch
+        && kept.slots == slots
+        && !touched.iter().any(|id| kept.watched.contains(id))
+        && !kept.drawn.iter().any(|e| moved.contains(*e))
+        && !kept.undrawn.iter().any(|p| entities.as_ref().is_some_and(|e| e.0.contains_key(p)));
+    kept.read = read;
+    if same {
+        return;
+    }
+    let mut watched: HashSet<InstanceId> = HashSet::new();
+    let mut watched_drawn: Vec<Entity> = Vec::new();
+    let mut undrawn: Vec<InstanceId> = Vec::new();
     let mut seen: HashSet<(InstanceId, InstanceId)> = HashSet::new();
-    for (i, (id, fill, line, occluded, parts)) in wanted.into_iter().enumerate() {
+    for (i, (id, _, _, occluded, target)) in wanted.into_iter().enumerate() {
         let slot = i + 1;
-        looks.fill[slot] = fill;
-        looks.line[slot] = line;
+        watched.insert(id);
+        let mut parts =
+            if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
+        parts.extend(tree.descendants_of_class(target, ClassKind::Part));
         for part in parts {
+            watched.insert(part);
+            match entities.as_ref().and_then(|e| e.0.get(&part)) {
+                Some(e) => watched_drawn.push(*e),
+                None => undrawn.push(part),
+            }
             if tree.get_number(part, Property::Transparency).unwrap_or(0.0) >= 0.99 {
                 continue;
             }
@@ -265,6 +318,17 @@ fn sync_highlights(
         commands.entity(*entity).despawn();
         false
     });
+    *kept = Kept {
+        tree: at,
+        structure: tree.game_structure(),
+        epoch,
+        read,
+        slots,
+        watched,
+        drawn: watched_drawn,
+        undrawn,
+        valid: true,
+    };
 }
 
 fn extract(
@@ -726,4 +790,95 @@ fn paint(
     pass.set_pipeline(render_pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::prelude::*;
+    use bevy::time::TimeUpdateStrategy;
+    use bevy::window::ExitCondition;
+    use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3 as V3};
+
+    use super::HighlightPiece;
+    use crate::view::{EnginePlugin, EngineState, RenderPlugin};
+
+    fn pieces(app: &mut App) -> Vec<Vec3> {
+        let mut q = app.world_mut().query_filtered::<&Transform, With<HighlightPiece>>();
+        let mut found: Vec<Vec3> = q.iter(app.world()).map(|t| t.translation).collect();
+        found.sort_by(|a, b| a.x.total_cmp(&b.x));
+        found
+    }
+
+    fn run(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    /// Frames where nothing changed keep the pieces; a moved part, a new
+    /// part and a turned-off highlight still reach them.
+    #[test]
+    #[ignore = "draws with the machine's graphics; run by hand"]
+    fn kept_pieces_follow_changes() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let model = tree.create(ClassKind::Model, "Dome").unwrap();
+        tree.set_parent(model, Some(ws)).unwrap();
+        let mut parts = Vec::new();
+        for i in 0..20 {
+            let p = tree.create(ClassKind::Part, "Wedge").unwrap();
+            tree.set(p, Property::Position, PropertyValue::Vec3(V3::new(i as f32 * 2.0, 1.0, 0.0))).unwrap();
+            tree.set(p, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            tree.set_parent(p, Some(model)).unwrap();
+            parts.push(p);
+        }
+        let h = tree.create(ClassKind::Highlight, "Highlight").unwrap();
+        tree.set_parent(h, Some(model)).unwrap();
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .build()
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                }),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
+        .insert_non_send(EngineState::new(tree))
+        .add_plugins((EnginePlugin, RenderPlugin));
+        app.finish();
+        app.cleanup();
+        run(&mut app, 30);
+        let first = pieces(&mut app);
+        assert_eq!(first.len(), 20);
+        assert!((first[3].x - 6.0).abs() < 1e-3);
+
+        let tree = app.world().non_send::<EngineState>().tree.clone();
+        tree.borrow_mut()
+            .set(parts[3], Property::Position, PropertyValue::Vec3(V3::new(6.0, 9.0, 0.0)))
+            .unwrap();
+        run(&mut app, 3);
+        let moved = pieces(&mut app);
+        assert!((moved[3].y - 9.0).abs() < 1e-3, "the moved part's piece followed: {:?}", moved[3]);
+
+        {
+            let mut t = tree.borrow_mut();
+            let p = t.create(ClassKind::Part, "Wedge").unwrap();
+            t.set(p, Property::Position, PropertyValue::Vec3(V3::new(100.0, 1.0, 0.0))).unwrap();
+            t.set(p, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            t.set_parent(p, Some(model)).unwrap();
+        }
+        run(&mut app, 3);
+        assert_eq!(pieces(&mut app).len(), 21);
+
+        tree.borrow_mut().set(h, Property::Enabled, PropertyValue::Bool(false)).unwrap();
+        run(&mut app, 3);
+        assert!(pieces(&mut app).is_empty());
+    }
 }
