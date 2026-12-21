@@ -290,6 +290,7 @@ fn run_phase(main: &Lua) {
     let readings = crate::parallel::Readings {
         viewport: host.world.borrow().viewport,
         server_ahead: host.net.borrow().server_ahead(),
+        local_player: crate::services::local_player(main),
     };
     let tree_rc = host.tree.rc().clone();
     let tree = tree_rc.borrow();
