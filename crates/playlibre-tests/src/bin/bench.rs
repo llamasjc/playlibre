@@ -147,6 +147,16 @@ const WORKLOADS: &[Workload] = &[
         about: "crowd with streaming on, in a 10,000 part map",
         run: Run::Parts(crowd_streamed),
     },
+    Workload {
+        name: "part_adds",
+        about: "400 parts added and removed a step under 8 DescendantAdded listeners, for 120 steps",
+        run: Run::One(part_adds),
+    },
+    Workload {
+        name: "part_adds_joined",
+        about: "part_adds on a host with 2 players",
+        run: Run::One(part_adds_joined),
+    },
     Workload { name: "corpus_play", about: "playing the whole golden corpus", run: Run::One(corpus_play) },
     Workload {
         name: "heavy_place",
@@ -630,6 +640,111 @@ fn moving_parts(tree: InstanceTree, count: usize, players: usize) -> Duration {
                 t.set(*part, Property::Position, PropertyValue::Vec3(Vec3::new(at.x, y, at.z))).unwrap();
             }
         }
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+        }
+    }
+    began.elapsed()
+}
+
+const PART_ADDS_SPAWNER: &str = r#"
+local RunService = game:GetService("RunService")
+local template = Instance.new("Model")
+for i = 1, 3 do
+    local p = Instance.new("Part")
+    p.Name = "Piece" .. i
+    p.Anchored = true
+    p.Size = Vector3.new(1, 1, 1)
+    p.Parent = template
+end
+local root = Instance.new("Folder")
+root.Name = "Churn"
+root.Parent = workspace
+local last
+local n = 0
+RunService.Heartbeat:Connect(function()
+    n += 1
+    if last then last:Destroy() end
+    local batch = Instance.new("Folder")
+    batch.Name = "Batch"
+    for i = 1, 100 do
+        local m = template:Clone()
+        m:PivotTo(CFrame.new(i % 20 * 4, 2, n % 20 * 4))
+        m.Parent = batch
+        local p = Instance.new("Part")
+        p.Anchored = true
+        p.Size = Vector3.new(2, 1, 2)
+        p.Position = Vector3.new(i % 20 * 4, 4, n % 20 * 4)
+        p.Color = Color3.new(0.5, 0.4, 0.3)
+        p:SetAttribute("Kind", "Ground")
+        p.Parent = batch
+    end
+    batch.Parent = root
+    last = batch
+end)
+"#;
+
+const PART_ADDS_LISTENER: &str = r#"
+local count = 0
+local seen = {}
+workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("BasePart") then
+        seen[d] = true
+        count += 1
+    end
+end)
+workspace.DescendantRemoving:Connect(function(d)
+    seen[d] = nil
+end)
+workspace.ChildAdded:Connect(function(c) count += 1 end)
+"#;
+
+fn part_adds_tree() -> InstanceTree {
+    let mut tree = baseplate();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    for (i, source) in std::iter::once(PART_ADDS_SPAWNER).chain([PART_ADDS_LISTENER; 8]).enumerate() {
+        let script = tree.create(ClassKind::Script, format!("Bench{i}")).unwrap();
+        tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+        tree.set_parent(script, Some(sss)).unwrap();
+    }
+    tree
+}
+
+fn part_adds() -> Duration {
+    let mut session = start(part_adds_tree());
+    let played = play(&mut session, 0.5);
+    assert!(played.errors().is_empty(), "{}", played.dump());
+    let began = Instant::now();
+    for _ in 0..120 {
+        session.step(DT, CharacterInput::default());
+    }
+    let took = began.elapsed();
+    assert!(session.take_log().iter().all(|l| l.level != LogLevel::Error));
+    took
+}
+
+fn part_adds_joined() -> Duration {
+    let shared = Rc::new(RefCell::new(part_adds_tree()));
+    let mut host = PlaySession::host(shared, 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guests: Vec<PlaySession> = (0..2)
+        .map(|i| {
+            let tree = Rc::new(RefCell::new(InstanceTree::new()));
+            PlaySession::join(tree, &format!("127.0.0.1:{port}"), &format!("Bench{i}")).unwrap()
+        })
+        .collect();
+    let began = Instant::now();
+    while guests.iter().any(|g| g.joining().is_some() || g.character().is_none()) {
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+            assert!(!guest.disconnected(), "a guest was disconnected");
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "the joins never finished");
+    }
+    let began = Instant::now();
+    for _ in 0..120 {
         host.step(DT, CharacterInput::default());
         for guest in &mut guests {
             guest.step(DT, CharacterInput::default());

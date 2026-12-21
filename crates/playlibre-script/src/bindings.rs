@@ -165,10 +165,12 @@ pub(crate) struct Connections {
     touch: foldhash::HashMap<InstanceId, usize>,
     tags: usize,
     tools: usize,
+    generation: u64,
 }
 
 impl Connections {
     fn count(&mut self, signal: SignalKind, owner: Option<InstanceId>, by: isize) {
+        self.generation += 1;
         let bump = |n: &mut usize| *n = n.saturating_add_signed(by);
         if let Some(owner) = owner {
             let n = self.owners.entry(owner).or_default();
@@ -417,7 +419,9 @@ pub(crate) struct Host {
     /// Scripts enabled while the game runs, started on the next step.
     to_start: Shared<Vec<InstanceId>>,
     /// How long each script has run, and how many times it was resumed.
-    pub(crate) script_time: RefCell<foldhash::HashMap<Rc<str>, (f64, u64)>>,
+    pub(crate) script_time: RefCell<foldhash::HashMap<usize, (Rc<str>, f64, u64)>>,
+    fire_cache: RefCell<Option<FireCache>>,
+    pub(crate) lenient_keys: RefCell<foldhash::HashSet<InstanceId>>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
@@ -569,7 +573,7 @@ fn is_wait_mark(value: Option<&Value>) -> bool {
 fn resume(
     lua: &Lua,
     thread: Thread,
-    args: MultiValue,
+    args: impl mlua::IntoLuaMulti,
     script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> Option<ScriptError> {
@@ -581,7 +585,7 @@ fn resume(
 fn resume_returning(
     lua: &Lua,
     thread: Thread,
-    args: MultiValue,
+    args: impl mlua::IntoLuaMulti,
     script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> Result<Option<MultiValue>, ScriptError> {
@@ -618,15 +622,10 @@ fn resume_returning(
     {
         let mut times = host.script_time.borrow_mut();
         // A nested resume's time is counted in its caller's too.
-        match times.get_mut(script) {
-            Some(entry) => {
-                entry.0 += took;
-                entry.1 += 1;
-            }
-            None => {
-                times.insert(script.clone(), (took, 1));
-            }
-        }
+        let entry =
+            times.entry(Rc::as_ptr(script).cast::<u8>() as usize).or_insert_with(|| (script.clone(), 0.0, 0));
+        entry.1 += took;
+        entry.2 += 1;
     }
     *host.current_script.borrow_mut() = previous;
     host.current_owner.set(previous_owner);
@@ -742,13 +741,13 @@ pub(crate) fn spawn(
     script: &str,
     owner: Option<InstanceId>,
 ) -> mlua::Result<()> {
-    spawn_named(lua, func, args, &Rc::from(script), owner)
+    spawn_named(lua, &func, args, &Rc::from(script), owner)
 }
 
 fn spawn_named(
     lua: &Lua,
-    func: Function,
-    args: MultiValue,
+    func: &Function,
+    args: impl mlua::IntoLuaMulti,
     script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> mlua::Result<()> {
@@ -756,8 +755,8 @@ fn spawn_named(
     // event handler was most of what firing an event cost.
     let reused = host(lua).spare_threads.borrow_mut().pop();
     let thread = match reused {
-        Some(thread) if thread.reset(func.clone()).is_ok() => thread,
-        _ => lua.create_thread(func)?,
+        Some(thread) if thread.reset_with(func).is_ok() => thread,
+        _ => lua.create_thread(func.clone())?,
     };
     match resume_returning(lua, thread.clone(), args, script, owner) {
         Err(err) => host(lua).errors.borrow_mut().push(err),
@@ -2613,26 +2612,55 @@ impl UserData for ConnectionHandle {
 }
 
 /// A handler to run: its script, the instance it belongs to and its function.
-type Handler = (Rc<str>, Option<InstanceId>, mlua::Result<Function>);
+type Handler = (Rc<str>, Option<InstanceId>, Function);
+
+struct FireCache {
+    signal: SignalKind,
+    generation: u64,
+    destroys: u64,
+    handlers: Rc<[Handler]>,
+    once: bool,
+}
+
+fn handlers_of(lua: &Lua, signal: SignalKind) -> (Rc<[Handler]>, bool) {
+    let host = host(lua);
+    let tree = host.tree.borrow();
+    let connections = host.connections.borrow();
+    let (generation, destroys) = (connections.generation, tree.destroy_count());
+    if let Some(c) = host.fire_cache.borrow().as_ref()
+        && c.signal == signal
+        && c.generation == generation
+        && c.destroys == destroys
+    {
+        return (c.handlers.clone(), c.once);
+    }
+    let list = connections.of(signal);
+    let once = list.iter().any(|c| c.once);
+    let mut handlers = Vec::with_capacity(list.len());
+    for c in list.iter().filter(|c| owner_alive(&tree, c.owner)) {
+        match lua.registry_value::<Function>(&c.handler) {
+            Ok(f) => handlers.push((c.script.clone(), c.owner, f)),
+            Err(err) => host
+                .errors
+                .borrow_mut()
+                .push(ScriptError { script: c.script.to_string(), message: err.to_string() }),
+        }
+    }
+    let handlers: Rc<[Handler]> = handlers.into();
+    *host.fire_cache.borrow_mut() =
+        Some(FireCache { signal, generation, destroys, handlers: handlers.clone(), once });
+    (handlers, once)
+}
 
 pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
-    // (Almost every signal has one or two handlers: those need no memory.)
-    let handlers: smallvec::SmallVec<[Handler; 2]> = {
-        let host = host(lua);
-        let tree = host.tree.borrow();
-        host.connections
-            .borrow()
-            .of(signal)
-            .iter()
-            .filter(|c| owner_alive(&tree, c.owner))
-            .map(|c| (c.script.clone(), c.owner, lua.registry_value::<Function>(&c.handler)))
-            .collect()
-    };
+    let (handlers, once) = handlers_of(lua, signal);
     // One-shot connections are gone once they have fired.
-    let spent = host(lua).connections.borrow_mut().take_once(signal);
-    for conn in spent {
-        let _ = lua.remove_registry_value(conn.handler);
+    if once {
+        let spent = host(lua).connections.borrow_mut().take_once(signal);
+        for conn in spent {
+            let _ = lua.remove_registry_value(conn.handler);
+        }
     }
     if handlers.is_empty() {
         return;
@@ -2648,14 +2676,8 @@ pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Resul
             return;
         }
     };
-    // The last handler gets the arguments themselves; the others a copy.
-    let mut args = Some(args);
-    let last = handlers.len() - 1;
-    for (i, (script, owner, handler)) in handlers.into_iter().enumerate() {
-        let these =
-            if i == last { args.take().unwrap_or_default() } else { args.clone().unwrap_or_default() };
-        let result = handler.and_then(|f| spawn_named(lua, f, these, &script, owner));
-        if let Err(err) = result {
+    for (script, owner, handler) in handlers.iter() {
+        if let Err(err) = spawn_named(lua, handler, &args, script, *owner) {
             host(lua)
                 .errors
                 .borrow_mut()
@@ -2871,6 +2893,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         running_scripts: shares.running_scripts,
         to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
+        fire_cache: RefCell::new(None),
+        lenient_keys: RefCell::new(Default::default()),
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),
@@ -3042,7 +3066,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                     )));
                 }
             };
-            if let Some(err) = resume(lua, thread.clone(), args.into_iter().collect(), &script, owner) {
+            if let Some(err) =
+                resume(lua, thread.clone(), args.into_iter().collect::<MultiValue>(), &script, owner)
+            {
                 host(lua).errors.borrow_mut().push(err);
             }
             Ok(thread)
@@ -4065,23 +4091,13 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                         }
                         at = tree.parent(a).ok().flatten();
                     }
-                    let mut moved = Vec::new();
-                    if !left.is_empty() || !arrived.is_empty() {
-                        moved.push(*id);
-                        let _ = tree.descendants_into(*id, &mut moved);
-                    }
+                    let mut moved = vec![*id];
+                    let _ = tree.descendants_into(*id, &mut moved);
                     (moved, left, arrived)
                 };
                 // The instance and everything inside it that listens hears
                 // that its ancestry changed.
-                let listening: Vec<InstanceId> = {
-                    let host = host(lua);
-                    let tree = host.tree.borrow();
-                    std::iter::once(*id)
-                        .chain(tree.descendants(*id).unwrap_or_default())
-                        .filter(|i| watched(i))
-                        .collect()
-                };
+                let listening: Vec<InstanceId> = moved.iter().copied().filter(|i| watched(i)).collect();
                 for item in listening {
                     fire(lua, SignalKind::AncestryChanged(item), || {
                         let parent = match new_parent {

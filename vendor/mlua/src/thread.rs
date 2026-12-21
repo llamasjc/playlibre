@@ -462,11 +462,13 @@ impl Thread {
             ffi::LUA_OK => {
                 // Active call frames mean this thread has resumed another (still-running) thread.
                 // Without frames it's new or finished.
-                let mut ar = const { unsafe { std::mem::zeroed::<ffi::lua_Debug>() } };
                 #[cfg(not(feature = "luau"))]
-                let has_frames = unsafe { ffi::lua_getstack(thread_state, 0, &mut ar) != 0 };
+                let has_frames = {
+                    let mut ar = const { unsafe { std::mem::zeroed::<ffi::lua_Debug>() } };
+                    unsafe { ffi::lua_getstack(thread_state, 0, &mut ar) != 0 }
+                };
                 #[cfg(feature = "luau")]
-                let has_frames = unsafe { ffi::lua_getinfo(thread_state, 0, cstr!(""), &mut ar) != 0 };
+                let has_frames = unsafe { ffi::lua_costatus(lua.state(), thread_state) == ffi::LUA_CONOR };
                 if has_frames {
                     ThreadStatusInner::Normal
                 } else if top > 0 {
@@ -579,6 +581,10 @@ impl Thread {
     ///
     /// [Lua 5.4]: https://www.lua.org/manual/5.4/manual.html#lua_closethread
     pub fn reset(&self, func: Function) -> Result<()> {
+        self.reset_with(&func)
+    }
+
+    pub fn reset_with(&self, func: &Function) -> Result<()> {
         let lua = self.0.lua.lock();
         assert!(
             lua.weak() == &func.0.lua,
