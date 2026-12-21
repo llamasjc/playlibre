@@ -415,8 +415,10 @@ fn cull(
     let keep: Vec<bool> = if list.len() < 4096 {
         list.iter().map(shown).collect()
     } else {
-        list.par_chunk_map(ComputeTaskPool::get(), 1024, |_, chunk| chunk.iter().map(shown).collect::<Vec<_>>())
-            .concat()
+        list.par_chunk_map(ComputeTaskPool::get(), 1024, |_, chunk| {
+            chunk.iter().map(shown).collect::<Vec<_>>()
+        })
+        .concat()
     };
     let mut at = 0;
     list.retain(|_| {

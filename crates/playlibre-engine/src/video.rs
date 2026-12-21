@@ -375,6 +375,12 @@ struct Clock {
 #[derive(Default)]
 pub struct Clocks {
     clocks: HashMap<InstanceId, Clock>,
+    /// The video frames found last, for the tree (its address) as it was
+    /// shaped then: looking for them walks every Frame in the players'
+    /// screens, which took about a millisecond a frame in a game with a big
+    /// GUI. A frame is marked as a video frame when it is made, before it
+    /// is put anywhere, so a new one always changes the shape.
+    found: Option<(usize, u64, Vec<InstanceId>)>,
 }
 
 pub enum Event {
@@ -405,7 +411,18 @@ impl Clocks {
         tree: &mut InstanceTree,
         dt: f64,
     ) -> (Vec<(InstanceId, Event, String)>, Vec<InstanceId>) {
-        let ids = video_frames(tree);
+        let shape = (std::ptr::from_ref(tree) as usize, tree.game_structure());
+        let ids = match &self.found {
+            Some((at, structure, ids)) if (*at, *structure) == shape => ids.clone(),
+            _ => {
+                let ids = video_frames(tree);
+                self.found = Some((shape.0, shape.1, ids.clone()));
+                ids
+            }
+        };
+        if ids.is_empty() && self.clocks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         self.clocks.retain(|id, _| ids.contains(id));
         let mut events = Vec::new();
         let mut restarts = Vec::new();

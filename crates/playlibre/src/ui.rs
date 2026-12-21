@@ -6747,10 +6747,7 @@ impl Stats {
                 t.most_waiting
             ));
         }
-        self.text.push_str(&format!(
-            "\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms",
-            sync * 1000.0 / frames
-        ));
+        self.text.push_str(&format!("\nUI {ui_ms:.1} ms, parts to 3D view {:.1} ms", sync * 1000.0 / frames));
         let (shown, _, clusters) = playlibre_engine::view::cluster_counts();
         self.text.push_str(&format!(
             "\n{} instances, {shown} parts shown, {clusters} clusters, {} draws",

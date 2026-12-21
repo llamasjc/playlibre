@@ -66,10 +66,7 @@ fn began(mut at: ResMut<Began>) {
 fn ended(mut at: ResMut<Began>) {
     if let Some(at) = at.0.take() {
         RENDER_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        WAIT_NANOS.fetch_add(
-            (bevy::render::renderer::take_screen_wait() * 1e9) as u64,
-            Ordering::Relaxed,
-        );
+        WAIT_NANOS.fetch_add((bevy::render::renderer::take_screen_wait() * 1e9) as u64, Ordering::Relaxed);
         RENDER_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
