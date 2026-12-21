@@ -399,6 +399,8 @@ pub(crate) struct Host {
     interned: RefCell<Vec<String>>,
     /// Where the player's mouse points, set by the host each frame.
     pub(crate) mouse: SharedCell<Option<crate::MouseRay>>,
+    /// Where the mouse last was over the view, in GUI pixels.
+    pub(crate) mouse_at: SharedCell<(f32, f32)>,
     /// How far the mouse moved this frame, set by the host.
     pub(crate) mouse_delta: SharedCell<(f32, f32)>,
     /// Velocities, the focused text box and the view size, shared with the engine.
@@ -2765,6 +2767,7 @@ pub(crate) struct Shares {
     data_info: Shared<crate::services::KeyInfos>,
     bus: Shared<crate::bus::BusLink>,
     mouse: SharedCell<Option<crate::MouseRay>>,
+    mouse_at: SharedCell<(f32, f32)>,
     mouse_delta: SharedCell<(f32, f32)>,
     world: Shared<crate::world::WorldState>,
     net: Shared<crate::net::NetState>,
@@ -2789,6 +2792,7 @@ impl Shares {
             data_info: Shared::new(Default::default(), "DataStoreService"),
             bus: Shared::new(Default::default(), "MessagingService"),
             mouse: SharedCell::new(None, "the mouse"),
+            mouse_at: SharedCell::new((0.0, 0.0), "the mouse"),
             mouse_delta: SharedCell::new((0.0, 0.0), "the mouse"),
             world: Shared::new(Default::default(), "that member"),
             net: Shared::new(Default::default(), "remote events"),
@@ -2813,6 +2817,7 @@ impl Shares {
             data_info: host.data_info.share(),
             bus: host.bus.share(),
             mouse: host.mouse.share(),
+            mouse_at: host.mouse_at.share(),
             mouse_delta: host.mouse_delta.share(),
             world: host.world.share(),
             net: host.net.share(),
@@ -2894,6 +2899,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         debris: RefCell::new(Vec::new()),
         interned: RefCell::new(Vec::new()),
         mouse: shares.mouse,
+        mouse_at: shares.mouse_at,
         mouse_delta: shares.mouse_delta,
         world: shares.world,
         net: shares.net,
