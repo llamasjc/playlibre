@@ -142,11 +142,13 @@ struct Target(Handle<Image>);
 fn aim_off_screen(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    mut cameras: Query<(Entity, &mut Transform), With<CameraRig>>,
+    mut cameras: Query<(Entity, &mut Transform, &mut CameraRig)>,
     mut done: Local<bool>,
 ) {
-    for (entity, mut transform) in &mut cameras {
+    for (entity, mut transform, mut rig) in &mut cameras {
         *transform = Transform::from_xyz(0.0, 8.0, -26.0).looking_at(Vec3::new(0.0, 4.0, 0.0), Vec3::Y);
+        rig.yaw = std::f32::consts::PI;
+        rig.pitch = -(4.0f32 / 26.0).atan();
         if !*done {
             let image = images.add(Image::new_target_texture(480, 270, TextureFormat::Rgba8UnormSrgb, None));
             commands.entity(entity).insert(RenderTarget::Image(image.clone().into()));
