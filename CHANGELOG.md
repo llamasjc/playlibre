@@ -3,6 +3,13 @@
 What changed in each release. The full list of commits for each one is on
 its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
+## 0.1.60 (2026-12-21)
+
+- **Lighting:** brighter colours and cheaper shadows.
+- **Jumping:** steep walls no longer count as ground, so holding jump
+  doesn't fly.
+- **Mouse** position is kept when the pointer leaves the view.
+
 ## 0.1.59 (2026-12-21)
 
 - **Places:** publish to and open any of a game's places from the editor.
