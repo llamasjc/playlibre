@@ -107,6 +107,46 @@ fn player_scripts_run_once_and_character_scripts_run_on_every_spawn() {
 }
 
 #[test]
+fn replicated_first_scripts_run_before_player_scripts() {
+    let mut tree = world();
+    let storage = tree.service(ClassKind::ReplicatedStorage).unwrap();
+    let first = tree.create(ClassKind::LocalScript, "LoadingScreen").unwrap();
+    tree.set(
+        first,
+        Property::Source,
+        PropertyValue::String(
+            r#"
+            local ps = game.Players.LocalPlayer:WaitForChild("PlayerScripts")
+            for _, s in ipairs(ps:GetChildren()) do
+                if s.Name:find("Loader") then s.Enabled = false end
+            end
+            print("first")
+            "#
+            .into(),
+        ),
+    )
+    .unwrap();
+    tree.set_parent(first, Some(storage)).unwrap();
+    tree.set_extra(first, playlibre_instance::REPLICATED_FIRST, Some(PropertyValue::Bool(true))).unwrap();
+    let players = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let loader = tree.create(ClassKind::LocalScript, "PanelLoader").unwrap();
+    tree.set(loader, Property::Source, PropertyValue::String("print('loader')".into())).unwrap();
+    tree.set(loader, Property::Disabled, PropertyValue::Bool(true)).unwrap();
+    tree.set_parent(loader, Some(players)).unwrap();
+    add_script(
+        &mut tree,
+        ClassKind::LocalScript,
+        players,
+        "print('player'); script.Parent.PanelLoader.Enabled = true",
+    );
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..10 {
+        session.step(1.0 / 60.0, CharacterInput::default());
+    }
+    assert_eq!(printed(&mut session), ["first", "player", "loader"]);
+}
+
+#[test]
 fn a_spawn_shield_stops_damage_then_wears_off() {
     let mut tree = world();
     let spawn = tree.create(ClassKind::SpawnLocation, "Spawn").unwrap();

@@ -83,6 +83,8 @@ pub const ANIMATION_ASSET: &str = "\u{1}AnimationAsset";
 /// don't see it.
 pub const ANIMATION_FILES: &str = "\u{1}AnimationFiles";
 
+pub const REPLICATED_FIRST: &str = "\u{1}ReplicatedFirst";
+
 /// The collision group parts are in unless put in another.
 pub const DEFAULT_COLLISION_GROUP: &str = "Default";
 
