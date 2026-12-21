@@ -3994,6 +3994,7 @@ fn follow_camera(
         }
         if scripted {
             rig.told = None;
+            let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, None);
             continue;
         }
         let mut follow = *transform;
@@ -4011,6 +4012,15 @@ fn follow_camera(
         let orientation = playlibre_instance::Vec3::new(round(x), round(y), round(z));
         let _ = tree.set(cam, Property::Position, playlibre_instance::PropertyValue::Vec3(pos));
         let _ = tree.set(cam, Property::Orientation, playlibre_instance::PropertyValue::Vec3(orientation));
+        let focus = followed.as_ref().map(|f| {
+            let p = f.position;
+            playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(
+                p.x,
+                p.y + crate::camera::FOCUS_HEIGHT,
+                p.z,
+            ))
+        });
+        let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, focus);
         rig.told = Some((pos, orientation));
     }
 }
@@ -5006,6 +5016,53 @@ mod tests {
         }
         let after = app.world().get::<CameraRig>(cam).unwrap().yaw;
         assert!((after - before - 0.5).abs() < 0.01, "{before} {after}");
+    }
+
+    #[test]
+    fn the_follow_camera_keeps_its_focus_on_the_character() {
+        let mut tree = InstanceTree::new();
+        let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+        tree.set_parent(floor, Some(tree.workspace())).unwrap();
+        tree.set(floor, Property::Size, playlibre_instance::PropertyValue::Vec3(V::new(100.0, 1.0, 100.0)))
+            .unwrap();
+        tree.set(floor, Property::Position, playlibre_instance::PropertyValue::Vec3(V::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        tree.set(floor, Property::Anchored, playlibre_instance::PropertyValue::Bool(true)).unwrap();
+        let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+        let script = tree.create(ClassKind::LocalScript, "Look").unwrap();
+        tree.set_parent(script, Some(starter)).unwrap();
+        let source = r#"
+            local cam = workspace.CurrentCamera
+            cam.Focus = CFrame.new(500, 0, 500)
+            game:GetService("RunService"):BindToRenderStep("Look", Enum.RenderPriority.Camera.Value - 3, function()
+                workspace:SetAttribute("Focus", cam.Focus.Position)
+            end)
+        "#;
+        tree.set(script, Property::Source, playlibre_instance::PropertyValue::String(source.into())).unwrap();
+        let shared: SharedTree = std::rc::Rc::new(std::cell::RefCell::new(tree));
+        let mut session = PlaySession::start(shared.clone(), true).unwrap();
+        session.load_characters_now();
+        fn step(mut engine: NonSendMut<EngineState>) {
+            engine.session.as_mut().unwrap().step(1.0 / 60.0, CharacterInput::default());
+        }
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_non_send(EngineState { session: Some(session), ..EngineState::new(InstanceTree::new()) })
+            .add_systems(Update, (step, follow_camera).chain());
+        app.world_mut().non_send_mut::<EngineState>().tree = shared.clone();
+        app.world_mut().spawn((
+            CameraRig::default(),
+            Transform::default(),
+            Projection::default(),
+            Camera::default(),
+        ));
+        for _ in 0..10 {
+            app.update();
+        }
+        let tree = shared.borrow();
+        let focus = tree.get_attribute(tree.workspace(), "Focus").unwrap();
+        let Some(playlibre_instance::PropertyValue::Vec3(focus)) = focus else { panic!("{focus:?}") };
+        assert!(focus.x.abs() < 5.0 && focus.z.abs() < 5.0 && focus.y > 1.0, "{focus:?}");
     }
 
     #[test]
