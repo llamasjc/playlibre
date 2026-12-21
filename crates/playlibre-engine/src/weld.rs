@@ -16,6 +16,8 @@ use playlibre_instance::{
 };
 use playlibre_script::names;
 
+use std::rc::Rc;
+
 use crate::physics::Physics;
 
 /// Where a carried part sits on its root, and where it was last put.
@@ -30,6 +32,7 @@ struct Carry {
 #[derive(Debug, Default)]
 pub struct Welds {
     carried: HashMap<InstanceId, Carry>,
+    joints: Option<Joints>,
 }
 
 fn pose(tree: &InstanceTree, part: InstanceId) -> Option<(Vec3, Vec3)> {
@@ -82,18 +85,6 @@ pub fn pose_joints(tree: &mut InstanceTree, dt: f32) -> Vec<InstanceId> {
     pose_joints_of(tree, dt, &|_| true).1
 }
 
-/// [`pose_joints`], also giving back the [`assemblies`] it worked out
-/// (posing moves parts but never changes which are welded together, so
-/// the rest of the step can use them rather than look again).
-pub fn pose_joints_and_assemblies(
-    tree: &mut InstanceTree,
-    dt: f32,
-) -> (Vec<InstanceId>, Vec<Vec<InstanceId>>) {
-    let ws = tree.workspace();
-    let (_, on_heads, groups) = pose_joints_with(tree, dt, &|_| true, ws);
-    (on_heads, groups)
-}
-
 /// [`pose_joints`] for the parts `ours` says this computer moves. Returns
 /// the parts of ours that joints hold (to a part of ours or of someone
 /// else's): those go where the joint puts them, not where physics would.
@@ -120,145 +111,221 @@ fn pose_joints_with(
     ours: &dyn Fn(InstanceId) -> bool,
     within: InstanceId,
 ) -> (Vec<InstanceId>, Vec<InstanceId>, Vec<Vec<InstanceId>>) {
-    let mut held = Vec::new();
-    let mut on_heads = Vec::new();
-    let motors = tree.descendants_of_class(within, ClassKind::Motor6D);
-    for motor in motors.into_iter().filter(|m| ours(*m)) {
-        let now = tree.get_number(motor, Property::CurrentAngle).unwrap_or(0.0);
-        let want = tree.get_number(motor, Property::DesiredAngle).unwrap_or(0.0);
-        let step = tree.get_number(motor, Property::MaxVelocity).unwrap_or(0.0).abs() * f64::from(dt) * 60.0;
-        let next = now + crate::clamp_lenient(want - now, -step, step);
-        if next != now {
-            let _ = tree.set(motor, Property::CurrentAngle, PropertyValue::Number(next));
-        }
-    }
-    // Each part's joints with C0 and C1: (joint, other part, this is Part0).
-    let mut links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>> = HashMap::new();
-    let mut bodies: HashSet<InstanceId> = HashSet::new();
-    let mut rigs = HashMap::new();
-    for class in [ClassKind::Weld, ClassKind::Motor6D] {
-        for joint in tree.descendants_of_class(within, class) {
-            // A character's own joints: the engine poses its body itself.
-            if tree.get_bool(joint, Property::Enabled) != Some(true)
-                || crate::character::is_body_joint_with(tree, joint, &mut rigs)
-            {
-                continue;
+    let joints = Joints::find(tree, within);
+    let (held, on_heads) = joints.pose(tree, dt, ours);
+    (held, on_heads, joints.groups.to_vec())
+}
+
+type JointKey = (bool, Option<InstanceId>, Option<InstanceId>, u8);
+
+fn joint_key(tree: &InstanceTree, joint: InstanceId) -> JointKey {
+    let name = match tree.name(joint) {
+        Ok(n) if n == crate::character::joints::NECK => 2,
+        Ok(n) if crate::character::joints::ALL.contains(&n) => 1,
+        _ => 0,
+    };
+    (
+        tree.get_bool(joint, Property::Enabled) == Some(true),
+        tree.get_ref(joint, Property::Part0),
+        tree.get_ref(joint, Property::Part1),
+        name,
+    )
+}
+
+#[derive(Debug, Default)]
+struct Joints {
+    motors: Vec<InstanceId>,
+    /// Each part's joints with C0 and C1: (joint, other part, this is Part0).
+    links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>>,
+    /// Parts a `WeldConstraint` holds together, both ways.
+    rigid: HashMap<InstanceId, Vec<InstanceId>>,
+    bodies: Vec<InstanceId>,
+    groups: Rc<[Vec<InstanceId>]>,
+    keys: HashMap<InstanceId, JointKey>,
+    rigs: HashMap<InstanceId, bool>,
+    structure: u64,
+    touched: (u64, usize),
+}
+
+impl Joints {
+    fn find(tree: &InstanceTree, within: InstanceId) -> Self {
+        let mut links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>> = HashMap::new();
+        let mut bodies: HashSet<InstanceId> = HashSet::new();
+        let mut rigs = HashMap::new();
+        let mut keys = HashMap::new();
+        for class in [ClassKind::Weld, ClassKind::Motor6D] {
+            for joint in tree.descendants_of_class(within, class) {
+                keys.insert(joint, joint_key(tree, joint));
+                // A character's own joints: the engine poses its body itself.
+                if tree.get_bool(joint, Property::Enabled) != Some(true)
+                    || crate::character::is_body_joint_with(tree, joint, &mut rigs)
+                {
+                    continue;
+                }
+                if tree.name(joint).is_ok_and(|n| n == crate::character::joints::NECK)
+                    && let Some(model) =
+                        tree.parent(joint).ok().flatten().and_then(|h| tree.parent(h).ok().flatten())
+                {
+                    bodies.insert(model);
+                }
+                let (Some(a), Some(b)) =
+                    (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
+                else {
+                    continue;
+                };
+                if a == b {
+                    continue;
+                }
+                links.entry(a).or_default().push((joint, b, true));
+                links.entry(b).or_default().push((joint, a, false));
             }
-            if tree.name(joint).is_ok_and(|n| n == crate::character::joints::NECK)
-                && let Some(model) =
-                    tree.parent(joint).ok().flatten().and_then(|h| tree.parent(h).ok().flatten())
-            {
-                bodies.insert(model);
+        }
+        let mut rigid: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+        for joint in tree.descendants_of_class(within, ClassKind::WeldConstraint) {
+            keys.insert(joint, joint_key(tree, joint));
+            if links.is_empty() || tree.get_bool(joint, Property::Enabled) != Some(true) {
+                continue;
             }
             let (Some(a), Some(b)) =
                 (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
             else {
                 continue;
             };
-            if a == b {
+            if a != b {
+                rigid.entry(a).or_default().push(b);
+                rigid.entry(b).or_default().push(a);
+            }
+        }
+        let groups = assemblies_with(tree, within, &mut rigs).into();
+        let mut bodies: Vec<InstanceId> = bodies.into_iter().collect();
+        bodies.sort();
+        Self {
+            motors: tree.descendants_of_class(within, ClassKind::Motor6D),
+            links,
+            rigid,
+            bodies,
+            groups,
+            keys,
+            rigs,
+            structure: tree.workspace_structure(),
+            touched: (tree.touched_epoch(), tree.touched_len()),
+        }
+    }
+
+    fn holds(&mut self, tree: &InstanceTree) -> bool {
+        if self.structure != tree.workspace_structure() {
+            return false;
+        }
+        let (epoch, touched) = tree.touched_since(self.touched.1);
+        if epoch != self.touched.0 {
+            return false;
+        }
+        if touched.iter().any(|id| self.keys.get(id).is_some_and(|k| *k != joint_key(tree, *id))) {
+            return false;
+        }
+        self.touched.1 = tree.touched_len();
+        self.rigs.iter().all(|(model, body)| crate::character::is_body(tree, *model) == *body)
+    }
+
+    fn pose(
+        &self,
+        tree: &mut InstanceTree,
+        dt: f32,
+        ours: &dyn Fn(InstanceId) -> bool,
+    ) -> (Vec<InstanceId>, Vec<InstanceId>) {
+        let mut held = Vec::new();
+        let mut on_heads = Vec::new();
+        for &motor in self.motors.iter().filter(|m| ours(**m)) {
+            let now = tree.get_number(motor, Property::CurrentAngle).unwrap_or(0.0);
+            let want = tree.get_number(motor, Property::DesiredAngle).unwrap_or(0.0);
+            let step =
+                tree.get_number(motor, Property::MaxVelocity).unwrap_or(0.0).abs() * f64::from(dt) * 60.0;
+            let next = now + crate::clamp_lenient(want - now, -step, step);
+            if next != now {
+                let _ = tree.set(motor, Property::CurrentAngle, PropertyValue::Number(next));
+            }
+        }
+        if self.links.is_empty() {
+            return (held, on_heads);
+        }
+        let (links, rigid) = (&self.links, &self.rigid);
+        for parts in self.groups.iter() {
+            let parts = parts.as_slice();
+            // Only our own parts are placed: a joined computer places what its
+            // scripts made (a tool welded into a player's hand), never what the
+            // host sends, but works out from the host's parts all the same.
+            if !parts.iter().any(|p| ours(*p)) {
                 continue;
             }
-            links.entry(a).or_default().push((joint, b, true));
-            links.entry(b).or_default().push((joint, a, false));
-        }
-    }
-    if links.is_empty() {
-        return (held, on_heads, assemblies_with(tree, within, &mut rigs));
-    }
-    // Parts a `WeldConstraint` holds together, both ways: one a weld or
-    // motor moves takes the others along, as they sit now (a pickaxe welded
-    // into a hand by its handle brings its head with it).
-    let mut rigid: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
-    for joint in tree.descendants_of_class(within, ClassKind::WeldConstraint) {
-        if tree.get_bool(joint, Property::Enabled) != Some(true) {
-            continue;
-        }
-        let (Some(a), Some(b)) = (tree.get_ref(joint, Property::Part0), tree.get_ref(joint, Property::Part1))
-        else {
-            continue;
-        };
-        if a != b {
-            rigid.entry(a).or_default().push(b);
-            rigid.entry(b).or_default().push(a);
-        }
-    }
-    let groups = assemblies_with(tree, within, &mut rigs);
-    for parts in &groups {
-        let parts = parts.as_slice();
-        let root = root_of(tree, parts);
-        // Only our own parts are placed: a joined computer places what its
-        // scripts made (a tool welded into a player's hand), never what the
-        // host sends, but works out from the host's parts all the same.
-        if !parts.iter().any(|p| ours(*p)) {
-            continue;
-        }
-        if !ours(root) {
-            held.extend(parts.iter().copied().filter(|p| ours(*p)));
-        }
-        let mut done: HashSet<InstanceId> = HashSet::from([root]);
-        let mut queue = std::collections::VecDeque::from([root]);
-        while let Some(at) = queue.pop_front() {
-            let Some(here) = pose(tree, at).map(cframe) else { continue };
-            for &(joint, other, at_is_part0) in links.get(&at).map(Vec::as_slice).unwrap_or(&[]) {
-                if !done.insert(other) {
-                    continue;
-                }
-                let c0 = joint_offset(tree, joint, false);
-                let c1 = joint_offset(tree, joint, true);
-                let angle = if tree.class(joint) == Ok(ClassKind::Motor6D) {
-                    tree.get_number(joint, Property::CurrentAngle).unwrap_or(0.0) as f32
-                } else {
-                    0.0
-                };
-                let mut turn = CFrame::new(Vec3::ZERO, Rotation::about_z(angle));
-                // A script's (or animation's) Transform sits between C0 and C1.
-                if let (Ok(Some(PropertyValue::Vec3(p))), Ok(Some(PropertyValue::Vec3(o)))) = (
-                    tree.get_extra(joint, "TransformPosition"),
-                    tree.get_extra(joint, "TransformOrientation"),
-                ) {
-                    turn = turn * CFrame::new(p, Rotation::from_orientation(o));
-                }
-                // Part1 = Part0 * C0 * turn * C1⁻¹, and the other way round.
-                let there = if at_is_part0 {
-                    here * c0 * turn * c1.inverse()
-                } else {
-                    here * c1 * turn.inverse() * c0.inverse()
-                };
-                let placed = (there.pos, there.rot.to_orientation());
-                let was = pose(tree, other);
-                if ours(other) && was != Some(placed) {
-                    let _ = tree.set_pose(other, placed.0, placed.1);
-                }
-                queue.push_back(other);
-                // What `other` is weld-constrained to moves the same way.
-                let moved = was.filter(|_| ours(other)).map(|w| there * cframe(w).inverse());
-                let mut stack = vec![other];
-                while let Some(from) = stack.pop() {
-                    for &part in rigid.get(&from).map(Vec::as_slice).unwrap_or(&[]) {
-                        if !done.insert(part) {
-                            continue;
-                        }
-                        if let (Some(moved), Some(now), true) = (moved, pose(tree, part), ours(part)) {
-                            let cf = moved * cframe(now);
-                            let to = (cf.pos, cf.rot.to_orientation());
-                            if to != now {
-                                let _ = tree.set_pose(part, to.0, to.1);
+            let root = root_of(tree, parts);
+            if !ours(root) {
+                held.extend(parts.iter().copied().filter(|p| ours(*p)));
+            }
+            let mut done: HashSet<InstanceId> = HashSet::from([root]);
+            let mut queue = std::collections::VecDeque::from([root]);
+            while let Some(at) = queue.pop_front() {
+                let Some(here) = pose(tree, at).map(cframe) else { continue };
+                for &(joint, other, at_is_part0) in links.get(&at).map(Vec::as_slice).unwrap_or(&[]) {
+                    if !done.insert(other) {
+                        continue;
+                    }
+                    let c0 = joint_offset(tree, joint, false);
+                    let c1 = joint_offset(tree, joint, true);
+                    let angle = if tree.class(joint) == Ok(ClassKind::Motor6D) {
+                        tree.get_number(joint, Property::CurrentAngle).unwrap_or(0.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let mut turn = CFrame::new(Vec3::ZERO, Rotation::about_z(angle));
+                    // A script's (or animation's) Transform sits between C0 and C1.
+                    if let (Ok(Some(PropertyValue::Vec3(p))), Ok(Some(PropertyValue::Vec3(o)))) = (
+                        tree.get_extra(joint, "TransformPosition"),
+                        tree.get_extra(joint, "TransformOrientation"),
+                    ) {
+                        turn = turn * CFrame::new(p, Rotation::from_orientation(o));
+                    }
+                    // Part1 = Part0 * C0 * turn * C1⁻¹, and the other way round.
+                    let there = if at_is_part0 {
+                        here * c0 * turn * c1.inverse()
+                    } else {
+                        here * c1 * turn.inverse() * c0.inverse()
+                    };
+                    let placed = (there.pos, there.rot.to_orientation());
+                    let was = pose(tree, other);
+                    if ours(other) && was != Some(placed) {
+                        let _ = tree.set_pose(other, placed.0, placed.1);
+                    }
+                    queue.push_back(other);
+                    // What `other` is weld-constrained to moves the same way.
+                    let moved = was.filter(|_| ours(other)).map(|w| there * cframe(w).inverse());
+                    let mut stack = vec![other];
+                    while let Some(from) = stack.pop() {
+                        for &part in rigid.get(&from).map(Vec::as_slice).unwrap_or(&[]) {
+                            if !done.insert(part) {
+                                continue;
                             }
+                            if let (Some(moved), Some(now), true) = (moved, pose(tree, part), ours(part)) {
+                                let cf = moved * cframe(now);
+                                let to = (cf.pos, cf.rot.to_orientation());
+                                if to != now {
+                                    let _ = tree.set_pose(part, to.0, to.1);
+                                }
+                            }
+                            stack.push(part);
+                            queue.push_back(part);
                         }
-                        stack.push(part);
-                        queue.push_back(part);
                     }
                 }
             }
+            if ours(root) {
+                held.extend(done.into_iter().filter(|p| *p != root && ours(*p)));
+            }
         }
-        if ours(root) {
-            held.extend(done.into_iter().filter(|p| *p != root && ours(*p)));
+        for &model in self.bodies.iter().filter(|m| ours(**m)) {
+            on_heads.extend(crate::character::stick_to_head(tree, model));
         }
+        (held, on_heads)
     }
-    for model in bodies.into_iter().filter(|m| ours(*m)) {
-        on_heads.extend(crate::character::stick_to_head(tree, model));
-    }
-    (held, on_heads, groups)
 }
 
 /// The groups of parts that enabled welds in the workspace join, each with
@@ -344,6 +411,21 @@ pub fn root_of(tree: &InstanceTree, parts: &[InstanceId]) -> InstanceId {
 }
 
 impl Welds {
+    pub fn pose_joints(
+        &mut self,
+        tree: &mut InstanceTree,
+        dt: f32,
+        ours: &dyn Fn(InstanceId) -> bool,
+    ) -> (Vec<InstanceId>, Vec<InstanceId>, Rc<[Vec<InstanceId>]>) {
+        let ws = tree.workspace();
+        if !self.joints.as_mut().is_some_and(|j| j.holds(tree)) {
+            self.joints = Some(Joints::find(tree, ws));
+        }
+        let joints = self.joints.as_ref().expect("just found");
+        let (held, on_heads) = joints.pose(tree, dt, ours);
+        (held, on_heads, joints.groups.clone())
+    }
+
     /// Works out the assemblies, notes where each carried part sits on its
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.
@@ -414,13 +496,15 @@ impl Welds {
     pub fn carry_within(&mut self, tree: &mut InstanceTree, model: InstanceId) {
         let inside = |p: InstanceId| tree.is_descendant_of(p, model).unwrap_or(false);
         let mut carried = HashMap::new();
-        for parts in assemblies(tree) {
-            let root = root_of(tree, &parts);
+        let kept = self.joints.as_mut().and_then(|j| j.holds(tree).then(|| j.groups.clone()));
+        let groups = kept.unwrap_or_else(|| assemblies(tree).into());
+        for parts in groups.iter() {
+            let root = root_of(tree, parts);
             if !inside(root) {
                 continue;
             }
             let Some(root_pose) = pose(tree, root) else { continue };
-            for &part in &parts {
+            for &part in parts {
                 if part == root || !inside(part) {
                     continue;
                 }

@@ -387,7 +387,7 @@ pub fn is_body_joint_with(
     *bodies.entry(model).or_insert_with(|| is_body(tree, model))
 }
 
-fn is_body(tree: &InstanceTree, model: InstanceId) -> bool {
+pub(crate) fn is_body(tree: &InstanceTree, model: InstanceId) -> bool {
     if find_rig(tree, model).is_none() {
         return false;
     }
@@ -834,7 +834,9 @@ impl Character {
         let floor = if physics.is_in_water(self.root) {
             Material::Water
         } else if physics.is_grounded(self.root) {
-            floor_material(tree, physics, self.model, self.root).unwrap_or(Material::Air)
+            physics.floor_of(self.root, || {
+                floor_material(tree, physics, self.model, self.root).unwrap_or(Material::Air)
+            })
         } else {
             Material::Air
         };

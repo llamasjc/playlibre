@@ -1493,6 +1493,7 @@ pub(crate) struct Joined {
     moves_on_way: VecDeque<u64>,
     moves_heard: bool,
     move_sent: Option<Instant>,
+    fast_move: Option<(Instant, [f32; 7])>,
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -3690,6 +3691,7 @@ impl PlaySession {
             moves_on_way: VecDeque::new(),
             moves_heard: false,
             move_sent: None,
+            fast_move: None,
         }));
         if watching {
             return Ok(session);
@@ -5105,8 +5107,8 @@ impl PlaySession {
         self.settle_changes();
         self.camera_moved = self.runtime.take_camera_set();
         change_events += at.elapsed().as_secs_f64();
-        let (held, on_heads) =
-            crate::weld::pose_joints_of(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
+        let (held, on_heads, _) =
+            self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         self.physics.set_on_heads(on_heads);
         self.physics.set_collision_rules(self.runtime.collision_rules());
         let mut physics = 0.0;
@@ -5709,6 +5711,15 @@ impl PlaySession {
         }
         let yaw = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
         let v = self.physics.velocity(c.root);
+        let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z];
+        if !warped
+            && fast
+            && joined
+                .fast_move
+                .is_some_and(|(at, was)| was == row && now.saturating_duration_since(at) < MOVES_EVERY)
+        {
+            return;
+        }
         joined.moves += 1;
         joined.warps += u64::from(warped);
         let message = json!({
@@ -5725,7 +5736,10 @@ impl PlaySession {
         // Each move is out of date by the next frame, so it goes as a
         // datagram: a lost one isn't sent again, and holds nothing up. A
         // warp (a script moving us) has to arrive, so it goes the sure way.
-        if warped || !joined.send_fast(&message, now) {
+        let sent_fast = !warped && joined.send_fast(&message, now);
+        if sent_fast {
+            joined.fast_move = Some((now, row));
+        } else {
             joined.conn.send(&message);
             joined.move_sent = Some(now);
             if joined.moves_on_way.len() >= MOVES_ON_WAY * 4 {
