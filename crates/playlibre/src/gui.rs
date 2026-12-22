@@ -1115,7 +1115,7 @@ fn print_tree(tree: &InstanceTree, root: InstanceId) {
 }
 
 /// `id`'s print this pass, if it has one.
-fn print_of(id: InstanceId) -> Option<u64> {
+pub(crate) fn print_of(id: InstanceId) -> Option<u64> {
     MEMO.with_borrow(|m| m.prints.get(&id).copied())
 }
 

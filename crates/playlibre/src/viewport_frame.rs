@@ -47,6 +47,10 @@ fn spend(pass: u64, began: std::time::Instant) {
 
 struct Made {
     signature: u64,
+    /// The frame's GUI print (see [`crate::gui`]) and the size and picture
+    /// downloads it was made with: while these match, nothing inside
+    /// changed and the picture is used as it is, without looking at its parts.
+    quick: Option<u64>,
     handle: egui::TextureHandle,
     used: u64,
 }
@@ -164,6 +168,26 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         return;
     }
 
+    let quick = crate::gui::print_of(id).map(|print| {
+        let mut quick = std::collections::hash_map::DefaultHasher::new();
+        (print, w, h, pictures::generation(), pictures::arrivals()).hash(&mut quick);
+        quick.finish()
+    });
+    let kept = MADE.with_borrow_mut(|(clock, made)| {
+        let m = made.get_mut(&id).filter(|m| quick.is_some() && m.quick == quick)?;
+        m.used = *clock;
+        Some(m.handle.id())
+    });
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+    let colour = egui::Color32::from_rgba_unmultiplied(to(tint.r), to(tint.g), to(tint.b), to(image_alpha));
+    let paint = |texture| {
+        painter.with_clip_rect(rect.intersect(painter.clip_rect())).image(texture, rect, uv, colour)
+    };
+    if let Some(texture) = kept {
+        paint(texture);
+        return;
+    }
     let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (w, h, pictures::generation(), pictures::arrivals()).hash(&mut hasher);
@@ -223,7 +247,9 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
             m.used = now;
             // Over this frame's budget the old picture stays up a little
             // longer, and is made again on a later frame.
-            if m.signature != signature && within_budget(pass) {
+            if m.signature == signature {
+                m.quick = quick;
+            } else if within_budget(pass) {
                 let began = std::time::Instant::now();
                 m.handle.set(
                     render(&solids, cam_cf, fov, w, h, ambient, light, light_dir),
@@ -231,6 +257,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
                 );
                 spend(pass, began);
                 m.signature = signature;
+                m.quick = quick;
             }
             return Some(m.handle.id());
         }
@@ -243,14 +270,11 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         let handle =
             painter.ctx().load_texture(format!("viewport:{id:?}"), image, egui::TextureOptions::LINEAR);
         let tex = handle.id();
-        made.insert(id, Made { signature, handle, used: now });
+        made.insert(id, Made { signature, quick, handle, used: now });
         Some(tex)
     });
     let Some(texture) = texture else { return };
-    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
-    let colour = egui::Color32::from_rgba_unmultiplied(to(tint.r), to(tint.g), to(tint.b), to(image_alpha));
-    painter.with_clip_rect(rect.intersect(painter.clip_rect())).image(texture, rect, uv, colour);
+    paint(texture);
 }
 
 /// Triangles in a part's own space: corners, their normals and texture spots.
