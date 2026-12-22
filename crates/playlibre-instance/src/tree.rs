@@ -427,7 +427,13 @@ struct ClassCache {
     kept: foldhash::HashMap<ClassKind, (u64, Vec<InstanceId>)>,
     /// The same for what is in one service, by service and class.
     in_services: foldhash::HashMap<(InstanceId, ClassKind), (u64, Vec<InstanceId>)>,
+    /// For each class [`InstanceTree::stand_ins`] was asked about, the stamp
+    /// and what it found by the class stood in for.
+    stand_ins: foldhash::HashMap<ClassKind, (u64, NamedLists)>,
 }
+
+/// Instances listed by the name of the class they stand in for.
+type NamedLists = Vec<(String, Vec<InstanceId>)>;
 
 fn numbers_of(fits: &mut foldhash::HashMap<ClassKind, Vec<u16>>, class: ClassKind) -> &[u16] {
     fits.entry(class)
@@ -531,6 +537,23 @@ impl ClassIndex {
         }
         found.sort_unstable_by_key(|(at, _)| *at);
         found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// `id`, of class number `number`, now stands in for another class: if it
+    /// is in the game, lookups of its class are made again.
+    fn renamed(&mut self, id: InstanceId, number: usize) {
+        let holds = |maps: &[foldhash::HashMap<InstanceId, u32>]| {
+            maps.get(number).is_some_and(|members| members.contains_key(&id))
+        };
+        let in_world = holds(&self.world);
+        if !in_world && !holds(&self.rest) {
+            return;
+        }
+        self.clock += 1;
+        if in_world {
+            self.world_stamps[number] = self.clock;
+        }
+        self.game_stamps[number] = self.clock;
     }
 
     fn stamp(&self, fits: &[u16], game: bool) -> u64 {
@@ -1236,7 +1259,11 @@ impl InstanceTree {
         if changed {
             data.revision = next_revision();
             data.still = data.revision;
+            let class = data.class;
             self.note_touched(id);
+            if name == STAND_IN {
+                self.classes.renamed(id, class as usize);
+            }
         }
         Ok(())
     }
@@ -1651,6 +1678,32 @@ impl InstanceTree {
         kept.clone()
     }
 
+    /// The instances of `class` in the game that stand in for the class named
+    /// `name` (their [`STAND_IN`] extra), in the order they came in. Kept
+    /// until one of `class` comes, goes, moves in the game or stands in for
+    /// something else, so asking every frame costs next to nothing.
+    pub fn stand_ins(&self, class: ClassKind, name: &str) -> Vec<InstanceId> {
+        let mut cache = self.root_cache.borrow_mut();
+        let ClassCache { fits, stand_ins, .. } = &mut *cache;
+        let fits = numbers_of(fits, class);
+        let stamp = self.classes.stamp(fits, true);
+        let (at, kept) = stand_ins.entry(class).or_insert_with(|| (stamp, Vec::new()));
+        if *at != stamp {
+            *at = stamp;
+            kept.clear();
+        }
+        if let Some((_, found)) = kept.iter().find(|(n, _)| n == name) {
+            return found.clone();
+        }
+        let mut found = self.classes.gather(fits, true);
+        found.retain(|id| {
+            self.extras(*id)
+                .is_ok_and(|e| matches!(e.get(STAND_IN), Some(PropertyValue::String(s)) if s == name))
+        });
+        kept.push((name.to_owned(), found.clone()));
+        found
+    }
+
     /// Whether `id` already waits unread in log `log`; if not, notes where
     /// it goes in (at `at`).
     #[inline]
@@ -1993,6 +2046,43 @@ mod tests {
         assert_eq!(sounds(&tree), vec![a]);
         tree.destroy(folder).unwrap();
         assert!(sounds(&tree).is_empty());
+    }
+
+    #[test]
+    fn stand_ins_are_found_again_after_they_change() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let gui = tree.service(ClassKind::Players).unwrap();
+        let videos = |tree: &InstanceTree| tree.stand_ins(ClassKind::Frame, "VideoFrame");
+        let named = |name: &str| Some(PropertyValue::String(name.to_owned()));
+        let frames: Vec<InstanceId> = (0..4)
+            .map(|i| {
+                let f = tree.create(ClassKind::Frame, format!("F{i}")).unwrap();
+                tree.set_parent(f, Some(if i % 2 == 0 { ws } else { gui })).unwrap();
+                f
+            })
+            .collect();
+        assert!(videos(&tree).is_empty());
+        // Named after it came into the game, in the world and outside it.
+        tree.set_extra(frames[1], STAND_IN, named("VideoFrame")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[1]]);
+        tree.set_extra(frames[0], STAND_IN, named("VideoFrame")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_extra(frames[2], STAND_IN, named("CanvasGroup")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        assert_eq!(tree.stand_ins(ClassKind::Frame, "CanvasGroup"), vec![frames[2]]);
+        // A copy isn't in the game until it has a parent there.
+        let copy = tree.clone_subtree(frames[1]).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_parent(copy, Some(frames[3])).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1], copy]);
+        // What it sits in goes, and it names something else, or nothing.
+        tree.destroy(frames[3]).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_extra(frames[0], STAND_IN, named("CanvasGroup")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[1]]);
+        tree.set_extra(frames[1], STAND_IN, None).unwrap();
+        assert!(videos(&tree).is_empty());
     }
 
     #[test]
