@@ -6677,7 +6677,9 @@ struct SpeedReport {
     slow: u32,
     /// Seconds spent building the UI (the editor and the game's screens).
     ui_seconds: f64,
-    sync_seconds: f64,
+    /// Seconds bringing the parts in the 3D view up to date (see
+    /// [`playlibre_engine::view::take_sync_split`]).
+    sync: [f64; 4],
     render_seconds: f64,
     /// The main thread's busy seconds, and the render thread's seconds
     /// waiting for the screen (see [`crate::profiler::Split`]).
@@ -6755,8 +6757,9 @@ impl Stats {
         let fps = self.frames as f32 / self.seconds;
         let step = per(t.step_seconds());
         let frames = f64::from(self.frames.max(1));
-        let sync = playlibre_engine::view::take_sync_seconds();
-        r.sync_seconds += sync;
+        let sync = playlibre_engine::view::take_sync_split();
+        r.sync = std::array::from_fn(|i| r.sync[i] + sync[i]);
+        let sync = playlibre_engine::view::copy_seconds(sync);
         let split = crate::profiler::take_split();
         let render = split.render;
         r.render_seconds += render / 1000.0 * frames;
@@ -6952,12 +6955,19 @@ impl Stats {
             r.main_seconds * 1000.0 / frames,
             r.render_seconds * 1000.0 / frames,
         );
+        let late = playlibre_engine::view::take_sync_split();
+        let parts: [f64; 4] = std::array::from_fn(|i| (r.sync[i] + late[i]) * 1000.0 / frames);
         let _ = writeln!(
             out,
             "  of which: copying parts to the 3D view {:.1} ms, building the screen's UI {:.1} ms, render thread {:.1} ms",
-            (r.sync_seconds + playlibre_engine::view::take_sync_seconds()) * 1000.0 / frames,
+            playlibre_engine::view::copy_seconds(parts),
             r.ui_seconds * 1000.0 / frames,
             r.render_seconds * 1000.0 / frames,
+        );
+        let [copied, merged, hidden, dressed] = parts;
+        let _ = writeln!(
+            out,
+            "  parts to the 3D view: changed ones {copied:.2} ms, merging still ones {merged:.2}, finding hidden ones {hidden:.2}; and their meshes and materials {dressed:.2}",
         );
         let [screens, boards, surfaces, labels] = r.ui_parts.map(|s| s * 1000.0 / frames);
         let _ = writeln!(

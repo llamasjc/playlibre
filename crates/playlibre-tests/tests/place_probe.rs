@@ -93,6 +93,8 @@ fn a_place_is_pictured() {
     let out = std::env::var("PP_OUT").unwrap_or_else(|_| "shot".into());
     let log = std::env::var_os("PP_LOG").is_some();
     let mut times: Vec<(f64, usize)> = Vec::new();
+    let mut apart: Vec<usize> = Vec::new();
+    let mut copies: Vec<[f64; 4]> = Vec::new();
     let mut ready_before = 0usize;
     let mut last_script: std::collections::HashMap<String, f64> = Default::default();
     for frame in 1..=frames {
@@ -100,7 +102,11 @@ fn a_place_is_pictured() {
         app.update();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         times.push((ms, frame));
-        let sync = playlibre_engine::view::take_sync_seconds() * 1000.0;
+        let split = playlibre_engine::view::take_sync_split().map(|s| s * 1000.0);
+        copies.push(split);
+        let (parts, merged, _) = playlibre_engine::view::cluster_counts();
+        apart.push(parts.saturating_sub(merged));
+        let sync: f64 = split.iter().sum();
         let mut new_pipes: Vec<String> = Vec::new();
         'pipes: {
             use bevy::render::render_resource::{CachedPipelineState, PipelineCache};
@@ -174,6 +180,28 @@ fn a_place_is_pictured() {
     if !sorted.is_empty() {
         let q = |f: f64| sorted[((sorted.len() - 1) as f64 * f) as usize];
         eprintln!("FRAME MS median {:.1} p95 {:.1} p99 {:.1} max {:.1}", q(0.5), q(0.95), q(0.99), q(1.0));
+    }
+    // The parts copied to the view, over the last third (the game settled).
+    let settled = &copies[copies.len() * 2 / 3..];
+    let (parts, merged, clusters) = playlibre_engine::view::cluster_counts();
+    let summary = |name: &str, pick: &dyn Fn(&[f64; 4]) -> f64| {
+        let mut all: Vec<f64> = settled.iter().map(pick).collect();
+        all.sort_by(f64::total_cmp);
+        let q = |f: f64| all[((all.len() - 1) as f64 * f) as usize];
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        eprintln!("COPY {name}: mean {mean:.3} median {:.3} p95 {:.3} max {:.3} ms", q(0.5), q(0.95), q(1.0));
+    };
+    if !settled.is_empty() {
+        summary("all", &|s| s.iter().sum());
+        summary("changed parts", &|s| s[0]);
+        summary("merging", &|s| s[1]);
+        summary("hidden parts", &|s| s[2]);
+        summary("meshes and materials", &|s| s[3]);
+        let alone = &apart[apart.len() * 2 / 3..];
+        eprintln!(
+            "COPY {parts} parts, {merged} merged into {clusters} clusters; {} drawn on their own on average",
+            alone.iter().sum::<usize>() / alone.len()
+        );
     }
     let engine = app.world().non_send::<EngineState>();
     for line in &engine.log {

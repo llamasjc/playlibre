@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::part_changes::{self, PartChanges};
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
@@ -247,12 +248,16 @@ const DETAIL_FLOOR: f32 = 600.0;
 const SPAWN_BUDGET: usize = 1500;
 /// Frames the rolling look takes to go through the whole workspace.
 const ROLL_FRAMES: usize = 30;
+/// Frames the slower look takes, which checks each part against the tree.
+const CHECK_FRAMES: usize = 600;
 /// How far the camera moves in a frame, in studs, to count as a jump.
 const JUMP: f32 = 64.0;
 const MOVING_FRAMES: u64 = 60;
 
-/// Nanoseconds spent copying parts into the 3D view, for the speed report.
-static SYNC_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Nanoseconds spent copying parts into the 3D view, for the speed report:
+/// copying what changed, merging still parts, finding hidden ones, and giving
+/// parts their mesh, material and pictures.
+static SYNC_NANOS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// How many parts are in the 3D view, how many of them are drawn merged
 /// into clusters, and how many clusters there are.
@@ -267,15 +272,47 @@ pub fn cluster_churn() -> (usize, usize) {
 
 /// Seconds spent copying parts into the 3D view since the last call.
 pub fn take_sync_seconds() -> f64 {
-    SYNC_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9
+    copy_seconds(take_sync_split())
 }
 
-pub(crate) struct TimedSync(pub(crate) web_time::Instant);
+/// The pieces of [`take_sync_split`] that count as copying parts into the
+/// 3D view.
+pub fn copy_seconds([copied, merged, hidden, _dressed]: [f64; 4]) -> f64 {
+    copied + merged + hidden
+}
+
+/// Seconds spent bringing the parts in the 3D view up to date since the last
+/// call: copying what changed, merging still parts, finding the ones hidden
+/// behind others, and giving parts their mesh, material and pictures.
+pub fn take_sync_split() -> [f64; 4] {
+    SYNC_NANOS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9)
+}
+
+/// Times one of the pieces of [`take_sync_split`] until it is dropped.
+pub(crate) struct TimedSync(usize, web_time::Instant);
+
+impl TimedSync {
+    pub(crate) fn copying() -> Self {
+        Self(0, web_time::Instant::now())
+    }
+
+    pub(crate) fn merging() -> Self {
+        Self(1, web_time::Instant::now())
+    }
+
+    pub(crate) fn hiding() -> Self {
+        Self(2, web_time::Instant::now())
+    }
+
+    pub(crate) fn dressing() -> Self {
+        Self(3, web_time::Instant::now())
+    }
+}
 
 impl Drop for TimedSync {
     fn drop(&mut self) {
-        let took = self.0.elapsed().as_nanos() as u64;
-        SYNC_NANOS.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
+        let took = self.1.elapsed().as_nanos() as u64;
+        SYNC_NANOS[self.0].fetch_add(took, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -288,8 +325,6 @@ struct PartSync {
     /// Where it last read the tree's touched log, and that log's epoch.
     read: usize,
     epoch: u64,
-    /// The workspace's structure when it last looked it over.
-    structure: u64,
     /// Where the camera was then.
     eye: Option<Vec3>,
     /// Whether parts in range were left to spawn next frame.
@@ -297,8 +332,8 @@ struct PartSync {
     /// Those parts, farthest first, so each frame takes the nearest off
     /// the end without looking over the workspace again.
     backlog: Vec<InstanceId>,
-    /// Parts out of range when last measured.
-    far: FastSet<InstanceId>,
+    /// Every part of the workspace, and where it is.
+    spots: Spots,
     frames: u64,
     /// Frames the view was hidden (see [`view_hidden`]).
     hidden_frames: u64,
@@ -313,10 +348,118 @@ struct PartSync {
     part_appearance: FastMap<InstanceId, InstanceId>,
     work: Vec<InstanceId>,
     once: FastSet<InstanceId>,
-    /// The parts the rolling look goes through, and how far it got.
-    roll: Vec<InstanceId>,
+    /// How far through the workspace's parts the rolling look and the
+    /// slower one got.
     roll_at: usize,
+    check_at: usize,
+    /// Whether that found parts the logs had left out.
+    miscounted: bool,
     moving: FastMap<InstanceId, u64>,
+}
+
+/// Where a part is and how big, as last read from the tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    centre: Vec3,
+    /// Half the part's diagonal, and its longest side.
+    half: f32,
+    side: f32,
+    /// Whether it has an entity.
+    shown: bool,
+}
+
+/// The workspace's parts side by side, so finding the ones that came in or
+/// went out of the camera's range doesn't read each from the tree.
+#[derive(Default)]
+struct Spots {
+    ids: Vec<InstanceId>,
+    spots: Vec<Spot>,
+    at: FastMap<InstanceId, u32>,
+}
+
+impl Spots {
+    fn read(tree: &InstanceTree, id: InstanceId) -> Option<(Vec3, f32, f32)> {
+        let pos = tree.get_vec3(id, Property::Position)?;
+        let size = tree.get_vec3(id, Property::Size)?;
+        Some((to_bevy(pos), size.length() * 0.5, size.x.max(size.y).max(size.z)))
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.spots.clear();
+        self.at.clear();
+    }
+
+    fn get(&self, id: InstanceId) -> Option<Spot> {
+        self.at.get(&id).map(|at| self.spots[*at as usize])
+    }
+
+    /// Puts a part in, or brings where it is up to date.
+    fn put(&mut self, tree: &InstanceTree, id: InstanceId) -> Option<Spot> {
+        let (centre, half, side) = Self::read(tree, id)?;
+        if let Some(at) = self.at.get(&id) {
+            let spot = &mut self.spots[*at as usize];
+            *spot = Spot { centre, half, side, shown: spot.shown };
+            return Some(*spot);
+        }
+        let spot = Spot { centre, half, side, shown: false };
+        self.at.insert(id, self.ids.len() as u32);
+        self.ids.push(id);
+        self.spots.push(spot);
+        Some(spot)
+    }
+
+    fn show(&mut self, id: InstanceId, shown: bool) {
+        if let Some(at) = self.at.get(&id) {
+            self.spots[*at as usize].shown = shown;
+        }
+    }
+
+    fn remove(&mut self, id: InstanceId) {
+        let Some(at) = self.at.remove(&id) else { return };
+        self.ids.swap_remove(at as usize);
+        self.spots.swap_remove(at as usize);
+        if let Some(last) = self.ids.get(at as usize) {
+            self.at.insert(*last, at);
+        }
+    }
+}
+
+/// How far from the camera parts are drawn.
+#[derive(Clone, Copy)]
+struct Range {
+    eye: Option<Vec3>,
+    radius: f32,
+    /// How much farther small parts are drawn than usual, where they stop
+    /// being drawn sooner than big ones (while playing).
+    small: Option<f32>,
+}
+
+impl Range {
+    /// How far a part is past where it stops being drawn (1 = right there).
+    fn reach(&self, spot: &Spot) -> f32 {
+        let Some(eye) = self.eye else { return 0.0 };
+        let away = (spot.centre.distance(eye) - spot.half).max(0.0);
+        let limit = match self.small {
+            Some(small) => self
+                .radius
+                .min((spot.side * DETAIL_PER_STUD).max(DETAIL_MIN.min(spot.side * DETAIL_FLOOR)) * small),
+            None => self.radius,
+        };
+        away / limit
+    }
+}
+
+/// Whether `id` is a mesh object that changes how the part it is in is
+/// drawn (see [`mesh_look`]).
+fn is_part_mesh(tree: &InstanceTree, id: InstanceId) -> bool {
+    match tree.class(id) {
+        Ok(ClassKind::SpecialMesh) => true,
+        Ok(ClassKind::Other) => {
+            matches!(tree.get_str(id, Property::OtherClass), Some("BlockMesh" | "CylinderMesh"))
+        }
+        _ => false,
+    }
 }
 
 impl PartSync {
@@ -381,9 +524,19 @@ impl PartSync {
     }
 }
 
-/// Each part's entity, and the revision of the part it last showed.
+/// Each part's entity, and the part as it last showed it.
 #[derive(Resource, Default)]
-pub(crate) struct PartEntities(pub(crate) FastMap<InstanceId, Entity>, pub(crate) FastMap<InstanceId, u64>);
+pub(crate) struct PartEntities(pub(crate) FastMap<InstanceId, Entity>, FastMap<InstanceId, Shown>);
+
+/// The revisions of a part an entity last showed.
+#[derive(Clone, Copy)]
+struct Shown {
+    revision: u64,
+    /// The tree's `still_revision`: while it stays the same, the part has
+    /// only moved. None for a part to be copied in full whatever changed,
+    /// such as one drawn with a mesh object.
+    still: Option<u64>,
+}
 
 /// Hash maps with a fast hash, for ones looked up thousands of times a frame.
 type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
@@ -428,6 +581,7 @@ fn blend_moving(
     mut members: Local<FastMap<InstanceId, Vec<InstanceId>>>,
     mut group: Local<Vec<InstanceId>>,
 ) {
+    let _timed = TimedSync::copying();
     let tree = engine.tree.borrow();
     now.clear();
     let pose = |id: InstanceId| {
@@ -559,13 +713,44 @@ type PartPieces = (
     Entity,
 );
 
-/// Mirrors workspace parts onto entities.
-///
-/// This does a full pass each frame, which is fine for hundreds of parts.
-/// It will move to the tree's change journal when worlds get bigger.
+/// What new parts are dressed with, where they are drawn at all.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Dress<'w> {
+    changes: Option<ResMut<'w, PartChanges>>,
+    meshes: Option<Res<'w, PartMeshes>>,
+    textures: Option<Res<'w, MaterialTextures>>,
+    materials: Option<ResMut<'w, Assets<StandardMaterial>>>,
+    shared: Option<ResMut<'w, SharedMaterials>>,
+}
+
+impl Dress<'_> {
+    /// The mesh, material and visibility a part starts with.
+    fn first_look(
+        &mut self,
+        appearance: &PartAppearance,
+        shape: PartShape,
+    ) -> Option<(Mesh3d, MeshMaterial3d<StandardMaterial>, Visibility)> {
+        let material =
+            self.shared.as_mut()?.get(appearance, self.textures.as_ref()?, self.materials.as_mut()?);
+        Some((Mesh3d(self.meshes.as_ref()?.get(shape)), MeshMaterial3d(material), visibility_for(appearance)))
+    }
+
+    fn note(&mut self, part: Entity, what: u16) {
+        if what != 0
+            && let Some(changes) = &mut self.changes
+        {
+            changes.note(part, what);
+        }
+    }
+}
+
+/// The camera, for how far away parts are.
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
 type MainCamera = (With<Camera3d>, Without<PartLink>);
 
+/// Mirrors workspace parts onto entities, reading only the ones that
+/// changed, came or went, as the tree's logs tell.
+#[allow(clippy::too_many_arguments)]
 fn sync_parts(
     engine: NonSend<EngineState>,
     mut entities: ResMut<PartEntities>,
@@ -574,8 +759,9 @@ fn sync_parts(
     cameras: Query<ViewCamera, MainCamera>,
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
+    mut dress: Dress,
 ) {
-    let _timed = TimedSync(web_time::Instant::now());
+    let _timed = TimedSync::copying();
     let mut tree = engine.tree.borrow_mut();
     // While playing, the session reads the change journal (for Changed events).
     if !engine.is_playing() {
@@ -595,8 +781,7 @@ fn sync_parts(
 
     // Most frames most of a big map is unchanged: only parts whose properties
     // changed (the tree's touched log) are copied, and the whole workspace
-    // is looked over only when parts come or go, the camera moves a fair
-    // bit, or now and then to be sure.
+    // is looked over only when the tree is another one or the camera jumps.
     let eye = cameras.iter().next().map(|(t, _)| t.translation());
     let fov = match cameras.iter().next().map(|(_, p)| p) {
         Some(Projection::Perspective(p)) => p.fov,
@@ -622,13 +807,12 @@ fn sync_parts(
             (a, b) => a.is_some() != b.is_some(),
         };
     sync.eye = eye;
-    let scan = full || jumped || sync.structure != tree.workspace_structure() || sync.pending;
-    // When only parts came or went (a game building its world adds some
-    // nearly every frame), just those are looked at, from the tree's log of
-    // what moved, instead of every part in the workspace.
+    // Every part is read from the tree only when the logs don't reach back
+    // to the last look. Otherwise parts that came or went (a game building
+    // its world adds some nearly every frame) are found in the tree's log
+    // of what moved, and the rest are known by where they are.
     let (moved_epoch, came_or_went) = tree.moved_since(sync.moved_read);
-    let incremental =
-        scan && !full && !jumped && moved_epoch == sync.moved_epoch && came_or_went.len() < 20_000;
+    let anew = full || moved_epoch != sync.moved_epoch || came_or_went.len() >= 20_000 || sync.miscounted;
 
     let mut work = std::mem::take(&mut sync.work);
     let mut once = std::mem::take(&mut sync.once);
@@ -637,11 +821,20 @@ fn sync_parts(
     // Surfaces that changed without their part changing.
     let mut resurfaced = Vec::new();
     let every_surface = sync.surface_changes(&tree, tree_ptr, &mut resurfaced);
-    if every_surface {
-        sync.variants = playlibre_instance::surface::Variants::gather(&tree);
-        work.extend(entities.0.keys().copied());
-    } else {
-        work.extend(resurfaced.into_iter().filter(|id| entities.0.contains_key(id)));
+    {
+        let PartEntities(spawned, seen) = &mut *entities;
+        if every_surface {
+            sync.variants = playlibre_instance::surface::Variants::gather(&tree);
+            seen.values_mut().for_each(|s| s.still = None);
+            work.extend(spawned.keys().copied());
+        } else {
+            for id in resurfaced {
+                if let Some(shown) = seen.get_mut(&id) {
+                    shown.still = None;
+                    work.push(id);
+                }
+            }
+        }
     }
     if sync.frames.is_multiple_of(120) {
         let frames = sync.frames;
@@ -656,68 +849,39 @@ fn sync_parts(
     // come in nearest first, a batch a frame, so a big map opens at once
     // instead of building every part before the first frame.
     // Like the reference platform at lower graphics levels, small parts stop being drawn
-    // sooner than big ones: a pebble far off can't be seen anyway. How
-    // far a part is past where it stops being drawn (1 = right there).
-    let reach = |id: InstanceId| -> f32 {
-        let Some(eye) = eye else { return 0.0 };
-        let (Some(pos), Some(size)) =
-            (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Size))
-        else {
-            return 0.0;
-        };
-        let d = (Vec3::new(pos.x, pos.y, pos.z).distance(eye) - size.length() * 0.5).max(0.0);
-        let limit = if detail {
-            radius.min({
-                let side = size.x.max(size.y).max(size.z);
-                (side * DETAIL_PER_STUD).max(DETAIL_MIN.min(side * DETAIL_FLOOR)) * small * lens
-            })
-        } else {
-            radius
-        };
-        d / limit
-    };
+    // sooner than big ones: a pebble far off can't be seen anyway.
+    let range = Range { eye, radius, small: detail.then_some(small * lens) };
 
-    if full {
-        // Everything spawned is compared with its revision below.
-    } else {
+    // (After a full look, everything spawned is compared with its revision.)
+    if !anew {
         let (_, touched) = tree.touched_since(sync.read);
-        let PartEntities(spawned, seen) = &*entities;
+        let PartEntities(spawned, seen) = &mut *entities;
         for id in touched {
-            if spawned.contains_key(id)
-                && once.insert(*id)
-                && seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))
-            {
-                work.push(*id);
-                let frame = sync.frames;
-                sync.moving.insert(*id, frame);
-            } else if !spawned.contains_key(id)
-                && limited
-                && tree.class(*id).is_ok_and(|c| c.is_a(ClassKind::Part))
-                && reach(*id) <= 1.0
-                && tree.is_descendant_of(*id, tree.workspace()).unwrap_or(false)
-                && once.insert(*id)
-            {
-                sync.far.remove(id);
-                work.push(*id);
-            } else if !spawned.contains_key(id)
-                && tree.class(*id) == Ok(ClassKind::SpecialMesh)
+            if let Some(shown) = seen.get(id) {
+                if shown.revision != tree.revision(*id).unwrap_or(0) && once.insert(*id) {
+                    work.push(*id);
+                    let frame = sync.frames;
+                    sync.moving.insert(*id, frame);
+                }
+            } else if limited && sync.spots.at.contains_key(id) {
+                if sync.spots.put(&tree, *id).is_some_and(|spot| range.reach(&spot) <= 1.0)
+                    && once.insert(*id)
+                {
+                    work.push(*id);
+                }
+            } else if is_part_mesh(&tree, *id)
                 && let Ok(Some(part)) = tree.parent(*id)
-                && spawned.contains_key(&part)
-                && once.insert(part)
+                && let Some(shown) = seen.get_mut(&part)
             {
                 // A mesh that changes how its part is drawn (see `drawn_size`).
-                work.push(part);
+                shown.still = None;
+                if once.insert(part) {
+                    work.push(part);
+                }
             }
         }
-    }
-    sync.tree = tree_ptr;
-    sync.epoch = tree.touched_epoch();
-    sync.read = tree.touched_len();
-    if incremental {
-        sync.structure = tree.workspace_structure();
-        let PartEntities(spawned, seen) = &mut *entities;
         once.clear();
-        let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
+        let mut fresh: Vec<InstanceId> = Vec::new();
         for id in came_or_went {
             if !once.insert(*id) {
                 continue;
@@ -728,86 +892,105 @@ fn sync_parts(
                 let live = tree.class(id).is_ok_and(|c| c.is_a(ClassKind::Part))
                     && !tree.is_destroyed(id).unwrap_or(true)
                     && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false);
-                match spawned.get(&id) {
-                    Some(entity) if !live => {
-                        commands.entity(*entity).despawn();
-                        spawned.remove(&id);
-                        seen.remove(&id);
+                if live {
+                    let spot = sync.spots.put(&tree, id);
+                    if !spawned.contains_key(&id) && spot.is_some_and(|s| range.reach(&s) <= 1.0) {
+                        fresh.push(id);
                     }
-                    None if live => {
-                        sync.far.remove(&id);
-                        let d = reach(id);
-                        if d <= 1.0 {
-                            fresh.push((d, id));
-                        } else if limited {
-                            sync.far.insert(id);
-                        }
-                    }
-                    _ => {}
+                    continue;
+                }
+                sync.spots.remove(id);
+                if let Some(entity) = spawned.remove(&id) {
+                    commands.entity(entity).despawn();
+                    seen.remove(&id);
                 }
             }
-        }
-        // Parts that just came in range all spawn, however many (the view
-        // keeps up with the world as it arrives); what's left of the budget
-        // goes to the nearest of the parts still waiting.
-        let room = budget.saturating_sub(fresh.len());
-        let arrived: FastSet<InstanceId> = fresh.iter().map(|(_, id)| *id).collect();
-        work.extend(fresh.into_iter().map(|(_, id)| id));
-        let mut taken = 0;
-        while taken < room
-            && let Some(id) = sync.backlog.pop()
-        {
-            let live = !spawned.contains_key(&id)
-                && !arrived.contains(&id)
-                && !tree.is_destroyed(id).unwrap_or(true)
-                && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false);
-            if live {
-                work.push(id);
-                taken += 1;
+            // A mesh object put in a part already drawn.
+            if is_part_mesh(&tree, *id)
+                && let Ok(Some(part)) = tree.parent(*id)
+                && let Some(shown) = seen.get_mut(&part)
+            {
+                shown.still = None;
+                work.push(part);
             }
         }
-        sync.pending = !sync.backlog.is_empty();
-    } else if scan {
-        sync.structure = tree.workspace_structure();
-        let live: Vec<InstanceId> = tree.descendants_of_class(tree.workspace(), ClassKind::Part);
-        let live_set: FastSet<InstanceId> = live.iter().copied().collect();
-        // Out-of-range parts are measured again only after a jump; otherwise
-        // the ones measured before are skipped.
-        let measure = full || jumped;
-        if measure {
-            sync.far.clear();
+        if !jumped {
+            // Parts that just came in range all spawn, however many (the view
+            // keeps up with the world as it arrives); what's left of the budget
+            // goes to the nearest of the parts still waiting.
+            let mut room = budget.saturating_sub(fresh.len());
+            while room > 0
+                && let Some(id) = sync.backlog.pop()
+            {
+                if sync.spots.get(id).is_some_and(|s| !s.shown) {
+                    fresh.push(id);
+                    room -= 1;
+                }
+            }
+            sync.pending = !sync.backlog.is_empty();
+            work.append(&mut fresh);
         }
-
-        let PartEntities(spawned, seen) = &mut *entities;
+    }
+    sync.tree = tree_ptr;
+    sync.epoch = tree.touched_epoch();
+    sync.read = tree.touched_len();
+    let PartEntities(spawned, seen) = &mut *entities;
+    if anew {
+        sync.spots.clear();
+        for id in tree.descendants_of_class(tree.workspace(), ClassKind::Part) {
+            sync.spots.put(&tree, id);
+        }
         spawned.retain(|id, entity| {
-            // Gone, or well out of range (a little past it, so edges don't flicker).
-            let keep = live_set.contains(id) && (!limited || !measure || reach(*id) <= 1.1);
-            if !keep {
+            let keep = sync.spots.at.contains_key(id);
+            if keep {
+                sync.spots.show(*id, true);
+                if seen.get(id).map(|s| s.revision) != Some(tree.revision(*id).unwrap_or(0)) {
+                    work.push(*id);
+                }
+            } else {
                 commands.entity(*entity).despawn();
+                seen.remove(id);
             }
             keep
         });
-        seen.retain(|id, _| spawned.contains_key(id));
+    }
 
-        let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
-        for id in live {
-            if spawned.contains_key(&id) {
-                // Unchanged since last frame: nothing to copy.
-                if full && seen.get(&id) != Some(&tree.revision(id).unwrap_or(0)) {
-                    work.push(id);
+    // Which parts came in range or went out of it: a few of them looked at
+    // each frame, or all after a jump.
+    let whole = anew || jumped;
+    let count = sync.spots.ids.len();
+    if sync.roll_at >= count {
+        sync.roll_at = 0;
+    }
+    let looked =
+        if whole { 0..count } else { sync.roll_at..(sync.roll_at + count / ROLL_FRAMES + 1).min(count) };
+    sync.roll_at = looked.end;
+    let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
+    if limited || whole {
+        let sync = &mut *sync;
+        for at in looked {
+            let spot = &mut sync.spots.spots[at];
+            let reach = range.reach(spot);
+            if spot.shown {
+                // (A little past the range, so edges don't flicker.)
+                if !limited || reach <= 1.1 {
+                    continue;
                 }
-                continue;
-            }
-            if !measure && sync.far.contains(&id) {
-                continue;
-            }
-            let d = reach(id);
-            if d <= 1.0 {
-                fresh.push((d, id));
-            } else if limited {
-                sync.far.insert(id);
+                let id = sync.spots.ids[at];
+                let moving = sync.moving.get(&id).is_some_and(|f| sync.frames - f < MOVING_FRAMES);
+                if whole || !moving {
+                    spot.shown = false;
+                    if let Some(entity) = spawned.remove(&id) {
+                        commands.entity(entity).despawn();
+                        seen.remove(&id);
+                    }
+                }
+            } else if reach <= 1.0 {
+                fresh.push((reach, sync.spots.ids[at]));
             }
         }
+    }
+    if whole {
         sync.pending = fresh.len() > budget;
         sync.backlog.clear();
         if sync.pending {
@@ -817,53 +1000,56 @@ fn sync_parts(
             sync.backlog = fresh.into_iter().map(|(_, id)| id).collect();
             fresh = now;
         }
-        work.extend(fresh.into_iter().map(|(_, id)| id));
-    } else if full {
-        let PartEntities(spawned, seen) = &*entities;
-        work.extend(
-            spawned.keys().copied().filter(|id| seen.get(id) != Some(&tree.revision(*id).unwrap_or(0))),
-        );
     }
-    if incremental || !scan {
-        if sync.roll_at >= sync.roll.len() {
-            sync.roll = tree.descendants_of_class(tree.workspace(), ClassKind::Part);
-            sync.roll_at = 0;
+    work.extend(fresh.into_iter().map(|(_, id)| id));
+
+    // To be sure the logs left nothing out, each part is also held against
+    // the tree now and then.
+    if !whole {
+        if sync.check_at >= count {
+            sync.check_at = 0;
+            sync.miscounted = tree.descendants_of_class(tree.workspace(), ClassKind::Part).len() != count;
         }
-        let end = (sync.roll_at + sync.roll.len() / ROLL_FRAMES + 1).min(sync.roll.len());
-        let PartEntities(spawned, seen) = &mut *entities;
-        for i in sync.roll_at..end {
-            let id = sync.roll[i];
-            if tree.is_destroyed(id).unwrap_or(true) {
-                continue;
-            }
-            if let Some(entity) = spawned.get(&id) {
-                let moving = sync.moving.get(&id).is_some_and(|f| sync.frames - f < MOVING_FRAMES);
-                if limited && !moving && reach(id) > 1.1 {
-                    commands.entity(*entity).despawn();
-                    spawned.remove(&id);
-                    seen.remove(&id);
-                    sync.far.insert(id);
-                } else if seen.get(&id) != Some(&tree.revision(id).unwrap_or(0)) && once.insert(id) {
-                    work.push(id);
-                }
-            } else if limited
-                && reach(id) <= 1.0
-                && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false)
-                && once.insert(id)
-            {
-                sync.far.remove(&id);
-                work.push(id);
+        let end = (sync.check_at + count / CHECK_FRAMES + 1).min(count);
+        for id in &sync.spots.ids[sync.check_at..end] {
+            if seen.get(id).is_some_and(|s| s.revision != tree.revision(*id).unwrap_or(0)) {
+                work.push(*id);
             }
         }
-        sync.roll_at = end;
+        sync.check_at = end;
+    } else {
+        sync.miscounted = false;
     }
     sync.moved_epoch = tree.moved_epoch();
     sync.moved_read = tree.moved_len();
     VIEW_FILLING.store(sync.pending, std::sync::atomic::Ordering::Relaxed);
-    let PartEntities(spawned, seen) = &mut *entities;
 
     for id in work.drain(..) {
         let revision = tree.revision(id).unwrap_or(0);
+        let still = tree.still_revision(id).ok();
+        // (Not in the workspace any more: it may have changed, then gone.)
+        if !sync.spots.at.contains_key(&id) {
+            continue;
+        }
+        let Some(spot) = sync.spots.put(&tree, id) else {
+            continue;
+        };
+        // Only moved: nothing else about it needs reading.
+        if let Some(shown) = seen.get_mut(&id)
+            && shown.still.is_some()
+            && shown.still == still
+            && let Some((mut t, ..)) = spawned.get(&id).and_then(|e| parts.get_mut(*e).ok())
+        {
+            if shown.revision != revision {
+                shown.revision = revision;
+                let pos = tree.get_vec3(id, Property::Position).unwrap_or_default();
+                let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
+                let translation = to_bevy(pos);
+                let rotation = crate::physics::orientation_quat(orientation);
+                t.set_if_neq(Transform { translation, rotation, scale: t.scale });
+            }
+            continue;
+        }
         let (Some(pos), Some(size)) =
             (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Size))
         else {
@@ -897,9 +1083,10 @@ fn sync_parts(
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
         let mut transform = part_transform(pos, drawn, orientation, shape);
         let (mut mesh_file, mut mesh_texture) = (mesh_file, mesh_texture);
-        if drawn == size
-            && let Some(look) = mesh_look(&tree, id)
-        {
+        let look = if drawn == size { mesh_look(&tree, id) } else { None };
+        // (A mesh object in it can change or leave without the part changing.)
+        let shown = Shown { revision, still: still.filter(|_| drawn == size && look.is_none()) };
+        if let Some(look) = look {
             let stretched = to_bevy(size).max(Vec3::splat(0.01)) * look.scale;
             let mut scale = stretched;
             match look.kind {
@@ -956,16 +1143,20 @@ fn sync_parts(
 
         match spawned.get(&id).and_then(|e| parts.get_mut(*e).ok()) {
             Some((mut t, mut a, mut n, mut g, mut m, mut mt, mut sf, fixed, entity)) => {
-                m.set_if_neq(mesh_file);
-                mt.set_if_neq(mesh_texture);
-                sf.set_if_neq(surface);
+                let mut what = 0;
+                let mut changed = |did: bool, flag: u16| what |= if did { flag } else { 0 };
+                changed(m.set_if_neq(mesh_file), part_changes::FILE);
+                changed(mt.set_if_neq(mesh_texture), part_changes::PICTURE);
+                changed(sf.set_if_neq(surface), part_changes::SURFACE);
+                changed(a.set_if_neq(appearance), part_changes::LOOK);
+                changed(g.set_if_neq(geometry), part_changes::SHAPE);
+                changed(anchored != fixed, part_changes::ANCHOR);
+                dress.note(entity, what);
                 t.set_if_neq(transform);
-                a.set_if_neq(appearance);
                 // (Compared first: a part that moves every frame keeps its name.)
                 if n.0 != name {
                     n.0 = name.to_owned();
                 }
-                g.set_if_neq(geometry);
                 if anchored != fixed {
                     if anchored {
                         commands.entity(entity).insert(PartAnchored);
@@ -973,28 +1164,36 @@ fn sync_parts(
                         commands.entity(entity).remove::<PartAnchored>();
                     }
                 }
-                seen.insert(id, revision);
+                seen.insert(id, shown);
             }
-            None if !spawned.contains_key(&id) => {
-                let entity = commands
-                    .spawn((
-                        PartLink(id),
-                        PartName(name.to_owned()),
-                        transform,
-                        appearance,
-                        geometry,
-                        mesh_file,
-                        mesh_texture,
-                        surface,
-                    ))
-                    .id();
-                if anchored {
-                    commands.entity(entity).insert(PartAnchored);
+            None if !spawned.contains_key(&id) && (!limited || range.reach(&spot) <= 1.1) => {
+                // (All at once: each piece added later moves the entity.)
+                let pieces = (
+                    PartLink(id),
+                    PartName(name.to_owned()),
+                    transform,
+                    appearance,
+                    geometry,
+                    mesh_file,
+                    mesh_texture,
+                    surface,
+                );
+                let entity = match (dress.first_look(&appearance, shape), anchored) {
+                    (Some(look), true) => commands.spawn((pieces, look, PartAnchored)),
+                    (Some(look), false) => commands.spawn((pieces, look)),
+                    (None, true) => commands.spawn((pieces, PartAnchored)),
+                    (None, false) => commands.spawn(pieces),
                 }
+                .id();
+                if !shadow {
+                    commands.entity(entity).insert(bevy::light::NotShadowCaster);
+                }
+                dress.note(entity, part_changes::FRESH);
                 spawned.insert(id, entity);
-                seen.insert(id, revision);
+                sync.spots.show(id, true);
+                seen.insert(id, shown);
             }
-            None => {} // spawned this frame; commands not applied yet
+            None => {} // out of range, or spawned this frame and commands not applied yet
         }
     }
     sync.work = work;
@@ -1026,11 +1225,12 @@ impl Plugin for RenderPlugin {
             .init_resource::<SharedMaterials>()
             .init_resource::<crate::surfaces::SurfacePictures>()
             .init_resource::<crate::clusters::Clusters>()
+            .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
             .add_systems(
                 PostUpdate,
                 (
-                    attach_visuals,
+                    part_changes::note_changes,
                     update_materials,
                     update_meshes,
                     use_mesh_files,
@@ -1066,6 +1266,11 @@ impl Plugin for RenderPlugin {
             .init_resource::<SelfFade>()
             .add_systems(Update, auto_quality.after(EngineSet::Sync))
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
+        #[cfg(debug_assertions)]
+        app.add_systems(
+            PostUpdate,
+            part_changes::check_noted.after(part_changes::note_changes).before(update_materials),
+        );
         crate::view_effects::build(app);
         crate::tint::build(app);
         crate::occlusion::build(app);
@@ -2816,27 +3021,6 @@ impl SharedMaterials {
     }
 }
 
-fn attach_visuals(
-    mut commands: Commands,
-    meshes: Res<PartMeshes>,
-    textures: Res<MaterialTextures>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut shared: ResMut<SharedMaterials>,
-    new_parts: Query<(Entity, &PartAppearance, &PartGeometry), Added<PartLink>>,
-) {
-    for (entity, appearance, geometry) in &new_parts {
-        let mut e = commands.entity(entity);
-        e.insert((
-            Mesh3d(meshes.get(geometry.0)),
-            MeshMaterial3d(shared.get(appearance, &textures, &mut materials)),
-            visibility_for(appearance),
-        ));
-        if !appearance.shadow {
-            e.insert(bevy::light::NotShadowCaster);
-        }
-    }
-}
-
 /// A part whose look changed: its material, visibility and whether it
 /// casts no shadow now.
 type ChangedLook<'a> = (
@@ -2855,10 +3039,16 @@ fn update_materials(
     textures: Res<MaterialTextures>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
-    mut changed: Query<ChangedLook, Changed<PartAppearance>>,
+    changes: Res<PartChanges>,
+    mut parts: Query<ChangedLook>,
 ) {
-    for (entity, appearance, mut handle, mut visibility, shadowless, texture, surfaced, twin) in &mut changed
-    {
+    let _timed = TimedSync::dressing();
+    for entity in changes.of(part_changes::LOOK) {
+        let Ok((entity, appearance, mut handle, mut visibility, shadowless, texture, surfaced, twin)) =
+            parts.get_mut(entity)
+        else {
+            continue;
+        };
         // A part with its own picture has its own material (see
         // use_mesh_textures), as has one with a surface (see use_surfaces).
         if texture.0.is_empty() && !surfaced {
@@ -2880,9 +3070,12 @@ fn update_materials(
 
 fn update_meshes(
     meshes: Res<PartMeshes>,
-    mut changed: Query<(&PartGeometry, &mut Mesh3d), Changed<PartGeometry>>,
+    changes: Res<PartChanges>,
+    mut parts: Query<(&PartGeometry, &mut Mesh3d)>,
 ) {
-    for (geometry, mut mesh) in &mut changed {
+    let _timed = TimedSync::dressing();
+    for entity in changes.of(part_changes::SHAPE) {
+        let Ok((geometry, mut mesh)) = parts.get_mut(entity) else { continue };
         let wanted = meshes.get(geometry.0);
         if mesh.0 != wanted {
             mesh.0 = wanted;
@@ -2896,10 +3089,12 @@ fn use_mesh_files(
     part_meshes: Res<PartMeshes>,
     mut files: ResMut<crate::mesh_files::MeshFiles>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut parts: Query<(Entity, Ref<PartMeshFile>, Ref<PartGeometry>, &mut Mesh3d)>,
+    mut changes: ResMut<PartChanges>,
+    mut parts: Query<(Entity, &PartMeshFile, &PartGeometry, &mut Mesh3d)>,
     mut seen: Local<crate::pictures::Seen>,
     mut waiting: Local<std::collections::HashSet<Entity>>,
 ) {
+    let _timed = TimedSync::dressing();
     // A model is read once (or found missing) and stays so until the
     // game's files change or more come from the Hub: only parts whose
     // file or shape changed since then, or whose model just arrived, need
@@ -2909,19 +3104,19 @@ fn use_mesh_files(
     if arrived {
         waiting.retain(|e| parts.contains(*e));
     }
-    let all = seen.check() != crate::pictures::Forget::Nothing;
-    for (entity, file, geometry, mut mesh) in &mut parts {
-        let due = all || file.is_changed() || geometry.is_changed() || (arrived && waiting.contains(&entity));
-        if !due {
-            continue;
-        }
+    let mut due: Vec<Entity> = changes.of(part_changes::FILE | part_changes::SHAPE).collect();
+    if seen.check() != crate::pictures::Forget::Nothing {
+        due.extend(parts.iter().filter(|(_, file, ..)| !file.0.is_empty()).map(|(entity, ..)| entity));
+    } else if arrived {
+        due.extend(waiting.iter().copied());
+    }
+    for entity in due {
+        let Ok((entity, file, geometry, mut mesh)) = parts.get_mut(entity) else { continue };
         let wanted = if file.0.is_empty() {
             waiting.remove(&entity);
-            if !file.is_changed() {
-                continue;
-            }
             part_meshes.get(geometry.0)
         } else {
+            changes.modelled.insert(entity);
             match files.find(&file.0) {
                 crate::mesh_files::Found::Ready(found) => {
                     waiting.remove(&entity);
@@ -2935,6 +3130,7 @@ fn use_mesh_files(
         };
         if mesh.0 != wanted {
             mesh.0 = wanted;
+            changes.also(entity, part_changes::MESH);
         }
     }
 }
@@ -2950,9 +3146,11 @@ fn model_detail(
     files: Res<crate::mesh_files::MeshFiles>,
     quality: Option<Res<GraphicsQuality>>,
     cameras: Query<&GlobalTransform, MainCamera>,
+    mut changes: ResMut<PartChanges>,
     mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), With<PartLink>>,
     mut frame: Local<u32>,
 ) {
+    let _timed = TimedSync::dressing();
     *frame = frame.wrapping_add(1);
     if !frame.is_multiple_of(10) || files.is_empty() {
         return;
@@ -2961,7 +3159,9 @@ fn model_detail(
         return;
     };
     let switch = quality.as_ref().map_or(FAR_MODEL, |q| q.far_model());
-    for (file, transform, mut mesh) in &mut parts {
+    let mut swapped = Vec::new();
+    for &entity in &changes.modelled {
+        let Ok((file, transform, mut mesh)) = parts.get_mut(entity) else { continue };
         if file.0.is_empty() {
             continue;
         }
@@ -2974,7 +3174,11 @@ fn model_detail(
         let wanted = if away > switch || (showing_far && away > switch * 0.9) { far } else { near };
         if mesh.0 != wanted {
             mesh.0 = wanted;
+            swapped.push(entity);
         }
+    }
+    for entity in swapped {
+        changes.also(entity, part_changes::MESH);
     }
 }
 
@@ -2987,7 +3191,6 @@ const SHADOW_LAYER: usize = 1;
 pub(crate) struct ShadowTwin(Entity);
 
 type TwinPart = (
-    Entity,
     &'static PartMeshFile,
     &'static PartAppearance,
     &'static Mesh3d,
@@ -2995,20 +3198,27 @@ type TwinPart = (
     Option<&'static ShadowTwin>,
 );
 
+#[allow(clippy::too_many_arguments)]
 fn shadow_twins(
     mut commands: Commands,
     files: Res<crate::mesh_files::MeshFiles>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut plain: Local<Option<Handle<StandardMaterial>>>,
+    mut changes: ResMut<PartChanges>,
     parts: Query<TwinPart, With<PartLink>>,
     mut twins: Query<&mut Mesh3d, (With<ChildOf>, Without<PartLink>)>,
     mut frame: Local<u32>,
 ) {
+    let _timed = TimedSync::dressing();
     *frame = frame.wrapping_add(1);
     if !frame.is_multiple_of(10) {
         return;
     }
-    for (entity, file, appearance, mesh, material, twin) in &parts {
+    // (Only parts with a model, or that had one, have or need a twin.)
+    changes.modelled.retain(|&entity| {
+        let Ok((file, appearance, mesh, material, twin)) = parts.get(entity) else {
+            return false;
+        };
         let shadow = (!file.0.is_empty() && appearance.shadow)
             .then(|| files.shadow(mesh.0.id()))
             .flatten()
@@ -3045,7 +3255,8 @@ fn shadow_twins(
             }
             (None, None) => {}
         }
-    }
+        !file.0.is_empty()
+    });
 }
 
 /// How far away, in times its biggest side, a ball or cylinder is drawn
@@ -3069,6 +3280,7 @@ fn shape_detail(
     mut parts: Query<DetailedShape, (With<PartLink>, Without<crate::surfaces::SurfaceShown>)>,
     mut frame: Local<u32>,
 ) {
+    let _timed = TimedSync::dressing();
     *frame = frame.wrapping_add(1);
     if !frame.is_multiple_of(10) {
         return;
@@ -3137,6 +3349,7 @@ fn drawn_view(drawn: &playlibre_script::drawn::Drawn) -> Option<Image> {
 }
 
 fn refresh_drawn_images(mut drawn: ResMut<DrawnImages>, mut images: ResMut<Assets<Image>>) {
+    let _timed = TimedSync::dressing();
     drawn.0.retain(|name, (version, handle)| {
         let Some(now) = playlibre_script::drawn::image(name) else {
             return false;
@@ -3152,12 +3365,8 @@ fn refresh_drawn_images(mut drawn: ResMut<DrawnImages>, mut images: ResMut<Asset
 }
 
 /// A part that may wrap a picture over its model.
-type TexturedPart = (
-    Entity,
-    Ref<'static, PartMeshTexture>,
-    Ref<'static, PartAppearance>,
-    &'static mut MeshMaterial3d<StandardMaterial>,
-);
+type TexturedPart =
+    (&'static PartMeshTexture, &'static PartAppearance, &'static mut MeshMaterial3d<StandardMaterial>);
 
 /// Wraps a part's picture over its model, in place of its colour.
 #[allow(clippy::too_many_arguments)]
@@ -3169,8 +3378,10 @@ fn use_mesh_textures(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
+    mut changes: ResMut<PartChanges>,
     mut parts: Query<TexturedPart, Without<crate::surfaces::SurfaceShown>>,
 ) {
+    let _timed = TimedSync::dressing();
     // Other folders: the same names may be other pictures now, so waiting
     // parts look again. Files from the Hub: the pictures that couldn't be
     // read are looked for again; the ones showing stay.
@@ -3204,24 +3415,20 @@ fn use_mesh_textures(
         arrived = true;
         false
     });
-    let any_changed = parts.iter().any(|(_, t, a, _)| t.is_changed() || a.is_changed());
-    if !arrived && !any_changed {
-        return;
-    }
+    let mut due: Vec<Entity> = changes.of(part_changes::PICTURE | part_changes::LOOK).collect();
     if arrived {
         // Forget parts that are gone.
         cache.waiting.retain(|e| parts.contains(*e));
+        due.extend(cache.waiting.iter().copied());
     }
-    for (entity, texture, appearance, mut handle) in &mut parts {
-        let due =
-            texture.is_changed() || appearance.is_changed() || (arrived && cache.waiting.contains(&entity));
-        if !due {
-            continue;
-        }
+    for entity in due {
+        let Ok((texture, appearance, mut handle)) = parts.get_mut(entity) else { continue };
+        changes.also(entity, part_changes::MATERIAL);
         if texture.0.is_empty() {
             cache.waiting.remove(&entity);
-            if texture.is_changed() {
-                handle.0 = shared.get(&appearance, &textures, &mut materials);
+            let usual = shared.get(appearance, &textures, &mut materials);
+            if handle.0 != usual {
+                handle.0 = usual;
             }
             continue;
         }
@@ -3230,7 +3437,7 @@ fn use_mesh_textures(
             if picture.is_none() {
                 cache.drawn_waiting = true;
                 cache.waiting.insert(entity);
-                handle.0 = shared.get(&appearance, &textures, &mut materials);
+                handle.0 = shared.get(appearance, &textures, &mut materials);
                 continue;
             }
             picture
@@ -3249,22 +3456,22 @@ fn use_mesh_textures(
                     }
                     // Its colour until the picture is ready.
                     cache.waiting.insert(entity);
-                    handle.0 = shared.get(&appearance, &textures, &mut materials);
+                    handle.0 = shared.get(appearance, &textures, &mut materials);
                     continue;
                 }
             }
         };
         cache.waiting.remove(&entity);
         let Some(picture) = picture else {
-            handle.0 = shared.get(&appearance, &textures, &mut materials);
+            handle.0 = shared.get(appearance, &textures, &mut materials);
             continue;
         };
-        let key = (LookKey::of(&appearance), texture.0.clone());
+        let key = (LookKey::of(appearance), texture.0.clone());
         let material = cache
             .materials
             .entry(key)
             .or_insert_with(|| {
-                let mut material = material_for(&appearance, &textures);
+                let mut material = material_for(appearance, &textures);
                 let alpha = material.base_color.alpha();
                 material.base_color = Color::srgba(1.0, 1.0, 1.0, alpha);
                 material.base_color_texture = Some(picture);
@@ -4057,6 +4264,7 @@ struct SelfFade {
 
 /// Fades the player's own body as the camera comes in close, and hides it
 /// in first person. Held tools stay.
+#[allow(clippy::too_many_arguments)]
 fn hide_self_in_first_person(
     engine: NonSend<EngineState>,
     entities: Res<PartEntities>,
@@ -4064,6 +4272,7 @@ fn hide_self_in_first_person(
     mut faded: Local<std::collections::HashMap<Entity, (f32, f32)>>,
     mut parts: Query<&mut PartAppearance, With<PartLink>>,
     mut clusters: ResMut<crate::clusters::Clusters>,
+    mut changes: ResMut<PartChanges>,
     mut own: ResMut<SelfFade>,
 ) {
     let shown = rigs
@@ -4102,6 +4311,7 @@ fn hide_self_in_first_person(
             && appearance.transparency == *put
         {
             appearance.transparency = *own;
+            changes.note(*entity, part_changes::LOOK);
             clusters.keep_apart(*entity);
         }
         false
@@ -4115,6 +4325,7 @@ fn hide_self_in_first_person(
         let put = 1.0 - (1.0 - own) * (1.0 - fade);
         if appearance.transparency != put {
             appearance.transparency = put;
+            changes.note(entity, part_changes::LOOK);
             clusters.keep_apart(entity);
         }
         faded.insert(entity, (own, put));

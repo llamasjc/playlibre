@@ -4,6 +4,7 @@ use bevy::mesh::MeshTag;
 use bevy::prelude::*;
 use playlibre_instance::Material;
 
+use crate::part_changes::{self, PartChanges};
 use crate::view::{PartAppearance, PartLink, SharedMaterials};
 
 const ON: bool = cfg!(target_arch = "wasm32");
@@ -38,19 +39,21 @@ fn tag(look: &PartAppearance) -> MeshTag {
     MeshTag::new(TINTED | u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
 }
 
-#[allow(clippy::type_complexity)]
+type TintedPart =
+    (&'static PartAppearance, &'static MeshMaterial3d<StandardMaterial>, Option<&'static MeshTag>);
+
 pub(crate) fn tint_parts(
     mut commands: Commands,
     shared: Res<SharedMaterials>,
-    parts: Query<
-        (Entity, &PartAppearance, &MeshMaterial3d<StandardMaterial>, Option<&MeshTag>),
-        (With<PartLink>, Or<(Changed<PartAppearance>, Changed<MeshMaterial3d<StandardMaterial>>)>),
-    >,
+    changes: Res<PartChanges>,
+    parts: Query<TintedPart, With<PartLink>>,
 ) {
+    let _timed = crate::view::TimedSync::dressing();
     if !ON {
         return;
     }
-    for (entity, look, material, now) in &parts {
+    for entity in changes.of(part_changes::LOOK | part_changes::MATERIAL) {
+        let Ok((look, material, now)) = parts.get(entity) else { continue };
         let wanted = (tinted(look) && shared.holds(&plain(look), &material.0)).then(|| tag(look));
         match (now, wanted) {
             (Some(now), Some(wanted)) if now.value == wanted.value => {}
