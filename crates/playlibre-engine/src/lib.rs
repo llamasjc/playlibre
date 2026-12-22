@@ -90,6 +90,7 @@ mod snap;
 pub mod sound_effects;
 #[cfg(feature = "view")]
 pub mod sounds;
+mod sprites;
 #[cfg(feature = "view")]
 pub mod sun_rays;
 #[cfg(feature = "view")]

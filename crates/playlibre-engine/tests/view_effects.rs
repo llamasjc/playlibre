@@ -158,7 +158,7 @@ fn a_trail_remembers_where_it_was_and_forgets_it_in_time() {
         let x = i as f32;
         trail.record(i as f32 * 0.1, V::new(x, 0.0, 0.0), V::new(x, 1.0, 0.0), 0.5);
     }
-    let strip = trail.strip(0.9, 0.5);
+    let strip: Vec<_> = trail.strip(0.9, 0.5).collect();
     // Only the last half second is left, newest last and least faded.
     assert_eq!(strip.len(), 6, "{strip:?}");
     assert_eq!(strip.last().unwrap().0, V::new(9.0, 0.0, 0.0));
@@ -168,6 +168,15 @@ fn a_trail_remembers_where_it_was_and_forgets_it_in_time() {
         trail.record(i as f32 * 0.1, V::new(9.0, 0.0, 0.0), V::new(9.0, 1.0, 0.0), 0.5);
     }
     assert_eq!(trail.strip(1.9, 0.5).len(), 1);
+    // A thousand frames a second don't leave a thousand points.
+    let mut fast = TrailHistory::default();
+    for i in 0..1000 {
+        let at = V::new(i as f32, 0.0, 0.0);
+        fast.record(i as f32 * 0.001, at, at + V::Y, 2.0);
+    }
+    let strip: Vec<_> = fast.strip(0.999, 2.0).collect();
+    assert!((80..=92).contains(&strip.len()), "{}", strip.len());
+    assert_eq!(strip.last().unwrap().0, V::new(999.0, 0.0, 0.0));
 }
 
 #[test]
@@ -253,7 +262,7 @@ fn cloud_noise_repeats() {
 #[test]
 fn beams_bend_taper_and_repeat_their_pictures() {
     use bevy::math::Vec3 as V;
-    use playlibre_engine::view_effects::{BeamTextureMode, beam_mesh, beam_scroll};
+    use playlibre_engine::view_effects::{BeamTextureMode, beam_scroll, beam_strip};
     let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
     rt.run(
         "arc",
@@ -298,22 +307,12 @@ fn beams_bend_taper_and_repeat_their_pictures() {
     assert_eq!(beam.texture.as_deref(), Some("rbxasset://textures/arrow.png"));
     assert_eq!(beam.repeats(12.0), 6.0, "one picture every 2 studs");
 
-    let mesh = beam_mesh(beam, V::new(5.0, 2.0, 50.0));
-    assert_eq!(mesh.count_vertices(), 18);
-    let Some(bevy::mesh::VertexAttributeValues::Float32x3(corners)) =
-        mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_POSITION)
-    else {
-        panic!("corners");
-    };
-    let width = |i: usize| V::from(corners[i * 2]).distance(V::from(corners[i * 2 + 1]));
+    let strip = beam_strip(beam, V::new(5.0, 2.0, 50.0));
+    assert_eq!(strip.len(), 9);
+    let width = |i: usize| strip[i].0.distance(strip[i].1);
     assert!((width(0) - 1.0).abs() < 1e-3 && (width(8) - 3.0).abs() < 1e-3, "{} {}", width(0), width(8));
-    let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
-        mesh.attribute(bevy::mesh::Mesh::ATTRIBUTE_UV_0)
-    else {
-        panic!("uvs");
-    };
-    assert_eq!(uvs[0], [0.0, 0.0]);
-    assert!(uvs[16][0] > 5.0, "an arch is longer than 10 studs: {}", uvs[16][0]);
+    assert_eq!(strip[0].2, 0.0);
+    assert!(strip[8].2 > 5.0, "an arch is longer than 10 studs: {}", strip[8].2);
     assert!((beam_scroll(0.5, 3.0) - 0.5).abs() < 1e-6 && beam_scroll(-1.0, 0.25) == 0.75);
 
     // With no bend, it's one straight piece, whatever its Segments.

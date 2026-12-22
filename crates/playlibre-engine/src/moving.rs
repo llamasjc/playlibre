@@ -66,7 +66,8 @@ pub(crate) fn changed(entities: &[Entity], ticks: &[Tick], now: &SystemChangeTic
 }
 
 pub(crate) type Root = (&'static Transform, &'static mut GlobalTransform, Option<&'static Children>);
-pub(crate) type Node = (&'static Transform, &'static mut GlobalTransform, &'static ChildOf, Option<&'static Children>);
+pub(crate) type Node =
+    (&'static Transform, &'static mut GlobalTransform, &'static ChildOf, Option<&'static Children>);
 
 #[derive(Default)]
 pub(crate) struct Work {
