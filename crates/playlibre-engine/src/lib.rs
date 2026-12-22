@@ -33,6 +33,8 @@ pub mod effects;
 #[cfg(feature = "view")]
 mod etc;
 #[cfg(feature = "view")]
+mod finish;
+#[cfg(feature = "view")]
 mod grass;
 #[cfg(feature = "view")]
 mod highlights;

@@ -2428,13 +2428,13 @@ fn auto_quality(
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
     let temporal = quality.temporal();
-    let fxaa = bevy::anti_alias::fxaa::Fxaa {
-        enabled: quality.smoothing() && !quality.msaa() && !temporal,
-        ..default()
-    };
-    let cas = bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening {
-        enabled: quality.sharpen(),
-        sharpening_strength: if temporal { 0.6 } else { 0.4 },
+    let finish = crate::finish::Finish {
+        smooth: quality.smoothing() && !quality.msaa() && !temporal,
+        sharpness: match (quality.sharpen(), temporal) {
+            (false, _) => 0,
+            (true, true) => 60,
+            (true, false) => 40,
+        },
         denoise: !temporal,
     };
     for (entity, mut projection, mut samples, mut camera) in &mut cameras {
@@ -2442,7 +2442,7 @@ fn auto_quality(
             p.far = lens_reach(quality.view_distance(), p.fov);
         }
         let mut entity = commands.entity(entity);
-        entity.insert((quality.shadow_filter(), fxaa.clone(), cas.clone()));
+        entity.insert((quality.shadow_filter(), finish));
         if quality.ambient_occlusion() {
             entity.insert(ambient_occlusion());
         } else {
