@@ -3956,13 +3956,13 @@ impl PlaySession {
 
     /// Lets go of what the network side remembers about instances freed
     /// since (see [`tidy`](Self::tidy)).
-    pub(crate) fn tidy_link(&mut self) {
+    pub(crate) fn tidy_link(&mut self, freed: &[InstanceId]) {
         let Link::Client(joined) = &mut self.link else { return };
-        let tree = self.runtime.tree().borrow();
-        let alive = |id: &InstanceId| tree.is_destroyed(*id) == Ok(false);
-        joined.started.retain(alive);
-        joined.glide.retain(|id, _| alive(id));
-        joined.motion_at.retain(|id, _| alive(id));
+        for id in freed {
+            joined.started.remove(id);
+            joined.glide.remove(id);
+            joined.motion_at.remove(id);
+        }
     }
 
     /// Whether this joined game lost its connection in a way worth trying

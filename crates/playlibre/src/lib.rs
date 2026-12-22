@@ -1078,6 +1078,8 @@ fn fit_window(
 #[cfg(feature = "app")]
 fn match_window(
     _main_thread: bevy::ecs::system::NonSendMarker,
+    time: Res<Time<Real>>,
+    mut asked: Local<f32>,
     mut off: Local<u32>,
     mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
@@ -1093,6 +1095,12 @@ fn match_window(
             }
         });
     }
+    // On X11 the frame waits for the window server's answer, so not every frame.
+    *asked += time.delta_secs();
+    if *asked < 0.1 {
+        return;
+    }
+    *asked = 0.0;
     let Some(size) =
         bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
     else {
@@ -1106,7 +1114,7 @@ fn match_window(
         return;
     }
     *off += 1;
-    if *off >= 30 {
+    if *off >= 5 {
         *off = 0;
         window.resolution.set_physical_resolution(size.width, size.height);
     }

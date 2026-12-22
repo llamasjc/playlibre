@@ -166,8 +166,12 @@ pub struct Blast {
 
 /// How long an explosion's flash lasts, in seconds.
 pub const BLAST_TIME: f32 = 0.6;
-/// How many steps apart destroyed instances are freed (see `PlaySession::tidy`).
+/// Destroyed instances are freed once every this many steps (see
+/// `PlaySession::tidy`).
 const TIDY_EVERY: u32 = 300;
+/// How many of those steps share the work of finding them (the first ones),
+/// and how many that of freeing them (the last ones).
+const TIDY_SPREAD: u32 = 100;
 
 /// Seconds after a jump sound before another jump makes one.
 const JUMP_QUIET: f32 = 0.35;
@@ -386,9 +390,11 @@ pub struct PlaySession {
     pub(crate) exploded: std::collections::HashSet<InstanceId>,
     /// Humanoids whose Died event has fired (it fires once).
     pub(crate) died: std::collections::HashSet<InstanceId>,
-    /// Steps since destroyed instances were last freed, and those that
-    /// were destroyed then (see [`tidy`](Self::tidy)).
+    /// Which of the [`TIDY_EVERY`] steps is next, how far through the tree
+    /// destroyed instances were looked for, and those found (see
+    /// [`tidy`](Self::tidy)).
     tidy_steps: u32,
+    tidied_to: usize,
     pub(crate) changes: Vec<playlibre_instance::Change>,
     doomed: Vec<InstanceId>,
     graphics_level: Option<Option<u8>>,
@@ -479,6 +485,7 @@ impl PlaySession {
             exploded: Default::default(),
             died: Default::default(),
             tidy_steps: 0,
+            tidied_to: 0,
             changes: Vec::new(),
             doomed: Vec::new(),
             graphics_level: None,
@@ -2226,39 +2233,47 @@ impl PlaySession {
     /// is in its cycle, which can be thousands).
     pub fn free_unused_now(&mut self) {
         self.runtime.collect_garbage();
-        // The first pass frees what was already waiting and notes the
-        // rest; the second frees those.
-        for _ in 0..2 {
-            self.tidy_steps = TIDY_EVERY;
-            self.tidy();
-        }
+        self.doomed.clear();
+        let doomed = self.runtime.tree().borrow().destroyed();
+        self.free(doomed);
     }
 
     /// Frees what the game destroyed, every [`TIDY_EVERY`] steps: a game
     /// that keeps making and destroying things (bullets, effects, players'
     /// characters) otherwise kept every one of them for as long as it ran,
     /// on the host and on every joined computer. An instance goes only
-    /// once it was already destroyed at the last look (so everything that
-    /// runs each frame, like the renderer, has seen it go) and no script
+    /// some steps after it was found destroyed (so everything that runs
+    /// each frame, like the renderer, has seen it go) and once no script
     /// can still reach it.
+    ///
+    /// A big game has tens of thousands of instances to look through, which
+    /// in one go made a frame late every few seconds, so each step does a
+    /// small share.
     fn tidy(&mut self) {
-        self.tidy_steps += 1;
-        if self.tidy_steps < TIDY_EVERY {
-            return;
+        let step = self.tidy_steps;
+        self.tidy_steps = (step + 1) % TIDY_EVERY;
+        if step < TIDY_SPREAD {
+            let tree = self.runtime.tree().borrow();
+            let from = if step == 0 { 0 } else { self.tidied_to };
+            self.tidied_to = from + tree.len_slots().div_ceil(TIDY_SPREAD as usize);
+            self.doomed.extend(tree.destroyed_in(from..self.tidied_to));
+        } else if step >= TIDY_EVERY - TIDY_SPREAD && !self.doomed.is_empty() {
+            let share = self.doomed.len().div_ceil((TIDY_EVERY - step) as usize);
+            let share = self.doomed.split_off(self.doomed.len() - share);
+            self.free(share);
         }
-        self.tidy_steps = 0;
-        let doomed = std::mem::take(&mut self.doomed);
+    }
+
+    /// Frees those of `doomed` (destroyed instances) that no script can reach.
+    fn free(&mut self, mut doomed: Vec<InstanceId>) {
         let held = self.runtime.held(&doomed);
-        let free: Vec<InstanceId> = doomed.into_iter().filter(|id| !held.contains(id)).collect();
-        let tree = self.runtime.tree().clone();
-        let mut t = tree.borrow_mut();
-        t.purge(&free);
-        self.doomed = t.destroyed();
-        let gone = |id: &InstanceId| t.is_destroyed(*id).unwrap_or(true);
-        self.exploded.retain(|id| !gone(id));
-        self.died.retain(|id| !gone(id));
-        drop(t);
-        self.tidy_link();
+        doomed.retain(|id| !held.contains(id));
+        self.runtime.tree().borrow_mut().purge(&doomed);
+        for id in &doomed {
+            self.exploded.remove(id);
+            self.died.remove(id);
+        }
+        self.tidy_link(&doomed);
     }
 
     /// Fires the Changed events of what scripts changed this frame, and of
