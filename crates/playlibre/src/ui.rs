@@ -329,6 +329,8 @@ pub fn editor_ui(
             && let Some(q) = quality.as_mut()
         {
             q.weak_card();
+            // Handed over now: Home returns before the end.
+            asks.quality = quality.clone();
         }
         if format!("{:?}", info.device_type) == "Cpu" {
             if let Some(q) = quality.as_mut() {
