@@ -482,16 +482,12 @@ fn now_ms() -> f64 {
 
 /// A new version name, always later than the last one handed out.
 fn next_version() -> String {
-    thread_local! {
-        static LAST: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
-    }
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
     let micros =
         web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-    let n = LAST.with(|last| {
-        let n = micros.max(last.get() + 1);
-        last.set(n);
-        n
-    });
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let n = micros.max(*last + 1);
+    *last = n;
     format!("{n:016X}.0000000001.0001")
 }
 
