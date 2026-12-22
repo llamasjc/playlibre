@@ -323,6 +323,13 @@ pub fn editor_ui(
     {
         editor.graphics_adapter = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
         log(engine, LogLevel::Info, format!("Graphics: {}", editor.graphics_adapter));
+        let integrated = format!("{:?}", info.device_type) == "IntegratedGpu";
+        if !crate::MOBILE
+            && playlibre_engine::view::slow_card(&info.name, integrated)
+            && let Some(q) = quality.as_mut()
+        {
+            q.weak_card();
+        }
         if format!("{:?}", info.device_type) == "Cpu" {
             if let Some(q) = quality.as_mut() {
                 q.software();
@@ -867,7 +874,9 @@ pub fn editor_ui(
             if let Some(session) = engine.session.as_mut() {
                 let adapter = editor.graphics_adapter.clone();
                 let level = quality.as_ref().map_or_else(String::new, |q| {
-                    format!("{}{}", q.level, if q.auto { " (auto)" } else { "" })
+                    let auto = if q.auto { " (auto)" } else { "" };
+                    let share = q.render_share() * 100.0;
+                    format!("{}{auto}, 3D view at {share:.0}% of the window's width", q.level)
                 });
                 let about = || {
                     let tree = tree_rc.borrow();
@@ -1386,8 +1395,10 @@ pub fn editor_ui(
         );
         let view = full_bleed(central, ctx.content_rect(), ctx.viewport_rect());
         let min = UVec2::new((view.min.x * scale) as u32, (view.min.y * scale) as u32);
-        let max =
-            UVec2::new(((view.max.x * scale) as u32).min(width), ((view.max.y * scale) as u32).min(height));
+        // Rounded up like the picture: a last pixel left out is a sky-blue
+        // line along the edge once the picture is stretched.
+        let end = |at: f32| (at * scale - 0.01).ceil() as u32;
+        let max = UVec2::new(end(view.max.x).min(width), end(view.max.y).min(height));
         if max.x > min.x + 8 && max.y > min.y + 8 {
             asks.view = Some(Viewport { physical_position: min, physical_size: max - min, ..default() });
         }
