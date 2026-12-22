@@ -4223,7 +4223,10 @@ fn server_id(path: &std::path::Path) -> String {
     format!("{}-{}-{}-{}-{}", x(0..4), x(4..6), x(6..8), x(8..10), x(10..16))
 }
 
-fn data_path(editor: &Editor) -> PathBuf {
+pub(crate) fn data_path(editor: &Editor) -> PathBuf {
+    if let Some(copy) = crate::bench::saved_data() {
+        return copy;
+    }
     match &editor.file {
         Some(file) => file.with_extension("data.json"),
         None => games_dir().join("unsaved.data.json"),
@@ -4406,6 +4409,17 @@ pub(crate) fn resume(engine: &mut EngineState, editor: &mut Editor, now: f64) {
     if std::mem::take(&mut editor.resume_play) && engine.session.is_none() {
         apply(Action::Play, engine, editor, now);
     }
+}
+
+/// Starts the open game for `playlibre bench`, as Play on Home does (the
+/// game's server on a thread of its own) or, `in_editor`, as the editor's
+/// Play button does; the 3D view fills the window either way.
+pub(crate) fn play_for_bench(engine: &mut EngineState, editor: &mut Editor, now: f64, in_editor: bool) {
+    editor.menu.open = !in_editor;
+    apply(Action::Play, engine, editor, now);
+    editor.player_mode = true;
+    editor.joined_from_editor = false;
+    editor.menu.open = false;
 }
 
 const KEEP_DATA_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -6714,12 +6728,21 @@ pub fn speed_report_path() -> std::path::PathBuf {
 }
 
 impl Stats {
+    /// Seconds spent building the UI since the last call, for `bench`.
+    pub(crate) fn take_ui_seconds(&mut self) -> f64 {
+        std::mem::take(&mut self.report.ui_seconds)
+    }
+
     fn update(
         &mut self,
         session: &mut playlibre_engine::PlaySession,
         dt: f32,
         about: impl FnOnce() -> String,
     ) {
+        // A benchmark adds up the times itself (see `bench`).
+        if crate::bench::plan().is_some() {
+            return;
+        }
         // A loading screen (3D rendering off) gets a report of its own, from
         // start to end, put in the Output when it goes: what took the time.
         let loading = !playlibre_script::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed);

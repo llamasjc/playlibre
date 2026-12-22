@@ -89,6 +89,8 @@ fn main_ended(mut at: ResMut<MainBegan>) {
 /// (with VSync on, for its next refresh): waiting, not work.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Split {
+    /// How many frames the render thread drew.
+    pub frames: u64,
     pub main: f64,
     pub render: f64,
     pub screen_wait: f64,
@@ -100,6 +102,7 @@ pub fn take_split() -> Split {
     let render_all = per(RENDER_NANOS.swap(0, Ordering::Relaxed), render_frames);
     let wait = per(WAIT_NANOS.swap(0, Ordering::Relaxed), render_frames);
     Split {
+        frames: render_frames,
         main: per(MAIN_NANOS.swap(0, Ordering::Relaxed), MAIN_FRAMES.swap(0, Ordering::Relaxed)),
         render: (render_all - wait).max(0.0),
         screen_wait: wait.min(render_all),

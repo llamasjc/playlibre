@@ -58,6 +58,17 @@ usage:
       --net <weather>          joined over a bad network: stormy, awful or
                                <ms>/<jitter ms>/<loss %>
       --seconds <n>            how long to play (default 60)
+  playlibre bench <game>        play a game in a window and measure the frame
+                               rate at each graphics level, saved as bench.txt
+                               in the logs folder
+      --levels <list>          only these levels, such as 1,6,10
+      --seconds <n>            how long each level is measured, twice (default 8)
+      --warm <n>               how long to play before measuring (default 60)
+      --settle <n>             how long to wait after a change of level (default 3)
+      --size <w>x<h>           a window of this size instead of the whole screen
+      --press <letter>         tap this key first, to pick one of the game's views
+      --editor                 play as the editor's Play button does
+      --out <file>             where to save the report
   playlibre help                show this
 ";
 

@@ -16,6 +16,11 @@ pub fn seconds() -> Option<Duration> {
     text.trim().parse::<f64>().ok().filter(|s| *s > 0.0).map(Duration::from_secs_f64)
 }
 
+/// Whether this run leaves the computer alone: a launch check or a benchmark.
+pub fn quiet() -> bool {
+    seconds().is_some() || crate::bench::plan().is_some()
+}
+
 #[derive(Resource)]
 struct Smoke {
     began: Instant,
