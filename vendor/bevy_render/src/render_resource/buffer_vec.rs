@@ -942,6 +942,18 @@ where
         index
     }
 
+    /// Pushes each of the given elements to the buffer, as [`Self::push_init`]
+    /// does.
+    pub fn extend_init(&mut self, values: impl IntoIterator<Item = T>) {
+        debug_assert_eq!(self.uninit_element_count, 0);
+        self.values.extend(values);
+    }
+
+    /// Returns the elements that the CPU initialized.
+    pub fn values(&self) -> &[T] {
+        &self.values
+    }
+
     /// Pushes the given number of uninitialized elements to the end of the list
     /// and returns the index of the first such element that was pushed.
     ///

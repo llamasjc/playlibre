@@ -785,7 +785,7 @@ pub struct GpuRenderBinnedMeshInstance {
     /// This is the index tracked by [`RenderMultidrawableBatchSet::bins`].
     ///
     /// This should be a [`RenderBinIndex`], but `encase` doesn't support that
-    bin_index: u32,
+    pub(crate) bin_index: u32,
 }
 
 /// Information that we keep about an entity currently within a bin.
@@ -878,11 +878,6 @@ pub struct BinnedRenderPhaseBatchSet<BK> {
     pub(crate) batch_count: u32,
     /// The index of the batch set in the GPU buffer.
     pub(crate) index: u32,
-    /// The index of the first preprocessing work item for this batch set in the
-    /// preprocessing work item buffer.
-    pub(crate) first_work_item_index: u32,
-    pub(crate) first_indirect_parameters_index: u32,
-    pub(crate) first_output_mesh_uniform_index: u32,
 }
 
 impl<BK> BinnedRenderPhaseBatchSets<BK> {
@@ -1649,14 +1644,6 @@ where
                     )
                         .in_set(RenderSystems::PrepareResourcesBatchPhases)
                         .ambiguous_with(RenderSystems::PrepareResourcesBatchPhases),
-                    gpu_preprocessing::write_binned_instance_buffers::<BPI, GFBD>
-                        .run_if(
-                            resource_exists::<
-                                BatchedInstanceBuffers<GFBD::BufferData, GFBD::BufferInputData>,
-                            >,
-                        )
-                        .in_set(RenderSystems::PrepareResourcesWritePhaseBuffers)
-                        .ambiguous_with(RenderSystems::PrepareResourcesWritePhaseBuffers),
                     gpu_preprocessing::collect_buffers_for_phase::<BPI, GFBD>
                         .run_if(
                             resource_exists::<
