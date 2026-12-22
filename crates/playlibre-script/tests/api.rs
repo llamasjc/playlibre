@@ -2595,3 +2595,59 @@ fn bulk_moves_stop_at_nothing() {
     }
     assert!(printed(&rt).iter().any(|l| l == "done"));
 }
+
+#[test]
+fn the_app_hears_which_of_its_own_parts_scripts_turned_off() {
+    let rt = runtime();
+    assert!(rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+    let set = |kind: &str, on: bool| {
+        run(&rt, &format!("game:GetService('StarterGui'):SetCoreGuiEnabled(Enum.CoreGuiType.{kind}, {on})"));
+    };
+    set("Chat", false);
+    assert!(!rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+    set("All", false);
+    assert!(!rt.core_gui_enabled("Chat") && !rt.core_gui_enabled("PlayerList"));
+    set("PlayerList", true);
+    assert!(!rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+}
+
+#[test]
+fn scripts_hear_when_a_gui_object_was_drawn_elsewhere() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = workspace
+        for _, name in { "A", "B" } do
+            local frame = Instance.new("Frame")
+            frame.Name = name
+            frame.Parent = gui
+            for _, what in { "AbsoluteSize", "AbsolutePosition" } do
+                frame:GetPropertyChangedSignal(what):Connect(function() print(name, what) end)
+            end
+        end
+        "#,
+    );
+    let find = |name: &str| {
+        let tree = rt.tree().borrow();
+        tree.descendants(tree.workspace()).unwrap().into_iter().find(|id| tree.name(*id).ok() == Some(name))
+    };
+    let (a, b) = (find("A").unwrap(), find("B").unwrap());
+    let draw = |rects: &[(playlibre_instance::InstanceId, [f32; 4])]| {
+        rt.set_gui_rects(rects.to_vec());
+        printed(&rt)
+    };
+    let (at, wide, away) = ([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 20.0, 10.0], [5.0, 0.0, 10.0, 10.0]);
+    assert!(draw(&[(a, at), (b, at)]).is_empty());
+    assert!(draw(&[(a, at), (b, at)]).is_empty());
+    assert_eq!(draw(&[(a, wide), (b, away)]), vec!["A AbsoluteSize", "B AbsolutePosition"]);
+    // In another order, and with one gone and back again.
+    assert_eq!(draw(&[(b, at), (a, wide)]), vec!["B AbsolutePosition"]);
+    assert!(draw(&[(b, at)]).is_empty());
+    assert!(draw(&[(b, at), (a, at)]).is_empty());
+    // One drawn twice counts where it was last.
+    assert!(draw(&[(a, wide), (b, at), (a, at)]).is_empty());
+    assert!(draw(&[(a, away), (b, at), (a, at)]).is_empty());
+    assert_eq!(draw(&[(b, at), (a, wide)]), vec!["A AbsoluteSize"]);
+}

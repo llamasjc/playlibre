@@ -105,6 +105,16 @@ pub fn paint(ctx: &Context) {
     });
 }
 
+/// Whether any of `shapes` has emoji in it, which [`paint`] would draw.
+pub fn any(ctx: &Context, shapes: &[ClippedShape]) -> bool {
+    let Some(pack) = pack() else { return false };
+    let mut pictures = Vec::new();
+    shapes.iter().any(|s| {
+        find(&s.shape, pack, ctx.pixels_per_point(), &mut pictures);
+        !pictures.is_empty()
+    })
+}
+
 fn find(shape: &Shape, pack: &Pack, scale: f32, out: &mut Vec<(String, usize, Rect, Color32)>) {
     match shape {
         Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, pack, scale, out)),

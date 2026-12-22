@@ -62,6 +62,8 @@ mod groups;
 #[cfg(feature = "app")]
 mod gui;
 #[cfg(feature = "app")]
+mod gui_pieces;
+#[cfg(feature = "app")]
 mod history;
 mod hosting;
 mod hub_assets;

@@ -1315,6 +1315,18 @@ thread_local! {
     static COVER: std::cell::Cell<(Rect, bool)> = const { std::cell::Cell::new((Rect::NOTHING, false)) };
 }
 
+/// Notes that something solid covers the whole view.
+pub(crate) fn cover() {
+    COVER.set((COVER.get().0, true));
+}
+
+/// Whether something noted so far covers it, starting over.
+pub(crate) fn take_cover() -> bool {
+    let (area, covered) = COVER.get();
+    COVER.set((area, false));
+    covered
+}
+
 /// Draws every enabled screen GUI inside `container` over `area`, and
 /// returns the topmost GUI object under the pointer.
 pub fn draw(
@@ -1329,7 +1341,7 @@ pub fn draw(
     let painter = ui.painter().with_clip_rect(area);
     let mut hit = None;
     // Higher DisplayOrder is drawn later, on top.
-    let mut screens: Vec<InstanceId> = tree
+    let screens: Vec<InstanceId> = tree
         .children(container)
         .unwrap_or_default()
         .iter()
@@ -1342,7 +1354,8 @@ pub fn draw(
         Some(&PropertyValue::Number(n)) => n,
         _ => 0.0,
     };
-    screens.sort_by(|a, b| order(*a).total_cmp(&order(*b)));
+    let mut screens: Vec<(f64, InstanceId)> = screens.into_iter().map(|s| (order(s), s)).collect();
+    screens.sort_by(|a, b| a.0.total_cmp(&b.0));
     boxes.under.clear();
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     FONTS.set(fonts_key(ui.ctx()));
@@ -1351,15 +1364,27 @@ pub fn draw(
     sizes_on(tree);
     // Offsets, text sizes and the top bar are in the game's pixels.
     let px = gui_px(ui.ctx());
-    for screen in screens {
+    crate::gui_pieces::begin(ui.ctx(), {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = foldhash::fast::FixedState::with_seed(0x51).build_hasher();
+        (tree as *const InstanceTree as usize, FONTS.get(), painter.layer_id()).hash(&mut h);
+        (boxes.typing, boxes.navigated, selected).hash(&mut h);
+        [ui.ctx().pixels_per_point(), px].map(f32::to_bits).hash(&mut h);
+        [area.min.x, area.min.y, area.max.x, area.max.y].map(f32::to_bits).hash(&mut h);
+        h.finish()
+    });
+    for (_, screen) in screens {
         let k = own_scale(tree, screen) * px;
         let mut screen_area = area;
         if !ignores_inset(tree, screen) {
             screen_area.min.y = (area.min.y + GUI_INSET * px).min(area.max.y);
         }
         print_tree(tree, screen);
-        draw_children(&painter, tree, screen, screen_area, k, pointer, selected, &mut hit, boxes);
+        crate::gui_pieces::piece(&painter, screen, screen_area, k, pointer, &mut hit, boxes, |hit, boxes| {
+            draw_children(&painter, tree, screen, screen_area, k, pointer, selected, hit, boxes)
+        });
     }
+    crate::gui_pieces::end();
     sizes_off();
     playlibre_engine::view::VIEW_COVERED.store(COVER.get().1, std::sync::atomic::Ordering::Relaxed);
     // The reference platform measures AbsolutePosition from just below the top bar.
@@ -1663,7 +1688,9 @@ fn draw_image(
     {
         name = hover.clone();
     }
-    let Some((texture, picture)) = crate::images::texture(painter.ctx(), &name) else { return };
+    let found = crate::images::texture(painter.ctx(), &name);
+    crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, found));
+    let Some((texture, picture)) = found else { return };
     let scale = match tree.get_enum(id, Property::ScaleType) {
         Some(playlibre_instance::EnumValue::ScaleType(s)) => s,
         _ => playlibre_instance::ScaleType::Stretch,
@@ -1824,273 +1851,275 @@ fn draw_children_now(
     boxes: &mut TextBoxes,
 ) -> Option<Rect> {
     // Whether all of it is out of sight, and where it could draw.
+    let mut all = Some(Rect::NOTHING);
+    for (child, class, r) in arrange_scaled(tree, parent, rect, scale).iter() {
+        let one = crate::gui_pieces::piece(painter, child, r, scale, pointer, hit, boxes, |hit, boxes| {
+            draw_child(painter, tree, (child, class, r), scale, pointer, selected, hit, boxes)
+        });
+        all = all.zip(one).map(|(all, one)| all.union(one));
+    }
+    all
+}
+
+/// Draws the GUI object `child`, which is at `r`, and everything in it.
+/// Gives back where it could have drawn when all of it is out of sight.
+#[allow(clippy::too_many_arguments)]
+fn draw_child(
+    painter: &egui::Painter,
+    tree: &InstanceTree,
+    (child, class, r): (InstanceId, ClassKind, Rect),
+    scale: f32,
+    pointer: Option<Pos2>,
+    selected: Option<InstanceId>,
+    hit: &mut GuiHit,
+    boxes: &mut TextBoxes,
+) -> Option<Rect> {
     let mut unseen = true;
     let mut reaches = Rect::NOTHING;
     let mut add = |more: Option<Rect>, reaches: &mut Rect| match more {
         Some(r) => *reaches = reaches.union(r),
         None => unseen = false,
     };
-    for (child, class, r) in arrange_scaled(tree, parent, rect, scale).iter() {
-        // The child and what's in it are under its own UI scale too.
-        let k = scale * own_scale(tree, child);
-        boxes.rects.push((child, r));
-        // A canvas group draws itself and everything in it as one picture:
-        // faded by GroupTransparency, tinted by GroupColor3, cut to its box.
-        let group = canvas_group(tree, child);
-        let group_painter;
-        let painter = match group {
-            Some((_, fade)) => {
-                let mut p = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-                p.multiply_opacity(fade);
-                group_painter = p;
-                &group_painter
-            }
-            None => painter,
-        };
-        let first_shape =
-            group.map(|_| painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx()));
-        let rotation = match extra(tree, child, "Rotation") {
-            Some(&PropertyValue::Number(n)) if n != 0.0 => n as f32,
-            _ => 0.0,
-        };
-        let turn = (rotation != 0.0).then(|| {
-            let start = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-            (start, painter.clip_rect())
-        });
-        // Only what shows (inside any clipping frame) can be pointed at.
-        let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
-        let takes_input = class.is_button()
-            || class == ClassKind::TextBox
-            || matches!(extra(tree, child, "Active"), Some(&PropertyValue::Bool(true)));
+    // The child and what's in it are under its own UI scale too.
+    let k = scale * own_scale(tree, child);
+    boxes.rects.push((child, r));
+    // A canvas group draws itself and everything in it as one picture:
+    // faded by GroupTransparency, tinted by GroupColor3, cut to its box.
+    let group = canvas_group(tree, child);
+    let group_painter;
+    let painter = match group {
+        Some((_, fade)) => {
+            let mut p = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+            p.multiply_opacity(fade);
+            group_painter = p;
+            &group_painter
+        }
+        None => painter,
+    };
+    let first_shape = group.map(|_| painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx()));
+    let rotation = match extra(tree, child, "Rotation") {
+        Some(&PropertyValue::Number(n)) if n != 0.0 => n as f32,
+        _ => 0.0,
+    };
+    let turn = (rotation != 0.0).then(|| {
+        let start = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+        (start, painter.clip_rect())
+    });
+    // What's in it is turned or tinted as a whole once it's all drawn.
+    let altered = turn.is_some() || group.is_some_and(|(tint, _)| tint != Color3::WHITE);
+    // Only what shows (inside any clipping frame) can be pointed at.
+    let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
+    let takes_input = class.is_button()
+        || class == ClassKind::TextBox
+        || matches!(extra(tree, child, "Active"), Some(&PropertyValue::Bool(true)));
+    if takes_input {
+        // Where it shows (nowhere when it's clipped away entirely).
+        let shows = r.intersect(painter.clip_rect());
+        boxes.inputs.push((child, class, if shows.is_positive() { shows } else { Rect::NOTHING }));
+    }
+    crate::gui_pieces::note_point(child, class, r.intersect(painter.clip_rect()), takes_input);
+    if hovered {
+        boxes.under.push(child);
+        *hit = Some((child, class));
         if takes_input {
-            // Where it shows (nowhere when it's clipped away entirely).
-            let shows = r.intersect(painter.clip_rect());
-            boxes.inputs.push((child, class, if shows.is_positive() { shows } else { Rect::NOTHING }));
+            boxes.input = Some((child, class));
         }
-        if hovered {
-            boxes.under.push(child);
-            *hit = Some((child, class));
-            if takes_input {
-                boxes.input = Some((child, class));
-            }
-        }
+    }
 
-        let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
-        let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
-        let turned = turn.is_some();
-        let shadows = shadows_of(tree, child, r, k);
-        let mut reach = if turned {
-            Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
-        } else {
-            r.expand(border.max(0.0) + stroke.map_or(0.0, |s| s.1.max(0.0)) + 2.0)
-        };
-        for shadow in &shadows {
-            reach = reach.union(shadow.rect.expand(shadow.blur));
+    let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
+    let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
+    let turned = turn.is_some();
+    let shadows = shadows_of(tree, child, r, k);
+    let mut reach = if turned {
+        Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
+    } else {
+        r.expand(border.max(0.0) + stroke.map_or(0.0, |s| s.1.max(0.0)) + 2.0)
+    };
+    for shadow in &shadows {
+        reach = reach.union(shadow.rect.expand(shadow.blur));
+    }
+    if class == ClassKind::TextBox {
+        boxes.found.push((child, r));
+    }
+    reaches = reaches.union(reach);
+    if reach.intersects(painter.clip_rect()) {
+        add(None, &mut reaches);
+        let round = rounding(tree, child, r, k);
+        let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
+        // A solid frame over the whole screen hides the 3D view (see `COVER`).
+        if alpha >= 0.999
+            && group.is_none_or(|(_, fade)| fade >= 0.999)
+            && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
+            && r.expand(1.0).contains_rect(COVER.get().0)
+            && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
+        {
+            cover();
         }
+        let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
+        if class.is_button() && hovered {
+            background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
+        }
+        for shadow in shadows.iter().filter(|s| s.shape && !s.inset) {
+            shadow.draw_behind(painter, r, round);
+        }
+        if alpha > 0.0 {
+            match gradient_of(tree, child) {
+                Some(g) => fill_gradient(painter, r, round, background, alpha, &g),
+                None => {
+                    painter.rect_filled(r, round, color(background, alpha));
+                }
+            }
+        }
+        if border > 0.0 && alpha > 0.0 {
+            let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
+            let side = stroke_side(extra_enum(tree, child, "BorderMode"));
+            painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), side);
+        }
+        for shadow in shadows.iter().filter(|s| s.shape && s.inset) {
+            shadow.draw_inside(painter, r, round);
+        }
+        let (boxed, side) = stroke_mode(tree, child);
+        let on_text = is_text(class) && !boxed;
+        if let Some((c, width)) = stroke.filter(|_| !on_text) {
+            painter.rect_stroke(r, round, Stroke::new(width, c), side);
+        }
+        if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
+            crate::viewport_frame::draw(painter, tree, child, r);
+        }
+        if class == ClassKind::Frame && crate::video_frame::is_video(tree, child) {
+            crate::gui_pieces::note_moving();
+            crate::video_frame::draw(painter, tree, child, r);
+        }
+        let action_image = class == ClassKind::TextLabel && action_image(tree, child).is_some();
+        if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) || action_image {
+            draw_image(
+                painter,
+                tree,
+                child,
+                padded(tree, child, r, k),
+                round,
+                class == ClassKind::ImageButton && hovered,
+                class == ClassKind::ImageButton && hovered,
+            );
+        }
+        let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
+        let mut text_color =
+            tree.get_color(child, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
+        let mut text = tree.get_string(child, Property::Text).unwrap_or_default().to_owned();
+        let mut text_alpha = 1.0 - tree.get_number(child, Property::TextTransparency).unwrap_or(0.0) as f32;
         if class == ClassKind::TextBox {
-            boxes.found.push((child, r));
+            if boxes.typing == Some(child) {
+                text.clear();
+            } else if text.is_empty() {
+                text = tree.get_string(child, Property::PlaceholderText).unwrap_or_default().to_owned();
+                match extra_color(tree, child, "PlaceholderColor3") {
+                    Some(c) => text_color = c,
+                    None => text_alpha *= 0.45,
+                }
+            }
         }
-        reaches = reaches.union(reach);
-        if reach.intersects(painter.clip_rect()) {
-            add(None, &mut reaches);
-            let round = rounding(tree, child, r, k);
-            let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
-            // A solid frame over the whole screen hides the 3D view (see `COVER`).
-            if alpha >= 0.999
-                && group.is_none_or(|(_, fade)| fade >= 0.999)
-                && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
-                && r.expand(1.0).contains_rect(COVER.get().0)
-                && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
-            {
-                COVER.set((COVER.get().0, true));
-            }
-            let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
-            if class.is_button() && hovered {
-                background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
-            }
-            for shadow in shadows.iter().filter(|s| s.shape && !s.inset) {
-                shadow.draw_behind(painter, r, round);
-            }
-            if alpha > 0.0 {
-                match gradient_of(tree, child) {
-                    Some(g) => fill_gradient(painter, r, round, background, alpha, &g),
-                    None => {
-                        painter.rect_filled(r, round, color(background, alpha));
-                    }
-                }
-            }
-            if border > 0.0 && alpha > 0.0 {
-                let c = tree.get_color(child, Property::BorderColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
-                let side = stroke_side(extra_enum(tree, child, "BorderMode"));
-                painter.rect_stroke(r, round, Stroke::new(border, color(c, alpha)), side);
-            }
-            for shadow in shadows.iter().filter(|s| s.shape && s.inset) {
-                shadow.draw_inside(painter, r, round);
-            }
-            let (boxed, side) = stroke_mode(tree, child);
-            let on_text = is_text(class) && !boxed;
-            if let Some((c, width)) = stroke.filter(|_| !on_text) {
-                painter.rect_stroke(r, round, Stroke::new(width, c), side);
-            }
-            if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
-                crate::viewport_frame::draw(painter, tree, child, r);
-            }
-            if class == ClassKind::Frame && crate::video_frame::is_video(tree, child) {
-                crate::video_frame::draw(painter, tree, child, r);
-            }
-            let action_image = class == ClassKind::TextLabel && action_image(tree, child).is_some();
-            if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) || action_image {
-                draw_image(
-                    painter,
-                    tree,
-                    child,
-                    padded(tree, child, r, k),
-                    round,
-                    class == ClassKind::ImageButton && hovered,
-                    class == ClassKind::ImageButton && hovered,
-                );
-            }
-            let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
-            let mut text_color =
-                tree.get_color(child, Property::TextColor).unwrap_or(Color3::new(0.1, 0.16, 0.2));
-            let mut text = tree.get_string(child, Property::Text).unwrap_or_default().to_owned();
-            let mut text_alpha =
-                1.0 - tree.get_number(child, Property::TextTransparency).unwrap_or(0.0) as f32;
-            if class == ClassKind::TextBox {
-                if boxes.typing == Some(child) {
-                    text.clear();
-                } else if text.is_empty() {
-                    text = tree.get_string(child, Property::PlaceholderText).unwrap_or_default().to_owned();
-                    match extra_color(tree, child, "PlaceholderColor3") {
-                        Some(c) => text_color = c,
-                        None => text_alpha *= 0.45,
-                    }
-                }
-            }
-            let inner = padded(tree, child, r, k);
-            if !text.is_empty() && text_alpha > 0.0 && !action_image {
-                let outline = stroke.filter(|_| on_text).or_else(|| {
-                    text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
-                });
-                for shadow in shadows.iter().filter(|s| !s.shape) {
-                    // A text shadow is the text again, moved and in the shadow's colour.
-                    let [cr, cg, cb, ca] = shadow.colour.to_srgba_unmultiplied();
-                    let faded = (ca as f32 / 255.0) * text_alpha;
-                    let colour = Color32::from_rgba_unmultiplied(cr, cg, cb, (faded * 255.0).round() as u8);
-                    draw_text(
-                        painter,
-                        r.translate(shadow.offset),
-                        tree,
-                        child,
-                        inner.translate(shadow.offset),
-                        text.clone(),
-                        size,
-                        colour,
-                        None,
-                        k,
-                    );
-                }
+        let inner = padded(tree, child, r, k);
+        if !text.is_empty() && text_alpha > 0.0 && !action_image {
+            let outline = stroke.filter(|_| on_text).or_else(|| {
+                text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
+            });
+            for shadow in shadows.iter().filter(|s| !s.shape) {
+                // A text shadow is the text again, moved and in the shadow's colour.
+                let [cr, cg, cb, ca] = shadow.colour.to_srgba_unmultiplied();
+                let faded = (ca as f32 / 255.0) * text_alpha;
+                let colour = Color32::from_rgba_unmultiplied(cr, cg, cb, (faded * 255.0).round() as u8);
                 draw_text(
                     painter,
-                    r,
+                    r.translate(shadow.offset),
                     tree,
                     child,
-                    inner,
-                    text,
+                    inner.translate(shadow.offset),
+                    text.clone(),
                     size,
-                    color(text_color, text_alpha),
-                    outline,
+                    colour,
+                    None,
                     k,
                 );
             }
-            if boxes.navigated == Some(child) {
-                // A light ring with a dark edge, seen on any background.
-                let ring = r.expand(2.0 * k.max(0.5));
-                painter.rect_stroke(
-                    ring,
-                    round + 2.0,
-                    Stroke::new(4.0, Color32::from_rgb(20, 24, 32)),
-                    StrokeKind::Outside,
-                );
-                painter.rect_stroke(ring, round + 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
-            }
-            if selected == Some(child) {
-                painter.rect_stroke(
-                    r,
-                    round,
-                    Stroke::new(2.0, Color32::from_rgb(80, 170, 255)),
-                    StrokeKind::Outside,
-                );
-            }
+            draw_text(painter, r, tree, child, inner, text, size, color(text_color, text_alpha), outline, k);
         }
-        if class == ClassKind::ScrollingFrame {
-            // The children sit on a canvas that can be bigger than the frame, moved by scrolling.
-            let canvas = canvas_size(tree, child, r, k);
-            let max = canvas - r.size();
-            let at = vec2(tree, child, Property::CanvasPosition);
-            let at = egui::vec2(at.x.clamp(0.0, max.x), at.y.clamp(0.0, max.y));
-            let (sideways, upright) = scroll_axes(tree, child);
-            if hovered && (sideways || upright) {
+        if boxes.navigated == Some(child) {
+            // A light ring with a dark edge, seen on any background.
+            let ring = r.expand(2.0 * k.max(0.5));
+            painter.rect_stroke(
+                ring,
+                round + 2.0,
+                Stroke::new(4.0, Color32::from_rgb(20, 24, 32)),
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(ring, round + 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
+        }
+        if selected == Some(child) {
+            painter.rect_stroke(
+                r,
+                round,
+                Stroke::new(2.0, Color32::from_rgb(80, 170, 255)),
+                StrokeKind::Outside,
+            );
+        }
+    }
+    if class == ClassKind::ScrollingFrame {
+        // The children sit on a canvas that can be bigger than the frame, moved by scrolling.
+        let canvas = canvas_size(tree, child, r, k);
+        let max = canvas - r.size();
+        let at = vec2(tree, child, Property::CanvasPosition);
+        let at = egui::vec2(at.x.clamp(0.0, max.x), at.y.clamp(0.0, max.y));
+        let (sideways, upright) = scroll_axes(tree, child);
+        if sideways || upright {
+            crate::gui_pieces::note_scroll(child, r.intersect(painter.clip_rect()), max);
+            if hovered {
                 boxes.scroll = Some((child, max));
             }
-            let bar = tree.get_number(child, Property::ScrollBarThickness).unwrap_or(12.0) as f32 * k;
-            let left_bar = extra_enum(tree, child, "VerticalScrollBarPosition") == Some(1);
-            let inset = |name: &str, showing: bool| match extra_enum(tree, child, name) {
-                Some(2) => bar,
-                Some(1) if showing => bar,
-                _ => 0.0,
-            };
-            let inset_x = inset("VerticalScrollBarInset", max.y > 0.5 && upright);
-            let inset_y = inset("HorizontalScrollBarInset", max.x > 0.5 && sideways);
-            let view = Rect::from_min_max(
-                Pos2::new(r.min.x + if left_bar { inset_x } else { 0.0 }, r.min.y),
-                Pos2::new(r.max.x - if left_bar { 0.0 } else { inset_x }, r.max.y - inset_y),
-            );
-            let clip = painter.with_clip_rect(view.intersect(painter.clip_rect()));
-            let canvas_area = egui::vec2(canvas.x - inset_x, canvas.y - inset_y).max(view.size());
-            let area = Rect::from_min_size(view.min - at, canvas_area);
-            add(draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes), &mut reaches);
-            // The thumbs take ScrollBarImageColor3 and its transparency.
-            let thumb_colour = {
-                let c =
-                    extra_color(tree, child, "ScrollBarImageColor3").unwrap_or(Color3::new(0.0, 0.0, 0.0));
-                let t = extra_number(tree, child, "ScrollBarImageTransparency").unwrap_or(0.53);
-                color(c, 1.0 - t)
-            };
-            if max.y > 0.5 && bar > 0.0 && upright {
-                let track = if left_bar {
-                    Rect::from_min_max(r.min, Pos2::new(r.min.x + bar, r.max.y))
-                } else {
-                    Rect::from_min_max(Pos2::new(r.max.x - bar, r.min.y), r.max)
-                };
-                let thumb_h = (r.height() * r.height() / canvas.y).max(bar);
-                let thumb_y = track.min.y + (track.height() - thumb_h) * (at.y / max.y);
-                let thumb = Rect::from_min_size(Pos2::new(track.min.x, thumb_y), egui::vec2(bar, thumb_h));
-                painter.rect_filled(thumb.shrink(2.0), bar / 2.0, thumb_colour);
-            }
-            if max.x > 0.5 && bar > 0.0 && sideways {
-                let track = Rect::from_min_max(Pos2::new(r.min.x, r.max.y - bar), r.max);
-                let thumb_w = (r.width() * r.width() / canvas.x).max(bar);
-                let thumb_x = track.min.x + (track.width() - thumb_w) * (at.x / max.x);
-                let thumb = Rect::from_min_size(Pos2::new(thumb_x, track.min.y), egui::vec2(thumb_w, bar));
-                painter.rect_filled(thumb.shrink(2.0), bar / 2.0, thumb_colour);
-            }
-            if let (Some((tint, _)), Some(start)) = (group, first_shape) {
-                tint_since(painter, start, tint);
-            }
-            if let Some((start, clip)) = turn {
-                turn_since(painter, start, rotation, r.center(), clip);
-                add(None, &mut reaches);
-            }
-            continue;
         }
-        let inside = if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
-            let clip = painter.with_clip_rect(r.intersect(painter.clip_rect()));
-            draw_children(&clip, tree, child, r, k, pointer, selected, hit, boxes)
-        } else {
-            draw_children(painter, tree, child, r, k, pointer, selected, hit, boxes)
+        let bar = tree.get_number(child, Property::ScrollBarThickness).unwrap_or(12.0) as f32 * k;
+        let left_bar = extra_enum(tree, child, "VerticalScrollBarPosition") == Some(1);
+        let inset = |name: &str, showing: bool| match extra_enum(tree, child, name) {
+            Some(2) => bar,
+            Some(1) if showing => bar,
+            _ => 0.0,
         };
+        let inset_x = inset("VerticalScrollBarInset", max.y > 0.5 && upright);
+        let inset_y = inset("HorizontalScrollBarInset", max.x > 0.5 && sideways);
+        let view = Rect::from_min_max(
+            Pos2::new(r.min.x + if left_bar { inset_x } else { 0.0 }, r.min.y),
+            Pos2::new(r.max.x - if left_bar { 0.0 } else { inset_x }, r.max.y - inset_y),
+        );
+        let clip = painter.with_clip_rect(view.intersect(painter.clip_rect()));
+        let canvas_area = egui::vec2(canvas.x - inset_x, canvas.y - inset_y).max(view.size());
+        let area = Rect::from_min_size(view.min - at, canvas_area);
+        let inside = crate::gui_pieces::paused(altered, || {
+            draw_children(&clip, tree, child, area, k, pointer, selected, hit, boxes)
+        });
         add(inside, &mut reaches);
+        // The thumbs take ScrollBarImageColor3 and its transparency.
+        let thumb_colour = {
+            let c = extra_color(tree, child, "ScrollBarImageColor3").unwrap_or(Color3::new(0.0, 0.0, 0.0));
+            let t = extra_number(tree, child, "ScrollBarImageTransparency").unwrap_or(0.53);
+            color(c, 1.0 - t)
+        };
+        if max.y > 0.5 && bar > 0.0 && upright {
+            let track = if left_bar {
+                Rect::from_min_max(r.min, Pos2::new(r.min.x + bar, r.max.y))
+            } else {
+                Rect::from_min_max(Pos2::new(r.max.x - bar, r.min.y), r.max)
+            };
+            let thumb_h = (r.height() * r.height() / canvas.y).max(bar);
+            let thumb_y = track.min.y + (track.height() - thumb_h) * (at.y / max.y);
+            let thumb = Rect::from_min_size(Pos2::new(track.min.x, thumb_y), egui::vec2(bar, thumb_h));
+            painter.rect_filled(thumb.shrink(2.0), bar / 2.0, thumb_colour);
+        }
+        if max.x > 0.5 && bar > 0.0 && sideways {
+            let track = Rect::from_min_max(Pos2::new(r.min.x, r.max.y - bar), r.max);
+            let thumb_w = (r.width() * r.width() / canvas.x).max(bar);
+            let thumb_x = track.min.x + (track.width() - thumb_w) * (at.x / max.x);
+            let thumb = Rect::from_min_size(Pos2::new(thumb_x, track.min.y), egui::vec2(thumb_w, bar));
+            painter.rect_filled(thumb.shrink(2.0), bar / 2.0, thumb_colour);
+        }
         if let (Some((tint, _)), Some(start)) = (group, first_shape) {
             tint_since(painter, start, tint);
         }
@@ -2098,6 +2127,23 @@ fn draw_children_now(
             turn_since(painter, start, rotation, r.center(), clip);
             add(None, &mut reaches);
         }
+        return unseen.then_some(reaches);
+    }
+    let inside = crate::gui_pieces::paused(altered, || {
+        if tree.get_bool(child, Property::ClipsDescendants) == Some(true) {
+            let clip = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+            draw_children(&clip, tree, child, r, k, pointer, selected, hit, boxes)
+        } else {
+            draw_children(painter, tree, child, r, k, pointer, selected, hit, boxes)
+        }
+    });
+    add(inside, &mut reaches);
+    if let (Some((tint, _)), Some(start)) = (group, first_shape) {
+        tint_since(painter, start, tint);
+    }
+    if let Some((start, clip)) = turn {
+        turn_since(painter, start, rotation, r.center(), clip);
+        add(None, &mut reaches);
     }
     unseen.then_some(reaches)
 }
@@ -4024,20 +4070,35 @@ mod tests {
         let ctx = egui::Context::default();
         let rows: Vec<InstanceId> = tree.children(list).unwrap().iter().copied().skip(1).collect();
         let layout = tree.find_first_child_of_class(list, ClassKind::UIListLayout).unwrap().unwrap();
-        type Seen = (Vec<(InstanceId, Rect)>, Vec<(InstanceId, ClassKind, Rect)>, Vec<(InstanceId, Rect)>);
-        let run = |tree: &InstanceTree, fresh: bool| -> Seen {
+        #[derive(Default)]
+        struct Seen {
+            boxes: TextBoxes,
+            hit: GuiHit,
+            covers: bool,
+            /// How many shapes were drawn: few when they were kept.
+            shapes: usize,
+            made: Vec<(Rect, egui::Mesh)>,
+        }
+        let run = |tree: &InstanceTree, fresh: bool, pointer: Option<Pos2>| -> Seen {
             if fresh {
                 MEMO.with_borrow_mut(|m| *m = Memo::default());
+                crate::gui_pieces::forget();
             }
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                events: vec![pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved)],
                 ..Default::default()
             };
-            let mut boxes = TextBoxes::default();
-            let _ = ctx.run_ui(input, |ui| {
-                draw(ui, tree, root, ui.max_rect(), None, &mut boxes);
+            let mut seen = Seen::default();
+            let out = ctx.run_ui(input, |ui| {
+                seen = Seen::default();
+                seen.hit = draw(ui, tree, root, ui.max_rect(), None, &mut seen.boxes);
+                seen.covers = take_cover();
+                crate::gui_pieces::check_fonts(ui.ctx());
             });
-            (boxes.rects, boxes.inputs, boxes.found)
+            seen.shapes = out.shapes.len();
+            seen.made = crate::gui_pieces::merged(ctx.tessellate(out.shapes, out.pixels_per_point));
+            seen
         };
         let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
         type Step<'a> = Box<dyn Fn(&mut InstanceTree) + 'a>;
@@ -4074,6 +4135,29 @@ mod tests {
                 let first = t.children(b).unwrap()[1];
                 t.set(first, Property::Text, PropertyValue::String("Buy it now".into())).unwrap();
             }),
+            Box::new(|t| t.set_extra(rows[1], "Rotation", Some(PropertyValue::Number(20.0))).unwrap()),
+            Box::new(|t| {
+                t.set(rows[9], Property::BackgroundColor, PropertyValue::Color3(Color3::new(1.0, 0.0, 0.0)))
+                    .unwrap();
+            }),
+            Box::new(|t| {
+                let group = t.create(ClassKind::Frame, "Group").unwrap();
+                let stands_in = Some(PropertyValue::String("CanvasGroup".into()));
+                t.set_extra(group, playlibre_script::names::STAND_IN, stands_in).unwrap();
+                t.set(group, Property::GuiSize, u2(1.0, 0.0, 0.0, 200.0)).unwrap();
+                t.set_extra(group, "GroupTransparency", Some(PropertyValue::Number(0.5))).unwrap();
+                t.set_extra(group, "GroupColor3", Some(PropertyValue::Color3(Color3::new(0.0, 1.0, 0.5))))
+                    .unwrap();
+                t.set_parent(group, Some(list)).unwrap();
+                t.set_parent(rows[0], Some(group)).unwrap();
+            }),
+            Box::new(|t| {
+                let all = t.create(ClassKind::Frame, "All of it").unwrap();
+                t.set(all, Property::GuiSize, u2(1.0, 200.0, 1.0, 200.0)).unwrap();
+                t.set(all, Property::GuiPosition, u2(0.0, -100.0, 0.0, -100.0)).unwrap();
+                let screen = t.find_first_child_of_class(root, ClassKind::ScreenGui).unwrap();
+                t.set_parent(all, screen).unwrap();
+            }),
         ];
         // Kept rectangles are moved to where their parent is now, so they
         // can be off by a rounding step from ones worked out in place.
@@ -4083,22 +4167,52 @@ mod tests {
                     .iter()
                     .all(|d| d.abs() < 1e-3)
         };
-        let same = |a: &Seen, b: &Seen| {
-            a.0.len() == b.0.len()
-                && a.1.len() == b.1.len()
-                && a.2.len() == b.2.len()
-                && a.0.iter().zip(&b.0).all(|(x, y)| x.0 == y.0 && near(x.1, y.1))
-                && a.1.iter().zip(&b.1).all(|(x, y)| x.0 == y.0 && x.1 == y.1 && near(x.2, y.2))
-                && a.2.iter().zip(&b.2).all(|(x, y)| x.0 == y.0 && near(x.1, y.1))
+        let corners = |a: &egui::Mesh, b: &egui::Mesh| {
+            a.texture_id == b.texture_id
+                && a.indices == b.indices
+                && a.vertices.len() == b.vertices.len()
+                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+                    (x.pos - y.pos).length() < 0.01 && (x.uv - y.uv).length() < 1e-4 && x.color == y.color
+                })
         };
-        run(&tree, true);
+        let same = |a: &Seen, b: &Seen| {
+            let (x, y) = (&a.boxes, &b.boxes);
+            assert_eq!((x.rects.len(), x.inputs.len()), (y.rects.len(), y.inputs.len()));
+            assert_eq!((a.hit, &x.under, x.input), (b.hit, &y.under, y.input), "under the pointer");
+            assert_eq!((a.covers, x.scroll), (b.covers, y.scroll));
+            assert_eq!(x.found.len(), y.found.len());
+            assert!(x.rects.iter().zip(&y.rects).all(|(x, y)| x.0 == y.0 && near(x.1, y.1)));
+            assert!(x.inputs.iter().zip(&y.inputs).all(|(x, y)| x.0 == y.0 && x.1 == y.1 && near(x.2, y.2)));
+            assert!(x.found.iter().zip(&y.found).all(|(x, y)| x.0 == y.0 && near(x.1, y.1)));
+            assert_eq!(a.made.len(), b.made.len(), "batches");
+            for (i, (x, y)) in a.made.iter().zip(&b.made).enumerate() {
+                assert!(near(x.0, y.0), "batch {i} is cut elsewhere");
+                assert!(corners(&x.1, &y.1), "batch {i} looks different");
+            }
+        };
+        run(&tree, true, None);
+        let (mut buttons, mut covered) = (0, false);
         for (i, step) in steps.iter().enumerate() {
             step(&mut tree);
-            let kept = run(&tree, false);
-            let again = run(&tree, false);
-            let fresh = run(&tree, true);
-            assert!(same(&kept, &fresh), "step {i}: kept layout differs");
-            assert!(same(&again, &fresh), "step {i}: second frame differs");
+            let shown = run(&tree, true, None).boxes.inputs;
+            let button = shown.iter().filter(|b| b.1.is_button() && b.2.is_positive()).nth(4);
+            for at in [None, Some(Pos2::new(600.0, 300.0)), button.map(|b| b.2.center()), None] {
+                println!("step {i}, pointer {at:?}");
+                // (egui still says where the pointer was in the frame it leaves.)
+                run(&tree, false, at);
+                let kept: Vec<Seen> = (0..4).map(|_| run(&tree, false, at)).collect();
+                let fresh = run(&tree, true, at);
+                for kept in &kept {
+                    same(kept, &fresh);
+                }
+                // (Down to the button that is pointed at takes a few frames more.)
+                if !fresh.hit.is_some_and(|h| h.1.is_button()) {
+                    assert!(kept[3].shapes * 2 < fresh.shapes, "drawn again: {}", kept[3].shapes);
+                }
+                covered |= fresh.covers;
+                buttons += usize::from(fresh.hit.is_some_and(|h| h.1.is_button()));
+            }
         }
+        assert!(buttons > 0 && covered, "nothing to compare: {buttons} {covered}");
     }
 }

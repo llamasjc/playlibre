@@ -204,6 +204,14 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // SetCoreGuiEnabled was called (see `Runtime::core_gui_enabled`).
+    layer.set(
+        "core_gui_changed",
+        lua.create_function(|lua, ()| {
+            crate::bindings::host(lua).core_gui.borrow_mut().clear();
+            Ok(())
+        })?,
+    )?;
     layer.set(
         "move_input",
         lua.create_function(|lua, ()| {

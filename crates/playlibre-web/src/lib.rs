@@ -31,6 +31,8 @@ mod game_menu;
 #[path = "../../playlibre/src/gui.rs"]
 #[allow(dead_code)]
 mod gui;
+#[path = "../../playlibre/src/gui_pieces.rs"]
+mod gui_pieces;
 #[path = "../../playlibre/src/images.rs"]
 #[allow(dead_code)]
 mod images;

@@ -1283,12 +1283,19 @@ impl ScriptRuntime {
     /// Whether scripts left one of the reference platform's own on-screen parts on
     /// (`StarterGui:SetCoreGuiEnabled`), such as "PlayerList".
     pub fn core_gui_enabled(&self, kind: &str) -> bool {
-        self.snippet(
-            "=core gui",
-            "local kind = ... return game:GetService('StarterGui'):GetCoreGuiEnabled(Enum.CoreGuiType[kind])",
-        )
-        .and_then(|f| f.call::<bool>(kind))
-        .unwrap_or(true)
+        let known = &bindings::host(&self.lua).core_gui;
+        if let Some(on) = known.borrow().get(kind) {
+            return *on;
+        }
+        let on = self
+            .snippet(
+                "=core gui",
+                "local kind = ... return game:GetService('StarterGui'):GetCoreGuiEnabled(Enum.CoreGuiType[kind])",
+            )
+            .and_then(|f| f.call::<bool>(kind))
+            .unwrap_or(true);
+        known.borrow_mut().insert(kind.to_owned(), on);
+        on
     }
 
     /// The local player's camera: whether it is held in first person

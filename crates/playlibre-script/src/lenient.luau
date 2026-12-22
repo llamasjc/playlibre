@@ -3016,6 +3016,7 @@ add(methods, "StarterGui", {
 			end
 		end
 		values["coregui:" .. tostring(kind)] = enabled
+		L.core_gui_changed()
 	end,
 	GetCoreGuiEnabled = function(_, kind)
 		local s = CURRENT
