@@ -169,6 +169,8 @@ struct Entry {
     offset: (Vec3, Quat),
     /// How a dynamic part was moving when the last step ended.
     velocity: (RVec, RVec),
+    /// The last step that had it.
+    wanted: u64,
 }
 
 /// A terrain chunk's position, in chunks.
@@ -235,6 +237,7 @@ pub(crate) struct Rigid {
     /// The terrain version, and the chunks holding water then.
     water_chunks: Option<(u64, HashSet<Chunk>)>,
     idle: bool,
+    steps: u64,
 }
 
 /// How heavy water is for its size, in the same units as a part's density
@@ -424,10 +427,12 @@ fn collider_for(spec: &Spec, offset: Pose) -> Collider {
     builder.build()
 }
 
+type Ignored<'a> = (&'a HashSet<(InstanceId, InstanceId)>, &'a HashSet<(InstanceId, InstanceId)>);
+
 /// Lets pairs that belong together (welded, or a hinge arm and its car)
 /// pass through each other.
 struct Filter<'a> {
-    ignored: &'a HashSet<(InstanceId, InstanceId)>,
+    ignored: Ignored<'a>,
     groups: &'a crate::physics::Groups,
     /// Touching pairs let through so far this step.
     pairs: std::sync::atomic::AtomicUsize,
@@ -448,11 +453,8 @@ impl PhysicsHooks for Filter<'_> {
         }
         let a = InstanceId::from_bits(context.colliders[context.collider1].user_data as u64);
         let b = InstanceId::from_bits(context.colliders[context.collider2].user_data as u64);
-        if !self.ignored.is_empty() {
-            let pair = if a <= b { (a, b) } else { (b, a) };
-            if self.ignored.contains(&pair) {
-                return None;
-            }
+        if crate::physics::together(self.ignored.0, self.ignored.1, a, b) {
+            return None;
         }
         if self.groups.apart(a, b) {
             return None;
@@ -742,7 +744,7 @@ impl Rigid {
     pub(crate) fn step(
         &mut self,
         specs: &[Spec],
-        ignored: &HashSet<(InstanceId, InstanceId)>,
+        ignored: Ignored<'_>,
         groups: &crate::physics::Groups,
         velocities: &mut HashMap<InstanceId, Vec3>,
         spins: &mut HashMap<InstanceId, Vec3>,
@@ -759,10 +761,22 @@ impl Rigid {
             return Vec::new();
         }
         self.sync_terrain(voxels, specs);
-        let live: HashSet<InstanceId> = specs.iter().map(|s| s.id).collect();
-        let gone: Vec<InstanceId> = self.parts.keys().filter(|id| !live.contains(*id)).copied().collect();
-        for id in gone {
-            self.remove_entry(id);
+        self.steps += 1;
+        let steps = self.steps;
+        let mut kept = 0;
+        for spec in specs {
+            if let Some(entry) = self.parts.get_mut(&spec.id) {
+                entry.wanted = steps;
+                kept += 1;
+            }
+        }
+        if kept < self.parts.len() {
+            let mut gone: Vec<InstanceId> =
+                self.parts.iter().filter(|(_, e)| e.wanted != steps).map(|(id, _)| *id).collect();
+            gone.sort_unstable();
+            for id in gone {
+                self.remove_entry(id);
+            }
         }
 
         // Bodies first, then the members riding on them.
@@ -771,11 +785,12 @@ impl Rigid {
             specs.iter().partition(|s| matches!(s.role, Role::Member { .. }));
         for spec in owners {
             let key = Key::of(spec);
-            if self.parts.get(&spec.id).is_some_and(|e| e.key != key) {
+            let fits = self.parts.get(&spec.id).map(|e| e.key == key);
+            if fits == Some(false) {
                 self.remove_entry(spec.id);
             }
             let pose = || pose_of(spec.pos, spec.rot());
-            if !self.parts.contains_key(&spec.id) {
+            if fits != Some(true) {
                 let builder = match spec.role {
                     Role::Fixed => RigidBodyBuilder::fixed(),
                     Role::Kinematic => RigidBodyBuilder::kinematic_position_based(),
@@ -798,6 +813,7 @@ impl Rigid {
                         pose: (spec.pos, spec.orientation),
                         offset: (Vec3::ZERO, Quat::IDENTITY),
                         velocity: (RVec::NAN, RVec::NAN),
+                        wanted: steps,
                     },
                 );
                 if spec.role != Role::Dynamic {
@@ -919,6 +935,7 @@ impl Rigid {
                             pose: (spec.pos, spec.orientation),
                             offset,
                             velocity: (RVec::ZERO, RVec::ZERO),
+                            wanted: steps,
                         },
                     );
                 }

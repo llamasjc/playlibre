@@ -300,3 +300,30 @@ fn a_plank_hung_by_one_end_tips_down_to_hang_below_its_rope() {
     assert!((turned.z.abs() - 90.0).abs() < 15.0, "{turned:?} at {at:?}");
     assert!(at.y < 26.0 && (at.x - 2.0).abs() < 0.5, "{at:?}");
 }
+
+#[test]
+fn movers_push_the_same_at_any_frame_rate() {
+    let rise = |fps: f32| {
+        let mut tree = world();
+        let block = part(&mut tree, "Lift", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 1.0, 2.0), false);
+        let a = attach(&mut tree, block, Vec3::ZERO);
+        add(
+            &mut tree,
+            ClassKind::LinearVelocity,
+            block,
+            &[
+                (Property::Attachment0, PropertyValue::Ref(Some(a))),
+                (Property::VectorVelocity, PropertyValue::Vec3(Vec3::new(0.0, 6.0, 0.0))),
+                (Property::MaxForce, PropertyValue::Number(1e7)),
+            ],
+        );
+        let mut session = start_on(tree, false).unwrap();
+        for _ in 0..(fps * 2.0) as usize {
+            session.step(1.0 / fps, CharacterInput::default());
+        }
+        pos(session.runtime().tree(), block).y
+    };
+    let (slow, fast) = (rise(60.0), rise(960.0));
+    assert!((slow - 17.0).abs() < 0.5, "{slow}");
+    assert!((slow - fast).abs() < 0.3, "{slow} at 60 fps, {fast} at 960");
+}

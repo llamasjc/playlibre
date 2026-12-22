@@ -51,6 +51,19 @@ const MOST_JOINED: u32 = 2;
 /// Leftover time this close to a whole tick counts as one (frames of exactly
 /// a sixtieth don't miss ticks to rounding).
 const TICK_SLACK: f32 = 1e-5;
+
+fn ticks_in(seconds: f32) -> u32 {
+    (((seconds + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS)
+}
+
+type Pairs = HashSet<(InstanceId, InstanceId)>;
+
+/// Whether either set has the pair.
+pub(crate) fn together(ignored: &Pairs, passing: &Pairs, a: InstanceId, b: InstanceId) -> bool {
+    let has = |pairs: &Pairs| !pairs.is_empty() && pairs.contains(&ordered(a, b));
+    has(ignored) || has(passing)
+}
+
 /// How far apart two boxes may be and still count as touching.
 const TOUCH_MARGIN: f32 = 0.05;
 const EPS: f32 = 1e-4;
@@ -402,6 +415,25 @@ fn penetration(mover: &Body, obstacle: &Body, margin: f32) -> Option<(GVec3, f32
 /// Up to this many movers are compared with every box instead of put in cells.
 const FEW_MOVERS: usize = 8;
 
+/// Up to this many pairs of a mover and a box are compared one by one.
+const FEW_PAIRS: usize = 1 << 18;
+
+/// Marks which boxes (`sides`: every low x, y and z, then every high) meet `a`.
+fn meeting(a: &(Vec3, Vec3), sides: &[Vec<f32>; 6], hits: &mut [u8]) {
+    let n = hits.len();
+    let [lx, ly, lz, hx, hy, hz] = sides.each_ref().map(|side| &side[..n]);
+    for j in 0..n {
+        hits[j] = u8::from(
+            (a.0.x <= hx[j])
+                & (lx[j] <= a.1.x)
+                & (a.0.y <= hy[j])
+                & (ly[j] <= a.1.y)
+                & (a.0.z <= hz[j])
+                & (lz[j] <= a.1.z),
+        );
+    }
+}
+
 type Cells = FastMap<(i32, i32, i32), Vec<usize>>;
 
 /// The cells a box covers at `size`, and how many.
@@ -636,6 +668,9 @@ pub struct Physics {
     held: HashSet<InstanceId>,
     /// Pairs that pass through each other and never touch (parts of one assembly).
     ignored: HashSet<(InstanceId, InstanceId)>,
+    /// The same, and parts held still, only until the assemblies are next set or kept.
+    passing: HashSet<(InstanceId, InstanceId)>,
+    stopped: HashSet<InstanceId>,
     /// Parts a spinner turns, or a vehicle seat drives, this step: they
     /// slide over what they rest on instead of being held back by it.
     driven: HashSet<InstanceId>,
@@ -946,14 +981,19 @@ impl Physics {
         carried: impl IntoIterator<Item = InstanceId>,
         together: impl IntoIterator<Item = (InstanceId, InstanceId)>,
     ) {
-        let mut carried: HashSet<InstanceId> = carried.into_iter().collect();
-        carried.extend(self.on_heads.iter().copied());
-        for id in &carried {
-            self.velocities.remove(id);
-            self.spins.remove(id);
-        }
-        self.carried = carried;
+        self.carried = carried.into_iter().collect();
         self.ignored = together.into_iter().map(|(a, b)| ordered(a, b)).collect();
+        self.keep_assemblies();
+    }
+
+    /// Goes on with the assemblies last set.
+    pub fn keep_assemblies(&mut self) {
+        self.passing.clear();
+        self.stopped.clear();
+        let (carried, on_heads) = (&self.carried, &self.on_heads);
+        let moves = |id: &InstanceId| !carried.contains(id) && !on_heads.contains(id);
+        self.velocities.retain(|id, _| moves(id));
+        self.spins.retain(|id, _| moves(id));
     }
 
     /// Sets the eyes and hats that sit on bodies' heads (a script's copy of
@@ -965,7 +1005,6 @@ impl Physics {
         for id in &parts {
             self.velocities.remove(id);
             self.spins.remove(id);
-            self.carried.insert(*id);
         }
         self.on_heads = parts;
     }
@@ -988,7 +1027,7 @@ impl Physics {
     /// Lets `a` and `b` pass through each other for the next step.
     pub fn pass_through(&mut self, a: InstanceId, b: InstanceId) {
         if a != b {
-            self.ignored.insert(ordered(a, b));
+            self.passing.insert(ordered(a, b));
         }
     }
 
@@ -996,9 +1035,9 @@ impl Physics {
     pub fn carry(&mut self, id: InstanceId, together: &[InstanceId]) {
         self.velocities.remove(&id);
         self.spins.remove(&id);
-        self.carried.insert(id);
+        self.stopped.insert(id);
         for &other in together {
-            self.ignored.insert(ordered(id, other));
+            self.passing.insert(ordered(id, other));
         }
     }
 
@@ -1011,11 +1050,11 @@ impl Physics {
 
     /// Whether `id` is held still by something else this step (a weld or a hinge).
     pub fn is_carried(&self, id: InstanceId) -> bool {
-        self.carried.contains(&id)
+        self.carried.contains(&id) || self.on_heads.contains(&id) || self.stopped.contains(&id)
     }
 
     fn ignores(&self, a: InstanceId, b: InstanceId) -> bool {
-        (!self.ignored.is_empty() && self.ignored.contains(&ordered(a, b))) || self.groups.apart(a, b)
+        together(&self.ignored, &self.passing, a, b) || self.groups.apart(a, b)
     }
 
     /// Sets which collision groups pass through each other: pairs of group
@@ -1408,7 +1447,14 @@ impl Physics {
     /// Wakes sleeping parts that something moving is about to run into, so
     /// they get pushed instead of standing like a wall.
     fn wake_in_the_way(&mut self, tree: &InstanceTree, parts: &[InstanceId]) {
-        let sleepers: Vec<InstanceId> = parts.iter().copied().filter(|id| self.asleep(*id)).collect();
+        if self.rest.is_empty() {
+            return;
+        }
+        let sleepers: Vec<InstanceId> = parts
+            .iter()
+            .copied()
+            .filter(|id| tree.get_bool(*id, Property::Anchored) == Some(false) && self.asleep(*id))
+            .collect();
         if sleepers.is_empty() {
             return;
         }
@@ -1502,7 +1548,7 @@ impl Physics {
         let reach = |id: InstanceId| tree.get_vec3(id, Property::Size).map_or(0.0, |s| s.length() * 0.5);
         let movers: Vec<InstanceId> = index
             .loose()
-            .filter(|id| !self.carried.contains(id) && !self.asleep(*id))
+            .filter(|id| !self.is_carried(*id) && !self.asleep(*id))
             .chain(self.held.iter().copied())
             .collect();
         // Each mover's box, grown by how far it could get in a slow frame
@@ -1565,7 +1611,7 @@ impl Physics {
             let Some(size) = tree.get_vec3(id, Property::Size) else { continue };
             let Some(anchored) = tree.get_bool(id, Property::Anchored) else { continue };
             // A sleeping part stands still like an anchored one until woken.
-            let anchored = anchored || self.carried.contains(&id) || self.asleep(id);
+            let anchored = anchored || self.is_carried(id) || self.asleep(id);
             let shape = match tree.get_enum(id, Property::Shape) {
                 Some(EnumValue::Shape(shape)) => shape,
                 _ => PartShape::Block,
@@ -1637,17 +1683,17 @@ impl Physics {
     /// What each part is to the rigid-body simulation this step.
     fn specs(&self, tree: &InstanceTree, bodies: &[Body]) -> Vec<rigid::Spec> {
         let dynamic: HashSet<InstanceId> =
-            bodies.iter().filter(|b| b.sim && !self.carried.contains(&b.id)).map(|b| b.id).collect();
+            bodies.iter().filter(|b| b.sim && !self.is_carried(b.id)).map(|b| b.id).collect();
         let mut specs = Vec::with_capacity(bodies.len());
-        let mut seen = HashSet::new();
+        let mut last = None;
         let terrain = tree.terrain();
         // Parts a joint holds need a body there, whatever they are.
         let jointed: HashSet<InstanceId> = self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect();
         let fluid = fluid_forces_on(tree);
         for body in bodies {
             let id = body.id;
-            // A part with a model is several bodies here, but one part there.
-            if !seen.insert(id) {
+            // A part with a model is several bodies in a row here, but one part there.
+            if last.replace(id) == Some(id) {
                 continue;
             }
             if Some(id) == terrain {
@@ -1760,7 +1806,7 @@ impl Physics {
         }
         let mut result = StepResult::default();
         let mut seen = (HashSet::new(), HashSet::new(), HashSet::new());
-        let due = (((self.behind + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS);
+        let due = ticks_in(self.behind);
         let mut left = due;
         while left > 0 {
             let n = left.min(MOST_JOINED);
@@ -1785,6 +1831,12 @@ impl Physics {
         self.driven.clear();
         self.motions.clear();
         result
+    }
+
+    /// How many seconds the next [`step`](Self::step) of `dt` will simulate.
+    pub fn due(&self, dt: f32) -> f32 {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        ticks_in(self.behind + dt) as f32 * TICK
     }
 
     /// How far (0 to 1) the time not yet simulated is into the next tick:
@@ -1871,7 +1923,7 @@ impl Physics {
         let voxels = tree.terrain().and_then(|t| tree.voxels(t).ok());
         let moved = self.rigid.step(
             &specs,
-            &self.ignored,
+            (&self.ignored, &self.passing),
             &self.groups,
             &mut self.velocities,
             &mut self.spins,
@@ -2054,9 +2106,6 @@ impl Physics {
             return vec![Vec::new(); n];
         }
         let is_heard = |i: usize| heard.is_none_or(|h| h.contains(&bodies[i].id));
-        let all = Grid::of(&grown, movers.iter().copied());
-        // A box nothing hears only needs the movers that are heard.
-        let some = heard.map(|_| Grid::of(&grown, movers.iter().copied().filter(|&m| is_heard(m))));
         let meet = |a: &(Vec3, Vec3), b: &(Vec3, Vec3)| {
             a.0.x <= b.1.x
                 && b.0.x <= a.1.x
@@ -2065,6 +2114,33 @@ impl Physics {
                 && a.0.z <= b.1.z
                 && b.0.z <= a.1.z
         };
+        if movers.len() * n <= FEW_PAIRS {
+            let mut near = vec![Vec::new(); n];
+            let sides: [Vec<f32>; 6] = [
+                grown.iter().map(|b| b.0.x).collect(),
+                grown.iter().map(|b| b.0.y).collect(),
+                grown.iter().map(|b| b.0.z).collect(),
+                grown.iter().map(|b| b.1.x).collect(),
+                grown.iter().map(|b| b.1.y).collect(),
+                grown.iter().map(|b| b.1.z).collect(),
+            ];
+            let listened: Vec<usize> = (0..n).filter(|&j| heard.is_some() && is_heard(j)).collect();
+            let mut hits = vec![0u8; n];
+            for &m in &movers {
+                let a = grown[m];
+                if !is_heard(m) {
+                    near[m] = listened.iter().copied().filter(|&j| meet(&a, &grown[j])).collect();
+                    continue;
+                }
+                meeting(&a, &sides, &mut hits);
+                hits[m] = 0;
+                near[m] = hits.iter().enumerate().filter(|(_, hit)| **hit != 0).map(|(j, _)| j).collect();
+            }
+            return near;
+        }
+        let all = Grid::of(&grown, movers.iter().copied());
+        // A box nothing hears only needs the movers that are heard.
+        let some = heard.map(|_| Grid::of(&grown, movers.iter().copied().filter(|&m| is_heard(m))));
         let mut near = vec![Vec::new(); n];
         let mut found: Vec<usize> = Vec::new();
         // The last box each mover was found for, so one spanning several
