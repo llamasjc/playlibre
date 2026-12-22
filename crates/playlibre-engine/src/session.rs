@@ -2494,8 +2494,12 @@ impl PlaySession {
             self.physics.set_on_heads(on_heads);
             self.welds.before_physics_with(&tree, &mut self.physics, &groups);
             let goals = self.runtime.drag_goals();
-            let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, &goals, dt);
-            self.hinges.before_physics(&tree, &mut self.physics, dt, ties, &groups);
+            let due = self.physics.due(dt);
+            let ticks = due > 0.0;
+            if ticks {
+                let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, &goals, due);
+                self.hinges.before_physics(&tree, &mut self.physics, due, ties, &self.welds);
+            }
             for avatar in &self.avatars {
                 avatar.seating.hold(&tree, &mut self.physics, avatar.character);
             }
@@ -2531,7 +2535,9 @@ impl PlaySession {
             let anim = |humanoid, base| runtime.animation_pose_over(humanoid, base);
             let (ended, died) = self.npcs.after_physics(&mut tree, &poses, dt, &anim);
             self.welds.after_physics(&mut tree);
-            self.hinges.after_physics(&mut tree);
+            if ticks {
+                self.hinges.after_physics(&mut tree);
+            }
             crate::sensors::update(&mut tree, &self.physics);
             for avatar in &mut self.avatars {
                 avatar.seating.after_physics(&mut tree, avatar.character);
