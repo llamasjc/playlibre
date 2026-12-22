@@ -57,6 +57,8 @@ mod rep;
 pub mod replay;
 mod rewind;
 mod rigid;
+#[cfg(feature = "view")]
+mod schedules;
 pub mod seat;
 pub mod sensors;
 pub mod session;
