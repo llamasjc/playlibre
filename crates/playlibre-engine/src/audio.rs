@@ -281,16 +281,15 @@ pub fn audible_players(
     me: &str,
     out: &mut Vec<(InstanceId, SoundState)>,
 ) {
-    let root = tree.root();
     let mut classes = HashMap::new();
     let mut players = Vec::new();
     let mut listeners = Vec::new();
     let mut wire_ids = Vec::new();
-    for id in tree.descendants_of_class(root, ClassKind::Other) {
+    let audio = tree.kept_list("audio", ClassKind::Other, |tree, id| {
+        tree.get_str(id, Property::OtherClass).is_some_and(|c| c.starts_with("Audio") || c == "Wire")
+    });
+    for id in audio {
         let Some(PropertyValue::String(class)) = tree.peek(id, Property::OtherClass) else { continue };
-        if !class.starts_with("Audio") && class != "Wire" {
-            continue;
-        }
         match class.as_str() {
             "AudioPlayer" => players.push(id),
             "AudioListener" => listeners.push(id),
