@@ -83,6 +83,7 @@ const WORKLOADS: &[Workload] = &[
         run: Run::One(script_methods),
     },
     Workload { name: "script_maths", about: "CFrame and Vector3 maths", run: Run::One(script_maths) },
+    Workload { name: "script_vectors", about: "steering with Vector3 maths", run: Run::One(script_vectors) },
     Workload {
         name: "script_tasks",
         about: "task.spawn, task.defer and coroutines",
@@ -368,6 +369,30 @@ fn script_maths() -> Duration {
             local _ = (cf.Position - acc).Magnitude, cf:Inverse(), cf:ToWorldSpace(turn)
         end
         assert(acc.Magnitude >= 0)"#,
+    )
+}
+
+fn script_vectors() -> Duration {
+    time_script(
+        r#"
+        local movers = {}
+        for i = 1, 500 do
+            movers[i] = { at = Vector3.new(i, 0, -i), speed = Vector3.zero }
+        end"#,
+        r#"
+        for step = 1, 400 do
+            local goal = Vector3.new(math.sin(step) * 50, 0, math.cos(step) * 50)
+            for _, m in movers do
+                local to = goal - m.at
+                if to.Magnitude > 1 then
+                    local dir = to.Unit
+                    local side = dir:Cross(Vector3.yAxis)
+                    m.speed = m.speed:Lerp(dir * 16 + side * dir:Dot(m.speed) * 0.1, 0.2)
+                    m.at += m.speed * (1 / 60)
+                end
+            end
+        end
+        assert(movers[1].at.Magnitude < 1000)"#,
     )
 }
 
