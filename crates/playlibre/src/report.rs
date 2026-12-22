@@ -170,7 +170,8 @@ pub fn catch_panics() {
 
 pub fn run(app: &mut bevy::app::App) {
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run()));
-    if crate::smoke::seconds().is_some() {
+    crate::bench::clean_up();
+    if crate::smoke::quiet() {
         // A launch check: no restart or message box, just the result.
         match ran {
             Ok(exit) if exit.is_success() => return,

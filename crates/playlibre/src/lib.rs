@@ -28,6 +28,8 @@ mod autosave;
 #[cfg(feature = "app")]
 mod awards;
 #[cfg(feature = "app")]
+mod bench;
+#[cfg(feature = "app")]
 mod browse;
 #[cfg(all(test, feature = "app"))]
 mod browse_feel;
@@ -412,6 +414,9 @@ impl Editor {
         if let Some(name) = self.platform.signed_in_as.take() {
             p.sign_in = name;
         }
+        if bench::plan().is_some() {
+            return;
+        }
         self.prefs_saver.tick(&prefs::path(), &self.prefs);
     }
 }
@@ -594,12 +599,18 @@ pub fn run() {
         Some("server" | "starters" | "shapes" | "test" | "help" | "--help" | "-h")
     );
     #[cfg(feature = "app")]
-    if !MOBILE && !terminal && smoke::seconds().is_none() {
+    if let Err(e) = bench::plan_from(&args) {
+        attach_terminal();
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "app")]
+    if !MOBILE && !terminal && !smoke::quiet() {
         let _ = std::panic::catch_unwind(|| update::first(&args));
     }
     #[cfg(feature = "app")]
     report::catch_panics();
-    if terminal {
+    if terminal || args.first().is_some_and(|a| a == "bench") {
         attach_terminal();
     }
     if server::dispatch(&args) {
@@ -618,7 +629,9 @@ pub fn run() {
 fn open(args: Vec<String>) {
     // A launch check from CI leaves updates, usage pings and the
     // computer's settings alone (see `smoke`).
-    let smoke = smoke::seconds().is_some();
+    let smoke = smoke::quiet();
+    let bench = bench::plan();
+    let args = bench.map_or(args, |plan| vec![plan.place.display().to_string()]);
     if !MOBILE
         && !smoke
         && let Some(link) = args.first().filter(|a| url_handler::is_link(a))
@@ -681,6 +694,12 @@ fn open(args: Vec<String>) {
                 } else {
                     editor.file = Some(PathBuf::from(path));
                 }
+                if bench.is_some()
+                    && let Err(e) = bench::copy_saved_data(&ui::data_path(&editor))
+                {
+                    eprintln!("error: could not copy the game's saved data: {e}");
+                    std::process::exit(1);
+                }
                 notes = opened.notes;
                 opened.tree
             }
@@ -705,8 +724,11 @@ fn open(args: Vec<String>) {
                     // The window's app id (WM_CLASS), so Linux docks match it to
                     // the menu entry and show the PlayLibre icon.
                     name: Some("playlibre".into()),
-                    resolution: editor.prefs.window.map_or((1440, 900).into(), Into::into),
-                    mode: if MOBILE {
+                    resolution: bench
+                        .and_then(|plan| plan.size)
+                        .or(editor.prefs.window)
+                        .map_or((1440, 900).into(), Into::into),
+                    mode: if MOBILE || bench.is_some_and(|plan| plan.size.is_none()) {
                         bevy::window::WindowMode::BorderlessFullscreen(
                             bevy::window::MonitorSelection::Primary,
                         )
@@ -827,6 +849,7 @@ fn open(args: Vec<String>) {
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
+    bench::add(&mut app);
     if test {
         test_loop::add(&mut app);
     }
@@ -1016,12 +1039,15 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
             UpdateMode::reactive(std::time::Duration::from_millis(100)),
             UpdateMode::reactive_low_power(std::time::Duration::from_millis(500)),
         )
+    } else if bench::plan().is_some() {
+        // Full speed whether or not the window is the one in use.
+        (UpdateMode::Continuous, UpdateMode::Continuous)
     } else if MOBILE {
         (UpdateMode::Continuous, UpdateMode::reactive_low_power(std::time::Duration::from_millis(100)))
     } else {
         (UpdateMode::Continuous, bevy::winit::WinitSettings::game().unfocused_mode)
     };
-    if winit.focused_mode != focused {
+    if (winit.focused_mode, winit.unfocused_mode) != (focused, unfocused) {
         winit.focused_mode = focused;
         winit.unfocused_mode = unfocused;
     }
