@@ -12,8 +12,8 @@ use bevy_light::{
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        BindingResource, BufferBindingType, BufferUsages, CommandEncoder, DownlevelFlags,
+        RawBufferVec, ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -697,6 +697,34 @@ impl ViewClusterBindings {
     /// that haven't loaded yet.
     pub fn push_dummy_index(&mut self) {
         self.push_raw_index(!0);
+    }
+
+    /// Whether these are buffers of this size on the graphics card. It fills them
+    /// itself, so they can then stay from one frame to the next.
+    pub(crate) fn is_storage_for(&self, clusters: usize, indices: usize) -> bool {
+        let ViewClusterBuffers::Storage {
+            clusterable_object_index_lists,
+            cluster_offsets_and_counts,
+        } = &self.buffers
+        else {
+            return false;
+        };
+        self.n_offsets == clusters
+            && self.n_indices == indices
+            && clusterable_object_index_lists.buffer().is_some()
+            && cluster_offsets_and_counts.buffer().is_some()
+    }
+
+    /// Empties the clusters on the graphics card.
+    pub(crate) fn clear_offsets_and_counts(&self, encoder: &mut CommandEncoder) {
+        if let ViewClusterBuffers::Storage {
+            cluster_offsets_and_counts,
+            ..
+        } = &self.buffers
+            && let Some(buffer) = cluster_offsets_and_counts.buffer()
+        {
+            encoder.clear_buffer(buffer, 0, None);
+        }
     }
 
     /// Reserves space in the cluster offsets-and-counts list for `clusters`
