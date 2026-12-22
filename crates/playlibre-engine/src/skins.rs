@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::NoAutoAabb;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
@@ -139,6 +140,21 @@ impl SkinModel {
         self.bones.iter().map(|(_, cf)| CFrame::new(iv(pv(cf.pos) * scale), cf.rot)).collect()
     }
 
+    fn reaches(&self, rest: &[CFrame], scale: Vec3, lift: f32) -> Vec<f32> {
+        let mut reaches = vec![0.0f32; rest.len()];
+        for ((p, joints), weights) in self.positions.iter().zip(&self.joints).zip(&self.weights) {
+            for (j, w) in joints.iter().zip(weights) {
+                if *w > 0.0
+                    && let Some(rest) = rest.get(*j as usize)
+                {
+                    let far = (*p * scale).distance(pv(rest.pos)) + lift;
+                    reaches[*j as usize] = reaches[*j as usize].max(far);
+                }
+            }
+        }
+        reaches
+    }
+
     pub fn to_mesh(&self, scale: Vec3, lift: f32) -> Mesh {
         let positions: Vec<[f32; 3]> = self
             .positions
@@ -182,7 +198,12 @@ struct View {
     drawn: Entity,
     joints: Vec<Entity>,
     follows: Vec<Follow>,
+    rig: skin::Rig,
+    now: Vec<CFrame>,
     rest: Vec<CFrame>,
+    reaches: Vec<f32>,
+    tag: Option<bevy::mesh::MeshTag>,
+    shadow: bool,
     scale: Vec3,
     lift: f32,
     mesh: Handle<Mesh>,
@@ -262,7 +283,7 @@ type JointQuery<'w, 's> = Query<
 type DrawnQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static mut MeshMaterial3d<StandardMaterial>, &'static mut Visibility),
+    (&'static mut MeshMaterial3d<StandardMaterial>, &'static mut Visibility, &'static mut Aabb),
     (With<SkinDrawn>, Without<PartLink>),
 >;
 
@@ -347,11 +368,12 @@ pub(crate) fn draw_skins(
                 SkinnedMesh { inverse_bindposes: inverse, joints: joint_list.clone() },
                 Transform::IDENTITY,
                 Visibility::Hidden,
-                NoFrustumCulling,
+                (Aabb::default(), NoAutoAabb),
             ))
             .id();
         let names: Vec<String> = model.bones.iter().map(|(n, _)| n.clone()).collect();
         let follows = skin::bind(&tree, part, &names);
+        let reaches = model.reaches(&rest, scale, lift);
         skins.views.insert(
             entity,
             View {
@@ -360,8 +382,13 @@ pub(crate) fn draw_skins(
                 model,
                 drawn,
                 joints: joint_list,
+                rig: skin::Rig::new(&tree, &follows),
                 follows,
+                now: Vec::new(),
                 rest,
+                reaches,
+                tag: None,
+                shadow: true,
                 scale,
                 lift,
                 mesh,
@@ -376,7 +403,12 @@ pub(crate) fn draw_skins(
     for (entity, view) in skins.views.iter_mut() {
         if view.bound != structure || entity.to_bits() % 60 == turn {
             let names: Vec<String> = view.model.bones.iter().map(|(n, _)| n.clone()).collect();
-            view.follows = skin::bind(&tree, view.part, &names);
+            let follows = skin::bind(&tree, view.part, &names);
+            let rig = skin::Rig::new(&tree, &follows);
+            if !rig.same_as(&view.rig) {
+                view.rig = rig;
+            }
+            view.follows = follows;
             view.bound = structure;
             let lift = skin::layer_lift(&tree, view.part).unwrap_or(0.0);
             if lift != view.lift
@@ -384,6 +416,7 @@ pub(crate) fn draw_skins(
             {
                 view.lift = lift;
                 *m = view.model.to_mesh(view.scale, lift);
+                view.reaches = view.model.reaches(&view.rest, view.scale, lift);
             }
         }
         let Ok((_, _, appearance, transform, _)) = parts.get(*entity) else { continue };
@@ -393,12 +426,25 @@ pub(crate) fn draw_skins(
             let e = entities.0.get(&id)?;
             parts.get(*e).ok().map(|(_, _, _, t, _)| cframe_of(t))
         };
-        let now = skin::pose(&tree, part_cf, &view.rest, &view.follows, &part_at);
-        for (j, cf) in view.joints.iter().zip(&now) {
-            if let Ok((mut t, mut g)) = joints.get_mut(*j) {
-                let fresh = to_transform(*cf);
-                *t = fresh;
-                *g = GlobalTransform::from(fresh);
+        if view.rig.pose(&tree, part_cf, &view.rest, &part_at, &mut view.now) {
+            let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            for ((j, cf), reach) in view.joints.iter().zip(&view.now).zip(&view.reaches) {
+                if *reach > 0.0 {
+                    lo = lo.min(pv(cf.pos) - *reach);
+                    hi = hi.max(pv(cf.pos) + *reach);
+                }
+                if let Ok((mut t, mut g)) = joints.get_mut(*j) {
+                    let fresh = to_transform(*cf);
+                    t.set_if_neq(fresh);
+                    g.set_if_neq(GlobalTransform::from(fresh));
+                }
+            }
+            match drawn.get_mut(view.drawn) {
+                Ok((_, _, mut aabb)) if lo.is_finite() && hi.is_finite() => {
+                    *aabb = Aabb::from_min_max(lo, hi);
+                }
+                Ok(_) => {}
+                Err(_) => view.rig.forget(),
             }
         }
         let layered = view.lift > 0.0;
@@ -415,21 +461,27 @@ pub(crate) fn draw_skins(
         hide.push(*entity);
         let (base, tag) =
             part_materials.get(*entity).map(|(m, t)| (m.0.clone(), t.cloned())).unwrap_or_default();
-        if let Ok((mut m, mut v)) = drawn.get_mut(view.drawn) {
+        if let Ok((mut m, mut v, _)) = drawn.get_mut(view.drawn) {
             if m.0 != base {
                 m.0 = base;
             }
             let wanted = if shown { Visibility::Inherited } else { Visibility::Hidden };
             v.set_if_neq(wanted);
         }
-        match tag {
-            Some(tag) => commands.entity(view.drawn).insert(tag),
-            None => commands.entity(view.drawn).remove::<bevy::mesh::MeshTag>(),
-        };
-        if !appearance.shadow {
-            commands.entity(view.drawn).insert(bevy::light::NotShadowCaster);
-        } else {
-            commands.entity(view.drawn).remove::<bevy::light::NotShadowCaster>();
+        if view.tag != tag {
+            match &tag {
+                Some(tag) => commands.entity(view.drawn).insert(tag.clone()),
+                None => commands.entity(view.drawn).remove::<bevy::mesh::MeshTag>(),
+            };
+            view.tag = tag;
+        }
+        if view.shadow != appearance.shadow {
+            view.shadow = appearance.shadow;
+            if view.shadow {
+                commands.entity(view.drawn).remove::<bevy::light::NotShadowCaster>();
+            } else {
+                commands.entity(view.drawn).insert(bevy::light::NotShadowCaster);
+            }
         }
     }
     for e in hide {

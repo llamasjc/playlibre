@@ -1394,6 +1394,7 @@ pub(crate) struct PartMeshes {
     pub(crate) cylinder_far: Handle<Mesh>,
     /// A 1 by 1 square facing +Z, for decals.
     pub(crate) quad: Handle<Mesh>,
+    pub(crate) clothes: [Handle<Mesh>; 4],
 }
 
 impl PartMeshes {
@@ -1854,6 +1855,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         ball_far: meshes.add(Sphere::new(0.5).mesh().uv(12, 8)),
         cylinder_far: meshes.add(cylinder_mesh(10)),
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
+        clothes: crate::clothes::Shape::ALL.map(|s| meshes.add(clothes_mesh(s))),
     });
     commands.insert_resource(material_textures(&mut images));
     let rig = CameraRig::default();
@@ -4984,6 +4986,30 @@ pub fn decal_transform(
     (transform, Vec2::new(width, height))
 }
 
+fn clothes_mesh(shape: crate::clothes::Shape) -> Mesh {
+    let one = playlibre_instance::Vec3::ONE;
+    let (mut positions, mut normals, mut uvs, mut indices) = (vec![], vec![], vec![], vec![]);
+    for (face, [u, v, w, h]) in shape.pieces() {
+        let (mut side, _) = decal_transform(playlibre_instance::Vec3::ZERO, one, Default::default(), face);
+        side.translation = side.translation.normalize() * 0.5;
+        let first = positions.len() as u32;
+        for (x, y) in [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)] {
+            positions.push(side.transform_point(Vec3::new(x - 0.5, 0.5 - y, 0.0)).to_array());
+            normals.push((side.rotation * Vec3::Z).to_array());
+            uvs.push([u + x * w, v + y * h]);
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+    .with_inserted_indices(bevy::mesh::Indices::U32(indices))
+}
+
 /// Links a drawn decal or texture to its instance, with what its material shows.
 #[derive(Component)]
 struct DecalLink((InstanceId, u8), DecalLook);
@@ -5035,9 +5061,7 @@ struct DecalLook {
     /// How far a texture's picture is slid across and down (OffsetStudsU
     /// and OffsetStudsV), in tiles and only the part of a tile that shows.
     shift: Vec2,
-    /// The part of the picture shown, `[u, v, width, height]`, for a
-    /// piece of clothes (see [`crate::clothes`]).
-    crop: Option<[f32; 4]>,
+    shape: Option<crate::clothes::Shape>,
     /// How far in front of the part it is drawn.
     bias: f32,
     first: bool,
@@ -5055,7 +5079,7 @@ struct DecalPictures {
 
 /// A decal's look, rounded to what can be told apart on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2], Option<[i32; 4]>, u8, bool);
+struct DecalKey(AssetId<Image>, [u16; 3], u16, Option<[u32; 2]>, [u16; 2], u8, bool);
 
 impl DecalKey {
     fn of(picture: &Handle<Image>, look: &DecalLook) -> Self {
@@ -5065,14 +5089,12 @@ impl DecalKey {
         let tiles = look.tiles.map(|v| [(v.x * 16.0).round() as u32, (v.y * 16.0).round() as u32]);
         // Slid to a 512th of a tile, finer than a picture's pixels show.
         let shift = [shift_step(look.shift.x), shift_step(look.shift.y)];
-        let crop = look.crop.map(|c| c.map(|x| (x * 4096.0).round() as i32));
         Self(
             picture.id(),
             [q(t.r), q(t.g), q(t.b)],
             q(look.transparency),
             tiles,
             shift,
-            crop,
             look.bias as u8,
             look.first,
         )
@@ -5263,39 +5285,36 @@ fn sync_decals(
             }
             let picture = layer.picture(&tree, id);
             let tint = crate::clothes::Layer::tint(&tree, id);
-            let mut n = 0u8;
             for (limb, p) in limbs {
-                for (face, crop) in crate::clothes::pieces(layer, limb) {
-                    let key = (id, n);
-                    n += 1;
-                    let look = (|| {
-                        let picture = picture.clone()?;
-                        let mut transparency =
-                            tree.get_number(p, Property::Transparency).unwrap_or(0.0) as f32;
-                        if transparency >= 0.999 {
-                            return None;
-                        }
-                        if own.fade > 0.0 && faded(p) {
-                            transparency = 1.0 - (1.0 - transparency) * (1.0 - own.fade);
-                        }
-                        let (pos, size) =
-                            (tree.get_vec3(p, Property::Position)?, tree.get_vec3(p, Property::Size)?);
-                        let orientation = tree.get_vec3(p, Property::Orientation).unwrap_or_default();
-                        let (transform, _) = decal_transform(pos, size, orientation, face);
-                        let look = DecalLook {
-                            picture,
-                            tint,
-                            transparency,
-                            tiles: None,
-                            crop: Some(crop),
-                            shift: Vec2::ZERO,
-                            bias: layer.depth_bias(),
-                            first: transparency < 0.01 && !see_through(p),
-                        };
-                        Some((transform, look))
-                    })();
-                    wanted.insert(key, look);
-                }
+                let Some(shape) = crate::clothes::Shape::of(layer, limb) else { continue };
+                let look = (|| {
+                    let picture = picture.clone()?;
+                    let mut transparency = tree.get_number(p, Property::Transparency).unwrap_or(0.0) as f32;
+                    if transparency >= 0.999 {
+                        return None;
+                    }
+                    if own.fade > 0.0 && faded(p) {
+                        transparency = 1.0 - (1.0 - transparency) * (1.0 - own.fade);
+                    }
+                    let (pos, size) =
+                        (tree.get_vec3(p, Property::Position)?, tree.get_vec3(p, Property::Size)?);
+                    let orientation = tree.get_vec3(p, Property::Orientation).unwrap_or_default();
+                    let transform = Transform::from_translation(to_bevy(pos))
+                        .with_rotation(crate::physics::orientation_quat(orientation))
+                        .with_scale(to_bevy(size) + Vec3::splat(0.02));
+                    let look = DecalLook {
+                        picture,
+                        tint,
+                        transparency,
+                        tiles: None,
+                        shift: Vec2::ZERO,
+                        shape: Some(shape),
+                        bias: layer.depth_bias(),
+                        first: transparency < 0.01 && !see_through(p),
+                    };
+                    Some((transform, look))
+                })();
+                wanted.insert((id, limb as u8), look);
             }
             continue;
         }
@@ -5337,7 +5356,7 @@ fn sync_decals(
                 transparency,
                 tiles,
                 shift,
-                crop: None,
+                shape: None,
                 bias: 1.0,
                 first,
             };
@@ -5378,17 +5397,12 @@ fn sync_decals(
                 base_color_texture: Some(picture),
                 alpha_mode: AlphaMode::Blend,
                 perceptual_roughness: 0.8,
-                uv_transform: match (look.crop, look.tiles) {
-                    (Some([u, v, w, h]), _) => bevy::math::Affine2::from_scale_angle_translation(
-                        Vec2::new(w, h),
-                        0.0,
-                        Vec2::new(u, v),
-                    ),
-                    (None, Some(tiles)) => texture_uv(
+                uv_transform: match look.tiles {
+                    Some(tiles) => texture_uv(
                         tiles,
                         Vec2::new(shift_step(look.shift.x) as f32, shift_step(look.shift.y) as f32) / 512.0,
                     ),
-                    (None, None) => bevy::math::Affine2::IDENTITY,
+                    None => bevy::math::Affine2::IDENTITY,
                 },
                 depth_bias: if look.first { look.bias - DECAL_FIRST } else { look.bias },
                 ..default()
@@ -5437,8 +5451,8 @@ fn sync_decals(
         };
         spawned.push(material.id());
         commands.spawn((
+            Mesh3d(look.shape.map_or(&meshes.quad, |s| &meshes.clothes[s as usize]).clone()),
             DecalLink(id, look),
-            Mesh3d(meshes.quad.clone()),
             MeshMaterial3d(material),
             transform,
             bevy::light::NotShadowCaster,

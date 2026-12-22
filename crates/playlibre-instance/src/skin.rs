@@ -158,6 +158,131 @@ pub fn pose(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Bone(usize),
+    Part(usize),
+    Rest,
+}
+
+#[derive(Debug, Clone)]
+struct RigBone {
+    id: InstanceId,
+    parent: Option<usize>,
+    base: Option<usize>,
+    revision: Option<u64>,
+    local: CFrame,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Rig {
+    bones: Vec<RigBone>,
+    parts: Vec<InstanceId>,
+    joints: Vec<Source>,
+    last: Option<(CFrame, Vec<Option<CFrame>>)>,
+    world: Vec<CFrame>,
+}
+
+impl Rig {
+    pub fn new(tree: &InstanceTree, follows: &[Follow]) -> Rig {
+        let mut rig = Rig::default();
+        rig.joints = follows
+            .iter()
+            .map(|f| match f {
+                Follow::Bone(b) => Source::Bone(rig.bone(tree, *b, 0)),
+                Follow::Part(p) => Source::Part(rig.part(*p)),
+                Follow::Rest => Source::Rest,
+            })
+            .collect();
+        rig
+    }
+
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+
+    pub fn same_as(&self, other: &Rig) -> bool {
+        self.joints == other.joints
+            && self.parts == other.parts
+            && self.bones.len() == other.bones.len()
+            && self
+                .bones
+                .iter()
+                .zip(&other.bones)
+                .all(|(a, b)| (a.id, a.parent, a.base) == (b.id, b.parent, b.base))
+    }
+
+    fn part(&mut self, id: InstanceId) -> usize {
+        self.parts.iter().position(|p| *p == id).unwrap_or_else(|| {
+            self.parts.push(id);
+            self.parts.len() - 1
+        })
+    }
+
+    fn bone(&mut self, tree: &InstanceTree, id: InstanceId, depth: usize) -> usize {
+        if let Some(i) = self.bones.iter().position(|b| b.id == id) {
+            return i;
+        }
+        let (mut parent, mut base) = (None, None);
+        if let Some(p) = tree.parent(id).ok().flatten() {
+            if tree.class(p).is_ok_and(|c| c.is_physical()) {
+                base = Some(self.part(p));
+            } else if is_bone(tree, p) && depth < 256 {
+                parent = Some(self.bone(tree, p, depth + 1));
+            }
+        }
+        self.bones.push(RigBone { id, parent, base, revision: None, local: CFrame::IDENTITY });
+        self.bones.len() - 1
+    }
+
+    pub fn pose(
+        &mut self,
+        tree: &InstanceTree,
+        part: CFrame,
+        rest: &[CFrame],
+        part_at: &dyn Fn(InstanceId) -> Option<CFrame>,
+        out: &mut Vec<CFrame>,
+    ) -> bool {
+        let mut same = true;
+        for bone in &mut self.bones {
+            let revision = tree.revision(bone.id).ok();
+            if bone.revision != revision || revision.is_none() {
+                bone.revision = revision;
+                bone.local = bone_cframe(tree, bone.id) * bone_transform(tree, bone.id);
+                same = false;
+            }
+        }
+        let known = self.last.is_some();
+        let (was, mut parts) = self.last.take().unwrap_or_default();
+        same &= known && was == part;
+        parts.resize(self.parts.len(), None);
+        for (at, id) in parts.iter_mut().zip(&self.parts) {
+            let now = part_at(*id);
+            same &= *at == now;
+            *at = now;
+        }
+        if !same {
+            self.world.clear();
+            for bone in &self.bones {
+                let on = match (bone.parent, bone.base) {
+                    (Some(parent), _) => self.world[parent],
+                    (None, Some(base)) => parts[base].unwrap_or(CFrame::IDENTITY),
+                    (None, None) => CFrame::IDENTITY,
+                };
+                self.world.push(on * bone.local);
+            }
+            out.clear();
+            out.extend(rest.iter().zip(&self.joints).map(|(rest, source)| match source {
+                Source::Bone(b) => self.world[*b],
+                Source::Part(p) => parts[*p].unwrap_or(part * *rest),
+                Source::Rest => part * *rest,
+            }));
+        }
+        self.last = Some((part, parts));
+        !same
+    }
+}
+
 pub fn wrap_layer(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
     tree.children(part).ok()?.iter().copied().find(|c| is_kept(tree, *c, WRAP_LAYER))
 }
@@ -258,6 +383,20 @@ mod tests {
         let follows = bind(&tree, shirt, &names);
         assert_eq!(follows, vec![Follow::Bone(neck), Follow::Part(arm), Follow::Rest]);
         assert_eq!(wearer(&tree, shirt), Some(model));
+        let at = |tree: &InstanceTree, p| part_cframe(tree, p);
+        let rest = [CFrame::IDENTITY; 3];
+        let on = CFrame::new(Vec3::new(4.0, 5.0, 6.0), Rotation::about_y(0.4));
+        let mut rig = Rig::new(&tree, &follows);
+        let mut out = Vec::new();
+        assert!(rig.pose(&tree, on, &rest, &|p| at(&tree, p), &mut out));
+        assert_eq!(out, pose(&tree, on, &rest, &follows, &|p| at(&tree, p)));
+        assert!(!rig.pose(&tree, on, &rest, &|p| at(&tree, p), &mut out));
+        set_bone_transform(&mut tree, neck, CFrame::new(Vec3::ONE, Rotation::about_x(0.3)));
+        assert!(rig.pose(&tree, on, &rest, &|p| at(&tree, p), &mut out));
+        assert_eq!(out, pose(&tree, on, &rest, &follows, &|p| at(&tree, p)));
+        tree.set(arm, Property::Position, PropertyValue::Vec3(Vec3::new(9.0, 9.0, 9.0))).unwrap();
+        assert!(rig.pose(&tree, on, &rest, &|p| at(&tree, p), &mut out));
+        assert_eq!(out, pose(&tree, on, &rest, &follows, &|p| at(&tree, p)));
         assert!(layer_lift(&tree, shirt).unwrap() > layer_lift(&tree, body).unwrap_or(0.0));
     }
 

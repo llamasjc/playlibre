@@ -125,15 +125,35 @@ fn arm_or_leg(right: bool) -> Vec<Piece> {
     ]
 }
 
-/// The pieces of `layer` drawn on `limb`.
-pub fn pieces(layer: Layer, limb: Limb) -> Vec<Piece> {
-    match (layer, limb) {
-        (Layer::TShirt, Limb::Torso) => vec![(NormalId::Front, [0.0, 0.0, 1.0, 1.0])],
-        (Layer::TShirt, _) => Vec::new(),
-        (_, Limb::Torso) => torso(),
-        (Layer::Shirt, Limb::RightArm) | (Layer::Pants, Limb::RightLeg) => arm_or_leg(true),
-        (Layer::Shirt, Limb::LeftArm) | (Layer::Pants, Limb::LeftLeg) => arm_or_leg(false),
-        _ => Vec::new(),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    Torso,
+    RightLimb,
+    LeftLimb,
+    Chest,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 4] = [Shape::Torso, Shape::RightLimb, Shape::LeftLimb, Shape::Chest];
+
+    pub fn of(layer: Layer, limb: Limb) -> Option<Shape> {
+        match (layer, limb) {
+            (Layer::TShirt, Limb::Torso) => Some(Shape::Chest),
+            (Layer::TShirt, _) => None,
+            (_, Limb::Torso) => Some(Shape::Torso),
+            (Layer::Shirt, Limb::RightArm) | (Layer::Pants, Limb::RightLeg) => Some(Shape::RightLimb),
+            (Layer::Shirt, Limb::LeftArm) | (Layer::Pants, Limb::LeftLeg) => Some(Shape::LeftLimb),
+            _ => None,
+        }
+    }
+
+    pub fn pieces(self) -> Vec<Piece> {
+        match self {
+            Shape::Torso => torso(),
+            Shape::RightLimb => arm_or_leg(true),
+            Shape::LeftLimb => arm_or_leg(false),
+            Shape::Chest => vec![(NormalId::Front, [0.0, 0.0, 1.0, 1.0])],
+        }
     }
 }
 
@@ -143,12 +163,10 @@ mod tests {
 
     #[test]
     fn every_piece_is_inside_the_template() {
-        for layer in [Layer::Pants, Layer::Shirt, Layer::TShirt] {
-            for limb in Limb::ALL {
-                for (_, [u, v, w, h]) in pieces(layer, limb) {
-                    for (a, b) in [(u, u + w), (v, v + h)] {
-                        assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b), "{layer:?} {limb:?}");
-                    }
+        for shape in Shape::ALL {
+            for (_, [u, v, w, h]) in shape.pieces() {
+                for (a, b) in [(u, u + w), (v, v + h)] {
+                    assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b), "{shape:?}");
                 }
             }
         }
@@ -156,10 +174,11 @@ mod tests {
 
     #[test]
     fn shirts_cover_the_arms_and_pants_the_legs() {
-        assert_eq!(pieces(Layer::Shirt, Limb::LeftArm).len(), 6);
-        assert!(pieces(Layer::Shirt, Limb::LeftLeg).is_empty());
-        assert_eq!(pieces(Layer::Pants, Limb::RightLeg).len(), 6);
-        assert!(pieces(Layer::Pants, Limb::RightArm).is_empty());
-        assert_eq!(pieces(Layer::TShirt, Limb::Torso).len(), 1);
+        let sides = |layer, limb| Shape::of(layer, limb).map_or(0, |s| s.pieces().len());
+        assert_eq!(sides(Layer::Shirt, Limb::LeftArm), 6);
+        assert_eq!(sides(Layer::Shirt, Limb::LeftLeg), 0);
+        assert_eq!(sides(Layer::Pants, Limb::RightLeg), 6);
+        assert_eq!(sides(Layer::Pants, Limb::RightArm), 0);
+        assert_eq!(sides(Layer::TShirt, Limb::Torso), 1);
     }
 }
