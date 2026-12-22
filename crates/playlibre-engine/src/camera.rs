@@ -91,6 +91,7 @@ pub fn unblocked(
     back: Vec3,
     distance: f32,
     model: Option<InstanceId>,
+    physics: Option<&crate::physics::Physics>,
 ) -> f32 {
     if distance <= FIRST_PERSON {
         return distance;
@@ -111,9 +112,16 @@ pub fn unblocked(
     let up = across.cross(back).normalize_or_zero();
     let end = back * distance;
     let mut nearest: Option<f32> = None;
+    if let Some(physics) = physics {
+        physics.look_again(tree);
+    }
     for (a, u) in [(0.0, 0.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
         let ray = end + across * (a * PROBE) + up * (u * PROBE);
-        let Some(hit) = geometry::raycast(tree, focus, ray, keep) else { continue };
+        let hit = match physics {
+            Some(physics) => physics.raycast(tree, focus, ray, keep),
+            None => geometry::raycast(tree, focus, ray, keep),
+        };
+        let Some(hit) = hit else { continue };
         // How far back along `back` the hit is.
         let along = hit.distance / ray.length().max(1e-6) * distance;
         nearest = Some(nearest.map_or(along, |n: f32| n.min(along)));
@@ -169,22 +177,22 @@ mod tests {
         tree.set(wall, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 0.0, 6.0))).unwrap();
         tree.set(wall, Property::Size, PropertyValue::Vec3(Vec3::new(20.0, 20.0, 1.0))).unwrap();
         let back = Vec3::new(0.0, 0.0, 1.0);
-        let d = unblocked(&tree, Vec3::ZERO, back, 12.0, None);
+        let d = unblocked(&tree, Vec3::ZERO, back, 12.0, None, None);
         assert!((d - 5.1).abs() < 0.01, "{d}");
         // Glass and ghosts don't count.
         tree.set(wall, Property::Transparency, PropertyValue::Number(1.0)).unwrap();
-        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, None), 12.0);
+        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, None, None), 12.0);
         tree.set(wall, Property::Transparency, PropertyValue::Number(0.0)).unwrap();
         tree.set(wall, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
-        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, None), 12.0);
+        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, None, None), 12.0);
         tree.set(wall, Property::CanCollide, PropertyValue::Bool(true)).unwrap();
         // Nor does the character's own body.
         let model = tree.create(ClassKind::Model, "Me").unwrap();
         tree.set_parent(model, Some(ws)).unwrap();
         tree.set_parent(wall, Some(model)).unwrap();
-        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, Some(model)), 12.0);
+        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 12.0, Some(model), None), 12.0);
         // Nothing to do in first person.
-        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 0.5, None), 0.5);
+        assert_eq!(unblocked(&tree, Vec3::ZERO, back, 0.5, None, None), 0.5);
     }
 
     #[test]
@@ -199,7 +207,7 @@ mod tests {
             tree.set(block, Property::Size, PropertyValue::Vec3(Vec3::new(1.9, 1.9, 1.9))).unwrap();
         }
         let back = Vec3::new(0.0, 0.0, 1.0);
-        let d = unblocked(&tree, Vec3::ZERO, back, 12.0, None);
+        let d = unblocked(&tree, Vec3::ZERO, back, 12.0, None, None);
         assert!(d < 3.1, "slipped through to {d}");
     }
 
