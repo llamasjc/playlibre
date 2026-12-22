@@ -24,6 +24,7 @@ const RADIUS: f32 = 50_000.0;
 /// The layer's bottom and top, in studs.
 const BOTTOM: f32 = 900.0;
 const TOP: f32 = 2100.0;
+const WIND_STEP: f32 = 0.05;
 
 /// What the clouds look like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,7 +58,7 @@ pub fn cloud_cover(tree: &InstanceTree) -> Option<CloudCover> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, ShaderType)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 struct CloudLook {
     light: Vec4,
     light_colour: Vec4,
@@ -304,9 +305,18 @@ fn sync_clouds(
         layer: Vec4::new(BOTTOM, TOP, 0.0, 0.0),
     };
     if let Ok((mut transform, mut visibility, handle)) = balls.single_mut() {
-        transform.translation = eye;
+        if transform.translation != eye {
+            transform.translation = eye;
+        }
         visibility.set_if_neq(Visibility::Inherited);
-        if let Some(mut m) = materials.get_mut(&handle.0) {
+        let moved = |old: &CloudLook| {
+            let mut still = look;
+            still.shape.z = old.shape.z;
+            still != *old || (look.shape.z - old.shape.z).abs() >= WIND_STEP
+        };
+        if materials.get(&handle.0).is_some_and(|m| moved(&m.look))
+            && let Some(mut m) = materials.get_mut(&handle.0)
+        {
             m.look = look;
         }
         return;

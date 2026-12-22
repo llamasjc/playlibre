@@ -22,7 +22,17 @@ struct Line {
     from: InstanceId,
     name: String,
     text: String,
+    label: String,
+    strict: String,
     at: Instant,
+}
+
+impl Line {
+    fn new(from: InstanceId, name: String, text: String) -> Self {
+        let label = format!("{name}:");
+        let strict = strict_filter(&text);
+        Self { from, name, text, label, strict, at: Instant::now() }
+    }
 }
 
 #[derive(Default)]
@@ -43,7 +53,7 @@ impl TextChat {
         let Some(typed) = self.typed.take() else { return };
         if let (Some(said), Some(me)) = (session.say(&typed), session.local_player()) {
             let name = session.runtime().tree().borrow().name(me).unwrap_or("?").to_owned();
-            self.lines.push_back(Line { from: me, name, text: said, at: Instant::now() });
+            self.lines.push_back(Line::new(me, name, said));
         }
     }
 
@@ -93,7 +103,7 @@ impl TextChat {
     }
 
     fn push(&mut self, from: InstanceId, name: String, text: String) {
-        self.lines.push_back(Line { from, name, text, at: Instant::now() });
+        self.lines.push_back(Line::new(from, name, text));
         while self.lines.len() > KEPT {
             self.lines.pop_front();
         }
@@ -163,19 +173,19 @@ impl TextChat {
             self.focus = true;
             ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/")));
         }
-        let shown = |text: &str| if level == Chat::Strict { strict_filter(text) } else { text.to_owned() };
         let now = Instant::now();
         let mut report = None;
         let mut toggle = None;
         ui.scope(|ui| {
-            let recent: Vec<(InstanceId, String, String)> = self
+            let open = self.open;
+            let muted = &self.muted;
+            let recent: Vec<&Line> = self
                 .lines
                 .iter()
                 .rev()
-                .filter(|l| !self.muted.contains(&l.name))
-                .filter(|l| self.open || now.duration_since(l.at) < FADE)
-                .take(if self.open { SHOWN_OPEN } else { SHOWN_CLOSED })
-                .map(|l| (l.from, l.name.clone(), l.text.clone()))
+                .filter(|l| open || now.duration_since(l.at) < FADE)
+                .filter(|l| !muted.contains(&l.name))
+                .take(if open { SHOWN_OPEN } else { SHOWN_CLOSED })
                 .collect();
             if !self.open && recent.is_empty() {
                 return;
@@ -183,11 +193,11 @@ impl TextChat {
             let fill = theme::see_through(20, 24, 30, if self.open { 190 } else { 140 });
             egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 ui.set_width(width - 16.0);
-                for (from, who, text) in recent.into_iter().rev() {
+                for line in recent.into_iter().rev() {
+                    let who = &line.name;
                     ui.horizontal_wrapped(|ui| {
-                        let name =
-                            ui.label(RichText::new(format!("{who}:")).strong().color(name_colour(&who)));
-                        if Some(from) != self.me {
+                        let name = ui.label(RichText::new(&line.label).strong().color(name_colour(who)));
+                        if Some(line.from) != self.me {
                             name.context_menu(|ui| {
                                 if ui.button(format!("{} {}", icon::SPEAKER_SLASH, t("Mute"))).clicked() {
                                     toggle = Some(who.clone());
@@ -199,7 +209,8 @@ impl TextChat {
                                 }
                             });
                         }
-                        ui.label(RichText::new(shown(&text)).color(egui::Color32::WHITE));
+                        let text = if level == Chat::Strict { &line.strict } else { &line.text };
+                        ui.label(RichText::new(text).color(egui::Color32::WHITE));
                     });
                 }
                 if !self.open {

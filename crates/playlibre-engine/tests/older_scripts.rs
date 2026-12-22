@@ -280,3 +280,51 @@ fn parts_that_cant_touch_dont_fire_touched() {
     let printed: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert_eq!(printed, ["Loud"]);
 }
+
+#[test]
+fn rocket_propulsion_flies_a_part_to_its_target() {
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    let script = tree.create(ClassKind::Script, "Test").unwrap();
+    tree.set(
+        script,
+        Property::Source,
+        PropertyValue::String(
+            r#"
+            local rocket = Instance.new("Part")
+            rocket.Name = "Rocket"
+            rocket.Size = Vector3.new(1, 1, 2)
+            rocket.Position = Vector3.new(0, 10, 0)
+            rocket.Parent = workspace
+            local goal = Instance.new("Part")
+            goal.Anchored = true
+            goal.CanCollide = false
+            goal.Position = Vector3.new(30, 20, 0)
+            goal.Parent = workspace
+            local rp = Instance.new("RocketPropulsion")
+            rp.Target = goal
+            rp.MaxSpeed = 40
+            rp.Parent = rocket
+            rp.ReachedTarget:Connect(function()
+                print("reached")
+            end)
+            rp:Fire()
+            "#
+            .into(),
+        ),
+    )
+    .unwrap();
+    tree.set_parent(script, Some(ws)).unwrap();
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(tree));
+    let mut session = playlibre_engine::session::PlaySession::start(shared.clone(), false).unwrap();
+    for _ in 0..240 {
+        session.step(1.0 / 60.0, CharacterInput::default());
+    }
+    let log = session.take_log();
+    assert!(log.iter().all(|l| l.level != playlibre_engine::LogLevel::Error), "{log:?}");
+    assert!(log.iter().any(|l| l.text == "reached"), "{log:?}");
+    let tree = shared.borrow();
+    let rocket = tree.find_first_child(tree.workspace(), "Rocket").unwrap().unwrap();
+    let at = tree.get_vec3(rocket, Property::Position).unwrap();
+    assert!((at - Vec3::new(30.0, 20.0, 0.0)).length() < 6.0, "{at:?}");
+}

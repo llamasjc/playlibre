@@ -137,10 +137,13 @@ impl Flags {
 
 /// Where the app keeps its settings and data.
 pub fn data_dir() -> PathBuf {
-    static MOVED: std::sync::Once = std::sync::Once::new();
-    let dir = settings_dir("PlayLibre", "playlibre");
-    MOVED.call_once(|| move_old(&settings_dir("Libroxel", "libroxel"), &dir));
-    dir
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = settings_dir("PlayLibre", "playlibre");
+        move_old(&settings_dir("Libroxel", "libroxel"), &dir);
+        dir
+    })
+    .clone()
 }
 
 fn settings_dir(windows: &str, unix: &str) -> PathBuf {

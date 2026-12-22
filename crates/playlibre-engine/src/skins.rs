@@ -367,10 +367,10 @@ pub(crate) fn draw_skins(
     }
 
     let structure = tree.workspace_structure();
-    let rebind = skins.frame.is_multiple_of(60);
+    let turn = skins.frame % 60;
     let mut hide: Vec<Entity> = Vec::new();
     for (entity, view) in skins.views.iter_mut() {
-        if view.bound != structure || rebind {
+        if view.bound != structure || entity.to_bits() % 60 == turn {
             let names: Vec<String> = view.model.bones.iter().map(|(n, _)| n.clone()).collect();
             view.follows = skin::bind(&tree, view.part, &names);
             view.bound = structure;

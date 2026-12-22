@@ -24,14 +24,15 @@ pub fn colour(name: &str) -> Color32 {
 }
 
 pub fn badge(ui: &mut egui::Ui, group: &GroupBadge) -> egui::Response {
-    ui.label(
-        RichText::new(format!(" {} ", group.tag))
-            .small()
-            .strong()
-            .color(Color32::WHITE)
-            .background_color(colour(&group.color)),
-    )
-    .on_hover_text(&group.name)
+    ui.label(badge_text(group)).on_hover_text(&group.name)
+}
+
+pub fn badge_text(group: &GroupBadge) -> RichText {
+    RichText::new(format!(" {} ", group.tag))
+        .small()
+        .strong()
+        .color(Color32::WHITE)
+        .background_color(colour(&group.color))
 }
 
 fn join_name(join: GroupJoin) -> &'static str {

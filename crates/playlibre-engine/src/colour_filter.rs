@@ -124,7 +124,11 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(Render, prepare_pipelines.in_set(RenderSystems::Prepare))
         .add_systems(
             Core3d,
-            filter.after(tonemapping).after(crate::highlights::Painted).in_set(Core3dSystems::PostProcess),
+            filter
+                .after(tonemapping)
+                .after(crate::highlights::Painted)
+                .after(crate::sun_rays::Rayed)
+                .in_set(Core3dSystems::PostProcess),
         );
 }
 

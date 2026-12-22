@@ -751,18 +751,20 @@ fn prepare_masks(
     cache: Res<PipelineCache>,
     mut paints: ResMut<SpecializedRenderPipelines<PaintPipeline>>,
     paint: Option<Res<PaintPipeline>>,
-    views: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa)>,
+    views: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa, Has<Mask>)>,
 ) {
     let Some(paint) = paint else { return };
     if !looks.shown {
-        for (entity, ..) in &views {
-            commands.entity(entity).remove::<(Mask, PaintPipelineId)>();
+        for (entity, .., masked) in &views {
+            if masked {
+                commands.entity(entity).remove::<(Mask, PaintPipelineId)>();
+            }
         }
         return;
     }
     uniform.0.set(PaintLooks { fill: looks.fill, line: looks.line });
     uniform.0.write_buffer(&device, &queue);
-    for (entity, camera, view, msaa) in &views {
+    for (entity, camera, view, msaa, _) in &views {
         let Some(size) = camera.physical_target_size else { continue };
         let mut texture = |label: &'static str, samples: u32| {
             textures.get(

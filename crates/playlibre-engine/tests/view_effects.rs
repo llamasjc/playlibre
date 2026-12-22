@@ -4,7 +4,7 @@
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use playlibre_engine::view::atmosphere_fog;
 use playlibre_engine::view_effects::{
-    base_grading, beams, bloom_look, exposure_compensation, grading, selection_boxes, tonemapping,
+    base_grading, beams, bloom_look, blur_look, exposure_compensation, grading, selection_boxes, tonemapping,
 };
 use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
@@ -390,4 +390,62 @@ fn particle_pictures_play_their_flipbooks() {
     // Highlights show through walls unless told not to.
     assert!(highlight_on_top(&tree, tree.find_first_child(part, "Highlight").unwrap().unwrap()));
     assert!(!highlight_on_top(&tree, tree.find_first_child(part, "Behind").unwrap().unwrap()));
+}
+
+#[test]
+fn blur_and_depth_of_field_come_from_lighting() {
+    let mut tree = InstanceTree::new();
+    assert_eq!(blur_look(&tree), None);
+    let lighting = tree.service(ClassKind::Lighting).unwrap();
+    let dof = add(&mut tree, ClassKind::DepthOfFieldEffect, lighting);
+    let look = blur_look(&tree).expect("depth of field");
+    assert!(look.focus >= 1.0 && look.widest > 0.0);
+    tree.set_extra(dof, "FocusDistance", Some(PropertyValue::Number(40.0))).unwrap();
+    tree.set_extra(dof, "InFocusRadius", Some(PropertyValue::Number(0.0))).unwrap();
+    assert_eq!(blur_look(&tree).unwrap().focus, 40.0);
+    tree.set_extra(dof, "FarIntensity", Some(PropertyValue::Number(0.0))).unwrap();
+    tree.set_extra(dof, "NearIntensity", Some(PropertyValue::Number(0.0))).unwrap();
+    assert_eq!(blur_look(&tree), None, "no intensity, no blur");
+
+    let blur = add(&mut tree, ClassKind::BlurEffect, lighting);
+    let look = blur_look(&tree).expect("a blur");
+    assert_eq!((look.focus, look.widest), (0.0, 24.0), "a blur blurs everything");
+    tree.set_extra(blur, "Size", Some(PropertyValue::Number(10.0))).unwrap();
+    assert_eq!(blur_look(&tree).unwrap().widest, 10.0);
+    tree.set_extra(blur, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
+    assert_eq!(blur_look(&tree), None);
+}
+
+#[test]
+fn scripts_can_blur_the_view() {
+    use playlibre_engine::session::PlaySession;
+    let mut tree = InstanceTree::new();
+    let script = tree.create(ClassKind::Script, "Blur").unwrap();
+    tree.set(
+        script,
+        Property::Source,
+        PropertyValue::String(
+            r#"
+            local blur = Instance.new("BlurEffect")
+            blur.Size = 12
+            blur.Parent = game:GetService("Lighting")
+            local rays = Instance.new("SunRaysEffect")
+            rays.Intensity = 0.5
+            rays.Parent = game:GetService("Lighting")
+            "#
+            .into(),
+        ),
+    )
+    .unwrap();
+    tree.set_parent(script, Some(tree.workspace())).unwrap();
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(tree));
+    let mut session = PlaySession::start(shared.clone(), false).unwrap();
+    for _ in 0..3 {
+        session.step(1.0 / 60.0, playlibre_engine::CharacterInput::default());
+    }
+    let log = session.take_log();
+    assert!(log.iter().all(|l| l.level != playlibre_engine::LogLevel::Error), "{log:?}");
+    let tree = shared.borrow();
+    assert_eq!(blur_look(&tree).unwrap().widest, 12.0);
+    assert_eq!(playlibre_engine::sun_rays::rays_look(&tree).unwrap().intensity, 0.5);
 }

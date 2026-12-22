@@ -1725,6 +1725,7 @@ impl MaterialBindlessSlab {
         let mut bind_group_entries: Vec<_> = self
             .bindless_index_tables
             .iter()
+            .filter(|bindless_index_table| bindless_index_table.table_length() > 0)
             .map(|bindless_index_table| bindless_index_table.bind_group_entry())
             .collect();
 

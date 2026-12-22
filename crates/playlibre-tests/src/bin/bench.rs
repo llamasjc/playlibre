@@ -158,6 +158,11 @@ const WORKLOADS: &[Workload] = &[
         about: "part_adds on a host with 2 players",
         run: Run::One(part_adds_joined),
     },
+    Workload {
+        name: "fast_frames",
+        about: "frames at 500 FPS: 1,000 loose parts alone, then a host and a player with 8 players walking",
+        run: Run::Parts(fast_frames),
+    },
     Workload { name: "corpus_play", about: "playing the whole golden corpus", run: Run::One(corpus_play) },
     Workload {
         name: "heavy_place",
@@ -844,6 +849,65 @@ fn crowd_in(mut tree: InstanceTree, streaming: bool, players: usize) -> Times {
     let per_player = (host.bytes_sent() - sent) as f64 / players as f64 / (300.0 * f64::from(DT));
     eprintln!("crowd: {:.1} KB/s sent per player", per_player / 1024.0);
     vec![("", frames.iter().sum()), ("p95", p95(&frames))]
+}
+
+const FAST_DT: f32 = 1.0 / 500.0;
+
+fn fast_frames() -> Times {
+    let mut tree = baseplate();
+    add_loose_parts(&mut tree, 1000);
+    let mut session = start(tree);
+    for _ in 0..30 {
+        session.step(DT, CharacterInput::default());
+    }
+    let began = Instant::now();
+    for _ in 0..1500 {
+        session.step(FAST_DT, CharacterInput::default());
+    }
+    let solo = began.elapsed() / 1500;
+    session.stop();
+
+    let mut host = PlaySession::host(Rc::new(RefCell::new(rich_tree(250))), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guests: Vec<PlaySession> = (0..8)
+        .map(|i| {
+            let tree = Rc::new(RefCell::new(InstanceTree::new()));
+            PlaySession::join(tree, &format!("127.0.0.1:{port}"), &format!("Bench{i}")).unwrap()
+        })
+        .collect();
+    let began = Instant::now();
+    while guests.iter().any(|g| g.joining().is_some() || g.character().is_none()) {
+        host.step(DT, CharacterInput::default());
+        for guest in &mut guests {
+            guest.step(DT, CharacterInput::default());
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "the joins never finished");
+    }
+    let (mut on_host, mut on_guest) = (Duration::ZERO, Duration::ZERO);
+    for step in 0..1500 {
+        let began = Instant::now();
+        host.step(FAST_DT, CharacterInput::default());
+        on_host += began.elapsed();
+        for (i, guest) in guests.iter_mut().enumerate() {
+            let angle = step as f32 * FAST_DT * 0.5 + i as f32;
+            let input = CharacterInput {
+                move_dir: Vec3::new(angle.cos(), 0.0, angle.sin()),
+                ..CharacterInput::default()
+            };
+            let began = Instant::now();
+            guest.step(FAST_DT, input);
+            if i == 0 {
+                on_guest += began.elapsed();
+            }
+            guest.take_log();
+        }
+    }
+    vec![
+        ("", solo + (on_host + on_guest) / 1500),
+        ("solo", solo),
+        ("host", on_host / 1500),
+        ("guest", on_guest / 1500),
+    ]
 }
 
 fn corpus_play() -> Duration {

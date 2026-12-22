@@ -81,6 +81,8 @@ pub mod sound_effects;
 #[cfg(feature = "view")]
 pub mod sounds;
 #[cfg(feature = "view")]
+pub mod sun_rays;
+#[cfg(feature = "view")]
 mod surfaces;
 #[cfg(feature = "view")]
 mod terrain_view;

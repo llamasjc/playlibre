@@ -274,8 +274,9 @@ pub fn set_dark(on: bool) {
 }
 
 pub fn game_style(ui: &mut egui::Ui) {
+    static CORE: std::sync::LazyLock<egui::Visuals> = std::sync::LazyLock::new(core_visuals);
     if dark() {
-        ui.style_mut().visuals = core_visuals();
+        ui.style_mut().visuals = CORE.clone();
     }
 }
 
@@ -1960,10 +1961,9 @@ pub fn name_for_screen_readers(
     selected: Option<bool>,
 ) {
     let enabled = ui.is_enabled();
-    let label = spoken(label);
     response.widget_info(|| match selected {
-        Some(on) => egui::WidgetInfo::selected(kind, enabled, on, &label),
-        None => egui::WidgetInfo::labeled(kind, enabled, &label),
+        Some(on) => egui::WidgetInfo::selected(kind, enabled, on, spoken(label)),
+        None => egui::WidgetInfo::labeled(kind, enabled, spoken(label)),
     });
 }
 

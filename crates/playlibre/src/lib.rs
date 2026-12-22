@@ -533,15 +533,18 @@ impl Default for Editor {
 
 /// Where the Open and Save dialogs start.
 pub fn games_dir() -> PathBuf {
-    // Windows has no HOME; use the user's profile folder there.
-    let projects = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Projects");
-    static MOVED: std::sync::Once = std::sync::Once::new();
-    MOVED.call_once(|| server::move_old(&projects.join("libroxel-games"), &projects.join("playlibre-games")));
-    projects.join("playlibre-games")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        // Windows has no HOME; use the user's profile folder there.
+        let projects = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Projects");
+        server::move_old(&projects.join("libroxel-games"), &projects.join("playlibre-games"));
+        projects.join("playlibre-games")
+    })
+    .clone()
 }
 
 /// Where this player's identity key is kept, in the user's settings folder.
@@ -722,6 +725,13 @@ fn open(args: Vec<String>) {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
+            .build()
+            .disable::<bevy::animation::AnimationPlugin>()
+            .disable::<bevy::scene::ScenePlugin>()
+            .disable::<bevy::world_serialization::WorldSerializationPlugin>()
+            .disable::<bevy::picking::input::PointerInputPlugin>()
+            .disable::<bevy::picking::PickingPlugin>()
+            .disable::<bevy::picking::InteractionPlugin>()
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "PlayLibre".into(),
@@ -826,6 +836,13 @@ fn open(args: Vec<String>) {
         .add_systems(Update, follow_lifecycle);
     }
     app.add_systems(Last, cap_frame_rate);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    app.add_systems(
+        PreUpdate,
+        follow_screen_reader
+            .after(bevy_egui::EguiPreUpdateSet::InitContexts)
+            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
+    );
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(
         PreUpdate,
@@ -866,6 +883,21 @@ fn open(args: Vec<String>) {
         test_loop::add(&mut app);
     }
     report::run(&mut app);
+}
+
+#[cfg(all(feature = "app", not(any(target_os = "android", target_os = "ios"))))]
+fn follow_screen_reader(
+    requested: Res<bevy::a11y::AccessibilityRequested>,
+    mut contexts: Query<&mut bevy_egui::EguiContext>,
+) {
+    for mut context in &mut contexts {
+        let ctx = context.get_mut();
+        if requested.get() {
+            ctx.enable_accesskit();
+        } else {
+            ctx.disable_accesskit();
+        }
+    }
 }
 
 #[cfg(feature = "app")]
@@ -1073,7 +1105,7 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
     } else if MOBILE {
         (UpdateMode::Continuous, UpdateMode::reactive_low_power(std::time::Duration::from_millis(100)))
     } else {
-        (UpdateMode::Continuous, bevy::winit::WinitSettings::game().unfocused_mode)
+        (UpdateMode::Continuous, UpdateMode::Continuous)
     };
     if (winit.focused_mode, winit.unfocused_mode) != (focused, unfocused) {
         winit.focused_mode = focused;

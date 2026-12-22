@@ -8,7 +8,50 @@ use crate::theme;
 
 pub type Row = (String, Vec<(String, String)>, Option<InstanceId>);
 
-pub fn player_rows(tree: &InstanceTree) -> (Vec<Row>, Vec<String>) {
+pub type Rows = std::rc::Rc<(Vec<Row>, Vec<String>)>;
+
+thread_local! {
+    static ROWS: std::cell::RefCell<Option<(u64, Rows)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn player_rows(tree: &InstanceTree) -> Rows {
+    let key = rows_key(tree);
+    ROWS.with_borrow_mut(|kept| {
+        if let Some((k, rows)) = kept.as_ref()
+            && *k == key
+        {
+            return rows.clone();
+        }
+        let rows = Rows::new(build_rows(tree));
+        *kept = Some((key, rows.clone()));
+        rows
+    })
+}
+
+fn rows_key(tree: &InstanceTree) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |id: InstanceId| {
+        for v in [id.to_bits(), tree.revision(id).unwrap_or(0)] {
+            h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(teams) = tree.service(ClassKind::Teams) {
+        tree.children(teams).unwrap_or_default().iter().for_each(|&t| add(t));
+    }
+    let Some(players) = tree.service(ClassKind::Players) else { return 0 };
+    for &player in tree.children(players).unwrap_or_default() {
+        add(player);
+        for &c in tree.children(player).unwrap_or_default() {
+            add(c);
+            if tree.name(c) == Ok("leaderstats") {
+                tree.children(c).unwrap_or_default().iter().for_each(|&v| add(v));
+            }
+        }
+    }
+    h
+}
+
+fn build_rows(tree: &InstanceTree) -> (Vec<Row>, Vec<String>) {
     let Some(players) = tree.service(ClassKind::Players) else { return (Vec::new(), Vec::new()) };
     let mut rows: Vec<Row> = tree
         .children(players)
@@ -370,5 +413,25 @@ mod tests {
         sort_rows(&mut rows, team_order, first);
         let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(names, ["Di", "Cy", "Ana", "bo"]);
+    }
+
+    #[test]
+    fn player_list_follows_changes() {
+        let mut tree = InstanceTree::new();
+        let players = tree.service(ClassKind::Players).unwrap();
+        let add = |tree: &mut InstanceTree, class, name: &str, parent| {
+            let id = tree.create(class, name).unwrap();
+            tree.set_parent(id, Some(parent)).unwrap();
+            id
+        };
+        let ana = add(&mut tree, ClassKind::Player, "Ana", players);
+        let stats = add(&mut tree, ClassKind::Folder, "leaderstats", ana);
+        let wins = add(&mut tree, ClassKind::IntValue, "Wins", stats);
+        let first = player_rows(&tree);
+        assert!(std::rc::Rc::ptr_eq(&first, &player_rows(&tree)));
+        tree.set(wins, Property::NumberValue, playlibre_instance::PropertyValue::Number(4.0)).unwrap();
+        assert_eq!(player_rows(&tree).0[0].1, [("Wins".to_owned(), "4".to_owned())]);
+        add(&mut tree, ClassKind::Player, "Bo", players);
+        assert_eq!(player_rows(&tree).0.len(), 2);
     }
 }
