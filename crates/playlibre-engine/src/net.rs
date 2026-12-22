@@ -90,6 +90,10 @@ const GOT_EVERY: u64 = 3;
 /// Moves that go over the connection: at most one this often, and no more
 /// than this many the host hasn't said it took in.
 const MOVES_EVERY: Duration = Duration::from_millis(50);
+/// How often a joined computer says on the datagram lane that its character
+/// turned or changed speed without going anywhere, and which way the player
+/// steers: a sixtieth of a second, however many frames are drawn in it.
+const TURNS_EVERY: Duration = Duration::from_millis(15);
 const MOVES_ON_WAY: usize = 6;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
@@ -1425,7 +1429,9 @@ pub(crate) struct Joined {
     /// Tools whose local scripts have been started.
     started: HashSet<InstanceId>,
     /// The input last sent.
-    sent_input: Option<CharacterInput>,
+    sent_input: Option<(CharacterInput, Instant)>,
+    /// Seconds since movers last pushed parts here (they do each physics tick).
+    movers_wait: f32,
     /// Whether the lost connection has been reported.
     reported: bool,
     /// Whether we move our own character now (it's alive and not sitting).
@@ -3478,14 +3484,7 @@ impl Joined {
         }
         let Some(moment) = self.timeline.advance(host_clock()) else { return };
         let delay = self.timeline.delay();
-        let mut models = HashSet::new();
-        for id in self.glide.keys() {
-            let mut up = tree.parent(*id).ok().flatten();
-            if up.is_some_and(|p| tree.class(p) == Ok(ClassKind::Accessory)) {
-                up = up.and_then(|p| tree.parent(p).ok().flatten());
-            }
-            models.extend(up);
-        }
+        let mut moved = Vec::new();
         self.glide.retain(|id, track| {
             let Some((at, turn)) = tree.pose(*id) else {
                 return false;
@@ -3496,11 +3495,23 @@ impl Joined {
                 return false;
             }
             let Some((pos, orientation, forget)) = track.sample(moment, delay) else { return false };
-            let _ = tree.set_pose(*id, pos, orientation);
-            // As the tree keeps it (it may round).
-            track.drawn = tree.pose(*id);
+            if (pos, orientation) != (at, turn) || track.drawn.is_none() {
+                let _ = tree.set_pose(*id, pos, orientation);
+                // As the tree keeps it (it may round).
+                track.drawn = tree.pose(*id);
+                moved.push(*id);
+            }
             !forget
         });
+        // The bodies whose parts moved: their eyes and hats go along.
+        let mut models = HashSet::new();
+        for id in moved {
+            let mut up = tree.parent(id).ok().flatten();
+            if up.is_some_and(|p| tree.class(p) == Ok(ClassKind::Accessory)) {
+                up = up.and_then(|p| tree.parent(p).ok().flatten());
+            }
+            models.extend(up);
+        }
         for model in models {
             crate::character::stick_to_head(tree, model);
         }
@@ -3887,6 +3898,7 @@ impl PlaySession {
             me: None,
             started: HashSet::new(),
             sent_input: None,
+            movers_wait: 0.0,
             reported: false,
             owning: false,
             own_model: None,
@@ -5355,7 +5367,12 @@ impl PlaySession {
         let (held, on_heads, _) =
             self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         self.physics.set_on_heads(on_heads);
-        self.physics.set_collision_rules(self.runtime.collision_rules());
+        // What only a physics tick uses is worked out when there is one.
+        let ticks = self.physics.tick_due(dt);
+        if ticks {
+            self.physics.set_collision_rules(self.runtime.collision_rules());
+        }
+        joined.movers_wait += dt;
         let mut physics = 0.0;
         let own = self.avatars.iter().position(|a| !a.remote);
         if let Some(index) = own {
@@ -5368,10 +5385,12 @@ impl PlaySession {
         if own.is_none() || !joined.owning {
             let at = Instant::now();
             let mut t = tree.borrow_mut();
-            let mut others = self.replicated_loose(&mut joined, &t);
-            others.extend(held.iter().copied());
-            self.physics.set_assemblies(others, []);
-            self.push_local_parts(&joined, &t, None, dt);
+            if ticks {
+                let mut others = self.replicated_loose(&mut joined, &t);
+                others.extend(held.iter().copied());
+                self.physics.set_assemblies(others, []);
+            }
+            self.push_local_parts(&mut joined, &t, None, ticks);
             self.physics.hear_touches([]);
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
@@ -5452,8 +5471,15 @@ impl PlaySession {
         joined.send_acks(now);
 
         let input = CharacterInput { face: None, ..input };
-        if joined.sent_input != Some(input) {
-            joined.sent_input = Some(input);
+        // (Steering changes every frame while the camera turns; the buttons
+        // go at once.)
+        let due = joined.sent_input.is_none_or(|(was, at)| {
+            was != input
+                && ((was.jump, was.throttle, was.steer) != (input.jump, input.throttle, input.steer)
+                    || now.saturating_duration_since(at) >= TURNS_EVERY)
+        });
+        if due {
+            joined.sent_input = Some((input, now));
             joined.conn.send(&move_json(input));
         }
         for message in self.runtime.take_net_messages() {
@@ -5843,7 +5869,15 @@ impl PlaySession {
 
     /// Scripts' pushes on the parts this computer moves: its own character
     /// and the loose parts its scripts made.
-    fn push_local_parts(&mut self, joined: &Joined, t: &InstanceTree, own: Option<InstanceId>, dt: f32) {
+    /// Movers push when a physics tick comes (`ticks`), for all the time
+    /// since the last.
+    fn push_local_parts(
+        &mut self,
+        joined: &mut Joined,
+        t: &InstanceTree,
+        own: Option<InstanceId>,
+        ticks: bool,
+    ) {
         for (id, request) in self.runtime.take_velocity_requests() {
             let ours = !joined.back.contains_key(&id)
                 || joined.back.get(&id).is_some_and(|b| joined.owned.contains(b))
@@ -5860,8 +5894,35 @@ impl PlaySession {
                 playlibre_script::VelocityRequest::Spin(spin) => self.physics.set_angular_velocity(id, spin),
             }
         }
-        let goals = self.runtime.drag_goals();
-        crate::movers::apply(t, &self.welds, &mut self.physics, &goals, dt);
+        if ticks {
+            let goals = self.runtime.drag_goals();
+            let dt = std::mem::take(&mut joined.movers_wait);
+            crate::movers::apply(t, &self.welds, &mut self.physics, &goals, dt);
+        }
+    }
+
+    /// Tells physics what our own character `c` meets this tick: the loose
+    /// parts the host moves stand still here.
+    fn carry_others(&mut self, joined: &mut Joined, t: &InstanceTree, c: Character, held: &[InstanceId]) {
+        let mut others = self.replicated_loose(joined, t);
+        others.remove(&c.root);
+        others.extend(held.iter().copied());
+        // Other players' characters are where the host last put
+        // them. Bumping into them here as well as on the host made
+        // two players on one spot push each other up into the sky,
+        // so here our character passes through them and the host
+        // alone sorts out who stands where.
+        let theirs: Vec<(InstanceId, InstanceId)> = t
+            .service(ClassKind::Players)
+            .map(|players| t.children(players).unwrap_or_default())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|player| t.get_ref(*player, Property::Character))
+            .filter(|model| *model != c.model)
+            .flat_map(|model| t.descendants_of_class(model, ClassKind::Part))
+            .map(|part| (c.root, part))
+            .collect();
+        self.physics.set_assemblies(others, theirs);
     }
 
     fn move_own_character(
@@ -5902,44 +5963,31 @@ impl PlaySession {
                     input.jump = true;
                     let _ = t.set(c.humanoid, Property::Jump, PropertyValue::Bool(false));
                 }
-                let mut others = self.replicated_loose(joined, &t);
-                others.remove(&c.root);
-                others.extend(held.iter().copied());
-                // Other players' characters are where the host last put
-                // them. Bumping into them here as well as on the host made
-                // two players on one spot push each other up into the sky,
-                // so here our character passes through them and the host
-                // alone sorts out who stands where.
-                let players = t.service(ClassKind::Players);
-                let theirs: Vec<(InstanceId, InstanceId)> = players
-                    .map(|players| t.children(players).unwrap_or_default().to_vec())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|player| t.get_ref(player, Property::Character))
-                    .filter(|model| *model != c.model)
-                    .flat_map(|model| t.descendants_of_class(model, ClassKind::Part))
-                    .map(|part| (c.root, part))
-                    .collect();
-                self.physics.set_assemblies(others, theirs);
-                self.push_local_parts(joined, &t, Some(c.model), dt);
+                let ticks = self.physics.tick_due(dt);
+                if ticks {
+                    self.carry_others(joined, &t, c, held);
+                }
+                self.push_local_parts(joined, &t, Some(c.model), ticks);
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
                 self.physics.hear_touches([]);
                 self.physics.step(&mut t, dt);
-                c.follow(&mut t);
             }
             owning
         };
         walks_ended
             .extend(self.npcs.finish_walks(&tree.borrow(), dt, |h| (h == c.humanoid).then_some(c.root)));
+        // The body is posed on its root below; until then only the walk's
+        // handlers see it, and nothing poses the dead.
+        if joined.owning && (!walks_ended.is_empty() || c.is_dead(&tree.borrow())) {
+            c.follow(&mut tree.borrow_mut());
+        }
         for (humanoid, reached) in walks_ended {
             let errors = self.runtime.move_finished(humanoid, reached);
             self.collect(errors);
         }
         self.pose_character(index, input, dt);
-        crate::weld::pose_joints_within(&mut tree.borrow_mut(), c.model, &|id| {
-            !joined.back.contains_key(&id)
-        });
+        self.welds.pose_joints_within(&mut tree.borrow_mut(), c.model, &|id| !joined.back.contains_key(&id));
         if !joined.owning {
             return;
         }
@@ -5959,9 +6007,10 @@ impl PlaySession {
         let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z];
         if !warped
             && fast
-            && joined
-                .fast_move
-                .is_some_and(|(at, was)| was == row && now.saturating_duration_since(at) < MOVES_EVERY)
+            && joined.fast_move.is_some_and(|(at, was)| {
+                let every = if was == row { MOVES_EVERY } else { TURNS_EVERY };
+                was[..3] == row[..3] && now.saturating_duration_since(at) < every
+            })
         {
             return;
         }
@@ -6043,7 +6092,8 @@ impl PlaySession {
             [avatar.backpack, avatar.character.map(|c| c.model), scripts]
                 .into_iter()
                 .flatten()
-                .flat_map(|c| t.children(c).unwrap_or_default().to_vec())
+                .flat_map(|c| t.children(c).unwrap_or_default().iter().copied())
+                .filter(|id| !joined.started.contains(id))
                 .collect()
         };
         for id in arrived {
