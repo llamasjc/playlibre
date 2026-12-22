@@ -248,11 +248,16 @@ pub struct Platform {
     pub social: crate::social::Social,
     family: family::FamilyUi,
     pub chats: crate::messages::Chats,
+    /// The client [`client`](Self::client) hands out, for the address it's
+    /// for: making one sets up its connections, and the UI asks for one
+    /// several times a frame.
+    kept_client: std::cell::RefCell<Option<(String, HubClient)>>,
 }
 
 impl Default for Platform {
     fn default() -> Self {
         Self {
+            kept_client: Default::default(),
             badges: Default::default(),
             hub_address: playlibre_hub::hub_address(),
             open: false,
@@ -407,7 +412,11 @@ impl Platform {
     }
 
     pub(crate) fn client(&self) -> HubClient {
-        HubClient::new(&self.hub_address)
+        let mut kept = self.kept_client.borrow_mut();
+        match kept.as_ref() {
+            Some((address, client)) if *address == self.hub_address => client.clone(),
+            _ => kept.insert((self.hub_address.clone(), HubClient::new(&self.hub_address))).1.clone(),
+        }
     }
 
     /// Lists a game this editor just started hosting.
