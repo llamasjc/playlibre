@@ -12,18 +12,21 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use playlibre_instance::Material;
+use std::sync::Arc;
 
+use crate::part_changes::{ANCHOR, FILE, LOOK, MATERIAL, MESH, PICTURE, PLACE, PartChanges, SHAPE, SURFACE};
 use crate::view::{
     MaterialTextures, PartAnchored, PartAppearance, PartLink, PartMeshFile, PartMeshTexture, material_for,
     visibility_for,
 };
 
 type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
-type FastSet<K> = bevy::platform::collections::HashSet<K>;
 
 /// The side of the cube a cluster covers, in studs.
 const CELL: f32 = 64.0;
@@ -33,16 +36,24 @@ const CALM_FRAMES: u32 = 90;
 const ANCHORED_CALM_FRAMES: u32 = 20;
 const MAX_MEMBERS: usize = 4096;
 /// How often still parts are gathered into clusters, in frames.
-const CHECK_EVERY: u32 = 15;
+const CHECK_EVERY: u32 = 30;
 /// Parts whose mesh has more corners than this keep their own (shared) mesh.
 const MAX_VERTICES: usize = 200;
 /// A group needs this many parts to be worth merging.
 const MIN_MEMBERS: usize = 3;
+/// Newcomers that are less than one in this many of a cluster's parts don't
+/// have it merged again until it is `WAIT_FRAMES` old.
+const FEW: usize = 20;
+const WAIT_FRAMES: u32 = 300;
+/// The other parts of a cluster that breaks up are merged again at once,
+/// unless it was younger than this: then something in it keeps changing.
+const SETTLED_FRAMES: u32 = 60;
 /// At most this many parts are merged in one check, so a big map clusters
 /// over a few frames instead of in one long one.
 const BUDGET: usize = 6000;
-/// Merging stops for the frame after this long (the rest goes on next frame).
-const MERGE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+/// Handing parts over to be merged stops for the frame after this long (the
+/// rest goes on next frame).
+const MERGE_TIME: std::time::Duration = std::time::Duration::from_micros(300);
 /// Frames a cluster stays hidden before it is despawned: despawning one
 /// that was still drawn made the other clusters blink out for a frame.
 const RETIRE_FRAMES: u32 = 3;
@@ -86,16 +97,25 @@ fn surface(look: &PartAppearance) -> Option<Surface> {
 pub struct Cluster {
     key: Key,
     members: Vec<Entity>,
+    /// The frame it was made.
+    formed: u32,
+}
+
+/// How long a part has kept still.
+#[derive(Clone, Copy, Default)]
+struct Calm {
+    /// The frame it last changed.
+    since: u32,
+    /// How many times it broke its cluster (restless parts wait longer).
+    restless: u32,
+    anchored: bool,
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct Clusters {
     frame: u32,
-    /// The frame each part last changed.
-    calm_since: FastMap<Entity, u32>,
-    /// How many times each part broke its cluster (restless parts wait longer).
-    restless: FastMap<Entity, u32>,
-    member_of: FastMap<Entity, Entity>,
+    calm: EntityHashMap<Calm>,
+    member_of: EntityHashMap<Entity>,
     by_key: FastMap<Key, Entity>,
     /// A white material for each surface; the parts' colours are on the mesh.
     materials: FastMap<Surface, Handle<StandardMaterial>>,
@@ -106,21 +126,33 @@ pub(crate) struct Clusters {
     swaps: Vec<Swap>,
     /// Clusters hidden and waiting to be despawned, with the frame they go.
     retired: Vec<(Entity, u32)>,
-    /// The parts being looked over for clusters, and how far it got.
+    /// The parts not in a cluster: few of them, once a map has settled.
+    loose: EntityHashSet,
+    /// The ones being looked over for clusters, and how far it got.
     looking: Vec<Entity>,
     look_at: usize,
+    /// The corners and triangles of the meshes parts are merged from.
+    sources: FastMap<AssetId<Mesh>, Arc<Source>>,
     /// Still parts found so far by area and surface.
     groups: FastMap<Key, Vec<Entity>>,
-    anchored: FastSet<Entity>,
     /// Groups found last time round, waiting to be merged.
     ready: Vec<(Key, Vec<Entity>)>,
 }
 
 struct Swap {
     cluster: Entity,
-    mesh: AssetId<Mesh>,
     old: Option<Entity>,
-    at: u32,
+    stage: Stage,
+}
+
+/// How far a new cluster is.
+enum Stage {
+    /// Its mesh is being put together, away from the frame: a big cluster
+    /// takes several milliseconds. The material is for when it's done.
+    /// (Dropping the task, when a part of it changes, calls it off.)
+    Merging(Task<Option<(Mesh, Aabb)>>, Handle<StandardMaterial>),
+    /// On its way to the graphics card, waited for until this frame.
+    Sending(AssetId<Mesh>, u32),
 }
 
 impl Clusters {
@@ -136,22 +168,11 @@ impl Clusters {
 }
 
 /// Any change to how a part is drawn.
-type Changes = Or<(
-    Changed<Transform>,
-    Changed<Mesh3d>,
-    Changed<MeshMaterial3d<StandardMaterial>>,
-    Changed<PartAppearance>,
-    Changed<PartMeshFile>,
-    Changed<PartMeshTexture>,
-    Changed<crate::view::PartSurface>,
-    Changed<PartAnchored>,
-)>;
+const CHANGES: u16 = PLACE | MESH | MATERIAL | LOOK | SHAPE | FILE | PICTURE | SURFACE | ANCHOR;
 
 type PartView<'a> = (
-    Entity,
     &'a Transform,
     &'a Mesh3d,
-    &'a MeshMaterial3d<StandardMaterial>,
     &'a PartAppearance,
     &'a PartMeshFile,
     &'a PartMeshTexture,
@@ -170,40 +191,47 @@ pub(crate) fn cluster_parts(
     surfaced: Query<(), With<crate::surfaces::SurfaceShown>>,
     mut removed: RemovedComponents<PartLink>,
     mut parts: Query<PartView, With<PartLink>>,
-    moved: Query<Entity, (With<PartLink>, Changes)>,
+    changes: Res<PartChanges>,
     clusters: Query<&Cluster>,
     mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
     ready: Res<crate::ready::MeshesReady>,
 ) {
-    let _timed = crate::view::TimedSync(web_time::Instant::now());
+    let _timed = crate::view::TimedSync::merging();
     let state = &mut *state;
     state.frame = state.frame.wrapping_add(1);
     let frame = state.frame;
     let mut broken: Vec<Entity> = Vec::new();
     for gone in removed.read() {
-        state.anchored.remove(&gone);
-        state.calm_since.remove(&gone);
-        state.restless.remove(&gone);
+        state.calm.remove(&gone);
+        state.loose.remove(&gone);
         if let Some(cluster) = state.member_of.remove(&gone) {
             broken.push(cluster);
         }
     }
-    for entity in &moved {
-        if parts.get(entity).is_ok_and(|p| p.8) {
-            state.anchored.insert(entity);
-        } else {
-            state.anchored.remove(&entity);
+    for entity in changes.of(CHANGES) {
+        let Ok((.., anchored)) = parts.get(entity) else { continue };
+        let member = state.member_of.get(&entity);
+        let calm = state.calm.entry(entity).or_default();
+        calm.anchored = anchored;
+        if calm.since == frame {
+            continue; // (In the list twice.)
         }
-        state.calm_since.insert(entity, frame);
-        if let Some(cluster) = state.member_of.get(&entity) {
-            broken.push(*cluster);
-            *state.restless.entry(entity).or_default() += 1;
+        calm.since = frame;
+        match member {
+            Some(cluster) => {
+                calm.restless += 1;
+                broken.push(*cluster);
+            }
+            None => {
+                state.loose.insert(entity);
+            }
         }
     }
     for entity in std::mem::take(&mut state.kept_apart) {
         // Shown or hidden by something else (first person): it draws on its own.
-        state.calm_since.insert(entity, frame);
-        *state.restless.entry(entity).or_default() += 10;
+        let calm = state.calm.entry(entity).or_default();
+        calm.since = frame;
+        calm.restless += 10;
         if let Some(cluster) = state.member_of.get(&entity) {
             broken.push(*cluster);
         }
@@ -214,14 +242,37 @@ pub(crate) fn cluster_parts(
         dissolve(&mut commands, state, &mut parts, &clusters, &ready, cluster);
     }
 
-    let due: Vec<Swap> = {
-        let (due, waiting) =
-            std::mem::take(&mut state.swaps).into_iter().partition(|s| ready.take(s.mesh) || frame >= s.at);
-        state.swaps = waiting;
-        due
-    };
+    let mut due: Vec<Swap> = Vec::new();
+    for mut swap in std::mem::take(&mut state.swaps) {
+        if let Stage::Merging(task, material) = &mut swap.stage {
+            if !task.is_finished() {
+                state.swaps.push(swap);
+                continue;
+            }
+            let Some((mesh, aabb)) = block_on(poll_once(task)).flatten() else {
+                // Nothing of it to draw: its parts stay as they are.
+                let cluster = swap.cluster;
+                state.swaps.push(swap);
+                dissolve(&mut commands, state, &mut parts, &clusters, &ready, cluster);
+                continue;
+            };
+            let mesh = meshes.add(mesh);
+            let id = mesh.id();
+            ready.ask(id);
+            commands.entity(swap.cluster).insert((Mesh3d(mesh), MeshMaterial3d(material.clone()), aabb));
+            swap.stage = Stage::Sending(id, frame + SWAP_FRAMES);
+            state.swaps.push(swap);
+            continue;
+        }
+        match &swap.stage {
+            Stage::Sending(mesh, at) if ready.take(*mesh) || frame >= *at => {
+                ready.forget(*mesh);
+                due.push(swap);
+            }
+            _ => state.swaps.push(swap),
+        }
+    }
     for swap in due {
-        ready.forget(swap.mesh);
         if let Ok(mut visibility) = shown.get_mut(swap.cluster) {
             *visibility = Visibility::Visible;
         }
@@ -230,7 +281,7 @@ pub(crate) fn cluster_parts(
                 if state.member_of.get(member) == Some(&swap.cluster)
                     && let Ok(mut item) = parts.get_mut(*member)
                 {
-                    *item.7 = Visibility::Hidden;
+                    *item.5 = Visibility::Hidden;
                 }
             }
         }
@@ -251,7 +302,7 @@ pub(crate) fn cluster_parts(
         let groups = std::mem::take(&mut state.groups);
         state.ready.extend(groups);
         state.looking.clear();
-        state.looking.extend(parts.iter().map(|p| p.0));
+        state.looking.extend(state.loose.iter().copied());
         state.look_at = 0;
     }
     let end = (state.look_at + state.looking.len() / CHECK_EVERY as usize + 1).min(state.looking.len());
@@ -260,26 +311,25 @@ pub(crate) fn cluster_parts(
         if state.member_of.contains_key(&entity) || !calm(state, entity, frame) {
             continue;
         }
-        let Ok((_, transform, mesh, _, look, file, texture, visibility, anchored)) = parts.get(entity) else {
+        let Ok((transform, mesh, look, file, texture, visibility, anchored)) = parts.get(entity) else {
             continue;
         };
-        if *visibility == Visibility::Hidden
-            || !file.0.is_empty()
-            || !texture.0.is_empty()
-            || surfaced.contains(entity)
-        {
+        let surface =
+            surface(look).filter(|_| file.0.is_empty() && texture.0.is_empty() && !surfaced.contains(entity));
+        let Some(surface) = surface else {
+            // Never merged as it is; a change brings it back.
+            state.loose.remove(&entity);
+            continue;
+        };
+        if *visibility == Visibility::Hidden {
             continue;
         }
-        let Some(surface) = surface(look) else {
-            continue;
-        };
         if !meshes.get(&mesh.0).is_some_and(|m| m.count_vertices() <= MAX_VERTICES)
             || part_meshes.as_ref().is_some_and(|m| mesh.0 == m.ball_far || mesh.0 == m.cylinder_far)
         {
             continue;
         }
-        let size = if anchored { ANCHORED_CELL } else { CELL };
-        let cell = (transform.translation / size).floor().as_ivec3();
+        let cell = cell(transform, anchored);
         let mut slot = 0;
         loop {
             let group = state.groups.entry((cell, anchored, slot, surface)).or_default();
@@ -298,10 +348,18 @@ pub(crate) fn cluster_parts(
         let Some((key, mut members)) = state.ready.pop() else {
             break;
         };
+        // (Any of them may have changed since the group was put together.)
         members.retain(|m| {
             !state.member_of.contains_key(m)
                 && calm(state, *m, frame)
-                && parts.get(*m).is_ok_and(|p| *p.7 != Visibility::Hidden)
+                && !surfaced.contains(*m)
+                && parts.get(*m).is_ok_and(|(place, _, look, file, texture, shown, anchored)| {
+                    surface(look) == Some(key.3)
+                        && file.0.is_empty()
+                        && texture.0.is_empty()
+                        && *shown != Visibility::Hidden
+                        && (cell(place, anchored), anchored) == (key.0, key.1)
+                })
         });
         if members.is_empty() {
             continue;
@@ -316,6 +374,11 @@ pub(crate) fn cluster_parts(
             if state.swaps.iter().any(|s| s.cluster == old) {
                 continue;
             }
+            // A few newcomers to a big cluster wait for more to join them.
+            let few = members.len() * FEW < cluster.members.len();
+            if few && frame.wrapping_sub(cluster.formed) < WAIT_FRAMES {
+                continue;
+            }
             members.extend(cluster.members.iter().copied());
         } else if members.len() < MIN_MEMBERS {
             continue;
@@ -324,9 +387,27 @@ pub(crate) fn cluster_parts(
         // A see-through wall shows the sides inside it.
         let hide_inner = key.3.3 == 0;
         let block = part_meshes.as_ref().map(|m| &m.block);
-        let Some((mesh, aabb)) = merge(&meshes, &parts, &members, block, hide_inner) else {
-            continue;
-        };
+        let pieces = members.iter().filter_map(|m| {
+            let (transform, mesh, look, ..) = parts.get(*m).ok()?;
+            let source = match state.sources.get(&mesh.0.id()) {
+                Some(source) => source.clone(),
+                None => {
+                    let source = Arc::new(Source::of(meshes.get(&mesh.0)?)?);
+                    state.sources.insert(mesh.0.id(), source.clone());
+                    source
+                }
+            };
+            Some(Piece {
+                place: *transform,
+                source,
+                block: hide_inner && Some(&mesh.0) == block,
+                colour: look.color.to_linear().to_f32_array(),
+                repeat: look.texture_repeat,
+            })
+        });
+        let pieces: Vec<Piece> = pieces.collect();
+        let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
+            .spawn(async move { merge(&pieces) });
         let surface = key.3;
         let material = state
             .materials
@@ -349,40 +430,37 @@ pub(crate) fn cluster_parts(
                 materials.add(material)
             })
             .clone();
-        let mesh = meshes.add(mesh);
-        ready.ask(mesh.id());
-        let mesh_id = mesh.id();
-        let mut cluster = commands.spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            Transform::IDENTITY,
-            Visibility::Hidden,
-            aabb,
-        ));
+        let mut cluster = commands.spawn((Transform::IDENTITY, Visibility::Hidden));
         if !surface.2 {
             cluster.insert(bevy::light::NotShadowCaster);
         }
         let cluster = cluster.id();
         for member in &members {
             state.member_of.insert(*member, cluster);
+            state.loose.remove(member);
         }
-        commands.entity(cluster).insert(Cluster { key, members });
+        commands.entity(cluster).insert(Cluster { key, members, formed: frame });
         state.by_key.insert(key, cluster);
-        state.swaps.push(Swap { cluster, mesh: mesh_id, old, at: frame + SWAP_FRAMES });
+        state.swaps.push(Swap { cluster, old, stage: Stage::Merging(task, material) });
         CHURN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     use std::sync::atomic::Ordering::Relaxed;
-    COUNTS[0].store(parts.iter().count(), Relaxed);
+    COUNTS[0].store(changes.parts, Relaxed);
     COUNTS[1].store(state.member_of.len(), Relaxed);
     COUNTS[2].store(state.by_key.len(), Relaxed);
 }
 
+/// The area a part is in.
+fn cell(place: &Transform, anchored: bool) -> IVec3 {
+    let size = if anchored { ANCHORED_CELL } else { CELL };
+    (place.translation / size).floor().as_ivec3()
+}
+
 /// Whether a part kept still long enough to join a cluster.
 fn calm(state: &Clusters, entity: Entity, frame: u32) -> bool {
-    let since = state.calm_since.get(&entity).copied().unwrap_or(0);
-    let base = if state.anchored.contains(&entity) { ANCHORED_CALM_FRAMES } else { CALM_FRAMES };
-    let wait = base * (1 + 4 * state.restless.get(&entity).copied().unwrap_or(0).min(10));
-    frame.wrapping_sub(since) >= wait
+    let calm = state.calm.get(&entity).copied().unwrap_or_default();
+    let base = if calm.anchored { ANCHORED_CALM_FRAMES } else { CALM_FRAMES };
+    frame.wrapping_sub(calm.since) >= base * (1 + 4 * calm.restless.min(10))
 }
 
 /// Breaks a cluster up: its parts draw on their own again.
@@ -400,7 +478,9 @@ fn dissolve(
     CHURN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(at) = state.swaps.iter().position(|s| s.cluster == cluster) {
         let swap = state.swaps.remove(at);
-        ready.forget(swap.mesh);
+        if let Stage::Sending(mesh, _) = swap.stage {
+            ready.forget(mesh);
+        }
         if let Some(old) = swap.old {
             retire(commands, state, old);
         }
@@ -411,12 +491,16 @@ fn dissolve(
     for member in &found.members {
         if state.member_of.get(member) == Some(&cluster) {
             state.member_of.remove(member);
+            state.loose.insert(*member);
         }
         if let Ok(mut item) = parts.get_mut(*member)
-            && *item.7 == Visibility::Hidden
+            && *item.5 == Visibility::Hidden
         {
-            *item.7 = visibility_for(item.4);
+            *item.5 = visibility_for(item.2);
         }
+    }
+    if state.frame.wrapping_sub(found.formed) >= SETTLED_FRAMES {
+        state.ready.push((found.key, found.members.clone()));
     }
     retire(commands, state, cluster);
 }
@@ -489,55 +573,75 @@ fn covered(
     })
 }
 
+/// A mesh parts are merged from, copied out so merging needs nothing of the
+/// world's.
+struct Source {
+    points: Vec<Vec3>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Option<Vec<[f32; 2]>>,
+    triangles: Vec<[u32; 3]>,
+}
+
+impl Source {
+    fn of(mesh: &Mesh) -> Option<Self> {
+        let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            return None;
+        };
+        let indices: Vec<u32> = match mesh.indices() {
+            Some(list) => list.iter().map(|i| i as u32).collect(),
+            None => (0..points.len() as u32).collect(),
+        };
+        Some(Self {
+            points: points.iter().copied().map(Vec3::from_array).collect(),
+            normals: match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+                Some(VertexAttributeValues::Float32x3(n)) if n.len() == points.len() => Some(n.clone()),
+                _ => None,
+            },
+            uvs: match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+                Some(VertexAttributeValues::Float32x2(uv)) if uv.len() == points.len() => Some(uv.clone()),
+                _ => None,
+            },
+            triangles: indices.as_chunks::<3>().0.to_vec(),
+        })
+    }
+}
+
+/// One part to merge.
+struct Piece {
+    place: Transform,
+    source: Arc<Source>,
+    /// A block whose sides may be left out where nothing can see them.
+    block: bool,
+    colour: [f32; 4],
+    repeat: f32,
+}
+
 /// One mesh of all the members, placed where they are, each corner in its
-/// part's colour. Where `hide_inner`, the sides of blocks pressed against
+/// part's colour. The sides of the ones marked `block` pressed against
 /// another block's side (a wall built of bricks, a floor of tiles) are
 /// left out: nothing can see them, and they were often most of a wall's
 /// triangles.
-fn merge(
-    meshes: &Assets<Mesh>,
-    parts: &Query<PartView, With<PartLink>>,
-    members: &[Entity],
-    block: Option<&Handle<Mesh>>,
-    hide_inner: bool,
-) -> Option<(Mesh, Aabb)> {
+fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
     let mut positions = Vec::<[f32; 3]>::new();
     let mut normals = Vec::<[f32; 3]>::new();
     let mut uvs = Vec::<[f32; 2]>::new();
     let mut colours = Vec::<[f32; 4]>::new();
     let mut indices = Vec::<u32>::new();
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    let boxes: Vec<Option<Affine3A>> = members
-        .iter()
-        .map(|member| {
-            let (_, transform, mesh, ..) = parts.get(*member).ok()?;
-            (hide_inner && Some(&mesh.0) == block).then(|| transform.compute_affine())
-        })
-        .collect();
+    let boxes: Vec<Option<Affine3A>> =
+        pieces.iter().map(|p| p.block.then(|| p.place.compute_affine())).collect();
     let sides = if boxes.iter().any(Option::is_some) { block_sides(&boxes) } else { FastMap::default() };
     let mut placed: Vec<Vec3> = Vec::new();
     let mut kept: Vec<u32> = Vec::new();
     let mut remap: Vec<u32> = Vec::new();
-    for (index, member) in members.iter().enumerate() {
-        let Ok((_, transform, mesh, _, look, ..)) = parts.get(*member) else {
-            continue;
-        };
-        let Some(mesh) = meshes.get(&mesh.0) else {
-            continue;
-        };
-        let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
-            continue;
-        };
-        let affine = transform.compute_affine();
+    for (index, piece) in pieces.iter().enumerate() {
+        let Source { points, normals: normals_in, uvs: uvs_in, triangles } = &*piece.source;
+        let affine = piece.place.compute_affine();
         let turn = Mat3::from(affine.matrix3).inverse().transpose();
         placed.clear();
-        placed.extend(points.iter().map(|p| affine.transform_point3(Vec3::from_array(*p))));
+        placed.extend(points.iter().map(|p| affine.transform_point3(*p)));
         kept.clear();
-        let all: Vec<u32> = match mesh.indices() {
-            Some(list) => list.iter().map(|i| i as u32).collect(),
-            None => (0..points.len() as u32).collect(),
-        };
-        for t in all.as_chunks::<3>().0 {
+        for t in triangles {
             let corners = t.map(|i| placed[i as usize]);
             if boxes[index].is_some() {
                 let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or_zero();
@@ -553,16 +657,7 @@ fn merge(
         // Only the corners the kept triangles use.
         remap.clear();
         remap.resize(points.len(), u32::MAX);
-        let normals_in = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-            Some(VertexAttributeValues::Float32x3(n)) if n.len() == points.len() => Some(n),
-            _ => None,
-        };
-        let uvs_in = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-            Some(VertexAttributeValues::Float32x2(uv)) if uv.len() == points.len() => Some(uv),
-            _ => None,
-        };
-        let colour = look.color.to_linear().to_f32_array();
-        let repeat = look.texture_repeat;
+        let (colour, repeat) = (piece.colour, piece.repeat);
         for &i in &kept {
             let i = i as usize;
             if remap[i] == u32::MAX {

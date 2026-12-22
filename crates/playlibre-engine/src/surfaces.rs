@@ -24,6 +24,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool};
 use playlibre_instance::PartShape;
 use playlibre_instance::surface::{SurfaceAlpha, SurfaceLook};
 
+use crate::part_changes::PartChanges;
 use crate::view::{
     LookKey, MaterialTextures, PartAppearance, PartGeometry, PartMeshFile, PartMeshTexture, PartMeshes,
     PartSurface, SharedMaterials, material_for,
@@ -285,8 +286,8 @@ fn tiled_mesh(unit: &Mesh, size: Vec3, studs: f32) -> Option<Mesh> {
 /// A part with a surface, or one that just lost it.
 type SurfacedPart = (
     Entity,
-    Ref<'static, PartSurface>,
-    Ref<'static, PartAppearance>,
+    &'static PartSurface,
+    &'static PartAppearance,
     &'static Transform,
     &'static PartGeometry,
     &'static PartMeshFile,
@@ -295,12 +296,6 @@ type SurfacedPart = (
     &'static mut MeshMaterial3d<StandardMaterial>,
     Has<SurfaceShown>,
 );
-
-/// A part whose surface, look, place or mesh changed.
-type ChangedSurface = (With<PartSurface>, SurfaceChanges);
-
-type SurfaceChanges =
-    Or<(Changed<PartSurface>, Changed<PartAppearance>, Changed<Transform>, Changed<Mesh3d>)>;
 
 /// Gives parts with a surface their pictures and the mesh to show them on,
 /// and gives parts that lost one their usual look back.
@@ -315,8 +310,10 @@ pub(crate) fn use_surfaces(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut queries: ParamSet<(Query<SurfacedPart>, Query<Entity, ChangedSurface>)>,
+    mut changes: ResMut<PartChanges>,
+    mut parts: Query<SurfacedPart>,
 ) {
+    let _timed = crate::view::TimedSync::dressing();
     let cache = &mut *cache;
     // Other folders: the same names may be other pictures now, so start
     // over. Files from the Hub: the pictures that couldn't be read are
@@ -342,7 +339,7 @@ pub(crate) fn use_surfaces(
     let mut arrived = arrived_files || tangents != cache.tangent_arrivals;
     cache.tangent_arrivals = tangents;
     if arrived_files {
-        for (entity, surface, ..) in &queries.p0() {
+        for (entity, surface, ..) in &parts {
             if surface.0.is_some() {
                 cache.waiting.insert(entity);
             }
@@ -357,8 +354,8 @@ pub(crate) fn use_surfaces(
     cache.normals.retain(|_, s| matches!(s, Slot::Loading(_)));
     cache.metal_rough.retain(|_, s| matches!(s, Slot::Loading(_)));
 
-    let mut due: Vec<Entity> = queries.p1().iter().collect();
-    let mut parts = queries.p0();
+    use crate::part_changes::{FILE, LOOK, MATERIAL, MESH, PICTURE, PLACE, SHAPE, SURFACE};
+    let mut due: Vec<Entity> = changes.of(SURFACE | LOOK | PLACE | MESH | FILE | SHAPE).collect();
     if arrived {
         due.extend(cache.waiting.drain());
     }
@@ -398,9 +395,10 @@ pub(crate) fn use_surfaces(
                 {
                     mesh.0 = usual;
                 }
-                material.0 = shared.get(&appearance, &textures, &mut materials);
+                material.0 = shared.get(appearance, &textures, &mut materials);
                 // Its own picture, if it has one, goes back on.
                 texture.set_changed();
+                changes.also(entity, PICTURE | MATERIAL);
             }
             continue;
         };
@@ -440,9 +438,10 @@ pub(crate) fn use_surfaces(
         }
 
         let (made, complete) =
-            material_of(cache, &look, &appearance, file, transform, &textures, &mut materials);
+            material_of(cache, &look, appearance, file, transform, &textures, &mut materials);
         if material.0 != made {
             material.0 = made;
+            changes.also(entity, MATERIAL);
         }
         if !complete {
             cache.waiting.insert(entity);

@@ -274,16 +274,17 @@ pub(crate) fn draw_skins(
     mut meshes: ResMut<Assets<Mesh>>,
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut parts: PartQuery,
-    changed: Query<Entity, (With<PartLink>, Changed<PartMeshFile>)>,
+    changes: Res<crate::part_changes::PartChanges>,
     part_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::mesh::MeshTag>), With<PartLink>>,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
 ) {
+    let _timed = crate::view::TimedSync::dressing();
     let skins = &mut *skins;
     skins.frame += 1;
     let arrived = skins.poll();
     let tree = engine.tree.borrow();
-    let mut look: Vec<Entity> = changed.iter().collect();
+    let mut look: Vec<Entity> = changes.of(crate::part_changes::FILE).collect();
     if arrived {
         look.extend(skins.waiting.drain());
     }

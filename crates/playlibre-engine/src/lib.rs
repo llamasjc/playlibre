@@ -47,6 +47,8 @@ pub mod occlusion;
 #[cfg(feature = "view")]
 pub mod offload;
 mod own;
+#[cfg(feature = "view")]
+mod part_changes;
 pub mod physics;
 #[cfg(feature = "view")]
 pub mod picture_stream;

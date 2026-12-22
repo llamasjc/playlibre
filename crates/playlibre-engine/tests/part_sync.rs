@@ -1,0 +1,113 @@
+//! Which parts are copied into the 3D view, and that they are kept up to
+//! date there however they change.
+#![cfg(feature = "view")]
+
+use bevy::prelude::*;
+use playlibre_engine::view::{EnginePlugin, EngineState, PartAppearance, PartGeometry, PartLink};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, PartShape, Property, PropertyValue};
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_plugins(EnginePlugin);
+    app.insert_non_send(EngineState::new(InstanceTree::new()));
+    app
+}
+
+fn tree<R>(app: &mut App, change: impl FnOnce(&mut InstanceTree) -> R) -> R {
+    let engine = app.world_mut().non_send_mut::<EngineState>();
+    let mut tree = engine.tree.borrow_mut();
+    change(&mut tree)
+}
+
+fn add_part(tree: &mut InstanceTree, x: f32) -> InstanceId {
+    let part = tree.create(ClassKind::Part, "Part").unwrap();
+    move_to(tree, part, x);
+    tree.set_parent(part, Some(tree.workspace())).unwrap();
+    part
+}
+
+fn move_to(tree: &mut InstanceTree, part: InstanceId, x: f32) {
+    let at = playlibre_instance::Vec3::new(x, 0.0, 0.0);
+    tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+}
+
+/// Every part in the view, after a frame.
+fn shown(app: &mut App) -> Vec<(InstanceId, Transform, PartAppearance, PartShape)> {
+    app.update();
+    let world = app.world_mut();
+    let mut parts = world.query::<(&PartLink, &Transform, &PartAppearance, &PartGeometry)>();
+    parts.iter(world).map(|(link, t, a, g)| (link.0, *t, *a, g.0)).collect()
+}
+
+#[test]
+fn a_part_that_moves_and_then_changes_shows_both() {
+    let mut app = app();
+    let part = tree(&mut app, |t| add_part(t, 1.0));
+    let before = shown(&mut app)[0];
+    assert_eq!(before.1.translation.x, 1.0);
+
+    tree(&mut app, |t| move_to(t, part, 5.0));
+    let moved = shown(&mut app)[0];
+    assert_eq!(moved.1.translation.x, 5.0);
+    assert_eq!((moved.1.scale, moved.2), (before.1.scale, before.2));
+
+    tree(&mut app, |t| {
+        move_to(t, part, 6.0);
+        t.set(part, Property::Transparency, PropertyValue::Number(0.5)).unwrap();
+        let size = playlibre_instance::Vec3::new(3.0, 4.0, 5.0);
+        t.set(part, Property::Size, PropertyValue::Vec3(size)).unwrap();
+    });
+    let changed = shown(&mut app)[0];
+    assert_eq!(changed.1.translation.x, 6.0);
+    assert_eq!(changed.1.scale, Vec3::new(3.0, 4.0, 5.0));
+    assert_eq!(changed.2.transparency, 0.5);
+}
+
+#[test]
+fn a_part_that_changes_and_leaves_in_one_frame_is_gone() {
+    let mut app = app();
+    let (gone, moved_out, stays) = tree(&mut app, |t| (add_part(t, 1.0), add_part(t, 2.0), add_part(t, 3.0)));
+    assert_eq!(shown(&mut app).len(), 3);
+    tree(&mut app, |t| {
+        move_to(t, gone, 9.0);
+        t.destroy(gone).unwrap();
+        move_to(t, moved_out, 9.0);
+        t.set_parent(moved_out, None).unwrap();
+    });
+    for _ in 0..5 {
+        let left: Vec<_> = shown(&mut app).iter().map(|p| p.0).collect();
+        assert_eq!(left, [stays]);
+    }
+    // Moved while it was away, then put back.
+    tree(&mut app, |t| {
+        move_to(t, moved_out, 12.0);
+        t.set_parent(moved_out, Some(t.workspace())).unwrap();
+    });
+    let back = shown(&mut app);
+    assert_eq!(back.len(), 2);
+    assert_eq!(back.iter().find(|p| p.0 == moved_out).unwrap().1.translation.x, 12.0);
+}
+
+#[test]
+fn a_mesh_object_put_in_a_part_changes_how_it_is_drawn() {
+    let mut app = app();
+    let part = tree(&mut app, |t| add_part(t, 1.0));
+    assert_eq!(shown(&mut app)[0].3, PartShape::Block);
+    let mesh = tree(&mut app, |t| {
+        let mesh = t.create(ClassKind::SpecialMesh, "Mesh").unwrap();
+        let kind = PropertyValue::String("Sphere".into());
+        t.set_extra(mesh, playlibre_script::names::MESH_TYPE, Some(kind)).unwrap();
+        mesh
+    });
+    assert_eq!(shown(&mut app)[0].3, PartShape::Block, "it isn't in the part yet");
+    tree(&mut app, |t| t.set_parent(mesh, Some(part)).unwrap());
+    assert_eq!(shown(&mut app)[0].3, PartShape::Ball);
+    // The part only moves: it is still drawn by its mesh, offset and all.
+    tree(&mut app, |t| {
+        let offset = PropertyValue::Vec3(playlibre_instance::Vec3::new(0.0, 2.0, 0.0));
+        t.set_extra(mesh, "Offset", Some(offset)).unwrap();
+    });
+    assert_eq!(shown(&mut app)[0].1.translation, Vec3::new(1.0, 2.0, 0.0));
+    tree(&mut app, |t| move_to(t, part, 7.0));
+    assert_eq!(shown(&mut app)[0].1.translation, Vec3::new(7.0, 2.0, 0.0));
+}

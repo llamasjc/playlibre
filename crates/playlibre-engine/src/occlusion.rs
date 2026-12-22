@@ -293,7 +293,7 @@ fn cull(
     blockers: Query<Blocker, With<PartLink>>,
     shapes: Query<(&GlobalTransform, &Aabb), Shown>,
 ) {
-    let _timed = crate::view::TimedSync(web_time::Instant::now());
+    let _timed = crate::view::TimedSync::hiding();
     let state = &mut *state;
     let Some((camera, at, mut visible)) = cameras.iter_mut().find(|c| c.0.is_active) else {
         return;
