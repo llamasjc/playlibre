@@ -212,6 +212,8 @@ fn threads_for(loose: usize) -> Option<std::sync::Arc<rapier3d::rayon::ThreadPoo
         .clone()
 }
 
+type TerrainSeen = ((u64, u64), Vec<(Chunk, i32)>);
+
 /// The simulated world.
 #[derive(Default)]
 pub(crate) struct Rigid {
@@ -221,9 +223,9 @@ pub(crate) struct Rigid {
     /// something loose (with the chunk's fingerprint when it was made).
     terrain: Option<RigidBodyHandle>,
     terrain_chunks: HashMap<(i32, i32, i32), (u64, Option<ColliderHandle>)>,
-    /// The terrain version, and the chunks loose parts were in (with how
+    /// The terrain's mark, and the chunks loose parts were in (with how
     /// far round each to look), when they were last brought in line.
-    terrain_seen: Option<(u64, Vec<(Chunk, i32)>)>,
+    terrain_seen: Option<TerrainSeen>,
     grounded: HashSet<InstanceId>,
     ready: bool,
     /// Each joint, the spec it was made from, and the bodies it joins.
@@ -525,8 +527,19 @@ impl Rigid {
         }
         centres.sort_unstable();
         centres.dedup();
-        let seen = (voxels.map_or(0, |v| v.version()), centres);
+        let seen = (voxels.map_or((0, 0), |v| v.mark()), centres);
         if self.terrain_seen.as_ref() == Some(&seen) {
+            return;
+        }
+        if let Some(voxels) = voxels
+            && let Some((mark, centres)) = &self.terrain_seen
+            && *centres == seen.1
+            && let Some(changed) = voxels.changed_since(*mark)
+        {
+            for key in changed.filter(|key| self.terrain_chunks.contains_key(key)).collect::<Vec<_>>() {
+                self.sync_terrain_chunk(voxels, key);
+            }
+            self.terrain_seen = Some(seen);
             return;
         }
         let mut wanted: HashSet<(i32, i32, i32)> = HashSet::new();
@@ -548,29 +561,43 @@ impl Rigid {
             }
         }
         let Some(voxels) = voxels else { return };
-        let body = *self.terrain.get_or_insert_with(|| self.world.insert_body(RigidBodyBuilder::fixed()));
         for key in wanted {
-            let print = voxels.chunk_fingerprint(key);
-            if self.terrain_chunks.get(&key).is_some_and(|(p, _)| *p == print) {
-                continue;
-            }
-            if let Some((_, Some(old))) = self.terrain_chunks.remove(&key) {
-                self.world.remove_collider(old);
-            }
-            let cells: Vec<_> = voxels
-                .cells_in_chunk(key)
-                .into_iter()
-                .filter(|(_, m)| *m != playlibre_instance::Material::Water)
-                .map(|((x, y, z), _)| rapier3d::math::IVector::new(x, y, z))
-                .collect();
-            let collider = (!cells.is_empty()).then(|| {
-                let collider =
-                    ColliderBuilder::voxels(RVec::splat(CELL), &cells).friction(0.5).user_data(u128::MAX);
-                let bodies = &mut self.world.bodies;
-                self.world.colliders.insert_with_parent(collider, body, bodies)
-            });
-            self.terrain_chunks.insert(key, (print, collider));
+            self.sync_terrain_chunk(voxels, key);
         }
+    }
+
+    fn sync_terrain_chunk(&mut self, voxels: &Voxels, key: Chunk) {
+        let print = voxels.chunk_fingerprint(key);
+        if self.terrain_chunks.get(&key).is_some_and(|(p, _)| *p == print) {
+            return;
+        }
+        if let Some((_, Some(old))) = self.terrain_chunks.remove(&key) {
+            self.world.remove_collider(old);
+        }
+        let cells: Vec<_> = voxels
+            .cells_in_chunk(key)
+            .into_iter()
+            .filter(|(_, m)| *m != playlibre_instance::Material::Water)
+            .map(|((x, y, z), _)| rapier3d::math::IVector::new(x, y, z))
+            .collect();
+        let body = *self.terrain.get_or_insert_with(|| self.world.insert_body(RigidBodyBuilder::fixed()));
+        let collider = (!cells.is_empty()).then(|| {
+            let shape = if cells.len() == (CHUNK * CHUNK * CHUNK) as usize {
+                let half = CHUNK_STUDS * 0.5;
+                let middle = |v: i32| v as f32 * CHUNK_STUDS + half;
+                ColliderBuilder::cuboid(half, half, half).translation(RVec::new(
+                    middle(key.0),
+                    middle(key.1),
+                    middle(key.2),
+                ))
+            } else {
+                ColliderBuilder::voxels(RVec::splat(CELL), &cells)
+            };
+            let collider = shape.friction(0.5).user_data(u128::MAX);
+            let bodies = &mut self.world.bodies;
+            self.world.colliders.insert_with_parent(collider, body, bodies)
+        });
+        self.terrain_chunks.insert(key, (print, collider));
     }
 
     /// Water holds up whatever is in it by the weight of the water it
