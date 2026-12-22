@@ -134,6 +134,9 @@ impl Build {
         // are declared with `rerun-if-env-changed`, so changing either forces a
         // rebuild instead of silently reusing an artifact built with the old
         // settings.
+        // The sources too: they are changed here, and Cargo doesn't look at
+        // them by itself, so a folder built before would keep the old ones.
+        println!("cargo:rerun-if-changed={}", luau_source_dir.display());
         println!("cargo:rerun-if-env-changed=LUAU_CXXFLAGS");
         println!("cargo:rerun-if-env-changed=LUAU_INCLUDE_DIRS");
         if let Ok(flags) = env::var("LUAU_CXXFLAGS") {
