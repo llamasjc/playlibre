@@ -1018,12 +1018,24 @@ impl InstanceTree {
 
     /// Every destroyed instance not purged yet.
     pub fn destroyed(&self) -> Vec<InstanceId> {
-        self.slots
+        self.destroyed_in(0..self.slots.len()).collect()
+    }
+
+    /// Those of [`destroyed`](Self::destroyed) in some of the tree's
+    /// [`len_slots`](Self::len_slots) places, to look a few at a time.
+    pub fn destroyed_in(&self, places: std::ops::Range<usize>) -> impl Iterator<Item = InstanceId> + '_ {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        self.slots[start..end]
             .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.data.as_ref().is_some_and(|d| d.destroyed))
-            .map(|(index, slot)| InstanceId { index: index as u32, generation: slot.generation })
-            .collect()
+            .zip(start..)
+            .filter(|(slot, _)| slot.data.as_ref().is_some_and(|d| d.destroyed))
+            .map(|(slot, index)| InstanceId { index: index as u32, generation: slot.generation })
+    }
+
+    /// How many places for instances the tree has, taken or free.
+    pub fn len_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Frees those of `ids` that are destroyed (live ones are left alone)
