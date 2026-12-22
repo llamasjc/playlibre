@@ -5075,9 +5075,13 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     ..Default::default()
                 }));
             }
-            if matches!(action, Action::Play) && !editor.player_mode {
-                playlibre_engine::session::set_next_breakpoints(Some(editor.breakpoints.clone()));
-            }
+            // Scripts that can stop at a breakpoint look for one on every line,
+            // so only when there is one, and never in a game played from Home.
+            let stops = matches!(action, Action::Play)
+                && !editor.player_mode
+                && !editor.menu.open
+                && !editor.breakpoints.is_empty();
+            playlibre_engine::session::set_next_breakpoints(stops.then(|| editor.breakpoints.clone()));
             if editor.touch.seen {
                 playlibre_engine::session::set_next_devices(Some(playlibre_script::Devices {
                     touch: true,
