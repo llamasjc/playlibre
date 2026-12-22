@@ -331,6 +331,13 @@ mod tests {
             PartShape::Block,
             Vec3::ZERO,
         );
+        // Big turned ones, which the index keeps apart from the grid.
+        for i in 0..40 {
+            let f = i as f32;
+            let pos = Vec3::new((f * 97.0) % 600.0 - 300.0, (f * 11.0) % 70.0, (f * 53.0) % 600.0 - 300.0);
+            let turn = Vec3::new(f * 9.0, f * 31.0, f * 5.0);
+            parts.push(part(&mut tree, pos, Vec3::new(150.0 + f, 3.0, 40.0), PartShape::Block, turn));
+        }
         let mut index = PartIndex::new();
         let check = |tree: &InstanceTree, index: &mut PartIndex| {
             index.refresh(tree);
@@ -341,6 +348,30 @@ mod tests {
                 let full = raycast(tree, origin, dir, |_| true).map(|h| h.part);
                 let fast = raycast_indexed(tree, index, origin, dir, |_| true).map(|h| h.part);
                 assert_eq!(full, fast, "ray {i}");
+                // Some parts left out, by the quick check or the slow one.
+                let odd = |p: InstanceId| !p.to_bits().is_multiple_of(3);
+                let dull = |p: InstanceId| !p.to_bits().is_multiple_of(5);
+                assert_eq!(
+                    raycast_indexed(tree, index, origin, dir, |p| odd(p) && dull(p)),
+                    raycast_filtered(tree, index, origin, dir, odd, dull),
+                    "ray {i} with parts left out"
+                );
+                // Every part tried against the ray, with no short cuts.
+                let unit = dir / dir.length();
+                let slow = tree
+                    .descendants_of_class(tree.workspace(), ClassKind::Part)
+                    .into_iter()
+                    .filter_map(|p| {
+                        let get = |prop| tree.get_vec3(p, prop).unwrap();
+                        let rot = Rotation::from_orientation(get(Property::Orientation));
+                        let inv = rot.transpose();
+                        let from = inv.apply(origin - get(Property::Position));
+                        let half = get(Property::Size) / 2.0;
+                        let (t, _) = ray_shape(PartShape::Block, half, from, inv.apply(unit))?;
+                        (t <= dir.length()).then_some((t, p))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                assert_eq!(slow.map(|s| s.1), fast, "ray {i} against every part");
                 let region = Region::Ball { center: origin - Vec3::new(0.0, 60.0, 0.0), radius: 20.0 };
                 let mut a = parts_in(tree, region, usize::MAX, |_| true);
                 let mut b = parts_in_indexed(tree, index, region, usize::MAX, |_| true);
@@ -439,7 +470,7 @@ pub struct PartIndex {
     read: usize,
     cells: Grid,
     /// Parts too big for the grid, checked by every query.
-    huge: foldhash::HashSet<InstanceId>,
+    huge: Huge,
     /// The cells each part was put in (none for a huge part).
     placed: Placed,
     /// The parts that aren't anchored (the ones that can move by themselves).
@@ -447,6 +478,53 @@ pub struct PartIndex {
     mark: Option<fn(&InstanceTree, InstanceId) -> bool>,
     /// The parts `mark` picked out.
     marked: foldhash::HashSet<InstanceId>,
+}
+
+/// The parts too big for the grid, each with the ball round it, so a ray
+/// can pass over them without looking each one up (a big world has hundreds).
+#[derive(Debug, Default, Clone)]
+struct Huge {
+    /// Each part's middle, the square of the radius round it, and the part.
+    balls: Vec<(Vec3, f32, InstanceId)>,
+    /// Where each part is in `balls`.
+    at: foldhash::HashMap<InstanceId, usize>,
+}
+
+impl Huge {
+    fn clear(&mut self) {
+        self.balls.clear();
+        self.at.clear();
+    }
+
+    fn insert(&mut self, id: InstanceId, middle: Vec3, radius: f32) {
+        self.remove(&id);
+        self.at.insert(id, self.balls.len());
+        self.balls.push((middle, radius * radius, id));
+    }
+
+    fn remove(&mut self, id: &InstanceId) {
+        let Some(i) = self.at.remove(id) else { return };
+        self.balls.swap_remove(i);
+        if let Some((_, _, moved)) = self.balls.get(i) {
+            self.at.insert(*moved, i);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &InstanceId> {
+        self.balls.iter().map(|(_, _, id)| id)
+    }
+}
+
+/// Whether a ray along the unit vector `dir` clearly passes by a ball whose
+/// middle is `to` from the ray's start and whose radius squared is
+/// `reach_sq`.
+#[inline]
+fn misses_ball(to: Vec3, reach_sq: f32, dir: Vec3) -> bool {
+    let along = to.dot(dir);
+    let far_sq = to.dot(to);
+    // Room for rounding, which grows with how far away the part is.
+    let slack = far_sq * 1.0e-5 + 1.0e-3;
+    (far_sq > reach_sq + slack && along < 0.0) || far_sq - along * along > reach_sq * 1.001 + slack
 }
 
 /// A box of grid cells: its lowest and highest corners.
@@ -731,7 +809,7 @@ impl PartIndex {
         }
         let r = size.length() * 0.5;
         if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && r.is_finite()) {
-            self.huge.insert(part);
+            self.huge.insert(part, pos, r);
             self.placed.insert(part, None);
             return;
         }
@@ -741,7 +819,7 @@ impl PartIndex {
             * (i64::from(hi.1) - i64::from(lo.1) + 1)
             * (i64::from(hi.2) - i64::from(lo.2) + 1);
         if count > INDEX_MAX_CELLS {
-            self.huge.insert(part);
+            self.huge.insert(part, pos, r);
             self.placed.insert(part, None);
             return;
         }
@@ -897,8 +975,8 @@ impl PartIndex {
         reach: f32,
         mut visit: impl FnMut(InstanceId, f32) -> bool,
     ) {
-        for part in &self.huge {
-            if !visit(*part, 0.0) {
+        for (middle, reach_sq, part) in &self.huge.balls {
+            if !misses_ball(*middle - origin, *reach_sq, dir) && !visit(*part, 0.0) {
                 return;
             }
         }
@@ -1010,6 +1088,54 @@ pub fn raycast_indexed(
         nearest_hit(tree, part, entered, origin, dir, reach, &keep, &mut best)
     });
     if let Some(terrain) = tree.terrain().filter(|t| keep(*t))
+        && let Ok(voxels) = tree.voxels(terrain)
+        && let Some((t, normal, _)) = voxels.raycast(origin, dir, best.map_or(reach, |b| b.distance))
+    {
+        best = Some(RayHit { part: terrain, position: origin + dir * t, normal, distance: t });
+    }
+    best
+}
+
+/// [`raycast_indexed`] for a script's ray: `quick` is asked before anything
+/// else, so parts no ray can hit cost next to nothing, and `keep`, which may
+/// look through everything a part is in, only about a part that would be the
+/// nearest hit.
+pub fn raycast_filtered(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    origin: Vec3,
+    direction: Vec3,
+    quick: impl Fn(InstanceId) -> bool,
+    keep: impl Fn(InstanceId) -> bool,
+) -> Option<RayHit> {
+    let reach = direction.length();
+    if reach <= 0.0 {
+        return None;
+    }
+    let dir = direction / reach;
+    let mut best: Option<RayHit> = None;
+    index.visit_ray(origin, dir, reach, |part, entered| {
+        if best.is_some_and(|b| b.distance < entered) {
+            return false;
+        }
+        if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) || !quick(part) {
+            return true;
+        }
+        let (Some(middle), Some(size)) =
+            (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Size))
+        else {
+            return true;
+        };
+        if misses_ball(middle - origin, size.dot(size) * 0.25, dir) {
+            return true;
+        }
+        let Some((t, normal)) = ray_part(tree, part, origin, dir) else { return true };
+        if t <= reach && best.is_none_or(|b| t < b.distance) && keep(part) {
+            best = Some(RayHit { part, position: origin + dir * t, normal, distance: t });
+        }
+        true
+    });
+    if let Some(terrain) = tree.terrain().filter(|t| quick(*t) && keep(*t))
         && let Ok(voxels) = tree.voxels(terrain)
         && let Some((t, normal, _)) = voxels.raycast(origin, dir, best.map_or(reach, |b| b.distance))
     {

@@ -1289,10 +1289,15 @@ fn workspace_raycast(
     let origin = as_vector3(&origin).ok_or_else(|| runtime_err("Raycast expects a Vector3 origin"))?;
     let direction =
         as_vector3(&direction).ok_or_else(|| runtime_err("Raycast expects a Vector3 direction"))?;
-    let params = match &params {
-        None | Some(Value::Nil) => RaycastParams::default(),
+    let (given, plain);
+    let params: &RaycastParams = match &params {
+        None | Some(Value::Nil) => {
+            plain = RaycastParams::default();
+            &plain
+        }
         Some(Value::UserData(ud)) => {
-            ud.borrow::<RaycastParams>().map_err(|_| runtime_err("Raycast expects RaycastParams"))?.clone()
+            given = ud.borrow::<RaycastParams>().map_err(|_| runtime_err("Raycast expects RaycastParams"))?;
+            &given
         }
         Some(_) => return Err(runtime_err("Raycast expects RaycastParams")),
     };
@@ -1302,26 +1307,28 @@ fn workspace_raycast(
         let tree = host.tree.borrow();
         let terrain = server.as_ref().and(tree.terrain());
         let listed = |part: InstanceId| !params.filter.is_empty() && filtered(&tree, &params.filter, part);
-        let keep = |part: InstanceId| {
+        let quick = |part: InstanceId| {
             tree.get_bool(part, Property::CanQuery) != Some(false)
                 && (!params.more.respect_can_collide
                     || tree.get_bool(part, Property::CanCollide) != Some(false))
-                && match params.filter_type {
-                    RaycastFilterType::Exclude => !listed(part),
-                    RaycastFilterType::Include => listed(part),
-                }
-                && params.more.lets_through(&tree, part)
+        };
+        let keep = |part: InstanceId| {
+            (match params.filter_type {
+                RaycastFilterType::Exclude => !listed(part),
+                RaycastFilterType::Include => listed(part),
+            }) && params.more.lets_through(&tree, part)
         };
         let hit = match scope {
             None => {
-                let mut hit = geometry::raycast_indexed(
+                let mut hit = geometry::raycast_filtered(
                     &tree,
                     &crate::bindings::part_index(host, &tree),
                     origin,
                     direction,
-                    |p| Some(p) != terrain && keep(p),
+                    |p| Some(p) != terrain && quick(p),
+                    keep,
                 );
-                if let (Some(t), Some(v)) = (terrain.filter(|t| keep(*t)), &server) {
+                if let (Some(t), Some(v)) = (terrain.filter(|t| quick(*t) && keep(*t)), &server) {
                     let reach = direction.length();
                     let dir = direction / reach;
                     if let Some((d, normal, _)) = v.raycast(origin, dir, hit.map_or(reach, |h| h.distance)) {
@@ -1340,10 +1347,10 @@ fn workspace_raycast(
                 let dir = if reach > 0.0 { direction / reach } else { direction };
                 tree.descendants_of_class(scope, ClassKind::Part)
                     .into_iter()
-                    .filter(|p| reach > 0.0 && keep(*p))
+                    .filter(|p| reach > 0.0 && quick(*p))
                     .filter_map(|p| {
                         let (t, normal) = geometry::ray_part(&tree, p, origin, dir)?;
-                        (t >= 0.0 && t <= reach).then_some(geometry::RayHit {
+                        (t >= 0.0 && t <= reach && keep(p)).then_some(geometry::RayHit {
                             part: p,
                             position: origin + dir * t,
                             normal,

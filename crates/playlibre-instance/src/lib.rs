@@ -96,7 +96,7 @@ pub use math::{CFrame, Color3, Rotation, UDim, UDim2, Vec2, Vec3, floor_i32};
 pub use named::NamedValues;
 pub use property::{Property, PropertyValue};
 pub use serde_json;
-pub use tree::{Change, InstanceId, InstanceTree, MOST_INSTANCES, TreeError};
+pub use tree::{Change, InstanceId, InstanceTree, MOST_INSTANCES, STAND_IN, TreeError};
 
 /// Every kind of instance the engine knows about.
 ///

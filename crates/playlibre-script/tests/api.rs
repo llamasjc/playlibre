@@ -2306,3 +2306,191 @@ fn tagged_order_follows_moves_and_sit_stays_a_property() {
     );
     assert_eq!(printed(&rt), vec!["X,Y", "Y,X", "X", "boolean function"]);
 }
+
+#[test]
+fn gui_sizes_follow_every_change_they_depend_on() {
+    let rt = runtime();
+    rt.set_viewport(1000.0, 658.0);
+    run(
+        &rt,
+        r#"
+        Instance.new("Camera", workspace)
+        local gui = Instance.new("ScreenGui", game:GetService("StarterGui"))
+        local outer = Instance.new("Frame", gui)
+        outer.Name = "Outer"
+        outer.Size = UDim2.fromScale(0.5, 0.5)
+        outer.Position = UDim2.fromScale(0.5, 0.5)
+        outer.AnchorPoint = Vector2.new(0.5, 0.5)
+        local inner = Instance.new("ViewportFrame", outer)
+        inner.Size = UDim2.new(1, -10, 0, 20)
+        inner.Position = UDim2.fromOffset(5, 5)
+        local part = Instance.new("Part", workspace)
+        function show()
+            part.Transparency += 0.01
+            print(inner.AbsoluteSize, inner.AbsolutePosition)
+        end
+        show()
+        outer.Size = UDim2.fromScale(0.4, 0.5)
+        show()
+        gui.IgnoreGuiInset = true
+        show()
+        gui.IgnoreGuiInset = false
+        gui.ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets
+        print(gui.AbsoluteSize, gui.AbsolutePosition)
+        gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+        print(gui.AbsoluteSize, gui.AbsolutePosition)
+        inner.Parent = gui
+        show()
+        inner.Parent = outer
+        _G.show = show
+    "#,
+    );
+    rt.set_viewport(500.0, 358.0);
+    run(&rt, "_G.show()");
+    let outer = {
+        let tree = rt.tree();
+        let tree = tree.borrow();
+        let all = tree.descendants(tree.root()).unwrap();
+        all.into_iter().find(|id| tree.name(*id) == Ok("Outer")).unwrap()
+    };
+    rt.set_gui_rects(vec![(outer, [7.0, 8.0, 90.0, 60.0])]);
+    run(
+        &rt,
+        r#"local o = game:GetService("StarterGui").ScreenGui.Outer print(o.AbsoluteSize, o.AbsolutePosition)"#,
+    );
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "490, 20 255, 155",
+            "390, 20 305, 155",
+            "390, 20 305, 111.5",
+            "1000, 658 0, -58",
+            "1000, 600 0, 0",
+            "990, 20 5, 5",
+            "190, 20 155, 80",
+            "90, 60 7, 8",
+        ]
+    );
+}
+
+#[test]
+fn what_is_on_a_billboard_is_sized_by_how_it_was_last_drawn() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local board = Instance.new("BillboardGui", workspace)
+        board.Name = "Board"
+        board.Size = UDim2.new(4, 30, 2, 10)
+        _G.label = Instance.new("TextLabel", board)
+        _G.label.Size = UDim2.fromScale(0.5, 1)
+        print(board.AbsoluteSize, _G.label.AbsoluteSize)
+    "#,
+    );
+    let board = {
+        let tree = rt.tree();
+        let tree = tree.borrow();
+        tree.find_first_child(tree.workspace(), "Board").unwrap().unwrap()
+    };
+    for size in [100.0, 60.0] {
+        rt.set_gui_rects(vec![(board, [0.0, 0.0, size, 40.0])]);
+        run(&rt, "print(_G.label.AbsoluteSize)");
+    }
+    assert_eq!(printed(&rt), vec!["30, 10 15, 10", "50, 40", "30, 40"]);
+}
+
+#[test]
+fn lists_and_kinds_are_right_for_stand_ins() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local model = Instance.new("Model", workspace)
+        local actor = Instance.new("Actor", model)
+        actor.Name = "A"
+        do
+            for i = 1, 3 do
+                local p = Instance.new("Part", actor)
+                p.Name = "P" .. i
+                p:AddTag("Kept")
+            end
+        end
+        local names = {}
+        for _, d in model:GetDescendants() do table.insert(names, d.Name .. ":" .. d.ClassName) end
+        print(table.concat(names, " "))
+        local first = actor:GetChildren()[1]
+        print(first == actor.P1, rawequal(first, actor.P1), #first:GetChildren())
+        print(rawequal(game:GetService("CollectionService"):GetTagged("Kept")[1], first))
+        print(first:FindFirstAncestorOfClass("Actor") == actor, first:FindFirstAncestorOfClass("Model") == model)
+        print(actor:IsA("Actor"), actor:IsA("Model"), actor:Clone():IsA("Actor"), first:IsA("Actor"))
+        print(first.LocalTransparencyModifier)
+        first.LocalTransparencyModifier = 0.5
+        print(first.LocalTransparencyModifier, first.Material == Enum.Material.Plastic, first.Material.Name)
+    "#,
+    );
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "A:Actor P1:Part P2:Part P3:Part",
+            "true true 0",
+            "true",
+            "true true",
+            "true true true false",
+            "0",
+            "0.5 true Plastic",
+        ]
+    );
+}
+
+#[test]
+fn writes_and_child_names_stay_right_after_the_first() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local p = Instance.new("Part", workspace)
+        local f = Instance.new("Frame")
+        for _, m in { Enum.Material.Neon, Enum.Material.Wood, Enum.Material.Glass } do
+            p.Material = m
+            f.Size = UDim2.new(0, m.Value, 0, 1)
+            f.AnchorPoint = Vector2.new(m.Value, 0)
+            print(p.Material.Name, f.Size.X.Offset == m.Value, f.AnchorPoint.X == m.Value)
+        end
+        print((pcall(function() p.Material = Enum.KeyCode.W end)), p.Material.Name)
+        print((pcall(function() f.Size = Vector2.new(1, 2) end)), f.AnchorPoint.Y)
+
+        local a, b = Instance.new("Folder", p), Instance.new("Folder")
+        a.Name = "Slot"
+        print(p.Slot == a, p.Slot == a)
+        a:Destroy()
+        print((pcall(function() return p.Slot end)))
+        b.Name = "Slot"
+        b.Parent = p
+        print(p.Slot == b)
+
+        p.LocalTransparencyModifier = 0.25
+        local heard = 0
+        p:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function() heard += 1 end)
+        p.LocalTransparencyModifier = 0.75
+        task.wait()
+        print(heard, p.LocalTransparencyModifier)
+    "#,
+    );
+    for _ in 0..3 {
+        let _ = rt.step(1.0 / 60.0);
+    }
+    assert_eq!(
+        printed(&rt),
+        vec![
+            "Neon true true",
+            "Wood true true",
+            "Glass true true",
+            "false Glass",
+            "false 0",
+            "true true",
+            "false",
+            "true",
+            "1 0.75",
+        ]
+    );
+}

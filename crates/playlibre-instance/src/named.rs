@@ -14,6 +14,9 @@ use crate::PropertyValue;
 #[derive(Clone, Default, PartialEq)]
 pub struct NamedValues(Vec<(String, PropertyValue)>);
 
+/// Lists up to this long are looked through from the start.
+const FEW: usize = 16;
+
 impl NamedValues {
     pub const fn new() -> Self {
         Self(Vec::new())
@@ -24,11 +27,15 @@ impl NamedValues {
     }
 
     pub fn get(&self, name: &str) -> Option<&PropertyValue> {
-        self.find(name).ok().map(|i| &self.0[i].1)
+        if self.0.len() > FEW {
+            return self.find(name).ok().map(|i| &self.0[i].1);
+        }
+        // Names of other lengths are passed over without reading them.
+        self.0.iter().find(|(k, _)| k.len() == name.len() && k == name).map(|(_, v)| v)
     }
 
     pub fn contains_key(&self, name: &str) -> bool {
-        self.find(name).is_ok()
+        self.get(name).is_some()
     }
 
     /// Sets `name`, returning the value it had.

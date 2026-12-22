@@ -362,6 +362,7 @@ pub(crate) struct Host {
     /// A Luau function that turns a list of instance numbers into their
     /// objects in place (see [`instance_list`]).
     fill_instances: RefCell<Option<Function>>,
+    pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
     values_heard: RefCell<foldhash::HashMap<InstanceId, u32>>,
@@ -996,16 +997,23 @@ pub(crate) struct LuaEnumItem(pub(crate) EnumValue);
 
 const ENUM_ITEMS: &str = "playlibre.enum_items";
 
+/// The table keeping each enumeration item's one object.
+pub(crate) fn enum_items(lua: &Lua) -> mlua::Result<Table> {
+    if let Value::Table(t) = lua.named_registry_value::<Value>(ENUM_ITEMS)? {
+        return Ok(t);
+    }
+    let t = lua.create_table()?;
+    lua.set_named_registry_value(ENUM_ITEMS, &t)?;
+    Ok(t)
+}
+
+pub(crate) fn enum_key(item: EnumValue) -> i64 {
+    item.kind() as i64 * 65_536 + item.index() as i64
+}
+
 pub(crate) fn enum_item(lua: &Lua, item: EnumValue) -> mlua::Result<Value> {
-    let cache: Table = match lua.named_registry_value::<Value>(ENUM_ITEMS)? {
-        Value::Table(t) => t,
-        _ => {
-            let t = lua.create_table()?;
-            lua.set_named_registry_value(ENUM_ITEMS, &t)?;
-            t
-        }
-    };
-    let key = item.kind() as i64 * 65_536 + item.index() as i64;
+    let cache = enum_items(lua)?;
+    let key = enum_key(item);
     if let Value::UserData(ud) = cache.raw_get::<Value>(key)? {
         return Ok(Value::UserData(ud));
     }
@@ -1299,9 +1307,7 @@ pub(crate) fn not_a_member(lua: &Lua, id: InstanceId, key: &str) -> mlua::Error 
 pub(crate) fn is_a(lua: &Lua, id: InstanceId, name: &str) -> mlua::Result<bool> {
     let class = class_of(lua, id)?;
     // The usual case first, without building the class name.
-    let plain = class != ClassKind::Other
-        && host(lua).tree.borrow().extras(id).map_or(true, |e| !e.contains_key(names::STAND_IN));
-    if plain {
+    if host(lua).tree.borrow().plain_class(id).is_some() {
         if let Some(answer) = names::is_a_family(class, name) {
             return Ok(answer);
         }
@@ -1842,6 +1848,7 @@ impl UserData for LuaInstance {
             // `instance.ChildName` finds a child by name.
             let child = host(lua).tree.borrow().find_first_child(id, key).map_err(tree_err)?;
             if let Some(child) = child {
+                host(lua).fast.note_child(class, key);
                 return Ok(Value::UserData(push_instance(lua, child)?));
             }
             match crate::lenient::index(lua, id, class, push_instance(lua, id)?, key)? {
@@ -1915,9 +1922,13 @@ impl UserData for LuaInstance {
                 && !(class == ClassKind::Humanoid
                     && matches!(property, Property::Health | Property::MaxHealth))
                 && !(property == Property::Disabled && is_script_class(class))
-                && property.enum_kind().is_none()
+                && class != ClassKind::UIGradient
                 && !crate::effects::is_range(property)
-                && matches!(property.expected_kind(), "number" | "bool" | "Vec3" | "string" | "Color3");
+                && (property.enum_kind().is_some()
+                    || matches!(
+                        property.expected_kind(),
+                        "number" | "bool" | "Vec3" | "string" | "Color3" | "UDim2" | "Vec2"
+                    ));
             set_heard_now(lua, id, class, property, value)?;
             if plain {
                 host(lua).fast.note_write(class, key, property);
@@ -2937,6 +2948,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         groups: shares.groups,
         instance_cache: RefCell::new(None),
         fill_instances: RefCell::new(None),
+        gui_layout: Default::default(),
         values_heard: RefCell::new(Default::default()),
         to_client: RefCell::new(Vec::new()),
         lanes: shares.lanes,

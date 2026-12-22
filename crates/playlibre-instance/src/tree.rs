@@ -107,6 +107,8 @@ struct InstanceData {
     children: Vec<InstanceId>,
     parent_locked: bool,
     destroyed: bool,
+    /// Whether it stands in for another class (see [`STAND_IN`]).
+    stands_in: bool,
     /// Which properties differ from the class's starting value: bit `n` is
     /// the property in slot `n` (see [`prop_slot`]).
     set: u32,
@@ -124,6 +126,10 @@ struct InstanceData {
     /// Where it was last put in the moved and touched logs.
     logged: [u64; 2],
 }
+
+/// The extra naming the class an instance was made as, when it stands in for
+/// one with no kind here.
+pub const STAND_IN: &str = "ClassName";
 
 #[derive(Debug, Clone, Default)]
 struct Rare {
@@ -161,6 +167,7 @@ impl InstanceData {
             parent: None,
             children: Vec::new(),
             parent_locked: false,
+            stands_in: false,
             destroyed: false,
             set: 0,
             props: Box::default(),
@@ -728,6 +735,14 @@ impl InstanceTree {
         Ok(self.data(id)?.class)
     }
 
+    /// The class of an instance that is just that class: `None` for one of
+    /// a class with no kind here, or that stands in for another class.
+    #[inline]
+    pub fn plain_class(&self, id: InstanceId) -> Option<ClassKind> {
+        let data = self.data(id).ok()?;
+        (data.class != ClassKind::Other && !data.stands_in).then_some(data.class)
+    }
+
     #[inline]
     pub fn name(&self, id: InstanceId) -> Result<&str> {
         Ok(&self.data(id)?.name)
@@ -1211,6 +1226,9 @@ impl InstanceTree {
     /// brick colours are kept as their numbers.
     pub fn set_extra(&mut self, id: InstanceId, name: &str, value: Option<PropertyValue>) -> Result<()> {
         let data = self.data_mut(id)?;
+        if name == STAND_IN {
+            data.stands_in = value.is_some();
+        }
         let changed = match value {
             Some(v) => data.rare_mut().extras.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
             None => data.rare.as_mut().is_some_and(|r| r.extras.remove(name).is_some()),
