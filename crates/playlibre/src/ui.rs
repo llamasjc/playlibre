@@ -6798,7 +6798,7 @@ impl Stats {
             self.text.push_str(&format!("\nnetwork in {:.1} KB/s, out {:.1} KB/s", kb(net_in), kb(net_out)));
         }
         let passes = crate::profiler::passes();
-        let gpu: f64 = passes.iter().filter_map(|p| p.gpu).sum();
+        let gpu = crate::profiler::gpu_total(&passes);
         let top: Vec<String> = passes
             .iter()
             .take(5)
@@ -6965,7 +6965,15 @@ impl Stats {
             "  the screen's UI: game screens {screens:.1} ms, billboards {boards:.1}, surface GUIs {surfaces:.1}, names over heads {labels:.1}, menus and panels {:.1}",
             (r.ui_seconds * 1000.0 / frames - screens - boards - surfaces - labels).max(0.0),
         );
-        for p in crate::profiler::passes().iter().take(8) {
+        let passes = crate::profiler::passes();
+        let gpu = crate::profiler::gpu_total(&passes);
+        if gpu > 0.0 {
+            let _ = writeln!(
+                out,
+                "graphics card: {gpu:.1} ms a frame in the passes timed (it works beside the processor, and slows the game only if this is the longest of the three)"
+            );
+        }
+        for p in passes.iter().take(8) {
             let _ = match p.gpu {
                 Some(gpu) => writeln!(out, "    {}: GPU {gpu:.2} ms, processor {:.2} ms", p.name, p.cpu),
                 None => writeln!(out, "    {}: processor {:.2} ms", p.name, p.cpu),

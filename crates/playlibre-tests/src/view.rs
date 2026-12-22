@@ -181,6 +181,9 @@ pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, ride.before(playlibre_engine::view::EngineSet::Sync))
     .add_systems(Update, aim_off_screen);
+    if std::env::var_os("VC_PASSES").is_some() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.finish();
     app.cleanup();
     app
