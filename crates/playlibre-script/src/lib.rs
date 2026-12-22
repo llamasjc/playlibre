@@ -345,16 +345,15 @@ pub struct WaitingThread {
 }
 
 pub(crate) fn compiler() -> mlua::chunk::Compiler {
-    mlua::chunk::Compiler::new().set_optimization_level(2).set_debug_level(1).set_mutable_globals([
-        "game",
-        "Game",
-        "workspace",
-        "Workspace",
-        "script",
-        "shared",
-        "plugin",
-        "_G",
-    ])
+    mlua::chunk::Compiler::new()
+        .set_optimization_level(2)
+        .set_debug_level(1)
+        // `Vector3` is Luau's own vector: made in place instead of by a
+        // call, and known as one where a script writes its type.
+        .set_vector_ctor("Vector3.new")
+        .set_vector_type("Vector3")
+        .set_type_info_level(1)
+        .set_mutable_globals(["game", "Game", "workspace", "Workspace", "script", "shared", "plugin", "_G"])
 }
 
 /// Makes a VM: the main one with new game-wide state, or an Actor lane's
@@ -1283,35 +1282,13 @@ impl ScriptRuntime {
     /// Whether scripts left one of the reference platform's own on-screen parts on
     /// (`StarterGui:SetCoreGuiEnabled`), such as "PlayerList".
     pub fn core_gui_enabled(&self, kind: &str) -> bool {
-        let known = &bindings::host(&self.lua).core_gui;
-        if let Some(on) = known.borrow().get(kind) {
-            return *on;
-        }
-        let on = self
-            .snippet(
-                "=core gui",
-                "local kind = ... return game:GetService('StarterGui'):GetCoreGuiEnabled(Enum.CoreGuiType[kind])",
-            )
-            .and_then(|f| f.call::<bool>(kind))
-            .unwrap_or(true);
-        known.borrow_mut().insert(kind.to_owned(), on);
-        on
+        lenient::core_gui_enabled(&self.lua, kind)
     }
 
     /// The local player's camera: whether it is held in first person
     /// (`CameraMode.LockFirstPerson`), and how close and far it may zoom.
     pub fn camera_settings(&self) -> (bool, f32, f32) {
-        self.snippet(
-            "=camera",
-                "local p = game:GetService('Players').LocalPlayer \
-                 local s = game:GetService('StarterPlayer') \
-                 local function lock(o) return o ~= nil and string.find(tostring(o.CameraMode), 'LockFirstPerson') ~= nil end \
-                 local low, high = s.CameraMinZoomDistance, s.CameraMaxZoomDistance \
-                 if p then low, high = math.max(low, p.CameraMinZoomDistance), math.min(high, p.CameraMaxZoomDistance) end \
-                 return lock(p) or lock(s), low, high",
-        )
-        .and_then(|f| f.call::<(bool, f32, f32)>(()))
-        .unwrap_or((false, 0.5, 400.0))
+        lenient::camera_settings(&self.lua)
     }
 
     pub fn reset_allowed(&self) -> bool {
@@ -1454,30 +1431,28 @@ impl ScriptRuntime {
         self.vms().iter().map(bindings::waiting_count).sum()
     }
 
-    /// Every script thread that is waiting (on `task.wait`, `WaitForChild`,
-    /// an event and so on): where it is waiting, for how long, and how many
-    /// threads wait at that same place. Longest waits first.
     /// Each script's total running time in seconds and how many times it
-    /// ran, slowest first, for a Script Performance view.
+    /// ran, slowest first, for a Script Performance view. A script that ran
+    /// in more than one VM (one that moved itself into an Actor) is listed
+    /// once, with all its time.
     pub fn script_times(&self) -> Vec<(String, f64, u64)> {
-        let mut out: Vec<(String, f64, u64)> = self
-            .vms()
-            .iter()
-            .flat_map(|lua| {
-                let mut merged: foldhash::HashMap<Rc<str>, (f64, u64)> = Default::default();
-                for time in bindings::host(lua).script_time.borrow().values() {
-                    let entry = merged.entry(time.name.clone()).or_default();
-                    entry.0 += time.seconds.get();
-                    entry.1 += time.runs.get();
-                }
-                merged.into_iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect::<Vec<_>>()
-            })
-            .collect();
+        let mut merged: foldhash::HashMap<Rc<str>, (f64, u64)> = Default::default();
+        for lua in self.vms() {
+            for time in bindings::host(&lua).script_time.borrow().values() {
+                let entry = merged.entry(time.name.clone()).or_default();
+                entry.0 += time.seconds.get();
+                entry.1 += time.runs.get();
+            }
+        }
+        let mut out: Vec<(String, f64, u64)> =
+            merged.into_iter().map(|(name, (seconds, runs))| (name.to_string(), seconds, runs)).collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }
 
-    /// What each waiting script thread is waiting in, longest first.
+    /// Every script thread that is waiting (on `task.wait`, `WaitForChild`,
+    /// an event and so on): where it is waiting, for how long, and how many
+    /// threads wait at that same place. Longest waits first.
     pub fn waiting_report(&self) -> Vec<WaitingThread> {
         self.vms().iter().flat_map(bindings::waiting_report).collect()
     }

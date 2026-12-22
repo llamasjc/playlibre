@@ -22,7 +22,7 @@ use crate::parallel::{Shared, SharedCell};
 use crate::{OutputLevel, OutputLine, ScriptError, SharedTree};
 
 pub(crate) const INSTANCE_CACHE: &str = "playlibre.instance_cache";
-const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
+pub(crate) const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
 const SIGNAL_WAIT_FN: &str = "playlibre.signal_wait";
 /// How long a script may run without yielding before it is stopped.
 pub(crate) const RUN_LIMIT: Duration = Duration::from_secs(5);
@@ -418,9 +418,6 @@ pub(crate) struct Host {
     /// objects in place (see [`instance_list`]).
     fill_instances: RefCell<Option<Function>>,
     pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
-    /// Which of the platform's own on-screen parts are on, as far as the app
-    /// asked since a script last changed one.
-    pub(crate) core_gui: RefCell<foldhash::HashMap<String, bool>>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
     values_heard: RefCell<foldhash::HashMap<InstanceId, u32>>,
@@ -3121,7 +3118,6 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         instance_cache: RefCell::new(None),
         fill_instances: RefCell::new(None),
         gui_layout: Default::default(),
-        core_gui: RefCell::default(),
         values_heard: RefCell::new(Default::default()),
         to_client: RefCell::new(Vec::new()),
         lanes: shares.lanes,

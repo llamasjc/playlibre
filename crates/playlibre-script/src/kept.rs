@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use web_time::{Duration, SystemTime};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);

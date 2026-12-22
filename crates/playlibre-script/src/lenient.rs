@@ -204,14 +204,6 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    // SetCoreGuiEnabled was called (see `Runtime::core_gui_enabled`).
-    layer.set(
-        "core_gui_changed",
-        lua.create_function(|lua, ()| {
-            crate::bindings::host(lua).core_gui.borrow_mut().clear();
-            Ok(())
-        })?,
-    )?;
     layer.set(
         "move_input",
         lua.create_function(|lua, ()| {
@@ -1145,7 +1137,56 @@ pub(crate) fn gui_navigate(lua: &Lua, how: &str) -> mlua::Result<()> {
 }
 
 pub(crate) fn touch_controls_shown(lua: &Lua) -> bool {
-    layer(lua).and_then(|l| l.get::<Function>("touch_controls_shown")?.call(())).unwrap_or(true)
+    let scripted = crate::services::local_player(lua).is_some_and(|player| {
+        let tree = crate::bindings::host(lua).tree.borrow();
+        kept_choice(&tree, player, "DevTouchMovementMode", "DevTouchMovementMode", "Scriptable")
+    });
+    layer(lua).and_then(|l| l.get::<Function>("touch_controls_shown")?.call(scripted)).unwrap_or(true)
+}
+
+/// Whether the setting `key` kept on an instance is `item` of the
+/// enumeration `kind`.
+fn kept_choice(
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+    key: &str,
+    kind: &str,
+    item: &str,
+) -> bool {
+    match tree.extras(id).ok().and_then(|extras| extras.get(key)) {
+        Some(PropertyValue::Number(n)) => crate::reflection::enum_number(kind, item) == Some(*n as u32),
+        Some(PropertyValue::String(text)) => text == item,
+        _ => false,
+    }
+}
+
+/// The local player's camera: whether it is held in first person
+/// (`CameraMode.LockFirstPerson`), and how close and far it may zoom.
+pub(crate) fn camera_settings(lua: &Lua) -> (bool, f32, f32) {
+    let player = crate::services::local_player(lua);
+    let tree = crate::bindings::host(lua).tree.borrow();
+    let mut settings = (false, 0.5_f32, 400.0_f32);
+    for id in [tree.service(ClassKind::StarterPlayer), player].into_iter().flatten() {
+        let distance = |key: &str| match tree.extras(id).ok()?.get(key)? {
+            PropertyValue::Number(n) => Some(*n as f32),
+            _ => None,
+        };
+        settings.0 |= kept_choice(&tree, id, "CameraMode", "CameraMode", "LockFirstPerson");
+        settings.1 = settings.1.max(distance("CameraMinZoomDistance").unwrap_or(0.5));
+        settings.2 = settings.2.min(distance("CameraMaxZoomDistance").unwrap_or(400.0));
+    }
+    settings
+}
+
+/// Whether scripts left the on-screen part `kind`, such as "Chat", on.
+pub(crate) fn core_gui_enabled(lua: &Lua, kind: &str) -> bool {
+    layer(lua).and_then(|l| l.get::<Function>("core_gui_enabled")?.call(kind)).unwrap_or(true)
+}
+
+/// Whether a script may hold something of the layer's on `id`: an event of
+/// its, or a value only the layer keeps.
+pub(crate) fn has_kept(lua: &Lua, id: InstanceId) -> bool {
+    crate::bindings::host(lua).lenient_keys.borrow().contains(&id)
 }
 
 /// The picture the mouse pointer is drawn as (empty for the usual one).

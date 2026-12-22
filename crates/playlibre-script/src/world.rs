@@ -8,8 +8,8 @@ use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec2, V
 
 use crate::ScriptError;
 use crate::bindings::{
-    LuaInstance, LuaVector3, SignalKind, as_vector3, fire, host, part_cframe, push_instance, require_class,
-    take_errors, tree_err,
+    Host, LuaInstance, LuaVector3, SignalKind, as_vector3, fire, host, part_cframe, push_instance,
+    require_class, take_errors, tree_err,
 };
 use crate::names::{extras, methods};
 use crate::types::LuaVector2;
@@ -246,7 +246,10 @@ fn mass(lua: &Lua, id: InstanceId) -> f32 {
 }
 
 fn velocity(lua: &Lua, id: InstanceId) -> Vec3 {
-    let host = host(lua);
+    velocity_in(host(lua), id)
+}
+
+pub(crate) fn velocity_in(host: &Host, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
     let mut v = world.velocities.get(&id).copied().unwrap_or_default();
     // Requests not yet applied are already visible to scripts.
@@ -263,7 +266,10 @@ fn velocity(lua: &Lua, id: InstanceId) -> Vec3 {
 }
 
 fn spin(lua: &Lua, id: InstanceId) -> Vec3 {
-    let host = host(lua);
+    spin_in(host(lua), id)
+}
+
+pub(crate) fn spin_in(host: &Host, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
     let mut spin = world.spins.get(&id).copied().unwrap_or_default();
     for (target, request) in &world.requests {
@@ -945,6 +951,9 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
     }
     // Scripts that lay things out by hand listen for these.
     for (id, before, r) in moved {
+        if !crate::lenient::has_kept(lua, id) {
+            continue;
+        }
         let board = || host.tree.borrow().class(id) == Ok(ClassKind::BillboardGui);
         if before.map_or_else(board, |b| b[2] != r[2] || b[3] != r[3]) {
             let _ = crate::lenient::fire_changed(lua, id, "AbsoluteSize");

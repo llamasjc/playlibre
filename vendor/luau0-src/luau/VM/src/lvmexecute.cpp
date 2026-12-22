@@ -976,8 +976,36 @@ reentry:
                     LuaTable* mt = ttisuserdata(rb) ? uvalue(rb)->metatable : L->global->mt[ttype(rb)];
                     const TValue* tmi = 0;
 
+                    const TValue* tmn = fasttm(L, mt, TM_NAMECALL);
+                    const TValue* method = nullptr;
+
+                    // PlayLibre: __namecall may be a table of methods, for when __index is a function; what it lacks is looked up as usual
+                    if (tmn && ttistable(tmn))
+                    {
+                        LuaTable* h = hvalue(tmn);
+                        LuaNode* n = &h->node[LUAU_INSN_C(insn) & h->nodemask8];
+
+                        if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))
+                        {
+                            method = gval(n);
+                        }
+                        else if (const TValue* found = luaH_getstr(h, tsvalue(kv)); !ttisnil(found))
+                        {
+                            method = found;
+                            VM_PATCH_C(pc - 2, gval2slot(h, found));
+                        }
+
+                        tmn = nullptr;
+                    }
+
+                    if (method)
+                    {
+                        // note: order of copies allows rb to alias ra+1 or ra
+                        setobj2s(L, ra + 1, rb);
+                        setobj2s(L, ra, method);
+                    }
                     // fast-path: metatable with __namecall
-                    if (const TValue* fn = fasttm(L, mt, TM_NAMECALL))
+                    else if (const TValue* fn = tmn)
                     {
                         // note: order of copies allows rb to alias ra+1 or ra
                         setobj2s(L, ra + 1, rb);
