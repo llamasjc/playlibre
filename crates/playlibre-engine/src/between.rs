@@ -1,0 +1,655 @@
+//! Frames drawn between two game frames. The game (input, scripts, physics,
+//! GUI) runs at most [`MOST_STEPS`] times a second, and less often when it
+//! is heavy; the frames between move what was moving, and the camera, on.
+
+use bevy::app::Main;
+use bevy::ecs::message::MessageCursor;
+use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
+use bevy::input::keyboard::KeyboardInput;
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
+use bevy::input::touch::TouchInput;
+use bevy::platform::collections::{HashMap, HashSet};
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use bevy::window::{PresentMode, PrimaryWindow};
+use web_time::{Duration, Instant};
+
+use playlibre_instance::InstanceId;
+
+use crate::aside::Away;
+use crate::physics::{Blend, TICK};
+use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, to_bevy};
+
+/// Steps a second for games light enough, as a multiple of the physics rate.
+const MOST_STEPS: u32 = 4;
+/// The camera moving further than this in one step was a cut.
+const JUMP: f32 = 16.0;
+/// A part moving further than this in one step, and much further than in
+/// the last, was put there rather than moved.
+const NEAR: f32 = 2.0;
+const MOST_GLIDES: usize = 4000;
+/// Steps slower than this run on their own thread, until they are quicker
+/// than the second.
+const SLOW_STEP: f32 = 0.006;
+const QUICK_STEP: f32 = 0.004;
+/// How much longer than the usual time between game frames glides last.
+const SPARE: f32 = 1.2;
+const WORTH: f32 = 0.2;
+/// Seconds in which what a frame between took is mostly forgotten while
+/// none are drawn.
+const LOOK_AGAIN: f32 = 10.0;
+const SLOW_SCREEN: f32 = 0.012;
+
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct Frame;
+
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Between;
+
+/// A part that goes along with one physics moved.
+pub(crate) struct Rider {
+    pub id: InstanceId,
+    pub entity: Entity,
+    pub blend: Blend,
+    /// From the middle of the part it goes along with.
+    pub offset: Vec3,
+    pub rotation: Quat,
+}
+
+impl Rider {
+    pub fn at(&self, a: f32) -> (Vec3, Quat) {
+        let (shown, turn) = self.blend.at(a);
+        (to_bevy(shown) + turn * self.offset, turn * self.rotation)
+    }
+}
+
+struct Glide {
+    id: Option<InstanceId>,
+    from: Transform,
+    to: Transform,
+}
+
+impl Glide {
+    fn at(&self, a: f32) -> (Vec3, Quat) {
+        (self.from.translation.lerp(self.to.translation, a), self.from.rotation.slerp(self.to.rotation, a))
+    }
+}
+
+struct Look {
+    camera: Entity,
+    /// The drawn part the camera goes along with, and where it was.
+    root: Option<(Entity, Vec3)>,
+    translation: Vec3,
+    rotation: Quat,
+}
+
+/// What moves in the frames between.
+#[derive(Resource, Default)]
+pub struct Motion {
+    pub(crate) riders: Vec<Rider>,
+    /// Parts copied from the tree this frame that weren't where they are now,
+    /// and where they were drawn.
+    pub(crate) moved: Vec<(Entity, Transform)>,
+    glides: HashMap<Entity, Glide>,
+    camera_glide: Option<(Entity, Glide)>,
+    camera_was: Option<(Entity, Glide)>,
+    look: Option<Look>,
+    /// How far into the next physics tick this frame was.
+    pub(crate) behind: f32,
+    /// Whether the mouse turns the camera, and what the sticks turn it by a second.
+    pub(crate) turning: bool,
+    pub(crate) turn_rate: Vec2,
+    /// Between frames are being drawn.
+    on: bool,
+    /// The game steps on its own thread (see [`crate::aside`]): what physics
+    /// moved is drawn on its way over the whole time a step takes.
+    pub(crate) aside: bool,
+    /// The least time to the next game frame, and how long glides take.
+    gap: f32,
+    length: f32,
+    /// How much of the last frame's glides had passed by this one.
+    gone: f32,
+    /// Seconds since the game frame.
+    since: f32,
+}
+
+#[derive(Resource)]
+struct Pace {
+    /// When the last game frame began, and the last frame of any kind.
+    game: Instant,
+    frame: Option<Instant>,
+    was_between: bool,
+    game_cost: f32,
+    between_cost: f32,
+    /// What a game frame keeps the main thread busy for, not waiting for the
+    /// one before to be drawn.
+    busy: f32,
+    drawn: u32,
+    period: f32,
+    step_cost: f32,
+    /// How far in real time the game has been stepped.
+    stepped_to: Instant,
+    away: Option<Away>,
+    window: Option<UVec2>,
+    motion: MessageCursor<MouseMotion>,
+}
+
+/// The step a game frame shows, when it ran on the other thread.
+#[derive(Resource, Default)]
+pub(crate) struct Stepped {
+    pub took: Option<f32>,
+    /// How long the next step on the main thread covers, if not the frame's length.
+    pub dt: Option<f32>,
+}
+
+/// Frames drawn since last asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub frames: u32,
+    pub worst: f32,
+    pub slow: u32,
+}
+
+/// The mean time of a frame between, since the last game frame.
+#[derive(Resource, Default)]
+pub(crate) struct BetweenTime(pub Option<f32>);
+
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<Motion>()
+        .init_resource::<BetweenTime>()
+        .insert_resource(Pace {
+            game: Instant::now(),
+            frame: None,
+            was_between: false,
+            game_cost: 0.0,
+            between_cost: 0.0,
+            busy: 0.0,
+            drawn: 0,
+            period: 0.0,
+            step_cost: 0.0,
+            stepped_to: Instant::now(),
+            away: None,
+            window: None,
+            motion: MessageCursor::default(),
+        })
+        .init_schedule(Frame)
+        .init_schedule(Between)
+        .edit_schedule(Frame, |s| {
+            s.set_executor(SingleThreadedExecutor::new());
+        })
+        .edit_schedule(Between, |s| {
+            s.set_executor(SingleThreadedExecutor::new());
+        })
+        .add_systems(Frame, frame)
+        .add_systems(
+            Between,
+            (
+                (bevy::pbr::update_previous_view_data, crate::moving::keep_previous)
+                    .run_if(any_with_component::<bevy::core_pipeline::prepass::MotionVectorPrepass>),
+                crate::moving::place,
+                bevy::light::cascade::build_directional_light_cascades,
+            )
+                .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            widen
+                .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        );
+    app.main_mut().update_schedule = Some(Frame.intern());
+}
+
+static SHOWN: std::sync::Mutex<Shown> = std::sync::Mutex::new(Shown { frames: 0, worst: 0.0, slow: 0 });
+
+pub fn take_shown() -> Shown {
+    std::mem::take(&mut *SHOWN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether the last frame was one between.
+pub fn was_between(world: &World) -> bool {
+    world.get_resource::<Pace>().is_some_and(|p| p.was_between)
+}
+
+fn gap(extra: f32) -> f32 {
+    let steps = (TICK / (2.0 * extra).max(1e-4)) as u32;
+    TICK / steps.clamp(1, MOST_STEPS) as f32
+}
+
+fn frame(world: &mut World) {
+    let now = Instant::now();
+    world.resource_scope(|world, mut pace: Mut<Pace>| {
+        if let Some(last) = pace.frame.replace(now) {
+            let took = (now - last).as_secs_f32();
+            let cost = if pace.was_between { &mut pace.between_cost } else { &mut pace.game_cost };
+            *cost += (took.min(0.1) - *cost) * 0.1;
+            let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            shown.frames += 1;
+            shown.worst = shown.worst.max(took);
+            shown.slow += u32::from(took > 1.0 / 30.0);
+        }
+        let since = (now - pace.game).as_secs_f32();
+        let pace = &mut *pace;
+        if let Some(mut away) = pace.away.take() {
+            let back = away.take(Some(Duration::ZERO)).or_else(|| {
+                if visible(world, pace) && advance(world, &pace.motion, since) {
+                    return None;
+                }
+                away.take(None)
+            });
+            let Some((engine, took)) = back else {
+                pace.away = Some(away);
+                return draw_between(world, pace);
+            };
+            world.insert_non_send(engine);
+            world.resource_mut::<Stepped>().took = Some(took);
+        }
+        if allowed(world, pace)
+            && world.resource::<Motion>().on
+            && room(world, pace, since)
+            && !asked(world, pace)
+            && advance(world, &pace.motion, since)
+        {
+            return draw_between(world, pace);
+        }
+        game_frame(world, pace, now, since);
+    });
+}
+
+fn draw_between(world: &mut World, pace: &mut Pace) {
+    pace.was_between = true;
+    pace.drawn += 1;
+    // The render world sends one a frame, for the clock.
+    if let Some(time) = world.get_resource::<bevy::time::TimeReceiver>() {
+        let _ = time.0.try_recv();
+    }
+    world.run_schedule(Between);
+}
+
+fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
+    pace.was_between = false;
+    let drawn = std::mem::take(&mut pace.drawn);
+    world.resource_mut::<BetweenTime>().0 = (drawn > 0).then_some(pace.between_cost);
+    pace.game = now;
+    let since_game = since.min(0.1);
+    pace.period += (since_game - pace.period) * if since_game > pace.period { 0.1 } else { 0.03 };
+    let allowed_now = allowed(world, pace);
+    let was_aside = world.resource::<Motion>().aside;
+    let limit = if was_aside { QUICK_STEP } else { SLOW_STEP };
+    let aside = allowed_now && pace.step_cost > limit && crate::aside::possible();
+    {
+        // Only worth it where the main thread takes clearly longer over a
+        // game frame than a frame between takes to be drawn.
+        let extra = (pace.busy - pace.between_cost).max(0.0);
+        let gap = gap(extra);
+        let mut motion = world.resource_mut::<Motion>();
+        motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && extra > pace.busy * WORTH));
+        if !motion.on {
+            // Looked at again now and then.
+            pace.between_cost *= (-since_game / LOOK_AGAIN).exp();
+        }
+        motion.gone = if motion.length > 0.0 { (since / motion.length).min(1.0) } else { 1.0 };
+        motion.aside = aside;
+        motion.riders.clear();
+        motion.look = None;
+        motion.since = 0.0;
+        motion.gap = gap;
+        // As long as this doesn't change and the next game frame comes
+        // sooner, things move at an even speed however frames fall.
+        motion.length = gap.max(pace.period * SPARE);
+    }
+    if !world.resource::<Stepped>().took.is_some() {
+        if was_aside {
+            world.resource_mut::<Stepped>().dt = Some((now - pace.stepped_to).as_secs_f32());
+        }
+        pace.stepped_to = now;
+    }
+    world.run_schedule(Main);
+    let took = world.resource::<StepTime>().0;
+    pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
+    pace.step_cost += (took.min(0.1) - pace.step_cost) * 0.1;
+    pace.window = window_size(world);
+    if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
+        pace.motion.clear(messages);
+    }
+    let ending = world.get_resource::<Messages<AppExit>>().is_some_and(|m| !m.is_empty());
+    if aside
+        && !ending
+        && allowed(world, pace)
+        && let Some(input) = world.get_resource::<PlayInput>().map(|i| i.0)
+        && let Some(engine) = world.remove_non_send::<EngineState>()
+    {
+        let now = Instant::now();
+        let dt = (now - pace.stepped_to).as_secs_f32().min(0.1);
+        pace.stepped_to = now;
+        pace.away = Some(crate::aside::start(engine, dt, input));
+    }
+}
+
+/// Brings the game back if it is being stepped on its own thread.
+pub fn settle(world: &mut World) {
+    let away = world.get_resource_mut::<Pace>().and_then(|mut p| p.away.take());
+    if let Some((engine, took)) = away.and_then(|mut a| a.take(None)) {
+        world.insert_non_send(engine);
+        world.resource_mut::<Stepped>().took = Some(took);
+    }
+}
+
+fn window_size(world: &mut World) -> Option<UVec2> {
+    world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().map(|w| w.physical_size())
+}
+
+/// Whether frames may be drawn between game frames now.
+fn allowed(world: &mut World, pace: &Pace) -> bool {
+    world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
+}
+
+fn visible(world: &mut World, pace: &Pace) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic))
+        || crate::view::FPS_CAP.load(Relaxed) > 0
+        || crate::view::LOADING_SCREEN.load(Relaxed)
+        || crate::view::MENU_SCREEN.load(Relaxed)
+        || crate::view::view_hidden()
+        || world
+            .get_resource::<bevy::light::cluster::GlobalClusterSettings>()
+            .is_some_and(|c| c.gpu_clustering.is_none())
+    {
+        return false;
+    }
+    // Waiting for the screen already spaces the frames out, unless the game
+    // can't keep up with it.
+    pace.step_cost > SLOW_SCREEN
+        || world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).all(|w| {
+            matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
+        })
+}
+
+fn room(world: &World, pace: &Pace, since: f32) -> bool {
+    let motion = world.resource::<Motion>();
+    let half = pace.between_cost * 0.5;
+    since + half < motion.gap && (motion.riders.is_empty() || motion.behind + since < TICK)
+}
+
+/// Whether something happened that the game should hear of at once.
+fn asked(world: &mut World, pace: &Pace) -> bool {
+    fn any<M: Message>(world: &World) -> bool {
+        world.get_resource::<Messages<M>>().is_some_and(|m| m.iter_current_update_messages().next().is_some())
+    }
+    any::<KeyboardInput>(world)
+        || any::<MouseButtonInput>(world)
+        || any::<MouseWheel>(world)
+        || any::<TouchInput>(world)
+        || window_size(world) != pace.window
+}
+
+/// Moves everything on to `since` seconds after the last game frame.
+/// False when nothing would look different.
+fn advance(world: &mut World, cursor: &MessageCursor<MouseMotion>, since: f32) -> bool {
+    let turned = world.resource::<Motion>().turning.then(|| {
+        world
+            .get_resource::<Messages<MouseMotion>>()
+            .map_or(Vec2::ZERO, |m| cursor.clone().read(m).map(|m| m.delta).sum::<Vec2>())
+    });
+    world.resource_scope(|world, mut motion: Mut<Motion>| {
+        motion.since = since;
+        let a = (motion.behind + since) / TICK;
+        let mut changed = false;
+        let mut put = |world: &mut World, entity: Entity, (at, turn): (Vec3, Quat)| {
+            let Some(mut t) = world.get_mut::<Transform>(entity) else { return };
+            if t.translation != at || t.rotation != turn {
+                t.translation = at;
+                t.rotation = turn;
+                changed = true;
+            }
+        };
+        for rider in &motion.riders {
+            put(world, rider.entity, rider.at(a));
+        }
+        let along = (since / motion.length).clamp(0.0, 1.0);
+        for (entity, glide) in &motion.glides {
+            put(world, *entity, glide.at(along));
+        }
+        if let Some((camera, glide)) = &motion.camera_glide {
+            put(world, *camera, glide.at(along));
+        }
+        if let Some(look) = &motion.look {
+            let gone = look
+                .root
+                .and_then(|(root, was)| Some(world.get::<Transform>(root)?.translation - was))
+                .unwrap_or_default();
+            let turn = turned.unwrap_or_default() * 0.005 + motion.turn_rate * since * Vec2::new(1.0, -1.0);
+            let Some((shown, rotation)) = world.get::<CameraRig>(look.camera).map(|rig| {
+                let mut rig = *rig;
+                rig.yaw -= turn.x;
+                rig.pitch = (rig.pitch - turn.y).clamp(-1.4, 1.4);
+                (rig.shown, rig.rotation())
+            }) else {
+                return changed;
+            };
+            let back = |r: Quat| r * Vec3::Z * shown;
+            let rotation = if turn == Vec2::ZERO { look.rotation } else { rotation };
+            let at = look.translation - back(look.rotation) + back(rotation) + gone;
+            put(world, look.camera, (at, rotation));
+        }
+        if changed && let Some(mut count) = world.get_resource_mut::<bevy::diagnostic::FrameCount>() {
+            count.0 = count.0.wrapping_add(1);
+        }
+        changed
+    })
+}
+
+/// Starts what scripts moved this frame off from where it was drawn.
+pub(crate) fn start_glides(
+    mut motion: ResMut<Motion>,
+    mut parts: Query<(&mut Transform, Option<&PartLink>), Without<CameraRig>>,
+    mut ridden: Local<HashSet<Entity>>,
+    mut strides: Local<HashMap<Entity, f32>>,
+    mut last_strides: Local<HashMap<Entity, f32>>,
+) {
+    let motion = &mut *motion;
+    let moved = std::mem::take(&mut motion.moved);
+    let mut old = std::mem::take(&mut motion.glides);
+    ridden.clear();
+    std::mem::swap(&mut *strides, &mut *last_strides);
+    strides.clear();
+    ridden.extend(motion.riders.iter().map(|r| r.entity));
+    let on = motion.on && moved.len() <= MOST_GLIDES;
+    for (entity, from) in &moved {
+        let mut from = *from;
+        let mut was = from;
+        if let Some(glide) = old.remove(entity) {
+            was = glide.to;
+            (from.translation, from.rotation) = glide.at(motion.gone);
+        }
+        if !on || ridden.contains(entity) {
+            continue;
+        }
+        let Ok((mut t, link)) = parts.get_mut(*entity) else { continue };
+        let far = was.translation.distance(t.translation);
+        strides.insert(*entity, far);
+        if far > NEAR && far > last_strides.get(entity).copied().unwrap_or(0.0) * 3.0 {
+            continue;
+        }
+        let to = *t;
+        t.translation = from.translation;
+        t.rotation = from.rotation;
+        motion.glides.insert(*entity, Glide { id: link.map(|l| l.0), from, to });
+    }
+    for (entity, glide) in old {
+        if ridden.contains(&entity) {
+            continue;
+        }
+        let Ok((mut t, _)) = parts.get_mut(entity) else { continue };
+        if on && motion.gone < 0.99 {
+            let mut from = glide.to;
+            (from.translation, from.rotation) = glide.at(motion.gone);
+            *t = from;
+            motion.glides.insert(entity, Glide { id: glide.id, from, to: glide.to });
+        } else {
+            t.set_if_neq(glide.to);
+        }
+    }
+    motion.moved = moved;
+    motion.moved.clear();
+}
+
+impl Motion {
+    pub(crate) fn note_move(&mut self, entity: Entity, from: Transform) {
+        if self.on || !self.glides.is_empty() {
+            self.moved.push((entity, from));
+        }
+    }
+
+    /// Whether frames between are being drawn.
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    pub(crate) fn since(&self) -> f32 {
+        self.since
+    }
+
+    /// How far from where they are the parts that move are drawn now.
+    pub fn lags(&self) -> impl Iterator<Item = (InstanceId, Vec3)> + '_ {
+        let along = (self.since / self.length.max(1e-6)).clamp(0.0, 1.0);
+        let a = (self.behind + self.since) / TICK;
+        let glides =
+            self.glides.values().filter_map(move |g| Some((g.id?, g.at(along).0 - g.to.translation)));
+        let whole = |r: &Rider| to_bevy(r.blend.after.0) + r.offset;
+        glides.chain(self.riders.iter().map(move |r| (r.id, r.at(a).0 - whole(r))))
+    }
+
+    /// How far from where it is a part scripts moved is drawn.
+    pub(crate) fn lag(&self, entity: Entity) -> Vec3 {
+        self.glides.get(&entity).map_or(Vec3::ZERO, |g| g.from.translation - g.to.translation)
+    }
+
+    /// The camera follows a drawn part.
+    pub(crate) fn follow(&mut self, camera: Entity, at: &Transform, root: Option<(Entity, Vec3)>) {
+        self.camera_glide = None;
+        self.look = Some(Look { camera, root, translation: at.translation, rotation: at.rotation });
+    }
+
+    /// A script put the camera at `at`; it was drawn at `from`.
+    pub(crate) fn scripted_camera(&mut self, camera: Entity, from: Transform, at: &mut Transform) {
+        self.look = None;
+        let mut from = from;
+        if let Some((_, glide)) = self.camera_was.take() {
+            (from.translation, from.rotation) = glide.at(self.gone);
+        }
+        let near = from.translation.distance_squared(at.translation) < JUMP * JUMP
+            && from.rotation.angle_between(at.rotation) < 0.8;
+        if self.on && near && from != *at {
+            self.camera_glide = Some((camera, Glide { id: None, from, to: *at }));
+            at.translation = from.translation;
+            at.rotation = from.rotation;
+        }
+    }
+
+    /// Before the camera is placed for a game frame.
+    pub(crate) fn still_camera(&mut self) {
+        self.look = None;
+        self.camera_was = self.camera_glide.take();
+    }
+}
+
+/// Room at the edges of the view for the camera to turn before what's in
+/// view is worked out again.
+fn widen(
+    motion: Res<Motion>,
+    mut last: Local<Quat>,
+    mut cameras: Query<
+        (&GlobalTransform, &Projection, &mut bevy::camera::primitives::Frustum),
+        With<CameraRig>,
+    >,
+) {
+    for (at, projection, mut frustum) in &mut cameras {
+        let turned = last.angle_between(at.rotation());
+        *last = at.rotation();
+        let Projection::Perspective(p) = projection else { continue };
+        let margin = if motion.on { (turned * 1.5).clamp(0.02, 0.25) } else { 0.0 };
+        let half = p.fov * 0.5;
+        let side = (half.tan() * p.aspect_ratio).atan();
+        let limit = std::f32::consts::FRAC_PI_2 - 0.01;
+        let (up, across) = ((half + margin).min(limit), (side + margin).min(limit));
+        let wide = Projection::Perspective(PerspectiveProjection {
+            fov: up * 2.0,
+            aspect_ratio: across.tan() / up.tan(),
+            ..p.clone()
+        });
+        *frustum = wide.compute_frustum(at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
+
+    use super::*;
+
+    fn moved(world: &mut World, part: Entity, x: f32) -> f32 {
+        let from = *world.get::<Transform>(part).unwrap();
+        world.get_mut::<Transform>(part).unwrap().translation.x = x;
+        world.resource_mut::<Motion>().note_move(part, from);
+        world.run_system_cached(start_glides).unwrap();
+        world.get::<Transform>(part).unwrap().translation.x
+    }
+
+    #[test]
+    fn glides_go_at_an_even_speed_and_jumps_do_not_glide() {
+        let mut world = World::new();
+        world.insert_resource(Motion { on: true, gone: 0.5, length: 1.0, ..Default::default() });
+        let part = world.spawn(Transform::default()).id();
+        let shown: Vec<f32> = (1..=12).map(|i| moved(&mut world, part, i as f32)).collect();
+        for pair in shown[8..].windows(2) {
+            assert!((pair[1] - pair[0] - 1.0).abs() < 0.01, "{shown:?}");
+        }
+        assert_eq!(moved(&mut world, part, 40.0), 40.0);
+        world.resource_mut::<Motion>().on = false;
+        assert_eq!(moved(&mut world, part, 41.0), 41.0);
+    }
+
+    #[test]
+    fn heavy_games_step_at_the_physics_rate_and_light_ones_faster() {
+        assert_eq!(gap(0.02), TICK);
+        assert_eq!(gap(0.0001), TICK / MOST_STEPS as f32);
+    }
+
+    #[test]
+    fn a_step_on_the_other_thread_is_the_same_step() {
+        let run = |aside: bool| {
+            let mut tree = InstanceTree::new();
+            let ws = tree.workspace();
+            let script = tree.create(ClassKind::Script, "Count").unwrap();
+            let source = "local n = 0 game:GetService('RunService').Heartbeat:Connect(function() n += 1 workspace:SetAttribute('N', n) end)";
+            tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+            tree.set_parent(script, Some(ws)).unwrap();
+            let mut engine = EngineState::new(tree);
+            engine.session = Some(crate::PlaySession::start(engine.tree.clone(), true).unwrap());
+            for _ in 0..30 {
+                if aside {
+                    engine = crate::aside::start(engine, TICK, Default::default()).take(None).unwrap().0;
+                } else {
+                    crate::view::step_engine(&mut engine, TICK, Default::default());
+                }
+            }
+            engine.tree.borrow().get_attribute(ws, "N").unwrap()
+        };
+        assert_eq!(run(true), Some(PropertyValue::Number(30.0)));
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn a_blend_carries_its_riders() {
+        let v = |x| playlibre_instance::Vec3::new(x, 0.0, 0.0);
+        let rider = Rider {
+            id: InstanceTree::new().workspace(),
+            entity: Entity::PLACEHOLDER,
+            blend: Blend { before: (v(0.0), Quat::IDENTITY), after: (v(2.0), Quat::IDENTITY) },
+            offset: Vec3::Y,
+            rotation: Quat::IDENTITY,
+        };
+        assert_eq!(rider.at(0.5).0, Vec3::new(1.0, 1.0, 0.0));
+    }
+}

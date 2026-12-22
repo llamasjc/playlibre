@@ -846,19 +846,21 @@ pub fn editor_ui(
                         .zip(tree.get_vec3(active.part, Property::Size))
                         .map(|(p, s)| Vec3::new(p.x, p.y + s.y / 2.0 + 1.5, p.z));
                     if let Some(at) = at
-                        && let Some(screen) = gui::to_screen(&ctx, (cam, gt), at)
+                        && let Some(screen) = gui::to_screen(&ctx, (cam, gt), at + crate::kept_gui::lag(active.part))
                     {
                         let key = names::enum_item_name(EnumValue::KeyCode(active.key));
                         let above = prompt_hits.iter().filter(|(p, _)| tree.parent(*p).ok().flatten() == Some(active.part));
                         let lift: f32 = above.map(|(_, r)| r.height() + 6.0).sum();
-                        let rect = gui::draw_prompt(
-                            ui,
-                            &tree,
-                            active.prompt,
-                            key,
-                            active.progress,
-                            egui::pos2(screen.x, screen.y - lift),
-                        );
+                        let rect = crate::kept_gui::hanging(ui, Some(active.part), at, screen, || {
+                            gui::draw_prompt(
+                                ui,
+                                &tree,
+                                active.prompt,
+                                key,
+                                active.progress,
+                                egui::pos2(screen.x, screen.y - lift),
+                            )
+                        });
                         prompt_hits.push((active.prompt, rect));
                     }
                 }
@@ -6874,13 +6876,14 @@ impl Stats {
                 return;
             }
         }
-        self.frames += 1;
+        let shown = playlibre_engine::between::take_shown();
+        self.frames += shown.frames;
         self.seconds += dt;
         let r = &mut self.report;
-        r.frames += 1;
+        r.frames += shown.frames;
         r.seconds += dt;
-        r.worst = r.worst.max(dt);
-        r.slow += u32::from(dt > 1.0 / 30.0);
+        r.worst = r.worst.max(shown.worst);
+        r.slow += shown.slow;
         if self.seconds < 0.5 {
             return;
         }
@@ -6907,7 +6910,7 @@ impl Stats {
             per(t.change_events),
             per(t.physics),
             per(t.other),
-            (1000.0 / fps.max(0.01)) as f64 - step,
+            (f64::from(1000.0 / fps.max(0.01)) - step).max(0.0),
             split.screen_wait,
             split.main,
             split.render,
@@ -7079,7 +7082,7 @@ impl Stats {
         let _ = writeln!(
             out,
             "drawing and the rest {:.1} ms a frame, of it waiting for the screen {:.1} ms",
-            frame_ms as f64 - step,
+            (f64::from(frame_ms) - step).max(0.0),
             r.wait_seconds * 1000.0 / frames,
         );
         let _ = writeln!(

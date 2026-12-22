@@ -9,6 +9,7 @@ use bevy::render::render_resource::TextureId;
 use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::render::{Render, RenderApp, RenderSystems};
 
+use crate::between::{Between, Motion};
 use crate::view::CameraRig;
 
 const LONGEST: f32 = 0.01;
@@ -21,11 +22,15 @@ pub(crate) struct ShadowHoldPlugin;
 
 impl Plugin for ShadowHoldPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Kept>().add_systems(
-            PostUpdate,
-            hold.after(SimulationLightSystems::UpdateDirectionalLightCascades)
-                .before(SimulationLightSystems::UpdateLightFrusta),
-        );
+        app.init_resource::<Kept>()
+            .init_resource::<Held>()
+            .init_resource::<Motion>()
+            .add_systems(
+                PostUpdate,
+                hold.after(SimulationLightSystems::UpdateDirectionalLightCascades)
+                    .before(SimulationLightSystems::UpdateLightFrusta),
+            )
+            .add_systems(Between, hold.after(bevy::light::cascade::build_directional_light_cascades));
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }
@@ -45,6 +50,13 @@ struct Drawn {
 }
 
 type Holds = HashMap<(Entity, Entity), Vec<Drawn>>;
+
+#[derive(Resource, Default)]
+struct Held {
+    maps: Holds,
+    /// Seconds since the game frame that the maps have aged by.
+    aged: f32,
+}
 
 fn longest(texel: f32) -> f32 {
     (HALF_BIAS * texel / SPEED).min(LONGEST)
@@ -84,12 +96,14 @@ fn hold(
     time: Res<Time<Real>>,
     cameras: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<CameraRig>>,
     mut lights: Query<(Entity, &DirectionalLight, &CascadeShadowConfig, &mut Cascades)>,
-    mut holds: Local<Holds>,
+    mut held: ResMut<Held>,
     mut kept: ResMut<Kept>,
+    motion: Res<Motion>,
 ) {
     kept.0.clear();
-    let mut before = std::mem::take(&mut *holds);
-    let step = time.delta_secs();
+    let mut before = std::mem::take(&mut held.maps);
+    let aged = std::mem::replace(&mut held.aged, motion.since());
+    let step = if motion.since() > 0.0 { motion.since() - aged } else { (time.delta_secs() - aged).max(0.0) };
     for (light, sun, config, mut cascades) in &mut lights {
         if !sun.shadow_maps_enabled {
             continue;
@@ -143,7 +157,7 @@ fn hold(
                     }
                 }
             }
-            holds.insert((light, view), now);
+            held.maps.insert((light, view), now);
         }
     }
 }

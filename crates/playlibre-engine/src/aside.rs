@@ -1,0 +1,131 @@
+//! Steps the game on a thread of its own while the main thread draws.
+//!
+//! The whole [`EngineState`] moves to that thread and comes back when the
+//! step is done, so only one thread ever has it.
+
+#![allow(unsafe_code)]
+
+use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+use bevy::platform::cell::SyncCell;
+
+use crate::CharacterInput;
+use crate::view::EngineState;
+
+/// The deepest a script's native calls can go, as on a main thread.
+const STACK: usize = 32 << 20;
+
+struct Moved<T>(T);
+
+// SAFETY: an `EngineState` owns everything it points at: the tree, the
+// session, its script VMs and the handles between them. `start` takes it by
+// value from the world, where nothing keeps a handle past the end of a
+// system, and it is seen again only once the thread has sent it back.
+unsafe impl<T> Send for Moved<T> {}
+
+struct Job {
+    engine: Moved<EngineState>,
+    winches: crate::movers::Winches,
+    dt: f32,
+    input: CharacterInput,
+    setup: Option<Setup>,
+    back: Sender<Done>,
+}
+
+struct Done {
+    engine: Moved<EngineState>,
+    winches: crate::movers::Winches,
+    took: f32,
+}
+
+pub type Setup = Box<dyn FnOnce() + Send>;
+
+static SETUP: OnceLock<fn() -> Setup> = OnceLock::new();
+
+/// Sets what the app readies on the thread before a step there: `make` runs
+/// on the main thread, and what it returns on the other.
+pub fn set_setup(make: fn() -> Setup) {
+    let _ = SETUP.set(make);
+}
+
+fn thread() -> Option<&'static Sender<Job>> {
+    static THREAD: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    THREAD
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Job>();
+            std::thread::Builder::new()
+                .name("game step".into())
+                .stack_size(STACK)
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        run(job);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn run(job: Job) {
+    let Job { engine, winches, dt, input, setup, back } = job;
+    let mut engine = engine;
+    if let Some(setup) = setup {
+        setup();
+    }
+    crate::movers::put_winches(winches);
+    let took = crate::view::step_engine(&mut engine.0, dt, input);
+    let _ = back.send(Done { engine, winches: crate::movers::take_winches(), took });
+}
+
+/// A step being run.
+pub(crate) struct Away(SyncCell<Option<Receiver<Done>>>);
+
+/// Whether this computer has a core to spare for it.
+pub(crate) fn possible() -> bool {
+    static CORES: OnceLock<bool> = OnceLock::new();
+    !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+        && *CORES.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
+        && thread().is_some()
+}
+
+pub(crate) fn start(engine: EngineState, dt: f32, input: CharacterInput) -> Away {
+    let (back, done) = channel();
+    let winches = crate::movers::take_winches();
+    let setup = SETUP.get().map(|make| make());
+    let job = Job { engine: Moved(engine), winches, dt, input, setup, back };
+    if let Some(thread) = thread()
+        && let Err(unsent) = thread.send(job)
+    {
+        run(unsent.0);
+    }
+    Away(SyncCell::new(Some(done)))
+}
+
+impl Away {
+    /// The game back again and how long its step took, waiting at most `wait`.
+    pub fn take(&mut self, wait: Option<Duration>) -> Option<(EngineState, f32)> {
+        let done = self.0.get().as_ref()?;
+        let done = match wait {
+            None => done.recv().expect("the game step thread"),
+            Some(wait) => match done.recv_timeout(wait) {
+                Ok(done) => done,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => panic!("the game step thread stopped"),
+            },
+        };
+        *self.0.get() = None;
+        crate::movers::put_winches(done.winches);
+        Some((done.engine.0, done.took))
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.get().take() {
+            let _ = done.recv();
+        }
+    }
+}

@@ -579,9 +579,14 @@ impl Plugin for EnginePlugin {
             .init_resource::<StepTime>()
             .init_resource::<PlayInput>()
             .init_resource::<InputCapture>()
+            .init_resource::<crate::between::Motion>()
+            .init_resource::<crate::between::Stepped>()
             .configure_sets(Update, (EngineSet::Input, EngineSet::Simulate, EngineSet::Sync).chain())
             .add_systems(Update, step_session.in_set(EngineSet::Simulate))
-            .add_systems(Update, (sync_parts, blend_moving).chain().in_set(EngineSet::Sync));
+            .add_systems(
+                Update,
+                (sync_parts, blend_moving, crate::between::start_glides).chain().in_set(EngineSet::Sync),
+            );
     }
 }
 
@@ -589,6 +594,7 @@ impl Plugin for EnginePlugin {
 /// what the last tick moved is drawn that much of the way from where it was
 /// to where it is, and motion looks smooth at any frame rate. (Parts welded
 /// to it, and a character's whole body, go along with it.)
+#[allow(clippy::too_many_arguments)]
 fn blend_moving(
     engine: NonSend<EngineState>,
     entities: Res<PartEntities>,
@@ -597,6 +603,7 @@ fn blend_moving(
     mut now: Local<FastSet<InstanceId>>,
     mut members: Local<FastMap<InstanceId, Vec<InstanceId>>>,
     mut group: Local<Vec<InstanceId>>,
+    mut motion: ResMut<crate::between::Motion>,
 ) {
     let _timed = TimedSync::copying();
     let tree = engine.tree.borrow();
@@ -606,10 +613,9 @@ fn blend_moving(
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
         Some((to_bevy(pos), crate::physics::orientation_quat(orientation)))
     };
-    if let Some(physics) =
-        engine.session.as_ref().filter(|_| engine.is_playing()).map(|s| s.shown().physics())
-    {
+    if let Some(physics) = engine.session.as_ref().filter(|_| !motion.aside).map(|s| s.shown().physics()) {
         let a = physics.blend_amount();
+        motion.behind = a * crate::physics::TICK;
         members.retain(|_, parts| {
             let used = !parts.is_empty();
             parts.clear();
@@ -643,6 +649,13 @@ fn blend_moving(
                     continue;
                 };
                 let Ok(mut t) = parts.get_mut(*entity) else { continue };
+                motion.riders.push(crate::between::Rider {
+                    id: part,
+                    entity: *entity,
+                    blend: *blend,
+                    offset: pos - after,
+                    rotation,
+                });
                 let translation = shown + turn * (pos - after);
                 let rotation = turn * rotation;
                 if t.translation != translation || t.rotation != rotation {
@@ -657,6 +670,7 @@ fn blend_moving(
     for part in blended.iter().filter(|p| !now.contains(*p)) {
         let (Some(entity), Some((pos, rotation))) = (entities.0.get(part), pose(*part)) else { continue };
         if let Ok(mut t) = parts.get_mut(*entity) {
+            motion.note_move(*entity, *t);
             t.translation = pos;
             t.rotation = rotation;
         }
@@ -673,22 +687,34 @@ fn step_session(
     time: Res<Time>,
     input: Res<PlayInput>,
     mut took: ResMut<StepTime>,
+    mut stepped: ResMut<crate::between::Stepped>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
     let engine = &mut *engine;
+    let aside = stepped.took.take();
     let Some(session) = engine.session.as_mut() else {
-        took.0 = 0.0;
+        took.0 = aside.unwrap_or(0.0);
         return;
     };
     if let Some(q) = &quality {
         session.set_graphics_level((!q.auto).then_some(q.level));
         session.set_view_reach(q.view_distance());
     }
+    if let Some(aside) = aside {
+        took.0 = aside;
+        return;
+    }
     // Clamp long frames (a window drag, a breakpoint) so physics stays sane.
-    let dt = time.delta_secs().min(0.1);
+    let dt = stepped.dt.take().unwrap_or(time.delta_secs()).min(0.1);
+    took.0 = step_engine(engine, dt, input.0);
+}
+
+/// Steps the game being played by `dt` seconds. Returns how long it took.
+pub(crate) fn step_engine(engine: &mut EngineState, dt: f32, input: CharacterInput) -> f32 {
+    let Some(session) = engine.session.as_mut() else { return 0.0 };
     let began = web_time::Instant::now();
-    let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.step(dt, input.0)));
-    took.0 = began.elapsed().as_secs_f32();
+    let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.step(dt, input)));
+    let took = began.elapsed().as_secs_f32();
     if let Err(why) = stepped {
         let why = why
             .downcast_ref::<&str>()
@@ -703,7 +729,7 @@ fn step_session(
         });
         engine.log.extend(log);
         engine.session = None;
-        return;
+        return took;
     }
     engine.log.extend(session.take_log());
     engine.emits.extend(session.take_emits());
@@ -711,6 +737,7 @@ fn step_session(
     if !std::rc::Rc::ptr_eq(&engine.tree, &shown) {
         engine.tree = shown;
     }
+    took
 }
 
 pub(crate) fn to_bevy(v: playlibre_instance::Vec3) -> Vec3 {
@@ -766,13 +793,18 @@ type ViewCamera = (&'static GlobalTransform, &'static Projection);
 type MainCamera = (With<Camera3d>, Without<PartLink>);
 
 fn put_at(
+    entity: Entity,
     mut transform: Mut<Transform>,
     pos: playlibre_instance::Vec3,
     orientation: playlibre_instance::Vec3,
+    motion: &mut crate::between::Motion,
 ) {
-    let scale = transform.scale;
     let rotation = crate::physics::orientation_quat(orientation);
-    transform.set_if_neq(Transform { translation: to_bevy(pos), rotation, scale });
+    let fresh = Transform { translation: to_bevy(pos), rotation, scale: transform.scale };
+    if *transform != fresh {
+        motion.note_move(entity, *transform);
+        *transform = fresh;
+    }
 }
 
 /// Mirrors workspace parts onto entities, reading only the ones that
@@ -787,6 +819,7 @@ fn sync_parts(
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
     mut dress: Dress,
+    mut motion: ResMut<crate::between::Motion>,
 ) {
     let _timed = TimedSync::copying();
     let mut tree = engine.tree.borrow_mut();
@@ -897,7 +930,7 @@ fn sync_parts(
                     && sync.spots.moved(*id, &mut shown.at, to_bevy(pos))
                 {
                     shown.revision = revision;
-                    put_at(t, pos, orientation);
+                    put_at(shown.entity, t, pos, orientation, &mut motion);
                 } else if once.insert(*id) {
                     work.push(*id);
                 }
@@ -1084,7 +1117,7 @@ fn sync_parts(
             if shown.revision != revision {
                 shown.revision = revision;
                 let (pos, orientation) = tree.pose(id).unwrap_or_default();
-                put_at(t, pos, orientation);
+                put_at(shown.entity, t, pos, orientation, &mut motion);
             }
             continue;
         }
@@ -1191,7 +1224,10 @@ fn sync_parts(
                 changed(g.set_if_neq(geometry), part_changes::SHAPE);
                 changed(anchored != fixed, part_changes::ANCHOR);
                 dress.note(entity, what);
-                t.set_if_neq(transform);
+                if *t != transform {
+                    motion.note_move(entity, *t);
+                    *t = transform;
+                }
                 // (Compared first: a part that moves every frame keeps its name.)
                 if n.0 != name {
                     n.0 = name.to_owned();
@@ -1329,6 +1365,7 @@ impl Plugin for RenderPlugin {
             DressParts,
             part_changes::check_noted.after(part_changes::note_changes).before(update_materials),
         );
+        crate::between::build(app);
         crate::view_effects::build(app);
         crate::bevy_shaders::build(app);
         crate::occlusion::build(app);
@@ -2384,6 +2421,7 @@ fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
 fn auto_quality(
     time: Res<Time>,
     step: Res<StepTime>,
+    between: Res<crate::between::BetweenTime>,
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut quality: ResMut<GraphicsQuality>,
     mut shadow_map: ResMut<bevy::light::DirectionalLightShadowMap>,
@@ -2407,7 +2445,7 @@ fn auto_quality(
     if busy {
         quality.hold(GraphicsQuality::SETTLE);
     } else {
-        quality.frame((time.delta_secs() - step.0).max(0.0));
+        quality.frame(between.0.unwrap_or(time.delta_secs() - step.0).max(0.0));
     }
     if !quality.auto || quality.look.is_none() {
         quality.look = Some(quality.level);
@@ -3635,6 +3673,7 @@ fn camera_controls(
     mut touch: ResMut<crate::devices::VirtualInput>,
     mut rigs: Query<(&mut CameraRig, &mut Transform)>,
     mut turning: Local<bool>,
+    mut motion_between: ResMut<crate::between::Motion>,
 ) {
     let scripted = engine.is_playing()
         && !capture.keyboard
@@ -3646,6 +3685,8 @@ fn camera_controls(
     let turn = pad.look * crate::devices::LOOK_SPEED * time.delta_secs() + touch.look * 0.006;
     let pad_zoom = pad.zoom + std::mem::take(&mut touch.zoom);
     touch.look = Vec2::ZERO;
+    motion_between.turning = false;
+    motion_between.turn_rate = pad.look * crate::devices::LOOK_SPEED;
     let scroll_lines = if capture.pointer {
         0.0
     } else {
@@ -3657,6 +3698,7 @@ fn camera_controls(
     for (mut rig, mut transform) in &mut rigs {
         // In first person the mouse looks round without a button held.
         let looking = held || (first_person(&rig) && !capture.keyboard);
+        motion_between.turning |= looking;
         if looking {
             rig.yaw -= motion.delta.x * 0.005;
             rig.pitch = (rig.pitch - motion.delta.y * 0.005).clamp(-1.4, 1.4);
@@ -4271,7 +4313,10 @@ fn follow_camera(
     time: Res<Time>,
     quality: Option<Res<GraphicsQuality>>,
     mut asked: Local<(Option<f64>, (bool, f32, f32))>,
-    mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
+    mut rigs: Query<(Entity, &mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
+    entities: Res<PartEntities>,
+    parts: Query<&Transform, Without<CameraRig>>,
+    mut motion: ResMut<crate::between::Motion>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let session = engine.session.as_ref().map(|s| s.shown());
@@ -4284,7 +4329,9 @@ fn follow_camera(
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
         // (Where the root is drawn, between physics ticks.)
-        let between = session.map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
+        let between = session
+            .filter(|_| !motion.aside)
+            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);
@@ -4328,7 +4375,13 @@ fn follow_camera(
         }
     };
     let physics = session.map(|s| s.physics());
-    for (mut rig, mut transform, mut projection, view) in &mut rigs {
+    let drawn_root = followed.as_ref().and_then(|f| entities.0.get(&f.root).copied());
+    let root = drawn_root.and_then(|e| Some((e, parts.get(e).ok()?.translation)));
+    let lag = drawn_root.map_or(Vec3::ZERO, |e| motion.lag(e));
+    let followed = followed
+        .map(|f| Followed { position: f.position + playlibre_instance::Vec3::new(lag.x, lag.y, lag.z), ..f });
+    for (camera_entity, mut rig, mut transform, mut projection, view) in &mut rigs {
+        motion.still_camera();
         set_lens(&mut projection, &lens, view, quality.as_deref());
         if engine.is_playing() {
             rig.mode = CameraMode::Follow;
@@ -4344,6 +4397,7 @@ fn follow_camera(
         let Some(cam) = camera else {
             if let Some(f) = &followed {
                 place_follow(&mut rig, &mut transform, &engine.tree.borrow(), f, limits, physics, dt);
+                motion.follow(camera_entity, &transform, root);
             }
             continue;
         };
@@ -4360,6 +4414,7 @@ fn follow_camera(
                     || (to_bevy(*orientation) - to_bevy(o)).abs().max_element() > 1e-2
             })
         });
+        let drawn = *transform;
         if let Some((pos, orientation)) = changed {
             transform.translation = to_bevy(pos);
             transform.rotation = crate::physics::orientation_quat(orientation);
@@ -4378,6 +4433,9 @@ fn follow_camera(
                 }
             }
         }
+        if changed.is_some() {
+            motion.scripted_camera(camera_entity, drawn, &mut transform);
+        }
         if scripted {
             rig.told = None;
             let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, None);
@@ -4389,6 +4447,7 @@ fn follow_camera(
         }
         if changed.is_none() {
             *transform = follow;
+            motion.follow(camera_entity, &transform, root);
         }
         // Tell scripts where the camera is.
         let (y, x, z) = follow.rotation.to_euler(EulerRot::YXZ);
@@ -5547,6 +5606,8 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_non_send(EngineState { session: Some(session), ..EngineState::new(InstanceTree::new()) })
+            .init_resource::<PartEntities>()
+            .init_resource::<crate::between::Motion>()
             .add_systems(Update, (step, follow_camera).chain());
         app.world_mut().non_send_mut::<EngineState>().tree = shared;
         let cam = app
@@ -5596,6 +5657,8 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_non_send(EngineState { session: Some(session), ..EngineState::new(InstanceTree::new()) })
+            .init_resource::<PartEntities>()
+            .init_resource::<crate::between::Motion>()
             .add_systems(Update, (step, follow_camera).chain());
         app.world_mut().non_send_mut::<EngineState>().tree = shared.clone();
         app.world_mut().spawn((

@@ -75,6 +75,8 @@ mod i18n;
 #[cfg(feature = "app")]
 mod images;
 #[cfg(feature = "app")]
+mod kept_gui;
+#[cfg(feature = "app")]
 mod library;
 #[cfg(feature = "app")]
 mod loading;
@@ -821,6 +823,8 @@ fn open(args: Vec<String>) {
         ),
     )
     .add_systems(Last, stop_on_exit);
+    playlibre_engine::aside::set_setup(gui::share_text_context);
+    kept_gui::add(&mut app);
     app.add_systems(Last, pace_menus);
     #[cfg(target_os = "android")]
     power::start();

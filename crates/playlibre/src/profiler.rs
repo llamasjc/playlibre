@@ -16,7 +16,6 @@ static RENDER_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PASSES: Mutex<Vec<Pass>> = Mutex::new(Vec::new());
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 static MAIN_NANOS: AtomicU64 = AtomicU64::new(0);
-static MAIN_FRAMES: AtomicU64 = AtomicU64::new(0);
 static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// Runs before everything else in a frame on the main thread.
@@ -84,7 +83,6 @@ fn main_began(mut at: ResMut<MainBegan>) {
 fn main_ended(mut at: ResMut<MainBegan>) {
     if let Some(at) = at.0.take() {
         MAIN_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        MAIN_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -109,7 +107,7 @@ pub fn take_split() -> Split {
     let wait = per(WAIT_NANOS.swap(0, Ordering::Relaxed), render_frames);
     Split {
         frames: render_frames,
-        main: per(MAIN_NANOS.swap(0, Ordering::Relaxed), MAIN_FRAMES.swap(0, Ordering::Relaxed)),
+        main: per(MAIN_NANOS.swap(0, Ordering::Relaxed), render_frames),
         render: (render_all - wait).max(0.0),
         screen_wait: wait.min(render_all),
     }
