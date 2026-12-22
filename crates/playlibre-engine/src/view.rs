@@ -337,10 +337,10 @@ struct PartSync {
     frames: u64,
     /// Frames the view was hidden (see [`view_hidden`]).
     hidden_frames: u64,
-    /// Where it last read the tree's log of what moved, came or went, and
-    /// that log's epoch.
-    moved_read: usize,
-    moved_epoch: u64,
+    /// Where it last read the tree's log of what came, went or was resized,
+    /// and that log's epoch.
+    arranged_read: usize,
+    arranged_epoch: u64,
     /// The game's material variants, gathered again when they change.
     variants: playlibre_instance::surface::Variants,
     /// Each surface appearance a drawn part uses, to the part, and back.
@@ -354,7 +354,6 @@ struct PartSync {
     check_at: usize,
     /// Whether that found parts the logs had left out.
     miscounted: bool,
-    moving: FastMap<InstanceId, u64>,
 }
 
 /// Where a part is and how big, as last read from the tree.
@@ -407,6 +406,17 @@ impl Spots {
         self.ids.push(id);
         self.spots.push(spot);
         Some(spot)
+    }
+
+    /// Notes where a part that only moved is now. `at` is where it was in
+    /// the table when last looked up. False for a part not in it.
+    fn moved(&mut self, id: InstanceId, at: &mut u32, centre: Vec3) -> bool {
+        if self.ids.get(*at as usize) != Some(&id) {
+            let Some(now) = self.at.get(&id) else { return false };
+            *at = *now;
+        }
+        self.spots[*at as usize].centre = centre;
+        true
     }
 
     fn show(&mut self, id: InstanceId, shown: bool) {
@@ -470,13 +480,13 @@ impl PartSync {
     fn surface_changes(&mut self, tree: &InstanceTree, tree_ptr: usize, out: &mut Vec<InstanceId>) -> bool {
         use playlibre_instance::surface::{MATERIAL_VARIANT, SURFACE_APPEARANCE, is_kept_class};
         let (epoch, touched) = tree.touched_since(self.read);
-        let (moved_epoch, moved) = tree.moved_since(self.moved_read);
-        if self.tree != tree_ptr || epoch != self.epoch || moved_epoch != self.moved_epoch {
+        let (arranged_epoch, arranged) = tree.arranged_since(self.arranged_read);
+        if self.tree != tree_ptr || epoch != self.epoch || arranged_epoch != self.arranged_epoch {
             return true;
         }
         let service = tree.service(playlibre_instance::ClassKind::MaterialService);
         let mut all = false;
-        for &id in touched.iter().chain(moved) {
+        for &id in touched.iter().chain(arranged) {
             if let Some(part) = self.appearance_part.get(&id) {
                 out.push(*part);
             }
@@ -503,7 +513,7 @@ impl PartSync {
             }
         }
         // A folder of variants moved out of the service.
-        if !all && !moved.is_empty() && !self.variants.is_empty() {
+        if !all && !arranged.is_empty() && !self.variants.is_empty() {
             all = self
                 .variants
                 .ids()
@@ -536,6 +546,11 @@ struct Shown {
     /// only moved. None for a part to be copied in full whatever changed,
     /// such as one drawn with a mesh object.
     still: Option<u64>,
+    entity: Entity,
+    /// Where it was in [`Spots`] when last looked up.
+    at: u32,
+    /// The last frame it changed in.
+    changed: Option<u64>,
 }
 
 /// Hash maps with a fast hash, for ones looked up thousands of times a frame.
@@ -748,6 +763,16 @@ impl Dress<'_> {
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
 type MainCamera = (With<Camera3d>, Without<PartLink>);
 
+fn put_at(
+    mut transform: Mut<Transform>,
+    pos: playlibre_instance::Vec3,
+    orientation: playlibre_instance::Vec3,
+) {
+    let scale = transform.scale;
+    let rotation = crate::physics::orientation_quat(orientation);
+    transform.set_if_neq(Transform { translation: to_bevy(pos), rotation, scale });
+}
+
 /// Mirrors workspace parts onto entities, reading only the ones that
 /// changed, came or went, as the tree's logs tell.
 #[allow(clippy::too_many_arguments)]
@@ -810,9 +835,10 @@ fn sync_parts(
     // Every part is read from the tree only when the logs don't reach back
     // to the last look. Otherwise parts that came or went (a game building
     // its world adds some nearly every frame) are found in the tree's log
-    // of what moved, and the rest are known by where they are.
-    let (moved_epoch, came_or_went) = tree.moved_since(sync.moved_read);
-    let anew = full || moved_epoch != sync.moved_epoch || came_or_went.len() >= 20_000 || sync.miscounted;
+    // of them, and the rest are known by where they are.
+    let (arranged_epoch, came_or_went) = tree.arranged_since(sync.arranged_read);
+    let anew =
+        full || arranged_epoch != sync.arranged_epoch || came_or_went.len() >= 20_000 || sync.miscounted;
 
     let mut work = std::mem::take(&mut sync.work);
     let mut once = std::mem::take(&mut sync.once);
@@ -837,8 +863,6 @@ fn sync_parts(
         }
     }
     if sync.frames.is_multiple_of(120) {
-        let frames = sync.frames;
-        sync.moving.retain(|_, f| frames - *f < MOVING_FRAMES);
         let PartEntities(spawned, _) = &*entities;
         sync.part_appearance.retain(|part, _| spawned.contains_key(part));
         let PartSync { part_appearance, appearance_part, .. } = &mut *sync;
@@ -857,11 +881,23 @@ fn sync_parts(
         let (_, touched) = tree.touched_since(sync.read);
         let PartEntities(spawned, seen) = &mut *entities;
         for id in touched {
-            if let Some(shown) = seen.get(id) {
-                if shown.revision != tree.revision(*id).unwrap_or(0) && once.insert(*id) {
+            if let Some(shown) = seen.get_mut(id) {
+                let revision = tree.revision(*id).unwrap_or(0);
+                if shown.revision == revision {
+                    continue;
+                }
+                shown.changed = Some(sync.frames);
+                // Only moved, as nearly all that change do: done here.
+                if shown.still.is_some()
+                    && shown.still == tree.still_revision(*id).ok()
+                    && let Some((pos, orientation)) = tree.pose(*id)
+                    && let Ok((t, ..)) = parts.get_mut(shown.entity)
+                    && sync.spots.moved(*id, &mut shown.at, to_bevy(pos))
+                {
+                    shown.revision = revision;
+                    put_at(t, pos, orientation);
+                } else if once.insert(*id) {
                     work.push(*id);
-                    let frame = sync.frames;
-                    sync.moving.insert(*id, frame);
                 }
             } else if limited && sync.spots.at.contains_key(id) {
                 if sync.spots.put(&tree, *id).is_some_and(|spot| range.reach(&spot) <= 1.0)
@@ -977,7 +1013,10 @@ fn sync_parts(
                     continue;
                 }
                 let id = sync.spots.ids[at];
-                let moving = sync.moving.get(&id).is_some_and(|f| sync.frames - f < MOVING_FRAMES);
+                let moving = seen
+                    .get(&id)
+                    .and_then(|s| s.changed)
+                    .is_some_and(|frame| sync.frames - frame < MOVING_FRAMES);
                 if whole || !moving {
                     spot.shown = false;
                     if let Some(entity) = spawned.remove(&id) {
@@ -1020,8 +1059,8 @@ fn sync_parts(
     } else {
         sync.miscounted = false;
     }
-    sync.moved_epoch = tree.moved_epoch();
-    sync.moved_read = tree.moved_len();
+    sync.arranged_epoch = tree.arranged_epoch();
+    sync.arranged_read = tree.arranged_len();
     VIEW_FILLING.store(sync.pending, std::sync::atomic::Ordering::Relaxed);
 
     for id in work.drain(..) {
@@ -1038,15 +1077,12 @@ fn sync_parts(
         if let Some(shown) = seen.get_mut(&id)
             && shown.still.is_some()
             && shown.still == still
-            && let Some((mut t, ..)) = spawned.get(&id).and_then(|e| parts.get_mut(*e).ok())
+            && let Ok((t, ..)) = parts.get_mut(shown.entity)
         {
             if shown.revision != revision {
                 shown.revision = revision;
-                let pos = tree.get_vec3(id, Property::Position).unwrap_or_default();
-                let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-                let translation = to_bevy(pos);
-                let rotation = crate::physics::orientation_quat(orientation);
-                t.set_if_neq(Transform { translation, rotation, scale: t.scale });
+                let (pos, orientation) = tree.pose(id).unwrap_or_default();
+                put_at(t, pos, orientation);
             }
             continue;
         }
@@ -1085,7 +1121,8 @@ fn sync_parts(
         let (mut mesh_file, mut mesh_texture) = (mesh_file, mesh_texture);
         let look = if drawn == size { mesh_look(&tree, id) } else { None };
         // (A mesh object in it can change or leave without the part changing.)
-        let shown = Shown { revision, still: still.filter(|_| drawn == size && look.is_none()) };
+        let still = still.filter(|_| drawn == size && look.is_none());
+        let shown = |entity: Entity, changed| Shown { revision, still, entity, at: 0, changed };
         if let Some(look) = look {
             let stretched = to_bevy(size).max(Vec3::splat(0.01)) * look.scale;
             let mut scale = stretched;
@@ -1164,7 +1201,8 @@ fn sync_parts(
                         commands.entity(entity).remove::<PartAnchored>();
                     }
                 }
-                seen.insert(id, shown);
+                let changed = seen.get(&id).and_then(|s| s.changed);
+                seen.insert(id, shown(entity, changed));
             }
             None if !spawned.contains_key(&id) && (!limited || range.reach(&spot) <= 1.1) => {
                 // (All at once: each piece added later moves the entity.)
@@ -1191,7 +1229,7 @@ fn sync_parts(
                 dress.note(entity, part_changes::FRESH);
                 spawned.insert(id, entity);
                 sync.spots.show(id, true);
-                seen.insert(id, shown);
+                seen.insert(id, shown(entity, None));
             }
             None => {} // out of range, or spawned this frame and commands not applied yet
         }

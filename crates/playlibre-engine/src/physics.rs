@@ -1221,8 +1221,10 @@ impl Physics {
         let (epoch, moved) = tree.moved_since(self.moved_read.1);
         // Parts that touch nothing (belt items, effects) wake nothing however
         // many move: thousands of them each frame woke every sleeping part.
+        let asleep = self.rest.values().any(|r| r.still >= SLEEP_STEPS);
         let moved: Vec<InstanceId> = moved
             .iter()
+            .take(if asleep { usize::MAX } else { 0 })
             .copied()
             .filter(|id| match self.rest.get(id) {
                 Some(r) => r.still >= SLEEP_STEPS || !self.settling(*id),
@@ -1234,7 +1236,7 @@ impl Physics {
             .collect();
         let all = epoch != self.moved_read.0 || moved.len() > 16384;
         let mut woken = Vec::new();
-        if !all && self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
+        if !all && asleep {
             let bounds = |id: InstanceId, grow: f32| {
                 let pos = tree.get_vec3(id, Property::Position)?;
                 let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;

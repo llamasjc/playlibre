@@ -123,8 +123,8 @@ struct InstanceData {
     revision: u64,
     /// The same, but not for `Position` and `Orientation`.
     still: u64,
-    /// Where it was last put in the moved and touched logs.
-    logged: [u64; 2],
+    /// Where it was last put in the moved, touched and arranged logs.
+    logged: [u64; 3],
 }
 
 /// The extra naming the class an instance was made as, when it stands in for
@@ -174,7 +174,7 @@ impl InstanceData {
             rare: None,
             revision,
             still: revision,
-            logged: [u64::MAX; 2],
+            logged: [u64::MAX; 3],
         }
     }
 
@@ -187,6 +187,23 @@ impl InstanceData {
             return layouts.starting(self.class).get(slot);
         }
         self.props.get((self.set & (bit - 1)).count_ones() as usize)
+    }
+
+    /// [`store`](Self::store) for a Vector3, written in place where the
+    /// instance already has a value of its own.
+    #[inline]
+    fn store_vec3(&mut self, slot: usize, value: Vec3, start: Vec3) -> bool {
+        let bit = 1u32 << slot;
+        if self.set & bit != 0
+            && value != start
+            && let at = (self.set & (bit - 1)).count_ones() as usize
+            && let Some(PropertyValue::Vec3(now)) = self.props.get_mut(at)
+        {
+            let changed = *now != value;
+            *now = value;
+            return changed;
+        }
+        self.store(slot, PropertyValue::Vec3(value))
     }
 
     /// Writes the property in `slot`, returning whether its value changed.
@@ -326,10 +343,16 @@ pub struct InstanceTree {
     touched_epoch: u64,
     /// Where in the whole history `touched[0]` is (old entries are dropped).
     touched_base: usize,
-    /// How far into each log (moved, touched) anyone has read: an entry
+    /// The entries of `moved` that did more than move: made, resized,
+    /// reparented, destroyed, (un)anchored or given another shape.
+    arranged: Vec<InstanceId>,
+    arranged_epoch: u64,
+    /// Where in the whole history `arranged[0]` is (old entries are dropped).
+    arranged_base: usize,
+    /// How far into each log (moved, touched, arranged) anyone has read: an entry
     /// past that still waits for every reader, so the same instance needn't
     /// go in again.
-    read_up_to: [Mark; 2],
+    read_up_to: [Mark; 3],
     /// Each tag and the instances that carry it (some may have been
     /// destroyed since), so finding tagged instances doesn't walk the game.
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
@@ -567,6 +590,9 @@ impl InstanceTree {
             touched: Vec::new(),
             touched_epoch: 0,
             touched_base: 0,
+            arranged: Vec::new(),
+            arranged_epoch: 0,
+            arranged_base: 0,
             read_up_to: Default::default(),
             changes: Vec::new(),
             tag_index: Default::default(),
@@ -914,7 +940,7 @@ impl InstanceTree {
         }
         self.structure_all += 1;
         self.changes.push(Change::Reparented { id, old_parent, new_parent });
-        self.note_moved(id);
+        self.note_arranged(id);
         Ok(())
     }
 
@@ -947,7 +973,7 @@ impl InstanceTree {
             data.parent_locked = true;
             data.destroyed = true;
             self.changes.push(Change::Destroyed(victim));
-            self.note_moved(victim);
+            self.note_arranged(victim);
         }
         Ok(())
     }
@@ -1129,15 +1155,10 @@ impl InstanceTree {
             }
             self.note_touched(id);
             self.changes.push(Change::PropertyChanged { id, property });
-            if matches!(
-                property,
-                Property::Position
-                    | Property::Size
-                    | Property::Orientation
-                    | Property::Shape
-                    | Property::Anchored
-            ) {
-                self.note_moved(id);
+            match property {
+                Property::Position | Property::Orientation => self.note_moved(id),
+                Property::Size | Property::Shape | Property::Anchored => self.note_arranged(id),
+                _ => {}
             }
             self.sync_vehicle_input(id, property)?;
         }
@@ -1417,10 +1438,10 @@ impl InstanceTree {
         {
             let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
             let start = &starting_props(class)[slot];
-            if !matches!(start, PropertyValue::Vec3(_)) {
+            let PropertyValue::Vec3(start) = start else {
                 return Err(TreeError::WrongType { property, expected: "Vec3", got: start.kind_name() });
-            }
-            changed[at] = data.store(slot, PropertyValue::Vec3(v));
+            };
+            changed[at] = data.store_vec3(slot, v, *start);
         }
         if changed == [false; 2] {
             return Ok(());
@@ -1729,6 +1750,20 @@ impl InstanceTree {
         }
     }
 
+    /// Notes in both logs what did more than change where it is.
+    fn note_arranged(&mut self, id: InstanceId) {
+        self.note_moved(id);
+        if self.arranged.len() >= 1 << 18 {
+            let dropped = 1 << 17;
+            self.arranged.drain(..dropped);
+            self.arranged_base += dropped;
+        }
+        let (base, at) = (self.arranged_base, self.arranged_base + self.arranged.len());
+        if !self.logged(2, id, base, at) {
+            self.arranged.push(id);
+        }
+    }
+
     /// The parts of the workspace that might be along a ray (see
     /// [`PartIndex::along_ray`](crate::geometry::PartIndex::along_ray)).
     pub fn parts_along_ray(&self, origin: Vec3, dir: Vec3, reach: f32) -> Vec<InstanceId> {
@@ -1795,6 +1830,33 @@ impl InstanceTree {
         len
     }
 
+    /// The part of the moved log that matters to whoever only keeps what is
+    /// in the world, not where: instances made, resized, reparented,
+    /// destroyed, (un)anchored or given another shape, but not those that
+    /// only went somewhere else (in many games thousands do each frame).
+    /// Read as [`moved_since`](Self::moved_since) is.
+    #[inline]
+    pub fn arranged_since(&self, from: usize) -> (u64, &[InstanceId]) {
+        self.read_up_to[2].raise(self.arranged_base + self.arranged.len());
+        match from.checked_sub(self.arranged_base).and_then(|at| self.arranged.get(at..)) {
+            Some(entries) => (self.arranged_epoch, entries),
+            None => (self.arranged_epoch.wrapping_add(1), &[]),
+        }
+    }
+
+    #[inline]
+    pub fn arranged_epoch(&self) -> u64 {
+        self.arranged_epoch
+    }
+
+    /// How long the arranged log is now (where to read from next time).
+    #[inline]
+    pub fn arranged_len(&self) -> usize {
+        let len = self.arranged_base + self.arranged.len();
+        self.read_up_to[2].raise(len);
+        len
+    }
+
     /// Convenience for renaming.
     pub fn set_name(&mut self, id: InstanceId, name: impl Into<String>) -> Result<()> {
         self.set(id, Property::Name, PropertyValue::String(name.into()))
@@ -1837,6 +1899,29 @@ mod tests {
 
     fn part(tree: &mut InstanceTree, name: &str) -> InstanceId {
         tree.create(ClassKind::Part, name).unwrap()
+    }
+
+    #[test]
+    fn the_arranged_log_leaves_out_what_only_moves() {
+        let mut tree = InstanceTree::new();
+        let part = tree.create(ClassKind::Part, "Part").unwrap();
+        let ws = tree.workspace();
+        let mut logged = |change: &mut dyn FnMut(&mut InstanceTree)| {
+            let (moved, arranged) = (tree.moved_len(), tree.arranged_len());
+            change(&mut tree);
+            let has = |log: &[InstanceId]| log.contains(&part);
+            (has(tree.moved_since(moved).1), has(tree.arranged_since(arranged).1))
+        };
+        let v = PropertyValue::Vec3(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(logged(&mut |t| t.set_parent(part, Some(ws)).unwrap()), (true, true));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Position, v.clone()).unwrap()), (true, false));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Orientation, v.clone()).unwrap()), (true, false));
+        let still = Vec3::ZERO;
+        assert_eq!(logged(&mut |t| t.set_pose(part, still, still).unwrap()), (true, false));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Size, v.clone()).unwrap()), (true, true));
+        let held = PropertyValue::Bool(true);
+        assert_eq!(logged(&mut |t| t.set(part, Property::Anchored, held.clone()).unwrap()), (true, true));
+        assert_eq!(logged(&mut |t| t.destroy(part).unwrap()), (true, true));
     }
 
     #[test]
