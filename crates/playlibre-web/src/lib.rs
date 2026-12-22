@@ -36,6 +36,8 @@ mod gui_pieces;
 #[path = "../../playlibre/src/images.rs"]
 #[allow(dead_code)]
 mod images;
+#[path = "../../playlibre/src/kept_gui.rs"]
+mod kept_gui;
 #[path = "../../playlibre/src/loading.rs"]
 mod loading;
 #[path = "../../playlibre/src/render_scale.rs"]
@@ -118,6 +120,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         ..default()
     }));
     wake::setup(&mut app);
+    kept_gui::add(&mut app);
     app.add_plugins(EguiPlugin::default())
         .insert_resource(load_graphics())
         .init_resource::<render_scale::RenderScale>()
