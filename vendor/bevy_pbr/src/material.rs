@@ -1,8 +1,8 @@
+use crate::changes::{bits, newer, note_changed_assets, places_of, RUN};
 use crate::*;
 use alloc::sync::Arc;
-use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
-use bevy_camera::visibility::ViewVisibility;
+use bevy_asset::{Asset, AssetEvent, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
+use bevy_camera::visibility::{ViewVisibility, VisibilitySystems};
 use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
 use bevy_core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
@@ -28,7 +28,7 @@ use bevy_material::{
 };
 use bevy_math::{Affine3, Affine3Ext as _};
 use bevy_mesh::{
-    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh3d, MeshVertexBufferLayoutRef,
+    mark_3d_meshes_as_changed_if_their_assets_changed, Mesh, Mesh3d, MeshVertexBufferLayoutRef,
 };
 use bevy_platform::collections::hash_map::Entry;
 use bevy_platform::collections::{HashMap, HashSet};
@@ -63,7 +63,6 @@ use bevy_render::{
 };
 use bevy_render::{mesh::allocator::MeshAllocator, sync_world::MainEntityHashMap};
 use bevy_shader::{Shader, ShaderDefVal};
-use bevy_utils::Parallel;
 use core::{
     any::{Any, TypeId},
     hash::Hash,
@@ -450,11 +449,13 @@ where
             .add_plugins((ErasedRenderAssetPlugin::<MeshMaterial3d<M>>::default(),))
             .add_systems(
                 PostUpdate,
-                (
-                    mark_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
-                    check_entities_needing_specialization::<M>.after(AssetEventSystems),
-                )
-                    .after(mark_3d_meshes_as_changed_if_their_assets_changed),
+                check_entities_needing_specialization::<M>
+                    .ambiguous_with_all()
+                    .after(AssetEventSystems)
+                    .after(mark_3d_meshes_as_changed_if_their_assets_changed)
+                    // PlayLibre: this can go on beside what comes later, but the
+                    // main thread would wait for it before.
+                    .after(VisibilitySystems::CalculateBounds),
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -718,59 +719,35 @@ pub const fn tonemapping_pipeline_key(tonemapping: Tonemapping) -> MeshPipelineK
     }
 }
 
-/// A system that ensures that
-/// [`crate::render::mesh::extract_meshes_for_gpu_building`] re-extracts meshes
-/// whose materials changed.
-///
-/// As [`crate::render::mesh::collect_meshes_for_gpu_building`] only considers
-/// meshes that were newly extracted, and it writes information from the
-/// [`RenderMaterialInstances`] into the
-/// [`crate::render::mesh::MeshInputUniform`], we must tell
-/// [`crate::render::mesh::extract_meshes_for_gpu_building`] to re-extract a
-/// mesh if its material changed. Otherwise, the material binding information in
-/// the [`crate::render::mesh::MeshInputUniform`] might not be updated properly.
-/// The easiest way to ensure that
-/// [`crate::render::mesh::extract_meshes_for_gpu_building`] re-extracts a mesh
-/// is to mark its [`Mesh3d`] as changed, so that's what this system does.
-fn mark_meshes_as_changed_if_their_materials_changed<M>(
-    mut changed_meshes_query: Query<
-        &mut Mesh3d,
-        Or<(Changed<MeshMaterial3d<M>>, AssetChanged<MeshMaterial3d<M>>)>,
-    >,
-) where
-    M: Material,
-{
-    changed_meshes_query.par_iter_mut().for_each(|mut mesh| {
-        mesh.set_changed();
-    });
-}
-
 /// Fills the [`RenderMaterialInstances`] resources from the meshes in the
 /// scene.
 fn extract_mesh_materials<M: Material>(
     mut material_instances: ResMut<RenderMaterialInstances>,
-    changed_meshes_query: Extract<
-        Query<
-            (Entity, &ViewVisibility, &MeshMaterial3d<M>),
-            Or<(Changed<ViewVisibility>, Changed<MeshMaterial3d<M>>)>,
-        >,
-    >,
+    meshes_query: Extract<Query<(Entity, Ref<ViewVisibility>, Ref<MeshMaterial3d<M>>)>>,
 ) {
     let last_change_tick = material_instances.current_change_tick;
 
-    for (entity, view_visibility, material) in &changed_meshes_query {
-        if view_visibility.get() {
-            material_instances.instances.insert(
-                entity.into(),
-                RenderMaterialInstance {
-                    asset_id: material.id().untyped(),
-                    last_change_tick,
-                },
-            );
-        } else {
-            material_instances
-                .instances
-                .remove(&MainEntity::from(entity));
+    for (entities, visibilities, materials) in meshes_query.contiguous_iter().into_iter().flatten()
+    {
+        for start in (0..entities.len()).step_by(RUN) {
+            // PlayLibre: what stays hidden has no entry, whatever its material.
+            let shown = newer(&visibilities, start);
+            let changed =
+                shown | newer(&materials, start) & places_of(&visibilities, start, |v| v.get());
+            for at in bits(changed) {
+                let entity = MainEntity::from(entities[start + at]);
+                if visibilities[start + at].get() {
+                    material_instances.instances.insert(
+                        entity,
+                        RenderMaterialInstance {
+                            asset_id: materials[start + at].id().untyped(),
+                            last_change_tick,
+                        },
+                    );
+                } else {
+                    material_instances.instances.remove(&entity);
+                }
+            }
         }
     }
 }
@@ -909,34 +886,71 @@ pub struct SpecializedMaterialViewPipelineCache {
 
 /// Finds 3D entities that have changed in such a way as to potentially require
 /// specialization and adds them to the [`EntitiesNeedingSpecialization`] list.
+///
+/// PlayLibre: this also marks the [`Mesh3d`] of entities whose material changed
+/// as changed. As [`crate::render::mesh::collect_meshes_for_gpu_building`] only
+/// considers meshes that were newly extracted, and it writes information from
+/// the [`RenderMaterialInstances`] into the
+/// [`crate::render::mesh::MeshInputUniform`],
+/// [`crate::render::mesh::extract_meshes_for_gpu_building`] has to re-extract a
+/// mesh if its material changed.
 pub fn check_entities_needing_specialization<M>(
-    needs_specialization: Query<
-        Entity,
-        (
-            Or<(
-                Changed<Mesh3d>,
-                AssetChanged<Mesh3d>,
-                Changed<MeshMaterial3d<M>>,
-                AssetChanged<MeshMaterial3d<M>>,
-            )>,
-            With<MeshMaterial3d<M>>,
-        ),
-    >,
-    mut par_local: Local<Parallel<Vec<Entity>>>,
+    mut meshes: ParamSet<(
+        Query<(Entity, Ref<Mesh3d>, Ref<MeshMaterial3d<M>>)>,
+        Query<(Entity, Ref<MeshMaterial3d<M>>), Without<Mesh3d>>,
+        Query<&mut Mesh3d>,
+    )>,
+    mut mesh_events: MessageReader<AssetEvent<Mesh>>,
+    mut material_events: MessageReader<AssetEvent<M>>,
+    mut changed_meshes: Local<HashSet<AssetId<Mesh>>>,
+    mut changed_materials: Local<HashSet<AssetId<M>>>,
+    mut entities_with_changed_materials: Local<Vec<Entity>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
 ) where
     M: Material,
 {
+    let entities_needing_specialization = &mut *entities_needing_specialization;
     entities_needing_specialization.changed.clear();
     entities_needing_specialization.removed.clear();
 
     // Gather all entities that need their specializations regenerated.
-    needs_specialization
-        .par_iter()
-        .for_each(|entity| par_local.borrow_local_mut().push(entity));
-    par_local.drain_into(&mut entities_needing_specialization.changed);
+    note_changed_assets(&mut mesh_events, &mut changed_meshes);
+    note_changed_assets(&mut material_events, &mut changed_materials);
+    for (entities, meshes, materials) in meshes.p0().contiguous_iter().into_iter().flatten() {
+        for start in (0..entities.len()).step_by(RUN) {
+            let mut changed = newer(&materials, start);
+            if !changed_materials.is_empty() {
+                changed |= places_of(&materials, start, |m| changed_materials.contains(&m.id()));
+            }
+            entities_with_changed_materials.extend(bits(changed).map(|at| entities[start + at]));
+            changed |= newer(&meshes, start);
+            if !changed_meshes.is_empty() {
+                changed |= places_of(&meshes, start, |m| changed_meshes.contains(&m.id()));
+            }
+            entities_needing_specialization
+                .changed
+                .extend(bits(changed).map(|at| entities[start + at]));
+        }
+    }
+    for (entities, materials) in meshes.p1().contiguous_iter().into_iter().flatten() {
+        for start in (0..entities.len()).step_by(RUN) {
+            let mut changed = newer(&materials, start);
+            if !changed_materials.is_empty() {
+                changed |= places_of(&materials, start, |m| changed_materials.contains(&m.id()));
+            }
+            entities_needing_specialization
+                .changed
+                .extend(bits(changed).map(|at| entities[start + at]));
+        }
+    }
+    let mut all_meshes = meshes.p2();
+    for entity in entities_with_changed_materials.drain(..) {
+        if let Ok(mut mesh) = all_meshes.get_mut(entity) {
+            mesh.set_changed();
+        }
+    }
 
     // All entities that removed their `Mesh3d` or `MeshMaterial3d` components
     // need to have their specializations removed as well.

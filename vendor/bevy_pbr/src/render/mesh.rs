@@ -1,3 +1,4 @@
+use crate::changes::{bits, newer, newer_if_any, places_of, RUN};
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
@@ -17,7 +18,6 @@ use bevy_core_pipeline::{
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
-use bevy_ecs::entity::EntityHash;
 use bevy_ecs::{
     entity::EntityHashSet,
     prelude::*,
@@ -75,10 +75,7 @@ use bevy_shader::{load_shader_library, Shader, ShaderDefVal, ShaderSettings};
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::{default, Parallel, TypeIdHashMap};
 use core::any::TypeId;
-use core::iter;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
-use indexmap::IndexSet;
 use static_assertions::const_assert_eq;
 use std::sync::mpsc;
 #[cfg(feature = "trace")]
@@ -1942,6 +1939,32 @@ type GpuMeshExtractionQuery = (
     Option<Read<RenderLayers>>,
 );
 
+/// PlayLibre: what [`extract_meshes_for_gpu_building`] looks at to find the
+/// meshes that changed.
+type GpuMeshChangesQuery = (
+    Entity,
+    Ref<'static, ViewVisibility>,
+    Ref<'static, GlobalTransform>,
+    Ref<'static, Mesh3d>,
+    (
+        Option<Ref<'static, PreviousGlobalTransform>>,
+        Option<Ref<'static, Lightmap>>,
+        Option<Ref<'static, Aabb>>,
+        Option<Ref<'static, MeshTag>>,
+        Option<Ref<'static, VisibilityRange>>,
+        Option<Ref<'static, SkinnedMesh>>,
+        Option<Ref<'static, RenderLayers>>,
+    ),
+    (
+        Option<Ref<'static, NoFrustumCulling>>,
+        Option<Ref<'static, NotShadowReceiver>>,
+        Option<Ref<'static, TransmittedShadowReceiver>>,
+        Option<Ref<'static, NotShadowCaster>>,
+        Option<Ref<'static, NoAutomaticBatching>>,
+        Option<Ref<'static, NoCpuCulling>>,
+    ),
+);
+
 /// Extracts meshes from the main world to thread-local buffers in the render
 /// world.
 ///
@@ -1954,31 +1977,7 @@ pub fn extract_meshes_for_gpu_building(
     mut render_mesh_instances: ResMut<RenderMeshInstances>,
     render_visibility_ranges: Res<RenderVisibilityRanges>,
     mut render_mesh_instance_queues: ResMut<RenderMeshInstanceGpuQueues>,
-    changed_meshes_query: Extract<
-        Query<
-            GpuMeshExtractionQuery,
-            Or<(
-                Changed<ViewVisibility>,
-                Changed<GlobalTransform>,
-                Changed<PreviousGlobalTransform>,
-                Changed<Lightmap>,
-                Changed<Aabb>,
-                Changed<Mesh3d>,
-                Changed<MeshTag>,
-                Or<(
-                    Changed<NoFrustumCulling>,
-                    Changed<NotShadowReceiver>,
-                    Changed<TransmittedShadowReceiver>,
-                    Changed<NotShadowCaster>,
-                    Changed<NoAutomaticBatching>,
-                    Changed<NoCpuCulling>,
-                )>,
-                Changed<VisibilityRange>,
-                Changed<SkinnedMesh>,
-                Changed<RenderLayers>,
-            )>,
-        >,
-    >,
+    mesh_changes_query: Extract<Query<GpuMeshChangesQuery>>,
     (
         mut removed_previous_global_transform_query,
         mut removed_lightmap_query,
@@ -2012,10 +2011,10 @@ pub fn extract_meshes_for_gpu_building(
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
     gpu_culling_query: Extract<Query<(), (With<Camera>, Without<NoIndirectDrawing>)>>,
     meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    mut changed_entities: Local<Vec<Entity>>,
     mut reextract_entities: Local<EntityHashSet>,
-    mut potential_reextraction_set: Local<IndexSet<Entity, EntityHash>>,
-    mut potential_reextraction_bitfield: Local<Vec<AtomicU64>>,
 ) {
+    changed_entities.clear();
     reextract_entities.clear();
 
     // Initialize the queues.
@@ -2030,8 +2029,7 @@ pub fn extract_meshes_for_gpu_building(
     // because the material hadn't yet been loaded. We reextract such materials
     // on subsequent frames so that `collect_meshes_for_gpu_building` will check
     // to see if their materials have been prepared.
-    potential_reextraction_set.clear();
-    potential_reextraction_set.extend(
+    reextract_entities.extend(
         meshes_to_reextract_next_frame
             .iter()
             .map(|&e| *e)
@@ -2050,17 +2048,6 @@ pub fn extract_meshes_for_gpu_building(
             .chain(removed_render_layers_query.read()),
     );
 
-    // We have to skip the meshes in the potential reextraction set if we
-    // encounter them during the `changed_meshes_query` below. But, because
-    // `changed_meshes_query` is currently a full table scan, we don't want to
-    // have to query it multiple times. So we instead represent the potential
-    // reextraction set as a bitfield and set the bit corresponding to an entity
-    // as we encounter that entity below.
-    potential_reextraction_bitfield.clear();
-    potential_reextraction_bitfield.extend(
-        iter::repeat_with(|| AtomicU64::new(0)).take(potential_reextraction_set.len().div_ceil(64)),
-    );
-
     // Collect render mesh instances. Build up the uniform buffer.
 
     let RenderMeshInstances::GpuBuilding(ref mut render_mesh_instances) = *render_mesh_instances
@@ -2071,44 +2058,76 @@ pub fn extract_meshes_for_gpu_building(
         );
     };
 
-    // Find all meshes that have changed, and record information needed to
-    // construct the `MeshInputUniform` for them.
-    changed_meshes_query.par_iter().for_each_init(
-        || render_mesh_instance_queues.borrow_local_mut(),
-        |queue, query_row| {
+    // Find all meshes that have changed.
+    //
+    // PlayLibre: this looks over the ticks of many meshes at a time, on this
+    // thread, and passes over those that were hidden and still are. Bevy tested
+    // each of them for every one of these components, though the render world
+    // knows nothing of them.
+    for (
+        entities,
+        view_visibility,
+        transform,
+        mesh,
+        (previous_transform, lightmap, aabb, tag, visibility_range, skin, render_layers),
+        (
+            no_frustum_culling,
+            not_shadow_receiver,
+            transmitted_receiver,
+            not_shadow_caster,
+            no_automatic_batching,
+            no_cpu_culling,
+        ),
+    ) in mesh_changes_query.contiguous_iter().into_iter().flatten()
+    {
+        for start in (0..entities.len()).step_by(RUN) {
+            let mut changed = newer(&view_visibility, start);
+            let visible = places_of(&view_visibility, start, |v| v.get());
+            if visible != 0 {
+                changed |= visible
+                    & (newer(&transform, start)
+                        | newer(&mesh, start)
+                        | newer_if_any(&previous_transform, start)
+                        | newer_if_any(&lightmap, start)
+                        | newer_if_any(&aabb, start)
+                        | newer_if_any(&tag, start)
+                        | newer_if_any(&visibility_range, start)
+                        | newer_if_any(&skin, start)
+                        | newer_if_any(&render_layers, start)
+                        | newer_if_any(&no_frustum_culling, start)
+                        | newer_if_any(&not_shadow_receiver, start)
+                        | newer_if_any(&transmitted_receiver, start)
+                        | newer_if_any(&not_shadow_caster, start)
+                        | newer_if_any(&no_automatic_batching, start)
+                        | newer_if_any(&no_cpu_culling, start));
+            }
+            changed_entities.extend(bits(changed).map(|at| entities[start + at]));
+        }
+    }
+
+    // Don't extract the ones we just found twice.
+    if !reextract_entities.is_empty() {
+        for entity in &changed_entities {
+            reextract_entities.remove(*entity);
+        }
+    }
+
+    // Record information needed to construct the `MeshInputUniform` for the
+    // changed meshes.
+    let mut queue = render_mesh_instance_queues.borrow_local_mut();
+    for entity in &changed_entities {
+        if let Ok(query_row) = all_meshes_query.get(*entity) {
             extract_mesh_for_gpu_building(
                 query_row,
                 &render_visibility_ranges,
                 render_mesh_instances,
-                queue,
+                &mut queue,
                 any_gpu_culling,
             );
-
-            // If this entity was in the potential reextraction set, set the
-            // appropriate bit.
-            if let Some(bit_index) = potential_reextraction_set.get_index_of(&query_row.0) {
-                potential_reextraction_bitfield[bit_index / 64]
-                    .fetch_or(1 << (bit_index % 64), Ordering::Relaxed);
-            }
-        },
-    );
-
-    // Add the entities in the potential reextraction set to the
-    // `reextract_entities` list, unless we saw them in the query above.
-    //
-    // Note that this will likely iterate over some spurious zero bits at the
-    // end, since we rounded the number of elements to potentially reextract up
-    // to the nearest multiple of 64. But that's OK, because we check to see
-    // whether the indices exist in the potential reextraction set before adding
-    // the corresponding entities to the `reextract_entities` list.
-    for bit in AtomicU64ZeroBitIter::new(&potential_reextraction_bitfield) {
-        if let Some(entity) = potential_reextraction_set.get_index(bit as usize) {
-            reextract_entities.insert(*entity);
         }
     }
 
     // Reextract meshes we marked as needing to be reextracted.
-    let mut queue = render_mesh_instance_queues.borrow_local_mut();
     for entity in &reextract_entities {
         if let Ok(query_row) = all_meshes_query.get(*entity) {
             extract_mesh_for_gpu_building(
@@ -2126,10 +2145,10 @@ pub fn extract_meshes_for_gpu_building(
         // Only queue a mesh for removal if we didn't pick it up above.
         // It's possible that a necessary component was removed and re-added in
         // the same frame.
+        // (Then the mesh is there and new, so we picked it up if it is visible.)
+        let is_back = all_meshes_query.get(entity).is_ok_and(|row| row.1.get());
         let entity = MainEntity::from(entity);
-        if !changed_meshes_query.contains(*entity)
-            && !meshes_to_reextract_next_frame.contains(&entity)
-        {
+        if !is_back && !meshes_to_reextract_next_frame.contains(&entity) {
             queue.remove(entity, any_gpu_culling);
         }
     }
@@ -2234,48 +2253,6 @@ fn extract_mesh_for_gpu_building(
         gpu_mesh_culling_data,
         no_cpu_culling,
     );
-}
-
-/// An iterator over the 0 positions in an array of atomic words.
-struct AtomicU64ZeroBitIter<'a> {
-    /// The slice of atomic words.
-    bits: &'a [AtomicU64],
-    /// The current word.
-    ///
-    /// We change bits from 0 to 1 as we encounter them.
-    current_word: u64,
-    /// The index of the word after [`Self::current_word`].
-    next_index: usize,
-}
-
-impl<'a> AtomicU64ZeroBitIter<'a> {
-    /// Creates a new [`AtomicU64ZeroBitIter`] ready to iterate over the given
-    /// bits.
-    fn new(bits: &'a [AtomicU64]) -> AtomicU64ZeroBitIter<'a> {
-        AtomicU64ZeroBitIter {
-            bits,
-            current_word: !0,
-            next_index: 0,
-        }
-    }
-}
-
-impl<'a> Iterator for AtomicU64ZeroBitIter<'a> {
-    type Item = u32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // Repeatedly load the next word if we're out of zero bits in this one.
-        while self.current_word == !0 {
-            self.current_word = self.bits.get(self.next_index)?.load(Ordering::Relaxed);
-            self.next_index += 1;
-        }
-
-        // Find the next zero bit index.
-        let bit_index = self.current_word.trailing_ones();
-        self.current_word |= 1 << bit_index;
-        let word_index = ((self.next_index - 1) * 64) as u32;
-        Some(word_index + bit_index)
-    }
 }
 
 /// Transfers entities from [`RenderGpuCulledEntities`] to the
@@ -2556,7 +2533,8 @@ pub fn collect_meshes_for_gpu_building(
         let mesh_culling_data_buffer = &*mesh_culling_data_buffer;
         let morph_indices = &*morph_indices;
 
-        // Spawn workers on the taskpool to prepare and update meshes in parallel.
+        // Prepare and update meshes here: extraction fills a single queue, and
+        // waking another thread for the few changes of most frames takes longer.
         ComputeTaskPool::get().scope(|scope| {
             // Iterate through each queue, spawning a task for each queue. This loop completes quickly
             // as it does very little work, it is just spawning and moving data into tasks in a loop.
@@ -2573,7 +2551,7 @@ pub fn collect_meshes_for_gpu_building(
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
-                        scope.spawn(async move {
+                        scope.spawn_on_scope(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
                             changed
@@ -2612,7 +2590,7 @@ pub fn collect_meshes_for_gpu_building(
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
-                        scope.spawn(async move {
+                        scope.spawn_on_scope(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
                             for (entity, mesh_instance_builder, mesh_culling_builder) in

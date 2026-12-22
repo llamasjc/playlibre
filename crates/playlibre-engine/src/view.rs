@@ -1334,6 +1334,7 @@ impl Plugin for RenderPlugin {
 
     fn finish(&self, app: &mut App) {
         crate::moving::build(app);
+        crate::seen::build(app);
         crate::ready::add(app);
         crate::schedules::build(app);
         crate::schedules::build_update(app);
