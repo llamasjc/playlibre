@@ -8,7 +8,10 @@
 //! A whole terrain's text starts with `v2;`; text without it is from before
 //! cells were 4 studs, and is read as one-stud cells.
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use foldhash::{HashMap, HashMapExt};
 
 use crate::{Material, Vec3};
 
@@ -74,6 +77,16 @@ fn material_of(code: u8) -> Option<Material> {
 /// keeps how full each cell is, and draws water's top that high).
 const PARTIAL_WATER: u8 = 239;
 
+const WATER: u8 = 12;
+
+fn is_water_code(code: u8) -> bool {
+    code == WATER || (code > PARTIAL_WATER && code < PARTIAL_WATER + WATER_STEPS)
+}
+
+fn is_solid_code(code: u8) -> bool {
+    code != 0 && code != WATER && usize::from(code) <= TERRAIN_MATERIALS.len()
+}
+
 /// How finely a cell's water height is kept.
 const WATER_STEPS: u8 = 16;
 
@@ -95,23 +108,110 @@ fn water_level_of(code: u8) -> f32 {
     }
 }
 
-/// Every cell of terrain.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Voxels {
-    chunks: BTreeMap<(i32, i32, i32), Box<[u8; CHUNK_CELLS]>>,
-    /// Each chunk's fingerprint, worked out when it changes (viewers ask
-    /// for every chunk's after each edit; hashing them all each time cost
-    /// more than the edits on a big map).
-    prints: BTreeMap<(i32, i32, i32), u64>,
-    /// Goes up with every change, so viewers know when to look again.
-    version: u64,
+type Cells = [u8; CHUNK_CELLS];
+type Key = (i32, i32, i32);
+
+#[derive(Debug, Clone, PartialEq)]
+struct Chunk {
+    cells: Arc<Cells>,
+    print: u64,
+    water: bool,
 }
 
-fn print_of(cells: &[u8; CHUNK_CELLS]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    cells[..].hash(&mut h);
-    h.finish() | 1
+impl Chunk {
+    fn new(cells: Arc<Cells>) -> Self {
+        let mut chunk = Chunk { cells, print: 0, water: false };
+        chunk.look();
+        chunk
+    }
+
+    fn look(&mut self) {
+        self.print = print_of(&self.cells);
+        self.water = self.cells.iter().any(|c| is_water_code(*c));
+    }
+}
+
+#[derive(Debug)]
+struct Log {
+    id: u64,
+    from: u64,
+    entries: Vec<(u64, Key)>,
+}
+
+const MOST_LOGGED: usize = 4096;
+
+impl Log {
+    fn new(from: u64) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Log { id: NEXT.fetch_add(1, Ordering::Relaxed), from, entries: Vec::new() }
+    }
+
+    fn note(&mut self, version: u64, key: Key) {
+        if self.entries.len() >= MOST_LOGGED {
+            let mut old = self.entries.drain(..MOST_LOGGED / 2);
+            self.from = old.next_back().map_or(self.from, |e| e.0);
+        }
+        self.entries.push((version, key));
+    }
+}
+
+/// Every cell of terrain.
+#[derive(Debug)]
+pub struct Voxels {
+    chunks: HashMap<Key, Chunk>,
+    bounds: Option<(Key, Key)>,
+    /// Goes up with every change, so viewers know when to look again.
+    version: u64,
+    log: Log,
+}
+
+impl Default for Voxels {
+    fn default() -> Self {
+        Voxels { chunks: HashMap::new(), bounds: None, version: 0, log: Log::new(0) }
+    }
+}
+
+impl Clone for Voxels {
+    fn clone(&self) -> Self {
+        Voxels {
+            chunks: self.chunks.clone(),
+            bounds: self.bounds,
+            version: self.version,
+            log: Log::new(self.version),
+        }
+    }
+}
+
+impl PartialEq for Voxels {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version && self.chunks == other.chunks
+    }
+}
+
+fn print_of(cells: &Cells) -> u64 {
+    use std::hash::BuildHasher;
+    foldhash::quality::FixedState::with_seed(0).hash_one(&cells[..]) | 1
+}
+
+struct Near<'a> {
+    voxels: &'a Voxels,
+    key: Key,
+    cells: Option<&'a Cells>,
+}
+
+impl<'a> Near<'a> {
+    fn new(voxels: &'a Voxels) -> Self {
+        Near { voxels, key: (0, 0, 0), cells: voxels.cells((0, 0, 0)) }
+    }
+
+    fn is_solid(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
+        if self.key != (cx, cy, cz) {
+            self.key = (cx, cy, cz);
+            self.cells = self.voxels.cells(self.key);
+        }
+        self.cells.is_some_and(|c| is_solid_code(c[index(lx, ly, lz)]))
+    }
 }
 
 fn split(v: i32) -> (i32, usize) {
@@ -149,6 +249,25 @@ pub fn middle_of(c: (i32, i32, i32)) -> Vec3 {
     Vec3::new((c.0 as f32 + 0.5) * CELL, (c.1 as f32 + 0.5) * CELL, (c.2 as f32 + 0.5) * CELL)
 }
 
+fn meets(origin: Vec3, dir: Vec3, reach: f32, lo: Key, hi: Key) -> bool {
+    let (mut start, mut end) = (0.0f32, reach);
+    for (o, d, lo, hi) in
+        [(origin.x, dir.x, lo.0, hi.0), (origin.y, dir.y, lo.1, hi.1), (origin.z, dir.z, lo.2, hi.2)]
+    {
+        let (lo, hi) = (lo as f32 - 1.0, hi as f32 + 2.0);
+        if d == 0.0 {
+            if o < lo || o > hi {
+                return false;
+            }
+        } else {
+            let (a, b) = ((lo - o) / d, (hi - o) / d);
+            start = start.max(a.min(b));
+            end = end.min(a.max(b));
+        }
+    }
+    start <= end
+}
+
 impl Voxels {
     pub fn new() -> Self {
         Self::default()
@@ -163,16 +282,49 @@ impl Voxels {
         self.chunks.is_empty()
     }
 
+    fn cells(&self, key: Key) -> Option<&Cells> {
+        self.chunks.get(&key).map(|c| &*c.cells)
+    }
+
+    fn insert(&mut self, key: Key, chunk: Chunk) {
+        self.grow(key);
+        self.chunks.insert(key, chunk);
+    }
+
+    fn grow(&mut self, key: Key) {
+        let (lo, hi) = self.bounds.unwrap_or((key, key));
+        self.bounds = Some((
+            (lo.0.min(key.0), lo.1.min(key.1), lo.2.min(key.2)),
+            (hi.0.max(key.0), hi.1.max(key.1), hi.2.max(key.2)),
+        ));
+    }
+
+    /// Where the changes so far end, for [`changed_since`](Self::changed_since).
+    pub fn mark(&self) -> (u64, u64) {
+        (self.log.id, self.version)
+    }
+
+    /// The chunks changed since `mark` (some maybe twice), or `None` when
+    /// that isn't known any more: look at them all.
+    pub fn changed_since(&self, mark: (u64, u64)) -> Option<impl Iterator<Item = (i32, i32, i32)> + '_> {
+        let known = mark.0 == self.log.id && (self.log.from..=self.version).contains(&mark.1);
+        known.then(|| {
+            let start = self.log.entries.partition_point(|e| e.0 <= mark.1);
+            self.log.entries[start..].iter().map(|e| e.1)
+        })
+    }
+
     /// What fills a cell, or `None` for air.
     pub fn get(&self, x: i32, y: i32, z: i32) -> Option<Material> {
         let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
-        let chunk = self.chunks.get(&(cx, cy, cz))?;
+        let chunk = self.cells((cx, cy, cz))?;
         material_of(chunk[index(lx, ly, lz)])
     }
 
     /// Whether a cell is filled with something that isn't water.
     pub fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.get(x, y, z).is_some_and(|m| m != Material::Water)
+        let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
+        self.cells((cx, cy, cz)).is_some_and(|c| is_solid_code(c[index(lx, ly, lz)]))
     }
 
     /// Whether a cell is water.
@@ -182,18 +334,14 @@ impl Voxels {
 
     /// The chunks that hold any water.
     pub fn water_chunks(&self) -> Vec<(i32, i32, i32)> {
-        self.chunks
-            .iter()
-            .filter(|(_, cells)| cells.iter().any(|c| water_level_of(*c) > 0.0))
-            .map(|(key, _)| *key)
-            .collect()
+        self.chunks.iter().filter(|(_, c)| c.water).map(|(key, _)| *key).collect()
     }
 
     /// How much of a cell its water fills, from the cell's bottom up: 1 for
     /// a full cell, 0 for one that isn't water.
     pub fn water_level(&self, x: i32, y: i32, z: i32) -> f32 {
         let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
-        self.chunks.get(&(cx, cy, cz)).map_or(0.0, |chunk| water_level_of(chunk[index(lx, ly, lz)]))
+        self.cells((cx, cy, cz)).map_or(0.0, |chunk| water_level_of(chunk[index(lx, ly, lz)]))
     }
 
     /// Fills a cell with water `level` (0 to 1) of the way up.
@@ -222,10 +370,11 @@ impl Voxels {
         let (x, z, feet) = (x / CELL, z / CELL, feet / CELL);
         let base = feet.floor() as i32;
         // The top of the ground in a column, near the feet.
-        let top = |cx: i32, cz: i32| {
+        let mut near = Near::new(self);
+        let mut top = |cx: i32, cz: i32| {
             (base - 2..=base + 1)
                 .rev()
-                .find(|&y| self.is_solid(cx, y, cz) && !self.is_solid(cx, y + 1, cz))
+                .find(|&y| near.is_solid(cx, y, cz) && !near.is_solid(cx, y + 1, cz))
                 .map(|y| (y + 1) as f32)
         };
         let own = top(x.floor() as i32, z.floor() as i32)?;
@@ -234,7 +383,8 @@ impl Voxels {
         let (fx, fz) = (x - 0.5, z - 0.5);
         let (ix, iz) = (fx.floor() as i32, fz.floor() as i32);
         let (tx, tz) = (fx - ix as f32, fz - iz as f32);
-        let height = |cx: i32, cz: i32| top(cx, cz).filter(|h| (h - own).abs() <= 1.0 + 1e-3).unwrap_or(own);
+        let mut height =
+            |cx: i32, cz: i32| top(cx, cz).filter(|h| (h - own).abs() <= 1.0 + 1e-3).unwrap_or(own);
         let near = height(ix, iz) * (1.0 - tx) + height(ix + 1, iz) * tx;
         let far = height(ix, iz + 1) * (1.0 - tx) + height(ix + 1, iz + 1) * tx;
         Some((near * (1.0 - tz) + far * tz) * CELL)
@@ -242,33 +392,28 @@ impl Voxels {
 
     fn put(&mut self, x: i32, y: i32, z: i32, code: u8) {
         let ((cx, lx), (cy, ly), (cz, lz)) = (split(x), split(y), split(z));
-        if code == 0 {
-            if let Some(chunk) = self.chunks.get_mut(&(cx, cy, cz)) {
-                chunk[index(lx, ly, lz)] = 0;
-            }
-        } else {
-            let chunk = self.chunks.entry((cx, cy, cz)).or_insert_with(|| Box::new([0; CHUNK_CELLS]));
-            chunk[index(lx, ly, lz)] = code;
+        let key = (cx, cy, cz);
+        if code != 0 && !self.chunks.contains_key(&key) {
+            self.insert(key, Chunk::new(Arc::new([0; CHUNK_CELLS])));
+        }
+        if let Some(chunk) = self.chunks.get_mut(&key) {
+            Arc::make_mut(&mut chunk.cells)[index(lx, ly, lz)] = code;
         }
     }
 
     /// Drops the given chunks if they ended up empty. (Only the chunks an
     /// edit touched: looking over every chunk of a big map on each edit
     /// cost more than the edit.)
-    fn tidy(&mut self, touched: impl IntoIterator<Item = (i32, i32, i32)>) {
+    fn tidy(&mut self, touched: impl IntoIterator<Item = Key>) {
         for key in touched {
-            match self.chunks.get(&key) {
-                Some(c) if c.iter().all(|v| *v == 0) => {
+            if let Some(chunk) = self.chunks.get_mut(&key) {
+                if chunk.cells.iter().all(|v| *v == 0) {
                     self.chunks.remove(&key);
-                    self.prints.remove(&key);
-                }
-                Some(c) => {
-                    self.prints.insert(key, print_of(c));
-                }
-                None => {
-                    self.prints.remove(&key);
+                } else {
+                    chunk.look();
                 }
             }
+            self.log.note(self.version + 1, key);
         }
     }
 
@@ -335,14 +480,14 @@ impl Voxels {
             for cz in lo.2..=hi.2 {
                 for cx in lo.0..=hi.0 {
                     let key = (cx, cy, cz);
-                    let existed = self.chunks.contains_key(&key);
-                    if !fill_empty && !existed {
+                    let existing = self.cells(key);
+                    if !fill_empty && existing.is_none() {
                         continue;
                     }
+                    let mut cells: Option<Arc<Cells>> = None;
+                    let old = existing.unwrap_or(&[0; CHUNK_CELLS]);
                     let base = (cx * CHUNK, cy * CHUNK, cz * CHUNK);
                     let span = |lo: i32, hi: i32, start: i32| lo.max(start)..=hi.min(start + CHUNK - 1);
-                    let chunk = self.chunks.entry(key).or_insert_with(|| Box::new([0; CHUNK_CELLS]));
-                    let mut any = false;
                     for y in span(min.1, max.1, base.1) {
                         for z in span(min.2, max.2, base.2) {
                             for x in span(min.0, max.0, base.0) {
@@ -351,17 +496,18 @@ impl Voxels {
                                     (y - base.1) as usize,
                                     (z - base.2) as usize,
                                 );
-                                if let Some(code) = change((x, y, z), chunk[at])
-                                    && code != chunk[at]
+                                if let Some(code) = change((x, y, z), old[at])
+                                    && code != old[at]
                                 {
-                                    chunk[at] = code;
+                                    let cells = cells.get_or_insert_with(|| Arc::new(*old));
+                                    Arc::make_mut(cells)[at] = code;
                                     changed += 1;
-                                    any = true;
                                 }
                             }
                         }
                     }
-                    if any || !existed {
+                    if let Some(cells) = cells {
+                        self.insert(key, Chunk { cells, print: 0, water: false });
                         touched.push(key);
                     }
                 }
@@ -471,11 +617,16 @@ impl Voxels {
 
     /// Sets many cells at once (`None` empties one).
     pub fn set_cells(&mut self, cells: impl IntoIterator<Item = ((i32, i32, i32), Option<Material>)>) {
-        let mut touched = std::collections::BTreeSet::new();
+        let mut touched = Vec::new();
         for ((x, y, z), material) in cells {
             self.put(x, y, z, material.map_or(0, code_of));
-            touched.insert((x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)));
+            let key = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
+            if touched.last() != Some(&key) {
+                touched.push(key);
+            }
         }
+        touched.sort_unstable();
+        touched.dedup();
         self.tidy(touched);
         self.version += 1;
     }
@@ -511,8 +662,9 @@ impl Voxels {
     pub fn clear(&mut self) {
         if !self.chunks.is_empty() {
             self.chunks.clear();
-            self.prints.clear();
+            self.bounds = None;
             self.version += 1;
+            self.log = Log::new(self.version);
         }
     }
 
@@ -522,15 +674,14 @@ impl Voxels {
     }
 
     pub fn raw_chunks(&self) -> impl Iterator<Item = ((i32, i32, i32), &[u8])> + '_ {
-        self.chunks.iter().map(|(k, c)| (*k, &c[..]))
+        self.chunks.iter().map(|(k, c)| (*k, &c.cells[..]))
     }
 
     pub fn from_raw<'a>(chunks: impl IntoIterator<Item = ((i32, i32, i32), &'a [u8])>) -> Voxels {
         let mut out = Voxels::default();
         for (key, cells) in chunks {
             if let Ok(cells) = <[u8; CHUNK_CELLS]>::try_from(cells) {
-                out.prints.insert(key, print_of(&cells));
-                out.chunks.insert(key, Box::new(cells));
+                out.insert(key, Chunk::new(Arc::new(cells)));
             }
         }
         out
@@ -547,11 +698,8 @@ impl Voxels {
                         if out.chunks.contains_key(&key) {
                             continue;
                         }
-                        if let Some(cells) = self.chunks.get(&key) {
-                            out.chunks.insert(key, cells.clone());
-                            if let Some(print) = self.prints.get(&key) {
-                                out.prints.insert(key, *print);
-                            }
+                        if let Some(chunk) = self.chunks.get(&key) {
+                            out.insert(key, chunk.clone());
                         }
                     }
                 }
@@ -562,39 +710,42 @@ impl Voxels {
 
     /// A number that changes when a chunk's cells do (0 for an empty chunk).
     pub fn chunk_fingerprint(&self, chunk: (i32, i32, i32)) -> u64 {
-        match self.prints.get(&chunk) {
-            Some(print) => *print,
-            None => self.chunks.get(&chunk).map_or(0, |cells| print_of(cells)),
-        }
+        self.chunks.get(&chunk).map_or(0, |c| c.print)
     }
 
     /// What fills each cell of the cube `side` cells wide from `origin`,
-    /// row by row (index `(y * side + z) * side + x`). Read a chunk at a
-    /// time, which is many times quicker than asking cell by cell.
+    /// row by row (index `(y * side + z) * side + x`).
     pub fn cube(&self, origin: (i32, i32, i32), side: i32) -> Vec<Option<Material>> {
-        let side = side.max(0);
-        let n = side as usize;
-        let mut out = vec![None; n * n * n];
-        if n == 0 {
+        self.block(origin, [side; 3])
+    }
+
+    /// What fills each cell of the block `size` cells big from `origin`,
+    /// row by row (index `(y * size[2] + z) * size[0] + x`). Read a chunk at
+    /// a time, which is many times quicker than asking cell by cell.
+    pub fn block(&self, origin: (i32, i32, i32), size: [i32; 3]) -> Vec<Option<Material>> {
+        let size = size.map(|v| v.max(0));
+        let mut out = vec![None; size.iter().map(|v| *v as usize).product()];
+        if out.is_empty() {
             return out;
         }
-        let end = (origin.0 + side - 1, origin.1 + side - 1, origin.2 + side - 1);
-        let (lo, hi) = (split(origin.0).0, split(end.0).0);
+        let materials: [Option<Material>; 256] = std::array::from_fn(|code| material_of(code as u8));
+        let end = (origin.0 + size[0] - 1, origin.1 + size[1] - 1, origin.2 + size[2] - 1);
         for cy in split(origin.1).0..=split(end.1).0 {
             for cz in split(origin.2).0..=split(end.2).0 {
-                for cx in lo..=hi {
-                    let Some(cells) = self.chunks.get(&(cx, cy, cz)) else { continue };
-                    // The part of this chunk inside the cube, in world cells.
-                    let span = |c: i32, o: i32, e: i32| (c * CHUNK).max(o)..=(c * CHUNK + CHUNK - 1).min(e);
-                    for y in span(cy, origin.1, end.1) {
-                        for z in span(cz, origin.2, end.2) {
-                            let row = index(0, (y - cy * CHUNK) as usize, (z - cz * CHUNK) as usize);
-                            let at = (((y - origin.1) * side + (z - origin.2)) * side) as usize;
-                            for x in span(cx, origin.0, end.0) {
-                                let code = cells[row + (x - cx * CHUNK) as usize];
-                                if code != 0 {
-                                    out[at + (x - origin.0) as usize] = material_of(code);
-                                }
+                for cx in split(origin.0).0..=split(end.0).0 {
+                    let Some(cells) = self.cells((cx, cy, cz)) else { continue };
+                    // The part of this chunk inside the block, in world cells.
+                    let span = |c: i32, o: i32, e: i32| ((c * CHUNK).max(o), (c * CHUNK + CHUNK - 1).min(e));
+                    let (ys, zs, xs) =
+                        (span(cy, origin.1, end.1), span(cz, origin.2, end.2), span(cx, origin.0, end.0));
+                    let wide = (xs.1 - xs.0 + 1) as usize;
+                    for y in ys.0..=ys.1 {
+                        for z in zs.0..=zs.1 {
+                            let from = index(split(xs.0).1, split(y).1, split(z).1);
+                            let to = (((y - origin.1) * size[2] + (z - origin.2)) * size[0]
+                                + (xs.0 - origin.0)) as usize;
+                            for (o, code) in out[to..to + wide].iter_mut().zip(&cells[from..from + wide]) {
+                                *o = materials[usize::from(*code)];
                             }
                         }
                     }
@@ -606,7 +757,7 @@ impl Voxels {
 
     /// Every filled cell of one chunk, as world cell positions.
     pub fn cells_in_chunk(&self, chunk: (i32, i32, i32)) -> Vec<((i32, i32, i32), Material)> {
-        let Some(cells) = self.chunks.get(&chunk) else { return Vec::new() };
+        let Some(cells) = self.cells(chunk) else { return Vec::new() };
         let mut out = Vec::new();
         for y in 0..CHUNK as usize {
             for z in 0..CHUNK as usize {
@@ -630,11 +781,12 @@ impl Voxels {
     pub fn boxes_in(&self, min: Vec3, max: Vec3) -> Vec<(Vec3, Vec3)> {
         let (lo, hi) = (cell_at(min), cell_at(max));
         let mut out = Vec::new();
+        let mut near = Near::new(self);
         for y in lo.1..=hi.1 {
             for z in lo.2..=hi.2 {
                 let mut run: Option<i32> = None;
                 for x in lo.0..=hi.0 + 1 {
-                    let solid = x <= hi.0 && self.is_solid(x, y, z);
+                    let solid = x <= hi.0 && near.is_solid(x, y, z);
                     match (solid, run) {
                         (true, None) => run = Some(x),
                         (false, Some(start)) => {
@@ -656,22 +808,21 @@ impl Voxels {
     /// meets within `reach` studs: the distance, the face's outward normal and
     /// the cell. A ray starting inside a filled cell doesn't hit it.
     pub fn raycast(&self, origin: Vec3, dir: Vec3, reach: f32) -> Option<(f32, Vec3, (i32, i32, i32))> {
+        let (lo, hi) = self.bounds?;
         if self.chunks.is_empty() || ![origin.x, origin.y, origin.z].iter().all(|v| v.is_finite()) {
             return None;
         }
         let reach = reach.min(MOST_RAY_REACH) / CELL;
         let origin = origin * (1.0 / CELL);
         // Past the last chunk on the way out there is nothing to hit.
-        let (lo, hi) = self.chunks.keys().fold(
-            ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN)),
-            |(lo, hi), c| {
-                ((lo.0.min(c.0), lo.1.min(c.1), lo.2.min(c.2)), (hi.0.max(c.0), hi.1.max(c.1), hi.2.max(c.2)))
-            },
-        );
         let (lo, hi) = (
             (lo.0 * CHUNK, lo.1 * CHUNK, lo.2 * CHUNK),
             (hi.0 * CHUNK + CHUNK - 1, hi.1 * CHUNK + CHUNK - 1, hi.2 * CHUNK + CHUNK - 1),
         );
+        if !meets(origin, dir, reach, lo, hi) {
+            return None;
+        }
+        let mut near = Near::new(self);
         let leaving = |c: i32, s: i32, lo: i32, hi: i32| (s > 0 && c > hi) || (s < 0 && c < lo);
         let mut cell = (origin.x.floor() as i32, origin.y.floor() as i32, origin.z.floor() as i32);
         let step = |d: f32| {
@@ -719,7 +870,7 @@ impl Voxels {
             {
                 return None;
             }
-            if self.is_solid(cell.0, cell.1, cell.2) {
+            if near.is_solid(cell.0, cell.1, cell.2) {
                 return Some((t * CELL, normal, cell));
             }
         }
@@ -727,7 +878,9 @@ impl Voxels {
 
     /// As text, for saving and sending.
     pub fn encode(&self) -> String {
-        let chunks = self.encode_chunks(self.chunks.keys().copied());
+        let mut keys: Vec<Key> = self.chunks.keys().copied().collect();
+        keys.sort_unstable();
+        let chunks = self.encode_chunks(keys);
         if chunks.is_empty() { HEADER.to_owned() } else { format!("{HEADER};{chunks}") }
     }
 
@@ -737,7 +890,7 @@ impl Voxels {
         const AIR: [u8; CHUNK_CELLS] = [0; CHUNK_CELLS];
         let mut out = String::new();
         for (cx, cy, cz) in chunks {
-            let cells = self.chunks.get(&(cx, cy, cz)).map_or(&AIR, |c| &**c);
+            let cells = self.cells((cx, cy, cz)).unwrap_or(&AIR);
             if !out.is_empty() {
                 out.push(';');
             }
@@ -777,15 +930,12 @@ impl Voxels {
         });
         for key in named {
             match parts.chunks.remove(&key) {
-                Some(cells) => {
-                    self.prints.insert(key, print_of(&cells));
-                    self.chunks.insert(key, cells);
-                }
+                Some(chunk) => self.insert(key, chunk),
                 None => {
                     self.chunks.remove(&key);
-                    self.prints.remove(&key);
                 }
             }
+            self.log.note(self.version + 1, key);
         }
         self.version += 1;
     }
@@ -805,8 +955,8 @@ impl Voxels {
     fn shrunk(&self) -> Voxels {
         let n = CELL as i32;
         let mut counts: std::collections::HashMap<(i32, i32, i32), Vec<(u8, u32)>> = Default::default();
-        for (&(cx, cy, cz), cells) in &self.chunks {
-            for (i, &code) in cells.iter().enumerate().filter(|(_, c)| **c != 0) {
+        for (&(cx, cy, cz), chunk) in &self.chunks {
+            for (i, &code) in chunk.cells.iter().enumerate().filter(|(_, c)| **c != 0) {
                 let (x, z, y) = (i as i32 % CHUNK, (i as i32 / CHUNK) % CHUNK, i as i32 / (CHUNK * CHUNK));
                 let at = (
                     (cx * CHUNK + x).div_euclid(n),
@@ -828,6 +978,7 @@ impl Voxels {
             (total >= quarter).then(|| (at, material_of(most)))
         }));
         out.version = 1;
+        out.log = Log::new(1);
         out
     }
 
@@ -837,7 +988,7 @@ impl Voxels {
             let Some((at, runs)) = chunk.split_once(':') else { continue };
             let at: Vec<i32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
             let [cx, cy, cz] = at[..] else { continue };
-            let mut cells = Box::new([0u8; CHUNK_CELLS]);
+            let mut cells = [0u8; CHUNK_CELLS];
             let mut i: usize = 0;
             for run in runs.split(',') {
                 let (code, n) = match run.split_once('*') {
@@ -851,11 +1002,11 @@ impl Voxels {
                 i = end;
             }
             if cells.iter().any(|c| *c != 0) {
-                voxels.prints.insert((cx, cy, cz), print_of(&cells));
-                voxels.chunks.insert((cx, cy, cz), cells);
+                voxels.insert((cx, cy, cz), Chunk::new(Arc::new(cells)));
             }
         }
         voxels.version = 1;
+        voxels.log = Log::new(1);
         voxels
     }
 }
@@ -865,6 +1016,84 @@ mod tests {
     use super::*;
 
     const AXES: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+
+    #[test]
+    fn water_has_its_own_code() {
+        assert_eq!(code_of(Material::Water), WATER);
+        for code in 0..=255 {
+            let m = material_of(code);
+            assert_eq!(is_water_code(code), m == Some(Material::Water), "{code}");
+            assert_eq!(is_solid_code(code), m.is_some_and(|m| m != Material::Water), "{code}");
+        }
+    }
+
+    #[test]
+    fn changes_are_known_by_chunk() {
+        let mut v = Voxels::new();
+        v.set(1, 1, 1, Some(Material::Rock));
+        let mark = v.mark();
+        let since = |v: &Voxels, mark| v.changed_since(mark).map(|c| c.collect::<Vec<_>>());
+        assert_eq!(since(&v, mark), Some(vec![]));
+        v.set(20, 1, 1, Some(Material::Water));
+        v.set(1, 1, 1, None);
+        assert_eq!(since(&v, mark), Some(vec![(1, 0, 0), (0, 0, 0)]));
+        assert_eq!(v.water_chunks(), vec![(1, 0, 0)]);
+        assert_eq!(since(&v.clone(), mark), None);
+        let mark = v.mark();
+        for i in 0..MOST_LOGGED as i32 + 5 {
+            v.set(i, 1, 1, Some(Material::Rock));
+        }
+        assert_eq!(since(&v, mark), None);
+        let mark = v.mark();
+        v.clear();
+        assert_eq!(since(&v, mark), None);
+    }
+
+    #[test]
+    fn a_copy_keeps_its_cells_when_the_first_is_edited() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(8.0, 8.0, 8.0), 30.0, Some(Material::Rock));
+        let copy = v.clone();
+        v.fill_ball(Vec3::new(8.0, 8.0, 8.0), 12.0, None);
+        assert_eq!(v.get(2, 2, 2), None);
+        assert_eq!(copy.get(2, 2, 2), Some(Material::Rock));
+        assert_ne!(copy.chunk_fingerprint((0, 0, 0)), v.chunk_fingerprint((0, 0, 0)));
+    }
+
+    #[test]
+    fn a_ray_finds_what_a_slow_walk_finds() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(30.0, -8.0, 60.0), 50.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(200.0, 20.0, -40.0), 24.0, Some(Material::Water));
+        v.fill_ball(Vec3::new(260.0, 20.0, -40.0), 24.0, Some(Material::Grass));
+        let mut hits = 0;
+        for i in 0..400 {
+            let a = i as f32 * 0.7;
+            let from = Vec3::new(a.sin() * 300.0, 90.0 - i as f32 * 0.4, a.cos() * 300.0);
+            let to =
+                Vec3::new((i % 40) as f32 * 7.0, (i % 7) as f32 * 6.0 - 20.0, (i % 11) as f32 * 9.0 - 40.0);
+            let way = to - from;
+            let dir = way * (1.0 / way.length());
+            let hit = v.raycast(from, dir, 900.0);
+            let slow = (0..90_000).map(|k| k as f32 * 0.01).find(|t| {
+                let c = cell_at(from + dir * *t);
+                v.is_solid(c.0, c.1, c.2)
+            });
+            match (hit, slow) {
+                (Some((t, _, _)), Some(s)) => {
+                    assert!((t - s).abs() < 0.05, "{i}: {t} {s}");
+                    hits += 1;
+                }
+                (None, None) => {}
+                (Some((t, _, c)), None) => {
+                    let p = from + dir * t;
+                    panic!("{i}: only the ray hit {c:?} at {p:?}");
+                }
+                (None, Some(s)) => panic!("{i}: missed at {s}"),
+            }
+        }
+        assert!(hits > 100);
+    }
 
     #[test]
     fn a_cube_reads_what_get_reads() {
