@@ -71,6 +71,8 @@ mod seen;
 pub mod sensors;
 pub mod session;
 #[cfg(feature = "view")]
+mod shadow_hold;
+#[cfg(feature = "view")]
 pub mod skins;
 #[cfg(feature = "view")]
 pub mod sky_pictures;
