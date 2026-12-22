@@ -440,7 +440,8 @@ pub(crate) struct Host {
     /// When the running thread must have yielded by. Checked by the VM's interrupt.
     deadline: Rc<Cell<Option<Instant>>>,
     watchdog: std::sync::Arc<Watchdog>,
-    tweens: RefCell<Vec<TweenState>>,
+    tweens: RefCell<Tweens>,
+    playback_states: RefCell<foldhash::HashMap<&'static str, Value>>,
     /// Tweens whose script object was collected.
     tween_drops: Rc<RefCell<Vec<u64>>>,
     next_tween: Cell<u64>,
@@ -1136,7 +1137,7 @@ pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<I
         .borrow()
         .iter()
         .map(|(d, _)| *d)
-        .chain(host.tweens.borrow().iter().map(|t| t.instance))
+        .chain(host.tweens.borrow().list.iter().map(|t| t.instance))
         .collect();
     ids.iter()
         .copied()
@@ -2189,12 +2190,35 @@ enum TweenPhase {
 }
 
 /// `Enum.PlaybackState[name]`, from the enumerations the lenient layer adds.
-fn playback_state(lua: &Lua, name: &str) -> mlua::Result<Value> {
+fn playback_state(lua: &Lua, name: &'static str) -> mlua::Result<Value> {
+    if let Some(state) = host(lua).playback_states.borrow().get(name) {
+        return Ok(state.clone());
+    }
     let lookup: Function = lua
         .load("local name = ... return Enum.PlaybackState[name]")
         .set_name("=playback_state")
         .into_function()?;
-    lookup.call(name)
+    let state: Value = lookup.call(name)?;
+    host(lua).playback_states.borrow_mut().insert(name, state.clone());
+    Ok(state)
+}
+
+#[derive(Default)]
+struct Tweens {
+    list: Vec<TweenState>,
+    on: foldhash::HashMap<InstanceId, Vec<u64>>,
+}
+
+impl Tweens {
+    fn add(&mut self, tween: TweenState) {
+        self.on.entry(tween.instance).or_default().push(tween.id);
+        self.list.push(tween);
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut TweenState> {
+        let at = self.list.binary_search_by_key(&id, |t| t.id).ok()?;
+        self.list.get_mut(at)
+    }
 }
 
 struct TweenState {
@@ -2336,7 +2360,7 @@ fn create_tween(lua: &Lua, target: Value, info: Value, goals: Table) -> mlua::Re
     let host = host(lua);
     let tween = host.next_tween.get();
     host.next_tween.set(tween + 1);
-    host.tweens.borrow_mut().push(TweenState {
+    host.tweens.borrow_mut().add(TweenState {
         id: tween,
         instance: id,
         info,
@@ -2366,19 +2390,25 @@ fn forget_tweens(lua: &Lua) {
         let host = host(lua);
         let drops = std::mem::take(&mut *host.tween_drops.borrow_mut());
         let mut tweens = host.tweens.borrow_mut();
-        if !drops.is_empty() {
-            let drops: std::collections::HashSet<u64> = drops.into_iter().collect();
-            for t in tweens.iter_mut().filter(|t| drops.contains(&t.id)) {
+        for id in drops {
+            if let Some(t) = tweens.get_mut(id) {
                 t.orphan = true;
             }
         }
         let tree = host.tree.borrow();
         let mut removed = std::collections::HashSet::new();
-        tweens.retain(|t| {
+        let Tweens { list, on } = &mut *tweens;
+        list.retain(|t| {
             let keep =
                 !(t.orphan && t.phase != TweenPhase::Playing) && tree.is_destroyed(t.instance) == Ok(false);
             if !keep {
                 removed.insert(t.id);
+                if let Some(ids) = on.get_mut(&t.instance) {
+                    ids.retain(|id| *id != t.id);
+                    if ids.is_empty() {
+                        on.remove(&t.instance);
+                    }
+                }
             }
             keep
         });
@@ -2398,7 +2428,7 @@ impl LuaTween {
     fn with<R>(&self, lua: &Lua, f: impl FnOnce(&mut TweenState) -> R) -> Option<R> {
         let host = host(lua);
         let mut tweens = host.tweens.borrow_mut();
-        tweens.iter_mut().find(|t| t.id == self.0).map(f)
+        tweens.get_mut(self.0).map(f)
     }
 }
 
@@ -2462,7 +2492,9 @@ impl UserData for LuaTween {
                 let host = host(lua);
                 let mut tweens = host.tweens.borrow_mut();
                 let mut overridden = Vec::new();
-                for other in tweens.iter_mut().filter(|t| t.id != this.0 && t.instance == instance) {
+                let others = tweens.on.get(&instance).cloned().unwrap_or_default();
+                for id in others.into_iter().filter(|id| *id != this.0) {
+                    let Some(other) = tweens.get_mut(id) else { continue };
                     if matches!(other.phase, TweenPhase::Playing | TweenPhase::Paused) {
                         let before = other.goals.len();
                         other.goals.retain(|g| !targets.contains(&g.0));
@@ -2522,7 +2554,7 @@ fn step_tweens(lua: &Lua, dt: f64) {
     {
         let host = host(lua);
         let mut tweens = host.tweens.borrow_mut();
-        for t in tweens.iter_mut().filter(|t| t.phase == TweenPhase::Playing) {
+        for t in tweens.list.iter_mut().filter(|t| t.phase == TweenPhase::Playing) {
             t.elapsed += dt;
             let info = t.info;
             let active = t.elapsed - info.delay;
@@ -3034,7 +3066,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         destroys_seen: Cell::new(None),
         part_index: shares.part_index,
         server_voxels: RefCell::new(None),
-        tweens: RefCell::new(Vec::new()),
+        tweens: RefCell::default(),
+        playback_states: RefCell::default(),
         memory_limit: Cell::new(crate::device_memory_limit()),
         collect_at: Cell::new(None),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
