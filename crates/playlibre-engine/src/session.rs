@@ -220,6 +220,7 @@ pub(crate) struct Avatar {
     /// How far through a stride the character's walk is, in radians.
     pub(crate) stride: f32,
     pub(crate) moves: crate::animate::Moves,
+    pub(crate) body: crate::character::Body,
     /// Seconds left of swinging their tool.
     pub(crate) slash: f32,
     /// Whether their character stood on something, and was in water, last step.
@@ -274,6 +275,7 @@ impl Avatar {
             seating: Default::default(),
             stride: 0.0,
             moves: Default::default(),
+            body: Default::default(),
             slash: 0.0,
             was_grounded: false,
             was_wet: false,
@@ -673,7 +675,7 @@ impl PlaySession {
     }
 
     /// The avatar of the player on this computer.
-    fn local(&self) -> Option<usize> {
+    pub(crate) fn local(&self) -> Option<usize> {
         self.avatars.iter().position(|a| !a.remote)
     }
 
@@ -1128,7 +1130,7 @@ impl PlaySession {
         let anim = Some(self.runtime.animation_pose_over(character.humanoid, base).unwrap_or(base));
         let pose =
             crate::character::Pose { swing, sitting, holding: tool.is_some(), slash, anim, settle: false };
-        character.pose(&mut tree, pose);
+        character.pose_with(&mut tree, &mut avatar.body, pose);
         let Some(tool) = tool else {
             return;
         };
@@ -2526,9 +2528,9 @@ impl PlaySession {
             for part in self.breaking.hit(&tree, &result.touches, &before) {
                 self.breaking.shatter(&mut tree, &mut self.physics, part, None);
             }
-            for avatar in &self.avatars {
+            for avatar in &mut self.avatars {
                 if let Some(c) = avatar.character.filter(|c| !c.is_dead(&tree)) {
-                    c.follow(&mut tree);
+                    c.follow(&mut tree, &mut avatar.body);
                 }
             }
             let runtime = &self.runtime;
@@ -2540,14 +2542,14 @@ impl PlaySession {
             }
             crate::sensors::update(&mut tree, &self.physics);
             for avatar in &mut self.avatars {
-                avatar.seating.after_physics(&mut tree, avatar.character);
+                avatar.seating.after_physics(&mut tree, avatar.character, &mut avatar.body);
                 // Touching a free seat sits the character down.
                 if let Some(c) = avatar.character.filter(|c| !c.is_dead(&tree))
                     && avatar.seating.can_sit()
                     && let Some(seat) = crate::seat::touched_seat(&tree, c.root, &result.touches)
                 {
                     seat_changes.extend(avatar.seating.sit(&mut tree, c, seat));
-                    avatar.seating.after_physics(&mut tree, avatar.character);
+                    avatar.seating.after_physics(&mut tree, avatar.character, &mut avatar.body);
                 }
             }
             walks_ended.extend(ended);

@@ -18,7 +18,7 @@ use playlibre_instance::animation::{Clip, Pose, clip};
 use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue};
 
 use crate::bindings::{Signal, SignalKind, as_instance, fire, host, push_instance, require_class};
-use crate::keyframes::{CORE, Layer, Motion, blend, enum_number, from_sequence, id_key};
+use crate::keyframes::{CORE, Layer, Layers, Motion, blend, clip_moves, enum_number, from_sequence, id_key};
 use crate::names::animation as names;
 
 fn runtime_err(message: impl Into<String>) -> mlua::Error {
@@ -103,12 +103,11 @@ fn rank(priority: u32) -> i64 {
 struct ByHumanoid {
     /// The `tracks` it was made for: their count and the newest id then.
     made_for: (usize, u64),
-    places: std::collections::HashMap<InstanceId, Vec<usize>>,
+    places: foldhash::HashMap<InstanceId, Vec<usize>>,
 }
 
 impl Tracks {
-    /// The tracks `humanoid` plays.
-    fn of(&self, humanoid: InstanceId) -> impl Iterator<Item = &Track> {
+    fn of(&self, humanoid: InstanceId, mut visit: impl FnMut(&Track)) {
         let mut index = self.by_humanoid.borrow_mut();
         // Tracks are only ever added at the end (with a new id) or taken
         // out (making the list shorter), so these two tell a change.
@@ -120,8 +119,9 @@ impl Tracks {
                 index.places.entry(t.humanoid).or_default().push(i);
             }
         }
-        let places = index.places.get(&humanoid).cloned().unwrap_or_default();
-        places.into_iter().filter_map(|i| self.tracks.get(i))
+        for track in index.places.get(&humanoid).into_iter().flatten().filter_map(|i| self.tracks.get(*i)) {
+            visit(track);
+        }
     }
 }
 
@@ -551,8 +551,11 @@ fn from_file(lua: &Lua, id: &str, again: bool) -> Lookup {
     let key = id_key(id);
     let now = host.clock.get();
     let found = {
-        let mut tree = host.tree.borrow_mut();
-        host.animations.borrow_mut().files.find(&mut tree, id, &key, now, again)
+        let files = &mut host.animations.borrow_mut().files;
+        match host.tree.try_borrow_mut() {
+            Ok(mut tree) => files.find(&mut tree, id, &key, now, again),
+            Err(_) => files.later(id, &key, now),
+        }
     };
     match found {
         Found::Sequence(sequence) => match from_sequence(lua, sequence) {
@@ -744,23 +747,22 @@ fn reached_since(t: &mut Track, now: f64, out: &mut Vec<(u64, Reached)>) {
     }
 }
 
-fn layers(lua: &Lua, humanoid: InstanceId) -> Vec<Layer> {
+fn layers(lua: &Lua, humanoid: InstanceId) -> Layers {
     let host = host(lua);
     let now = host.clock.get();
-    let tracks = host.animations.borrow();
-    tracks
-        .of(humanoid)
-        .filter(|t| !t.clip.is_still())
-        .filter_map(|t| {
-            let weight = t.strength(now);
-            (weight > 0.0).then(|| Layer {
+    let mut layers = Layers::new();
+    host.animations.borrow().of(humanoid, |t| {
+        let weight = if t.clip.is_still() { 0.0 } else { t.strength(now) };
+        if weight > 0.0 {
+            layers.push(Layer {
                 rank: rank(t.priority),
                 weight,
                 pose: t.clip.sample(if t.looped { t.time(now) } else { t.time(now).min(t.clip.length) }),
                 moves: t.clip.moves,
-            })
-        })
-        .collect()
+            });
+        }
+    });
+    layers
 }
 
 /// How the animations playing on `humanoid` turn its limbs now, and
@@ -780,20 +782,23 @@ pub(crate) fn pose_over(lua: &Lua, humanoid: InstanceId, base: Pose) -> Option<P
     (!layers.is_empty()).then(|| blend(base, &mut layers))
 }
 
+pub fn sample_clip(clip: &Clip, time: f32, base: Pose) -> Option<Pose> {
+    let layer = Layer { rank: 0, weight: 1.0, pose: clip.sample(time), moves: clip_moves(clip) };
+    (!clip.keys.is_empty()).then(|| blend(base, &mut [layer]))
+}
+
 /// See [`crate::ScriptRuntime::sample_animation`].
 pub(crate) fn sample(lua: &Lua, id: &str, time: f32, base: Pose) -> Option<(Pose, f32)> {
-    let motion = match clip(id) {
-        Some(c) => Rc::new(Motion::built_in(c)),
-        None => {
-            let known = host(lua).animations.borrow().sequences.get(&id_key(id)).map(|s| s.1.clone());
-            match known {
-                Some(motion) => motion,
-                None => match from_file(lua, id, false) {
-                    Lookup::Motion(motion) => motion,
-                    Lookup::Waiting | Lookup::Missing => return None,
-                },
-            }
-        }
+    if let Some(clip) = clip(id) {
+        return sample_clip(clip, time, base).map(|p| (p, clip.length));
+    }
+    let known = host(lua).animations.borrow().sequences.get(&id_key(id)).map(|s| s.1.clone());
+    let motion = match known {
+        Some(motion) => motion,
+        None => match from_file(lua, id, false) {
+            Lookup::Motion(motion) => motion,
+            Lookup::Waiting | Lookup::Missing => return None,
+        },
     };
     if motion.is_still() {
         return None;

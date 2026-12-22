@@ -313,7 +313,10 @@ pub const CLIPS: &[Clip] = &[
 
 /// The built-in clip an animation id names, like `playlibre://wave`.
 pub fn clip(id: &str) -> Option<&'static Clip> {
-    let name = built_in_name(id)?;
+    clip_named(built_in_name(id)?)
+}
+
+pub fn clip_named(name: &str) -> Option<&'static Clip> {
     CLIPS.iter().find(|c| c.name == name)
 }
 

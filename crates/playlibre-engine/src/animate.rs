@@ -191,9 +191,8 @@ impl Moves {
         if !holding {
             return out;
         }
-        let id = id_of(tree, source, "toolnone");
-        if id != default_id("toolnone")
-            && let Some((p, _)) = runtime.sample_animation(&id, 0.0, out)
+        if let Some(id) = own_id(tree, source, "toolnone")
+            && let Some((p, _)) = runtime.sample_animation(id, 0.0, out)
         {
             return p;
         }
@@ -216,20 +215,17 @@ fn source(tree: &InstanceTree, model: InstanceId) -> Source {
     }
 }
 
-fn default_id(value: &str) -> String {
-    let clip = DEFAULTS.iter().find(|d| d.0 == value).map_or(value, |d| d.2);
-    format!("{BUILT_IN}{clip}")
+fn default_clip(value: &str) -> &str {
+    DEFAULTS.iter().find(|d| d.0 == value).map_or(value, |d| d.2)
 }
 
-/// The id of the animation the script keeps under `value`.
-fn id_of(tree: &InstanceTree, source: Source, value: &str) -> String {
-    let Source::Script(script) = source else { return default_id(value) };
-    let found = tree.find_first_child(script, value).ok().flatten().and_then(|holder| {
-        let children = tree.children(holder).ok()?;
-        let anim = children.iter().find(|c| tree.class(**c) == Ok(ClassKind::Animation))?;
-        tree.get_string(*anim, Property::AnimationId).filter(|id| !id.trim().is_empty())
-    });
-    found.unwrap_or_else(|| default_id(value))
+fn own_id<'a>(tree: &'a InstanceTree, source: Source, value: &str) -> Option<&'a str> {
+    let Source::Script(script) = source else { return None };
+    let holder = tree.find_first_child(script, value).ok().flatten()?;
+    let anim = tree.children(holder).ok()?.iter().find(|c| tree.class(**c) == Ok(ClassKind::Animation))?;
+    let id = tree.get_str(*anim, Property::AnimationId)?;
+    let usual = id.trim().is_empty() || id.strip_prefix(BUILT_IN) == Some(default_clip(value));
+    (!usual).then_some(id)
 }
 
 /// The move kept under `value`, `time` seconds in, over `base`. `None`
@@ -242,15 +238,14 @@ fn play(
     time: f32,
     base: Pose,
 ) -> Option<Pose> {
-    let id = id_of(tree, source, value);
-    let default = default_id(value);
-    if id != default
-        && let Some((p, _)) = runtime.sample_animation(&id, time, base)
+    if let Some(id) = own_id(tree, source, value)
+        && let Some((p, _)) = runtime.sample_animation(id, time, base)
     {
         return Some(p);
     }
     if matches!(value, "walk" | "sit") {
         return None;
     }
-    runtime.sample_animation(&default, time, base).map(|(p, _)| p)
+    let clip = playlibre_instance::animation::clip_named(default_clip(value))?;
+    playlibre_script::sample_clip(clip, time, base)
 }

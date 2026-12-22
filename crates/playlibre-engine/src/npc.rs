@@ -9,7 +9,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
 use playlibre_script::names;
 
-use crate::character::{CharacterInput, drive};
+use crate::character::{Body, CharacterInput, Limbs, drive};
 use crate::physics::Physics;
 
 /// How long a walk may take before it gives up, in seconds.
@@ -34,13 +34,55 @@ pub struct Pose {
     dir: Vec3,
 }
 
+#[derive(Debug, Default)]
+struct Walker {
+    stride: f32,
+    body: Body,
+    made: Option<Made>,
+}
+
+#[derive(Debug)]
+struct Made {
+    state: (u64, u64),
+    model: InstanceId,
+    rig: Option<(InstanceId, Limbs)>,
+    others: Vec<InstanceId>,
+}
+
+impl Made {
+    fn state(tree: &InstanceTree, model: InstanceId) -> (u64, u64) {
+        let children = tree.children(model).unwrap_or(&[]);
+        let newest = children.iter().filter_map(|c| tree.still_revision(*c).ok()).max();
+        (tree.workspace_structure(), newest.unwrap_or(0))
+    }
+
+    fn find(tree: &InstanceTree, model: InstanceId, root: InstanceId, state: (u64, u64)) -> Self {
+        let rig = crate::character::find_rig(tree, model);
+        let mut others = Vec::new();
+        let _ = tree.visit_descendants(model, |part| {
+            let posed = part == root
+                || rig.is_some_and(|(head, limbs)| {
+                    part == head
+                        || limbs.parts().contains(&part)
+                        || crate::character::sits_on_head(tree, part)
+                });
+            if tree.class(part).is_ok_and(|c| c.is_a(ClassKind::Part))
+                && !posed
+                && !in_tool(tree, part, model)
+            {
+                others.push(part);
+            }
+        });
+        Self { state, model, rig, others }
+    }
+}
+
 /// Where every humanoid is walking to, and which have died.
 #[derive(Debug, Default)]
 pub struct Npcs {
     walks: HashMap<InstanceId, Walk>,
     dead: HashSet<InstanceId>,
-    /// How far through a stride each walking model is, for swinging its limbs.
-    strides: HashMap<InstanceId, f32>,
+    bodies: HashMap<InstanceId, Walker>,
 }
 
 /// How the animations playing on a humanoid turn its limbs, if any play.
@@ -168,33 +210,35 @@ impl Npcs {
                 );
             }
             // A model with a body walks properly: limbs swing as it goes.
-            let rig = crate::character::find_rig(tree, pose.model);
-            if let Some((head, limbs)) = rig {
+            let walker = self.bodies.entry(pose.humanoid).or_default();
+            let state = Made::state(tree, pose.model);
+            let made = match &mut walker.made {
+                Some(made) if made.state == state && made.model == pose.model => made,
+                made => made.insert(Made::find(tree, pose.model, pose.root, state)),
+            };
+            if let Some((head, limbs)) = made.rig {
                 let moved = Vec3::new(new_pos.x - pose.pos.x, 0.0, new_pos.z - pose.pos.z).length();
-                let stride = self.strides.entry(pose.humanoid).or_insert(0.0);
-                *stride = crate::character::stride_after(*stride, moved, dt);
-                let swing = crate::character::swing_for(*stride);
+                walker.stride = crate::character::stride_after(walker.stride, moved, dt);
+                let swing = crate::character::swing_for(walker.stride);
                 let walk = crate::character::walk_pose(swing, false);
-                crate::character::pose_rig(
+                crate::character::pose_body(
                     tree,
+                    &mut walker.body,
                     pose.root,
                     head,
                     &limbs,
                     crate::character::Pose { swing, anim: anim(pose.humanoid, walk), ..Default::default() },
                 );
             }
-            let posed: Vec<InstanceId> = rig
-                .map(|(head, limbs)| std::iter::once(head).chain(limbs.parts()).collect())
-                .unwrap_or_default();
-            for part in tree.descendants_of_class(pose.model, ClassKind::Part) {
-                // Tools are placed by the tool code, not carried; the body is posed above.
-                if part == pose.root || in_tool(tree, part, pose.model) || posed.contains(&part) {
-                    continue;
-                }
+            let still = new_pos == pose.pos && new_yaw == pose.yaw;
+            for &part in &made.others {
                 let Some(p) = tree.get_vec3(part, Property::Position) else { continue };
-                let moved = new_pos + turn.apply(p - pose.pos);
                 let _ = tree.set(part, Property::Anchored, PropertyValue::Bool(true));
                 let _ = tree.set(part, Property::CanCollide, PropertyValue::Bool(false));
+                if still {
+                    continue;
+                }
+                let moved = new_pos + turn.apply(p - pose.pos);
                 let _ = tree.set(part, Property::Position, PropertyValue::Vec3(moved));
                 if new_yaw != pose.yaw {
                     let o = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
@@ -202,6 +246,10 @@ impl Npcs {
                     let _ = tree.set(part, Property::Orientation, PropertyValue::Vec3(turned));
                 }
             }
+        }
+        let roots: HashMap<InstanceId, InstanceId> = poses.iter().map(|p| (p.humanoid, p.root)).collect();
+        if self.bodies.len() > roots.len() {
+            self.bodies.retain(|h, _| roots.contains_key(h));
         }
 
         let mut finished = Vec::new();
@@ -215,8 +263,7 @@ impl Npcs {
                 }
             }
         }
-        finished
-            .extend(self.finish_walks(tree, dt, |h| poses.iter().find(|p| p.humanoid == h).map(|p| p.root)));
+        finished.extend(self.finish_walks(tree, dt, |h| roots.get(&h).copied()));
         (finished, died)
     }
 

@@ -7,7 +7,7 @@
 
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
 
-use crate::character::{BODY_SIZE, Character, CharacterInput};
+use crate::character::{BODY_SIZE, Body, Character, CharacterInput};
 use crate::physics::Physics;
 use crate::weld;
 
@@ -166,7 +166,7 @@ impl Seating {
     }
 
     /// After physics: puts the sitting character on its seat.
-    pub fn after_physics(&self, tree: &mut InstanceTree, character: Option<Character>) {
+    pub fn after_physics(&self, tree: &mut InstanceTree, character: Option<Character>, body: &mut Body) {
         let (Some(character), Some(seat)) = (character, self.seat) else { return };
         let (Some(pos), Some(size)) =
             (tree.get_vec3(seat, Property::Position), tree.get_vec3(seat, Property::Size))
@@ -178,7 +178,7 @@ impl Seating {
         let _ = tree.set(character.root, Property::Position, PropertyValue::Vec3(pos + up));
         let facing = PropertyValue::Vec3(Vec3::new(0.0, o.y, 0.0));
         let _ = tree.set(character.root, Property::Orientation, facing);
-        character.follow(tree);
+        character.follow(tree, body);
     }
 
     /// Whether the character may sit down now (it isn't sitting and didn't just get up).

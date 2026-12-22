@@ -65,6 +65,7 @@ use mlua::Lua;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, KeyCode, Property, PropertyValue, Vec3};
 
 pub use anim_files::{AnimationFile, set_animation_files, set_animation_reader};
+pub use animation::sample_clip;
 pub use debugger::{Frame, Pause, Step};
 #[cfg(not(target_arch = "wasm32"))]
 pub use kept::set_script_cache;

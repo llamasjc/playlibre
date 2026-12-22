@@ -166,11 +166,35 @@ fn add_body_colors(tree: &mut InstanceTree, model: InstanceId, look: &Look) {
     }
 }
 
+fn on_head(tree: &InstanceTree, part: InstanceId) -> Option<(Vec3, Rotation)> {
+    let attribute = |name| match tree.get_attribute(part, name) {
+        Ok(Some(PropertyValue::Vec3(v))) => Some(v),
+        _ => None,
+    };
+    let offset = attribute(names::HEAD_OFFSET)?;
+    let tilt = attribute(names::HEAD_ORIENTATION).unwrap_or_default();
+    Some((offset, Rotation::from_orientation(tilt)))
+}
+
+pub(crate) fn sits_on_head(tree: &InstanceTree, part: InstanceId) -> bool {
+    tree.parent(part).ok().flatten().is_some_and(|p| tree.class(p) == Ok(ClassKind::Accessory))
+        && matches!(tree.get_attribute(part, names::HEAD_OFFSET), Ok(Some(PropertyValue::Vec3(_))))
+}
+
 /// Colours the head and limbs from the model's body colours, and puts
 /// its accessories' parts on the head, turned the way it is.
-fn dress(tree: &mut InstanceTree, model: InstanceId, head: InstanceId, limbs: &Limbs) {
-    let Ok(children) = tree.children(model).map(<[InstanceId]>::to_vec) else { return };
-    for child in children {
+fn dress(
+    tree: &mut InstanceTree,
+    hats: &mut Vec<HatRead>,
+    model: InstanceId,
+    head: InstanceId,
+    limbs: &Limbs,
+) {
+    let child_at = |tree: &InstanceTree, of, i| tree.children(of).ok().and_then(|c| c.get(i).copied());
+    let mut hat = 0;
+    let mut n = 0;
+    while let Some(child) = child_at(tree, model, n) {
+        n += 1;
         match tree.class(child) {
             Ok(ClassKind::BodyColors) => {
                 for (property, part) in [
@@ -194,16 +218,19 @@ fn dress(tree: &mut InstanceTree, model: InstanceId, head: InstanceId, limbs: &L
                 let turn = Rotation::from_orientation(
                     tree.get_vec3(head, Property::Orientation).unwrap_or_default(),
                 );
-                let parts = tree.children(child).map(<[InstanceId]>::to_vec).unwrap_or_default();
-                for part in parts {
-                    let attribute = |name| match tree.get_attribute(part, name) {
-                        Ok(Some(PropertyValue::Vec3(v))) => Some(v),
-                        _ => None,
-                    };
-                    let Some(offset) = attribute(names::HEAD_OFFSET) else { continue };
-                    let tilt = attribute(names::HEAD_ORIENTATION).unwrap_or_default();
+                let mut i = 0;
+                while let Some(part) = child_at(tree, child, i) {
+                    i += 1;
+                    let still = tree.still_revision(part).unwrap_or(0);
+                    if hats.get(hat).is_none_or(|h| (h.part, h.still) != (part, still)) {
+                        hats.truncate(hat);
+                        hats.push(HatRead { part, still, on: on_head(tree, part) });
+                    }
+                    let on = hats[hat].on;
+                    hat += 1;
+                    let Some((offset, tilt)) = on else { continue };
                     let pos = at + turn.apply(offset * k);
-                    let orientation = (turn * Rotation::from_orientation(tilt)).to_orientation();
+                    let orientation = (turn * tilt).to_orientation();
                     let _ = tree.set_pose(part, pos, orientation);
                 }
             }
@@ -416,50 +443,141 @@ fn place_at(tree: &mut InstanceTree, id: InstanceId, cf: CFrame) {
     let _ = tree.set_pose(id, cf.pos, cf.rot.to_orientation());
 }
 
-/// Puts `part1` where the joint `name` in `holder` holds it on a part at
-/// `part0`, with the body turned by `r` about the joint (in the body's
-/// own axes). Returns where it went, or nothing if the joint is gone or
-/// switched off, or holds something else.
+#[derive(Debug, Clone, Copy)]
+struct JointRead {
+    joint: InstanceId,
+    still: u64,
+    part1: Option<InstanceId>,
+    before: CFrame,
+    after: CFrame,
+    scripted: bool,
+}
+
+impl JointRead {
+    fn new(tree: &InstanceTree, joint: InstanceId, still: u64, rest: Rotation) -> Self {
+        let on = tree.class(joint) == Ok(ClassKind::Motor6D)
+            && tree.get_bool(joint, Property::Enabled) != Some(false);
+        let script =
+            match (tree.get_extra(joint, "TransformPosition"), tree.get_extra(joint, "TransformOrientation"))
+            {
+                (Ok(Some(PropertyValue::Vec3(p))), Ok(Some(PropertyValue::Vec3(o)))) => {
+                    Some(CFrame::new(p, Rotation::from_orientation(o)))
+                }
+                _ => None,
+            };
+        let angle = tree.get_number(joint, Property::CurrentAngle).unwrap_or(0.0) as f32;
+        let turn = CFrame::new(Vec3::ZERO, Rotation::about_z(angle));
+        let before = crate::weld::joint_offset(tree, joint, false) * turn;
+        let after = crate::weld::joint_offset(tree, joint, true).inverse();
+        let (before, after) = match script {
+            Some(script) => (before * script, after),
+            None => {
+                (before * CFrame::new(Vec3::ZERO, rest.transpose()), CFrame::new(Vec3::ZERO, rest) * after)
+            }
+        };
+        Self {
+            joint,
+            still,
+            part1: tree.get_ref(joint, Property::Part1).filter(|_| on),
+            before,
+            after,
+            scripted: script.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HatRead {
+    part: InstanceId,
+    still: u64,
+    on: Option<(Vec3, Rotation)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Body {
+    root: Option<InstanceId>,
+    joints: [Option<JointRead>; 6],
+    hats: Vec<HatRead>,
+    last: Option<(Vec3, f32, Pose)>,
+    scripted: bool,
+    seen: Option<u64>,
+}
+
+impl Body {
+    fn pose(&self, root: InstanceId) -> Pose {
+        self.last.filter(|_| self.root == Some(root)).map_or(Pose::default(), |l| l.2)
+    }
+}
+
+fn body_state(tree: &InstanceTree, model: InstanceId, root: InstanceId, limbs: &Limbs) -> u64 {
+    let mut h = 0u64;
+    let mut add = |id: InstanceId, revision: Result<u64, playlibre_instance::TreeError>| {
+        let n = id.to_bits() ^ revision.unwrap_or(0).rotate_left(17);
+        h = (h.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    };
+    let children = |id: InstanceId| tree.children(id).unwrap_or(&[]);
+    for holder in [root, limbs.torso] {
+        for &id in children(holder) {
+            add(id, tree.still_revision(id));
+        }
+    }
+    for &id in children(model) {
+        match tree.class(id) {
+            Ok(ClassKind::Humanoid) => {}
+            Ok(ClassKind::Accessory) => {
+                add(id, tree.still_revision(id));
+                for &part in children(id) {
+                    add(part, tree.revision(part));
+                }
+            }
+            Ok(c) if c.is_physical() && id != root => add(id, tree.revision(id)),
+            _ => add(id, tree.still_revision(id)),
+        }
+    }
+    h
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    slot: usize,
+    joint: Option<InstanceId>,
+    part1: InstanceId,
+}
+
+fn rest_turns() -> &'static [Rotation; 6] {
+    static RESTS: std::sync::OnceLock<[Rotation; 6]> = std::sync::OnceLock::new();
+    RESTS.get_or_init(|| joints::ALL.map(|n| joint_rest(n).map_or(Rotation::IDENTITY, |(c0, _)| c0.rot)))
+}
+
 fn joint_place(
     tree: &mut InstanceTree,
-    joint: Option<InstanceId>,
-    name: &str,
-    part1: InstanceId,
+    body: &mut Body,
+    hold: Hold,
     part0: CFrame,
     r: Rotation,
     settle: bool,
 ) -> Option<CFrame> {
-    let joint = joint?;
-    if tree.class(joint) != Ok(ClassKind::Motor6D)
-        || tree.get_ref(joint, Property::Part1) != Some(part1)
-        || tree.get_bool(joint, Property::Enabled) == Some(false)
-    {
+    let joint = hold.joint?;
+    let still = tree.still_revision(joint).ok()?;
+    let read = match &body.joints[hold.slot] {
+        Some(read) if read.joint == joint && read.still == still => *read,
+        _ => *body.joints[hold.slot].insert(JointRead::new(tree, joint, still, rest_turns()[hold.slot])),
+    };
+    if read.part1 != Some(hold.part1) {
         return None;
     }
-    let c0 = crate::weld::joint_offset(tree, joint, false);
-    let c1 = crate::weld::joint_offset(tree, joint, true);
-    // The turn in the joint's own axes (those it has at rest), so it stays
-    // the same whatever a script does to C0.
-    let rest = joint_rest(name).map_or(Rotation::IDENTITY, |(c0, _)| c0.rot);
-    let script = match tree.get_extra(joint, "TransformPosition") {
-        Ok(Some(PropertyValue::Vec3(p))) => match tree.get_extra(joint, "TransformOrientation") {
-            Ok(Some(PropertyValue::Vec3(o))) => Some(CFrame::new(p, Rotation::from_orientation(o))),
-            _ => None,
-        },
-        _ => None,
-    };
     // As on the reference platform, a script's Transform holds for the frame it was set in:
     // scripts that pose a joint set it every frame.
-    if script.is_some() && !settle {
-        let _ = tree.set_extra(joint, "TransformPosition", None);
-        let _ = tree.set_extra(joint, "TransformOrientation", None);
+    if read.scripted {
+        body.scripted = true;
+        if !settle {
+            let _ = tree.set_extra(joint, "TransformPosition", None);
+            let _ = tree.set_extra(joint, "TransformOrientation", None);
+        }
     }
-    // A Transform a script set takes over from the walk and animations.
-    let transform = script.unwrap_or_else(|| CFrame::new(Vec3::ZERO, rest.transpose() * r * rest));
-    let angle = tree.get_number(joint, Property::CurrentAngle).unwrap_or(0.0) as f32;
-    let turn = CFrame::new(Vec3::ZERO, Rotation::about_z(angle)) * transform;
-    let cf = part0 * c0 * turn * c1.inverse();
-    place_at(tree, part1, cf);
+    let r = if read.scripted { Rotation::IDENTITY } else { r };
+    let cf = part0 * read.before * CFrame::new(Vec3::ZERO, r) * read.after;
+    place_at(tree, hold.part1, cf);
     Some(cf)
 }
 
@@ -528,8 +646,34 @@ impl Limbs {
 
 /// Puts the head and limbs around `root` (facing its yaw) in `pose`.
 pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, limbs: &Limbs, pose: Pose) {
+    pose_body(tree, &mut Body::default(), root, head, limbs, pose);
+}
+
+pub fn pose_body(
+    tree: &mut InstanceTree,
+    body: &mut Body,
+    root: InstanceId,
+    head: InstanceId,
+    limbs: &Limbs,
+    pose: Pose,
+) {
     let Some(at) = tree.get_vec3(root, Property::Position) else { return };
     let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
+    if body.root != Some(root) {
+        *body = Body { root: Some(root), ..Body::default() };
+    }
+    let model = tree.parent(root).ok().flatten();
+    let now = (at, yaw, Pose { settle: false, ..pose });
+    let again = body.last == Some(now);
+    if again
+        && let Some(model) = model
+        && body.seen.is_some_and(|seen| seen == body_state(tree, model, root, limbs))
+    {
+        return;
+    }
+    body.last = Some(now);
+    body.seen = None;
+    body.scripted = false;
     let turn = Rotation::about_y(yaw.to_radians());
     let anim = pose.anim;
     let legs_of = |a: &playlibre_instance::animation::Pose| {
@@ -565,32 +709,29 @@ pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, lim
     // script took out leaves its part where it is.
     let root_cf = CFrame::new(at, turn);
     let settle = pose.settle;
+    let hold = |slot, joint, part1| Hold { slot, joint, part1 };
     let root_joint = tree.find_first_child(root, joints::ROOT).ok().flatten();
-    let torso = joint_place(tree, root_joint, joints::ROOT, limbs.torso, root_cf, Rotation::IDENTITY, settle);
+    let torso =
+        joint_place(tree, body, hold(0, root_joint, limbs.torso), root_cf, Rotation::IDENTITY, settle);
     let torso_cf = torso.or_else(|| part_cframe(tree, limbs.torso));
     let mut head_cf = None;
     if let Some(torso_cf) = torso_cf {
         let [neck_joint, left_shoulder, right_shoulder, left_hip, right_hip] =
             torso_joints(tree, limbs.torso);
-        head_cf = joint_place(tree, neck_joint, joints::NECK, head, torso_cf, neck, settle);
-        joint_place(tree, left_shoulder, joints::LEFT_SHOULDER, limbs.left_arm, torso_cf, left_arm, settle);
-        joint_place(
-            tree,
-            right_shoulder,
-            joints::RIGHT_SHOULDER,
-            limbs.right_arm,
-            torso_cf,
-            right_arm,
-            settle,
-        );
-        joint_place(tree, left_hip, joints::LEFT_HIP, limbs.left_leg, torso_cf, left_leg, settle);
-        joint_place(tree, right_hip, joints::RIGHT_HIP, limbs.right_leg, torso_cf, right_leg, settle);
+        head_cf = joint_place(tree, body, hold(1, neck_joint, head), torso_cf, neck, settle);
+        joint_place(tree, body, hold(2, left_shoulder, limbs.left_arm), torso_cf, left_arm, settle);
+        joint_place(tree, body, hold(3, right_shoulder, limbs.right_arm), torso_cf, right_arm, settle);
+        joint_place(tree, body, hold(4, left_hip, limbs.left_leg), torso_cf, left_leg, settle);
+        joint_place(tree, body, hold(5, right_hip, limbs.right_leg), torso_cf, right_leg, settle);
     }
     if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
         place_eyes(tree, head_cf, rig_scale(tree, head), limbs);
     }
-    if let Ok(Some(model)) = tree.parent(root) {
-        dress(tree, model, head, limbs);
+    if let Some(model) = model {
+        dress(tree, &mut body.hats, model, head, limbs);
+        if again && !body.scripted {
+            body.seen = Some(body_state(tree, model, root, limbs));
+        }
     }
 }
 
@@ -636,7 +777,7 @@ pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<Instance
     let Some((head, limbs)) = find_rig(tree, model) else { return Vec::new() };
     let Some(head_cf) = part_cframe(tree, head) else { return Vec::new() };
     place_eyes(tree, head_cf, rig_scale(tree, head), &limbs);
-    dress(tree, model, head, &limbs);
+    dress(tree, &mut Vec::new(), model, head, &limbs);
     let mut on_head = vec![limbs.left_eye, limbs.right_eye];
     for accessory in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {
         if tree.class(accessory) != Ok(ClassKind::Accessory) {
@@ -854,6 +995,10 @@ impl Character {
         pose_rig(tree, self.root, self.head, &self.limbs, pose);
     }
 
+    pub fn pose_with(&self, tree: &mut InstanceTree, body: &mut Body, pose: Pose) {
+        pose_body(tree, body, self.root, self.head, &self.limbs, pose);
+    }
+
     /// Whether the character has died: no health left, or a script took it apart.
     pub fn is_dead(&self, tree: &InstanceTree) -> bool {
         let gone = |id| !tree.exists(id) || tree.is_destroyed(id).unwrap_or(true);
@@ -908,10 +1053,11 @@ impl Character {
         }
     }
 
-    /// Keeps the body on the root, standing straight. Call after
+    /// Keeps the body on the root, as it was last posed. Call after
     /// [`Physics::step`]; the session poses it properly later in the frame.
-    pub fn follow(&self, tree: &mut InstanceTree) {
-        self.pose(tree, Pose { settle: true, ..Pose::default() });
+    pub fn follow(&self, tree: &mut InstanceTree, body: &mut Body) {
+        let pose = Pose { settle: true, ..body.pose(self.root) };
+        self.pose_with(tree, body, pose);
     }
 }
 

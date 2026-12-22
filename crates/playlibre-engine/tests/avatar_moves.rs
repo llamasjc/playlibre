@@ -1,4 +1,5 @@
 use playlibre_engine::CharacterInput;
+use playlibre_engine::character::{Character, Look, wear};
 use playlibre_engine::session::{PlaySession, start_on};
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3};
 
@@ -87,4 +88,103 @@ fn walking_speed_reads_the_same_at_a_low_frame_rate() {
         let speed = (v.x * v.x + v.z * v.z).sqrt();
         assert!((speed - 16.0).abs() < 0.5, "{fps} fps: {speed}");
     }
+}
+
+#[test]
+fn an_animation_that_is_not_there_plays_the_usual_one() {
+    let mut session = session();
+    session
+        .runtime()
+        .run(
+            "t",
+            r#"game:GetService("Players"):GetPlayers()[1].Character.Animate.jump.JumpAnim.AnimationId = "rbxassetid://99""#,
+        )
+        .unwrap();
+    let rest = arm_lift(&session);
+    let lift = jump_lift(&mut session);
+    assert!(lift > rest + 1.0, "{rest} {lift}");
+}
+
+fn npc(session: &mut PlaySession) -> Character {
+    session
+        .runtime()
+        .run(
+            "npc",
+            r#"
+            local me = game:GetService("Players"):GetPlayers()[1].Character
+            me.Archivable = true
+            local npc = me:Clone()
+            npc.Name = "Npc"
+            npc:PivotTo(CFrame.new(20, 3, 20))
+            npc.Parent = workspace
+            "#,
+        )
+        .unwrap();
+    let model = {
+        let tree = session.runtime().tree().borrow();
+        tree.find_first_child(tree.workspace(), "Npc").unwrap().unwrap()
+    };
+    let mut tree = session.runtime().tree().borrow_mut();
+    let hat = Look { hat: playlibre_engine::character::Hat::Crown, ..Look::for_player(1) };
+    wear(&mut tree, model, &hat);
+    Character::from_model(&tree, model).unwrap()
+}
+
+#[test]
+fn standing_bodies_are_left_alone_until_something_changes() {
+    let mut session = session();
+    let npc = npc(&mut session);
+    let step = |session: &mut PlaySession, n: usize| {
+        for _ in 0..n {
+            session.step(DT, CharacterInput::default());
+        }
+    };
+    step(&mut session, 60);
+    let revisions = |session: &PlaySession| -> Vec<u64> {
+        let tree = session.runtime().tree().borrow();
+        npc.limbs.parts().iter().map(|p| tree.revision(*p).unwrap()).collect()
+    };
+    let before = revisions(&session);
+    step(&mut session, 10);
+    assert_eq!(before, revisions(&session));
+
+    let height = |session: &PlaySession, id| {
+        session.runtime().tree().borrow().get_vec3(id, Property::Position).unwrap().y
+    };
+    let rest = height(&session, npc.limbs.right_arm);
+    let lift = |angle: f32| {
+        format!(r#"workspace.Npc.Torso["Right Shoulder"].Transform = CFrame.Angles(0, 0, {angle})"#)
+    };
+    session.runtime().run("t", &lift(1.5)).unwrap();
+    step(&mut session, 1);
+    assert!(height(&session, npc.limbs.right_arm) > rest + 0.4);
+    step(&mut session, 2);
+    assert!((height(&session, npc.limbs.right_arm) - rest).abs() < 0.01);
+
+    let set = r#"workspace.Npc["Left Arm"].Position += Vector3.new(0, 5, 0)"#;
+    let left = height(&session, npc.limbs.left_arm);
+    session.runtime().run("t", set).unwrap();
+    step(&mut session, 1);
+    assert!((height(&session, npc.limbs.left_arm) - left).abs() < 0.01);
+}
+
+#[test]
+fn hats_stay_on_walking_heads() {
+    let mut session = session();
+    let npc = npc(&mut session);
+    let gap = |session: &PlaySession| {
+        let tree = session.runtime().tree().borrow();
+        let at = |id| tree.get_vec3(id, Property::Position).unwrap();
+        let crown = tree.find_first_child_of_class(npc.model, ClassKind::Accessory).unwrap().unwrap();
+        (at(tree.children(crown).unwrap()[0]) - at(npc.head)).length()
+    };
+    for _ in 0..30 {
+        session.step(DT, CharacterInput::default());
+    }
+    let still = gap(&session);
+    session.runtime().run("t", "workspace.Npc.Humanoid:MoveTo(Vector3.new(20, 0, -40))").unwrap();
+    for _ in 0..30 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert!((gap(&session) - still).abs() < 0.01, "{still} {}", gap(&session));
 }

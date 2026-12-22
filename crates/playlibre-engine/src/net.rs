@@ -5242,7 +5242,7 @@ impl PlaySession {
                     let seq = message.get("seq").and_then(Json::as_u64).unwrap_or(0);
                     let pos = vec3_from(message.get("pos"));
                     let yaw = message.get("yaw").and_then(Json::as_f64).unwrap_or(0.0) as f32;
-                    if let (Some(pos), Some(c)) = (pos, self.character()) {
+                    if let (Some(pos), Some(c), Some(local)) = (pos, self.character(), self.local()) {
                         let mut t = tree.borrow_mut();
                         let _ = t.set(c.root, Property::Position, PropertyValue::Vec3(pos));
                         let _ = t.set(
@@ -5250,7 +5250,7 @@ impl PlaySession {
                             Property::Orientation,
                             PropertyValue::Vec3(Vec3::new(0.0, yaw, 0.0)),
                         );
-                        c.follow(&mut t);
+                        c.follow(&mut t, &mut self.avatars[local].body);
                         self.physics.set_velocity(c.root, Vec3::ZERO);
                     }
                     joined.teleports = joined.teleports.max(seq);
@@ -5980,7 +5980,7 @@ impl PlaySession {
         // The body is posed on its root below; until then only the walk's
         // handlers see it, and nothing poses the dead.
         if joined.owning && (!walks_ended.is_empty() || c.is_dead(&tree.borrow())) {
-            c.follow(&mut tree.borrow_mut());
+            c.follow(&mut tree.borrow_mut(), &mut self.avatars[index].body);
         }
         for (humanoid, reached) in walks_ended {
             let errors = self.runtime.move_finished(humanoid, reached);
