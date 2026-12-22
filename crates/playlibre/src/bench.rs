@@ -17,6 +17,7 @@ use std::time::Instant;
 use bevy::ecs::schedule::SingleThreadedExecutor;
 use bevy::prelude::*;
 use playlibre_engine::FrameTimes;
+use playlibre_engine::between::Between;
 use playlibre_engine::physics::PhysicsTiming;
 use playlibre_engine::view::{self, CameraRig, EngineState, GraphicsQuality};
 
@@ -164,16 +165,18 @@ pub fn clean_up() {
     }
 }
 
-/// The parts the main thread goes through each frame, in order. The last is
+/// The parts the main thread goes through each frame, in order. The sixth is
 /// from one frame's end to the next one's start: handing the world over to
-/// the render thread, and waiting for it when it is the slower one.
-const STAGES: [&str; 6] = [
+/// the render thread, and waiting for it when it is the slower one. Frames
+/// between two game steps are timed as one, that included.
+const STAGES: [&str; 7] = [
     "input and the start of the frame",
     "fixed steps",
     "game step, scripts and the 3D view",
     "spawning scenes",
     "UI, moving things, visibility",
     "end of the frame and handing over",
+    "frames between game steps",
 ];
 
 /// Runs after one of the [`STAGES`] and times it.
@@ -195,7 +198,7 @@ fn stage_ended<const N: usize>(mut times: ResMut<StageTimes>) {
 
 fn time_stages(app: &mut App) {
     app.init_resource::<StageTimes>();
-    for at in 0..STAGES.len() {
+    for at in 0..6 {
         let mut end = Schedule::new(StageEnd(at));
         end.set_executor(SingleThreadedExecutor::new());
         app.add_schedule(end);
@@ -214,7 +217,8 @@ fn time_stages(app: &mut App) {
         .add_systems(StageEnd(2), stage_ended::<2>)
         .add_systems(StageEnd(3), stage_ended::<3>)
         .add_systems(StageEnd(4), stage_ended::<4>)
-        .add_systems(StageEnd(5), stage_ended::<5>);
+        .add_systems(StageEnd(5), stage_ended::<5>)
+        .add_systems(Between, (between, stage_ended::<6>));
 }
 
 /// What was added up over the frames measured at one level.
@@ -416,6 +420,16 @@ fn press(bench: NonSend<Bench>, mut keys: ResMut<ButtonInput<KeyCode>>, mut down
         }
         Some(at) if keys.pressed(key) && at.elapsed().as_secs_f64() >= PRESS_FOR => keys.release(key),
         _ => {}
+    }
+}
+
+/// Counts a frame drawn between two game steps.
+fn between(mut bench: NonSendMut<Bench>) {
+    let bench = &mut *bench;
+    let now = Instant::now();
+    let took = bench.last_frame.replace(now).map(|t| (now - t).as_secs_f64() * 1000.0);
+    if matches!(bench.stage, Stage::Measuring(_)) {
+        bench.sums.entry(bench.order[bench.at]).or_default().frames.extend(took);
     }
 }
 
