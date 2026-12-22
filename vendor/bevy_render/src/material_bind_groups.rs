@@ -459,7 +459,15 @@ where
     buffer: RawBufferVec<T>,
     /// Whether the contents of the buffer have been uploaded to the GPU.
     dirty: BufferDirtyState,
+    /// PlayLibre: the elements that changed since the last upload.
+    changed: Vec<Range<usize>>,
+    /// PlayLibre: the GPU buffer that the unchanged elements were uploaded to.
+    uploaded_to: Option<BufferId>,
 }
+
+/// Changed elements with fewer than this many unchanged bytes between them are
+/// uploaded together, as each upload has a cost of its own.
+const UPLOAD_JOIN_BYTES: usize = 16 * 1024;
 
 /// The size of the buffer that we assign to unused buffer slots, in bytes.
 ///
@@ -854,7 +862,8 @@ impl MaterialBindlessIndexTable {
         }
 
         // Mark the buffer as needing to be recreated, in case we grew it.
-        self.buffer.dirty = BufferDirtyState::NeedsReserve;
+        self.buffer
+            .mark_changed(range, BufferDirtyState::NeedsReserve);
     }
 
     /// Returns the [`BindGroupEntry`] for the index table itself.
@@ -870,6 +879,19 @@ impl MaterialBindlessIndexTable {
     }
 }
 
+/// Sorts the ranges and joins those that overlap or have fewer than `gap`
+/// elements between them.
+fn join_ranges(ranges: &mut Vec<Range<usize>>, gap: usize) {
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, joined| {
+        let join = next.start < joined.end + gap;
+        if join {
+            joined.end = joined.end.max(next.end);
+        }
+        join
+    });
+}
+
 impl<T> RetainedRawBufferVec<T>
 where
     T: Pod,
@@ -880,6 +902,16 @@ where
         RetainedRawBufferVec {
             buffer: RawBufferVec::new(buffer_usages),
             dirty: BufferDirtyState::NeedsUpload,
+            changed: vec![],
+            uploaded_to: None,
+        }
+    }
+
+    /// Notes that the elements in the given range changed.
+    fn mark_changed(&mut self, range: Range<usize>, dirty: BufferDirtyState) {
+        self.changed.push(range);
+        if self.dirty != BufferDirtyState::NeedsReserve {
+            self.dirty = dirty;
         }
     }
 
@@ -900,7 +932,22 @@ where
         match self.dirty {
             BufferDirtyState::Clean => {}
             BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {
-                self.buffer.write_buffer(render_device, render_queue);
+                // Usually only a few materials changed, so don't upload all of
+                // them, unless this buffer hasn't got the others yet.
+                self.buffer.reserve(self.buffer.len(), render_device);
+                let buffer_id = self.buffer.buffer().map(Buffer::id);
+                if buffer_id.is_some() && buffer_id == self.uploaded_to {
+                    join_ranges(&mut self.changed, UPLOAD_JOIN_BYTES / size_of::<T>());
+                    for range in self.changed.drain(..) {
+                        if let Err(error) = self.buffer.write_buffer_range(render_queue, range) {
+                            error!("Failed to upload changed materials: {error}");
+                        }
+                    }
+                } else {
+                    self.buffer.write_buffer(render_device, render_queue);
+                    self.changed.clear();
+                    self.uploaded_to = buffer_id;
+                }
                 self.dirty = BufferDirtyState::Clean;
             }
         }
@@ -2665,7 +2712,8 @@ impl MaterialDataBuffer {
 
         // Mark the buffer dirty, and finish up.
         self.len += 1;
-        self.buffer.dirty = BufferDirtyState::NeedsReserve;
+        self.buffer
+            .mark_changed(start..end, BufferDirtyState::NeedsReserve);
         slot
     }
 
@@ -2680,9 +2728,8 @@ impl MaterialDataBuffer {
 
         self.buffer.values_mut()[start..end].copy_from_slice(data);
 
-        if self.buffer.dirty == BufferDirtyState::Clean {
-            self.buffer.dirty = BufferDirtyState::NeedsUpload;
-        }
+        self.buffer
+            .mark_changed(start..end, BufferDirtyState::NeedsUpload);
     }
 
     /// Marks the given slot as free.
@@ -2871,6 +2918,13 @@ impl RenderMaterialBindings {
 mod tests {
     use super::*;
     use crate::render_resource::{BindingNumber, BindlessIndexTableDescriptor};
+
+    #[test]
+    fn joins_changed_ranges_that_are_close() {
+        let mut ranges = vec![90..100, 0..10, 5..8, 10..20, 23..30, 35..40];
+        super::join_ranges(&mut ranges, 4);
+        assert_eq!(ranges, [0..30, 35..40, 90..100]);
+    }
 
     #[test]
     fn get_bindless_index_table() {
