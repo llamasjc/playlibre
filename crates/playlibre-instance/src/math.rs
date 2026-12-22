@@ -283,6 +283,9 @@ impl Rotation {
     /// From an orientation in degrees, applied around Y, then X, then Z.
     #[inline]
     pub fn from_orientation(degrees: Vec3) -> Rotation {
+        if degrees == Vec3::ZERO {
+            return Rotation::IDENTITY;
+        }
         let (sx, cx) = degrees.x.to_radians().sin_cos();
         let (sy, cy) = degrees.y.to_radians().sin_cos();
         let (sz, cz) = degrees.z.to_radians().sin_cos();
