@@ -32,6 +32,7 @@ mod effects;
 mod encoding;
 mod fast;
 pub mod filter;
+mod gui_layout;
 mod items;
 #[cfg(not(target_arch = "wasm32"))]
 mod kept;

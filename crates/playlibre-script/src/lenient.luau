@@ -401,151 +401,17 @@ local function viewport()
 	return camera and camera.ViewportSize or Vector2.new(1280, 720)
 end
 
+-- A GUI object's size in pixels, worked out from its UDim2 and its parents'
+-- (see gui_layout.rs), and the UI scales around it, multiplied.
+local function abs_size(obj)
+	return L.abs_size(obj)
+end
+local function ui_scale(obj)
+	return L.ui_scale(obj)
+end
+
 -- The reference platform's top bar: screen GUIs start below it unless they ignore the inset.
 local GUI_INSET = 58
--- Worked-out GUI sizes and places, kept until something changes: a game
--- that asks for many sizes each frame (each one walking up its parents and
--- crossing into the engine for every property, again for each parent) spent
--- milliseconds a frame on it.
-local rects_at = { 0, 0, 0, 0, 0, 0 }
--- Values this layer keeps itself (not on the instance) change without the
--- engine seeing it: counted here.
-local layer_writes = 0
-local sizes = setmetatable({}, { __mode = "k" })
-local places = setmetatable({}, { __mode = "k" })
-local screens = setmetatable({}, { __mode = "k" })
-local scales = setmetatable({}, { __mode = "k" })
-local function rects_fresh()
-	-- Kept while nothing at all changed in the game (nor the screen size).
-	local a, b, c, d, e = L.edits()
-	local at = rects_at
-	if a ~= at[1] or b ~= at[2] or c ~= at[3] or d ~= at[4] or e ~= at[5] or layer_writes ~= at[6] then
-		at[1], at[2], at[3], at[4], at[5], at[6] = a, b, c, d, e, layer_writes
-		table.clear(sizes)
-		table.clear(places)
-		table.clear(screens)
-		table.clear(scales)
-	end
-end
--- Where a screen GUI's area starts (measured from below the top bar) and how big it is.
-local screen_rect_now
-local function screen_rect(layer)
-	rects_fresh()
-	local kept = layer and screens[layer]
-	if kept then
-		return kept[1], kept[2]
-	end
-	local origin, area = screen_rect_now(layer)
-	if layer then
-		screens[layer] = { origin, area }
-	end
-	return origin, area
-end
-function screen_rect_now(layer)
-	local vp = viewport()
-	local ignore = false
-	if layer then
-		local ok, v = pcall(function()
-			return layer.IgnoreGuiInset
-		end)
-		ignore = ok and v == true
-		local ok2, insets = pcall(function()
-			return layer.ScreenInsets
-		end)
-		if ok2 and insets ~= nil then
-			local n = typeof(insets) == "EnumItem" and insets.Name or tostring(insets)
-			if string.find(n, "None", 1, true) or string.find(n, "DeviceSafeInsets", 1, true) then
-				ignore = true
-			end
-		end
-	end
-	if ignore then
-		return Vector2.new(0, -GUI_INSET), vp
-	end
-	return Vector2.zero, Vector2.new(vp.X, math.max(0, vp.Y - GUI_INSET))
-end
-L.screen_rect = screen_rect
-local function layer_of(obj)
-	local at = obj
-	while at ~= nil and not at:IsA("LayerCollector") do
-		at = at.Parent
-	end
-	return at
-end
-
--- Every UI scale in the object and its parents up to its screen GUI, multiplied.
-local function ui_scale(obj)
-	rects_fresh()
-	local k = scales[obj]
-	if k == nil then
-		local own, layer = L.own_scale(obj)
-		local parent = not layer and obj.Parent
-		k = parent and own * ui_scale(parent) or own
-		scales[obj] = k
-	end
-	return k
-end
-
--- A GUI object's size in pixels, worked out from its UDim2 and its parent's.
-local abs_size_now
-local function abs_size(obj)
-	rects_fresh()
-	local kept = sizes[obj]
-	if kept then
-		return kept
-	end
-	local size = abs_size_now(obj)
-	sizes[obj] = size
-	return size
-end
-function abs_size_now(obj)
-	local ok, size = pcall(function()
-		return obj.Size
-	end)
-	local parent = obj.Parent
-	local within
-	if parent and parent:IsA("GuiObject") then
-		within = abs_size(parent)
-	elseif parent and parent:IsA("BillboardGui") then
-		within = parent.AbsoluteSize
-	else
-		local _, area = screen_rect(layer_of(obj))
-		within = area
-	end
-	if not ok or typeof(size) ~= "UDim2" then
-		return within
-	end
-	local k = ui_scale(obj)
-	return Vector2.new(size.X.Scale * within.X + size.X.Offset * k, size.Y.Scale * within.Y + size.Y.Offset * k)
-end
-
-local abs_position_now
-local function abs_position(obj)
-	rects_fresh()
-	local kept = places[obj]
-	if kept then
-		return kept
-	end
-	local place = abs_position_now(obj)
-	places[obj] = place
-	return place
-end
-function abs_position_now(obj)
-	local parent = obj.Parent
-	local origin, within
-	if parent and parent:IsA("GuiObject") then
-		origin, within = abs_position(parent), abs_size(parent)
-	else
-		origin, within = screen_rect(layer_of(obj))
-	end
-	local pos = obj.Position
-	local anchor = obj.AnchorPoint
-	local size = abs_size(obj)
-	local k = parent and ui_scale(parent) or 1
-	return origin
-		+ Vector2.new(pos.X.Scale * within.X + pos.X.Offset * k, pos.Y.Scale * within.Y + pos.Y.Offset * k)
-		- Vector2.new(anchor.X * size.X, anchor.Y * size.Y)
-end
 
 local function easing(style, default)
 	if style == nil then
@@ -1428,18 +1294,10 @@ add(getters, "GuiObject", {
 		return { SourceType = "Uri", Uri = self.Image }
 	end,
 	AbsoluteSize = function(self)
-		local _, _, w, h = L.drawn_rect(self)
-		if w then
-			return Vector2.new(w, h)
-		end
-		return abs_size(self)
+		return L.drawn_size(self)
 	end,
 	AbsolutePosition = function(self)
-		local x, y = L.drawn_rect(self)
-		if x then
-			return Vector2.new(x, y)
-		end
-		return abs_position(self)
+		return L.drawn_place(self)
 	end,
 	AbsoluteRotation = function(self)
 		local r, at = 0, self
@@ -1523,29 +1381,12 @@ add(props, "LayerCollector", {
 	Adornee = NIL,
 	MaxDistance = 0,
 })
-local function board_size(board)
-	local _, _, w, h = L.drawn_rect(board)
-	if w then
-		return Vector2.new(w, h)
-	end
-	local size = board.Size
-	return Vector2.new(size.X.Offset, size.Y.Offset)
-end
 add(getters, "LayerCollector", {
 	AbsoluteSize = function(self)
-		if self:IsA("BillboardGui") then
-			return board_size(self)
-		end
-		local _, size = screen_rect(self)
-		return size
+		return L.drawn_size(self)
 	end,
 	AbsolutePosition = function(self)
-		local x, y = L.drawn_rect(self)
-		if x then
-			return Vector2.new(x, y)
-		end
-		local origin = screen_rect(self)
-		return origin
+		return L.drawn_place(self)
 	end,
 })
 
@@ -9658,7 +9499,6 @@ do
 	-- `allowed`: the class database knows `key`, so it may be stored even
 	-- when the layer has nothing for it.
 	function L.new_index(key_id, obj, key, value, groups, allowed)
-		layer_writes += 1
 		local s = slot(key_id)
 		for _, group in ipairs(groups) do
 			local set = setters[group] and setters[group][key]

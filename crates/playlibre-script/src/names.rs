@@ -137,7 +137,7 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
 
 /// The kept property (see `InstanceTree::set_extra`) that names the class
 /// a stand-in was made as, so scripts see that class.
-pub const STAND_IN: &str = "ClassName";
+pub const STAND_IN: &str = playlibre_instance::STAND_IN;
 pub const CAMERA_FOCUS: &str = "playlibre.focus";
 
 /// The picture an input action label shows, kept on it for drawing.

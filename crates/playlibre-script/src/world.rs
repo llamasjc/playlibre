@@ -57,7 +57,7 @@ pub(crate) struct WorldState {
     /// The 3D view's size in pixels.
     pub(crate) viewport: Vec2,
     /// Where each screen GUI object was last drawn: corner and size.
-    gui_rects: HashMap<InstanceId, [f32; 4]>,
+    pub(crate) gui_rects: HashMap<InstanceId, [f32; 4]>,
     /// The same, in the order they were drawn.
     gui_order: Vec<InstanceId>,
     /// What the player plays with.
@@ -909,6 +909,10 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
     host(lua).world.borrow_mut().gui_order = rects.iter().map(|(id, _)| *id).collect();
     let new: HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
     let old = std::mem::replace(&mut host(lua).world.borrow_mut().gui_rects, new.clone());
+    if old != new {
+        // What is on a billboard is sized by how that was drawn.
+        host(lua).gui_layout.borrow_mut().forget();
+    }
     // Scripts that lay things out by hand listen for these.
     for (id, r) in &new {
         let before = old.get(id);
@@ -920,11 +924,6 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
             let _ = crate::lenient::fire_changed(lua, *id, "AbsolutePosition");
         }
     }
-}
-
-/// Where a screen GUI object was last drawn, if it was.
-pub(crate) fn gui_rect(lua: &Lua, id: InstanceId) -> Option<[f32; 4]> {
-    host(lua).world.borrow().gui_rects.get(&id).copied()
 }
 
 /// The 3D view's size in pixels.

@@ -9,6 +9,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
 use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec3};
 
+use crate::gui_layout::Ask;
 use crate::names;
 use playlibre_instance::csg::V3;
 use playlibre_instance::solid;
@@ -209,36 +210,26 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(crate::bindings::vector_value(crate::bindings::host(lua).world.borrow().move_input))
         })?,
     )?;
-    // The UI scales in a GUI object (several multiply, see gui.rs own_scale)
-    // and whether it is a screen GUI, where the scales above stop. Looked at
-    // here rather than in the layer, where asking each child its class through
-    // the engine made one size take tens of microseconds in a big GUI.
+    // Sizes and places of GUI objects in pixels (see gui_layout.rs).
+    for (name, ask) in [("abs_size", Ask::WorkedSize), ("drawn_size", Ask::Size), ("drawn_place", Ask::Place)]
+    {
+        layer.set(
+            name,
+            lua.create_function(move |lua, obj: Value| {
+                let host = crate::bindings::host(lua);
+                let tree = host.tree.borrow();
+                let answer = crate::bindings::as_instance(&obj)
+                    .and_then(|id| crate::gui_layout::absolute(host, &tree, id, ask));
+                Ok(crate::types::LuaVector2(answer.unwrap_or_default()))
+            })?,
+        )?;
+    }
     layer.set(
-        "own_scale",
+        "ui_scale",
         lua.create_function(|lua, obj: Value| {
-            let Some(id) = crate::bindings::as_instance(&obj) else { return Ok((1.0, true)) };
-            let children = crate::bindings::host(lua)
-                .tree
-                .borrow()
-                .children(id)
-                .map(<[InstanceId]>::to_vec)
-                .unwrap_or_default();
-            let mut k = 1.0f64;
-            for child in children {
-                if crate::bindings::is_a(lua, child, "UIScale")? {
-                    let scale = crate::bindings::host(lua).tree.borrow().get_number(child, Property::Scale);
-                    k *= scale.unwrap_or(1.0).max(0.0);
-                }
-            }
-            Ok((k, crate::bindings::is_a(lua, id, "LayerCollector")?))
-        })?,
-    )?;
-    // Where the GUI object was really drawn, for AbsolutePosition and AbsoluteSize.
-    layer.set(
-        "drawn_rect",
-        lua.create_function(|lua, obj: Value| {
-            let rect = crate::bindings::as_instance(&obj).and_then(|id| crate::world::gui_rect(lua, id));
-            Ok((rect.map(|r| r[0]), rect.map(|r| r[1]), rect.map(|r| r[2]), rect.map(|r| r[3])))
+            let host = crate::bindings::host(lua);
+            let id = crate::bindings::as_instance(&obj);
+            Ok(id.map_or(1.0, |id| crate::gui_layout::scale(host, &host.tree.borrow(), id)))
         })?,
     )?;
     layer.set(
@@ -252,23 +243,6 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
                 list.raw_push(Value::UserData(crate::bindings::push_instance(lua, id)?))?;
             }
             Ok(list)
-        })?,
-    )?;
-    // Goes up whenever anything in the game is changed, moved or made, or
-    // the screen size changes, so worked-out GUI sizes can be kept until then.
-    layer.set(
-        "edits",
-        lua.create_function(|lua, ()| {
-            let host = crate::bindings::host(lua);
-            let tree = host.tree.borrow();
-            let viewport = crate::world::viewport(lua);
-            Ok((
-                tree.touched_len() as f64,
-                tree.touched_epoch() as f64,
-                tree.game_structure() as f64,
-                viewport.x,
-                viewport.y,
-            ))
         })?,
     )?;
     // A touch gesture on the GUI objects under a point: fires their event
@@ -1064,6 +1038,9 @@ pub(crate) fn service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> {
 /// The event that fires when member `key` of an instance changes, for
 /// members that aren't saved properties.
 pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<Value> {
+    if key == "LocalTransparencyModifier" {
+        crate::bindings::host(lua).fast.fade_heard.set(true);
+    }
     layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(lua, id), key))
 }
 
