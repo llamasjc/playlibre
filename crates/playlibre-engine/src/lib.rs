@@ -8,6 +8,8 @@
 pub mod animate;
 #[cfg(feature = "view")]
 pub mod audio;
+#[cfg(feature = "view")]
+mod bevy_shaders;
 pub mod breaking;
 pub mod camera;
 pub mod character;
