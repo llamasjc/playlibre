@@ -2,20 +2,20 @@
 //! sparkles. They only exist on screen; the instance tree
 //! holds their settings and nothing about each particle.
 //!
-//! Each particle is a small entity. Its colour and fade come from one of a
-//! handful of materials per emitter, picked by how far through its life it
-//! is, so particles never need a material of their own.
+//! Each emitter's particles are drawn together (see [`crate::sprites`]);
+//! a particle's colour and fade are picked by how far through its life it is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bevy::prelude::*;
 use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property};
 
+use crate::sprites::{Batch, Colours, Paint, Painter, Shape, pack_frame};
 use crate::view::{EngineSet, EngineState};
 
 /// Most particles one emitter keeps alive at once.
 const MAX_PARTICLES: usize = 400;
-/// Materials per emitter, from the start of a particle's life to its end.
+/// Colours per emitter, from the start of a particle's life to its end.
 const STAGES: usize = 4;
 
 pub struct EffectsPlugin;
@@ -23,28 +23,11 @@ pub struct EffectsPlugin;
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Emitters>()
-            .init_resource::<StageMaterials>()
             .add_plugins((crate::light_shaders::LightShadersPlugin, crate::shadow_hold::ShadowHoldPlugin))
-            .add_systems(Startup, setup_effect_meshes)
             .add_systems(Update, update_particles.after(EngineSet::Sync));
+        crate::sprites::build(app);
         crate::highlights::build(app);
     }
-}
-
-#[derive(Resource)]
-struct EffectMeshes {
-    puff: Handle<Mesh>,
-    cube: Handle<Mesh>,
-    /// A one-stud square facing +Z, for particles with a picture.
-    card: Handle<Mesh>,
-}
-
-fn setup_effect_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
-    commands.insert_resource(EffectMeshes {
-        puff: meshes.add(Sphere::new(0.5).mesh().ico(1).expect("a low ico sphere is valid")),
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        card: meshes.add(Rectangle::new(1.0, 1.0)),
-    });
 }
 
 /// Pictures for effects (particles and beams), loaded once and repeating
@@ -102,7 +85,7 @@ struct Look {
     cube: bool,
 }
 
-/// What an emitter does, read from its instance each frame.
+/// What an emitter does, read from its instance when that changes.
 #[derive(Debug, Clone)]
 struct Settings {
     rate: f32,
@@ -113,12 +96,13 @@ struct Settings {
     size: (f32, f32),
     accel: Vec3,
     drag: f32,
-    wind: Vec3,
+    /// The wind carries them.
+    windy: bool,
     look: Look,
-    /// Where particles start: a box (centre, half size, rotation).
-    origin: (Vec3, Vec3, Quat),
-    /// The direction particles leave in.
-    up: Vec3,
+    /// How much of the parent's box they start in, side by side.
+    area: Vec3,
+    /// The way they leave in, turned with the parent, or straight up.
+    face: Option<Vec3>,
     /// How fast it runs against real time (TimeScale, 0 to 1).
     pace: f32,
     /// Particles move along with what they came from (LockedToPart).
@@ -295,14 +279,15 @@ pub(crate) fn colour(tree: &InstanceTree, id: InstanceId, p: Property) -> Vec3 {
     tree.get_color(id, p).map_or(Vec3::ONE, rgb)
 }
 
-/// Where an effect inside `parent` comes from: a part's box, or an attachment's point.
-fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<((Vec3, Vec3, Quat), Vec3)> {
+/// Where an effect inside `parent` comes from: a part's box (its centre,
+/// half size and rotation), or an attachment's point.
+fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<(Vec3, Vec3, Quat)> {
     let class = tree.class(parent).ok()?;
     if class == ClassKind::Attachment {
         let (point, part) = crate::movers::attachment_world(tree, parent)?;
         let rot =
             crate::physics::orientation_quat(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
-        return Some(((to_bevy(point), Vec3::ZERO, rot), rot * Vec3::Y));
+        return Some((to_bevy(point), Vec3::ZERO, rot));
     }
     if !class.is_physical() {
         return None;
@@ -311,41 +296,13 @@ fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<((Vec3, Vec3, Qu
     let half = to_bevy(tree.get_vec3(parent, Property::Size)?) / 2.0;
     let rot =
         crate::physics::orientation_quat(tree.get_vec3(parent, Property::Orientation).unwrap_or_default());
-    Some(((pos, half, rot), rot * Vec3::Y))
+    Some((pos, half, rot))
 }
 
-/// The revisions of an emitter and of everything that says where it is, and
-/// the wind.
-type SettingsKey = ([u64; 4], [u32; 3]);
-
-/// What [`settings`] come out the same for. (A revision is never used twice,
-/// so another parent shows too.)
-fn settings_key(tree: &InstanceTree, id: InstanceId, wind: Vec3) -> SettingsKey {
-    let mut revisions = [0; 4];
-    let mut next = Some(id);
-    for revision in &mut revisions {
-        let Some(id) = next else { break };
-        *revision = tree.revision(id).unwrap_or(0);
-        // An emitter is on a part, or on an attachment on one.
-        let above = *revision != 0 && tree.class(id).is_ok_and(|c| !c.is_physical());
-        next = above.then(|| tree.parent(id).ok().flatten()).flatten();
-    }
-    (revisions, wind.to_array().map(f32::to_bits))
-}
-
-fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -> Option<Settings> {
-    let parent = tree.parent(id).ok()??;
-    let ((centre, half, rot), up) = origin_of(tree, parent)?;
+fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Settings> {
     let pace = kept_number(tree, id, "TimeScale").unwrap_or(1.0).clamp(0.0, 1.0);
     let locked =
         matches!(tree.get_extra(id, "LockedToPart"), Ok(Some(playlibre_instance::PropertyValue::Bool(true))));
-    let up = if class == ClassKind::ParticleEmitter
-        && tree.get_extra(id, "EmissionDirection").ok().flatten().is_some()
-    {
-        rot * face_dir(kept_number(tree, id, "EmissionDirection"))
-    } else {
-        up
-    };
     Some(match class {
         ClassKind::ParticleEmitter => {
             let spread = tree.get_vec2(id, Property::SpreadAngle).unwrap_or_default();
@@ -360,10 +317,10 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                 size: (size, size),
                 accel: to_bevy(tree.get_vec3(id, Property::Acceleration).unwrap_or_default()),
                 drag: num(tree, id, Property::Drag, 0.0),
-                wind: match tree.get_extra(id, "WindAffectsDrag") {
-                    Ok(Some(playlibre_instance::PropertyValue::Bool(true))) => wind,
-                    _ => Vec3::ZERO,
-                },
+                windy: matches!(
+                    tree.get_extra(id, "WindAffectsDrag"),
+                    Ok(Some(playlibre_instance::PropertyValue::Bool(true)))
+                ),
                 look: Look {
                     start: c,
                     end: c,
@@ -371,8 +328,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                     glow: num(tree, id, Property::LightEmission, 0.0),
                     cube: false,
                 },
-                origin: (centre, half, rot),
-                up,
+                area: Vec3::ONE,
+                face: Some(face_dir(kept_number(tree, id, "EmissionDirection"))),
                 pace,
                 locked,
                 picture: match tree.get_extra(id, "Texture") {
@@ -404,7 +361,7 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                 size: (size * 0.45, size * 0.1),
                 accel: Vec3::Y * heat * 0.4,
                 drag: 0.5,
-                wind,
+                windy: true,
                 look: Look {
                     start: colour(tree, id, Property::Color),
                     end: colour(tree, id, Property::SecondaryColor),
@@ -412,8 +369,8 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                     glow: 1.0,
                     cube: false,
                 },
-                origin: (centre, Vec3::new(half.x, 0.0, half.z) * 0.4, rot),
-                up: Vec3::Y,
+                area: Vec3::new(0.4, 0.0, 0.4),
+                face: None,
                 pace,
                 locked: false,
                 picture: None,
@@ -436,10 +393,10 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                 size: (size * 0.8, size * 2.5),
                 accel: Vec3::ZERO,
                 drag: 0.1,
-                wind,
+                windy: true,
                 look: Look { start: c, end: c, alpha: (opacity * 0.8, 0.0), glow: 0.0, cube: false },
-                origin: (centre, Vec3::new(half.x, 0.0, half.z) * 0.3, rot),
-                up: Vec3::Y,
+                area: Vec3::new(0.3, 0.0, 0.3),
+                face: None,
                 pace,
                 locked: false,
                 picture: None,
@@ -459,10 +416,10 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                 size: (0.3, 0.1),
                 accel: Vec3::ZERO,
                 drag: 1.0,
-                wind: Vec3::ZERO,
+                windy: false,
                 look: Look { start: c, end: Vec3::ONE, alpha: (1.0, 0.3), glow: 1.0, cube: true },
-                origin: (centre, half * 0.8, rot),
-                up: Vec3::Y,
+                area: Vec3::splat(0.8),
+                face: None,
                 pace,
                 locked: false,
                 picture: None,
@@ -477,14 +434,11 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
 }
 
 struct Particle {
-    entity: Entity,
     pos: Vec3,
     vel: Vec3,
     age: f32,
     life: f32,
     spin: Quat,
-    /// Which of the emitter's materials it shows (frame and stage).
-    stage: usize,
     /// A picture particle's flipbook: frames a second, first frame, and its own random seed.
     rate: f32,
     first: u32,
@@ -496,17 +450,15 @@ struct Particle {
 
 struct Emitter {
     particles: Vec<Particle>,
-    spare: Vec<Entity>,
-    materials: Vec<Handle<StandardMaterial>>,
-    look: Option<Look>,
-    /// The picture its particles show and how it's cut into frames.
-    card: Option<(AssetId<Image>, Flipbook)>,
+    batch: Batch,
+    /// Its settings, and the instance's revision they were read at.
+    settings: Option<(u64, Settings)>,
+    colours: Colours<STAGES>,
     carry: f32,
     rng: u64,
     /// Where it emitted from last frame, for particles locked to it.
     last: Option<(Vec3, Quat)>,
-    /// What it does, and what that was read from (see [`settings_key`]).
-    settings: Option<(SettingsKey, Settings)>,
+    seen: u32,
 }
 
 impl Emitter {
@@ -516,310 +468,179 @@ impl Emitter {
             .fold(0x9E37_79B9_7F4A_7C15u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
         Self {
             particles: Vec::new(),
-            spare: Vec::new(),
-            materials: Vec::new(),
-            look: None,
-            card: None,
+            batch: Batch::default(),
+            settings: None,
+            colours: Colours { packed: [[0; 2]; STAGES], brightest: 1.0 },
             carry: 0.0,
             rng: seed | 1,
             last: None,
-            settings: None,
+            seen: 0,
         }
-    }
-
-    /// A number in [0, 1).
-    fn random(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    fn between(&mut self, (lo, hi): (f32, f32)) -> f32 {
-        lo + (hi - lo) * self.random()
-    }
-
-    fn clear(&mut self, commands: &mut Commands) {
-        for e in self.particles.drain(..).map(|p| p.entity).chain(self.spare.drain(..)) {
-            commands.entity(e).despawn();
-        }
-        self.materials.clear();
-        self.look = None;
-        self.card = None;
-        self.carry = 0.0;
     }
 }
 
-#[derive(Resource, Default)]
-struct Emitters(HashMap<InstanceId, Emitter>);
+/// A number in [0, 1).
+fn random(rng: &mut u64) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    (*rng >> 40) as f32 / (1u64 << 24) as f32
+}
 
-/// A picture particle's materials: its look, picture and frame grid.
-type CardKey = ([u32; 10], AssetId<Image>, u32, u32);
+fn between(rng: &mut u64, (lo, hi): (f32, f32)) -> f32 {
+    lo + (hi - lo) * random(rng)
+}
 
 #[derive(Resource, Default)]
-struct StageMaterials {
-    by_look: HashMap<[u32; 10], Vec<Handle<StandardMaterial>>>,
-    cards: HashMap<CardKey, Vec<Handle<StandardMaterial>>>,
+struct Emitters {
+    all: bevy::platform::collections::HashMap<InstanceId, Emitter>,
     frame: u32,
 }
 
-impl StageMaterials {
-    fn get(
-        &mut self,
-        look: &Look,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> Vec<Handle<StandardMaterial>> {
-        let key = look_key(look);
-        self.by_look
-            .entry(key)
-            .or_insert_with(|| (0..STAGES).map(|i| materials.add(stage_material(look, i))).collect())
-            .clone()
+impl Look {
+    fn colours(&self) -> Colours<STAGES> {
+        Colours::new(std::array::from_fn(|stage| {
+            let t = stage as f32 / (STAGES - 1) as f32;
+            let c = self.start.lerp(self.end, t);
+            let alpha = (self.alpha.0 + (self.alpha.1 - self.alpha.0) * t).clamp(0.0, 1.0);
+            Color::srgba(c.x, c.y, c.z, alpha)
+        }))
     }
 
-    /// Materials for particles showing `picture` cut into `book`'s frames:
-    /// every stage of frame 0, then of frame 1, and so on.
-    fn cards(
-        &mut self,
-        look: &Look,
-        picture: &Handle<Image>,
-        book: &Flipbook,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> Vec<Handle<StandardMaterial>> {
-        let key = (look_key(look), picture.id(), book.columns, book.rows);
-        self.cards
-            .entry(key)
-            .or_insert_with(|| {
-                (0..book.frames())
-                    .flat_map(|frame| (0..STAGES).map(move |stage| (frame, stage)))
-                    .map(|(frame, stage)| {
-                        let (scale, offset) = book.place(frame);
-                        materials.add(StandardMaterial {
-                            base_color_texture: Some(picture.clone()),
-                            alpha_mode: AlphaMode::Blend,
-                            cull_mode: None,
-                            double_sided: true,
-                            uv_transform: bevy::math::Affine2::from_scale_angle_translation(
-                                scale, 0.0, offset,
-                            ),
-                            ..stage_material(look, stage)
-                        })
-                    })
-                    .collect()
-            })
-            .clone()
-    }
-
-    fn prune(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        if self.frame.is_multiple_of(300) {
-            self.by_look.retain(|_, stages| stages.iter().any(crate::view::in_use));
-            self.cards.retain(|_, stages| stages.iter().any(crate::view::in_use));
+    fn paint(&self, picture: Option<Handle<Image>>) -> Paint {
+        let carded = picture.is_some();
+        Paint {
+            picture,
+            emissive: LinearRgba::rgb(self.start.x, self.start.y, self.start.z) * (self.glow * 2.0),
+            unlit: self.glow >= 0.5,
+            opaque: !carded && self.alpha.0.min(self.alpha.1) >= 0.999,
+            two_sided: carded,
         }
     }
 }
-
-fn look_key(look: &Look) -> [u32; 10] {
-    let q = |x: f32| (x * 512.0).round() as i32 as u32;
-    [
-        q(look.start.x),
-        q(look.start.y),
-        q(look.start.z),
-        q(look.end.x),
-        q(look.end.y),
-        q(look.end.z),
-        q(look.alpha.0),
-        q(look.alpha.1),
-        q(look.glow),
-        look.cube as u32,
-    ]
-}
-
-fn stage_material(look: &Look, stage: usize) -> StandardMaterial {
-    let t = stage as f32 / (STAGES - 1) as f32;
-    let c = look.start.lerp(look.end, t);
-    let alpha = (look.alpha.0 + (look.alpha.1 - look.alpha.0) * t).clamp(0.0, 1.0);
-    StandardMaterial {
-        base_color: Color::srgba(c.x, c.y, c.z, alpha),
-        emissive: LinearRgba::rgb(c.x, c.y, c.z) * (look.glow * 2.0),
-        unlit: look.glow >= 0.5,
-        alpha_mode: if alpha < 0.999 { AlphaMode::Blend } else { AlphaMode::Opaque },
-        perceptual_roughness: 0.9,
-        ..default()
-    }
-}
-
-type ParticleParts<'a> = (&'a mut Transform, &'a mut MeshMaterial3d<StandardMaterial>, &'a mut Visibility);
 
 #[allow(clippy::too_many_arguments)]
 fn update_particles(
     mut engine: NonSendMut<EngineState>,
     time: Res<Time>,
-    meshes: Option<Res<EffectMeshes>>,
     mut emitters: ResMut<Emitters>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut stages: ResMut<StageMaterials>,
-    mut commands: Commands,
-    mut drawn: Query<ParticleParts>,
+    mut painter: Painter,
     cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut pictures: Local<EffectPictures>,
+    mut order: Local<Vec<(f32, u32)>>,
 ) {
-    let Some(meshes) = meshes else { return };
-    stages.prune();
     pictures.refresh(images.as_deref_mut());
     let dt = time.delta_secs().min(0.1);
     let bursts: HashMap<InstanceId, u32> = engine.emits.drain(..).fold(HashMap::new(), |mut m, (id, n)| {
         *m.entry(id).or_default() += n;
         m
     });
-    let eye = cameras.iter().next().map(|t| t.translation());
-    let eye_turn = cameras.iter().next().map_or(Quat::IDENTITY, |t| t.rotation());
+    let camera = cameras.iter().next();
+    let eye = camera.map(|t| t.translation());
+    let eye_turn = camera.map_or(Quat::IDENTITY, |t| t.rotation());
+    let ahead = eye_turn * Vec3::NEG_Z;
     let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
     let share = quality.as_ref().map_or(1.0, |q| q.particles());
     let tree = engine.tree.borrow();
     let wind = to_bevy(crate::wind::global_wind(&tree));
-    let mut seen = HashSet::new();
+    let emitters = &mut *emitters;
+    emitters.frame = emitters.frame.wrapping_add(1);
+    let now = emitters.frame;
     for class in [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles] {
         for id in tree.descendants_of_class(tree.workspace(), class) {
-            seen.insert(id);
+            let emitter = emitters.all.entry(id).or_insert_with(|| Emitter::new(id));
+            emitter.seen = now;
             let enabled = tree.get_bool(id, Property::Enabled) == Some(true);
             let burst = bursts.get(&id).copied().unwrap_or(0);
-            let emitter = emitters.0.entry(id).or_insert_with(|| Emitter::new(id));
             if !enabled && burst == 0 && emitter.particles.is_empty() {
-                if !emitter.materials.is_empty() || !emitter.spare.is_empty() {
-                    emitter.clear(&mut commands);
-                }
+                emitter.carry = 0.0;
                 continue;
             }
-            // (Reading what it does takes far longer than most emitters'
-            // particles do, and it hardly ever changes.)
-            let key = settings_key(&tree, id, wind);
-            let kept = emitter.settings.take().filter(|(of, _)| *of == key).map(|(_, s)| s);
-            let Some(s) = kept.or_else(|| settings(&tree, id, class, wind)) else { continue };
-            let s = &emitter.settings.insert((key, s)).1.clone();
+            let revision = tree.revision(id).unwrap_or(0);
+            let Emitter { particles, batch, settings: kept, colours, carry, rng, last, .. } = emitter;
+            if kept.as_ref().is_none_or(|(at, _)| *at != revision) {
+                *kept = settings(&tree, id, class).map(|s| (revision, s));
+                if let Some((_, s)) = kept {
+                    *colours = s.look.colours();
+                }
+            }
+            let origin = tree.parent(id).ok().flatten().and_then(|p| origin_of(&tree, p));
+            let (Some((_, s)), Some((centre, half, rot))) = (&*kept, origin) else {
+                particles.clear();
+                batch.clear(&mut painter.commands);
+                continue;
+            };
             let dt = dt * s.pace;
-            let (centre, _, rot) = s.origin;
-            let carried = match emitter.last.replace((centre, rot)) {
+            let carried = match last.replace((centre, rot)) {
                 Some((was, turned)) if s.locked => Some((was, rot * turned.inverse(), centre)),
                 _ => None,
             };
-            let near = eye.is_none_or(|e| e.distance_squared(s.origin.0) < reach * reach);
+            let near = eye.is_none_or(|e| e.distance_squared(centre) < reach * reach);
             let mut count = if near { burst as usize } else { 0 };
             if enabled && near {
-                emitter.carry += s.rate.max(0.0) * share * dt;
-                let whole = emitter.carry.floor();
-                emitter.carry -= whole;
+                *carry += s.rate.max(0.0) * share * dt;
+                let whole = carry.floor();
+                *carry -= whole;
                 count += whole as usize;
             }
-            let mut count = count.min(MAX_PARTICLES.saturating_sub(emitter.particles.len()));
-            let (picture, loading) = match (s.picture.as_deref(), images.is_some()) {
-                (Some(p), true) => match pictures.get(p) {
-                    crate::pictures::Got::Ready(p) => (Some(p), false),
-                    crate::pictures::Got::Missing => (None, false),
-                    crate::pictures::Got::Loading => (None, true),
-                },
-                _ => (None, false),
+            let mut count = count.min(MAX_PARTICLES.saturating_sub(particles.len()));
+            let picture = match s.picture.as_deref().filter(|_| images.is_some()).map(|p| pictures.get(p)) {
+                Some(crate::pictures::Got::Ready(p)) => Some(p),
+                Some(crate::pictures::Got::Loading) => {
+                    count = 0;
+                    None
+                }
+                _ => None,
             };
-            if loading {
-                count = 0;
-            }
-            if emitter.particles.is_empty() && count == 0 {
+            if particles.is_empty() && count == 0 {
                 continue;
             }
             // A picture that loads draws each particle as a card showing it.
-            let card = picture.as_ref().map(|p| (p.id(), s.flipbook));
-            if !loading && (emitter.look != Some(s.look) || emitter.card != card) {
-                let mesh_of = |look: Look, card: bool| (look.cube, card);
-                if emitter
-                    .look
-                    .is_some_and(|l| mesh_of(l, emitter.card.is_some()) != mesh_of(s.look, card.is_some()))
-                {
-                    for e in emitter.spare.drain(..) {
-                        commands.entity(e).despawn();
-                    }
-                }
-                emitter.materials = match &picture {
-                    Some(p) => stages.cards(&s.look, p, &s.flipbook, &mut materials),
-                    None => stages.get(&s.look, &mut materials),
-                };
-                emitter.look = Some(s.look);
-                emitter.card = card;
-                for p in &mut emitter.particles {
-                    p.stage = usize::MAX;
-                }
-            }
-            let carded = emitter.card.is_some();
+            let carded = picture.is_some();
             let frames = if carded { s.flipbook.frames().max(1) } else { 1 };
-            for _ in 0..count {
-                let (centre, half, rot) = s.origin;
-                let local = Vec3::new(
-                    (emitter.random() * 2.0 - 1.0) * half.x,
-                    (emitter.random() * 2.0 - 1.0) * half.y,
-                    (emitter.random() * 2.0 - 1.0) * half.z,
-                );
-                let pos = centre + rot * local;
-                // A direction within `spread` degrees of straight out.
-                let tilt = (emitter.random() * s.spread.clamp(0.0, 180.0)).to_radians();
-                let turn = emitter.random() * std::f32::consts::TAU;
-                let side = s.up.any_orthonormal_vector();
-                let dir = Quat::from_axis_angle(s.up, turn) * (Quat::from_axis_angle(side, tilt) * s.up);
-                let vel = dir * emitter.between(s.speed);
-                let life = emitter.between(s.life).max(0.05);
-                let spin = Quat::from_euler(
-                    EulerRot::YXZ,
-                    emitter.random() * 6.3,
-                    emitter.random() * 6.3,
-                    emitter.random() * 6.3,
-                );
-                let transform = Transform::from_translation(pos).with_scale(Vec3::splat(s.size.0));
-                let reused = emitter.spare.pop().filter(|e| {
-                    let Ok((mut t, mut m, mut v)) = drawn.get_mut(*e) else { return false };
-                    *t = transform;
-                    m.0 = emitter.materials[0].clone();
-                    *v = Visibility::Inherited;
-                    true
-                });
-                let entity = reused.unwrap_or_else(|| {
-                    let mesh = if carded {
-                        meshes.card.clone()
-                    } else if s.look.cube {
-                        meshes.cube.clone()
-                    } else {
-                        meshes.puff.clone()
-                    };
-                    commands
-                        .spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(emitter.materials[0].clone()),
-                            transform,
-                            bevy::light::NotShadowCaster,
-                        ))
-                        .id()
-                });
-                let rate = emitter.between(s.flipbook.rate);
-                let first =
-                    if s.flipbook.start_random { (emitter.random() * frames as f32) as u32 } else { 0 };
-                let seed = (emitter.random() * u32::MAX as f32) as u32;
-                let turn = emitter.between(s.rotation);
-                let turn_speed = emitter.between(s.rot_speed);
-                emitter.particles.push(Particle {
-                    entity,
-                    pos,
-                    vel,
-                    age: 0.0,
-                    life,
-                    spin,
-                    stage: usize::MAX,
-                    rate,
-                    first: first.min(frames - 1),
-                    seed,
-                    turn,
-                    turn_speed,
-                });
+            if count > 0 {
+                let up = s.face.map_or(Vec3::Y, |face| rot * face);
+                let side = up.any_orthonormal_vector();
+                let half = half * s.area;
+                for _ in 0..count {
+                    let local = Vec3::new(
+                        (random(rng) * 2.0 - 1.0) * half.x,
+                        (random(rng) * 2.0 - 1.0) * half.y,
+                        (random(rng) * 2.0 - 1.0) * half.z,
+                    );
+                    // A direction within `spread` degrees of straight out.
+                    let tilt = (random(rng) * s.spread.clamp(0.0, 180.0)).to_radians();
+                    let turn = random(rng) * std::f32::consts::TAU;
+                    let dir = Quat::from_axis_angle(up, turn) * (Quat::from_axis_angle(side, tilt) * up);
+                    let vel = dir * between(rng, s.speed);
+                    let life = between(rng, s.life).max(0.05);
+                    let spin = Quat::from_euler(
+                        EulerRot::YXZ,
+                        random(rng) * 6.3,
+                        random(rng) * 6.3,
+                        random(rng) * 6.3,
+                    );
+                    let rate = between(rng, s.flipbook.rate);
+                    let first =
+                        if s.flipbook.start_random { (random(rng) * frames as f32) as u32 } else { 0 };
+                    particles.push(Particle {
+                        pos: centre + rot * local,
+                        vel,
+                        age: 0.0,
+                        life,
+                        spin,
+                        rate,
+                        first: first.min(frames - 1),
+                        seed: (random(rng) * u32::MAX as f32) as u32,
+                        turn: between(rng, s.rotation),
+                        turn_speed: between(rng, s.rot_speed),
+                    });
+                }
             }
-            // Move, age and draw what's alive.
-            let Emitter { particles, spare, materials: stages, .. } = emitter;
+            let (push, slow) = (s.accel * dt, (s.drag * dt).min(1.0));
+            let wind = if s.windy { wind } else { Vec3::ZERO };
             particles.retain_mut(|p| {
                 if let Some((was, turn, now)) = carried {
                     p.pos = now + turn * (p.pos - was);
@@ -827,51 +648,57 @@ fn update_particles(
                 }
                 p.age += dt;
                 if p.age >= p.life {
-                    if let Ok((_, _, mut v)) = drawn.get_mut(p.entity) {
-                        *v = Visibility::Hidden;
-                    }
-                    spare.push(p.entity);
                     return false;
                 }
-                p.vel += s.accel * dt;
-                p.vel += (s.wind - p.vel) * (s.drag * dt).min(1.0);
+                p.vel += push;
+                p.vel += (wind - p.vel) * slow;
                 p.pos += p.vel * dt;
-                let t = p.age / p.life;
-                // Grow or shrink through life, and shrink away at the very end.
-                let mut size = s.size.0 + (s.size.1 - s.size.0) * t;
-                if t > 0.85 {
-                    size *= 1.0 - (t - 0.85) / 0.15;
-                }
-                let mut stage = ((t * STAGES as f32) as usize).min(STAGES - 1);
-                let turning = if carded {
-                    let frame = s.flipbook.frame(p.age, p.life, p.rate, p.first, p.seed).min(frames - 1);
-                    stage += frame as usize * STAGES;
-                    p.turn += p.turn_speed * dt;
-                    card_turn(s.facing, eye_turn, p.vel, p.turn)
-                } else {
-                    p.spin
-                };
-                if let Ok((mut transform, mut material, _)) = drawn.get_mut(p.entity) {
-                    *transform = Transform::from_translation(p.pos)
-                        .with_rotation(turning)
-                        .with_scale(Vec3::splat(size.max(0.001)));
-                    if stage != p.stage
-                        && let Some(m) = stages.get(stage)
-                    {
-                        material.0 = m.clone();
-                    }
-                }
-                p.stage = stage;
+                p.turn += p.turn_speed * dt;
                 true
+            });
+            let paint = s.look.paint(picture);
+            // See-through ones are drawn from the farthest to the nearest.
+            order.clear();
+            order.extend(particles.iter().enumerate().map(|(i, p)| (p.pos.dot(ahead), i as u32)));
+            if !paint.opaque {
+                order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            let shape = match (carded, s.look.cube) {
+                (true, _) => Shape::Card,
+                (_, true) => Shape::Cube,
+                _ => Shape::Puff,
+            };
+            painter.draw(batch, shape, &paint, colours, |pieces| {
+                for (_, i) in order.iter() {
+                    let p = &particles[*i as usize];
+                    let t = p.age / p.life;
+                    // Grow or shrink through life, and shrink away at the very end.
+                    let mut size = s.size.0 + (s.size.1 - s.size.0) * t;
+                    if t > 0.85 {
+                        size *= 1.0 - (t - 0.85) / 0.15;
+                    }
+                    let stage = ((t * STAGES as f32) as usize).min(STAGES - 1);
+                    let (turn, frame) = if carded {
+                        let book = &s.flipbook;
+                        let frame = book.frame(p.age, p.life, p.rate, p.first, p.seed);
+                        (
+                            card_turn(s.facing, eye_turn, p.vel, p.turn),
+                            pack_frame(book.columns, book.rows, frame),
+                        )
+                    } else {
+                        (p.spin, 0)
+                    };
+                    pieces.piece(p.pos, size.max(0.001), turn, colours.packed[stage], frame);
+                }
             });
         }
     }
     // Emitters that are gone take their particles with them.
-    emitters.0.retain(|id, emitter| {
-        if seen.contains(id) {
+    emitters.all.retain(|_, emitter| {
+        if emitter.seen == now {
             return true;
         }
-        emitter.clear(&mut commands);
+        emitter.batch.clear(&mut painter.commands);
         false
     });
 }
@@ -903,7 +730,7 @@ pub fn card_turn(facing: Facing, camera: Quat, velocity: Vec3, degrees: f32) -> 
 
 /// How many particles are on screen, for tests.
 pub fn particle_count(world: &World) -> usize {
-    world.get_resource::<Emitters>().map_or(0, |e| e.0.values().map(|e| e.particles.len()).sum())
+    world.get_resource::<Emitters>().map_or(0, |e| e.all.values().map(|e| e.particles.len()).sum())
 }
 
 /// Whether a highlight shows through walls: its DepthMode, AlwaysOnTop (0,

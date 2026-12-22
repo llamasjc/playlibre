@@ -233,10 +233,9 @@
   gives the holder's avatar a short `slash` timer, and `character::slash_angle`
   turns it into extra right-arm tilt that the pose and the tool handle share.
 - **Effects** live in `playlibre-engine/src/effects.rs` and only exist on
-  screen. Each particle is a small entity; each emitter has four materials
-  from the start of a particle's life to its end, and particles switch
-  material as they age, so fades and colour changes cost nothing per
-  particle. `ParticleEmitter:Emit` requests go from the runtime to the
+  screen. Each emitter, beam and trail is one entity: `sprites.rs` writes
+  the places and colours of its pieces to a texture once a frame, and the
+  vertex shader puts the copies in a shared mesh there. `ParticleEmitter:Emit` requests go from the runtime to the
   session to `EngineState::emits`. A highlight draws two copies of each part
   it covers: a slightly bigger see-through fill, and a bigger one showing
   only its inside faces, which looks like an outline.

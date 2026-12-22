@@ -2,7 +2,7 @@
 //! screen: the 3D view drawn off screen (a software renderer works) with a
 //! wall, a highlighted part behind it that shows through (AlwaysOnTop) and
 //! one that doesn't (Occluded), a sliding texture, a bent beam and a
-//! flipbook emitter, checking the highlight's colour reaches the screen.
+//! flipbook emitter, checking that they reach the screen.
 //!
 //! `cargo test -p playlibre-engine --test effect_view -- --ignored`
 //!
@@ -206,5 +206,9 @@ fn effects_reach_the_screen() {
     let green = count(|p| p[1] > 180 && p[0] < 60 && p[2] < 60);
     assert!(red > 400, "the highlight behind the wall shows through it: {red} red pixels");
     assert_eq!(green, 0, "the occluded one stays hidden");
+    let beam = count(|p| p[0] > 180 && (90..180).contains(&p[1]) && p[2] < 60);
+    let blue = count(|p| p[2] > 80 && p[0] < 40 && p[1] < 60);
+    assert!(beam > 200, "the beam's stripes: {beam} orange pixels");
+    assert!(blue > 100, "the emitter's blue frames: {blue} blue pixels");
     let _ = std::fs::remove_dir_all(&dir);
 }

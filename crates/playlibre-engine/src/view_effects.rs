@@ -13,6 +13,7 @@ use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
+use crate::sprites::{Batch, Colours, Paint, Painter, Shape, Sprite};
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
@@ -511,9 +512,6 @@ fn draw_handle_adornments(engine: NonSend<EngineState>, mut gizmos: Gizmos) {
     }
 }
 
-#[derive(Component)]
-struct BeamLink(InstanceId, Option<(BeamShape, Vec3)>);
-
 /// How a beam's picture repeats along it (TextureMode, numbered as the
 /// public API docs number it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,58 +665,38 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
     out
 }
 
-/// The strip a beam is drawn as, turned to face `eye`: two corners at
+/// The strip a beam is drawn as, turned to face `eye`: its two sides at
 /// each point along it, its width going from Width0 to Width1, and the
 /// picture's place along it (0 at Attachment0, the number of repeats at
-/// Attachment1) and across it.
-pub fn beam_mesh(beam: &BeamShape, eye: Vec3) -> Mesh {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::{Indices, PrimitiveTopology};
+/// Attachment1).
+pub fn beam_strip(beam: &BeamShape, eye: Vec3) -> Vec<(Vec3, Vec3, f32)> {
     let points = beam.points();
-    let mut lengths = vec![0.0f32];
-    for pair in points.windows(2) {
-        lengths.push(lengths.last().copied().unwrap_or(0.0) + pair[0].1.distance(pair[1].1));
-    }
-    let total = lengths.last().copied().unwrap_or(0.0).max(1e-4);
-    let repeats = beam.repeats(total);
-    let mut positions = Vec::with_capacity(points.len() * 2);
-    let mut uvs = Vec::with_capacity(points.len() * 2);
-    let mut indices = Vec::with_capacity(points.len() * 6);
-    for (i, (&(t, at), length)) in points.iter().zip(&lengths).enumerate() {
+    let mut total = 0.0f32;
+    let mut last = beam.from;
+    let mut strip = Vec::with_capacity(points.len());
+    for (t, at) in points {
+        total += last.distance(at);
+        last = at;
         let to_eye = (eye - at).normalize_or(Vec3::Z);
         let along = beam.heading(t);
         let side = along.cross(to_eye).normalize_or(along.any_orthonormal_vector());
         let half = (beam.width0 + (beam.width1 - beam.width0) * t) / 2.0;
         let at = at + to_eye * beam.z_offset;
-        let u = length / total * repeats;
-        positions.push((at + side * half).to_array());
-        positions.push((at - side * half).to_array());
-        uvs.push([u, 0.0]);
-        uvs.push([u, 1.0]);
-        if i > 0 {
-            let n = (i * 2) as u32;
-            indices.extend([n - 2, n - 1, n + 1, n - 2, n + 1, n]);
-        }
+        strip.push((at + side * half, at - side * half, total));
     }
-    let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_indices(Indices::U32(indices))
+    let total = total.max(1e-4);
+    let repeats = beam.repeats(total);
+    for point in &mut strip {
+        point.2 *= repeats / total;
+    }
+    strip
 }
 
-fn beam_material(c: playlibre_instance::Color3, transparency: f32, glow: f32) -> StandardMaterial {
-    let base = Color::srgba(c.r, c.g, c.b, 1.0 - transparency);
-    StandardMaterial {
-        base_color: base,
-        emissive: LinearRgba::from(Color::srgb(c.r, c.g, c.b)) * (glow * 2.0),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        cull_mode: None,
-        double_sided: true,
-        ..default()
-    }
+const STRIP_PAINT: Paint =
+    Paint { picture: None, emissive: LinearRgba::BLACK, unlit: true, opaque: false, two_sided: true };
+
+fn strip_colour(c: playlibre_instance::Color3, alpha: f32) -> Colours<1> {
+    Colours::new([Color::srgba(c.r, c.g, c.b, alpha)])
 }
 
 /// How far a beam's picture has run along it at `seconds`: only the part of
@@ -731,79 +709,49 @@ pub fn beam_scroll(speed: f32, seconds: f64) -> f32 {
 fn sync_beams(
     engine: NonSend<EngineState>,
     time: Res<Time>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut painter: Painter,
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<crate::effects::EffectPictures>,
-    rigs: Query<&Transform, (With<CameraRig>, Without<BeamLink>)>,
-    mut drawn: Query<(Entity, &mut BeamLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
-    mut wanted: Local<HashMap<InstanceId, BeamShape>>,
+    rigs: Query<&Transform, (With<CameraRig>, Without<Sprite>)>,
+    mut drawn: Local<HashMap<InstanceId, (u32, Batch)>>,
+    mut frame: Local<u32>,
 ) {
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
     let seconds = time.elapsed_secs_f64();
     pictures.refresh(Some(&mut images));
+    *frame = frame.wrapping_add(1);
     let tree = engine.tree.borrow();
-    wanted.clear();
-    wanted.extend(
-        beams(&tree)
-            .into_iter()
-            .filter(|beam| beam.from.distance_squared(beam.to) >= 1e-6 || beam.curved())
-            .map(|beam| (beam.id, beam)),
-    );
-    drop(tree);
-    let mut look_of = |beam: &BeamShape| {
-        let mut material = beam_material(beam.colour, beam.transparency, beam.glow);
+    for beam in beams(&tree) {
+        if beam.from.distance_squared(beam.to) < 1e-6 && !beam.curved() {
+            continue;
+        }
         let picture = match beam.texture.as_deref().map(|t| pictures.get(t)) {
-            Some(crate::pictures::Got::Loading) => return None,
+            Some(crate::pictures::Got::Loading) => continue,
             Some(crate::pictures::Got::Ready(p)) => Some(p),
             _ => None,
         };
-        if let Some(picture) = picture {
-            material.base_color_texture = Some(picture);
-            // Positive speeds run the picture from Attachment0 towards Attachment1.
-            material.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
-                -beam_scroll(beam.texture_speed, seconds),
-                0.0,
-            ));
-        }
-        Some(material)
-    };
-    for (entity, mut link, mesh, material) in &mut drawn {
-        let Some(beam) = wanted.remove(&link.0) else {
-            commands.entity(entity).despawn();
-            continue;
-        };
-        let Some(look) = look_of(&beam) else { continue };
-        if let Some(m) = materials.get(&material.0)
-            && (m.base_color != look.base_color
-                || m.emissive != look.emissive
-                || m.base_color_texture != look.base_color_texture
-                || m.uv_transform != look.uv_transform)
-            && let Some(mut m) = materials.get_mut(&material.0)
-        {
-            *m = look;
-        }
-        if link.1.as_ref().is_some_and(|(shape, at)| *shape == beam && *at == eye) {
-            continue;
-        }
-        if let Some(mut m) = meshes.get_mut(&mesh.0) {
-            *m = beam_mesh(&beam, eye);
-        }
-        link.1 = Some((beam, eye));
+        // Positive speeds run the picture from Attachment0 towards Attachment1.
+        let shift = if picture.is_some() { beam_scroll(beam.texture_speed, seconds) } else { 0.0 };
+        let paint = Paint { picture, ..STRIP_PAINT };
+        let (seen, batch) = drawn.entry(beam.id).or_default();
+        *seen = *frame;
+        let colour = strip_colour(beam.colour, 1.0 - beam.transparency);
+        painter.draw(batch, Shape::Strip, &paint, &colour, |pieces| {
+            for (left, right, along) in beam_strip(&beam, eye) {
+                pieces.point(left, right, along - shift, 1.0);
+            }
+        });
     }
-    for (id, beam) in wanted.drain() {
-        let Some(look) = look_of(&beam) else { continue };
-        commands.spawn((
-            Mesh3d(meshes.add(beam_mesh(&beam, eye))),
-            BeamLink(id, Some((beam, eye))),
-            MeshMaterial3d(materials.add(look)),
-            Transform::IDENTITY,
-            // Its corners move every frame, so where it is isn't worked out once.
-            NoFrustumCulling,
-            bevy::light::NotShadowCaster,
-        ));
-    }
+    forget_strips(&mut drawn, *frame, &mut painter);
+}
+
+fn forget_strips(drawn: &mut HashMap<InstanceId, (u32, Batch)>, frame: u32, painter: &mut Painter) {
+    drawn.retain(|_, (seen, batch)| {
+        if *seen != frame {
+            batch.clear(&mut painter.commands);
+        }
+        *seen == frame
+    });
 }
 
 /// How far away the sun, moon and stars are drawn: behind anything a map
@@ -1315,12 +1263,18 @@ pub struct TrailHistory {
     points: std::collections::VecDeque<(f32, Vec3, Vec3)>,
 }
 
+const TRAIL_STEP: f32 = 1.0 / 90.0;
+
 impl TrailHistory {
     /// Notes where the attachments are at `time`, and forgets what is older
     /// than `lifetime`. A point is only added once they've moved a little.
     pub fn record(&mut self, time: f32, a: Vec3, b: Vec3, lifetime: f32) {
         let moved = self.points.back().is_none_or(|(_, pa, pb)| pa.distance(a) + pb.distance(b) > 0.1);
         if moved {
+            let n = self.points.len();
+            if n >= 2 && time - self.points[n - 2].0 < TRAIL_STEP {
+                self.points.pop_back();
+            }
             self.points.push_back((time, a, b));
         } else if let Some(last) = self.points.back_mut() {
             // Still standing: the newest end stays fresh.
@@ -1333,11 +1287,8 @@ impl TrailHistory {
 
     /// The strip's corners, oldest first, with how faded each pair is
     /// (0 is new, 1 is about to vanish).
-    pub fn strip(&self, time: f32, lifetime: f32) -> Vec<(Vec3, Vec3, f32)> {
-        self.points
-            .iter()
-            .map(|(t, a, b)| (*a, *b, ((time - t) / lifetime.max(1e-3)).clamp(0.0, 1.0)))
-            .collect()
+    pub fn strip(&self, time: f32, lifetime: f32) -> impl ExactSizeIterator<Item = (Vec3, Vec3, f32)> {
+        self.points.iter().map(move |(t, a, b)| (*a, *b, ((time - t) / lifetime.max(1e-3)).clamp(0.0, 1.0)))
     }
 
     pub fn clear(&mut self) {
@@ -1345,49 +1296,17 @@ impl TrailHistory {
     }
 }
 
-fn trail_mesh(strip: &[(Vec3, Vec3, f32)], transparency: f32) -> Mesh {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::{Indices, PrimitiveTopology};
-    let mut positions = Vec::new();
-    let mut colours = Vec::new();
-    let mut indices = Vec::new();
-    for (i, (a, b, age)) in strip.iter().enumerate() {
-        let alpha = (1.0 - age) * (1.0 - transparency);
-        positions.push(a.to_array());
-        positions.push(b.to_array());
-        colours.push([1.0, 1.0, 1.0, alpha]);
-        colours.push([1.0, 1.0, 1.0, alpha]);
-        if i > 0 {
-            let n = (i * 2) as u32;
-            indices.extend([n - 2, n - 1, n + 1, n - 2, n + 1, n]);
-        }
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
-        .with_inserted_indices(Indices::U32(indices))
-}
-
-#[derive(Component)]
-struct TrailLink(InstanceId);
-
-/// A trail's corners, colour, glow and transparency this frame.
-type TrailFrame = (Vec<(Vec3, Vec3, f32)>, playlibre_instance::Color3, f32, f32);
-
-#[allow(clippy::too_many_arguments)]
 fn sync_trails(
     engine: NonSend<EngineState>,
     time: Res<Time>,
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    drawn: Query<(Entity, &TrailLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut painter: Painter,
     mut histories: Local<HashMap<InstanceId, TrailHistory>>,
-    mut live: Local<HashMap<InstanceId, TrailFrame>>,
+    mut drawn: Local<HashMap<InstanceId, (u32, Batch)>>,
+    mut frame: Local<u32>,
 ) {
     let now = time.elapsed_secs();
+    *frame = frame.wrapping_add(1);
     let tree = engine.tree.borrow();
-    live.clear();
     for id in tree.descendants_of_class(tree.workspace(), ClassKind::Trail) {
         let point = |p| {
             tree.get_ref(id, p)
@@ -1406,37 +1325,15 @@ fn sync_trails(
         }
         history.record(now, a, b, lifetime);
         let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
-        let transparency = n(Property::Transparency, 0.0).clamp(0.0, 1.0);
-        let glow = n(Property::LightEmission, 0.0).clamp(0.0, 1.0);
-        live.insert(id, (history.strip(now, lifetime), colour, glow, transparency));
+        let colour = strip_colour(colour, 1.0 - n(Property::Transparency, 0.0).clamp(0.0, 1.0));
+        let (seen, batch) = drawn.entry(id).or_default();
+        *seen = *frame;
+        painter.draw(batch, Shape::Strip, &STRIP_PAINT, &colour, |pieces| {
+            for (a, b, age) in history.strip(now, lifetime) {
+                pieces.point(a, b, 0.0, 1.0 - age);
+            }
+        });
     }
     histories.retain(|id, _| tree.class(*id) == Ok(ClassKind::Trail));
-    for (entity, link, mesh, material) in &drawn {
-        match live.remove(&link.0) {
-            Some((strip, colour, glow, transparency)) => {
-                let bare = strip.len() < 2;
-                if (!bare || meshes.get(&mesh.0).is_some_and(|m| m.indices().is_some_and(|i| !i.is_empty())))
-                    && let Some(mut m) = meshes.get_mut(&mesh.0)
-                {
-                    *m = trail_mesh(&strip, transparency);
-                }
-                let wanted = beam_material(colour, 0.0, glow);
-                if materials.get(&material.0).is_some_and(|m| m.base_color != wanted.base_color)
-                    && let Some(mut m) = materials.get_mut(&material.0)
-                {
-                    *m = wanted;
-                }
-            }
-            None => commands.entity(entity).despawn(),
-        }
-    }
-    for (id, (strip, colour, glow, transparency)) in live.drain() {
-        commands.spawn((
-            TrailLink(id),
-            Mesh3d(meshes.add(trail_mesh(&strip, transparency))),
-            MeshMaterial3d(materials.add(beam_material(colour, 0.0, glow))),
-            Transform::IDENTITY,
-            bevy::light::NotShadowCaster,
-        ));
-    }
+    forget_strips(&mut drawn, *frame, &mut painter);
 }
