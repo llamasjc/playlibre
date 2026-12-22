@@ -451,6 +451,8 @@ pub struct InstanceTree {
     class_cache: Cache<ClassCache>,
     /// The same for the whole game.
     root_cache: Cache<ClassCache>,
+    lists: Cache<KeptLists>,
+    renames: u64,
     /// The game's instances by class, kept up to date as they come and go.
     classes: ClassIndex,
     /// Where the workspace's parts are, for raycasts.
@@ -476,6 +478,8 @@ const MOST_WATCHED: usize = 256;
 /// read the game in parallel).
 #[derive(Default)]
 struct Cache<T>(std::sync::Mutex<T>);
+
+type KeptLists = foldhash::HashMap<&'static str, ((u64, u64), Vec<InstanceId>)>;
 
 type TaggedCache = foldhash::HashMap<String, (u64, std::sync::Arc<[InstanceId]>)>;
 
@@ -718,6 +722,8 @@ impl InstanceTree {
             destroys: 0,
             class_cache: Default::default(),
             root_cache: Default::default(),
+            lists: Default::default(),
+            renames: 0,
             classes: Default::default(),
             part_index: Default::default(),
             kind_counts: Vec::new(),
@@ -1246,6 +1252,10 @@ impl InstanceTree {
             expected: property.expected_kind(),
             got: value.kind_name(),
         };
+        if property == Property::OtherClass {
+            self.renames += 1;
+        }
+        let data = self.data_mut(id)?;
         let changed = if property == Property::Name {
             match value {
                 PropertyValue::String(v) => {
@@ -1460,6 +1470,9 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             let class = data.class;
+            if name == "ClassName" {
+                self.renames += 1;
+            }
             self.note_touched(id);
             if name == STAND_IN {
                 self.classes.renamed(id, class as usize);
@@ -1905,6 +1918,28 @@ impl InstanceTree {
         found
     }
 
+    /// The game's instances of `class` that `fits`, kept under `key` until
+    /// one of the class comes or goes or is given another class's name:
+    /// `fits` may only look at those.
+    pub fn kept_list(
+        &self,
+        key: &'static str,
+        class: ClassKind,
+        fits: impl Fn(&Self, InstanceId) -> bool,
+    ) -> Vec<InstanceId> {
+        let kinds: Vec<u16> = ClassKind::ALL.iter().filter(|c| c.is_a(class)).map(|c| *c as u16).collect();
+        let stamp = (self.classes.stamp(&kinds, true), self.renames);
+        if let Some((at, list)) = self.lists.borrow_mut().get(key)
+            && *at == stamp
+        {
+            return list.clone();
+        }
+        let list: Vec<InstanceId> =
+            self.descendants_of_class(self.root, class).into_iter().filter(|id| fits(self, *id)).collect();
+        self.lists.borrow_mut().insert(key, (stamp, list.clone()));
+        list
+    }
+
     /// Whether `id` already waits unread in log `log`; if not, notes where
     /// it goes in (at `at`).
     #[inline]
@@ -2196,6 +2231,26 @@ mod tests {
         let held = PropertyValue::Bool(true);
         assert_eq!(logged(&mut |t| t.set(part, Property::Anchored, held.clone()).unwrap()), (true, true));
         assert_eq!(logged(&mut |t| t.destroy(part).unwrap()), (true, true));
+    }
+
+    #[test]
+    fn kept_lists_follow_what_comes_goes_and_is_renamed() {
+        let mut tree = InstanceTree::new();
+        let named = |t: &InstanceTree, id| {
+            t.extras(id).is_ok_and(
+                |e| matches!(e.get("ClassName"), Some(PropertyValue::String(s)) if s == "VideoFrame"),
+            )
+        };
+        let list = |t: &InstanceTree| t.kept_list("video", ClassKind::Frame, named);
+        assert!(list(&tree).is_empty());
+        let a = tree.create(ClassKind::Frame, "a").unwrap();
+        tree.set_parent(a, Some(tree.workspace())).unwrap();
+        assert!(list(&tree).is_empty());
+        tree.set_extra(a, "ClassName", Some(PropertyValue::String("VideoFrame".into()))).unwrap();
+        assert_eq!(list(&tree), vec![a]);
+        assert_eq!(list(&tree), vec![a]);
+        tree.set_parent(a, None).unwrap();
+        assert!(list(&tree).is_empty());
     }
 
     #[test]
