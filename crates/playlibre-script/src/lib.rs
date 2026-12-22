@@ -382,13 +382,27 @@ pub struct ScriptRuntime {
     lua: Lua,
     tree: SharedTree,
     precompiled: RefCell<Option<precompile::Precompiled>>,
+    /// Engine snippets asked every frame, compiled once (see [`Self::snippet`]).
+    snippets: RefCell<std::collections::HashMap<&'static str, mlua::Function>>,
 }
 
 impl ScriptRuntime {
     /// Creates a runtime bound to `tree`.
     pub fn new(tree: SharedTree) -> mlua::Result<Self> {
         let lua = new_vm(bindings::Shares::new(tree.clone()))?;
-        Ok(Self { lua, tree, precompiled: RefCell::new(None) })
+        Ok(Self { lua, tree, precompiled: RefCell::new(None), snippets: RefCell::default() })
+    }
+
+    /// `source` compiled as a function of the main VM, once: the UI and the
+    /// frame step ask some of these several times a frame, and compiling
+    /// them each time was most of what they cost.
+    fn snippet(&self, name: &'static str, source: &'static str) -> mlua::Result<mlua::Function> {
+        if let Some(f) = self.snippets.borrow().get(name) {
+            return Ok(f.clone());
+        }
+        let f = self.lua.load(source).set_name(name).into_function()?;
+        self.snippets.borrow_mut().insert(name, f.clone());
+        Ok(f)
     }
 
     /// Runs an engine snippet (one that fires a service's event) in every
@@ -1267,35 +1281,33 @@ impl ScriptRuntime {
     /// Whether scripts left one of the reference platform's own on-screen parts on
     /// (`StarterGui:SetCoreGuiEnabled`), such as "PlayerList".
     pub fn core_gui_enabled(&self, kind: &str) -> bool {
-        self.lua
-            .load("local kind = ... return game:GetService('StarterGui'):GetCoreGuiEnabled(Enum.CoreGuiType[kind])")
-            .set_name("=core gui")
-            .call::<bool>(kind)
-            .unwrap_or(true)
+        self.snippet(
+            "=core gui",
+            "local kind = ... return game:GetService('StarterGui'):GetCoreGuiEnabled(Enum.CoreGuiType[kind])",
+        )
+        .and_then(|f| f.call::<bool>(kind))
+        .unwrap_or(true)
     }
 
     /// The local player's camera: whether it is held in first person
     /// (`CameraMode.LockFirstPerson`), and how close and far it may zoom.
     pub fn camera_settings(&self) -> (bool, f32, f32) {
-        self.lua
-            .load(
+        self.snippet(
+            "=camera",
                 "local p = game:GetService('Players').LocalPlayer \
                  local s = game:GetService('StarterPlayer') \
                  local function lock(o) return o ~= nil and string.find(tostring(o.CameraMode), 'LockFirstPerson') ~= nil end \
                  local low, high = s.CameraMinZoomDistance, s.CameraMaxZoomDistance \
                  if p then low, high = math.max(low, p.CameraMinZoomDistance), math.min(high, p.CameraMaxZoomDistance) end \
                  return lock(p) or lock(s), low, high",
-            )
-            .set_name("=camera")
-            .call::<(bool, f32, f32)>(())
-            .unwrap_or((false, 0.5, 400.0))
+        )
+        .and_then(|f| f.call::<(bool, f32, f32)>(()))
+        .unwrap_or((false, 0.5, 400.0))
     }
 
     pub fn reset_allowed(&self) -> bool {
-        self.lua
-            .load("return game:GetService('StarterGui'):GetCore('ResetButtonCallback') ~= false")
-            .set_name("=reset")
-            .call::<bool>(())
+        self.snippet("=reset", "return game:GetService('StarterGui'):GetCore('ResetButtonCallback') ~= false")
+            .and_then(|f| f.call::<bool>(()))
             .unwrap_or(true)
     }
 
@@ -1306,8 +1318,8 @@ impl ScriptRuntime {
     /// The graphics level the player picked, 1 to 10, or `None` for automatic.
     pub fn set_graphics_level(&self, level: Option<u8>) {
         let _ = self
-            .lua
-            .load(
+            .snippet(
+                "=quality",
                 r#"
                 local level = ...
                 local gs = UserSettings():GetService("UserGameSettings")
@@ -1321,8 +1333,7 @@ impl ScriptRuntime {
                 end
                 "#,
             )
-            .set_name("=quality")
-            .call::<()>(level);
+            .and_then(|f| f.call::<()>(level));
     }
 
     /// Tells scripts how fast each moving part is going, after a physics step.
