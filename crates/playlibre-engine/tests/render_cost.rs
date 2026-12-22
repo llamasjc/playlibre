@@ -9,7 +9,7 @@
 //!
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
-//! as a phone or tablet does (at level 5 unless `RC_LEVEL` says).
+//! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, and `RC_PASSES=1` prints each render pass's time.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -118,7 +118,9 @@ fn map(dir: &std::path::Path) -> InstanceTree {
         playlibre_instance::Material::Metal,
     ];
     let mut n = 0usize;
-    for m in 0..1500 {
+    let lamps: usize = std::env::var("RC_LAMPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let houses = if std::env::var_os("RC_EMPTY").is_some() { 0 } else { 1500 };
+    for m in 0..houses {
         let group = tree.create(ClassKind::Model, format!("House{m}")).unwrap();
         tree.set_parent(group, Some(ws)).unwrap();
         let (x, z) = ((m % 40) as f32 * 28.0 - 560.0, (m / 40) as f32 * 28.0 - 560.0);
@@ -152,6 +154,13 @@ fn map(dir: &std::path::Path) -> InstanceTree {
                     PropertyValue::Enum(playlibre_instance::EnumValue::NormalId(NormalId::Front)),
                 )
                 .unwrap();
+            }
+            if p == 0 && m < lamps {
+                let lamp = tree.create(ClassKind::PointLight, "Lamp").unwrap();
+                tree.set_parent(lamp, Some(part)).unwrap();
+                tree.set(lamp, Property::Enabled, PropertyValue::Bool(true)).unwrap();
+                tree.set(lamp, Property::Range, PropertyValue::Number(16.0)).unwrap();
+                tree.set(lamp, Property::Brightness, PropertyValue::Number(40.0)).unwrap();
             }
             n += 1;
         }
@@ -209,6 +218,9 @@ fn a_decorated_map_draws_cheaply() {
     })
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, aim_off_screen);
+    if std::env::var_os("RC_PASSES").is_some() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.finish();
     app.cleanup();
 
@@ -246,6 +258,18 @@ fn a_decorated_map_draws_cheaply() {
         images.len(),
         picture_bytes as f64 / (1024.0 * 1024.0),
     );
+    if std::env::var_os("RC_PASSES").is_some() {
+        let store = app.world().resource::<bevy::diagnostic::DiagnosticsStore>();
+        let mut passes: Vec<(String, f64)> = store
+            .iter()
+            .filter(|d| d.path().as_str().starts_with("render/"))
+            .filter_map(|d| Some((d.path().as_str().to_owned(), d.average()?)))
+            .collect();
+        passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, ms) in passes {
+            println!("{ms:8.3} ms  {name}");
+        }
+    }
     // RC_SHOT=file.png saves what the view drew, to compare by eye.
     if let Some(path) = std::env::var_os("RC_SHOT") {
         let target = app.world().resource::<Target>().0.clone();

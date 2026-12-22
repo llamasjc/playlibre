@@ -995,8 +995,8 @@ fn pause_menu(
 
 fn menu_players(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
     let me = me.and_then(|p| tree.name(p).ok()).map(str::to_owned);
-    let (rows, _) = crate::game_menu::player_rows(tree);
-    for (name, _, team) in &rows {
+    let rows = crate::game_menu::player_rows(tree);
+    for (name, _, team) in &rows.0 {
         let mine = me.as_deref() == Some(name.as_str());
         ui.horizontal(|ui| {
             ui.set_min_height(34.0);
@@ -1024,7 +1024,8 @@ fn menu_players(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) 
 
 /// Everyone's `leaderstats` in the top right, shown with Tab.
 fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
-    let (rows, columns) = crate::game_menu::player_rows(tree);
+    let list = crate::game_menu::player_rows(tree);
+    let (rows, columns) = (&list.0, &list.1);
     if rows.is_empty() {
         return;
     }
@@ -1045,13 +1046,13 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
                     egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
                         if !columns.is_empty() {
                             ui.label("");
-                            for c in &columns {
+                            for c in columns {
                                 ui.label(RichText::new(c).strong().color(theme::game_heading()));
                             }
                             ui.end_row();
                         }
                         let mut last_team = None;
-                        for (name, stats, team) in &rows {
+                        for (name, stats, team) in rows {
                             if *team != last_team {
                                 last_team = *team;
                                 let (label, color) = match team {
@@ -1073,7 +1074,7 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
                                 theme::TEXT
                             });
                             ui.label(if mine { text.strong() } else { text });
-                            for c in &columns {
+                            for c in columns {
                                 let v = stats
                                     .iter()
                                     .find(|(n, _)| n == c)

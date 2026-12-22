@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::post_process::dof::{DepthOfField, DepthOfFieldMode};
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
@@ -32,6 +33,7 @@ pub(crate) fn build(app: &mut App) {
     );
     crate::clouds::build(app);
     crate::colour_filter::build(app);
+    crate::sun_rays::build(app);
 }
 
 /// The first enabled `class` inside Lighting or the workspace's camera.
@@ -182,6 +184,60 @@ pub fn grading(tree: &InstanceTree) -> ColorGrading {
     out
 }
 
+fn kept_effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
+    effects(tree, class)
+        .into_iter()
+        .filter(|id| !matches!(tree.get_extra(*id, "Enabled"), Ok(Some(PropertyValue::Bool(false)))))
+        .collect()
+}
+
+const FULL_BLUR: f32 = 32.0;
+const VIEW_HEIGHT: f32 = 1080.0;
+const SENSOR_HEIGHT: f32 = 0.01866;
+const FOCAL_LENGTH: f32 = 0.5 * SENSOR_HEIGHT / 0.7;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlurLook {
+    pub focus: f32,
+    pub f_stops: f32,
+    pub widest: f32,
+}
+
+pub fn blur_look(tree: &InstanceTree) -> Option<BlurLook> {
+    let blur = kept_effects(tree, ClassKind::BlurEffect)
+        .iter()
+        .map(|id| kept_number(tree, *id, "Size", 24.0).clamp(0.0, 56.0))
+        .fold(0.0, f32::max);
+    if blur >= 0.5 {
+        return Some(BlurLook { focus: 0.0, f_stops: 0.01, widest: blur });
+    }
+    let id = *kept_effects(tree, ClassKind::DepthOfFieldEffect).first()?;
+    let focus = kept_number(tree, id, "FocusDistance", 0.05).clamp(0.0, 200.0);
+    let radius = kept_number(tree, id, "InFocusRadius", 10.0).clamp(0.0, 50.0);
+    let far = kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
+    let near = kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0);
+    let widest = FULL_BLUR * far.max(near);
+    if widest < 0.5 {
+        return None;
+    }
+    let focus = (focus + radius * 0.5).max(1.0);
+    let far_blur = (FULL_BLUR * far).max(0.25);
+    let f_stops =
+        VIEW_HEIGHT * FOCAL_LENGTH * FOCAL_LENGTH / (SENSOR_HEIGHT * far_blur * (focus - FOCAL_LENGTH));
+    Some(BlurLook { focus, f_stops: f_stops.max(0.01), widest })
+}
+
+fn depth_of_field(look: BlurLook) -> DepthOfField {
+    DepthOfField {
+        mode: DepthOfFieldMode::Gaussian,
+        focal_distance: look.focus,
+        sensor_height: SENSOR_HEIGHT,
+        aperture_f_stops: look.f_stops,
+        max_circle_of_confusion_diameter: look.widest,
+        max_depth: f32::INFINITY,
+    }
+}
+
 /// Whether the graphics can draw the glow (bloom): it draws into a picture
 /// format that some browsers' WebGL 2 can't draw into, and there the whole
 /// 3D view failed for as long as a game had a glow on.
@@ -196,8 +252,12 @@ fn glow_works(device: Option<&bevy::render::renderer::RenderDevice>) -> bool {
 fn sync_screen_effects(
     engine: NonSend<EngineState>,
     mut commands: Commands,
-    cameras: Query<(Entity, Option<&Bloom>, Option<&ColorGrading>, Option<&Tonemapping>), With<CameraRig>>,
+    cameras: Query<
+        (Entity, Option<&Bloom>, Option<&ColorGrading>, Option<&Tonemapping>, Option<&DepthOfField>),
+        With<CameraRig>,
+    >,
     mut shown: Local<Option<BloomLook>>,
+    mut blurred: Local<Option<BlurLook>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
     shared: Option<Res<crate::view::SharedMaterials>>,
@@ -215,7 +275,18 @@ fn sync_screen_effects(
     .filter(|_| glow_works(device.as_deref()));
     let grade = grading(&tree);
     let tone = tonemapping(&tree);
-    for (entity, bloom, current, current_tone) in &cameras {
+    let blur = blur_look(&tree).filter(|_| !cfg!(target_arch = "wasm32"));
+    for (entity, bloom, current, current_tone, dof) in &cameras {
+        if blur != *blurred || blur.is_some() != dof.is_some() {
+            match blur {
+                Some(look) => {
+                    commands.entity(entity).insert(depth_of_field(look));
+                }
+                None => {
+                    commands.entity(entity).remove::<DepthOfField>();
+                }
+            }
+        }
         if current_tone != Some(&tone) {
             commands.entity(entity).insert(tone);
         }
@@ -245,6 +316,7 @@ fn sync_screen_effects(
         }
     }
     *shown = wanted;
+    *blurred = blur;
 }
 
 /// The smallest upright box round `id`: a part's box, or everything in a model.
@@ -906,6 +978,7 @@ impl DomeLook {
 /// How far the sky dome is: past every corner of a skybox (see
 /// [`crate::sky_pictures`]), so a game's skybox is drawn over it.
 const DOME_DISTANCE: f32 = SKY_DISTANCE * 2.0;
+pub(crate) const DOME_BIAS: f32 = -SKY_DISTANCE * 4.0;
 
 /// How many rings and slices the sky dome has.
 const DOME_RINGS: u32 = 24;
@@ -935,7 +1008,7 @@ fn dome_directions() -> Vec<Vec3> {
 }
 
 fn dome_colours(look: &DomeLook) -> Vec<[f32; 4]> {
-    dome_directions().into_iter().map(|d| dome_colour(look, d).to_f32_array()).collect()
+    dome_directions().into_iter().map(|d| dome_colour(look, d).with_alpha(1.0).to_f32_array()).collect()
 }
 
 fn dome_mesh(look: &DomeLook) -> Mesh {
@@ -1124,6 +1197,8 @@ fn sync_sky(
                     unlit: true,
                     fog_enabled: false,
                     cull_mode: None,
+                    alpha_mode: AlphaMode::Blend,
+                    depth_bias: DOME_BIAS,
                     ..default()
                 })),
                 Transform::from_translation(eye).with_scale(Vec3::splat(DOME_DISTANCE)),

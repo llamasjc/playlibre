@@ -726,17 +726,7 @@ pub fn editor_ui(
     };
     // Pictures are looked for beside the game, then in the games folder;
     // files named by asset number in an `assets` folder in any of these.
-    let mut folders = Vec::new();
-    if let Some(dir) = editor.file.as_ref().or(editor.imported_from.as_ref()).and_then(|f| f.parent()) {
-        folders.push(dir.to_path_buf());
-        folders.push(dir.join("images"));
-        folders.push(dir.join("meshes"));
-    }
-    folders.push(games_dir().join("images"));
-    folders.push(crate::mesh_import::meshes_dir());
-    // So the games folder's own `assets` folder is searched for asset numbers.
-    folders.push(games_dir());
-    crate::images::set_folders(folders);
+    use_folders(editor.file.as_ref().or(editor.imported_from.as_ref()).and_then(|f| f.parent()));
     if editor.picker.is_open() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -1118,9 +1108,14 @@ pub fn editor_ui(
     // A game's own pointer picture, drawn over everything while over the view.
     let cursor_drawn = playing
         && !editor.paused
-        && pointer
-            .zip(engine.session.as_ref().and_then(|s| s.mouse_icon()))
-            .is_some_and(|(at, icon)| over_view && gui::draw_cursor(&ctx, &icon, at));
+        && over_view
+        && pointer.is_some_and(|at| {
+            engine
+                .session
+                .as_ref()
+                .and_then(|s| mouse_icon(s, at))
+                .is_some_and(|icon| gui::draw_cursor(&ctx, &icon, at))
+        });
     playlibre_engine::view::CURSOR_DRAWN.store(cursor_drawn, std::sync::atomic::Ordering::Relaxed);
     let on_hotbar = hotbar_hit.iter().copied().find(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
 
@@ -2138,9 +2133,9 @@ fn menu_players(ui: &mut egui::Ui, editor: &mut Editor, session: Option<&PlaySes
     let tree = session.runtime().tree().clone();
     let tree = tree.borrow();
     let me = session.local_player().and_then(|p| tree.name(p).ok()).map(str::to_owned);
-    let (rows, _) = player_rows(&tree);
+    let rows = player_rows(&tree);
     let game = game_name(editor);
-    for (name, _, team) in &rows {
+    for (name, _, team) in &rows.0 {
         let mine = me.as_deref() == Some(name.as_str());
         ui.horizontal(|ui| {
             ui.set_min_height(34.0);
@@ -3188,7 +3183,8 @@ fn leaderboard(
     chat: &mut crate::text_chat::TextChat,
     game: &str,
 ) {
-    let (rows, columns) = player_rows(tree);
+    let list = player_rows(tree);
+    let (rows, columns) = (&list.0, &list.1);
     if rows.is_empty() {
         return;
     }
@@ -3208,92 +3204,142 @@ fn leaderboard(
                 egui::ScrollArea::vertical()
                     .max_height(rect.height() * 0.6)
                     .min_scrolled_height(rect.height() * 0.6)
-                    .show(ui, |ui| {
-                        egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
-                            if !columns.is_empty() {
-                                ui.label("");
-                                for c in &columns {
-                                    ui.label(RichText::new(c).strong().color(theme::game_heading()));
-                                }
-                                ui.end_row();
-                            }
-                            let mut last_team = None;
-                            for (name, stats, team) in &rows {
-                                if *team != last_team {
-                                    last_team = *team;
-                                    let (label, color) = match team {
-                                        Some(t) => (
-                                            tree.name(*t).unwrap_or("?").to_owned(),
-                                            team_colour(tree, *t).unwrap_or(Color32::WHITE),
-                                        ),
-                                        None => (t("Neutral").to_owned(), theme::game_muted()),
-                                    };
-                                    ui.label(RichText::new(label).strong().color(color));
-                                    ui.end_row();
-                                }
-                                let address = platform.hub_address.clone();
-                                let badge =
-                                    platform.badges.of(|| playlibre_hub::HubClient::new(&address), name);
-                                ui.horizontal(|ui| {
-                                    if let Some(badge) = badge {
-                                        crate::groups::badge(ui, &badge);
-                                    }
-                                    let mine = me == Some(name.as_str());
-                                    let text = RichText::new(name).color(if theme::dark() {
-                                        theme::CORE_TEXT
-                                    } else if mine {
-                                        theme::ACCENT_DEEP
-                                    } else {
-                                        theme::TEXT
-                                    });
-                                    let label = ui.add(
-                                        egui::Label::new(if mine { text.strong() } else { text })
-                                            .sense(egui::Sense::click()),
-                                    );
-                                    if mine {
-                                        return;
-                                    }
-                                    let label = label.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    let mut options = |ui: &mut egui::Ui| {
-                                        let muted = chat.is_muted(name);
-                                        let mute = if muted {
-                                            format!("{} {}", icon::SPEAKER_HIGH, t("Unmute"))
-                                        } else {
-                                            format!("{} {}", icon::SPEAKER_SLASH, t("Mute"))
-                                        };
-                                        if chat.has_lines() && ui.button(mute).clicked() {
-                                            chat.toggle_mute(name);
-                                            ui.close();
-                                        }
-                                        if ui.button(format!("{} {}", icon::FLAG, t("Report"))).clicked() {
-                                            platform.report_player(name, chat.evidence(game, name));
-                                            ui.close();
-                                        }
-                                    };
-                                    egui::Popup::menu(&label).show(|ui| options(ui));
-                                    egui::Popup::context_menu(&label).show(|ui| options(ui));
-                                });
-                                for c in &columns {
-                                    let v = stats
-                                        .iter()
-                                        .find(|(n, _)| n == c)
-                                        .map(|(_, v)| v.as_str())
-                                        .unwrap_or("-");
-                                    ui.label(RichText::new(v).color(if theme::dark() {
-                                        theme::CORE_TEXT
-                                    } else {
-                                        theme::AMBER
-                                    }));
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
+                    .show(ui, |ui| leaderboard_rows(ui, tree, (rows, columns), me, platform, chat, game));
                 if platform.reporting_player() {
                     platform.report_row(ui);
                 }
             });
         });
+}
+
+fn leaderboard_rows(
+    ui: &mut egui::Ui,
+    tree: &InstanceTree,
+    (rows, columns): (&[crate::game_menu::Row], &[String]),
+    me: Option<&str>,
+    platform: &mut crate::browse::Platform,
+    chat: &mut crate::text_chat::TextChat,
+    game: &str,
+) {
+    use std::sync::Arc;
+    const GAP: egui::Vec2 = egui::vec2(16.0, 4.0);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter().clone();
+    let text = |s: &str, colour| painter.layout_no_wrap(s.to_owned(), font.clone(), colour);
+    let dark = theme::dark();
+    let value_colour = if dark { theme::CORE_TEXT } else { theme::AMBER };
+    struct Line<'a> {
+        name: Option<&'a str>,
+        badge: Option<(Arc<egui::Galley>, String)>,
+        cells: Vec<Option<Arc<egui::Galley>>>,
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 4);
+    if !columns.is_empty() {
+        let mut cells = vec![None];
+        cells.extend(columns.iter().map(|c| Some(text(c, theme::game_heading()))));
+        lines.push(Line { name: None, badge: None, cells });
+    }
+    let mut last_team = None;
+    for (name, stats, team) in rows {
+        if *team != last_team {
+            last_team = *team;
+            let header = match team {
+                Some(t) => {
+                    text(tree.name(*t).unwrap_or("?"), team_colour(tree, *t).unwrap_or(Color32::WHITE))
+                }
+                None => text(t("Neutral"), theme::game_muted()),
+            };
+            lines.push(Line { name: None, badge: None, cells: vec![Some(header)] });
+        }
+        let address = &platform.hub_address;
+        let badge = platform.badges.of(|| playlibre_hub::HubClient::new(address), name).map(|b| {
+            let galley = egui::WidgetText::from(crate::groups::badge_text(&b)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            (galley, b.name)
+        });
+        let colour = if dark {
+            theme::CORE_TEXT
+        } else if me == Some(name.as_str()) {
+            theme::ACCENT_DEEP
+        } else {
+            theme::TEXT
+        };
+        let mut cells = vec![Some(text(name, colour))];
+        cells.extend(columns.iter().map(|c| {
+            let v = stats.iter().find(|(n, _)| n == c).map_or("-", |(_, v)| v.as_str());
+            Some(text(v, value_colour))
+        }));
+        lines.push(Line { name: Some(name), badge, cells });
+    }
+    let spacing = ui.spacing().item_spacing.x;
+    let least = ui.spacing().interact_size;
+    let mut widths = vec![least.x; columns.len() + 1];
+    let mut heights = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut height = least.y;
+        for (i, cell) in line.cells.iter().enumerate() {
+            let Some(g) = cell else { continue };
+            let badge = line.badge.as_ref().filter(|_| i == 0).map_or(0.0, |(b, _)| b.size().x + spacing);
+            widths[i] = widths[i].max(g.size().x + badge);
+            height = height.max(g.size().y);
+        }
+        heights.push(height);
+    }
+    let size = egui::vec2(
+        widths.iter().sum::<f32>() + GAP.x * (widths.len() - 1) as f32,
+        heights.iter().sum::<f32>() + GAP.y * heights.len().saturating_sub(1) as f32,
+    );
+    let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let mut y = area.top();
+    for (line, height) in lines.iter().zip(heights) {
+        let mut x = area.left();
+        for (i, cell) in line.cells.iter().enumerate() {
+            if let Some(g) = cell {
+                let mut at = egui::pos2(x, y + (height - g.size().y) / 2.0);
+                if i == 0
+                    && let Some((badge, group)) = &line.badge
+                {
+                    let r = egui::Rect::from_min_size(at, badge.size());
+                    painter.galley(at, badge.clone(), Color32::WHITE);
+                    ui.interact(r, ui.id().with(("badge", line.name)), egui::Sense::hover())
+                        .on_hover_text(group);
+                    at.x += badge.size().x + spacing;
+                }
+                painter.galley(at, g.clone(), Color32::WHITE);
+                if i == 0
+                    && let Some(name) = line.name.filter(|n| me != Some(*n))
+                {
+                    let r = egui::Rect::from_min_size(at, g.size());
+                    let label = ui
+                        .interact(r, ui.id().with(("player", name)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let mut options = |ui: &mut egui::Ui| {
+                        let mute = if chat.is_muted(name) {
+                            format!("{} {}", icon::SPEAKER_HIGH, t("Unmute"))
+                        } else {
+                            format!("{} {}", icon::SPEAKER_SLASH, t("Mute"))
+                        };
+                        if chat.has_lines() && ui.button(mute).clicked() {
+                            chat.toggle_mute(name);
+                            ui.close();
+                        }
+                        if ui.button(format!("{} {}", icon::FLAG, t("Report"))).clicked() {
+                            platform.report_player(name, chat.evidence(game, name));
+                            ui.close();
+                        }
+                    };
+                    egui::Popup::menu(&label).show(|ui| options(ui));
+                    egui::Popup::context_menu(&label).show(|ui| options(ui));
+                }
+            }
+            x += widths[i] + GAP.x;
+        }
+        y += height + GAP.y;
+    }
 }
 
 /// What the Output panel shows.
@@ -4414,6 +4460,46 @@ pub(crate) fn end_session(engine: &mut EngineState, editor: &mut Editor) -> bool
         log(engine, LogLevel::Error, format!("Could not keep saved data: {e}"));
     }
     true
+}
+
+fn mouse_icon(session: &PlaySession, at: egui::Pos2) -> Option<String> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(std::time::Instant, egui::Pos2, Option<String>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some((when, pos, icon)) = last.as_ref()
+            && when.elapsed() < std::time::Duration::from_millis(if *pos == at { 100 } else { 16 })
+        {
+            return icon.clone();
+        }
+        let icon = session.mouse_icon();
+        *last = Some((std::time::Instant::now(), at, icon.clone()));
+        icon
+    })
+}
+
+fn use_folders(dir: Option<&std::path::Path>) {
+    thread_local! {
+        static USED: std::cell::RefCell<Option<Option<PathBuf>>> = const { std::cell::RefCell::new(None) };
+    }
+    USED.with_borrow_mut(|used| {
+        if used.as_ref().is_some_and(|u| u.as_deref() == dir) {
+            return;
+        }
+        *used = Some(dir.map(std::path::Path::to_path_buf));
+        let mut folders = Vec::new();
+        if let Some(dir) = dir {
+            folders.push(dir.to_path_buf());
+            folders.push(dir.join("images"));
+            folders.push(dir.join("meshes"));
+        }
+        folders.push(games_dir().join("images"));
+        folders.push(crate::mesh_import::meshes_dir());
+        // So the games folder's own `assets` folder is searched for asset numbers.
+        folders.push(games_dir());
+        crate::images::set_folders(folders);
+    });
 }
 
 pub(crate) fn suspend(engine: &mut EngineState, editor: &mut Editor, now: f64) {
@@ -7149,5 +7235,60 @@ mod tests {
             full_bleed(beside_panel, safe, screen),
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(600.0, 390.0))
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn leaderboard_frame_time() {
+        let mut tree = InstanceTree::new();
+        let (players, teams) =
+            (tree.service(ClassKind::Players).unwrap(), tree.service(ClassKind::Teams).unwrap());
+        let add = |tree: &mut InstanceTree, class, name: &str, parent| {
+            let id = tree.create(class, name).unwrap();
+            tree.set_parent(id, Some(parent)).unwrap();
+            id
+        };
+        let sides =
+            [add(&mut tree, ClassKind::Team, "Red", teams), add(&mut tree, ClassKind::Team, "Blue", teams)];
+        let mut kills = Vec::new();
+        for i in 0..20 {
+            let p = add(&mut tree, ClassKind::Player, &format!("player{i}"), players);
+            tree.set(p, Property::Neutral, PropertyValue::Bool(false)).unwrap();
+            tree.set(p, Property::Team, PropertyValue::Ref(Some(sides[i % 2]))).unwrap();
+            let stats = add(&mut tree, ClassKind::Folder, "leaderstats", p);
+            for name in ["Kills", "Deaths", "Coins"] {
+                let v = add(&mut tree, ClassKind::IntValue, name, stats);
+                tree.set(v, Property::NumberValue, PropertyValue::Number(i as f64)).unwrap();
+                kills.push(v);
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut platform = crate::browse::Platform::default();
+        let mut chat = crate::text_chat::TextChat::default();
+        let mut frame = |n: usize| {
+            let began = std::time::Instant::now();
+            for f in 0..n {
+                if f % 60 == 0 {
+                    let v = kills[f % kills.len()];
+                    tree.set(v, Property::NumberValue, PropertyValue::Number(f as f64)).unwrap();
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))),
+                    ..Default::default()
+                };
+                ctx.begin_pass(raw);
+                let mut root = egui::Ui::new(
+                    ctx.clone(),
+                    "root".into(),
+                    egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(ctx.content_rect()),
+                );
+                leaderboard(&mut root, &tree, None, &mut platform, &mut chat, "Game");
+                let out = ctx.end_pass();
+                let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            }
+            began.elapsed().as_secs_f64() * 1e6 / n as f64
+        };
+        frame(200);
+        println!("leaderboard {:.1} us a frame", frame(3000));
     }
 }

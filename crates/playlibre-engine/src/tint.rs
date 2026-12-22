@@ -1,4 +1,4 @@
-//! In a browser, parts that differ only in colour share a material and draw together.
+//! Parts that differ only in colour share a material and draw together.
 
 use bevy::mesh::MeshTag;
 use bevy::prelude::*;
@@ -7,22 +7,35 @@ use playlibre_instance::Material;
 use crate::part_changes::{self, PartChanges};
 use crate::view::{PartAppearance, PartLink, SharedMaterials};
 
-const ON: bool = cfg!(target_arch = "wasm32");
 const TINTED: u32 = 1 << 24;
+const PATH: &str = "bevy_pbr/render/pbr.wesl";
+const SHADER: &str = include_str!("tint.wesl");
 
 pub(crate) fn build(app: &mut App) {
-    if !ON {
-        return;
-    }
     app.world().resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>().insert_asset(
         std::path::PathBuf::new(),
-        std::path::Path::new("bevy_pbr/render/pbr.wesl"),
-        include_bytes!("tint.wesl").as_slice(),
+        std::path::Path::new(PATH),
+        SHADER.as_bytes(),
     );
+    app.add_systems(PreUpdate, keep_shader);
+}
+
+fn keep_shader(mut events: MessageReader<AssetEvent<Shader>>, mut shaders: ResMut<Assets<Shader>>) {
+    for event in events.read() {
+        let (AssetEvent::Added { id } | AssetEvent::Modified { id }) = *event else { continue };
+        let Some(shader) = shaders.get(id) else { continue };
+        if !shader.path.ends_with(PATH)
+            || matches!(&shader.source, bevy::shader::Source::Wesl(s) if s == SHADER)
+        {
+            continue;
+        }
+        let path = shader.path.clone();
+        let _ = shaders.insert(id, Shader::from_wesl(SHADER, path));
+    }
 }
 
 pub(crate) fn tinted(look: &PartAppearance) -> bool {
-    ON && look.transparency <= 0.0
+    look.transparency <= 0.0
         && look.reflectance <= 0.0
         && !matches!(
             look.material,
@@ -49,9 +62,6 @@ pub(crate) fn tint_parts(
     parts: Query<TintedPart, With<PartLink>>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
-    if !ON {
-        return;
-    }
     for entity in changes.of(part_changes::LOOK | part_changes::MATERIAL) {
         let Ok((look, material, now)) = parts.get(entity) else { continue };
         let wanted = (tinted(look) && shared.holds(&plain(look), &material.0)).then(|| tag(look));

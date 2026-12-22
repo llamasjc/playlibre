@@ -1805,14 +1805,13 @@ impl InstanceTree {
         };
         if let Some((cell, game)) = indexed {
             let index = &self.classes;
-            // None of the class anywhere: nothing to look through.
-            let exists = |c: &ClassKind| self.kind_counts.get(*c as usize).is_some_and(|n| *n > 0);
-            if !ClassKind::ALL.iter().any(|c| exists(c) && c.is_a(class)) {
-                return Vec::new();
-            }
             let mut cache = cell.borrow_mut();
             let ClassCache { fits, kept, .. } = &mut *cache;
             let fits = numbers_of(fits, class);
+            // None of the class anywhere: nothing to look through.
+            if !fits.iter().any(|c| self.kind_counts.get(*c as usize).is_some_and(|n| *n > 0)) {
+                return Vec::new();
+            }
             let stamp = index.stamp(fits, game);
             if let Some((at, found)) = kept.get(&class)
                 && *at == stamp
@@ -2055,6 +2054,11 @@ impl InstanceTree {
     #[inline]
     pub fn moved_epoch(&self) -> u64 {
         self.moved_epoch
+    }
+
+    #[inline]
+    pub fn moved_end(&self) -> usize {
+        self.moved_base + self.moved.len()
     }
 
     /// How long the moved log is now (where to read from next time).

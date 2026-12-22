@@ -7279,7 +7279,85 @@ add(methods, "MeshPart", {
 	end,
 })
 plain_signals("RocketPropulsion", { "ReachedTarget" })
-add(methods, "RocketPropulsion", { Fire = NOOP, Abort = NOOP })
+local rockets = {}
+local rocket_conn
+local function rocket_prop(rocket, key, default)
+	local ok, v = pcall(function()
+		return rocket[key]
+	end)
+	if ok and v ~= nil then
+		return v
+	end
+	return default
+end
+local function step_rockets(dt)
+	for rocket, r in rockets do
+		local part = rocket.Parent
+		if not rocket:IsDescendantOf(workspace) or not (part and part:IsA("BasePart")) or part.Anchored then
+			if not rocket:IsDescendantOf(game) then
+				rockets[rocket] = nil
+			end
+			continue
+		end
+		local target = rocket_prop(rocket, "Target", nil)
+		local offset = rocket_prop(rocket, "TargetOffset", Vector3.zero)
+		local goal = offset
+		if typeof(target) == "Instance" and target:IsA("BasePart") then
+			goal = target.Position + offset
+		end
+		local here = part.Position
+		local to = goal - here
+		local dist = to.Magnitude
+		local radius = rocket_prop(rocket, "TargetRadius", 4)
+		if dist <= radius then
+			if not r.reached then
+				r.reached = true
+				rocket.ReachedTarget:Fire()
+			end
+		else
+			r.reached = false
+		end
+		local max_speed = rocket_prop(rocket, "MaxSpeed", 30)
+		local p = rocket_prop(rocket, "ThrustP", 5)
+		local want = dist > 1e-3 and to.Unit * math.min(max_speed, dist * p) or Vector3.zero
+		local v = part.AssemblyLinearVelocity
+		local mass = math.max(part.AssemblyMass, 1e-3)
+		local push = rocket_prop(rocket, "MaxThrust", 4000) / mass * dt
+		local change = want - v
+		change -= Vector3.new(0, -workspace.Gravity * dt, 0)
+		if change.Magnitude > push and push > 0 then
+			change = change.Unit * push
+		end
+		part.AssemblyLinearVelocity = v + change
+		local cartoon = rocket_prop(rocket, "CartoonFactor", 0.7)
+		local face = want.Magnitude > 0.5 and want or (dist > 1e-3 and to or nil)
+		if cartoon > 0 and face then
+			local look = part.CFrame.LookVector
+			local axis = look:Cross(face.Unit)
+			local angle = math.asin(math.clamp(axis.Magnitude, 0, 1))
+			if look:Dot(face.Unit) < 0 then
+				angle = math.pi - angle
+			end
+			local turn = axis.Magnitude > 1e-4 and axis.Unit * angle * 6 * cartoon or Vector3.zero
+			part.AssemblyAngularVelocity = turn
+		end
+	end
+	if next(rockets) == nil and rocket_conn then
+		rocket_conn:Disconnect()
+		rocket_conn = nil
+	end
+end
+add(methods, "RocketPropulsion", {
+	Fire = function(self)
+		rockets[self] = rockets[self] or { reached = false }
+		if not rocket_conn then
+			rocket_conn = service("RunService").Heartbeat:Connect(step_rockets)
+		end
+	end,
+	Abort = function(self)
+		rockets[self] = nil
+	end,
+})
 -- Handle adornments: the engine draws them from what's kept here on the
 -- instance (the part they follow, their offset, and a wireframe's lines).
 add(getters, "PVAdornment", {

@@ -31,6 +31,7 @@ type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
 /// The side of the cube a cluster covers, in studs.
 const CELL: f32 = 64.0;
 const ANCHORED_CELL: f32 = 256.0;
+const SHADOW_CELL: f32 = 64.0;
 /// Frames a part keeps still before it joins a cluster.
 const CALM_FRAMES: u32 = 90;
 const ANCHORED_CALM_FRAMES: u32 = 20;
@@ -119,6 +120,7 @@ pub(crate) struct Clusters {
     by_key: FastMap<Key, Entity>,
     /// A white material for each surface; the parts' colours are on the mesh.
     materials: FastMap<Surface, Handle<StandardMaterial>>,
+    plain: Option<Handle<StandardMaterial>>,
     /// Parts whose visibility something else looks after.
     kept_apart: Vec<Entity>,
     /// New clusters still showing alongside their parts, with the cluster
@@ -150,7 +152,7 @@ enum Stage {
     /// Its mesh is being put together, away from the frame: a big cluster
     /// takes several milliseconds. The material is for when it's done.
     /// (Dropping the task, when a part of it changes, calls it off.)
-    Merging(Task<Option<(Mesh, Aabb)>>, Handle<StandardMaterial>),
+    Merging(Task<Option<Merged>>, Handle<StandardMaterial>),
     /// On its way to the graphics card, waited for until this frame.
     Sending(AssetId<Mesh>, u32),
 }
@@ -249,7 +251,7 @@ pub(crate) fn cluster_parts(
                 state.swaps.push(swap);
                 continue;
             }
-            let Some((mesh, aabb)) = block_on(poll_once(task)).flatten() else {
+            let Some((mesh, aabb, pieces)) = block_on(poll_once(task)).flatten() else {
                 // Nothing of it to draw: its parts stay as they are.
                 let cluster = swap.cluster;
                 state.swaps.push(swap);
@@ -260,6 +262,22 @@ pub(crate) fn cluster_parts(
             let id = mesh.id();
             ready.ask(id);
             commands.entity(swap.cluster).insert((Mesh3d(mesh), MeshMaterial3d(material.clone()), aabb));
+            if pieces.len() > 1 {
+                let plain =
+                    state.plain.get_or_insert_with(|| materials.add(StandardMaterial::default())).clone();
+                for (piece, aabb) in pieces {
+                    commands.spawn((
+                        Mesh3d(meshes.add(piece)),
+                        MeshMaterial3d(plain.clone()),
+                        aabb,
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        bevy::camera::visibility::RenderLayers::layer(crate::view::SHADOW_LAYER),
+                        ChildOf(swap.cluster),
+                    ));
+                }
+                commands.entity(swap.cluster).insert(bevy::light::NotShadowCaster);
+            }
             swap.stage = Stage::Sending(id, frame + SWAP_FRAMES);
             state.swaps.push(swap);
             continue;
@@ -406,8 +424,6 @@ pub(crate) fn cluster_parts(
             })
         });
         let pieces: Vec<Piece> = pieces.collect();
-        let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
-            .spawn(async move { merge(&pieces) });
         let surface = key.3;
         let material = state
             .materials
@@ -430,6 +446,10 @@ pub(crate) fn cluster_parts(
                 materials.add(material)
             })
             .clone();
+        let split =
+            key.1 && surface.2 && materials.get(&material).is_some_and(|m| m.alpha_mode == AlphaMode::Opaque);
+        let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
+            .spawn(async move { merge(&pieces, split) });
         let mut cluster = commands.spawn((Transform::IDENTITY, Visibility::Hidden));
         if !surface.2 {
             cluster.insert(bevy::light::NotShadowCaster);
@@ -621,7 +641,7 @@ struct Piece {
 /// another block's side (a wall built of bricks, a floor of tiles) are
 /// left out: nothing can see them, and they were often most of a wall's
 /// triangles.
-fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
+fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
     let mut positions = Vec::<[f32; 3]>::new();
     let mut normals = Vec::<[f32; 3]>::new();
     let mut uvs = Vec::<[f32; 2]>::new();
@@ -634,6 +654,7 @@ fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
     let mut placed: Vec<Vec3> = Vec::new();
     let mut kept: Vec<u32> = Vec::new();
     let mut remap: Vec<u32> = Vec::new();
+    let mut shadow = Shadow::default();
     for (index, piece) in pieces.iter().enumerate() {
         let Source { points, normals: normals_in, uvs: uvs_in, triangles } = &*piece.source;
         let affine = piece.place.compute_affine();
@@ -650,6 +671,12 @@ fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
                 }
             }
             kept.extend(t);
+            if split && boxes[index].is_none() {
+                shadow.triangles.push(corners);
+            }
+        }
+        if split && let Some(affine) = &boxes[index] {
+            shadow.block(&sides, index, affine);
         }
         if kept.is_empty() {
             continue;
@@ -682,6 +709,7 @@ fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
     if positions.is_empty() {
         return None;
     }
+    let shadow = if split { shadow.pieces() } else { Vec::new() };
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
@@ -689,7 +717,130 @@ fn merge(pieces: &[Piece]) -> Option<(Mesh, Aabb)> {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
     mesh.insert_indices(Indices::U32(indices));
     crate::view::pack_mesh(&mut mesh);
-    Some((mesh, Aabb::from_min_max(lo, hi)))
+    Some((mesh, Aabb::from_min_max(lo, hi), shadow))
+}
+
+type Merged = (Mesh, Aabb, Vec<(Mesh, Aabb)>);
+
+#[derive(Default)]
+struct Shadow {
+    sides: FastMap<(IVec3, i64, IVec3, IVec3), Vec<[i64; 4]>>,
+    triangles: Vec<[Vec3; 3]>,
+}
+
+const GRID: f32 = 1000.0;
+
+impl Shadow {
+    fn block(&mut self, sides: &FastMap<(IVec3, i64), Vec<Side>>, member: usize, affine: &Affine3A) {
+        let centre = Vec3::from(affine.translation);
+        let axes = [affine.matrix3.x_axis, affine.matrix3.y_axis, affine.matrix3.z_axis].map(Vec3::from);
+        for k in 0..3 {
+            let half = axes[k] * 0.5;
+            let Some(normal) = half.try_normalize() else { continue };
+            let (across, up) = (axes[(k + 1) % 3] * 0.5, axes[(k + 2) % 3] * 0.5);
+            let (Some(a), Some(b)) = (across.try_normalize(), up.try_normalize()) else { continue };
+            let (a, b) = (canonical(a), canonical(b));
+            for sign in [1.0, -1.0] {
+                let (normal, centre) = (normal * sign, centre + half * sign);
+                let corners =
+                    [centre - across - up, centre + across - up, centre + across + up, centre - across + up];
+                if covered(sides, member, [corners[0], corners[1], corners[2]], normal)
+                    && covered(sides, member, [corners[0], corners[2], corners[3]], normal)
+                {
+                    continue;
+                }
+                let (s, t) = (centre.dot(a), centre.dot(b));
+                let (ds, dt) = (across.length(), up.length());
+                let q = |v: f32| (v * GRID).round() as i64;
+                let key = (plane_key(normal, centre).0, q(normal.dot(centre)), q_dir(a), q_dir(b));
+                self.sides.entry(key).or_default().push([q(s - ds), q(s + ds), q(t - dt), q(t + dt)]);
+            }
+        }
+    }
+
+    fn pieces(mut self) -> Vec<(Mesh, Aabb)> {
+        for ((n, d, a, b), mut rects) in std::mem::take(&mut self.sides) {
+            join(&mut rects);
+            let (n, a, b) = (n.as_vec3() / 1000.0, a.as_vec3() / 1000.0, b.as_vec3() / 1000.0);
+            let (n, a, b) = (n.normalize(), a.normalize(), b.normalize());
+            let base = n * (d as f32 / GRID);
+            let at = |s: i64, t: i64| base + a * (s as f32 / GRID) + b * (t as f32 / GRID);
+            let turn = a.cross(b).dot(n) > 0.0;
+            for [s0, s1, t0, t1] in rects {
+                let mut c = [at(s0, t0), at(s1, t0), at(s1, t1), at(s0, t1)];
+                if !turn {
+                    c.reverse();
+                }
+                self.triangles.push([c[0], c[1], c[2]]);
+                self.triangles.push([c[0], c[2], c[3]]);
+            }
+        }
+        shadow_pieces(&self.triangles)
+    }
+}
+
+fn canonical(v: Vec3) -> Vec3 {
+    let first = [v.x, v.y, v.z].into_iter().find(|c| c.abs() > 1e-4).unwrap_or(1.0);
+    if first < 0.0 { -v } else { v }
+}
+
+fn q_dir(v: Vec3) -> IVec3 {
+    (v * 1000.0).round().as_ivec3()
+}
+
+fn join(rects: &mut Vec<[i64; 4]>) {
+    loop {
+        let before = rects.len();
+        for (along, across) in [([0, 1], [2, 3]), ([2, 3], [0, 1])] {
+            rects.sort_unstable_by_key(|r| (r[across[0]], r[across[1]], r[along[0]]));
+            let mut out: Vec<[i64; 4]> = Vec::with_capacity(rects.len());
+            for r in rects.drain(..) {
+                if let Some(last) = out.last_mut()
+                    && last[across[0]] == r[across[0]]
+                    && last[across[1]] == r[across[1]]
+                    && last[along[1]] == r[along[0]]
+                {
+                    last[along[1]] = r[along[1]];
+                    continue;
+                }
+                out.push(r);
+            }
+            *rects = out;
+        }
+        if rects.len() == before {
+            return;
+        }
+    }
+}
+
+fn shadow_pieces(triangles: &[[Vec3; 3]]) -> Vec<(Mesh, Aabb)> {
+    struct Cell {
+        points: Vec<[f32; 3]>,
+        lo: Vec3,
+        hi: Vec3,
+    }
+    let mut cells: FastMap<IVec3, Cell> = FastMap::default();
+    for corners in triangles {
+        let at = ((corners[0] + corners[1] + corners[2]) / (3.0 * SHADOW_CELL)).floor().as_ivec3();
+        let cell = cells.entry(at).or_insert_with(|| Cell {
+            points: Vec::new(),
+            lo: Vec3::splat(f32::MAX),
+            hi: Vec3::splat(f32::MIN),
+        });
+        for p in corners {
+            cell.points.push(p.to_array());
+            cell.lo = cell.lo.min(*p);
+            cell.hi = cell.hi.max(*p);
+        }
+    }
+    cells
+        .into_values()
+        .map(|cell| {
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, cell.points);
+            (mesh, Aabb::from_min_max(cell.lo, cell.hi))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -736,5 +887,32 @@ mod tests {
         let sides = block_sides(&apart);
         let corners = side_triangle(&apart[0].unwrap(), Vec3::X);
         assert!(!covered(&sides, 0, corners, Vec3::X));
+    }
+
+    #[test]
+    fn wall_shadow_is_one_rectangle_a_side() {
+        let boxes: Vec<_> = (0..20)
+            .map(|i| {
+                block(Vec3::new((i % 5) as f32 * 3.0, (i / 5) as f32 * 2.0, 0.0), Vec3::new(3.0, 2.0, 1.0))
+            })
+            .collect();
+        let sides = block_sides(&boxes);
+        let mut shadow = Shadow::default();
+        for (i, b) in boxes.iter().enumerate() {
+            shadow.block(&sides, i, b.as_ref().unwrap());
+        }
+        let mut rects: Vec<usize> = shadow
+            .sides
+            .values_mut()
+            .map(|r| {
+                join(r);
+                r.len()
+            })
+            .collect();
+        rects.sort();
+        assert_eq!(rects, vec![1; 6]);
+        let mut gap = vec![[0, 1000, 0, 1000], [1000, 2000, 0, 1000], [2500, 3000, 0, 1000]];
+        join(&mut gap);
+        assert_eq!(gap.len(), 2);
     }
 }

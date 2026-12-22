@@ -1876,7 +1876,7 @@ struct SkyFill;
 
 /// How much the 3D view draws, like the reference platform's graphics quality: 1 is the
 /// least and 10 everything. On automatic it steps down when frames come
-/// slower than it aims for (200 a second on computers, the screen's rate up
+/// slower than it aims for (500 a second on computers, the screen's rate up
 /// to 60 on phones) and back up once there is room again.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct GraphicsQuality {
@@ -3362,7 +3362,7 @@ fn model_detail(
 }
 
 /// Only the sun sees this layer.
-const SHADOW_LAYER: usize = 1;
+pub(crate) const SHADOW_LAYER: usize = 1;
 
 /// A copy of a detailed model's part, drawn only into the sun's shadow
 /// with the model's rough copy.
@@ -4548,7 +4548,7 @@ fn hide_self_in_first_person(
 
 const WEB: bool = cfg!(target_arch = "wasm32");
 
-const COMPUTER_FPS: f32 = 200.0;
+const COMPUTER_FPS: f32 = 500.0;
 const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
 
 /// The most lights drawn with WebGL 2 (see [`GraphicsQuality::lights`]).
@@ -4903,6 +4903,7 @@ type DecalMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, DecalDepth>;
 
 #[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
 #[bind_group_data(DecalDepthKey)]
+#[bindless]
 struct DecalDepth {
     bias: i32,
 }

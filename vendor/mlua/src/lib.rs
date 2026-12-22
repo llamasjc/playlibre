@@ -114,7 +114,7 @@ pub use crate::function::Function;
 pub use crate::multi::{MultiValue, Variadic};
 pub use crate::scope::Scope;
 #[doc(inline)]
-pub use crate::state::{Lua, LuaOptions, WeakLua};
+pub use crate::state::{GcIncParams, GcMode, Lua, LuaOptions, WeakLua};
 #[cfg(feature = "luau")]
 pub use crate::state::InterruptArm;
 pub use crate::stdlib::StdLib;

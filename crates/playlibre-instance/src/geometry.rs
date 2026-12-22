@@ -870,6 +870,10 @@ impl PartIndex {
     }
 
     /// Brings the index in line with the tree.
+    pub fn behind(&self, tree: &InstanceTree) -> Option<usize> {
+        self.built.then(|| tree.moved_end().saturating_sub(self.read))
+    }
+
     pub fn refresh(&mut self, tree: &InstanceTree) {
         let (epoch, moved) = tree.moved_since(self.read);
         let (arranged_epoch, arranged) = tree.arranged_since(self.arranged.1);
