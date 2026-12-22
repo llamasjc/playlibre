@@ -331,15 +331,15 @@ pub fn is_video_frame(tree: &InstanceTree, id: InstanceId) -> bool {
     )
 }
 
-/// The video frames in the world and in the players' screens. Frames come
-/// from the tree's class index (walking the players' screens every frame
-/// took about a millisecond in a game with a big GUI).
+/// The video frames in the world and in the players' screens. The tree keeps
+/// the list while no frame comes or goes: looking through every frame of a
+/// big GUI, twice each time the screen is drawn, was nearly all the work
+/// sounds and videos made in a game with neither.
 pub fn video_frames(tree: &InstanceTree) -> Vec<InstanceId> {
     let players = tree.service(ClassKind::Players);
     let ws = tree.workspace();
-    tree.descendants_of_class(tree.root(), ClassKind::Frame)
+    tree.stand_ins(ClassKind::Frame, CLASS)
         .into_iter()
-        .filter(|id| is_video_frame(tree, *id))
         .filter(|id| {
             tree.is_descendant_of(*id, ws).unwrap_or(false)
                 || players.is_some_and(|p| tree.is_descendant_of(*id, p).unwrap_or(false))
