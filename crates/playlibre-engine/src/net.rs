@@ -1643,6 +1643,8 @@ pub(crate) struct Sent {
     still: u64,
     /// The last whole pass that found it.
     pass: u64,
+    /// The last [`Picture`] it was written in.
+    pictured: u64,
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
@@ -1665,8 +1667,71 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
         voxels: tree.voxels(id).ok()?.version(),
         still: tree.still_revision(id).ok()?,
         pass: 0,
+        pictured: 0,
     })
 }
+
+/// Writes what makes a new instance. One starts with its class's values on
+/// the other side too (`tree.create`), so only what differs from them is
+/// sent; a service is there already.
+fn write_new(
+    w: &mut OpWriter,
+    id: InstanceId,
+    now: &Sent,
+    service: bool,
+    cells: Option<&str>,
+    edits: bool,
+) -> Option<Op> {
+    let class = now.class;
+    if service {
+        w.start("u", id);
+    } else {
+        w.start("c", id);
+        place::write_str(w.key("k"), class.file_name());
+        place::write_str(w.key("n"), &now.name);
+        write_parent(w.key("p"), now.parent);
+    }
+    for (property, value) in &now.props {
+        if service || class.default_value(*property).as_ref() != Some(value) {
+            w.prop(class, *property, value, edits);
+        }
+    }
+    write_map_changes(&mut w.a, None, &now.attributes);
+    write_map_changes(&mut w.e, None, &now.extras);
+    if !now.tags.is_empty() {
+        let _ = serde_json::to_writer(w.key("g"), &now.tags);
+    }
+    if let Some(text) = cells {
+        place::write_str(w.key("x"), text);
+    }
+    w.finish()
+}
+
+fn is_shared_service(tree: &InstanceTree, id: InstanceId) -> bool {
+    SHARED.iter().any(|c| tree.service(*c) == Some(id))
+}
+
+/// The whole world as it was at one moment, written out a little at a time
+/// while the game goes on: what changes before its turn is written as it
+/// was first.
+#[derive(Default)]
+struct Picture {
+    /// What is left to write, parents after their children (it is taken
+    /// from the end).
+    left: Vec<InstanceId>,
+    /// How many to write each time.
+    share: usize,
+    early: HashMap<InstanceId, Option<Op>>,
+    /// Terrain cells as they were.
+    cells: HashMap<InstanceId, String>,
+    ops: Vec<Op>,
+    bytes: usize,
+    total: usize,
+    lines: Vec<std::sync::Arc<[u8]>>,
+}
+
+/// About how many bytes of a [`Picture`] are written at a time.
+const PICTURE_BYTES: usize = 48 * 1024;
 
 /// One replication operation, written out as JSON once.
 #[derive(Debug, Clone, PartialEq)]
@@ -1875,8 +1940,10 @@ pub(crate) struct Replicator {
     looked_at: u64,
     /// Character limbs whose moves wait for their turn (see [`LIMB_EVERY`]).
     held: HashSet<InstanceId>,
-    /// Where the tree's touched log was read up to, and its structure then.
+    /// Where the tree's touched and moved logs were read up to, and its
+    /// structure then.
     touched: (u64, usize),
+    moved: (u64, usize),
     structure: u64,
     /// Changes held back until their turn.
     later: HashSet<InstanceId>,
@@ -1885,6 +1952,9 @@ pub(crate) struct Replicator {
     looked: bool,
     size: usize,
     writer: OpWriter,
+    /// The picture being written, and how many were begun.
+    picture: Option<Picture>,
+    pictures: u64,
     /// Whether moves (`Position` and `Orientation` alone) are kept out of
     /// the operations, for [`take_motion`](Self::take_motion) to send on the
     /// datagram lane.
@@ -2098,14 +2168,21 @@ impl Replicator {
     }
 
     /// What changed since the last call, as operations; updates the record.
-    /// While nothing is made, moved or destroyed, only what the tree logged
-    /// as touched is looked at, not every instance.
+    /// Only what the tree logged as touched is looked at, and what it logged
+    /// as moved when something was made, moved or destroyed, not every
+    /// instance.
     pub(crate) fn delta(&mut self, tree: &InstanceTree) -> Vec<Op> {
         let (epoch, touched) = tree.touched_since(self.touched.1);
         let shape = (tree.game_structure(), tree.len());
-        let ops = if self.looked && epoch == self.touched.0 && shape == (self.structure, self.size) {
-            let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
+        let same = shape == (self.structure, self.size);
+        // A game being edited can be put back as it was before (undo),
+        // logs and all, so its logs aren't enough when its shape changed.
+        let moved = Some(tree.moved_since(self.moved.1))
+            .filter(|(epoch, _)| !same && !self.edits && *epoch == self.moved.0);
+        let ops = if self.looked && epoch == self.touched.0 && (same || moved.is_some()) {
             let mut ops = Vec::new();
+            let gone = moved.map_or_else(Vec::new, |(_, moved)| self.came_and_went(tree, moved, &mut ops));
+            let services: &[ClassKind] = if self.edits { ClassKind::SERVICES } else { &SHARED };
             let mut done = HashSet::new();
             let held: Vec<InstanceId> = self.held.drain().collect();
             for &id in touched.iter().chain(&held) {
@@ -2115,20 +2192,161 @@ impl Replicator {
                 }
                 let Ok(class) = tree.class(id) else { continue };
                 let service = services.iter().any(|c| tree.service(*c) == Some(id));
-                let voxels = (class == ClassKind::Terrain)
-                    .then(|| tree.voxels(id).map(|v| v.encode()).unwrap_or_default());
-                if let Some(op) = self.update(tree, class, id, service, voxels) {
+                if let Some(op) = self.update(tree, class, id, service, true) {
                     ops.push(op);
                 }
             }
+            ops.extend(gone);
             ops
         } else {
             self.delta_within(tree, None)
         };
         self.looked = true;
         self.touched = (tree.touched_epoch(), tree.touched_len());
+        self.moved = (tree.moved_epoch(), tree.moved_len());
         (self.structure, self.size) = shape;
         ops
+    }
+
+    /// Brings the record up to date with what came, went or changed parents
+    /// among `moved`: adds the operations for what is there now to `ops`,
+    /// and returns those for what is gone, to go after everything else
+    /// (something may have moved out of it first).
+    fn came_and_went(&mut self, tree: &InstanceTree, moved: &[InstanceId], ops: &mut Vec<Op>) -> Vec<Op> {
+        let mut here = Vec::new();
+        let mut gone = Vec::new();
+        for &id in moved {
+            let known = self.sent.get(&id);
+            if known.is_some_and(|old| tree.parent(id).is_ok_and(|p| p == old.parent)) {
+                continue;
+            }
+            if shared_with_guests(tree, id) {
+                // Something new is made from its topmost new parent down.
+                let (mut top, mut depth, mut at, mut current) = (id, 0, 0, id);
+                while let Ok(Some(parent)) = tree.parent(current) {
+                    if parent == tree.root() {
+                        break;
+                    }
+                    depth += 1;
+                    if !self.sent.contains_key(&parent) {
+                        (top, at) = (parent, depth);
+                    }
+                    current = parent;
+                }
+                here.push((depth - at, top));
+            } else if known.is_some() {
+                gone.push(id);
+            }
+        }
+        // From the top down, so that nothing goes into something that is
+        // still inside it on the other side.
+        here.sort_by_key(|(depth, _)| *depth);
+        for (_, id) in here {
+            let Ok(class) = tree.class(id) else { continue };
+            if self.sent.contains_key(&id) {
+                ops.extend(self.update(tree, class, id, false, true));
+            } else {
+                self.visit(tree, id, false, None, ops, &mut 0);
+            }
+        }
+        let mut out = Vec::new();
+        for id in gone {
+            for id in std::iter::once(id).chain(tree.descendants(id).unwrap_or_default()) {
+                if self.forget(tree, id) {
+                    out.push(Op::delete(id));
+                }
+            }
+        }
+        out
+    }
+
+    fn forget(&mut self, tree: &InstanceTree, id: InstanceId) -> bool {
+        self.picture_now(tree, id);
+        self.sent.remove(&id).is_some()
+    }
+
+    /// Starts a picture of the world as the last [`delta`](Self::delta)
+    /// left it (call it right after one), to be written over about `steps`
+    /// calls of [`picture_part`](Self::picture_part).
+    pub(crate) fn begin_picture(&mut self, tree: &InstanceTree, steps: usize) {
+        self.pictures += 1;
+        let mut picture = Picture::default();
+        let mut stack: Vec<InstanceId> = SHARED.iter().rev().filter_map(|c| tree.service(*c)).collect();
+        while let Some(id) = stack.pop() {
+            let Some(sent) = self.sent.get(&id) else { continue };
+            if sent.voxels != 0
+                && let Ok(voxels) = tree.voxels(id)
+            {
+                picture.cells.insert(id, voxels.encode());
+            }
+            picture.left.push(id);
+            stack.extend(tree.children(id).unwrap_or_default().iter().rev());
+        }
+        picture.left.reverse();
+        picture.share = picture.left.len() / steps.max(1) + 1;
+        self.picture = Some(picture);
+    }
+
+    pub(crate) fn picturing(&self) -> bool {
+        self.picture.is_some()
+    }
+
+    /// Writes the next part of the picture. Once it is whole: its lines,
+    /// and how many operations they hold.
+    pub(crate) fn picture_part(&mut self, tree: &InstanceTree) -> Option<(Vec<std::sync::Arc<[u8]>>, usize)> {
+        let number = self.pictures;
+        let edits = self.edits;
+        let picture = self.picture.as_mut()?;
+        let mut written = 0;
+        for _ in 0..picture.share {
+            let Some(id) = picture.left.pop() else { break };
+            let op = match picture.early.remove(&id) {
+                Some(op) => op,
+                None => self.sent.get_mut(&id).and_then(|sent| {
+                    sent.pictured = number;
+                    let cells = picture.cells.remove(&id);
+                    write_new(
+                        &mut self.writer,
+                        id,
+                        sent,
+                        is_shared_service(tree, id),
+                        cells.as_deref(),
+                        edits,
+                    )
+                }),
+            };
+            if let Some(op) = op {
+                written += op.0.len();
+                picture.ops.push(op);
+                picture.total += 1;
+            }
+            if written > PICTURE_BYTES {
+                break;
+            }
+        }
+        picture.bytes += written;
+        let whole = picture.left.is_empty();
+        if !picture.ops.is_empty() && (whole || picture.ops.len() >= CHUNK || picture.bytes >= PICTURE_BYTES)
+        {
+            picture.lines.push(encode_line(rep_line(&picture.ops, "")));
+            picture.ops.clear();
+            picture.bytes = 0;
+        }
+        if !whole {
+            return None;
+        }
+        self.picture.take().map(|p| (p.lines, p.total))
+    }
+
+    /// Writes `id` in the picture under way as it was, before it changes.
+    fn picture_now(&mut self, tree: &InstanceTree, id: InstanceId) {
+        let Some(picture) = &mut self.picture else { return };
+        let Some(sent) = self.sent.get_mut(&id).filter(|s| s.pictured != self.pictures) else { return };
+        sent.pictured = self.pictures;
+        let cells = picture.cells.remove(&id);
+        let service = is_shared_service(tree, id);
+        let op = write_new(&mut self.writer, id, sent, service, cells.as_deref(), self.edits);
+        picture.early.insert(id, op);
     }
 
     /// The moves [`delta`](Self::delta) kept apart this step, and the
@@ -2238,6 +2456,7 @@ impl Replicator {
         };
         self.touched = (tree.touched_epoch(), tree.touched_len());
         self.structure = tree.game_structure();
+        self.looked = false;
         if let Some(terrain) = tree.terrain().filter(|t| self.sent.contains_key(t))
             && let Some(op) = self.terrain_chunks(tree, terrain, focus)
         {
@@ -2324,8 +2543,8 @@ impl Replicator {
         if tree.revision(id).unwrap_or(0) == old.revision {
             return;
         }
-        let service = SHARED.iter().any(|c| tree.service(*c) == Some(id));
-        if let Some(op) = self.update(tree, class, id, service, None) {
+        let service = is_shared_service(tree, id);
+        if let Some(op) = self.update(tree, class, id, service, false) {
             ops.push(op);
         }
     }
@@ -2363,7 +2582,7 @@ impl Replicator {
             let gone: Vec<InstanceId> =
                 self.sent.iter().filter(|(_, s)| s.pass != pass).map(|(id, _)| *id).collect();
             for id in gone {
-                self.sent.remove(&id);
+                self.forget(tree, id);
                 ops.push(Op::delete(id));
             }
         }
@@ -2405,9 +2624,7 @@ impl Replicator {
         if stale && !due {
             self.later.insert(id);
         } else if stale {
-            let voxels = (class == ClassKind::Terrain && filter.is_none())
-                .then(|| tree.voxels(id).map(|v| v.encode()).unwrap_or_default());
-            if let Some(op) = self.update(tree, class, id, service, voxels) {
+            if let Some(op) = self.update(tree, class, id, service, filter.is_none()) {
                 ops.push(op);
             }
             if new && let Some(sent) = self.sent.get_mut(&id) {
@@ -2441,43 +2658,26 @@ impl Replicator {
 
     /// The operation that brings what was sent about `id` (nothing, for a
     /// new instance) up to the tree, and the record up to date with it.
+    /// Terrain cells that changed go with it when `cells`.
     fn update(
         &mut self,
         tree: &InstanceTree,
         class: ClassKind,
         id: InstanceId,
         service: bool,
-        voxels: Option<String>,
+        cells: bool,
     ) -> Option<Op> {
+        self.picture_now(tree, id);
         let edits = self.edits;
         let w = &mut self.writer;
         let Some(old) = self.sent.get_mut(&id) else {
-            let now = snapshot(tree, id)?;
-            // A new instance starts with its class's values on the other
-            // side too (tree.create), so only what differs from them is sent.
-            if service {
-                w.start("u", id);
-            } else {
-                w.start("c", id);
-                place::write_str(w.key("k"), class.file_name());
-                place::write_str(w.key("n"), &now.name);
-                write_parent(w.key("p"), now.parent);
-            }
-            for (property, value) in &now.props {
-                if service || class.default_value(*property).as_ref() != Some(value) {
-                    w.prop(class, *property, value, edits);
-                }
-            }
-            write_map_changes(&mut w.a, None, &now.attributes);
-            write_map_changes(&mut w.e, None, &now.extras);
-            if !now.tags.is_empty() {
-                let _ = serde_json::to_writer(w.key("g"), &now.tags);
-            }
-            if let Some(text) = voxels.filter(|_| now.voxels != 0) {
-                place::write_str(w.key("x"), &text);
-            }
+            let mut now = snapshot(tree, id)?;
+            // Not in a picture begun before it came.
+            now.pictured = self.pictures;
+            let text = (cells && now.voxels != 0).then(|| tree.voxels(id).map(|v| v.encode()).ok()).flatten();
+            let op = write_new(w, id, &now, service, text.as_deref(), edits);
             self.sent.insert(id, now);
-            return w.finish();
+            return op;
         };
         w.start("u", id);
         old.revision = tree.revision(id).ok()?;
@@ -2571,12 +2771,12 @@ impl Replicator {
             let _ = serde_json::to_writer(w.key("g"), tags);
             old.tags = tags.to_vec();
         }
-        let version = tree.voxels(id).ok()?.version();
-        if version != old.voxels {
-            if let Some(text) = voxels {
-                place::write_str(w.key("x"), &text);
+        let voxels = tree.voxels(id).ok()?;
+        if voxels.version() != old.voxels {
+            if cells {
+                place::write_str(w.key("x"), &voxels.encode());
             }
-            old.voxels = version;
+            old.voxels = voxels.version();
         }
         w.finish()
     }
@@ -4657,8 +4857,15 @@ impl PlaySession {
         };
         // Everyone joining this step shares one copy of the world.
         let joining = host.peers.iter().filter(|p| p.fresh && p.player.is_some()).count();
-        let mut worlds =
-            if joining > 0 { worlds_for(tree.borrow().clone(), joining, primed.take()) } else { Vec::new() };
+        let mut worlds = if joining > 0 {
+            let t = tree.borrow();
+            // The logs are read up to here, in the copy: what changes again
+            // from now on must be logged again.
+            let _ = (t.touched_len(), t.moved_len());
+            worlds_for(t.clone(), joining, primed.take())
+        } else {
+            Vec::new()
+        };
         let events = shared_events(&tree.borrow(), &messages);
         for peer in &mut host.peers {
             let Some(player) = peer.player else { continue };
@@ -5917,6 +6124,159 @@ mod tests {
         tree.set_parent(part, Some(ws)).unwrap();
         let ops: Vec<Json> = replicator.delta(&tree).iter().map(Op::json).collect();
         assert_eq!(ops, vec![json!({ "u": part.to_bits(), "p": ws.to_bits() })]);
+    }
+
+    /// What a joined computer has: its instances' parents.
+    fn follow(ops: &[Op], mirror: &mut HashMap<u64, u64>) {
+        for op in ops {
+            let op = op.json();
+            let bits = |key: &str| op.get(key).and_then(Json::as_u64);
+            if let Some(id) = bits("d") {
+                assert!(mirror.remove(&id).is_some(), "{id} deleted twice");
+                continue;
+            }
+            let id = bits("c").or(bits("u")).unwrap();
+            assert_eq!(op.get("c").is_some(), !mirror.contains_key(&id), "{op}");
+            let Some(parent) = bits("p") else { continue };
+            let mut above = Some(parent);
+            while let Some(at) = above {
+                assert_ne!(at, id, "put into itself");
+                assert!(mirror.contains_key(&at), "{op}: its parent isn't there");
+                above = mirror.get(&at).copied().filter(|p| *p != 0);
+            }
+            mirror.insert(id, parent);
+        }
+    }
+
+    /// Makes, moves, changes and destroys things at random, some of them in
+    /// places players don't see.
+    fn stir(tree: &mut InstanceTree, made: &mut Vec<InstanceId>, random: &mut impl FnMut(usize) -> usize) {
+        let homes = [
+            tree.workspace(),
+            tree.service(ClassKind::ReplicatedStorage).unwrap(),
+            tree.service(ClassKind::ServerStorage).unwrap(),
+        ];
+        made.retain(|id| tree.is_destroyed(*id) == Ok(false));
+        let some = |made: &[InstanceId], random: &mut dyn FnMut(usize) -> usize| match random(3) {
+            0 => homes[random(3)],
+            _ => made.get(random(made.len().max(1))).copied().unwrap_or(homes[0]),
+        };
+        match random(8) {
+            0..3 => {
+                let class = [ClassKind::Folder, ClassKind::Part, ClassKind::PlayerGui][random(12).min(2) % 3];
+                let id = tree.create(class, format!("New{}", random(1000))).unwrap();
+                let _ = tree.set_parent(id, Some(some(made, random)));
+                made.push(id);
+            }
+            3..5 if !made.is_empty() => {
+                let id = made[random(made.len())];
+                let to = (random(8) > 0).then(|| some(made, random));
+                let _ = tree.set_parent(id, to);
+            }
+            5 if random(3) == 0 => {
+                let id = some(made, random);
+                let _ = tree.destroy(id);
+                if random(2) == 0 {
+                    tree.purge_destroyed();
+                }
+            }
+            _ if !made.is_empty() => {
+                let id = made[random(made.len())];
+                let _ = tree.set_attribute(id, "Count", Some(PropertyValue::Number(random(50) as f64)));
+                let at = Vec3::new(random(50) as f32, 0.0, 0.0);
+                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(at));
+            }
+            _ => {}
+        }
+    }
+
+    fn dice(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below
+        }
+    }
+
+    #[test]
+    fn what_came_and_went_is_sent_like_the_whole_world_looked_at_again() {
+        for seed in 1..=40 {
+            let mut random = dice(seed * 7919);
+            let mut tree = InstanceTree::new();
+            let mut made = Vec::new();
+            let mut replicator = Replicator::default();
+            let mut mirror: HashMap<u64, u64> =
+                SHARED.iter().map(|c| (tree.service(*c).unwrap().to_bits(), 0)).collect();
+            follow(&replicator.delta(&tree), &mut mirror);
+            for _ in 0..80 {
+                for _ in 0..=random(12) {
+                    stir(&mut tree, &mut made, &mut random);
+                }
+                follow(&replicator.delta(&tree), &mut mirror);
+                assert_eq!(replicator.pass, 1, "looked at everything again");
+                let mut fresh = Replicator::default();
+                fresh.delta(&tree);
+                assert_eq!(replicator.sent.len(), fresh.sent.len());
+                assert_eq!(mirror.len(), fresh.sent.len());
+                for (id, now) in &fresh.sent {
+                    let had = &replicator.sent[id];
+                    assert_eq!((had.revision, had.parent), (now.revision, now.parent));
+                    assert_eq!((&had.props, &had.attributes), (&now.props, &now.attributes));
+                    let parent = mirror[&id.to_bits()];
+                    assert!(parent == 0 || Some(parent) == now.parent.map(InstanceId::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_written_bit_by_bit_is_the_world_as_it_was() {
+        let read = |lines: Vec<std::sync::Arc<[u8]>>| -> Vec<InOp> {
+            let read = |line: &std::sync::Arc<[u8]>| match line.first() {
+                Some(&PACKED) => match unpack(&line[PACKED_HEAD..], 1 << 24, true) {
+                    Unpacked::Rep(ops, _) => ops,
+                    _ => panic!("not operations"),
+                },
+                _ => rep::read(line).unwrap().unwrap().ops,
+            };
+            lines.iter().flat_map(read).collect()
+        };
+        for seed in 1..=20 {
+            let mut random = dice(seed * 104_729);
+            let mut tree = busy_tree();
+            let terrain = tree.create(ClassKind::Terrain, "Terrain").unwrap();
+            tree.set_parent(terrain, Some(tree.workspace())).unwrap();
+            let dig = |tree: &mut InstanceTree, x: f32| {
+                let at = Vec3::new(x, 0.0, 0.0);
+                let stone = playlibre_instance::Material::Slate;
+                tree.edit_voxels(terrain, |v| v.fill_ball(at, 9.0, Some(stone))).unwrap();
+            };
+            dig(&mut tree, 0.0);
+            let mut made = Vec::new();
+            for _ in 0..300 {
+                stir(&mut tree, &mut made, &mut random);
+            }
+            let mut replicator = Replicator::default();
+            replicator.delta(&tree);
+            for round in 0..3 {
+                replicator.begin_picture(&tree, 25);
+                let want = read(world_lines(&Replicator::default().delta(&tree)));
+                let (lines, total) = loop {
+                    if let Some(whole) = replicator.picture_part(&tree) {
+                        break whole;
+                    }
+                    for _ in 0..random(12) {
+                        stir(&mut tree, &mut made, &mut random);
+                    }
+                    dig(&mut tree, random(100) as f32 + round as f32);
+                    replicator.delta(&tree);
+                };
+                let got = read(lines);
+                assert_eq!(total, got.len());
+                assert_eq!(got, want);
+            }
+        }
     }
 
     #[test]

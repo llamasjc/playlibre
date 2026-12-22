@@ -326,8 +326,8 @@ fn to_rgba(frame: &plmpeg::Frame, out: &mut Vec<u8>) {
 
 pub fn is_video_frame(tree: &InstanceTree, id: InstanceId) -> bool {
     matches!(
-        tree.get_extra(id, playlibre_script::names::STAND_IN),
-        Ok(Some(PropertyValue::String(s))) if s == CLASS
+        tree.extras(id).ok().and_then(|e| e.get(playlibre_script::names::STAND_IN)),
+        Some(PropertyValue::String(s)) if s == CLASS
     )
 }
 

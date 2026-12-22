@@ -31,9 +31,9 @@ const WORLD: u8 = 2;
 const BRIDGE: u8 = 3;
 
 /// A line, and what it is: a change, a keyframe's first line (`KEY`) and
-/// the rest of it (`WORLD`), sent only when watching starts there, or the
-/// changes made as that keyframe was taken (`BRIDGE`), sent only when it
-/// isn't.
+/// the rest of it (`WORLD`), sent only when watching starts there, or
+/// changes at the same moment sent only when it doesn't (`BRIDGE`, which
+/// only replays saved by older versions have).
 #[derive(Clone)]
 pub(crate) struct Frame {
     at: f64,
@@ -138,6 +138,8 @@ pub(crate) struct Recorder {
     last: f64,
     last_key: f64,
     key_every: f64,
+    /// The first line of the keyframe being written.
+    welcome: Map<String, Json>,
     pub(crate) me: Option<InstanceId>,
 }
 
@@ -150,6 +152,7 @@ impl Recorder {
             last: f64::NEG_INFINITY,
             last_key: f64::NEG_INFINITY,
             key_every: KEY_EVERY,
+            welcome: Map::new(),
             me: None,
         }
     }
@@ -165,43 +168,44 @@ impl Recorder {
             return;
         }
         self.last = now;
-        if now - self.last_key >= self.key_every {
-            self.keyframe(tree, now);
-        } else {
-            let ops = self.replicator.delta(tree);
-            if !ops.is_empty() {
-                let line = net::encode_line(net::rep_line(&ops, ""));
-                self.frames.push_back(Frame { at: now, kind: DELTA, line });
-            }
+        let first = self.last_key == f64::NEG_INFINITY;
+        let ops = self.replicator.delta(tree);
+        if first {
+            self.last_key = now;
+            self.welcome = welcome(tree);
+            self.add_keyframe(net::world_lines(&ops), ops.len());
+        } else if !ops.is_empty() {
+            let line = net::encode_line(net::rep_line(&ops, ""));
+            self.frames.push_back(Frame { at: now, kind: DELTA, line });
+        }
+        // Later keyframes are written a little at a time, over half the
+        // time to the next one: a big world all at once is a long frame.
+        if !first && !self.replicator.picturing() && now - self.last_key >= self.key_every {
+            self.last_key = now;
+            self.welcome = welcome(tree);
+            self.replicator.begin_picture(tree, (self.key_every / EVERY / 2.0) as usize);
+        }
+        if let Some((lines, total)) = self.replicator.picture_part(tree) {
+            self.add_keyframe(lines, total);
         }
         let cut = now - KEEP;
         let keep_from = self.frames.iter().rposition(|f| f.kind == KEY && f.at <= cut).unwrap_or(0);
         self.frames.drain(..keep_from);
     }
 
-    fn keyframe(&mut self, tree: &InstanceTree, now: f64) {
-        let mut replicator = Replicator::default();
-        let ops = replicator.delta(tree);
-        let services: Map<String, Json> = net::SHARED
-            .iter()
-            .filter_map(|c| Some((c.file_name().to_owned(), net::bits(tree.service(*c)?))))
-            .collect();
-        let welcome = json!({ "t": "welcome", "services": services, "total": ops.len(), "ka": true });
+    /// Puts a keyframe in where it was begun: after that moment's changes,
+    /// before the ones since.
+    fn add_keyframe(&mut self, world: Vec<Arc<[u8]>>, total: usize) {
+        let at = self.last_key;
+        let mut welcome = std::mem::take(&mut self.welcome);
+        welcome.insert("total".to_owned(), json!(total));
         let line = net::encode_line(playlibre_instance::serde_json::to_vec(&welcome).unwrap_or_default());
-        let bridge = (!self.frames.is_empty()).then(|| self.replicator.delta(tree)).filter(|o| !o.is_empty());
-        self.frames.push_back(Frame { at: now, kind: KEY, line });
-        let mut size = 0;
-        for line in net::world_lines(&ops) {
-            size += line.len();
-            self.frames.push_back(Frame { at: now, kind: WORLD, line });
-        }
-        if let Some(bridge) = bridge {
-            let line = net::encode_line(net::rep_line(&bridge, ""));
-            self.frames.push_back(Frame { at: now, kind: BRIDGE, line });
-        }
+        let size: usize = world.iter().map(|line| line.len()).sum();
         self.key_every = if size > BIG_KEY { KEY_EVERY_BIG } else { KEY_EVERY };
-        self.replicator = replicator;
-        self.last_key = now;
+        let since = self.frames.split_off(self.frames.partition_point(|f| f.at <= at));
+        self.frames.push_back(Frame { at, kind: KEY, line });
+        self.frames.extend(world.into_iter().map(|line| Frame { at, kind: WORLD, line }));
+        self.frames.extend(since);
     }
 
     /// What was kept from `from` (this recorder's seconds) on, from the
@@ -212,6 +216,15 @@ impl Recorder {
         let frames = self.frames.iter().skip(start).map(|f| Frame { at: f.at - base, ..f.clone() }).collect();
         (Recording { frames, me: self.me.map(InstanceId::to_bits) }, base)
     }
+}
+
+fn welcome(tree: &InstanceTree) -> Map<String, Json> {
+    let services: Map<String, Json> = net::SHARED
+        .iter()
+        .filter_map(|c| Some((c.file_name().to_owned(), net::bits(tree.service(*c)?))))
+        .collect();
+    let line = json!({ "t": "welcome", "services": services, "ka": true });
+    line.as_object().cloned().unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -626,6 +639,52 @@ mod tests {
             t.children(t.workspace()).unwrap().iter().filter(|c| t.name(**c) == Ok("Mover")).count(),
             1
         );
+    }
+
+    #[test]
+    fn watching_from_a_later_keyframe_shows_that_moment() {
+        // The keyframe at ten seconds is written over the seconds after it,
+        // while the part moves on and others come and go.
+        let (tree, part) = world();
+        let tree = shared(tree);
+        let mut session = PlaySession::start(tree.clone(), false).unwrap();
+        session.set_recording(true);
+        let mut others = VecDeque::new();
+        for i in 0..400 {
+            {
+                let mut t = tree.borrow_mut();
+                t.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(i as f32, 0.0, 0.0))).unwrap();
+                let ws = t.workspace();
+                let new = t.create(ClassKind::Part, format!("Item{i}")).unwrap();
+                t.set(new, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+                t.set_parent(new, Some(ws)).unwrap();
+                others.push_back(new);
+                if others.len() > 5 {
+                    t.destroy(others.pop_front().unwrap()).unwrap();
+                }
+            }
+            session.step(0.05, CharacterInput::default());
+        }
+        let recording = session.recording().unwrap();
+        let key = recording.frames.iter().rfind(|f| f.kind == KEY).unwrap().at;
+        assert!((9.9..10.2).contains(&key), "{key}");
+        let shown = shared(InstanceTree::new());
+        let mut watching = PlaySession::watch(shown.clone(), Rc::new(recording), key + 0.01).unwrap();
+        watching.set_replay_paused(true);
+        assert!(watch_until(&shown, &mut watching, |t| mover_x(t).is_some()));
+        let x = mover_x(&shown).unwrap();
+        assert!((198.0..=204.0).contains(&x), "{x}");
+        let items = |tree: &SharedTree| {
+            let t = tree.borrow();
+            let named = |c: &InstanceId| t.name(*c).ok().filter(|n| n.starts_with("Item")).map(str::to_owned);
+            t.children(t.workspace()).unwrap().iter().filter_map(named).collect::<Vec<_>>()
+        };
+        let last: usize = x as usize;
+        assert_eq!(items(&shown), (last - 4..=last).map(|i| format!("Item{i}")).collect::<Vec<_>>());
+        watching.set_replay_paused(false);
+        watching.set_replay_speed(8.0);
+        assert!(watch_until(&shown, &mut watching, |t| mover_x(t) == Some(399.0)), "{:?}", mover_x(&shown));
+        assert_eq!(items(&shown), items(&tree));
     }
 
     #[test]

@@ -418,6 +418,13 @@ struct ClassCache {
     /// Lookups with the class stamp they were made at (they hold while no
     /// instance of theirs came or went).
     kept: foldhash::HashMap<ClassKind, (u64, Vec<InstanceId>)>,
+    /// The same for what is in one service, by service and class.
+    in_services: foldhash::HashMap<(InstanceId, ClassKind), (u64, Vec<InstanceId>)>,
+}
+
+fn numbers_of(fits: &mut foldhash::HashMap<ClassKind, Vec<u16>>, class: ClassKind) -> &[u16] {
+    fits.entry(class)
+        .or_insert_with(|| ClassKind::ALL.iter().filter(|c| c.is_a(class)).map(|c| *c as u16).collect())
 }
 
 /// The game's instances by class, kept as they come and go, so a class
@@ -1574,7 +1581,8 @@ impl InstanceTree {
     /// All live instances that are, or inherit from, `class` under `ancestor`,
     /// in tree order. Under the workspace or the whole game they come from an
     /// index instead of a walk, in the order they came in, which is tree
-    /// order unless something was moved within.
+    /// order unless something was moved within. Under a service the walk is
+    /// kept until one of the class comes, goes or moves in the game.
     pub fn descendants_of_class(&self, ancestor: InstanceId, class: ClassKind) -> Vec<InstanceId> {
         let indexed = if ancestor == self.workspace {
             Some((&self.class_cache, false))
@@ -1592,9 +1600,7 @@ impl InstanceTree {
             }
             let mut cache = cell.borrow_mut();
             let ClassCache { fits, kept, .. } = &mut *cache;
-            let fits = fits.entry(class).or_insert_with(|| {
-                ClassKind::ALL.iter().filter(|c| c.is_a(class)).map(|c| *c as u16).collect()
-            });
+            let fits = numbers_of(fits, class);
             let stamp = index.stamp(fits, game);
             if let Some((at, found)) = kept.get(&class)
                 && *at == stamp
@@ -1605,13 +1611,26 @@ impl InstanceTree {
             kept.insert(class, (stamp, found.clone()));
             return found;
         }
-        let mut found = Vec::new();
-        let _ = self.visit_descendants(ancestor, |id| {
-            if self.class(id).is_ok_and(|c| c.is_a(class)) {
-                found.push(id);
-            }
-        });
-        found
+        let walk = || {
+            let mut found = Vec::new();
+            let _ = self.visit_descendants(ancestor, |id| {
+                if self.class(id).is_ok_and(|c| c.is_a(class)) {
+                    found.push(id);
+                }
+            });
+            found
+        };
+        if !self.services.contains(&ancestor) {
+            return walk();
+        }
+        let mut cache = self.root_cache.borrow_mut();
+        let ClassCache { fits, in_services, .. } = &mut *cache;
+        let stamp = self.classes.stamp(numbers_of(fits, class), true);
+        let (at, kept) = in_services.entry((ancestor, class)).or_insert_with(|| (stamp, walk()));
+        if *at != stamp {
+            (*at, *kept) = (stamp, walk());
+        }
+        kept.clone()
     }
 
     /// Whether `id` already waits unread in log `log`; if not, notes where
@@ -1931,6 +1950,31 @@ mod tests {
         // The services are in the game, not in the workspace.
         assert_eq!(tree.descendants_of_class(root, ClassKind::Workspace), vec![ws]);
         assert!(tree.descendants_of_class(ws, ClassKind::Workspace).is_empty());
+    }
+
+    #[test]
+    fn whats_in_a_service_is_found_again_after_it_changes() {
+        let mut tree = InstanceTree::new();
+        let store = tree.service(ClassKind::ReplicatedStorage).unwrap();
+        let sounds = |tree: &InstanceTree| tree.descendants_of_class(store, ClassKind::Sound);
+        assert!(sounds(&tree).is_empty());
+        let folder = tree.create(ClassKind::Folder, "Folder").unwrap();
+        let a = tree.create(ClassKind::Sound, "A").unwrap();
+        let b = tree.create(ClassKind::Sound, "B").unwrap();
+        tree.set_parent(folder, Some(store)).unwrap();
+        tree.set_parent(b, Some(store)).unwrap();
+        assert_eq!(sounds(&tree), vec![b]);
+        tree.set_parent(a, Some(folder)).unwrap();
+        assert_eq!(sounds(&tree), vec![a, b]);
+        // Out of the game with what's in it, and back in after it.
+        tree.set_parent(folder, None).unwrap();
+        assert_eq!(sounds(&tree), vec![b]);
+        tree.set_parent(folder, Some(store)).unwrap();
+        assert_eq!(sounds(&tree), vec![b, a]);
+        tree.set_parent(b, Some(tree.workspace())).unwrap();
+        assert_eq!(sounds(&tree), vec![a]);
+        tree.destroy(folder).unwrap();
+        assert!(sounds(&tree).is_empty());
     }
 
     #[test]

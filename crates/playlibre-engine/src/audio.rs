@@ -287,7 +287,7 @@ pub fn audible_players(
     let mut listeners = Vec::new();
     let mut wire_ids = Vec::new();
     for id in tree.descendants_of_class(root, ClassKind::Other) {
-        let Some(class) = class_of(tree, id) else { continue };
+        let Some(PropertyValue::String(class)) = tree.peek(id, Property::OtherClass) else { continue };
         if !class.starts_with("Audio") && class != "Wire" {
             continue;
         }
@@ -297,7 +297,7 @@ pub fn audible_players(
             "Wire" => wire_ids.push(id),
             _ => {}
         }
-        classes.insert(id, class);
+        classes.insert(id, class.clone());
     }
     if players.is_empty() {
         return;
