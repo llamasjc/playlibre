@@ -3848,7 +3848,8 @@ fn forward_keys(
     mut vibrating: Local<bool>,
     mut rumbling: Local<bool>,
     mut pad_axes: Local<[Vec3; 4]>,
-    mut labels_at: Local<f64>,
+    // When the labels and whether to show the touch controls were last asked.
+    mut asked: Local<(f64, Option<f64>)>,
     mut stick_was: Local<Option<crate::devices::NavDirection>>,
 ) {
     use playlibre_instance::UserInputType;
@@ -3905,7 +3906,10 @@ fn forward_keys(
         session.touch(one, now);
     }
     session.touch_tick(now);
-    screen.controls_hidden = !session.touch_controls_shown();
+    // (Asked in Luau, which takes longer than the rest of this together.)
+    if asked_again(&mut asked.1, now) {
+        screen.controls_hidden = !session.touch_controls_shown();
+    }
     screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
@@ -3984,8 +3988,8 @@ fn forward_keys(
             session.input_began(playlibre_script::UserInput::Key(key), false);
         }
     }
-    if now - *labels_at > 0.25 {
-        *labels_at = now;
+    if now - asked.0 > 0.25 {
+        asked.0 = now;
         session.refresh_action_labels();
     }
     // Releases always go through, so nothing is left held down.
@@ -4313,6 +4317,7 @@ fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,
     quality: Option<Res<GraphicsQuality>>,
+    mut asked: Local<(Option<f64>, (bool, f32, f32))>,
     mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -4357,7 +4362,18 @@ fn follow_camera(
         (scripted, Lens::of(&tree, cam))
     });
     let lens = if engine.is_playing() { lens } else { Lens::default() };
-    let limits = session.map_or((false, 0.0, f32::MAX), |s| s.runtime().camera_settings());
+    let limits = match session {
+        Some(session) => {
+            if asked_again(&mut asked.0, time.elapsed_secs_f64()) {
+                asked.1 = session.runtime().camera_settings();
+            }
+            asked.1
+        }
+        None => {
+            asked.0 = None;
+            (false, 0.0, f32::MAX)
+        }
+    };
     for (mut rig, mut transform, mut projection, view) in &mut rigs {
         set_lens(&mut projection, &lens, view, quality.as_deref());
         if engine.is_playing() {
@@ -4439,6 +4455,17 @@ fn follow_camera(
         let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, focus);
         rig.told = Some((pos, orientation));
     }
+}
+
+/// Whether to ask again for something scripts can change that takes a while
+/// to ask for: 60 times a second, as often as physics steps, is enough.
+fn asked_again(last: &mut Option<f64>, now: f64) -> bool {
+    // (A little less, so that a game at 60 frames a second does each frame.)
+    let again = last.is_none_or(|last| now < last || now - last > 0.9 / 60.0);
+    if again {
+        *last = Some(now);
+    }
+    again
 }
 
 /// How faded the player's own character is.
@@ -4990,9 +5017,61 @@ struct DecalSync {
     epoch: u64,
     read: usize,
     structure: u64,
+    arranged_epoch: u64,
+    arranged: usize,
     fade: (u32, Option<InstanceId>),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
+    /// Those, and the parts they are on.
+    watched: FastSet<InstanceId>,
+    /// The models that clothes are on.
+    clothed: FastSet<InstanceId>,
+}
+
+impl DecalSync {
+    fn decals(tree: &InstanceTree) -> impl Iterator<Item = InstanceId> {
+        [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
+            .into_iter()
+            .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
+            .chain(
+                tree.descendants_of_class(tree.workspace(), ClassKind::Other)
+                    .into_iter()
+                    .filter(|id| crate::clothes::Layer::of(tree, *id).is_some()),
+            )
+    }
+
+    /// Finds every decal, and what it is on.
+    fn look_for(&mut self, tree: &InstanceTree) {
+        self.ids.clear();
+        self.ids.extend(Self::decals(tree));
+        self.watched.clear();
+        self.clothed.clear();
+        for &id in &self.ids {
+            self.watched.insert(id);
+            let Some(on) = tree.parent(id).ok().flatten() else { continue };
+            self.watched.insert(on);
+            // (Clothes are drawn on the parts next to them.)
+            if crate::clothes::Layer::of(tree, id).is_some() {
+                self.watched.extend(tree.children(on).into_iter().flatten());
+                self.clothed.insert(on);
+            }
+        }
+    }
+
+    /// Whether decals, or what they are on, came, went or were put somewhere
+    /// else. (A busy game does that to other things every frame.)
+    fn arranged_again(&self, tree: &InstanceTree) -> bool {
+        if self.structure == tree.workspace_structure() {
+            return false;
+        }
+        let (epoch, arranged) = tree.arranged_since(self.arranged);
+        epoch != self.arranged_epoch
+            || arranged.iter().any(|id| {
+                self.watched.contains(id)
+                    || tree.parent(*id).ok().flatten().is_some_and(|on| self.clothed.contains(&on))
+            })
+            || !Self::decals(tree).eq(self.ids.iter().copied())
+    }
 }
 
 /// Draws every decal and texture on the side of its part.
@@ -5023,29 +5102,23 @@ fn sync_decals(
     let full = sync.tree != tree_ptr
         || sync.epoch != epoch
         || tree.touched_len() < sync.read
-        || sync.structure != tree.workspace_structure()
+        || sync.arranged_again(&tree)
         || sync.fade != fade
         || forget != crate::pictures::Forget::Nothing;
     let touched: FastSet<InstanceId> =
         if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
     sync.read = tree.touched_len();
-    if !full && touched.is_empty() {
+    sync.arranged = tree.arranged_len();
+    sync.structure = tree.workspace_structure();
+    if !full && !touched.iter().any(|id| sync.watched.contains(id)) {
         return;
     }
     if full {
         sync.tree = tree_ptr;
         sync.epoch = tree.touched_epoch();
-        sync.structure = tree.workspace_structure();
+        sync.arranged_epoch = tree.arranged_epoch();
         sync.fade = fade;
-        sync.ids = [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
-            .into_iter()
-            .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
-            .chain(
-                tree.descendants_of_class(tree.workspace(), ClassKind::Other)
-                    .into_iter()
-                    .filter(|id| crate::clothes::Layer::of(&tree, *id).is_some()),
-            )
-            .collect();
+        sync.look_for(&tree);
     }
 
     let see_through = |part: InstanceId| {
