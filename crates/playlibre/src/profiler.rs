@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bevy::diagnostic::DiagnosticsStore;
+use bevy::ecs::schedule::SingleThreadedExecutor;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RenderDiagnosticsPlugin;
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -41,7 +42,12 @@ struct Began(Option<Instant>);
 
 pub fn add(app: &mut App) {
     app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (read_passes, count_drawn));
-    app.init_schedule(FrameStart).init_schedule(FrameEnd).init_resource::<MainBegan>();
+    for mut mark in [Schedule::new(FrameStart), Schedule::new(FrameEnd)] {
+        // One tiny system each: waking another thread for it would cost more.
+        mark.set_executor(SingleThreadedExecutor::new());
+        app.add_schedule(mark);
+    }
+    app.init_resource::<MainBegan>();
     {
         let mut order = app.world_mut().resource_mut::<bevy::app::MainScheduleOrder>();
         order.insert_before(First, FrameStart);

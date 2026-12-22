@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::part_changes::{self, PartChanges};
+use bevy::app::MainScheduleOrder;
+use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
@@ -1204,6 +1206,15 @@ fn sync_parts(
 // Rendering and cameras
 // ---------------------------------------------------------------------------
 
+/// Gives new and changed parts their meshes and materials, right before
+/// [`PostUpdate`].
+///
+/// Each of its systems waits for the one before, and most of them have
+/// nothing to do in a frame. In PostUpdate every step of that was handed to
+/// another thread, which took longer than the work itself.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DressParts;
+
 /// Draws parts, adds a light, and drives the [`CameraRig`] camera.
 pub struct RenderPlugin;
 
@@ -1213,6 +1224,10 @@ impl Plugin for RenderPlugin {
             |name| crate::pictures::decode_png(&crate::pictures::bytes_for(name)?),
             crate::mesh_files::corners,
         );
+        let mut dressing = Schedule::new(DressParts);
+        dressing.set_executor(SingleThreadedExecutor::new());
+        app.add_schedule(dressing);
+        app.world_mut().resource_mut::<MainScheduleOrder>().insert_before(PostUpdate, DressParts);
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
@@ -1228,7 +1243,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
             .add_systems(
-                PostUpdate,
+                DressParts,
                 (
                     part_changes::note_changes,
                     update_materials,
@@ -1268,7 +1283,7 @@ impl Plugin for RenderPlugin {
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         #[cfg(debug_assertions)]
         app.add_systems(
-            PostUpdate,
+            DressParts,
             part_changes::check_noted.after(part_changes::note_changes).before(update_materials),
         );
         crate::view_effects::build(app);
@@ -3348,8 +3363,16 @@ fn drawn_view(drawn: &playlibre_script::drawn::Drawn) -> Option<Image> {
     crate::pictures::view_from_pixels(pixels, w as u32, h as u32, bevy::image::ImageSampler::linear(), false)
 }
 
-fn refresh_drawn_images(mut drawn: ResMut<DrawnImages>, mut images: ResMut<Assets<Image>>) {
+fn refresh_drawn_images(
+    mut drawn: ResMut<DrawnImages>,
+    mut images: ResMut<Assets<Image>>,
+    mut seen: Local<u64>,
+) {
     let _timed = TimedSync::dressing();
+    let changes = playlibre_script::drawn::changes();
+    if std::mem::replace(&mut *seen, changes) == changes {
+        return;
+    }
     drawn.0.retain(|name, (version, handle)| {
         let Some(now) = playlibre_script::drawn::image(name) else {
             return false;
@@ -5584,6 +5607,49 @@ mod tests {
         let top = GraphicsQuality::new(false, 9);
         assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa());
         assert!(!GraphicsQuality::new(false, 10).phone().ambient_occlusion());
+    }
+
+    /// Unchanged pictures aren't looked through, but one a script draws on
+    /// again still reaches the screen.
+    #[test]
+    fn pictures_drawn_again_are_uploaded() {
+        let rt =
+            playlibre_script::ScriptRuntime::new_with_tree(playlibre_instance::InstanceTree::new()).unwrap();
+        rt.run(
+            "Draw",
+            r#"
+            local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(1, 1) })
+            local label = Instance.new("ImageLabel")
+            label.ImageContent = Content.fromObject(img)
+            print(label.Image)
+            local frame = 0
+            game:GetService("RunService").Heartbeat:Connect(function()
+                frame += 1
+                local b = buffer.create(4)
+                buffer.writeu32(b, 0, 0xff000000 + frame)
+                img:WritePixelsBuffer(Vector2.zero, Vector2.new(1, 1), b)
+            end)
+            "#,
+        )
+        .unwrap();
+        let name = rt.take_output().remove(0).text;
+        assert!(rt.step(0.1).is_empty());
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<DrawnImages>()
+            .add_systems(Update, refresh_drawn_images);
+        let handle = app.world_mut().resource_scope(|world, mut drawn: Mut<DrawnImages>| {
+            drawn.get(&name, &mut world.resource_mut::<Assets<Image>>()).unwrap()
+        });
+        let red = |app: &App| {
+            app.world().resource::<Assets<Image>>().get(&handle).unwrap().data.as_ref().unwrap()[0]
+        };
+        app.update();
+        app.update();
+        assert_eq!(red(&app), 1);
+        assert!(rt.step(0.1).is_empty());
+        app.update();
+        assert_eq!(red(&app), 2);
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
