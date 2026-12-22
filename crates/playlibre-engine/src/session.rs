@@ -2337,13 +2337,17 @@ impl PlaySession {
         self.collect(errors);
         self.notice_deaths(&changes);
         self.changes = changes;
-        let changed = began.elapsed().as_secs_f64();
+        let mut changed = began.elapsed().as_secs_f64();
         let errors = self.runtime.advance(dt as f64);
         self.collect(errors);
+        let at = web_time::Instant::now();
         self.settle_changes();
+        changed += at.elapsed().as_secs_f64();
         let errors = self.runtime.finish_step(dt as f64);
         self.collect(errors);
+        let at = web_time::Instant::now();
         self.settle_changes();
+        changed += at.elapsed().as_secs_f64();
         self.camera_moved = self.runtime.take_camera_set();
         let scripted = began.elapsed().as_secs_f64();
         let physics_time;

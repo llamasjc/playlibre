@@ -365,6 +365,74 @@ impl Thread {
         }
     }
 
+    /// Runs `func` with `args` from its start on this thread, which must be
+    /// new or have run to its end: [`reset_with`](Self::reset_with) and
+    /// [`resume`](Self::resume) in one, without their work for cases that
+    /// can't come up (a thread that is running or was stopped halfway).
+    ///
+    /// `None` if it ran to its end, dropping what it returned (this thread
+    /// can then run another function), or what it yielded.
+    #[cfg(feature = "luau")]
+    pub fn run<'a>(
+        &self,
+        func: &Function,
+        args: impl IntoIterator<Item = &'a crate::Value>,
+    ) -> Result<Option<crate::MultiValue>> {
+        let lua = self.0.lua.lock();
+        assert!(
+            lua.weak() == &func.0.lua,
+            "Lua instance passed Value created from a different main Lua state"
+        );
+        let state = lua.state();
+        let thread_state = self.state();
+        unsafe {
+            let triggers = lua.thread_event_triggers();
+            let mut ready = ffi::lua_status(thread_state) == ffi::LUA_OK;
+            if ready && ffi::lua_gettop(thread_state) != 0 {
+                // A new thread holds the function it was made with.
+                ready = ffi::lua_costatus(state, thread_state) != ffi::LUA_CONOR;
+                if ready {
+                    ffi::lua_settop(thread_state, 0);
+                }
+            }
+            if !ready || triggers.on_resume || triggers.on_yield {
+                return Err(Error::runtime("cannot run a function on a thread that has not finished"));
+            }
+            ffi::lua_xpush(lua.ref_thread(), thread_state, func.0.index);
+            // Inherit `LUA_GLOBALSINDEX` from the main thread
+            ffi::lua_xpush(lua.main_state(), thread_state, ffi::LUA_GLOBALSINDEX);
+            ffi::lua_replace(thread_state, ffi::LUA_GLOBALSINDEX);
+
+            let _thread_sg = StackGuard::with_top(thread_state, 0);
+            let _sg = StackGuard::new(state);
+            let mut nargs = 0;
+            for arg in args {
+                nargs += 1;
+                match arg {
+                    // Straight over (this makes room by itself).
+                    crate::Value::UserData(ud) => {
+                        ffi::lua_xpush(lua.ref_thread(), thread_state, ud.0.index);
+                    }
+                    crate::Value::String(s) => ffi::lua_xpush(lua.ref_thread(), thread_state, s.0.index),
+                    arg => {
+                        check_stack(state, 1)?;
+                        lua.push_value(arg)?;
+                        check_stack(thread_state, 1)?;
+                        ffi::lua_xmove(state, thread_state, 1);
+                    }
+                }
+            }
+
+            let (status, nresults) = self.resume_inner(&lua, nargs)?;
+            if !status.is_yielded() {
+                return Ok(None);
+            }
+            check_stack(state, nresults + 1)?;
+            ffi::lua_xmove(thread_state, state, nresults);
+            Ok(Some(crate::MultiValue::from_stack_multi(nresults, &lua)?))
+        }
+    }
+
     /// Resumes execution of this thread, immediately raising an error.
     ///
     /// This is a Luau specific extension.
