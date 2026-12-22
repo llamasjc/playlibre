@@ -863,6 +863,7 @@ fn cap_frame_rate(
 ) {
     let saving = power::saving();
     playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    playlibre_engine::view::SCREEN_PACED.store(vsync(), std::sync::atomic::Ordering::Relaxed);
     let hz = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).unwrap_or(60_000);
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.

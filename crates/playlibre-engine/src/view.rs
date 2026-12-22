@@ -1367,6 +1367,10 @@ pub static LOADING_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// power; 0 when it doesn't.
 pub static FPS_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Set by the app while frames wait for the screen's refresh (VSync), so
+/// automatic graphics doesn't aim for more frames than the screen shows.
+pub static SCREEN_PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Set by the app while its menus cover the whole window.
 pub static MENU_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1845,6 +1849,14 @@ pub struct GraphicsQuality {
     squeeze: f32,
     /// Seconds left before frames count again.
     settle: f32,
+    /// A slow graphics card: see [`GraphicsQuality::weak_card`].
+    weak: bool,
+    /// Seconds the graphics card works on a frame, where it can be timed.
+    card: Option<f32>,
+    /// Seconds from one frame to the next, the game step included.
+    whole: f32,
+    /// How long the card has had plenty of time to spare.
+    spare_for: f32,
 }
 
 impl Default for GraphicsQuality {
@@ -1881,6 +1893,10 @@ impl GraphicsQuality {
             software: false,
             squeeze: 1.0,
             settle: Self::SETTLE,
+            weak: false,
+            card: None,
+            whole: 1.0 / 60.0,
+            spare_for: 0.0,
         }
     }
 
@@ -1892,13 +1908,54 @@ impl GraphicsQuality {
     const LOOK_PLAIN: u8 = 7;
     const RETRY: f32 = 30.0;
     const RETRY_MAX: f32 = 300.0;
+    /// The level automatic starts at with a slow graphics card.
+    const WEAK_START: u8 = 3;
+    /// The share of a frame's time the graphics card works from which it
+    /// is what frames wait for. Not every pass is timed (the menus and the
+    /// game's screens aren't), so well below all of it.
+    const CARD_BUSY: f32 = 0.6;
+    /// Below this share the card can take the next level's pixels, up to
+    /// twice as many, without becoming what frames wait for.
+    const CARD_SPARE: f32 = 0.3;
 
     /// Stops counting frames for `seconds`.
     pub fn hold(&mut self, seconds: f32) {
         self.settle = self.settle.max(seconds);
         self.slow_for = 0.0;
         self.fast_for = 0.0;
+        self.spare_for = 0.0;
         self.average = 1.0 / self.target;
+    }
+
+    /// For a slow graphics card (see [`slow_card`]): automatic starts with
+    /// fewer pixels and without shadows instead of finding out from slow
+    /// frames, and climbs from there.
+    pub fn weak_card(&mut self) {
+        self.weak = true;
+        if self.auto {
+            self.level = self.level.min(Self::WEAK_START);
+            self.look = self.look.map(|l| l.min(Self::WEAK_START));
+        }
+    }
+
+    /// Tells automatic how long the graphics card works on a frame, in
+    /// seconds; `None` where it can't be timed. Phones' chips draw passes
+    /// overlapping, so theirs doesn't count.
+    pub fn card_time(&mut self, seconds: Option<f32>) {
+        self.card = seconds.filter(|s| s.is_finite() && *s > 0.0 && !self.phone);
+    }
+
+    /// Counts the time from one frame to the next, the game step included.
+    fn whole_frame(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 1.0);
+        self.whole += (dt - self.whole) * dt.max(0.05);
+    }
+
+    /// Whether frames wait for the graphics card, as far as is known.
+    /// Only then does the 3D view lose pixels: with a slow processor that
+    /// would blur the picture and save nothing.
+    fn card_is_slow(&self) -> bool {
+        self.card.is_none_or(|card| card > self.whole * Self::CARD_BUSY)
     }
 
     /// For drawing without a graphics driver: automatic starts at the
@@ -1944,9 +2001,15 @@ impl GraphicsQuality {
         let average = self.average;
         let phone = self.phone;
         let software = self.software;
+        let (weak, card, whole) = (self.weak, self.card, self.whole);
         *self = Self::new(auto, level);
         self.phone = phone;
         self.software = software;
+        self.card = card;
+        self.whole = whole;
+        if weak {
+            self.weak_card();
+        }
         if software && auto {
             self.level = 1;
             self.ceiling = 1;
@@ -1989,6 +2052,35 @@ impl GraphicsQuality {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
+        if !self.card_is_slow() {
+            // The processor is the slow one. Shorter distances and fewer
+            // shadows and lights save it work too; fewer pixels don't.
+            if self.slow_for > 2.0
+                && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
+            {
+                self.look = Some(look.saturating_sub(self.step(goal)).max(Self::LOOK_FLOOR));
+                self.hold(Self::SETTLE);
+                return true;
+            }
+            let spare = self.card.is_some_and(|card| card < self.whole * Self::CARD_SPARE);
+            self.spare_for = if spare { self.spare_for + dt } else { 0.0 };
+            if self.spare_for > 5.0 && self.render_share() < 0.99 {
+                if self.level == 1 && self.squeeze < 1.0 {
+                    self.squeeze = (self.squeeze + 0.15).min(1.0);
+                    self.hold(Self::SETTLE);
+                    return false;
+                }
+                if self.level < self.ceiling {
+                    self.level += 1;
+                    self.since_climb = Some(0.0);
+                    self.hold(Self::SETTLE);
+                    return true;
+                }
+            }
+            if self.slow_for > 0.0 {
+                return false;
+            }
+        }
         if self.slow_for > 2.0
             && self.level <= Self::LOOK_AT
             && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
@@ -2009,11 +2101,7 @@ impl GraphicsQuality {
             return false;
         }
         if self.slow_for > 2.0 && self.level > 1 {
-            let step = match self.average / goal {
-                r if r > 2.5 => 3,
-                r if r > 1.6 => 2,
-                _ => 1,
-            };
+            let step = self.step(goal);
             if self.since_climb.is_some_and(|t| t < 30.0) {
                 self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
             }
@@ -2031,11 +2119,25 @@ impl GraphicsQuality {
         }
         if self.fast_for > 8.0 && self.level < self.ceiling {
             self.level += 1;
+            // Fast even at every pixel: a slow card gets the look others
+            // start with after all.
+            if self.weak && self.level == 6 {
+                self.look = self.look.map(|l| l.max(6));
+            }
             self.since_climb = Some(0.0);
             self.hold(Self::SETTLE);
             return true;
         }
         false
+    }
+
+    /// How many levels to drop at once, by how slow frames are.
+    fn step(&self, goal: f32) -> u8 {
+        match self.average / goal {
+            r if r > 2.5 => 3,
+            r if r > 1.6 => 2,
+            _ => 1,
+        }
     }
 
     /// The least share of its usual pixels the 3D view squeezes down to
@@ -2251,6 +2353,20 @@ impl GraphicsQuality {
     }
 }
 
+/// Whether a graphics card is a slow one, by its name: a laptop's small
+/// second chip (GeForce MX330) or an old entry-level card (GeForce GT 1030),
+/// or graphics built into the processor (`integrated`). Apple's count as
+/// built in, but are fast.
+pub fn slow_card(name: &str, integrated: bool) -> bool {
+    if integrated {
+        return !name.starts_with("Apple");
+    }
+    name.split_whitespace().any(|word| {
+        word == "GT"
+            || word.strip_prefix("MX").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
     bevy::pbr::ScreenSpaceAmbientOcclusion {
         quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::High,
@@ -2272,7 +2388,8 @@ fn auto_quality(
     mut commands: Commands,
 ) {
     let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
-    if !WEB && !quality.is_phone() && cap == 0 {
+    let paced = SCREEN_PACED.load(std::sync::atomic::Ordering::Relaxed);
+    if !WEB && !quality.is_phone() && cap == 0 && !paced {
         quality.set_target(COMPUTER_FPS);
     } else if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
         let fps = hz as f32 / 1000.0;
@@ -2285,6 +2402,7 @@ fn auto_quality(
     if busy {
         quality.hold(GraphicsQuality::SETTLE);
     } else {
+        quality.whole_frame(time.delta_secs());
         quality.frame((time.delta_secs() - step.0).max(0.0));
     }
     if !quality.auto || quality.look.is_none() {
@@ -5489,6 +5607,62 @@ mod tests {
             q.frame(0.3);
         }
         assert!(q.ambient_occlusion());
+    }
+
+    /// Runs automatic for `seconds` on a made-up computer, two frames in
+    /// flight: the processor takes `processor` seconds a frame, the graphics
+    /// card `card` at every pixel and the full look.
+    fn run_on(q: &mut GraphicsQuality, seconds: f32, processor: f32, card: f32) {
+        let mut at = 0.0;
+        while at < seconds {
+            let look = 0.3 + 0.07 * f32::from(q.look.unwrap_or(q.level));
+            let card = card * look * q.render_share().powi(2);
+            let dt = processor.max(card);
+            q.card_time(Some(card));
+            q.whole_frame(dt);
+            q.frame(dt);
+            at += dt;
+        }
+    }
+
+    #[test]
+    fn a_slow_processor_keeps_the_pixels() {
+        // The report from a laptop: 372 ms a frame, 23 of them the card's.
+        let mut q = GraphicsQuality::new(true, 6);
+        q.set_target(COMPUTER_FPS);
+        q.look = Some(6);
+        run_on(&mut q, 60.0, 0.372, 0.023);
+        assert!(q.render_share() > 0.99, "{}", q.render_share());
+        assert_eq!(q.look, Some(3), "what costs the processor still goes");
+        // With a fast processor the same card is the slow one.
+        run_on(&mut q, 120.0, 0.004, 0.023);
+        assert!(q.render_share() < 0.85, "{}", q.render_share());
+        // And the pixels come back when the processor is slow again.
+        run_on(&mut q, 400.0, 0.060, 0.023);
+        assert!(q.render_share() > 0.85, "{}", q.render_share());
+    }
+
+    #[test]
+    fn slow_cards_start_low() {
+        assert!(slow_card("NVIDIA GeForce MX330", false));
+        assert!(slow_card("NVIDIA GeForce GT 1030", false));
+        assert!(slow_card("Intel(R) UHD Graphics (CML GT2)", true));
+        assert!(!slow_card("NVIDIA GeForce RTX 3070 Ti", false));
+        assert!(!slow_card("NVIDIA GeForce GTX 1650", false));
+        assert!(!slow_card("Apple M2", true));
+        let mut q = GraphicsQuality::default();
+        q.set_target(COMPUTER_FPS);
+        q.look = Some(6);
+        q.weak_card();
+        assert_eq!((q.level, q.look), (3, Some(3)));
+        // Easy games still get to the usual start.
+        run_on(&mut q, 200.0, 0.004, 0.004);
+        assert!(q.level >= 6 && q.shadows(), "{}", q.level);
+        // A level picked by hand is kept.
+        q.set(false, 10);
+        assert_eq!(q.level, 10);
+        q.set(true, 10);
+        assert_eq!(q.level, 3);
     }
 
     #[test]
