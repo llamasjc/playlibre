@@ -4310,6 +4310,7 @@ fn set_lens(projection: &mut Projection, lens: &Lens, view: &Camera, quality: Op
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,

@@ -138,6 +138,14 @@ impl Files {
         }
     }
 
+    pub(crate) fn later(&mut self, id: &str, key: &str, now: f64) -> Found {
+        if self.missing.contains(key) {
+            return Found::Missing;
+        }
+        self.waiting.entry(key.to_owned()).or_insert_with(|| (id.to_owned(), now));
+        Found::Waiting
+    }
+
     /// Makes the sequence a file holds, outside the game.
     fn read(&mut self, tree: &mut InstanceTree, bytes: &[u8]) -> Option<InstanceId> {
         let text = if bytes.first() == Some(&b'{') {

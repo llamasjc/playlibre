@@ -51,19 +51,22 @@ pub(crate) struct Motion {
     pub priority: u32,
 }
 
+pub(crate) fn clip_moves(clip: &Clip) -> Moves {
+    [true, true, clip.legs, clip.legs, true, true]
+}
+
 /// The priority a track plays at unless told otherwise (`Core`).
 pub(crate) const CORE: u32 = 1000;
 
 impl Motion {
     pub(crate) fn built_in(clip: &'static Clip) -> Self {
-        let legs = clip.legs;
         Self {
             name: clip.name.to_owned(),
             length: clip.length,
             looped: clip.looped,
             ease: true,
             keys: clip.keys.to_vec(),
-            moves: [true, true, legs, legs, true, true],
+            moves: clip_moves(clip),
             keyframes: Vec::new(),
             markers: Vec::new(),
             priority: CORE,
@@ -130,6 +133,8 @@ pub(crate) struct Layer {
     pub moves: Moves,
 }
 
+pub(crate) type Layers = smallvec::SmallVec<[Layer; 4]>;
+
 impl Layer {
     pub(crate) fn legs(&self) -> bool {
         self.moves[Channel::LeftLeg as usize] || self.moves[Channel::RightLeg as usize]
@@ -142,7 +147,7 @@ impl Layer {
 pub(crate) fn blend(base: Pose, layers: &mut [Layer]) -> Pose {
     layers.sort_by_key(|l| std::cmp::Reverse(l.rank));
     let base = slots(&base);
-    let poses: Vec<[f32; 11]> = layers.iter().map(|l| slots(&l.pose)).collect();
+    let poses: smallvec::SmallVec<[[f32; 11]; 4]> = layers.iter().map(|l| slots(&l.pose)).collect();
     let mut out = [0.0; 11];
     for (i, channel) in SLOTS.iter().enumerate() {
         let mut left = 1.0f32;

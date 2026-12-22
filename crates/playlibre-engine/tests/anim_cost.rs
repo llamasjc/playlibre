@@ -66,7 +66,7 @@ const NPCS: &str = r#"
         models[i] = model
     end
     print(string.format("built %d in %.1f ms", count, (os.clock() - began) * 1000))
-    for i, model in models do
+    for i, model in if STILL then {} else models do
         local animator = model.Humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", model.Humanoid)
         animator:LoadAnimation(idle):Play()
         local w = animator:LoadAnimation(wave)
@@ -104,8 +104,11 @@ fn animation_cost() {
     tree.set_parent(id, Some(starter)).unwrap();
     let count = std::env::var("NPCS").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(80);
     let watch = std::env::var("WATCH").is_ok_and(|w| w == "1");
-    let source =
-        NPCS.replace("or 80", &format!("or {count}")).replace("if WATCH then", &format!("if {watch} then"));
+    let still = std::env::var("STILL").is_ok_and(|w| w == "1");
+    let source = NPCS
+        .replace("or 80", &format!("or {count}"))
+        .replace("if WATCH then", &format!("if {watch} then"))
+        .replace("if STILL then", &format!("if {still} then"));
     tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     let mut session = start_on(tree, true).unwrap();
     for _ in 0..10 {
