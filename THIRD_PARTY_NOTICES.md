@@ -5,7 +5,7 @@ license, and the full texts are included with the files named.
 
 | Work | Copyright | License | Where |
 | --- | --- | --- | --- |
-| [Luau](https://github.com/luau-lang/luau) | Roblox Corporation; Lua.org, PUC-Rio | MIT | built in through `luau0-src` (text below) |
+| [Luau](https://github.com/luau-lang/luau) | Roblox Corporation; Lua.org, PUC-Rio | MIT | built in through `vendor/luau0-src` (text below) |
 | [mlua](https://github.com/mlua-rs/mlua) | A. Orlenko; rlua | MIT | `vendor/mlua/LICENSE` |
 | [rbx-dom](https://github.com/rojo-rbx/rbx-dom) (`rbx_binary`, `rbx_types`, `rbx_xml`, `rbx_dom_weak`, `rbx_reflection`, `rbx_reflection_database`) | Lucien Greathouse and the rbx-dom contributors | MIT | `vendor/rbx_binary/LICENSE`, `vendor/rbx_types/LICENSE` |
 | rbx-test-files | The Rojo Developers | MIT | `crates/playlibre-rbx/tests/files/LICENSE-rbx-test-files.txt` (tests only) |
