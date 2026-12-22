@@ -1319,6 +1319,7 @@ impl Plugin for RenderPlugin {
     fn finish(&self, app: &mut App) {
         crate::ready::add(app);
         crate::schedules::build(app);
+        crate::schedules::build_update(app);
     }
 }
 

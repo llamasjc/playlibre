@@ -17,6 +17,17 @@ fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
     });
 }
 
+/// Puts [`Update`] on one thread, and handing the world over to the drawing
+/// side. The game's own step takes most of `Update` and stays on the main
+/// thread anyway. `PostUpdate` is left as it is: checking what is visible
+/// there is big enough to be worth other threads.
+pub(crate) fn build_update(app: &mut App) {
+    on_one_thread(app.main_mut(), Update);
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        on_one_thread(render, bevy::render::ExtractSchedule);
+    }
+}
+
 pub(crate) fn build(app: &mut App) {
     let main = app.main_mut();
     on_one_thread(main, First);
