@@ -1497,7 +1497,7 @@ pub(crate) struct Joined {
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
-/// what moved, came or went: looking for them among every part each frame
+/// what came, went or was let go: looking for them among every part each frame
 /// cost a big map's joined computers a pass over all its parts a frame.
 #[derive(Default)]
 pub(crate) struct LooseParts {
@@ -1510,7 +1510,7 @@ pub(crate) struct LooseParts {
 impl LooseParts {
     pub(crate) fn update(&mut self, t: &InstanceTree) -> &HashSet<InstanceId> {
         let ws = t.workspace();
-        let (epoch, entries) = t.moved_since(self.read);
+        let (epoch, entries) = t.arranged_since(self.read);
         if !self.ready || epoch != self.epoch {
             self.parts = t
                 .descendants_of_class(ws, ClassKind::Part)
@@ -1543,8 +1543,8 @@ impl LooseParts {
             }
         }
         self.ready = true;
-        self.epoch = t.moved_epoch();
-        self.read = t.moved_len();
+        self.epoch = t.arranged_epoch();
+        self.read = t.arranged_len();
         &self.parts
     }
 }

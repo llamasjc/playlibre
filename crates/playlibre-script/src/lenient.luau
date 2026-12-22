@@ -922,11 +922,6 @@ add(methods, "Workspace", {
 	PGSIsEnabled = function()
 		return true
 	end,
-	BulkMoveTo = function(_, parts, cframes)
-		for i, part in ipairs(parts) do
-			part.CFrame = cframes[i]
-		end
-	end,
 	FindPartsInRegion3 = function(_, region, ignore, max)
 		local params = OverlapParams.new()
 		if ignore then
@@ -6102,6 +6097,17 @@ add(props, "Workspace", {
 	GlobalWind = Vector3.zero,
 })
 plain_signals("Workspace", { "PersistentLoaded" })
+-- The engine moves the parts it can; one that needs more (or is a mistake)
+-- it stops at, and that one is set as any CFrame is.
+local function bulk_move(_, parts, cframes)
+	local i = L.move_parts(parts, cframes, 1)
+	while parts[i] ~= nil do
+		if cframes[i] then
+			parts[i].CFrame = cframes[i]
+		end
+		i = L.move_parts(parts, cframes, i + 1)
+	end
+end
 add(methods, "Workspace", {
 	ArePartsTouchingOthers = function(_, parts)
 		for _, p in ipairs(parts) do
@@ -6111,13 +6117,7 @@ add(methods, "Workspace", {
 		end
 		return false
 	end,
-	BulkMoveTo = function(_, parts, cframes)
-		for i, p in ipairs(parts) do
-			if cframes[i] then
-				p.CFrame = cframes[i]
-			end
-		end
-	end,
+	BulkMoveTo = bulk_move,
 	JoinToOutsiders = function() end,
 	UnjoinFromOutsiders = function() end,
 	SetInsertPoint = function() end,
@@ -6404,13 +6404,7 @@ add(methods, "CollectionService", {
 })
 plain_signals("CollectionService", { "TagAdded", "TagRemoved" })
 add(methods, "WorldModel", {
-	BulkMoveTo = function(_, parts, cframes)
-		for i, p in ipairs(parts) do
-			if cframes[i] then
-				p.CFrame = cframes[i]
-			end
-		end
-	end,
+	BulkMoveTo = bulk_move,
 })
 -- Buttons and text boxes can be selected with a controller; other GUI
 -- objects only once a script says so.

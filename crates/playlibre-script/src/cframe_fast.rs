@@ -1,0 +1,323 @@
+//! CFrame maths answered by C functions, without mlua's per-call work: what
+//! moves things about each frame makes thousands of CFrames. Anything they
+//! can't answer (other kinds of arguments, mistakes) goes on to the usual
+//! functions of [`crate::types`], which also say what was wrong.
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, c_int, c_void};
+
+use mlua::{Lua, ffi};
+use playlibre_instance::{CFrame, Rotation, Vec3};
+
+use crate::names::{cframe, constructors, globals};
+use crate::types::{LuaCFrame, rotation_rows, rotation_xyz, rotation_yxz};
+
+/// The function each of these stands in for, then the CFrame metatable, as
+/// itself and as a pointer.
+const ORIGINAL: c_int = ffi::lua_upvalueindex(1);
+const META: c_int = ffi::lua_upvalueindex(2);
+const META_POINTER: c_int = ffi::lua_upvalueindex(3);
+
+type State = *mut ffi::lua_State;
+
+unsafe fn cframe_at(state: State, at: c_int) -> Option<CFrame> {
+    unsafe {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, META_POINTER)) {
+            return None;
+        }
+        mlua::userdata::userdata_ptr::<LuaCFrame>(state, at).map(|cf| (*cf).0)
+    }
+}
+
+unsafe fn vector_at(state: State, at: c_int) -> Option<Vec3> {
+    unsafe {
+        if ffi::lua_type(state, at) != ffi::LUA_TVECTOR {
+            return None;
+        }
+        let v = ffi::lua_tovector(state, at);
+        Some(Vec3::new(*v, *v.add(1), *v.add(2)))
+    }
+}
+
+unsafe fn number_at(state: State, at: c_int) -> Option<f32> {
+    unsafe { (ffi::lua_type(state, at) == ffi::LUA_TNUMBER).then(|| ffi::lua_tonumber(state, at) as f32) }
+}
+
+/// Three numbers from `at` on, those left out being 0.
+unsafe fn angles_at(state: State, at: c_int) -> Option<[f32; 3]> {
+    unsafe {
+        let mut out = [0.0; 3];
+        for (i, n) in out.iter_mut().enumerate() {
+            let at = at + i as c_int;
+            if !matches!(ffi::lua_type(state, at), ffi::LUA_TNONE | ffi::LUA_TNIL) {
+                *n = number_at(state, at)?;
+            }
+        }
+        Some(out)
+    }
+}
+
+enum Answer {
+    CFrame(CFrame),
+    Vector(Vec3),
+    Number(f32),
+}
+
+impl From<CFrame> for Answer {
+    fn from(cf: CFrame) -> Self {
+        Answer::CFrame(cf)
+    }
+}
+
+impl From<Rotation> for Answer {
+    fn from(rot: Rotation) -> Self {
+        Answer::CFrame(CFrame::new(Vec3::ZERO, rot))
+    }
+}
+
+/// Pushes the answer, or without one asks the original function.
+#[inline(always)]
+unsafe fn give(state: State, answer: Option<Answer>) -> c_int {
+    unsafe {
+        match answer {
+            Some(Answer::CFrame(cf)) => mlua::userdata::push_owned_userdata(state, LuaCFrame(cf), META),
+            Some(Answer::Vector(v)) => ffi::lua_pushvector(state, v.x, v.y, v.z),
+            Some(Answer::Number(n)) => ffi::lua_pushnumber(state, f64::from(n)),
+            None => {
+                let args = ffi::lua_gettop(state);
+                ffi::luaL_checkstack(state, 2, std::ptr::null());
+                ffi::lua_pushvalue(state, ORIGINAL);
+                ffi::lua_insert(state, 1);
+                ffi::lua_call(state, args, ffi::LUA_MULTRET);
+                return ffi::lua_gettop(state);
+            }
+        }
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn multiply(state: State) -> c_int {
+    unsafe {
+        let answer = cframe_at(state, 1).and_then(|a| match cframe_at(state, 2) {
+            Some(b) => Some(Answer::CFrame(a * b)),
+            None => vector_at(state, 2).map(|v| Answer::Vector(a.point_to_world(v))),
+        });
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn add(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (cf, by) = (cframe_at(state, 1)?, vector_at(state, 2)?);
+            Some(CFrame::new(cf.pos + by, cf.rot).into())
+        })();
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn subtract(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (cf, by) = (cframe_at(state, 1)?, vector_at(state, 2)?);
+            Some(CFrame::new(cf.pos - by, cf.rot).into())
+        })();
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn index(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            if ffi::lua_type(state, 2) != ffi::LUA_TSTRING {
+                return None;
+            }
+            let mut len = 0;
+            let key = ffi::lua_tolstring(state, 2, &mut len);
+            let key = std::slice::from_raw_parts(key.cast::<u8>(), len);
+            let cf = cframe_at(state, 1)?;
+            Some(match key {
+                b"Position" => Answer::Vector(cf.pos),
+                b"X" => Answer::Number(cf.pos.x),
+                b"Y" => Answer::Number(cf.pos.y),
+                b"Z" => Answer::Number(cf.pos.z),
+                b"LookVector" => Answer::Vector(-cf.rot.z),
+                b"RightVector" | b"XVector" => Answer::Vector(cf.rot.x),
+                b"UpVector" | b"YVector" => Answer::Vector(cf.rot.y),
+                b"ZVector" => Answer::Vector(cf.rot.z),
+                b"Rotation" => cf.rot.into(),
+                _ => return None,
+            })
+        })();
+        give(state, answer)
+    }
+}
+
+/// `cframe:Method(...)`. Without this, Luau looks the method up with
+/// `__index`, which is what this stands in for and asks for the others.
+unsafe extern "C-unwind" fn namecall(state: State) -> c_int {
+    unsafe {
+        let name = ffi::lua_namecallatom(state, std::ptr::null_mut());
+        let answer = (|| {
+            if name.is_null() {
+                return None;
+            }
+            let cf = cframe_at(state, 1)?;
+            let args = ffi::lua_gettop(state) - 1;
+            Some(match (CStr::from_ptr(name).to_bytes(), args) {
+                (b"Inverse", _) => cf.inverse().into(),
+                (b"ToObjectSpace", 1) => (cf.inverse() * cframe_at(state, 2)?).into(),
+                (b"ToWorldSpace", 1) => (cf * cframe_at(state, 2)?).into(),
+                (b"PointToWorldSpace", 1) => Answer::Vector(cf.point_to_world(vector_at(state, 2)?)),
+                (b"PointToObjectSpace", 1) => {
+                    Answer::Vector(cf.inverse().point_to_world(vector_at(state, 2)?))
+                }
+                (b"VectorToWorldSpace", 1) => Answer::Vector(cf.rot.apply(vector_at(state, 2)?)),
+                (b"VectorToObjectSpace", 1) => Answer::Vector(cf.rot.transpose().apply(vector_at(state, 2)?)),
+                (b"Lerp", 2) => cf.lerp(cframe_at(state, 2)?, number_at(state, 3)?).into(),
+                _ => return None,
+            })
+        })();
+        if answer.is_none() && !name.is_null() {
+            ffi::luaL_checkstack(state, 3, std::ptr::null());
+            ffi::lua_pushvalue(state, ORIGINAL);
+            ffi::lua_pushvalue(state, 1);
+            ffi::lua_pushstring(state, name);
+            ffi::lua_call(state, 2, 1);
+            if ffi::lua_type(state, -1) == ffi::LUA_TNIL {
+                ffi::luaL_error(state, c"attempt to call missing method '%s' of CFrame".as_ptr(), name);
+            }
+            ffi::lua_insert(state, 1);
+            ffi::lua_call(state, ffi::lua_gettop(state) - 1, ffi::LUA_MULTRET);
+            return ffi::lua_gettop(state);
+        }
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn new(state: State) -> c_int {
+    unsafe {
+        let answer = match ffi::lua_gettop(state) {
+            0 => Some(CFrame::IDENTITY),
+            1 => vector_at(state, 1).map(|at| CFrame::new(at, Rotation::IDENTITY)),
+            2 => vector_at(state, 1)
+                .and_then(|at| vector_at(state, 2).map(|target| CFrame::look_at(at, target))),
+            3 => (|| {
+                let at = Vec3::new(number_at(state, 1)?, number_at(state, 2)?, number_at(state, 3)?);
+                Some(CFrame::new(at, Rotation::IDENTITY))
+            })(),
+            _ => None,
+        };
+        give(state, answer.map(Answer::from))
+    }
+}
+
+unsafe extern "C-unwind" fn angles_xyz(state: State) -> c_int {
+    unsafe {
+        let answer = angles_at(state, 1).map(|[x, y, z]| rotation_xyz(x, y, z).into());
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn angles_yxz(state: State) -> c_int {
+    unsafe {
+        let answer = angles_at(state, 1).map(|[x, y, z]| rotation_yxz(x, y, z).into());
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn look_at(state: State) -> c_int {
+    unsafe {
+        let answer = (|| Some(CFrame::look_at(vector_at(state, 1)?, vector_at(state, 2)?).into()))();
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn look_along(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (at, way) = (vector_at(state, 1)?, vector_at(state, 2)?);
+            Some(CFrame::look_at(at, at + way).into())
+        })();
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn from_matrix(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let (at, x, y) = (vector_at(state, 1)?, vector_at(state, 2)?, vector_at(state, 3)?);
+            let z = match ffi::lua_type(state, 4) {
+                ffi::LUA_TNONE | ffi::LUA_TNIL => x.cross(y),
+                _ => vector_at(state, 4)?,
+            };
+            let rot = rotation_rows([x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z]);
+            Some(CFrame::new(at, rot).into())
+        })();
+        give(state, answer)
+    }
+}
+
+type Function = (&'static CStr, ffi::lua_CFunction);
+
+const OPERATORS: [Function; 4] =
+    [(c"__mul", multiply), (c"__add", add), (c"__sub", subtract), (c"__index", index)];
+
+const MAKERS: [(&str, Function); 7] = [
+    (constructors::NEW, (c"new", new)),
+    (cframe::ANGLES, (c"Angles", angles_xyz)),
+    (cframe::FROM_EULER_ANGLES_XYZ, (c"fromEulerAnglesXYZ", angles_xyz)),
+    (cframe::FROM_EULER_ANGLES_YXZ, (c"fromEulerAnglesYXZ", angles_yxz)),
+    (cframe::LOOK_AT, (c"lookAt", look_at)),
+    ("lookAlong", (c"lookAlong", look_along)),
+    (cframe::FROM_MATRIX, (c"fromMatrix", from_matrix)),
+];
+
+/// Pushes `function` standing in for the one on top of the stack, which it
+/// replaces. The metatable is at `meta`.
+unsafe fn stand_in(state: State, meta: c_int, (name, function): Function) {
+    unsafe {
+        ffi::lua_pushvalue(state, meta);
+        ffi::lua_pushlightuserdata(state, ffi::lua_topointer(state, meta) as *mut c_void);
+        ffi::lua_pushcclosurek(state, function, name.as_ptr(), 3, None);
+    }
+}
+
+pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
+    let lib: mlua::Table = lua.globals().get(globals::CFRAME)?;
+    let probe = lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?;
+    for (key, function) in MAKERS {
+        let original: mlua::Function = lib.get(key)?;
+        let quick: mlua::Function = unsafe {
+            lua.exec_raw((probe.clone(), original), |state| {
+                ffi::lua_getmetatable(state, 1);
+                ffi::lua_insert(state, 1);
+                stand_in(state, 1, function);
+                ffi::lua_replace(state, 1);
+                ffi::lua_settop(state, 1);
+            })?
+        };
+        lib.set(key, quick)?;
+    }
+    unsafe {
+        lua.exec_raw::<()>(probe, |state| {
+            ffi::lua_getmetatable(state, 1);
+            let readonly = ffi::lua_getreadonly(state, 2);
+            ffi::lua_setreadonly(state, 2, 0);
+            // (Set the usual way, so Luau notices there is one now.)
+            ffi::lua_rawgetfield(state, 2, c"__index".as_ptr());
+            stand_in(state, 2, (c"__namecall", namecall));
+            ffi::lua_setfield(state, 2, c"__namecall".as_ptr());
+            for function in OPERATORS {
+                if ffi::lua_rawgetfield(state, 2, function.0.as_ptr()) == ffi::LUA_TFUNCTION {
+                    stand_in(state, 2, function);
+                    ffi::lua_rawsetfield(state, 2, function.0.as_ptr());
+                } else {
+                    ffi::lua_pop(state, 1);
+                }
+            }
+            ffi::lua_setreadonly(state, 2, readonly);
+            ffi::lua_settop(state, 0);
+        })
+    }
+}

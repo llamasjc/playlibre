@@ -1035,19 +1035,19 @@ fn print_one(
 /// Brings the kept prints up to date with `tree` (see [`Memo`]).
 ///
 /// Changed objects come from the touched log, and objects that moved to
-/// another parent (or were destroyed) from the moved log; each one, the
+/// another parent (or were destroyed) from the arranged log; each one, the
 /// parent it was printed under and everything they're in are printed
 /// again. (Starting over whenever anything anywhere was reparented made
 /// every pass a full reprint in games that make and remove parts all the
 /// time.)
 fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
-    let at = (tree as *const InstanceTree as usize, tree.touched_len(), tree.moved_len());
+    let at = (tree as *const InstanceTree as usize, tree.touched_len(), tree.arranged_len());
     let fresh = match m.synced {
         Some((addr, read, moved_read)) if addr == at.0 && read <= at.1 && moved_read <= at.2 => {
             let (epoch, touched) = tree.touched_since(read);
-            let (moved_epoch, moved) = tree.moved_since(moved_read);
+            let (moved_epoch, moved) = tree.arranged_since(moved_read);
             if epoch != tree.touched_epoch()
-                || moved_epoch != tree.moved_epoch()
+                || moved_epoch != tree.arranged_epoch()
                 || touched.len() + moved.len() > 4 * m.prints.len() + 256
             {
                 true

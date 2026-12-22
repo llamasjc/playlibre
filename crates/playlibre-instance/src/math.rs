@@ -283,20 +283,41 @@ impl Rotation {
     /// From an orientation in degrees, applied around Y, then X, then Z.
     #[inline]
     pub fn from_orientation(degrees: Vec3) -> Rotation {
-        Rotation::about_y(degrees.y.to_radians())
-            * Rotation::about_x(degrees.x.to_radians())
-            * Rotation::about_z(degrees.z.to_radians())
+        let (sx, cx) = degrees.x.to_radians().sin_cos();
+        let (sy, cy) = degrees.y.to_radians().sin_cos();
+        let (sz, cz) = degrees.z.to_radians().sin_cos();
+        // about_y * about_x * about_z, multiplied out.
+        let (x, y) = (Vec3::new(cy, 0.0, -sy), Vec3::new(sy * sx, cx, cy * sx));
+        Rotation {
+            x: Vec3::new(x.x * cz + y.x * sz, y.y * sz, x.z * cz + y.z * sz),
+            y: Vec3::new(x.x * -sz + y.x * cz, y.y * cz, x.z * -sz + y.z * cz),
+            z: Vec3::new(sy * cx, -sx, cy * cx),
+        }
     }
 
     /// Back to an orientation in degrees (Y, then X, then Z), rounded to remove float noise.
     pub fn to_orientation(self) -> Vec3 {
+        if self == Rotation::IDENTITY {
+            return Vec3::ZERO;
+        }
         let (m02, m12, m22) = (self.z.x as f64, self.z.y as f64, self.z.z as f64);
-        let (m00, m20) = (self.x.x as f64, self.x.z as f64);
-        let cx = m02.hypot(m22);
-        let x = (-m12).atan2(cx) as f32;
-        let y = if cx > 1e-4 { m02.atan2(m22) } else { (-m20).atan2(m00) } as f32;
-        let rest = (Rotation::about_y(y) * Rotation::about_x(x)).transpose() * self;
-        let z = rest.x.y.atan2(rest.x.x);
+        let flat = m02 * m02 + m22 * m22;
+        let cx = flat.sqrt();
+        let long = (flat + m12 * m12).sqrt();
+        // The sines and cosines of the turns about Y and X; what is left
+        // after undoing those two is the one about Z.
+        let (sx, sy, cy) = if cx > 1e-4 {
+            (-m12 / long, m02 / cx, m22 / cx)
+        } else {
+            let (s, c) = (-self.x.z as f64, self.x.x as f64);
+            let long = (s * s + c * c).sqrt().max(1e-12);
+            (if m12 > 0.0 { -1.0 } else { 1.0 }, s / long, c / long)
+        };
+        let x = (-m12 as f32).atan2(cx as f32);
+        let y = (sy as f32).atan2(cy as f32);
+        let (a, b, c) = (self.x.x as f64, self.x.y as f64, self.x.z as f64);
+        let up = sy * sx * a + if cx > 1e-4 { cx / long } else { 0.0 } * b + cy * sx * c;
+        let z = (up as f32).atan2((cy * a - sy * c) as f32);
         let round = |r: f32| {
             let d = (r.to_degrees() * 1000.0).round() / 1000.0;
             if d == 0.0 {
@@ -450,6 +471,26 @@ impl Mul for CFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_orientation_is_three_turns_and_comes_back() {
+        let steps = |n: i32| (-n..=n).map(move |i| i as f32 * 180.0 / n as f32);
+        for x in steps(7).map(|x| x * 0.5) {
+            for (y, z) in steps(9).flat_map(|y| steps(8).map(move |z| (y, z))) {
+                let turns = Rotation::about_y(y.to_radians())
+                    * Rotation::about_x(x.to_radians())
+                    * Rotation::about_z(z.to_radians());
+                let r = Rotation::from_orientation(Vec3::new(x, y, z));
+                for (a, b) in [(r.x, turns.x), (r.y, turns.y), (r.z, turns.z)] {
+                    assert!((a - b).length() < 1e-6, "{x} {y} {z}: {a:?} {b:?}");
+                }
+                let back = Rotation::from_orientation(r.to_orientation());
+                for (a, b) in [(r.x, back.x), (r.y, back.y), (r.z, back.z)] {
+                    assert!((a - b).length() < 1e-4, "{x} {y} {z}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn vector_arithmetic() {

@@ -48,7 +48,7 @@ fn solid_operand(
     }
 }
 
-const LAYER_KEY: &str = "playlibre.lenient";
+pub(crate) const LAYER_KEY: &str = "playlibre.lenient";
 const GROUPS_KEY: &str = "playlibre.lenient.groups";
 
 /// Families a class can belong to, most specific first.

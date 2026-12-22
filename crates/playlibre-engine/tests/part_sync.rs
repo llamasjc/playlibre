@@ -111,3 +111,57 @@ fn a_mesh_object_put_in_a_part_changes_how_it_is_drawn() {
     tree(&mut app, |t| move_to(t, part, 7.0));
     assert_eq!(shown(&mut app)[0].1.translation, Vec3::new(7.0, 2.0, 0.0));
 }
+
+/// Whatever happens to the parts and in whatever order, the view shows them
+/// as they are in the tree.
+#[test]
+fn many_parts_changing_every_way_are_shown_as_they_are() {
+    let mut app = app();
+    let mut seed = 11u64;
+    let mut next = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let model = tree(&mut app, |t| {
+        let model = t.create(ClassKind::Model, "Model").unwrap();
+        t.set_parent(model, Some(t.workspace())).unwrap();
+        model
+    });
+    let mut parts: Vec<InstanceId> = Vec::new();
+    for round in 0..250 {
+        tree(&mut app, |t| {
+            for _ in 0..next(12) {
+                if parts.len() < 20 || next(8) == 0 {
+                    parts.push(add_part(t, next(50) as f32));
+                    continue;
+                }
+                let pick = next(parts.len() as u64) as usize;
+                let part = parts[pick];
+                let some = playlibre_instance::Vec3::new(1.0 + next(9) as f32, 2.0, 1.0 + next(9) as f32);
+                match next(10) {
+                    0 => t.set(part, Property::Size, PropertyValue::Vec3(some)).unwrap(),
+                    1 => {
+                        let to = [None, Some(model), Some(t.workspace())][next(3) as usize];
+                        t.set_parent(part, to).unwrap();
+                    }
+                    2 => {
+                        t.destroy(part).unwrap();
+                        parts.swap_remove(pick);
+                    }
+                    3 => t.set(part, Property::Transparency, PropertyValue::Number(0.5)).unwrap(),
+                    _ => t.set_pose(part, some, playlibre_instance::Vec3::ZERO).unwrap(),
+                }
+            }
+        });
+        let mut seen: Vec<_> =
+            shown(&mut app).iter().map(|(id, at, ..)| (*id, at.translation, at.scale)).collect();
+        seen.sort_by_key(|part| part.0);
+        let mut there = tree(&mut app, |t| {
+            let vec = |id, what| t.get_vec3(id, what).map(|v| Vec3::new(v.x, v.y, v.z)).unwrap();
+            let placed = parts.iter().filter(|id| t.parent(**id).unwrap().is_some());
+            placed.map(|id| (*id, vec(*id, Property::Position), vec(*id, Property::Size))).collect::<Vec<_>>()
+        });
+        there.sort_by_key(|part| part.0);
+        assert_eq!(seen, there, "round {round}");
+    }
+}

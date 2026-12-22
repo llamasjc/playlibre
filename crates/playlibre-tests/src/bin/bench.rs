@@ -23,9 +23,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use bevy::app::App;
 use bevy::math::UVec2;
 use playlibre_engine::FrameTimes;
-use playlibre_engine::view::StepTime;
+use playlibre_engine::view::{EngineState, StepTime};
 use playlibre_engine::{CharacterInput, LogLevel, PlaySession};
 use playlibre_instance::{
     ClassKind, Color3, EnumValue, InstanceTree, Material, Property, PropertyValue, Vec3, place,
@@ -167,6 +168,11 @@ const WORKLOADS: &[Workload] = &[
         name: "view_frame",
         about: "60 frames of a 14,000 part factory drawn off screen",
         run: Run::Parts(view_frame),
+    },
+    Workload {
+        name: "script_moves",
+        about: "300 frames of LocalScripts moving 2,400 parts of a 14,000 part factory, copied to the 3D view",
+        run: Run::Parts(script_moves),
     },
 ];
 
@@ -950,6 +956,91 @@ fn view_frame() -> Times {
         ("p95", p95(&frames)),
         ("step", Duration::from_secs_f64(step)),
         ("sync", Duration::from_secs_f64(sync)),
+    ]
+}
+
+/// Moves parts in each way games do: a CFrame set, a Position set, a list
+/// given to BulkMoveTo and models moved whole.
+const MOVES_SCRIPT: &str = r#"
+local RunService = game:GetService("RunService")
+local items = workspace:WaitForChild("Items"):GetChildren()
+local posed, placed, bulk = {}, {}, {}
+for i, item in items do
+    item.CanCollide = false
+    if i <= 600 then
+        posed[i] = { part = item, home = item.CFrame }
+    elseif i <= 1000 then
+        placed[i - 600] = { part = item, home = item.Position }
+    else
+        bulk[i - 1000] = item
+    end
+end
+local homes, goals = {}, {}
+for i, item in bulk do
+    homes[i] = item.CFrame
+end
+local machines = {}
+for i = 0, 25 do
+    local machine = workspace["Machine" .. i]
+    machines[i + 1] = { model = machine, home = machine:GetPivot() }
+end
+local t = 0
+RunService.RenderStepped:Connect(function(dt)
+    t += dt
+    local sway = math.sin(t * 3)
+    for i, one in posed do
+        one.part.CFrame = one.home * CFrame.new(sway, 0.2, 0) * CFrame.Angles(0, t + i, 0)
+    end
+    for _, one in placed do
+        one.part.Position = one.home + Vector3.new(sway, 0, 0)
+    end
+    local turn = CFrame.Angles(0, sway, 0)
+    for i, home in homes do
+        goals[i] = home * turn
+    end
+    workspace:BulkMoveTo(bulk, goals, Enum.BulkMoveMode.FireCFrameChanged)
+    for _, one in machines do
+        one.model:PivotTo(one.home * CFrame.new(0, sway, 0))
+    end
+end)
+"#;
+
+fn script_moves() -> Times {
+    let (mut tree, _) = view::factory();
+    let player = tree.service(ClassKind::StarterPlayer).unwrap();
+    let script = tree.create(ClassKind::LocalScript, "Moves").unwrap();
+    tree.set(script, Property::Source, PropertyValue::String(MOVES_SCRIPT.into())).unwrap();
+    let scripts = tree.find_first_child(player, "StarterPlayerScripts").unwrap().unwrap();
+    tree.set_parent(script, Some(scripts)).unwrap();
+    let mut app = view::headless(tree);
+    for _ in 0..60 {
+        app.update();
+    }
+    playlibre_engine::view::take_sync_seconds();
+    let parts = |app: &mut App| {
+        let mut engine = app.world_mut().non_send_mut::<EngineState>();
+        let session = engine.session.as_mut().expect("the game plays");
+        let errors: Vec<_> =
+            session.take_log().into_iter().filter(|l| l.level == LogLevel::Error).map(|l| l.text).collect();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        session.take_frame_times()
+    };
+    parts(&mut app);
+    let began = Instant::now();
+    for _ in 0..300 {
+        app.update();
+    }
+    let took = began.elapsed();
+    let sync = playlibre_engine::view::take_sync_seconds();
+    let parts = parts(&mut app);
+    let secs = Duration::from_secs_f64;
+    vec![
+        ("", took),
+        ("scripts", secs(parts.scripts)),
+        ("events", secs(parts.change_events)),
+        ("physics", secs(parts.physics)),
+        ("other", secs(parts.other)),
+        ("sync", secs(sync)),
     ]
 }
 
