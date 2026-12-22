@@ -3282,6 +3282,10 @@ fn use_mesh_files(
                     waiting.insert(entity);
                     files.pending(&mut meshes)
                 }
+                crate::mesh_files::Found::Again => {
+                    waiting.insert(entity);
+                    part_meshes.get(geometry.0)
+                }
             }
         };
         if mesh.0 != wanted {
