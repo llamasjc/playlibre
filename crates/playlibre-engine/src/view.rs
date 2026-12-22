@@ -4119,6 +4119,7 @@ fn place_follow(
     tree: &InstanceTree,
     followed: &Followed,
     (locked, closest, farthest): (bool, f32, f32),
+    physics: Option<&crate::physics::Physics>,
     dt: f32,
 ) {
     use crate::camera;
@@ -4156,6 +4157,7 @@ fn place_follow(
         playlibre_instance::Vec3::new(back.x, back.y, back.z),
         rig.distance,
         followed.model,
+        physics,
     );
     // Walls cut in at once; once the way has stayed clear the camera eases back out.
     (rig.shown, rig.clear_for) = camera::steady(rig.shown, free, rig.clear_for, dt);
@@ -4325,6 +4327,7 @@ fn follow_camera(
             (false, 0.0, f32::MAX)
         }
     };
+    let physics = session.map(|s| s.physics());
     for (mut rig, mut transform, mut projection, view) in &mut rigs {
         set_lens(&mut projection, &lens, view, quality.as_deref());
         if engine.is_playing() {
@@ -4340,7 +4343,7 @@ fn follow_camera(
         }
         let Some(cam) = camera else {
             if let Some(f) = &followed {
-                place_follow(&mut rig, &mut transform, &engine.tree.borrow(), f, limits, dt);
+                place_follow(&mut rig, &mut transform, &engine.tree.borrow(), f, limits, physics, dt);
             }
             continue;
         };
@@ -4382,7 +4385,7 @@ fn follow_camera(
         }
         let mut follow = *transform;
         if let Some(f) = &followed {
-            place_follow(&mut rig, &mut follow, &tree, f, limits, dt);
+            place_follow(&mut rig, &mut follow, &tree, f, limits, physics, dt);
         }
         if changed.is_none() {
             *transform = follow;

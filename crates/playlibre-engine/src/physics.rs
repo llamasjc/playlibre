@@ -1084,6 +1084,11 @@ impl Physics {
         }
     }
 
+    /// Brings where the parts are up to date for [`raycast`](Self::raycast).
+    pub(crate) fn look_again(&self, tree: &InstanceTree) {
+        self.index.borrow_mut().refresh(tree);
+    }
+
     pub fn raycast(
         &self,
         tree: &InstanceTree,
