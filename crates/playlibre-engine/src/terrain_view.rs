@@ -27,6 +27,16 @@ pub(crate) struct Faces {
     pub indices: Vec<u32>,
 }
 
+impl Faces {
+    fn add(&mut self, faces: Faces) {
+        let base = self.positions.len() as u32;
+        self.positions.extend(faces.positions);
+        self.normals.extend(faces.normals);
+        self.uvs.extend(faces.uvs);
+        self.indices.extend(faces.indices.into_iter().map(|i| i + base));
+    }
+}
+
 /// The six sides of a cell: outward normal and its four corners (counter-clockwise from outside).
 const SIDES: [([i32; 3], [[f32; 3]; 4]); 6] = [
     ([1, 0, 0], [[1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]]),
@@ -41,6 +51,7 @@ const SIDES: [([i32; 3], [[f32; 3]; 4]); 6] = [
 /// either side of a chunk, beyond the cells it draws.
 const PAD: i32 = 3;
 const SPAN: i32 = CHUNK + 2 * PAD;
+const STEPS: [usize; 3] = [1, (SPAN * SPAN) as usize, SPAN as usize];
 
 /// A chunk's solid cells and their neighbours, and how full of ground each
 /// place is once smoothed over its neighbours (over a half for solid cells,
@@ -57,7 +68,7 @@ struct Field {
 impl Field {
     /// A chunk at `level` of detail: 0 is the cells themselves, and each
     /// level above has cells twice as big across (a chunk as many of them).
-    fn new(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> Self {
+    fn new(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> Option<Self> {
         let origin = (chunk.0 * CHUNK - PAD, chunk.1 * CHUNK - PAD, chunk.2 * CHUNK - PAD);
         let n = (SPAN * SPAN * SPAN) as usize;
         let scale = 1 << level;
@@ -67,6 +78,17 @@ impl Field {
             if *m == Some(Material::Water) {
                 *m = None;
             }
+        }
+        let first = solid[Self::at(PAD, PAD, PAD)].is_some();
+        let edge = PAD as usize..(PAD + CHUNK + 1) as usize;
+        let same = edge.clone().all(|y| {
+            edge.clone().all(|z| {
+                let row = Self::at(0, y as i32, z as i32);
+                solid[row + edge.start..row + edge.end].iter().all(|m| m.is_some() == first)
+            })
+        });
+        if same {
+            return None;
         }
         // How many of the 3 x 3 x 3 cells round each place are ground,
         // summed one direction at a time (3 + 3 + 3 reads instead of 27).
@@ -102,36 +124,19 @@ impl Field {
                 }
             }
         }
-        Field { origin, solid, density, cell: CELL * scale as f32 }
+        Some(Field { origin, solid, density, cell: CELL * scale as f32 })
     }
 
     fn at(x: i32, y: i32, z: i32) -> usize {
         ((y * SPAN + z) * SPAN + x) as usize
     }
 
-    /// Local coordinates of a world cell, if it's sampled.
-    fn local(&self, c: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
-        let l = (c.0 - self.origin.0, c.1 - self.origin.1, c.2 - self.origin.2);
-        let inside = |v: i32| (1..SPAN - 1).contains(&v);
-        (inside(l.0) && inside(l.1) && inside(l.2)).then_some(l)
-    }
-
-    fn solid(&self, c: (i32, i32, i32)) -> Option<Material> {
-        let l = self.local(c)?;
-        self.solid[Self::at(l.0, l.1, l.2)]
-    }
-
-    fn density(&self, c: (i32, i32, i32)) -> f32 {
-        self.local(c).map_or(0.0, |l| self.density[Self::at(l.0, l.1, l.2)])
-    }
-
     /// The surface's point in the box between the middles of cell `c` and
     /// its seven neighbours above, and the surface's outward direction there.
-    fn vertex(&self, c: (i32, i32, i32)) -> Point {
-        let corner =
-            |i: usize| (c.0 + (i & 1) as i32, c.1 + ((i >> 1) & 1) as i32, c.2 + ((i >> 2) & 1) as i32);
-        let d: [f32; 8] = std::array::from_fn(|i| self.density(corner(i)));
-        let full: [bool; 8] = std::array::from_fn(|i| self.solid(corner(i)).is_some());
+    fn vertex(&self, c: [i32; 3], at: usize) -> Point {
+        let corner = |i: usize| at + (i & 1) * STEPS[0] + ((i >> 1) & 1) * STEPS[1] + (i >> 2) * STEPS[2];
+        let d: [f32; 8] = std::array::from_fn(|i| self.density[corner(i)]);
+        let full: [bool; 8] = std::array::from_fn(|i| self.solid[corner(i)].is_some());
         let mut sum = [0.0f32; 3];
         let mut count = 0.0;
         for (a, b) in BOX_EDGES {
@@ -153,9 +158,9 @@ impl Field {
         let local = if count > 0.0 { sum.map(|s| s / count) } else { [0.5; 3] };
         // Cell middles are at whole numbers plus a half.
         let pos = [
-            (c.0 as f32 + 0.5 + local[0]) * self.cell,
-            (c.1 as f32 + 0.5 + local[1]) * self.cell,
-            (c.2 as f32 + 0.5 + local[2]) * self.cell,
+            (c[0] as f32 + 0.5 + local[0]) * self.cell,
+            (c[1] as f32 + 0.5 + local[1]) * self.cell,
+            (c[2] as f32 + 0.5 + local[2]) * self.cell,
         ];
         // Outward: from fuller towards emptier.
         let mut g = [0.0f32; 3];
@@ -271,25 +276,19 @@ pub(crate) fn smooth_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<M
 /// [`smooth_faces`] at a level of detail (see [`Field::new`]): `chunk`
 /// counts that level's chunks.
 fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashMap<Material, Faces> {
-    let field = Field::new(voxels, chunk, level);
     let mut out: HashMap<Material, Faces> = HashMap::new();
+    let Some(field) = Field::new(voxels, chunk, level) else { return out };
     // Each box's surface point, worked out the first time a face needs it.
-    let mut points: Vec<Option<Point>> = vec![None; (SPAN * SPAN * SPAN) as usize];
+    let mut points: Vec<Point> = Vec::new();
+    let mut known = vec![u32::MAX; (SPAN * SPAN * SPAN) as usize];
     // For each material drawn, where each box's point is in its faces.
     let mut shared: Vec<(Material, Vec<u32>)> = Vec::new();
-    let start = (chunk.0 * CHUNK, chunk.1 * CHUNK, chunk.2 * CHUNK);
     for y in 0..CHUNK {
         for z in 0..CHUNK {
             for x in 0..CHUNK {
-                let a = (start.0 + x, start.1 + y, start.2 + z);
-                for axis in 0..3 {
-                    let step = |c: (i32, i32, i32), k: usize, by: i32| match k {
-                        0 => (c.0 + by, c.1, c.2),
-                        1 => (c.0, c.1 + by, c.2),
-                        _ => (c.0, c.1, c.2 + by),
-                    };
-                    let b = step(a, axis, 1);
-                    let (ma, mb) = (field.solid(a), field.solid(b));
+                let a = Field::at(x + PAD, y + PAD, z + PAD);
+                for (axis, step) in STEPS.into_iter().enumerate() {
+                    let (ma, mb) = (field.solid[a], field.solid[a + step]);
                     // Ground on one side only. A pair is drawn by the chunk
                     // holding its lower cell.
                     let (material, outward) = match (ma, mb) {
@@ -299,29 +298,34 @@ fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashM
                     };
                     // The four boxes round the edge between a and b.
                     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                    let boxes =
-                        [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(du, dv)| step(step(a, u, -du), v, -dv));
-                    let at = boxes.map(|c| {
-                        let l = (c.0 - field.origin.0, c.1 - field.origin.1, c.2 - field.origin.2);
-                        Field::at(l.0, l.1, l.2)
+                    let sides = [(0, 0), (1, 0), (1, 1), (0, 1)];
+                    let at = sides.map(|(du, dv)| a - du * STEPS[u] - dv * STEPS[v]);
+                    let quad: [Point; 4] = std::array::from_fn(|k| {
+                        if known[at[k]] == u32::MAX {
+                            known[at[k]] = points.len() as u32;
+                            let o = field.origin;
+                            let mut c = [o.0 + PAD + x, o.1 + PAD + y, o.2 + PAD + z];
+                            c[u] -= sides[k].0 as i32;
+                            c[v] -= sides[k].1 as i32;
+                            points.push(field.vertex(c, at[k]));
+                        }
+                        points[known[at[k]] as usize]
                     });
-                    let quad: [Point; 4] =
-                        std::array::from_fn(|k| *points[at[k]].get_or_insert_with(|| field.vertex(boxes[k])));
                     let slot = match shared.iter().position(|(m, _)| *m == material) {
                         Some(slot) => slot,
                         None => {
-                            shared.push((material, vec![u32::MAX; points.len()]));
+                            shared.push((material, vec![u32::MAX; known.len()]));
                             shared.len() - 1
                         }
                     };
                     let faces = out.entry(material).or_default();
                     // A box's point is shared by every face of its material
                     // round it (up to twelve), so it's put in once.
-                    let index = at.map(|i| {
-                        let known = &mut shared[slot].1[i];
+                    let index: [u32; 4] = std::array::from_fn(|k| {
+                        let known = &mut shared[slot].1[at[k]];
                         if *known == u32::MAX {
                             *known = faces.positions.len() as u32;
-                            let (pos, normal) = points[i].unwrap_or_default();
+                            let (pos, normal) = quad[k];
                             faces.positions.push(pos);
                             faces.normals.push(normal);
                             faces.uvs.push(terrain_uv(pos, normal));
@@ -540,32 +544,32 @@ fn group_middle(group: (i32, i32)) -> Vec3 {
 fn add_skirts(faces: &mut Faces, group: (i32, i32), reach: f32, depth: f32) {
     let key = |p: [f32; 3]| p.map(|v| (v * 64.0).round() as i32);
     type Edge = ([i32; 3], [i32; 3]);
-    let mut edges: HashMap<Edge, (u32, u32, u32)> = HashMap::new();
+    let lo = (group.0 as f32 * GROUP_STUDS, group.1 as f32 * GROUP_STUDS);
+    let hi = (lo.0 + GROUP_STUDS, lo.1 + GROUP_STUDS);
+    let hangs = |a: u32, b: u32| {
+        let (pa, pb) = (faces.positions[a as usize], faces.positions[b as usize]);
+        let mid = [(pa[0] + pb[0]) / 2.0, (pa[2] + pb[2]) / 2.0];
+        let side = (mid[0] - lo.0).abs() < reach
+            || (mid[0] - hi.0).abs() < reach
+            || (mid[1] - lo.1).abs() < reach
+            || (mid[1] - hi.1).abs() < reach;
+        let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        side && d[1].abs() <= (d[0] * d[0] + d[2] * d[2]).sqrt()
+    };
+    let mut edges: bevy::platform::collections::HashMap<Edge, (u32, u32, u32)> = Default::default();
     for tri in faces.indices.chunks(3) {
         for i in 0..3 {
             let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            if !hangs(a, b) {
+                continue;
+            }
             let (ka, kb) = (key(faces.positions[a as usize]), key(faces.positions[b as usize]));
             let e = if ka < kb { (ka, kb) } else { (kb, ka) };
             edges.entry(e).or_insert((a, b, 0)).2 += 1;
         }
     }
-    let lo = (group.0 as f32 * GROUP_STUDS, group.1 as f32 * GROUP_STUDS);
-    let hi = (lo.0 + GROUP_STUDS, lo.1 + GROUP_STUDS);
-    let mut open: Vec<(Edge, u32, u32)> = edges
-        .into_iter()
-        .filter(|(_, (a, b, n))| {
-            let (pa, pb) = (faces.positions[*a as usize], faces.positions[*b as usize]);
-            let mid = [(pa[0] + pb[0]) / 2.0, (pa[2] + pb[2]) / 2.0];
-            let side = (mid[0] - lo.0).abs() < reach
-                || (mid[0] - hi.0).abs() < reach
-                || (mid[1] - lo.1).abs() < reach
-                || (mid[1] - hi.1).abs() < reach;
-            let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-            let level = d[1].abs() <= (d[0] * d[0] + d[2] * d[2]).sqrt();
-            *n == 1 && side && level
-        })
-        .map(|(e, (a, b, _))| (e, a, b))
-        .collect();
+    let mut open: Vec<(Edge, u32, u32)> =
+        edges.into_iter().filter(|(_, (_, _, n))| *n == 1).map(|(e, (a, b, _))| (e, a, b)).collect();
     // In a fixed order, so the same ground always gives the same mesh.
     open.sort_unstable_by_key(|(e, _, _)| *e);
     for (_, a, b) in open {
@@ -632,12 +636,7 @@ fn group_drawing(
             let mut out: HashMap<Material, Faces> = HashMap::new();
             for c in rough {
                 for (material, faces) in smooth_faces_at(voxels, c, level) {
-                    let all = out.entry(material).or_default();
-                    let base = all.positions.len() as u32;
-                    all.positions.extend(faces.positions);
-                    all.normals.extend(faces.normals);
-                    all.uvs.extend(faces.uvs);
-                    all.indices.extend(faces.indices.into_iter().map(|i| i + base));
+                    out.entry(material).or_default().add(faces);
                 }
             }
             let cell = CELL * scale as f32;
@@ -702,6 +701,27 @@ fn level_range(level: u32, (near, far): (f32, f32)) -> bevy::camera::visibility:
         _ => (fade(far), 1.0e7..1.0e7),
     };
     bevy::camera::visibility::VisibilityRange { start_margin: start, end_margin: end, use_aabb: false }
+}
+
+const KEEP: f32 = 48.0;
+const LOOK_AGAIN: f32 = 16.0;
+
+fn levels_wanted(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32)) -> u8 {
+    if eyes.is_empty() {
+        return u8::MAX;
+    }
+    let middle = group_middle(group);
+    let mut wanted = 0;
+    for eye in eyes {
+        let d = middle.distance(*eye);
+        for level in 0..=LEVELS {
+            let range = level_range(level, ranges);
+            if d >= range.start_margin.start - KEEP && d <= range.end_margin.end + KEEP {
+                wanted |= 1 << level;
+            }
+        }
+    }
+    wanted
 }
 
 /// A chunk's mesh, packed small and kept only on the graphics side (it's
@@ -785,24 +805,26 @@ const EMPTY: u64 = 2;
 /// whose rough levels to.
 type Redraw = (Vec<((i32, i32, i32), u64)>, HashSet<(i32, i32)>);
 
-/// What to redraw after the terrain changed, given what's drawn now:
+/// What to redraw after the terrain changed, given the fingerprint drawn
+/// now for each chunk and the chunks that may have changed since:
 /// every chunk whose fingerprint changed and the 26 round it (smooth
 /// ground is rounded off over the cells round it, so an edit by a chunk's
 /// corner changes the chunk across that corner too), and the groups near
 /// enough for their rough levels to change.
-fn to_redraw(voxels: &Voxels, drawn: impl Iterator<Item = ((i32, i32, i32), u64)>) -> Redraw {
-    let drawn: HashMap<(i32, i32, i32), u64> = drawn.collect();
-    let now: HashMap<(i32, i32, i32), u64> =
-        voxels.chunks().map(|c| (c, voxels.chunk_fingerprint(c))).collect();
-    let changed: HashSet<(i32, i32, i32)> = now
-        .iter()
-        .filter(|(c, f)| drawn.get(c).copied() != Some(**f))
-        .map(|(c, _)| *c)
-        .chain(drawn.iter().filter(|(c, f)| **f != EMPTY && !now.contains_key(c)).map(|(c, _)| *c))
-        .collect();
+fn to_redraw(
+    voxels: &Voxels,
+    drawn: impl Fn((i32, i32, i32)) -> Option<u64>,
+    maybe: impl IntoIterator<Item = (i32, i32, i32)>,
+) -> Redraw {
+    let now = |c| Some(voxels.chunk_fingerprint(c)).filter(|f| *f != 0);
+    let maybe: HashSet<(i32, i32, i32)> = maybe.into_iter().collect();
+    let changed = maybe.into_iter().filter(|c| match now(*c) {
+        Some(f) => drawn(*c) != Some(f),
+        None => drawn(*c).is_some_and(|f| f != EMPTY),
+    });
     let mut redraw = HashSet::new();
     let mut groups = HashSet::new();
-    for c in &changed {
+    for c in changed {
         for d in NEIGHBOURS.iter().chain([&(0, 0, 0)]) {
             redraw.insert((c.0 + d.0, c.1 + d.1, c.2 + d.2));
         }
@@ -814,12 +836,12 @@ fn to_redraw(voxels: &Voxels, drawn: impl Iterator<Item = ((i32, i32, i32), u64)
     }
     let chunks = redraw
         .into_iter()
-        .filter_map(|c| match now.get(&c) {
-            Some(f) => Some((c, *f)),
-            None if NEIGHBOURS.iter().any(|d| now.contains_key(&(c.0 + d.0, c.1 + d.1, c.2 + d.2))) => {
+        .filter_map(|c| match now(c) {
+            Some(f) => Some((c, f)),
+            None if NEIGHBOURS.iter().any(|d| now((c.0 + d.0, c.1 + d.1, c.2 + d.2)).is_some()) => {
                 Some((c, EMPTY))
             }
-            None => drawn.contains_key(&c).then_some((c, 0)),
+            None => drawn(c).map(|_| (c, 0)),
         })
         .collect();
     (chunks, groups)
@@ -859,16 +881,19 @@ type ChunkWater = HashMap<(i32, i32, i32), Faces>;
 #[derive(Default)]
 pub(crate) struct TerrainDrawn {
     terrain: Option<InstanceId>,
-    version: Option<u64>,
+    version: Option<(u64, u64)>,
     /// Goes up when the drawn chunks are thrown away, so meshes made before are too.
     generation: u64,
     mesher: Option<Mesher>,
     /// The terrain's revision when its material colours were last applied.
     revision: u64,
-    /// Each drawn chunk's fingerprint and its entities.
-    chunks: HashMap<(i32, i32, i32), (u64, Vec<Entity>)>,
-    /// Each group's entities at the rougher levels of detail.
-    groups: HashMap<(i32, i32), Vec<Entity>>,
+    /// Each drawn chunk's fingerprint and its pieces.
+    chunks: HashMap<(i32, i32, i32), (u64, Vec<Piece>)>,
+    /// Each group's pieces at the rougher levels of detail.
+    groups: HashMap<(i32, i32), Vec<Piece>>,
+    /// The levels each group has entities for, by bit, and its chunks.
+    near: HashMap<(i32, i32), (u8, Chunks)>,
+    eyes: Vec<Vec3>,
     /// Each group's water, by chunk, and the one mesh it's drawn with.
     water: HashMap<(i32, i32), (ChunkWater, Option<Entity>)>,
     /// Groups whose rough levels are out of date after edits, with when
@@ -884,6 +909,13 @@ pub(crate) struct TerrainDrawn {
     /// Redrawn chunks wait hidden until the graphics card has their meshes,
     /// then replace the old ones in one frame, so no hole shows between.
     swap: Option<TerrainSwap>,
+}
+
+struct Piece {
+    level: u32,
+    material: Material,
+    mesh: Handle<Mesh>,
+    entity: Option<Entity>,
 }
 
 struct TerrainSwap {
@@ -937,9 +969,17 @@ pub(crate) fn sync_terrain(
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut levels: Query<(&TerrainLevel, &mut bevy::camera::visibility::VisibilityRange)>,
     mut water: Query<&mut bevy::mesh::MeshTag, With<TerrainWater>>,
+    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
 ) {
     let Some(textures) = textures else { return };
     let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
+    let mut eyes = cameras.iter().map(|c| c.translation());
+    let still = drawn.eyes.iter().all(|old| eyes.next().is_some_and(|e| e.distance(*old) <= LOOK_AGAIN))
+        && eyes.next().is_none();
+    let look_again = !still || ranges != drawn.ranges;
+    if !still {
+        drawn.eyes = cameras.iter().map(|c| c.translation()).collect();
+    }
     if ranges != drawn.ranges {
         drawn.ranges = ranges;
         for (level, mut range) in &mut levels {
@@ -983,7 +1023,10 @@ pub(crate) fn sync_terrain(
     } else {
         drawn.flow.1 = t;
     }
-    let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or(0, |v| v.version());
+    if look_again {
+        look_near(&mut drawn, &mut commands, &ready);
+    }
+    let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or((0, 0), |v| v.mark());
     let revision = terrain.and_then(|t| tree.revision(t).ok()).unwrap_or(0);
     let kept = |name: &str| terrain.and_then(|t| tree.get_extra(t, name).ok().flatten());
     // A place (or a script) can change what colour each material is.
@@ -1064,11 +1107,15 @@ pub(crate) fn sync_terrain(
         return;
     }
     drawn.terrain = terrain;
-    drawn.version = Some(version);
+    let before = drawn.version.replace(version);
     let empty = Voxels::default();
     let voxels = terrain.and_then(|t| tree.voxels(t).ok()).unwrap_or(&empty);
     let (chunks, mut regroup) = if edited {
-        to_redraw(voxels, drawn.chunks.iter().map(|(c, (f, _))| (*c, *f)))
+        let was = |c| drawn.chunks.get(&c).map(|(f, _)| *f);
+        match before.and_then(|mark| voxels.changed_since(mark)) {
+            Some(changed) => to_redraw(voxels, was, changed),
+            None => to_redraw(voxels, was, voxels.chunks().chain(drawn.chunks.keys().copied())),
+        }
     } else {
         (Vec::new(), HashSet::new())
     };
@@ -1110,7 +1157,7 @@ pub(crate) fn sync_terrain(
             Ok(()) => return,
             Err(failed) => {
                 drawn.mesher = None;
-                job = failed;
+                job = *failed;
             }
         }
     }
@@ -1202,14 +1249,14 @@ impl Mesher {
         Some(Mesher { way: Way::Thread(jobs, done), busy: false, dead: false })
     }
 
-    fn send(&mut self, job: Job) -> Result<(), Job> {
+    fn send(&mut self, job: Job) -> Result<(), Box<Job>> {
         match &mut self.way {
-            Way::Thread(jobs, _) => jobs.send(job).map_err(|e| e.0)?,
+            Way::Thread(jobs, _) => jobs.send(job).map_err(|e| Box::new(e.0))?,
             Way::Worker(generation) => {
-                let Some(worker) = crate::offload::worker() else { return Err(job) };
+                let Some(worker) = crate::offload::worker() else { return Err(Box::new(job)) };
                 *generation = job.generation;
                 if !worker.send(crate::offload::TERRAIN, encode_job(&job)) {
-                    return Err(job);
+                    return Err(Box::new(job));
                 }
             }
         }
@@ -1374,21 +1421,16 @@ fn decode_done(bytes: &[u8], generation: u64) -> Option<Done> {
 }
 
 fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
-    for (_, (_, entities)) in drawn.chunks.drain() {
-        for e in entities {
-            commands.entity(e).despawn();
-        }
-    }
-    for (_, entities) in drawn.groups.drain() {
-        for e in entities {
-            commands.entity(e).despawn();
-        }
+    let chunks = drawn.chunks.drain().flat_map(|(_, (_, pieces))| pieces);
+    for e in chunks.chain(drawn.groups.drain().flat_map(|(_, pieces)| pieces)).filter_map(|p| p.entity) {
+        commands.entity(e).despawn();
     }
     for (_, (_, e)) in drawn.water.drain() {
         if let Some(e) = e {
             commands.entity(e).despawn();
         }
     }
+    drawn.near.clear();
     drawn.stale.clear();
     if let Some(swap) = drawn.swap.take() {
         for e in swap.old {
@@ -1402,12 +1444,84 @@ fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate
     drawn.version = None;
 }
 
-/// What a mesh placed is drawn for.
-#[derive(Clone, Copy)]
-enum Whose {
-    Chunk((i32, i32, i32), u64),
-    Group((i32, i32)),
-    Water((i32, i32)),
+impl TerrainSwap {
+    fn retire(&mut self, e: Entity, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
+        let Some(at) = self.new.iter().position(|n| *n == e) else {
+            self.old.push(e);
+            return;
+        };
+        self.new.swap_remove(at);
+        if let Some(at) = self.waiting.iter().position(|(n, _)| *n == e) {
+            ready.forget(self.waiting.swap_remove(at).1);
+        }
+        commands.entity(e).despawn();
+    }
+}
+
+fn spawn_piece(
+    piece: &Piece,
+    middle: Vec3,
+    seen: Visibility,
+    ranges: (f32, f32),
+    materials: &HashMap<Material, Handle<StandardMaterial>>,
+    commands: &mut Commands,
+) -> Option<Entity> {
+    let mut e = commands.spawn((
+        Mesh3d(piece.mesh.clone()),
+        MeshMaterial3d(materials.get(&piece.material)?.clone()),
+        Transform::from_translation(middle),
+        seen,
+        TerrainLevel(piece.level),
+        level_range(piece.level, ranges),
+    ));
+    if piece.level > 0 {
+        e.insert(bevy::light::NotShadowCaster);
+    }
+    Some(e.id())
+}
+
+fn look_near(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
+    let TerrainDrawn { chunks, groups, near, eyes, ranges, materials, swap, .. } = drawn;
+    for (group, (had, members)) in near {
+        let wanted = levels_wanted(*group, eyes, *ranges);
+        if wanted == *had {
+            continue;
+        }
+        *had = wanted;
+        let mut pieces: Vec<&mut Piece> = groups.get_mut(group).into_iter().flatten().collect();
+        for piece in &mut pieces {
+            show_piece(piece, *group, wanted, *ranges, materials, swap, commands, ready);
+        }
+        for c in members {
+            for piece in chunks.get_mut(c).into_iter().flat_map(|(_, pieces)| pieces) {
+                show_piece(piece, *group, wanted, *ranges, materials, swap, commands, ready);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_piece(
+    piece: &mut Piece,
+    group: (i32, i32),
+    wanted: u8,
+    ranges: (f32, f32),
+    materials: &HashMap<Material, Handle<StandardMaterial>>,
+    swap: &mut Option<TerrainSwap>,
+    commands: &mut Commands,
+    ready: &crate::ready::MeshesReady,
+) {
+    if wanted & (1 << piece.level) != 0 {
+        if piece.entity.is_none() {
+            let middle = group_middle(group);
+            piece.entity = spawn_piece(piece, middle, Visibility::Inherited, ranges, materials, commands);
+        }
+    } else if let Some(e) = piece.entity.take() {
+        match swap {
+            Some(swap) => swap.retire(e, commands, ready),
+            None => commands.entity(e).despawn(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,75 +1535,90 @@ fn place_chunks(
     look: &dyn Fn(Material) -> PartAppearance,
     ready: &crate::ready::MeshesReady,
 ) {
-    let mut swap = drawn.swap.take().unwrap_or(TerrainSwap {
+    let TerrainDrawn {
+        chunks, groups, near, eyes, ranges, water, flow, materials: known, swap, frame, ..
+    } = drawn;
+    let swap = swap.get_or_insert_with(|| TerrainSwap {
         old: Vec::new(),
         new: Vec::new(),
         waiting: Vec::new(),
-        at: drawn.frame + SWAP_FRAMES,
+        at: *frame + SWAP_FRAMES,
     });
-    let ranges = drawn.ranges;
-    let mut retire = |swap: &mut TerrainSwap, entities: Vec<Entity>| {
-        for e in entities {
-            if let Some(at) = swap.new.iter().position(|n| *n == e) {
-                swap.new.swap_remove(at);
-                if let Some(at) = swap.waiting.iter().position(|(n, _)| *n == e) {
-                    ready.forget(swap.waiting.swap_remove(at).1);
+    let mut place =
+        |group: (i32, i32), wanted: u8, list: Vec<(u32, Material, Mesh)>, swap: &mut TerrainSwap| {
+            let mut pieces = Vec::with_capacity(list.len());
+            for (level, material, mesh) in list {
+                known
+                    .entry(material)
+                    .or_insert_with(|| materials.add(ground_material(&look(material), textures)));
+                let mut piece = Piece { level, material, mesh: meshes.add(mesh), entity: None };
+                if wanted & (1 << level) != 0
+                    && let Some(e) =
+                        spawn_piece(&piece, group_middle(group), Visibility::Hidden, *ranges, known, commands)
+                {
+                    let id = piece.mesh.id();
+                    ready.ask(id);
+                    swap.new.push(e);
+                    swap.waiting.push((e, id));
+                    piece.entity = Some(e);
                 }
-                commands.entity(e).despawn();
-            } else {
-                swap.old.push(e);
+                pieces.push(piece);
             }
-        }
-    };
-    let mut put = Vec::new();
+            pieces
+        };
+    let mut gone = Vec::new();
     let mut flooded = HashSet::new();
-    for (chunk, fingerprint, chunk_meshes, water) in done.chunks {
-        if let Some((_, entities)) = drawn.chunks.remove(&chunk) {
-            retire(&mut swap, entities);
-        }
+    for (chunk, fingerprint, list, faces) in done.chunks {
         let group = group_of(chunk);
-        match water.filter(|_| fingerprint != 0) {
-            Some(water) => {
-                drawn.water.entry(group).or_default().0.insert(chunk, water);
+        let old = chunks.remove(&chunk);
+        let (wanted, members) =
+            near.entry(group).or_insert_with(|| (levels_wanted(group, eyes, *ranges), Vec::new()));
+        match (old.is_some(), fingerprint != 0) {
+            (false, true) => members.push(chunk),
+            (true, false) => members.retain(|c| *c != chunk),
+            _ => {}
+        }
+        match faces.filter(|_| fingerprint != 0) {
+            Some(faces) => {
+                water.entry(group).or_default().0.insert(chunk, faces);
                 flooded.insert(group);
             }
             None => {
-                if drawn.water.get_mut(&group).is_some_and(|w| w.0.remove(&chunk).is_some()) {
+                if water.get_mut(&group).is_some_and(|w| w.0.remove(&chunk).is_some()) {
                     flooded.insert(group);
                 }
             }
         }
+        gone.extend(old.into_iter().flat_map(|(_, pieces)| pieces));
         if fingerprint != 0 {
-            put.push((
-                Whose::Chunk(chunk, fingerprint),
-                chunk_meshes.into_iter().map(|(m, mesh)| (None, m, mesh)).collect(),
-            ));
+            let list = list.into_iter().map(|(m, mesh)| (0, m, mesh)).collect();
+            chunks.insert(chunk, (fingerprint, place(group, *wanted, list, swap)));
         }
     }
-    for (group, group_meshes) in done.groups {
-        if let Some(entities) = drawn.groups.remove(&group) {
-            retire(&mut swap, entities);
+    for (group, list) in done.groups {
+        gone.extend(groups.remove(&group).into_iter().flatten());
+        let (wanted, _) =
+            near.entry(group).or_insert_with(|| (levels_wanted(group, eyes, *ranges), Vec::new()));
+        let pieces = place(group, *wanted, list, swap);
+        if !pieces.is_empty() {
+            groups.insert(group, pieces);
         }
-        put.push((
-            Whose::Group(group),
-            group_meshes.into_iter().map(|(l, m, mesh)| (Some(l), m, mesh)).collect::<Vec<_>>(),
-        ));
     }
     let mut flooded: Vec<_> = flooded.into_iter().collect();
     flooded.sort_unstable();
     for group in flooded {
-        let Some((faces, entity)) = drawn.water.get_mut(&group) else { continue };
+        let Some((faces, entity)) = water.get_mut(&group) else { continue };
         if let Some(e) = entity.take() {
-            retire(&mut swap, vec![e]);
+            swap.retire(e, commands, ready);
         }
         if faces.is_empty() {
-            drawn.water.remove(&group);
+            water.remove(&group);
             continue;
         }
-        let mut chunks: Vec<_> = faces.keys().copied().collect();
-        chunks.sort_unstable();
+        let mut wet: Vec<_> = faces.keys().copied().collect();
+        wet.sort_unstable();
         let mut all = Faces::default();
-        for c in &chunks {
+        for c in &wet {
             let f = &faces[c];
             all.positions.extend_from_slice(&f.positions);
             all.normals.extend_from_slice(&f.normals);
@@ -1497,7 +1626,7 @@ fn place_chunks(
         }
         for facing in [-1.0, 0.0, 1.0] {
             let mut base = 0;
-            for c in &chunks {
+            for c in &wet {
                 let f = &faces[c];
                 for quad in f.indices.chunks(6) {
                     if f.normals[quad[0] as usize][1] == facing {
@@ -1507,68 +1636,34 @@ fn place_chunks(
                 base += f.positions.len() as u32;
             }
         }
-        put.push((Whose::Water(group), vec![(None, Material::Water, mesh_of(all, Vec3::ZERO))]));
-    }
-    for (whose, list) in put {
-        let mut entities = Vec::new();
-        for (level, material, mesh) in list {
-            let handle = drawn
-                .materials
-                .entry(material)
-                .or_insert_with(|| materials.add(ground_material(&look(material), textures)))
-                .clone();
-            let middle = match whose {
-                Whose::Chunk(chunk, _) => chunk_middle(chunk),
-                Whose::Group(group) => group_middle(group),
-                Whose::Water(_) => Vec3::ZERO,
-            };
-            let mesh = meshes.add(mesh);
-            let id = mesh.id();
-            ready.ask(id);
-            let mut e = commands.spawn((
+        let handle = known
+            .entry(Material::Water)
+            .or_insert_with(|| materials.add(ground_material(&look(Material::Water), textures)))
+            .clone();
+        let mesh = meshes.add(mesh_of(all, Vec3::ZERO));
+        let id = mesh.id();
+        ready.ask(id);
+        // It is see-through: the sun lights what's under it, and drawing it
+        // into every shadow map cost as much again.
+        let e = commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(handle),
-                Transform::from_translation(middle),
+                Transform::default(),
                 Visibility::Hidden,
-            ));
-            // Water is flat and cheap, and drawn as it is at every distance.
-            if material == Material::Water {
-                // It is see-through: the sun lights what's under it, and
-                // drawing it into every shadow map cost as much again.
-                e.insert((
-                    bevy::light::NotShadowCaster,
-                    TerrainWater,
-                    bevy::mesh::MeshTag::new(drawn.flow.0),
-                ));
-            } else {
-                let level = level.unwrap_or(0);
-                e.insert((TerrainLevel(level), level_range(level, ranges)));
-                if level > 0 {
-                    e.insert(bevy::light::NotShadowCaster);
-                }
-            }
-            let e = e.id();
-            swap.new.push(e);
-            swap.waiting.push((e, id));
-            entities.push(e);
-        }
-        match whose {
-            Whose::Chunk(chunk, fingerprint) => {
-                drawn.chunks.insert(chunk, (fingerprint, entities));
-            }
-            Whose::Water(group) => {
-                if let Some(water) = drawn.water.get_mut(&group) {
-                    water.1 = entities.first().copied();
-                }
-            }
-            Whose::Group(group) => {
-                if !entities.is_empty() {
-                    drawn.groups.insert(group, entities);
-                }
-            }
-        }
+                bevy::light::NotShadowCaster,
+                TerrainWater,
+                bevy::mesh::MeshTag::new(flow.0),
+            ))
+            .id();
+        swap.new.push(e);
+        swap.waiting.push((e, id));
+        *entity = Some(e);
     }
-    drawn.swap = Some(swap);
+    near.retain(|group, (_, members)| !members.is_empty() || groups.contains_key(group));
+    for e in gone.into_iter().filter_map(|p| p.entity) {
+        swap.retire(e, commands, ready);
+    }
 }
 
 #[cfg(test)]
@@ -1671,13 +1766,21 @@ mod tests {
         ];
         for (i, (x, y, z)) in places.into_iter().enumerate() {
             let drawn: Vec<_> = v.chunks().map(|c| (c, v.chunk_fingerprint(c))).collect();
+            let mark = v.mark();
             if i % 2 == 0 {
                 v.fill_ball(Vec3::new(x, y, z), 5.0, None);
             } else {
                 v.fill_ball(Vec3::new(x, y, z), 5.0, Some(Material::Rock));
             }
             v.set_water(20, 15, 20, 0.5);
-            let (redraw, _) = to_redraw(&v, drawn.into_iter());
+            let was: HashMap<_, _> = drawn.iter().copied().collect();
+            let every = v.chunks().chain(was.keys().copied());
+            let (redraw, _) = to_redraw(&v, |c| was.get(&c).copied(), every);
+            let (quick, _) = to_redraw(&v, |c| was.get(&c).copied(), v.changed_since(mark).unwrap());
+            assert_eq!(
+                redraw.iter().copied().collect::<HashSet<_>>(),
+                quick.into_iter().collect::<HashSet<_>>()
+            );
             let redraw: HashSet<_> = redraw.into_iter().map(|(c, _)| c).collect();
             let after = all(&v);
             for (c, faces) in &after {
@@ -1888,6 +1991,23 @@ mod tests {
     }
 
     #[test]
+    fn pieces_are_ready_wherever_they_would_be_drawn() {
+        let ranges = (300.0, 700.0);
+        for step in 0..400 {
+            let eye = bevy::math::Vec3::new(step as f32 * 9.0, 40.0, 0.0);
+            let kept = eye + bevy::math::Vec3::X * LOOK_AGAIN;
+            let wanted = levels_wanted((3, 0), &[kept], ranges);
+            for level in 0..=LEVELS {
+                if level_range(level, ranges).is_visible_at_all(group_middle((3, 0)).distance(eye)) {
+                    assert!(wanted & (1 << level) != 0, "{step} {level}");
+                }
+            }
+        }
+        assert!(levels_wanted((3, 0), &[bevy::math::Vec3::new(5000.0, 0.0, 0.0)], ranges) & 0b11 == 0);
+        assert_eq!(levels_wanted((3, 0), &[], ranges), u8::MAX);
+    }
+
+    #[test]
     fn faces_between_chunks_are_hidden() {
         let mut v = Voxels::new();
         let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
@@ -2055,9 +2175,10 @@ mod speed {
         for i in 0..edits {
             let x = 160.0 + i as f32 * 6.0;
             let z = 700.0 + (i as f32 * 0.3).sin() * 40.0;
+            let mark = v.mark();
             v.fill_ball(Vec3::new(x, 40.0, z), 8.0, None);
             let began = web_time::Instant::now();
-            let (redraw, _) = to_redraw(&v, drawn.iter().map(|(c, f)| (*c, *f)));
+            let (redraw, _) = to_redraw(&v, |c| drawn.get(&c).copied(), v.changed_since(mark).unwrap());
             let wanted: Vec<_> = redraw.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
             let job =
                 Job { generation: 0, voxels: v.copy_around(&wanted), chunks: redraw, groups: Vec::new() };

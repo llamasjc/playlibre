@@ -459,3 +459,29 @@ fn swimmers_dive_where_they_look() {
     assert!(at().y > low.y + 2.0, "came up: {:?}", at());
     printed(&mut session);
 }
+
+#[test]
+fn full_chunks_hold_parts_up_until_dug() {
+    let mut tree = InstanceTree::new();
+    let terrain = tree.terrain_or_make().unwrap();
+    let column = |x, z| (0..16).map(move |y| ((x, y, z), Some(Material::Rock)));
+    let cells = (-32..32).flat_map(|x| (-32..32).flat_map(move |z| column(x, z)));
+    tree.edit_voxels(terrain, |v| v.set_cells(cells)).unwrap();
+    let part = tree.create(ClassKind::Part, "Crate").unwrap();
+    tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(4.0, 4.0, 4.0))).unwrap();
+    tree.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(10.0, 72.0, 10.0))).unwrap();
+    let ws = tree.workspace();
+    tree.set_parent(part, Some(ws)).unwrap();
+    let mut session = start_on(tree, false).unwrap();
+    let t = session.runtime().tree().clone();
+    let y = || t.borrow().get_vec3(part, Property::Position).unwrap().y;
+    for _ in 0..120 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert!((y() - 66.0).abs() < 0.05, "rests on the rock: {}", y());
+    t.borrow_mut().edit_voxels(terrain, |v| v.fill_ball(Vec3::new(10.0, 64.0, 10.0), 24.0, None)).unwrap();
+    for _ in 0..120 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert!((30.0..60.0).contains(&y()), "falls into the hole: {}", y());
+}

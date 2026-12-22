@@ -1315,7 +1315,10 @@ impl Plugin for RenderPlugin {
             .add_systems(Update, (sync_lights, draw_blasts, sync_ropes, sync_decals).after(EngineSet::Sync))
             .add_plugins(MaterialPlugin::<DecalMaterial>::default())
             .add_systems(Update, cover_view)
-            .add_systems(Update, crate::terrain_view::sync_terrain.after(EngineSet::Sync))
+            .add_systems(
+                Update,
+                crate::terrain_view::sync_terrain.after(EngineSet::Sync).after(refresh_camera_global),
+            )
             .add_systems(Update, update_lighting.after(EngineSet::Sync))
             .init_resource::<GraphicsQuality>()
             .init_resource::<SelfFade>()
