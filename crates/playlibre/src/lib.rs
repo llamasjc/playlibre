@@ -146,6 +146,8 @@ mod theme;
 mod touch;
 #[cfg(feature = "app")]
 mod ui;
+#[cfg(feature = "app")]
+mod ui_pass;
 mod union_shapes;
 #[cfg(feature = "app")]
 mod update;
@@ -176,7 +178,7 @@ use bevy::prelude::*;
 #[cfg(feature = "app")]
 use bevy::render::render_resource::BlendState;
 #[cfg(feature = "app")]
-use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use bevy_egui::{EguiGlobalSettings, EguiPlugin, PrimaryEguiContext};
 #[cfg(feature = "app")]
 use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin};
 #[cfg(feature = "app")]
@@ -753,10 +755,6 @@ fn open(args: Vec<String>) {
             .set(graphics::render_plugin()),
     )
     .add_plugins(EguiPlugin::default())
-    .configure_sets(
-        PostUpdate,
-        bevy_egui::EguiPostUpdateSet::PostProcessOutput.before(bevy::asset::AssetEventSystems),
-    )
     .insert_non_send({
         let mut engine = EngineState::new(tree);
         engine.log.extend(notes.into_iter().map(|text| playlibre_engine::LogEntry {
@@ -778,7 +776,6 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPostUpdateSet::EndPass)
             .before(bevy::camera::CameraUpdateSystems),
     )
-    .add_systems(EguiPrimaryContextPass, (pad_menu::follow_focus, ui::editor_ui, emoji::draw).chain())
     .init_resource::<pad_menu::PadFocus>()
     .add_systems(
         PreUpdate,
@@ -846,6 +843,7 @@ fn open(args: Vec<String>) {
         );
     #[cfg(target_os = "android")]
     perf_hint::add(&mut app);
+    ui_pass::build(&mut app);
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
@@ -989,6 +987,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
     settings.auto_create_primary_context = false;
     commands.spawn((
         PrimaryEguiContext,
+        ui_pass::settings(),
         Camera2d,
         Msaa::Off,
         RenderLayers::none(),

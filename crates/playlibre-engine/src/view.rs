@@ -1817,7 +1817,7 @@ struct SkyFill;
 /// least and 10 everything. On automatic it steps down when frames come
 /// slower than it aims for (200 a second on computers, the screen's rate up
 /// to 60 on phones) and back up once there is room again.
-#[derive(Resource, Debug)]
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub struct GraphicsQuality {
     pub auto: bool,
     /// 1 to 10.
