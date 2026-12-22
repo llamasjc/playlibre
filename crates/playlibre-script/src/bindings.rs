@@ -356,6 +356,9 @@ type ScriptTimes = foldhash::HashMap<usize, (Rc<str>, f64, u64)>;
 pub(crate) struct Host {
     /// How much memory the game's scripts may use (see [`crate::MEMORY_LIMIT`]).
     pub(crate) memory_limit: Cell<usize>,
+    /// How much memory must be in use before garbage is collected early
+    /// again, and before it is all collected at once (see `keep_in_limit`).
+    collect_at: Cell<Option<(usize, usize)>>,
     /// The weak-valued table of each instance's one userdata, by its id's
     /// bits (kept here so finding it doesn't go through the registry).
     instance_cache: RefCell<Option<Table>>,
@@ -2915,6 +2918,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         server_voxels: RefCell::new(None),
         tweens: RefCell::new(Vec::new()),
         memory_limit: Cell::new(crate::device_memory_limit()),
+        collect_at: Cell::new(None),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
         next_tween: Cell::new(1),
         inputs_down: shares.inputs_down,
@@ -3754,12 +3758,50 @@ const LOADING_BUDGET: Duration = Duration::from_millis(30);
 const PLAYING_SHARE: f32 = 0.2;
 const LOADING_SHARE: f32 = 0.6;
 
-pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
-    // The collector lets garbage pile up to about twice what is in use
-    // before it catches up: past half the limit, collect it all now.
-    if lua.used_memory() > host(lua).memory_limit.get() / 2 {
-        let _ = lua.gc_collect();
+/// How long a frame may spend collecting early (see [`keep_in_limit`]): the
+/// least, and how much more just before it would all be collected at once.
+const EARLY_COLLECT: Duration = Duration::from_millis(1);
+const EARLY_COLLECT_MORE: Duration = Duration::from_millis(3);
+
+/// The collector lets garbage pile up to about twice what is in use before
+/// it catches up, which may be more than the limit. So past half the limit
+/// it is run early, a little each frame. Only when garbage outruns that is
+/// it all collected at once: in a big game that stalls a frame for a tenth
+/// of a second or more.
+fn keep_in_limit(lua: &Lua) {
+    let host = host(lua);
+    let (used, limit) = (lua.used_memory(), host.memory_limit.get());
+    let first = (limit / 2, limit / 4 * 3);
+    if used <= first.0 {
+        host.collect_at.set(None);
+        return;
     }
+    // (A lower limit may have been set since.)
+    let (early, all) = host.collect_at.get().filter(|(_, all)| *all < limit).unwrap_or(first);
+    if used <= early {
+        return;
+    }
+    if used > all {
+        let _ = lua.gc_collect();
+    } else {
+        let started = Instant::now();
+        let near = (used - early) as f32 / (all - early) as f32;
+        let budget = EARLY_COLLECT + EARLY_COLLECT_MORE.mul_f32(near);
+        while matches!(lua.gc_step(), Ok(false)) {
+            if started.elapsed() > budget {
+                return;
+            }
+        }
+    }
+    // What is left is mostly in use, so collecting again right away would
+    // find little: wait until some of the room left has filled up.
+    let left = lua.used_memory();
+    let room = limit.saturating_sub(left);
+    host.collect_at.set(Some((left + room / 4, (left + room / 8 * 5).max(first.1))));
+}
+
+pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
+    keep_in_limit(lua);
     {
         let host = host(lua);
         let tree = host.tree.borrow();
