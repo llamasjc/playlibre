@@ -1729,9 +1729,13 @@ impl UserData for LuaInstance {
             // Move every part by the same rigid motion that takes the pivot to the target.
             let delta = target * pivot.inverse();
             let parts = host(lua).tree.borrow().descendants_of_class(this.0, ClassKind::Part);
+            let host = host(lua);
+            let mut tree = host.tree.borrow_mut();
             for part in parts {
-                let cf = part_cframe(lua, part)?;
-                set_part_cframe(lua, part, delta * cf)?;
+                let (pos, turn) = tree.pose(part).ok_or_else(|| tree_err(TreeError::Dead(part)))?;
+                let cf = delta * CFrame::new(pos, Rotation::from_orientation(turn));
+                note_move(host, part);
+                tree.set_pose(part, cf.pos, cf.rot.to_orientation()).map_err(tree_err)?;
             }
             Ok(())
         });

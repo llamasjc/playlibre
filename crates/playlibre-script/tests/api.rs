@@ -2494,3 +2494,104 @@ fn writes_and_child_names_stay_right_after_the_first() {
         ]
     );
 }
+
+/// Every quick CFrame function answers as the matrix says, and what they
+/// can't do still goes to the usual functions, mistakes and all.
+#[test]
+fn cframe_maths_and_its_mistakes() {
+    let rt = runtime();
+    run(
+        &rt,
+        r##"
+        local function near(a, b)
+            if typeof(a) == "Vector3" then return (a - b).Magnitude < 1e-4 end
+            return a:FuzzyEq(b, 1e-4)
+        end
+        local a = CFrame.new(1, 2, 3) * CFrame.Angles(0.3, -1.1, 2)
+        local b = CFrame.lookAt(Vector3.new(4, 0, -2), Vector3.new(0, 5, 1))
+        local v = Vector3.new(0.5, -2, 7)
+        local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = a:GetComponents()
+        assert(near(a * v, Vector3.new(
+            x + r00 * v.X + r01 * v.Y + r02 * v.Z,
+            y + r10 * v.X + r11 * v.Y + r12 * v.Z,
+            z + r20 * v.X + r21 * v.Y + r22 * v.Z)))
+        assert(near((a * b) * v, a * (b * v)))
+        assert(near(a * a:Inverse(), CFrame.identity) and near(a:inverse(), a:Inverse()))
+        assert(near(a:ToObjectSpace(b), a:Inverse() * b) and near(a:ToWorldSpace(b), a * b))
+        local one, two = a:ToObjectSpace(b, a)
+        assert(near(one, a:ToObjectSpace(b)) and near(two, CFrame.identity))
+        assert(near(a:PointToObjectSpace(a * v), v) and near(a:PointToWorldSpace(v), a * v))
+        assert(near(a:VectorToObjectSpace(a:VectorToWorldSpace(v)), v))
+        assert(near(a:VectorToWorldSpace(v), a * v - a.Position))
+        assert(select("#", a:PointToWorldSpace(v, v, v)) == 3)
+        assert(near(a:Lerp(b, 0), a) and near(a:Lerp(b, 1), b))
+        assert(near((a + v).Position, a.Position + v) and near((a - v).Position, a.Position - v))
+        assert(near(a.Rotation, a - a.Position) and a.X == a.Position.X and a.p == a.Position)
+        assert(near(a.LookVector, -a.ZVector) and near(a.RightVector, a.XVector))
+        assert(near(CFrame.fromMatrix(a.Position, a.XVector, a.YVector), a))
+        assert(near(CFrame.new(a:GetComponents()), a) and near(CFrame.new(), CFrame.identity))
+        assert(near(CFrame.new(v), CFrame.new(v.X, v.Y, v.Z)))
+        assert(near(CFrame.new(v, v + a.LookVector), CFrame.lookAt(v, v + a.LookVector)))
+        assert(near(CFrame.lookAlong(v, a.LookVector), CFrame.lookAt(v, v + a.LookVector)))
+        assert(near(CFrame.Angles(0.5), CFrame.fromEulerAnglesXYZ(0.5, 0, 0)))
+        assert(near(CFrame.Angles("0.5", 0, 0), CFrame.Angles(0.5, 0, 0)))
+        assert(near(CFrame.fromEulerAnglesYXZ(0.1, 0.2, 0.3),
+            CFrame.Angles(0, 0.2, 0) * CFrame.Angles(0.1, 0, 0) * CFrame.Angles(0, 0, 0.3)))
+        local inverse = a.Inverse
+        assert(near(inverse(a), a:Inverse()))
+        local function fails(what, f)
+            local ok, err = pcall(f)
+            assert(not ok and string.find(tostring(err), what, 1, true), tostring(err))
+        end
+        fails("can only be multiplied by a CFrame or a Vector3", function() return a * 2 end)
+        fails("Vector3 added", function() return a + 2 end)
+        fails("CFrame.new expects", function() return CFrame.new("x", {}, 1) end)
+        fails("ToObjectSpace expects a CFrame", function() return a:ToObjectSpace(5) end)
+        fails("missing method 'Nonsense' of CFrame", function() return a:Nonsense() end)
+        "##,
+    );
+}
+
+#[test]
+fn bulk_moves_stop_at_nothing() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local parts, goals = {}, {}
+        for i = 1, 6 do
+            parts[i] = Instance.new("Part", workspace)
+            goals[i] = CFrame.new(i, 5, 0) * CFrame.Angles(0, math.rad(10 * i), 0)
+        end
+        local heard = 0
+        parts[2]:GetPropertyChangedSignal("Position"):Connect(function() heard += 1 end)
+        -- One without a goal stays where it is, one destroyed is no trouble.
+        goals[3] = false
+        parts[4]:Destroy()
+        workspace:BulkMoveTo(parts, goals, Enum.BulkMoveMode.FireCFrameChanged)
+        for _, i in { 1, 2, 5, 6 } do
+            assert(parts[i].Position == Vector3.new(i, 5, 0), i)
+            assert(math.abs(parts[i].Orientation.Y - 10 * i) < 0.01, i)
+        end
+        assert(parts[3].Position == Instance.new("Part").Position)
+        task.wait()
+        task.wait()
+        assert(heard == 1, heard)
+        -- A mistake says so, after the ones before it moved.
+        local ok = pcall(function()
+            workspace:BulkMoveTo({ parts[1], "no part", parts[2] }, { CFrame.new(9, 9, 9), CFrame.new(), CFrame.new() })
+        end)
+        assert(not ok and parts[1].Position == Vector3.new(9, 9, 9))
+        assert(parts[2].Position == Vector3.new(2, 5, 0))
+        workspace:BulkMoveTo({}, {})
+        print("done")
+        "#,
+    );
+    for _ in 0..4 {
+        let changes = rt.tree().borrow_mut().drain_changes();
+        assert!(rt.fire_changes(&changes).is_empty());
+        let mistakes = rt.step(1.0 / 60.0);
+        assert!(mistakes.is_empty(), "{mistakes:?}");
+    }
+    assert!(printed(&rt).iter().any(|l| l == "done"));
+}

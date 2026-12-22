@@ -147,6 +147,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let enums = crate::bindings::enum_items(lua)?;
     let item = crate::bindings::enum_item(lua, EnumValue::Shape(PartShape::Block))?;
     unsafe {
+        let (mut meta, mut cframe_meta) = (std::ptr::null_mut(), std::ptr::null_mut());
         lua.exec_raw::<()>((probe, cache, types, enums, item), |state| {
             ffi::lua_getmetatable(state, 5);
             ffi::lua_rawseti(state, 3, ENUM_ITEM);
@@ -159,10 +160,10 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 ffi::lua_pop(state, 1);
             }
             ffi::lua_rawgeti(state, 3, CFRAME);
-            let cframe_meta = ffi::lua_topointer(state, -1) as *mut c_void;
+            cframe_meta = ffi::lua_topointer(state, -1) as *mut c_void;
             ffi::lua_pop(state, 1);
             ffi::lua_getmetatable(state, 1);
-            let meta = ffi::lua_topointer(state, 4) as *mut c_void;
+            meta = ffi::lua_topointer(state, 4) as *mut c_void;
             let readonly = ffi::lua_getreadonly(state, 4);
             ffi::lua_setreadonly(state, 4, 0);
             ffi::lua_rawgetfield(state, 4, c"__mlua_methods".as_ptr());
@@ -214,7 +215,15 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             ffi::lua_rawsetfield(state, 4, c"__newindex".as_ptr());
             ffi::lua_setreadonly(state, 4, readonly);
             ffi::lua_settop(state, 0);
-        })
+        })?;
+        let layer: mlua::Table = lua.named_registry_value(crate::lenient::LAYER_KEY)?;
+        let mover: mlua::Function = lua.exec_raw((), |state| {
+            ffi::lua_pushlightuserdata(state, host);
+            ffi::lua_pushlightuserdata(state, meta);
+            ffi::lua_pushlightuserdata(state, cframe_meta);
+            ffi::lua_pushcclosurek(state, move_parts, c"move_parts".as_ptr(), 3, None);
+        })?;
+        layer.set("move_parts", mover)
     }
 }
 
@@ -716,13 +725,22 @@ fn write(
     true
 }
 
-unsafe fn incoming_cframe(state: *mut ffi::lua_State) -> Option<CFrame> {
+unsafe fn cframe_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Option<CFrame> {
     unsafe {
-        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, 3), ffi::lua_touserdata(state, CFRAME_META)) {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, meta)) {
             return None;
         }
-        mlua::userdata::userdata_ptr::<LuaCFrame>(state, 3).map(|cf| (*cf).0)
+        mlua::userdata::userdata_ptr::<LuaCFrame>(state, at).map(|cf| (*cf).0)
     }
+}
+
+fn pose(host: &Host, tree: &mut playlibre_instance::InstanceTree, id: InstanceId, cf: CFrame) -> bool {
+    let done = tree.class(id).is_ok_and(ClassKind::is_physical)
+        && tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_ok();
+    if done {
+        crate::bindings::note_move(host, id);
+    }
+    done
 }
 
 fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
@@ -730,16 +748,7 @@ fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
         return false;
     }
     let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
-    let Ok(class) = tree.class(id) else { return false };
-    if !class.is_physical() {
-        return false;
-    }
-    if tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_err() {
-        return false;
-    }
-    drop(tree);
-    crate::bindings::note_move(host, id);
-    true
+    pose(host, &mut tree, id, cf)
 }
 
 /// Sets a part's `LocalTransparencyModifier`, unless a script would hear of it.
@@ -752,11 +761,47 @@ fn write_fade(host: &Host, id: InstanceId, fade: f64) -> bool {
         && tree.set_extra(id, "LocalTransparencyModifier", Some(PropertyValue::Number(fade))).is_ok()
 }
 
+/// `move_parts(parts, cframes, from)`: puts each part from number `from` on
+/// at its CFrame, and says which it stopped at: the first past the end, or
+/// one this can't do.
+unsafe extern "C-unwind" fn move_parts(state: *mut ffi::lua_State) -> c_int {
+    const HOST: c_int = ffi::lua_upvalueindex(1);
+    const META: c_int = ffi::lua_upvalueindex(2);
+    const CFRAME_META: c_int = ffi::lua_upvalueindex(3);
+    unsafe {
+        let mut i = ffi::lua_tonumber(state, 3) as ffi::lua_Integer;
+        ffi::lua_settop(state, 2);
+        let host = &*(ffi::lua_touserdata(state, HOST) as *const Host);
+        if !crate::parallel::active()
+            && ffi::lua_type(state, 1) == ffi::LUA_TTABLE
+            && ffi::lua_type(state, 2) == ffi::LUA_TTABLE
+            && let Ok(mut tree) = host.tree.try_borrow_mut()
+        {
+            loop {
+                ffi::lua_rawgeti(state, 1, i);
+                ffi::lua_rawgeti(state, 2, i);
+                let moved = (|| {
+                    let id = instance_at(state, 3, META)?;
+                    let cf = cframe_at(state, 4, CFRAME_META)?;
+                    pose(host, &mut tree, id, cf).then_some(())
+                })();
+                ffi::lua_settop(state, 2);
+                if moved.is_none() {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        ffi::lua_pushnumber(state, i as f64);
+        1
+    }
+}
+
 unsafe extern "C-unwind" fn new_index(state: *mut ffi::lua_State) -> c_int {
     unsafe {
         let done = match (instance(state), key(state)) {
             (Some((id, host)), Some(b"CFrame")) => {
-                incoming_cframe(state).is_some_and(|cf| write_cframe(host, id, cf))
+                cframe_at(state, 3, CFRAME_META).is_some_and(|cf| write_cframe(host, id, cf))
             }
             (Some((id, host)), Some(b"LocalTransparencyModifier")) => {
                 ffi::lua_type(state, 3) == ffi::LUA_TNUMBER
