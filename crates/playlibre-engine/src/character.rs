@@ -1064,8 +1064,10 @@ pub fn drive(
         if flung && !physics.is_grounded(root) {
             // Thrown by something (a launch pad, an explosion): keep the
             // momentum in the air, steering only a little.
-            v.x += (want_x - v.x) * 0.03;
-            v.z += (want_z - v.z) * 0.03;
+            // (The same amount a second at any frame rate.)
+            let k = 1.0 - 0.97f32.powf(dt.max(0.0) * 60.0);
+            v.x += (want_x - v.x) * k;
+            v.z += (want_z - v.z) * k;
         } else {
             let grip = if physics.is_grounded(root) { GROUND_GRIP } else { AIR_GRIP };
             let (dx, dz) = (want_x - v.x, want_z - v.z);
@@ -1260,6 +1262,22 @@ fn stick(tree: &mut InstanceTree, head: InstanceId, stuck: &[InstanceId]) {
 mod tests {
     use super::*;
     use playlibre_instance::PartShape;
+
+    #[test]
+    fn a_thrown_character_keeps_as_much_speed_at_any_frame_rate() {
+        let speed_after = |fps: u32| {
+            let mut tree = InstanceTree::new();
+            let c = Character::spawn(&mut tree);
+            let mut physics = Physics::default();
+            physics.set_velocity(c.root, Vec3::new(200.0, 0.0, 0.0));
+            for _ in 0..fps / 2 {
+                c.drive(&tree, &mut physics, CharacterInput::default(), 1.0 / fps as f32);
+            }
+            physics.velocity(c.root).x
+        };
+        let slow = speed_after(60);
+        assert!((speed_after(480) - slow).abs() < 0.5 && slow > 50.0, "{slow} {}", speed_after(480));
+    }
 
     #[test]
     fn pictures_draw_the_parts_a_character_is_made_of() {

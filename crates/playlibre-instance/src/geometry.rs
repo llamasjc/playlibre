@@ -317,6 +317,32 @@ mod tests {
     }
 
     #[test]
+    fn big_anchored_parts_out_of_reach_are_left_out() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut part = |at: Vec3, anchored: bool| {
+            let part = tree.create(ClassKind::Part, "Floor").unwrap();
+            tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(400.0, 1.0, 400.0))).unwrap();
+            tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(part, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
+            tree.set_parent(part, Some(ws)).unwrap();
+            part
+        };
+        let here = part(Vec3::new(150.0, 0.0, 0.0), true);
+        let away = part(Vec3::new(900.0, 0.0, 0.0), true);
+        let loose = part(Vec3::new(900.0, 50.0, 0.0), false);
+        let mut index = PartIndex::new();
+        index.refresh(&tree);
+        let boxes = [(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 8.0, 5.0))];
+        assert_eq!(index.near_boxes(&boxes), [here, away, loose]);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, loose]);
+        // It is found again once it comes near.
+        tree.set(away, Property::Position, PropertyValue::Vec3(Vec3::ZERO)).unwrap();
+        index.refresh(&tree);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, away, loose]);
+    }
+
+    #[test]
     fn an_index_kept_up_answers_as_a_new_one_does() {
         let mut tree = InstanceTree::new();
         let ws = tree.workspace();
@@ -599,6 +625,17 @@ fn misses_ball(to: Vec3, reach_sq: f32, dir: Vec3) -> bool {
     (far_sq > reach_sq + slack && along < 0.0) || far_sq - along * along > reach_sq * 1.001 + slack
 }
 
+/// Whether a ball (its middle and the square of its radius) reaches the box
+/// from `lo` to `hi`, give or take rounding. One that isn't anywhere
+/// (NaN) counts as reaching it.
+#[inline]
+fn ball_meets(middle: Vec3, radius_sq: f32, (lo, hi): (Vec3, Vec3)) -> bool {
+    let out = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
+    let gap = Vec3::new(out(middle.x, lo.x, hi.x), out(middle.y, lo.y, hi.y), out(middle.z, lo.z, hi.z));
+    let far = gap.dot(gap);
+    far <= radius_sq * 1.001 + 1.0e-3 || !radius_sq.is_finite()
+}
+
 /// A box of grid cells: its lowest and highest corners.
 type CellRange = ((i32, i32, i32), (i32, i32, i32));
 
@@ -826,6 +863,12 @@ impl PartIndex {
         out
     }
 
+    /// Half the diagonal of a part in the index.
+    #[inline]
+    pub fn reach(&self, id: InstanceId) -> Option<f32> {
+        self.placed.get(id).map(|s| s.reach)
+    }
+
     /// Brings the index in line with the tree.
     pub fn refresh(&mut self, tree: &InstanceTree) {
         let (epoch, moved) = tree.moved_since(self.read);
@@ -1001,6 +1044,12 @@ impl PartIndex {
     /// part once, in id order. Boxes that overlap (a character's parts, a
     /// crowd) look each cell up only once.
     pub fn near_boxes(&self, boxes: &[(Vec3, Vec3)]) -> Vec<InstanceId> {
+        self.near_boxes_of(boxes, None)
+    }
+
+    /// [`near_boxes`](Self::near_boxes), leaving out anchored parts too big
+    /// for the grid that are out of reach of every one of `reach`.
+    pub fn near_boxes_of(&self, boxes: &[(Vec3, Vec3)], reach: Option<&[(Vec3, Vec3)]>) -> Vec<InstanceId> {
         let mut spans = Vec::with_capacity(boxes.len());
         let (mut lo_all, mut hi_all) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
         for (lo, hi) in boxes {
@@ -1060,7 +1109,18 @@ impl PartIndex {
         // Everything found, then sorted once to drop repeats: much cheaper
         // than checking each part against a set as it is found (a part is
         // in every cell it covers, and crowded cells are looked at often).
-        let mut out: Vec<InstanceId> = self.huge.iter().copied().collect();
+        let mut out: Vec<InstanceId> = match reach {
+            Some(reach) => self
+                .huge
+                .balls
+                .iter()
+                .filter(|(middle, radius_sq, id)| {
+                    reach.iter().any(|b| ball_meets(*middle, *radius_sq, *b)) || self.loose.contains(id)
+                })
+                .map(|(_, _, id)| *id)
+                .collect(),
+            None => self.huge.iter().copied().collect(),
+        };
         for cell in &cells {
             if let Some(list) = self.cells.get(cell) {
                 out.extend_from_slice(list);

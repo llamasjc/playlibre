@@ -46,6 +46,8 @@ impl Carry {
 pub struct Welds {
     carried: HashMap<InstanceId, Carry>,
     joints: Option<Joints>,
+    /// The joints inside one model: our own character's, on a joined computer.
+    inside: Option<(InstanceId, Joints)>,
 }
 
 fn pose(tree: &InstanceTree, part: InstanceId) -> Option<(Vec3, Vec3)> {
@@ -108,25 +110,7 @@ pub fn pose_joints_of(
     ours: &dyn Fn(InstanceId) -> bool,
 ) -> (Vec<InstanceId>, Vec<InstanceId>) {
     let ws = tree.workspace();
-    let (held, on_heads, _) = pose_joints_with(tree, dt, ours, ws);
-    (held, on_heads)
-}
-
-/// Puts the parts of ours that joints inside `model` hold back where those
-/// joints say, after the body in `model` was posed again.
-pub fn pose_joints_within(tree: &mut InstanceTree, model: InstanceId, ours: &dyn Fn(InstanceId) -> bool) {
-    pose_joints_with(tree, 0.0, ours, model);
-}
-
-fn pose_joints_with(
-    tree: &mut InstanceTree,
-    dt: f32,
-    ours: &dyn Fn(InstanceId) -> bool,
-    within: InstanceId,
-) -> (Vec<InstanceId>, Vec<InstanceId>, Vec<Vec<InstanceId>>) {
-    let mut joints = Joints::find(tree, within);
-    let (held, on_heads) = joints.pose(tree, dt, ours);
-    (held, on_heads, joints.groups.to_vec())
+    Joints::find(tree, ws).pose(tree, dt, ours)
 }
 
 type JointKey = (bool, Option<InstanceId>, Option<InstanceId>, u8);
@@ -481,6 +465,21 @@ impl Welds {
         (held, on_heads, joints.groups.clone())
     }
 
+    /// Puts the parts of ours that joints inside `model` hold back where
+    /// those joints say, after the body in `model` was posed again.
+    pub fn pose_joints_within(
+        &mut self,
+        tree: &mut InstanceTree,
+        model: InstanceId,
+        ours: &dyn Fn(InstanceId) -> bool,
+    ) {
+        if !self.inside.as_mut().is_some_and(|(m, j)| *m == model && j.holds(tree)) {
+            self.inside = Some((model, Joints::find(tree, model)));
+        }
+        let (_, joints) = self.inside.as_mut().expect("just found");
+        joints.pose(tree, 0.0, ours);
+    }
+
     /// Works out the assemblies, notes where each carried part sits on its
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.
@@ -547,7 +546,7 @@ impl Welds {
     /// On a joined computer: puts what is welded to our own character on it.
     pub fn carry_within(&mut self, tree: &mut InstanceTree, model: InstanceId) {
         let inside = |p: InstanceId| tree.is_descendant_of(p, model).unwrap_or(false);
-        let mut carried = HashMap::new();
+        let mut carried = HashMap::with_capacity(self.carried.len());
         let kept = self.joints.as_mut().and_then(|j| j.holds(tree).then(|| j.groups.clone()));
         let groups = kept.unwrap_or_else(|| assemblies(tree).into());
         for parts in groups.iter() {
