@@ -241,6 +241,41 @@ pub fn to_screen(
     Some(Pos2::new(p.x, p.y))
 }
 
+/// [`to_screen`] for many points seen by one camera: the camera's matrices
+/// are worked out once instead of for every point (surface GUIs place each
+/// corner of every letter this way).
+struct Projector {
+    clip_from_world: bevy::prelude::Mat4,
+    viewport: bevy::math::Rect,
+    zoom: f32,
+}
+
+impl Projector {
+    fn new(
+        ctx: &egui::Context,
+        (cam, gt): (&bevy::prelude::Camera, &bevy::prelude::GlobalTransform),
+    ) -> Option<Self> {
+        let view_from_world = bevy::prelude::Mat4::from(gt.affine().inverse());
+        Some(Self {
+            clip_from_world: cam.clip_from_view() * view_from_world,
+            viewport: cam.logical_viewport_rect()?,
+            zoom: ctx.zoom_factor(),
+        })
+    }
+
+    /// As [`to_screen`] does it.
+    fn to_screen(&self, world: bevy::prelude::Vec3) -> Option<Pos2> {
+        let ndc = self.clip_from_world.project_point3(world);
+        if ndc.is_nan() || ndc.z < 0.0 || ndc.z > 1.0 {
+            return None;
+        }
+        let at = (bevy::prelude::Vec2::new(ndc.x, -ndc.y) + bevy::prelude::Vec2::ONE) / 2.0
+            * self.viewport.size()
+            + self.viewport.min;
+        Some(Pos2::new(at.x / self.zoom, at.y / self.zoom))
+    }
+}
+
 /// Draws names and health bars over characters' heads (see
 /// [`playlibre_engine::labels`]).
 pub fn overhead_labels(
@@ -2577,7 +2612,10 @@ pub fn billboards(
     sizes_on(tree);
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
-        boards.extend(tree.descendants_of_class(root, ClassKind::BillboardGui));
+        // From the whole game's class index, not a walk: a player's screens
+        // can hold thousands of objects and few billboards.
+        let all = tree.descendants_of_class(tree.root(), ClassKind::BillboardGui);
+        boards.extend(all.into_iter().filter(|b| tree.is_descendant_of(*b, root).unwrap_or(false)));
     }
     for board in boards {
         if tree.get_bool(board, Property::Enabled) == Some(false) {
@@ -2739,6 +2777,7 @@ pub fn surfaces(
     let screen = ui.painter().with_clip_rect(area);
     let eye = gt.translation();
     let mut hit = None;
+    let projector = Projector::new(ctx, (cam, gt))?;
     sizes_on(tree);
     for board in tree.descendants_of_class(tree.workspace(), ClassKind::SurfaceGui) {
         let Some((face, canvas)) = surface_canvas(tree, board) else { continue };
@@ -2753,7 +2792,7 @@ pub fn surfaces(
         // check for something in front of it.
         let corners: Option<Vec<Pos2>> = [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y)]
             .iter()
-            .map(|(x, y)| to_screen(ctx, (cam, gt), canvas_to_world(&face, canvas, Pos2::new(*x, *y))))
+            .map(|(x, y)| projector.to_screen(canvas_to_world(&face, canvas, Pos2::new(*x, *y))))
             .collect();
         let Some(corners) = corners else { continue };
         let on_screen = Rect::from_points(&corners);
@@ -2814,7 +2853,7 @@ pub fn surfaces(
             let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else { continue };
             for v in &mut mesh.vertices {
                 let at = Pos2::new(v.pos.x.clamp(0.0, canvas.x), v.pos.y.clamp(0.0, canvas.y));
-                match to_screen(ctx, (cam, gt), canvas_to_world(&face, canvas, at)) {
+                match projector.to_screen(canvas_to_world(&face, canvas, at)) {
                     Some(p) => v.pos = p,
                     None => behind = true,
                 }
@@ -3599,6 +3638,34 @@ mod tests {
             set(&mut tree, l, Property::Text, PropertyValue::String(format!("Stat {i}: {}", i * 7)));
         }
         (tree, root, clock.unwrap(), list)
+    }
+
+    #[test]
+    fn the_projector_puts_points_where_to_screen_does() {
+        use bevy::prelude::*;
+        let mut cam = Camera::default();
+        let lens = PerspectiveProjection { fov: 70f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() };
+        cam.computed.clip_from_view = bevy::camera::CameraProjection::get_clip_from_view(&lens);
+        cam.computed.target_info =
+            Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(1920, 1080), scale_factor: 1.5 });
+        let gt = GlobalTransform::from(
+            Transform::from_xyz(3.0, 20.0, 40.0).looking_at(Vec3::new(-5.0, 2.0, 0.0), Vec3::Y),
+        );
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let projector = Projector::new(&ctx, (&cam, &gt)).unwrap();
+        let mut checked = 0;
+        for i in 0..2000 {
+            let f = i as f32;
+            let p = Vec3::new((f * 7.3).sin() * 60.0, (f * 3.1).cos() * 30.0, (f * 1.7).sin() * 80.0);
+            let (a, b) = (to_screen(&ctx, (&cam, &gt), p), projector.to_screen(p));
+            assert_eq!(a.is_some(), b.is_some(), "{p}");
+            if let (Some(a), Some(b)) = (a, b) {
+                assert!((a - b).length() < 0.01, "{p}: {a:?} vs {b:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 500, "most points are in front of the camera: {checked}");
     }
 
     /// A camera behind and above the first character in the world, looking
