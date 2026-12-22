@@ -753,7 +753,18 @@ fn open(args: Vec<String>) {
                 }),
                 ..default()
             })
-            .set(graphics::render_plugin()),
+            .set(graphics::render_plugin())
+            // PlayLibre has its own ways of doing what these are for, and
+            // their systems would run every frame with nothing to do.
+            .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() })
+            .disable::<bevy::gltf::GltfPlugin>()
+            .disable::<bevy::animation::AnimationPlugin>()
+            .disable::<bevy::text::TextPlugin>()
+            .disable::<bevy::scene::ScenePlugin>()
+            .disable::<bevy::world_serialization::WorldSerializationPlugin>()
+            .disable::<bevy::picking::input::PointerInputPlugin>()
+            .disable::<bevy::picking::PickingPlugin>()
+            .disable::<bevy::picking::InteractionPlugin>(),
     )
     .add_plugins(EguiPlugin::default())
     .insert_non_send({

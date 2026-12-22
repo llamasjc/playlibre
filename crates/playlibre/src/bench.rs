@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use bevy::ecs::schedule::SingleThreadedExecutor;
 use bevy::prelude::*;
 use playlibre_engine::FrameTimes;
 use playlibre_engine::physics::PhysicsTiming;
@@ -195,7 +196,9 @@ fn stage_ended<const N: usize>(mut times: ResMut<StageTimes>) {
 fn time_stages(app: &mut App) {
     app.init_resource::<StageTimes>();
     for at in 0..STAGES.len() {
-        app.init_schedule(StageEnd(at));
+        let mut end = Schedule::new(StageEnd(at));
+        end.set_executor(SingleThreadedExecutor::new());
+        app.add_schedule(end);
     }
     {
         let mut order = app.world_mut().resource_mut::<bevy::app::MainScheduleOrder>();
