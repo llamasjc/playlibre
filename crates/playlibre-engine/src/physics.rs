@@ -61,6 +61,8 @@ const CELL: f32 = 8.0;
 const NEAR_MOVERS_MIN: usize = 256;
 /// Anchored parts within about this far (in studs) of a moving part take part in a step.
 const MOVER_MARGIN: f32 = 8.0;
+/// With at most this many moving boxes, each part found near them is checked against every one.
+const FEW_BOXES: usize = 32;
 /// Boxes covering more cells than this are compared with everything.
 const MAX_CELLS: i64 = 64;
 
@@ -1475,13 +1477,44 @@ impl Physics {
             .iter()
             .filter_map(|id| {
                 let pos = tree.get_vec3(*id, Property::Position)?;
-                let r = reach(*id) + self.velocity(*id).length() * 0.1 + MOVER_MARGIN;
+                let hip = self.hips.get(id).copied().unwrap_or(0.0);
+                let r = reach(*id) + hip + self.velocity(*id).length() * 0.1 + MOVER_MARGIN;
                 Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
             })
             .collect();
         let mut out = index.near_boxes(&boxes);
+        // The index finds whole cells of parts. With few movers, those out
+        // of reach of all of them are dropped before anything more is read
+        // of them.
+        if boxes.len() <= FEW_BOXES && !index.is_empty() {
+            // (Anchored parts only, and not what moves without a box here:
+            // a weld's parts, which are found by their root's cells.)
+            let mut boxes = boxes;
+            boxes.extend(self.welded.keys().filter(|id| index.is_loose(**id)).filter_map(|id| {
+                let pos = tree.get_vec3(*id, Property::Position)?;
+                let r = reach(*id) + MOVER_MARGIN;
+                Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
+            }));
+            if boxes.len() <= FEW_BOXES {
+                out.retain(|id| {
+                    let Some(pos) = tree.get_vec3(*id, Property::Position) else { return false };
+                    let r = reach(*id);
+                    let near = boxes.iter().any(|(lo, hi)| {
+                        pos.x + r >= lo.x
+                            && pos.x - r <= hi.x
+                            && pos.y + r >= lo.y
+                            && pos.y - r <= hi.y
+                            && pos.z + r >= lo.z
+                            && pos.z - r <= hi.z
+                    });
+                    near || index.is_loose(*id)
+                });
+            }
+        }
         out.extend(movers.iter().copied());
         out.extend(self.held.iter().copied());
+        // What a joint holds is needed however far away it is.
+        out.extend(self.joints.iter().flat_map(|j| [j.part0, j.part1]).filter(|id| index.contains(*id)));
         // In tree order, so steps don't depend on hashing.
         out.sort_unstable_by_key(|id| id.to_bits());
         out.dedup();
@@ -2339,6 +2372,32 @@ mod tests {
         physics.take_timing();
         physics.step(&mut tree, 1.0);
         assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
+    }
+
+    #[test]
+    fn a_long_rope_holds_from_far_away_in_a_big_world() {
+        let mut tree = InstanceTree::new();
+        for i in 0..400 {
+            let at = Vec3::new((i % 20) as f32 * 10.0 - 100.0, -200.0, (i / 20) as f32 * 10.0 - 100.0);
+            add_part(&mut tree, "Floor", at, Vec3::new(10.0, 1.0, 10.0), true);
+        }
+        let hook = add_part(&mut tree, "Hook", Vec3::new(0.0, 100.0, 0.0), Vec3::new(1.0, 1.0, 1.0), true);
+        let weight =
+            add_part(&mut tree, "Weight", Vec3::new(0.0, 60.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+        let mut physics = Physics::default();
+        for _ in 0..240 {
+            physics.set_joints(vec![JointSpec {
+                id: hook,
+                part0: hook,
+                part1: weight,
+                frame0: (Vec3::ZERO, Quat::IDENTITY),
+                frame1: (Vec3::ZERO, Quat::IDENTITY),
+                kind: rigid::JointKind::Rope { length: 60.0 },
+            }]);
+            physics.step(&mut tree, TICK);
+        }
+        let y = tree.get_vec3(weight, Property::Position).unwrap().y;
+        assert!((38.0..45.0).contains(&y), "hangs 60 studs under the hook, not at {y}");
     }
 
     #[test]

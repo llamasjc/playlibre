@@ -47,6 +47,13 @@ pub fn raycast(
 pub fn ray_part(tree: &InstanceTree, part: InstanceId, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
     let pos = tree.get_vec3(part, Property::Position)?;
     let size = tree.get_vec3(part, Property::Size)?;
+    // Most parts a ray is tried on are nowhere near it: when it passes the
+    // ball round the part, how the part is turned doesn't matter.
+    let to = pos - origin;
+    let around = size.length() * 0.5 * 1.001 + 0.01 + to.length() * 1e-4;
+    if to.cross(dir).length() > around || to.dot(dir) < -around {
+        return None;
+    }
     let shape = match tree.get_enum(part, Property::Shape) {
         Some(EnumValue::Shape(s)) => s,
         _ => PartShape::Block,
@@ -558,6 +565,25 @@ fn index_cell(v: Vec3) -> (i32, i32, i32) {
     (c(v.x), c(v.y), c(v.z))
 }
 
+/// Whether a part in the cells `old` can stay there now that it covers
+/// `new`: the same cells, or fewer of them and not many too many. (A part
+/// swinging over the edge of a cell would otherwise be taken out and put
+/// back each time it crosses.)
+fn still_fits(old: CellRange, new: CellRange) -> bool {
+    if old == new {
+        return true;
+    }
+    let count = |(lo, hi): CellRange| (hi.0 - lo.0 + 1) * (hi.1 - lo.1 + 1) * (hi.2 - lo.2 + 1);
+    let ((a, b), (c, d)) = (old, new);
+    a.0 <= c.0
+        && a.1 <= c.1
+        && a.2 <= c.2
+        && d.0 <= b.0
+        && d.1 <= b.1
+        && d.2 <= b.2
+        && count(old) <= (count(new) * 2).max(8)
+}
+
 impl PartIndex {
     pub fn new() -> Self {
         Self::default()
@@ -643,8 +669,8 @@ impl PartIndex {
             // nothing to do then (animated machines move thousands a frame).
             let loose = tree.get_bool(id, Property::Anchored) == Some(false);
             if let Some(&placed) = self.placed.get(&id)
-                && placed.is_some()
-                && placed == self.cells_for(tree, id)
+                && let (Some(old), Some(new)) = (placed, self.cells_for(tree, id))
+                && still_fits(old, new)
                 && self.loose.contains(&id) == loose
             {
                 return;
@@ -730,6 +756,14 @@ impl PartIndex {
 
     pub fn is_empty(&self) -> bool {
         self.placed.is_empty()
+    }
+
+    pub fn contains(&self, id: InstanceId) -> bool {
+        self.placed.get(&id).is_some()
+    }
+
+    pub fn is_loose(&self, id: InstanceId) -> bool {
+        self.loose.contains(&id)
     }
 
     /// The parts that aren't anchored.
@@ -946,11 +980,12 @@ fn nearest_hit(
     if best.is_some_and(|b| b.distance < entered) {
         return false;
     }
-    if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) || !keep(part) {
+    if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) {
         return true;
     }
     let Some((t, normal)) = ray_part(tree, part, origin, dir) else { return true };
-    if t > reach || best.is_some_and(|b| b.distance <= t) {
+    // (`keep` last: it may walk up the tree, and few parts are hit at all.)
+    if t > reach || best.is_some_and(|b| b.distance <= t) || !keep(part) {
         return true;
     }
     *best = Some(RayHit { part, position: origin + dir * t, normal, distance: t });
