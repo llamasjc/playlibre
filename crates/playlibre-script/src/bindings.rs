@@ -889,7 +889,7 @@ pub(crate) fn as_number(value: &Value) -> Option<f32> {
 /// Like the reference platform, a Vector3 is Luau's built-in vector: made, read and
 /// added up by the VM itself, with no allocation. Its members (Magnitude,
 /// Unit, Dot...) come from the vector type's metatable, set up in
-/// [`install_vector3`].
+/// [`crate::vector`].
 impl mlua::IntoLua for LuaVector3 {
     fn into_lua(self, _: &Lua) -> mlua::Result<Value> {
         Ok(vector_value(self.0))
@@ -913,80 +913,6 @@ pub(crate) fn vector_text(v: mlua::Vector) -> String {
 pub(crate) fn vector_value(v: Vec3) -> Value {
     Value::Vector(mlua::Vector::new(v.x, v.y, v.z))
 }
-
-/// Vector3's members, on Luau's vector type (so every vector has them), and
-/// `typeof` saying "Vector3" for one, as on the reference platform.
-fn install_vector3(lua: &Lua) -> mlua::Result<()> {
-    let mt: Table = lua.load(VECTOR3_MEMBERS).set_name("=Vector3").eval()?;
-    mt.set("__tostring", lua.create_function(|_, v: mlua::Vector| Ok(vector_text(v)))?)?;
-    lua.set_type_metatable::<mlua::Vector>(Some(mt));
-    Ok(())
-}
-
-const VECTOR3_MEMBERS: &str = r##"
-local vector, error, type, select, math = vector, error, type, select, math
-local abs = math.abs
-local zero = vector.create(0, 0, 0)
-local function check(v, what)
-	if type(v) ~= "vector" then
-		error(what .. " expects a Vector3", 3)
-	end
-end
-local methods = {}
-function methods.Dot(a, b) check(b, "Dot"); return vector.dot(a, b) end
-function methods.Cross(a, b) check(b, "Cross"); return vector.cross(a, b) end
-function methods.Lerp(a, b, t) check(b, "Lerp"); return a + (b - a) * t end
-function methods.Min(a, ...)
-	for i = 1, select("#", ...) do local b = select(i, ...); check(b, "Min"); a = vector.min(a, b) end
-	return a
-end
-function methods.Max(a, ...)
-	for i = 1, select("#", ...) do local b = select(i, ...); check(b, "Max"); a = vector.max(a, b) end
-	return a
-end
-function methods.Abs(a) return vector.abs(a) end
-function methods.Floor(a) return vector.floor(a) end
-function methods.Ceil(a) return vector.ceil(a) end
-function methods.Sign(a) return vector.sign(a) end
-function methods.FuzzyEq(a, b, eps)
-	check(b, "FuzzyEq")
-	eps = eps or 1e-5
-	local d = a - b
-	return abs(d.x) <= eps and abs(d.y) <= eps and abs(d.z) <= eps
-end
-function methods.Angle(a, b, axis)
-	check(b, "Angle")
-	local m = vector.magnitude(a) * vector.magnitude(b)
-	if m == 0 then return 0 end
-	local angle = math.acos(math.clamp(vector.dot(a, b) / m, -1, 1))
-	if type(axis) == "vector" and vector.dot(vector.cross(a, b), axis) < 0 then
-		return -angle
-	end
-	return angle
-end
-return {
-	__index = function(v, key)
-		-- The VM answers `v.X` written out in the source itself; a key worked
-		-- out while running (`v[axis]`) comes here.
-		if key == "X" or key == "x" then
-			return v.x
-		elseif key == "Y" or key == "y" then
-			return v.y
-		elseif key == "Z" or key == "z" then
-			return v.z
-		elseif key == "Magnitude" or key == "magnitude" then
-			return vector.magnitude(v)
-		elseif key == "Unit" or key == "unit" then
-			if v == zero then return v end
-			return vector.normalize(v)
-		end
-		local m = methods[key]
-		if m then return m end
-		error(tostring(key) .. " is not a valid member of Vector3", 2)
-	end,
-	__type = "Vector3",
-}
-"##;
 
 fn as_color3(v: &Value) -> Option<Color3> {
     match v {
@@ -3219,7 +3145,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     )?;
     g.set(globals::INSTANCE, instance_lib)?;
 
-    install_vector3(lua)?;
+    crate::vector::install(lua)?;
     let vector3_lib = lua.create_table()?;
     let new: mlua::Function = lua
         .load("local create = vector.create\nreturn function(x, y, z) return create(x or 0, y or 0, z or 0) end")

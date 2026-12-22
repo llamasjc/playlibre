@@ -54,6 +54,7 @@ mod sound;
 mod styles;
 mod terrain;
 mod types;
+mod vector;
 pub mod web;
 mod world;
 

@@ -99,6 +99,56 @@ fn heartbeat_drives_scripts() {
 }
 
 #[test]
+fn vector_members() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local a, b = Vector3.new(1, 2, 3), Vector3.new(4, 5, 6)
+        local axis = "Y"
+        print(a:Cross(b), a.Cross(a, b), a:Lerp(b, 0.5), a:Min(b, Vector3.zero), a:Max(b), b[axis])
+        print(Vector3.new(0, 3, 4).Unit, Vector3.zero.Unit, Vector3.new(2, 3, 6).magnitude)
+        print(Vector3.new(-1.5, 1.5, 0):Floor(), Vector3.new(-1, 1, 0):Abs(), a:FuzzyEq(a + Vector3.new(1e-6, 0, 0)))
+        print(math.deg(Vector3.xAxis:Angle(Vector3.yAxis)), a:Angle(Vector3.zero))
+        print(Vector3.new(), Vector3.new(1), Vector3.new(1, 2), Vector3.new(nil, 5), Vector3.new("1", 2, 3))
+        local function length(v: Vector3) return v.Magnitude end
+        print(length(Vector3.new(3, 4, 0)), pcall(length, { Magnitude = 7 }))
+        for _, f in {
+            function() return a:Dot(5) end,
+            function() return a.Dot(a, 5) end,
+            function() return a:Min(b, 5) end,
+            function() return a.Nope end,
+            function() return a:Nope() end,
+            function() return a[1] end,
+        } do
+            print(select(2, pcall(f)))
+        end
+    "#,
+    );
+    let lines = printed(&rt);
+    assert_eq!(
+        lines[..6],
+        [
+            "-3, 6, -3 -3, 6, -3 2.5, 3.5, 4.5 0, 0, 0 4, 5, 6 5",
+            "0, 0.6, 0.8 0, 0, 0 7",
+            "-2, 1, 0 1, 1, 0 true",
+            "90 0",
+            "0, 0, 0 1, 0, 0 1, 2, 0 0, 5, 0 1, 2, 3",
+            "5 true 7",
+        ]
+    );
+    let errors = [
+        "test:12: Dot expects a Vector3",
+        "test:13: Dot expects a Vector3",
+        "test:14: Min expects a Vector3",
+        "test:15: Nope is not a valid member of Vector3",
+        "test:16: Nope is not a valid member of Vector3",
+        "test:17: 1 is not a valid member of Vector3",
+    ];
+    assert_eq!(lines[6..], errors);
+}
+
+#[test]
 fn handler_errors_are_reported_not_fatal() {
     let rt = runtime();
     run(
