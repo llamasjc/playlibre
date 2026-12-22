@@ -12,8 +12,8 @@ use playlibre_instance::{
 };
 
 use crate::bindings::{
-    LuaInstance, LuaVector3, Signal, SignalKind, as_enum, as_instance, as_vector3, enum_item, fire, host,
-    push_instance, require_class, take_errors,
+    Host, LuaInstance, LuaVector3, Signal, SignalKind, as_enum, as_instance, as_vector3, enum_item, fire,
+    host, push_instance, require_class, take_errors,
 };
 use crate::names::{self, data_store, debris, methods, raycast, services, user_input};
 use crate::{InputChange, ScriptError, UserInput};
@@ -1389,17 +1389,25 @@ fn workspace_raycast(
 /// The player on this computer: the one the engine named, else (in a game
 /// on one computer) the first one in the players service.
 pub(crate) fn local_player(lua: &Lua) -> Option<InstanceId> {
-    if let Some(readings) = crate::parallel::readings() {
-        return readings.local_player;
-    }
     let host = host(lua);
-    {
-        let net = host.net.borrow();
-        if net.local_player.is_some() || net.role == crate::net::NetRole::Server {
-            return net.local_player;
-        }
+    told_player(host).unwrap_or_else(|| first_player(&host.tree.borrow()))
+}
+
+/// [`local_player`] for a caller that has the tree.
+pub(crate) fn local_player_in(host: &Host, tree: &playlibre_instance::InstanceTree) -> Option<InstanceId> {
+    told_player(host).unwrap_or_else(|| first_player(tree))
+}
+
+/// The local player a session set, or that there is none on a server.
+fn told_player(host: &Host) -> Option<Option<InstanceId>> {
+    if let Some(readings) = crate::parallel::readings() {
+        return Some(readings.local_player);
     }
-    let tree = host.tree.borrow();
+    let net = host.net.borrow();
+    (net.local_player.is_some() || net.role == crate::net::NetRole::Server).then_some(net.local_player)
+}
+
+fn first_player(tree: &playlibre_instance::InstanceTree) -> Option<InstanceId> {
     let players = tree.service(ClassKind::Players)?;
     tree.children(players).ok()?.iter().copied().find(|c| tree.class(*c) == Ok(ClassKind::Player))
 }

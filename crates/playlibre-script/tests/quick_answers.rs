@@ -1,0 +1,311 @@
+//! Reads and calls answered by shortcuts say what the long way says.
+
+use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_script::{ScriptRuntime, names};
+
+fn runtime() -> ScriptRuntime {
+    ScriptRuntime::new_with_tree(InstanceTree::new()).expect("runtime starts")
+}
+
+fn run(rt: &ScriptRuntime, src: &str) -> Vec<String> {
+    rt.run("test", src).unwrap_or_else(|err| panic!("script failed: {err}"));
+    rt.take_output().into_iter().map(|l| l.text).collect()
+}
+
+fn frame(rt: &ScriptRuntime) -> Vec<String> {
+    let errors = rt.step(1.0 / 60.0);
+    assert!(errors.is_empty(), "{errors:?}");
+    rt.take_output().into_iter().map(|l| l.text).collect()
+}
+
+#[test]
+fn methods_are_found_on_every_kind_of_object() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local function kind(o) return o:IsA("BasePart"), o:GetFullName() end
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        -- One call site, objects of several kinds.
+        for _, o in { part, workspace, Instance.new("Folder"), Instance.new("Humanoid") } do
+            print(kind(o))
+        end
+        -- What isn't one of the usual methods still is found.
+        print(Instance.new("Humanoid"):GetState().Name)
+        print(part.IsA == part.IsA, part.IsA(part, "Part"))
+        -- A child called like a method is reached by name, not by calling.
+        local child = Instance.new("Folder")
+        child.Name = "Clone"
+        child.Parent = part
+        print(typeof(part.Clone), typeof(part:Clone()))
+        for _, src in { function() return part:Nothing() end, function() return part:Name() end } do
+            print(pcall(src))
+        end
+        "#,
+    );
+    assert_eq!(out[..4], ["true Workspace.Part", "false Workspace", "false Folder", "false Humanoid"]);
+    assert_eq!(out[4..7], ["Running", "true true", "function Instance"]);
+    assert!(out[7].starts_with("false ") && out[7].contains("Nothing"), "{out:?}");
+    assert!(out[8].starts_with("false ") && out[8].contains("call"), "{out:?}");
+}
+
+#[test]
+fn wait_for_child_waits_when_called_from_compiled_code() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        for i = 1, 3 do
+            task.spawn(function()
+                local found = workspace:WaitForChild("Late" .. i)
+                print(found.Name, workspace:WaitForChild("Late" .. i) == found)
+            end)
+        end
+        print(workspace:WaitForChild("Never", 0) == nil)
+        "#,
+    );
+    assert_eq!(out, ["true"]);
+    run(
+        &rt,
+        r#"for i = 1, 3 do local f = Instance.new("Folder") f.Name = "Late" .. i f.Parent = workspace end"#,
+    );
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        let changes = rt.tree().borrow_mut().drain_changes();
+        assert!(rt.fire_changes(&changes).is_empty());
+        out.extend(frame(&rt));
+    }
+    out.sort();
+    assert_eq!(out, ["Late1 true", "Late2 true", "Late3 true"]);
+}
+
+#[test]
+fn vectors_are_made_from_whatever_they_were_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local two, none = 2, nil
+        print(Vector3.new(), Vector3.new(1), Vector3.new(1, two), Vector3.new(1, two, 3))
+        print(Vector3.new(1, none, 3), Vector3.new("4", 5, 6))
+        print(typeof(Vector3.new(1, 2, 3)), Vector3.new(3, 0, 4).Magnitude)
+        local function add(a: Vector3, b: Vector3): Vector3 return a + b * 2 end
+        print(add(Vector3.new(1, 1, 1), Vector3.yAxis), add(Vector3.new(1, 0, 0), Vector3.new(0, 0, 1)).Z)
+        print((pcall(function() return Vector3.new({}, 1, 2) end)))
+        do
+            local Vector3 = { new = function(...) return select('#', ...) end }
+            print(Vector3.new(1, 2, 3))
+        end
+        "#,
+    );
+    assert_eq!(
+        out,
+        ["0, 0, 0 1, 0, 0 1, 2, 0 1, 2, 3", "1, 0, 3 4, 5, 6", "Vector3 5", "1, 3, 1 2", "false", "3",]
+    );
+}
+
+#[test]
+fn worked_out_members_read_right_every_time() {
+    let rt = runtime();
+    let part = {
+        let mut tree = rt.tree().borrow_mut();
+        let part = tree.create(ClassKind::Part, "Mover").unwrap();
+        let workspace = tree.workspace();
+        tree.set_parent(part, Some(workspace)).unwrap();
+        part
+    };
+    rt.set_velocities([(part, Vec3::new(1.0, 2.0, 3.0))].into());
+    let out = run(
+        &rt,
+        r#"
+        local part = workspace.Mover
+        part.CFrame = CFrame.new(10, 0, 0) * CFrame.Angles(0, math.pi / 2, 0)
+        local spot = Instance.new("Attachment")
+        spot.Position = Vector3.new(0, 1, 2)
+        for _ = 1, 2 do
+            spot.Parent = part
+            local w = spot.WorldPosition
+            print(math.round(w.X), math.round(w.Y), math.abs(math.round(w.Z)), part.AssemblyLinearVelocity)
+            spot.Parent = nil
+            print(spot.WorldPosition)
+        end
+        part.AssemblyLinearVelocity = Vector3.new(0, 9, 0)
+        part.AssemblyAngularVelocity = Vector3.new(0, 0, 7)
+        print(part.AssemblyLinearVelocity, part.AssemblyAngularVelocity)
+        local weld = Instance.new("Weld")
+        weld.C0 = CFrame.new(1, 2, 3)
+        print(weld.C0.Position, weld.C1.Position)
+        local folder = Instance.new("Folder")
+        print(pcall(function() return folder.C0 end), (pcall(function() return folder.WorldPosition end)))
+        print(game:GetService("Players").LocalPlayer)
+        part:SetAttribute("Label", string.rep("long ", 30))
+        print(#part:GetAttribute("Label"), part:GetAttribute("Missing"))
+        part.Name = string.rep("n", 90)
+        print(#part.Name)
+        "#,
+    );
+    assert_eq!(out[..4], ["12 1 0 1, 2, 3", "0, 1, 2", "12 1 0 1, 2, 3", "0, 1, 2"]);
+    assert_eq!(out[4..6], ["0, 9, 0 0, 0, 7", "1, 2, 3 0, 0, 0"]);
+    assert!(out[6].starts_with("false ") && out[6].ends_with(" false"), "{out:?}");
+    assert_eq!(out[7..], ["nil", "150 nil", "90"]);
+}
+
+#[test]
+fn long_lists_of_descendants_stay_right() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local map = Instance.new("Folder")
+        map.Name = "Map"
+        map.Parent = workspace
+        for i = 1, 400 do
+            local f = Instance.new("Folder")
+            f.Name = "F" .. i
+            f.Parent = map
+        end
+        local function check(what)
+            local list = map:GetDescendants()
+            local n = 0
+            for i, d in ipairs(list) do
+                assert(d:IsDescendantOf(map), what)
+                n += 1
+            end
+            print(what, n, list[1].Name, list[n].Name)
+            return list
+        end
+        check("made")
+        local a = check("again")
+        local b = check("kept")
+        -- Each list is the script's own, of the same objects.
+        print(a ~= b, a[7] == b[7], a[7] == map.F7)
+        table.clear(b)
+        b.x = 1
+        check("after clearing")
+        map.F400:Destroy()
+        check("one gone")
+        check("one gone, kept")
+        local late = Instance.new("Folder")
+        late.Name = "Late"
+        late.Parent = map.F399
+        check("one more")
+        -- Something elsewhere changing hands leaves the list as it was.
+        Instance.new("Folder").Parent = workspace
+        check("elsewhere")
+        check("elsewhere, kept")
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "made 400 F1 F400",
+            "again 400 F1 F400",
+            "kept 400 F1 F400",
+            "true true true",
+            "after clearing 400 F1 F400",
+            "one gone 399 F1 F399",
+            "one gone, kept 399 F1 F399",
+            "one more 400 F1 Late",
+            "elsewhere 400 F1 Late",
+            "elsewhere, kept 400 F1 Late",
+        ]
+    );
+}
+
+#[test]
+fn render_step_functions_keep_their_order_as_they_come_and_go() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local RunService = game:GetService("RunService")
+        RunService:BindToRenderStep("last", 300, function() print("last") end)
+        RunService:BindToRenderStep("first", 100, function()
+            print("first")
+            RunService:UnbindFromRenderStep("gone")
+        end)
+        RunService:BindToRenderStep("gone", 200, function() print("gone") end)
+        RunService:BindToRenderStep("adds", 250, function()
+            print("adds")
+            RunService:UnbindFromRenderStep("adds")
+            RunService:BindToRenderStep("new", 260, function() print("new") end)
+        end)
+        "#,
+    );
+    assert_eq!(frame(&rt), ["first", "adds", "last"]);
+    assert_eq!(frame(&rt), ["first", "new", "last"]);
+    assert_eq!(frame(&rt), ["first", "new", "last"]);
+}
+
+#[test]
+fn the_engine_sees_what_scripts_choose_for_the_screen_and_camera() {
+    let rt = runtime();
+    let player = {
+        let mut tree = rt.tree().borrow_mut();
+        let players = tree.service(ClassKind::Players).unwrap();
+        let player = tree.create(ClassKind::Player, "Me").unwrap();
+        tree.set_parent(player, Some(players)).unwrap();
+        player
+    };
+    rt.set_local_player(Some(player));
+    assert_eq!(rt.camera_settings(), (false, 0.5, 400.0));
+    assert!(rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+    run(
+        &rt,
+        r#"
+        local me = game:GetService("Players").LocalPlayer
+        assert(me.Name == "Me")
+        me.CameraMaxZoomDistance = 30
+        me.CameraMinZoomDistance = 5
+        game:GetService("StarterPlayer").CameraMaxZoomDistance = 20
+        game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
+        "#,
+    );
+    assert_eq!(rt.camera_settings(), (false, 5.0, 20.0));
+    assert!(!rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+    run(
+        &rt,
+        r#"
+        game:GetService("Players").LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+        local gui = game:GetService("StarterGui")
+        gui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+        gui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, true)
+        print(gui:GetCoreGuiEnabled(Enum.CoreGuiType.Chat), gui:GetCoreGuiEnabled(Enum.CoreGuiType.PlayerList))
+        "#,
+    );
+    assert!(rt.camera_settings().0);
+    assert!(!rt.core_gui_enabled("Chat") && rt.core_gui_enabled("PlayerList"));
+    run(&rt, "game:GetService('Players').LocalPlayer.CameraMode = Enum.CameraMode.Classic");
+    assert!(!rt.camera_settings().0);
+    assert!(rt.touch_controls_shown());
+    run(
+        &rt,
+        "game:GetService('Players').LocalPlayer.DevTouchMovementMode = Enum.DevTouchMovementMode.Scriptable",
+    );
+    assert!(!rt.touch_controls_shown());
+}
+
+#[test]
+fn a_script_in_two_places_is_listed_once_with_all_its_time() {
+    let mut tree = InstanceTree::new();
+    let workspace = tree.workspace();
+    let actor = tree.create(ClassKind::Model, "Actor").unwrap();
+    tree.set_extra(actor, names::STAND_IN, Some(PropertyValue::String("Actor".into()))).unwrap();
+    tree.set_parent(actor, Some(workspace)).unwrap();
+    for parent in [workspace, actor] {
+        let script = tree.create(ClassKind::Script, "Busy").unwrap();
+        let source = "game:GetService('RunService').Heartbeat:Connect(function() end)";
+        tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+        tree.set_parent(script, Some(parent)).unwrap();
+    }
+    let rt = ScriptRuntime::new_with_tree(tree).unwrap();
+    assert!(rt.run_tree_scripts().is_empty());
+    for _ in 0..5 {
+        assert!(rt.step(1.0 / 60.0).is_empty());
+    }
+    let times = rt.script_times();
+    let busy: Vec<_> = times.iter().filter(|(name, ..)| name == "Busy").collect();
+    assert_eq!(busy.len(), 1, "{times:?}");
+    assert!(busy[0].2 >= 10, "{times:?}");
+}

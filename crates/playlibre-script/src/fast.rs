@@ -8,8 +8,8 @@ use std::ffi::{c_int, c_void};
 
 use mlua::{Lua, ffi};
 use playlibre_instance::{
-    CFrame, ClassKind, Color3, EnumValue, InstanceId, PartShape, Property, PropertyValue, Rotation, UDim,
-    UDim2, Vec2, Vec3,
+    CFrame, ClassKind, Color3, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue,
+    Rotation, UDim, UDim2, Vec2, Vec3,
 };
 
 use crate::bindings::{Host, LuaInstance, host};
@@ -35,6 +35,23 @@ pub(crate) struct Members {
     pub(crate) fade_heard: Cell<bool>,
     kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
     methods: RefCell<foldhash::HashSet<usize>>,
+    lists: RefCell<Vec<LongList>>,
+}
+
+/// From how many objects on what `GetDescendants` gave is remembered, and
+/// for how many of the things asked about last.
+const LONG_LIST: usize = 256;
+const MOST_LISTS: usize = 4;
+
+/// Everything under `root`, as of the tree's `structure`: scripts that look
+/// through a whole map a few times a second got the same long list, put
+/// together one object at a time, each time.
+struct LongList {
+    root: InstanceId,
+    structure: u64,
+    ids: Vec<InstanceId>,
+    /// The table to copy, made once the same list is asked for again.
+    table: Option<c_int>,
 }
 
 impl Members {
@@ -118,6 +135,8 @@ const UDIM: ffi::lua_Integer = 5;
 /// Where the table of enumeration items is, after the metatables.
 const ENUMS: ffi::lua_Integer = 6;
 const ENUM_ITEM: ffi::lua_Integer = 7;
+/// Where `WaitForChild` is, after those.
+const WAIT_FOR_CHILD: ffi::lua_Integer = 8;
 
 type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
 
@@ -144,6 +163,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_userdata(LuaUDim2(UDim2::default()))?,
         lua.create_userdata(LuaUDim(UDim::default()))?,
     ])?;
+    let wait: mlua::Function = lua.named_registry_value(crate::bindings::WAIT_FOR_CHILD_FN)?;
+    types.raw_set(WAIT_FOR_CHILD, wait)?;
     let enums = crate::bindings::enum_items(lua)?;
     let item = crate::bindings::enum_item(lua, EnumValue::Shape(PartShape::Block))?;
     unsafe {
@@ -195,6 +216,25 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                     ffi::lua_pop(state, 1);
                 }
             }
+            // `thing:Method()` finds the method in this table (see
+            // vendor/luau0-src) without calling `index` for it.
+            ffi::lua_createtable(state, 0, 128);
+            ffi::lua_pushnil(state);
+            while ffi::lua_next(state, 5) != 0 {
+                let method = text_at(state, -2).is_some_and(|k| (*(host as *const Host)).fast.is_method(k));
+                if method {
+                    ffi::lua_pushvalue(state, -2);
+                    ffi::lua_insert(state, -2);
+                    ffi::lua_rawset(state, 6);
+                } else {
+                    ffi::lua_pop(state, 1);
+                }
+            }
+            ffi::lua_rawgeti(state, 3, WAIT_FOR_CHILD);
+            ffi::lua_rawsetfield(state, 6, c"WaitForChild".as_ptr());
+            ffi::lua_setreadonly(state, 6, 1);
+            // (Set the usual way, so Luau notices there is one now.)
+            ffi::lua_setfield(state, 4, c"__namecall".as_ptr());
             ffi::lua_setreadonly(state, 5, methods_readonly);
             ffi::lua_rawgetfield(state, 4, c"__mlua_index".as_ptr());
             ffi::lua_pushvalue(state, 2);
@@ -258,12 +298,16 @@ unsafe fn key<'a>(state: *mut ffi::lua_State) -> Option<&'a [u8]> {
     unsafe { text_at(state, 2) }
 }
 
+/// Text on its way to a script: copied out of the tree, since making a Lua
+/// string can run a collection, but without a trip to the allocator.
+type Text = smallvec::SmallVec<[u8; 64]>;
+
 enum Read {
     Nil,
     Bool(bool),
     Number(f64),
     Vector(Vec3),
-    Text(String),
+    Text(Text),
     Static(&'static str),
     Instance(InstanceId),
     CFrame(CFrame),
@@ -274,10 +318,55 @@ enum Read {
     Enum(EnumValue),
 }
 
+fn cframe_of(tree: &InstanceTree, id: InstanceId) -> Option<CFrame> {
+    let pos = tree.get_vec3(id, Property::Position)?;
+    let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
+    Some(CFrame::new(pos, Rotation::from_orientation(orientation)))
+}
+
+/// Members made up from something else that games read every frame. `None`
+/// for the rest, and for what the usual way has to answer.
+fn worked_out(
+    host: &Host,
+    tree: &InstanceTree,
+    id: InstanceId,
+    class: ClassKind,
+    key: &[u8],
+) -> Option<Read> {
+    match key {
+        b"LocalPlayer" if class == ClassKind::Players => {
+            crate::services::local_player_in(host, tree).map(Read::Instance)
+        }
+        b"C0" | b"C1" => {
+            let key = std::str::from_utf8(key).ok()?;
+            let (pos, turn) = crate::compat::joint_halves(class, key)?;
+            let turn = Rotation::from_orientation(tree.get_vec3(id, turn).unwrap_or_default());
+            Some(Read::CFrame(CFrame::new(tree.get_vec3(id, pos).unwrap_or_default(), turn)))
+        }
+        b"AssemblyLinearVelocity" if class.is_physical() => {
+            Some(Read::Vector(crate::world::velocity_in(host, id)))
+        }
+        b"AssemblyAngularVelocity" if class.is_physical() => {
+            Some(Read::Vector(crate::world::spin_in(host, id)))
+        }
+        b"WorldPosition"
+            if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>
+        {
+            let offset = tree.get_vec3(id, Property::Position).unwrap_or_default();
+            let part = tree.parent(id).ok()?.filter(|p| tree.class(*p).is_ok_and(ClassKind::is_physical));
+            Some(Read::Vector(match part {
+                Some(part) => cframe_of(tree, part)?.point_to_world(offset),
+                None => offset,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
     let tree = host.tree.try_borrow().ok()?;
     if key == b"Name" {
-        return Some(Read::Text(tree.name(id).ok()?.to_owned()));
+        return Some(Read::Text(Text::from_slice(tree.name(id).ok()?.as_bytes())));
     }
     if key == b"Parent" {
         return tree.parent(id).ok()?.map(Read::Instance);
@@ -297,9 +386,7 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         if !crate::bindings::has_cframe(class) {
             return None;
         }
-        let pos = tree.get_vec3(id, Property::Position)?;
-        let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-        return Some(Read::CFrame(CFrame::new(pos, Rotation::from_orientation(orientation))));
+        return cframe_of(&tree, id).map(Read::CFrame);
     }
     let ask = match key {
         b"AbsoluteSize" => Some(Ask::Size),
@@ -317,6 +404,9 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         };
     }
     let Some(property) = Members::find(&host.fast.reads, class, key) else {
+        if let Some(made) = worked_out(host, &tree, id, class, key) {
+            return Some(made);
+        }
         if class == ClassKind::Other || !host.fast.is_child(class, key) {
             return None;
         }
@@ -327,7 +417,7 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         PropertyValue::Bool(b) => Read::Bool(b),
         PropertyValue::Number(n) => Read::Number(n),
         PropertyValue::Vec3(v) => Read::Vector(v),
-        PropertyValue::String(s) => Read::Text(s),
+        PropertyValue::String(s) => Read::Text(Text::from_vec(s.into_bytes())),
         PropertyValue::Ref(Some(r)) => Read::Instance(r),
         PropertyValue::Ref(None) => Read::Nil,
         PropertyValue::Color3(c) => Read::Color3(c),
@@ -503,13 +593,15 @@ unsafe extern "C-unwind" fn get_attribute(state: *mut ffi::lua_State) -> c_int {
         let value = (|| {
             let (id, host) = method_self(state)?;
             let name = std::str::from_utf8(text_at(state, 2)?).ok()?;
-            let value = host.tree.try_borrow().ok()?.get_attribute(id, name).ok()?;
-            Some(match value {
+            let tree = host.tree.try_borrow().ok()?;
+            Some(match tree.attribute(id, name).ok()? {
                 None => Read::Nil,
-                Some(PropertyValue::Bool(b)) => Read::Bool(b),
-                Some(PropertyValue::Number(n)) => Read::Number(n),
-                Some(PropertyValue::Vec3(v)) => Read::Vector(v),
-                Some(PropertyValue::String(s)) if !s.starts_with('\u{1}') => Read::Text(s),
+                Some(PropertyValue::Bool(b)) => Read::Bool(*b),
+                Some(PropertyValue::Number(n)) => Read::Number(*n),
+                Some(PropertyValue::Vec3(v)) => Read::Vector(*v),
+                Some(PropertyValue::String(s)) if !s.starts_with('\u{1}') => {
+                    Read::Text(Text::from_slice(s.as_bytes()))
+                }
                 _ => return None,
             })
         })();
@@ -625,8 +717,68 @@ unsafe extern "C-unwind" fn get_children(state: *mut ffi::lua_State) -> c_int {
     }
 }
 
+/// Leaves a copy of the remembered list of everything under `root` on the
+/// stack, if nothing in the game came, went or moved to another parent since.
+unsafe fn push_remembered(state: *mut ffi::lua_State, host: &Host, root: InstanceId, structure: u64) -> bool {
+    unsafe {
+        let lists = host.fast.lists.borrow();
+        let table = lists.iter().find(|l| l.root == root && l.structure == structure).and_then(|l| l.table);
+        drop(lists);
+        let Some(table) = table else { return false };
+        ffi::luaL_checkstack(state, 2, std::ptr::null());
+        ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, table.into());
+        ffi::lua_clonetable(state, -1);
+        true
+    }
+}
+
+/// The same for a list just put together as `ids`, which it remembers
+/// otherwise.
+unsafe fn push_same(
+    state: *mut ffi::lua_State,
+    host: &Host,
+    root: InstanceId,
+    structure: u64,
+    ids: &[InstanceId],
+) -> bool {
+    unsafe {
+        let mut lists = host.fast.lists.borrow_mut();
+        let at = lists.iter().position(|l| l.root == root);
+        if let Some(at) = at
+            && lists[at].ids == ids
+        {
+            lists[at].structure = structure;
+            let known = lists[at].table.is_some();
+            drop(lists);
+            if !known {
+                push_list(state, ids);
+                let table = ffi::lua_ref(state, -1);
+                host.fast.lists.borrow_mut()[at].table = Some(table);
+            }
+            return push_remembered(state, host, root, structure);
+        }
+        let old = match at {
+            Some(at) => Some(lists.remove(at)),
+            None => (lists.len() >= MOST_LISTS).then(|| lists.remove(0)),
+        };
+        lists.push(LongList { root, structure, ids: ids.to_vec(), table: None });
+        drop(lists);
+        if let Some(table) = old.and_then(|l| l.table) {
+            ffi::lua_unref(state, table);
+        }
+        false
+    }
+}
+
 unsafe extern "C-unwind" fn get_descendants(state: *mut ffi::lua_State) -> c_int {
     unsafe {
+        let asked = method_self(state)
+            .and_then(|(id, host)| Some((id, host, host.tree.try_borrow().ok()?.game_structure())));
+        if let Some((id, host, structure)) = asked
+            && push_remembered(state, host, id, structure)
+        {
+            return 1;
+        }
         let ids = (|| {
             let (id, host) = method_self(state)?;
             let tree = host.tree.try_borrow().ok()?;
@@ -638,6 +790,12 @@ unsafe extern "C-unwind" fn get_descendants(state: *mut ffi::lua_State) -> c_int
             tree.descendants(id).ok()
         })();
         let Some(ids) = ids else { return original(state) };
+        if ids.len() >= LONG_LIST
+            && let Some((id, host, structure)) = asked
+            && push_same(state, host, id, structure, &ids)
+        {
+            return 1;
+        }
         push_list(state, &ids);
         1
     }
@@ -734,7 +892,7 @@ unsafe fn cframe_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Optio
     }
 }
 
-fn pose(host: &Host, tree: &mut playlibre_instance::InstanceTree, id: InstanceId, cf: CFrame) -> bool {
+fn pose(host: &Host, tree: &mut InstanceTree, id: InstanceId, cf: CFrame) -> bool {
     let done = tree.class(id).is_ok_and(ClassKind::is_physical)
         && tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_ok();
     if done {

@@ -1243,7 +1243,12 @@ impl InstanceTree {
     }
 
     pub fn get_attribute(&self, id: InstanceId, name: &str) -> Result<Option<PropertyValue>> {
-        Ok(self.data(id)?.rare().attributes.get(name).cloned())
+        Ok(self.attribute(id, name)?.cloned())
+    }
+
+    /// The same without a copy.
+    pub fn attribute(&self, id: InstanceId, name: &str) -> Result<Option<&PropertyValue>> {
+        Ok(self.data(id)?.rare().attributes.get(name))
     }
 
     /// Sets an attribute, or removes it with `None`. Links and enum values

@@ -22,7 +22,7 @@ use crate::parallel::{Shared, SharedCell};
 use crate::{OutputLevel, OutputLine, ScriptError, SharedTree};
 
 pub(crate) const INSTANCE_CACHE: &str = "playlibre.instance_cache";
-const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
+pub(crate) const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
 const SIGNAL_WAIT_FN: &str = "playlibre.signal_wait";
 /// How long a script may run without yielding before it is stopped.
 pub(crate) const RUN_LIMIT: Duration = Duration::from_secs(5);

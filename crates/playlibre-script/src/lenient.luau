@@ -2998,6 +2998,21 @@ add(props, "StarterPlayer", {
 	AllowCustomAnimations = true,
 	CharacterBreakJointsOnDeath = true,
 })
+-- What the starter GUI service keeps, once a script chose which of the
+-- reference platform's own on-screen parts to show.
+local core_gui = nil
+-- Whether scripts left the on-screen part `name`, such as "Chat", on. (Asked
+-- several times a frame.)
+function L.core_gui_enabled(name)
+	if not core_gui then
+		return true
+	end
+	local one = core_gui["coregui:Enum.CoreGuiType." .. name]
+	if one ~= nil then
+		return one
+	end
+	return core_gui["coregui:Enum.CoreGuiType.All"] ~= false
+end
 add(methods, "StarterGui", {
 	SetCore = function(_, name, value)
 		CURRENT.values["core:" .. tostring(name)] = value
@@ -3007,6 +3022,7 @@ add(methods, "StarterGui", {
 	end,
 	SetCoreGuiEnabled = function(_, kind, enabled)
 		local values = CURRENT.values
+		core_gui = values
 		if kind == Enum.CoreGuiType.All then
 			-- All sets every kind at once (later single changes still apply).
 			for k in pairs(values) do
@@ -3065,10 +3081,9 @@ plain_signals("DataModel", { "Loaded", "GraphicsQualityChangeRequest" })
 -- (lowest first, then in the order they were bound), after RenderStepped.
 local render_steps = {}
 local render_order = 0
-function L.run_render_steps(dt)
-	if next(render_steps) == nil then
-		return
-	end
+-- The same functions in the order they run, until one comes or goes.
+local render_list = nil
+local function in_order()
 	local list = {}
 	for _, step in pairs(render_steps) do
 		table.insert(list, step)
@@ -3079,7 +3094,11 @@ function L.run_render_steps(dt)
 		end
 		return a.priority < b.priority
 	end)
-	for _, step in ipairs(list) do
+	render_list = list
+	return list
+end
+function L.run_render_steps(dt)
+	for _, step in ipairs(render_list or in_order()) do
 		if render_steps[step.name] == step then
 			local ok, err = pcall(step.fn, dt)
 			if not ok then
@@ -3101,9 +3120,11 @@ add(methods, "RunService", {
 		end
 		render_order += 1
 		render_steps[name] = { name = name, priority = tonumber(priority) or 0, order = render_order, fn = fn }
+		render_list = nil
 	end,
 	UnbindFromRenderStep = function(_, name)
 		render_steps[name] = nil
+		render_list = nil
 	end,
 	IsRunMode = function()
 		return false
@@ -9459,13 +9480,20 @@ do
 				return true, sig
 			end
 		end
+		local bound = s.bound and s.bound[key]
+		if bound then
+			return true, bound
+		end
 		for _, group in ipairs(groups) do
 			local m = methods[group] and methods[group][key]
 			if m then
-				return true, function(self, ...)
+				bound = function(self, ...)
 					CURRENT = s
 					return m(self, ...)
 				end
+				s.bound = s.bound or {}
+				s.bound[key] = bound
+				return true, bound
 			end
 		end
 		local plain = async_base(key)
@@ -10409,20 +10437,17 @@ do
 	-- Whether the game wants the stick and jump button on screen: not when a
 	-- script set UserInputService.ModalEnabled, turned GuiService's
 	-- TouchControlsEnabled off, or moves the character itself
-	-- (DevTouchMovementMode Scriptable).
-	function L.touch_controls_shown()
+	-- (DevTouchMovementMode Scriptable, which is `scripted`).
+	function L.touch_controls_shown(scripted)
+		if scripted then
+			return false
+		end
 		local uis = store[UIS]
 		if uis and uis.values.ModalEnabled == true then
 			return false
 		end
 		local gui = store["service:GuiService"]
 		if gui and gui.values.TouchControlsEnabled == false then
-			return false
-		end
-		local ok, mode = pcall(function()
-			return game:GetService("Players").LocalPlayer.DevTouchMovementMode
-		end)
-		if ok and typeof(mode) == "EnumItem" and mode.Name == "Scriptable" then
 			return false
 		end
 		if player_modules and not player_modules.PlayerModule.GetControls().enabled then
