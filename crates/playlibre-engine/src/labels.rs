@@ -15,6 +15,7 @@ const ABOVE_HEAD: f32 = 1.2;
 pub struct Label {
     /// The humanoid it is for.
     pub humanoid: InstanceId,
+    pub head: InstanceId,
     /// Where it goes (just over the head).
     pub at: Vec3,
     /// The name, when it shows.
@@ -166,7 +167,7 @@ pub fn labels(
                 continue;
             }
         }
-        out.push(Label { humanoid: h, at, name: name.filter(|n| !n.is_empty()), health });
+        out.push(Label { humanoid: h, head, at, name: name.filter(|n| !n.is_empty()), health });
     }
     out
 }

@@ -287,38 +287,39 @@ pub fn overhead_labels(
     let area = ui.max_rect();
     for label in labels {
         let at = bevy::prelude::Vec3::new(label.at.x, label.at.y, label.at.z);
-        let Some(p) = to_screen(ui.ctx(), view, at) else { continue };
+        let Some(p) = to_screen(ui.ctx(), view, at + crate::kept_gui::lag(label.head)) else { continue };
         if !area.contains(p) {
             continue;
         }
-        let mut y = p.y;
-        if let Some(health) = label.health {
-            let size = egui::vec2(64.0, 7.0);
-            let bar = Rect::from_center_size(Pos2::new(p.x, y - size.y / 2.0), size);
-            painter.rect_filled(bar.expand(1.0), 2.0, Color32::from_black_alpha(170));
-            let (r, g) = if health > 0.5 {
-                ((2.0 - 2.0 * health) * 255.0, 255.0)
-            } else {
-                (255.0, health * 2.0 * 255.0)
-            };
-            let fill = Color32::from_rgb(r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, 60);
-            let mut left = bar;
-            left.set_width(bar.width() * health);
-            painter.rect_filled(left, 2.0, fill);
-            y = bar.top() - 3.0;
-        }
-        if let Some(name) = &label.name {
-            let font = egui::FontId::proportional(15.0);
-            let at = Pos2::new(p.x, y);
-            painter.text(
-                at + egui::vec2(1.0, 1.0),
-                Align2::CENTER_BOTTOM,
-                name,
-                font.clone(),
-                Color32::from_black_alpha(200),
-            );
-            painter.text(at, Align2::CENTER_BOTTOM, name, font, Color32::WHITE);
-        }
+        crate::kept_gui::hanging(ui, Some(label.head), at, p, || overhead_label(painter, label, p));
+    }
+}
+
+fn overhead_label(painter: &egui::Painter, label: &playlibre_engine::labels::Label, p: Pos2) {
+    let mut y = p.y;
+    if let Some(health) = label.health {
+        let size = egui::vec2(64.0, 7.0);
+        let bar = Rect::from_center_size(Pos2::new(p.x, y - size.y / 2.0), size);
+        painter.rect_filled(bar.expand(1.0), 2.0, Color32::from_black_alpha(170));
+        let (r, g) =
+            if health > 0.5 { ((2.0 - 2.0 * health) * 255.0, 255.0) } else { (255.0, health * 2.0 * 255.0) };
+        let fill = Color32::from_rgb(r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, 60);
+        let mut left = bar;
+        left.set_width(bar.width() * health);
+        painter.rect_filled(left, 2.0, fill);
+        y = bar.top() - 3.0;
+    }
+    if let Some(name) = &label.name {
+        let font = egui::FontId::proportional(15.0);
+        let at = Pos2::new(p.x, y);
+        painter.text(
+            at + egui::vec2(1.0, 1.0),
+            Align2::CENTER_BOTTOM,
+            name,
+            font.clone(),
+            Color32::from_black_alpha(200),
+        );
+        painter.text(at, Align2::CENTER_BOTTOM, name, font, Color32::WHITE);
     }
 }
 
@@ -1145,6 +1146,15 @@ fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> V
 thread_local! {
     /// The context GUI text is laid out with, so sizes match what's drawn.
     static TEXT_CONTEXT: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Has the thread the game steps on measure text as this one does.
+pub(crate) fn share_text_context() -> Box<dyn FnOnce() + Send> {
+    let (context, fonts) = (TEXT_CONTEXT.with_borrow(Clone::clone), FONTS.get());
+    Box::new(move || {
+        TEXT_CONTEXT.set(context);
+        FONTS.set(fonts);
+    })
 }
 
 /// How wide and tall `text` is at `size` points, wrapped at `width`: laid
@@ -2682,7 +2692,8 @@ pub fn billboards(
         };
         let offset = tree.get_vec3(board, Property::StudsOffset).unwrap_or_default();
         let at = pos + offset + world_offset;
-        let world = BVec3::new(at.x, at.y, at.z);
+        let hangs = BVec3::new(at.x, at.y, at.z);
+        let world = hangs + crate::kept_gui::lag(part);
         let distance = (world - eye).length();
         if distance > tree.get_number(board, Property::MaxDistance).unwrap_or(100.0) as f32 {
             continue;
@@ -2723,17 +2734,19 @@ pub fn billboards(
             );
         }
         print_tree(tree, board);
-        draw_children(
-            &painter,
-            tree,
-            board,
-            rect,
-            own_scale(tree, board) * px,
-            pointer,
-            selected,
-            &mut hit,
-            boxes,
-        );
+        crate::kept_gui::hanging(ui, Some(part), hangs, centre, || {
+            draw_children(
+                &painter,
+                tree,
+                board,
+                rect,
+                own_scale(tree, board) * px,
+                pointer,
+                selected,
+                &mut hit,
+                boxes,
+            )
+        });
     }
     sizes_off();
     hit
@@ -2909,7 +2922,10 @@ pub fn surfaces(
         if behind {
             continue;
         }
-        screen.extend(meshes);
+        let part = tree.get_ref(board, Property::Adornee).or_else(|| tree.parent(board).ok().flatten());
+        if let Some(drawn) = to_screen(ctx, (cam, gt), centre) {
+            crate::kept_gui::hanging(ui, part, centre, drawn, || screen.extend(meshes));
+        }
         if selected == Some(board) {
             let corners = [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y), (0.0, 0.0)];
             let outline: Option<Vec<Pos2>> = corners

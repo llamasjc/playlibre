@@ -222,6 +222,16 @@ thread_local! {
     static WINCHES: std::cell::RefCell<Winches> = std::cell::RefCell::new(Winches::default());
 }
 
+#[cfg(feature = "view")]
+pub(crate) fn take_winches() -> Winches {
+    WINCHES.take()
+}
+
+#[cfg(feature = "view")]
+pub(crate) fn put_winches(winches: Winches) {
+    WINCHES.set(winches);
+}
+
 fn rope_length(tree: &InstanceTree, rope: InstanceId, dt: f32) -> f32 {
     WINCHES.with(|w| w.borrow_mut().length(tree, rope, dt))
 }

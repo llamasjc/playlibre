@@ -7,7 +7,11 @@
 
 pub mod animate;
 #[cfg(feature = "view")]
+pub mod aside;
+#[cfg(feature = "view")]
 pub mod audio;
+#[cfg(feature = "view")]
+pub mod between;
 #[cfg(feature = "view")]
 mod bevy_shaders;
 pub mod breaking;

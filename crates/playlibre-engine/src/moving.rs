@@ -65,11 +65,11 @@ pub(crate) fn changed(entities: &[Entity], ticks: &[Tick], now: &SystemChangeTic
     }
 }
 
-type Root = (&'static Transform, &'static mut GlobalTransform, Option<&'static Children>);
-type Node = (&'static Transform, &'static mut GlobalTransform, &'static ChildOf, Option<&'static Children>);
+pub(crate) type Root = (&'static Transform, &'static mut GlobalTransform, Option<&'static Children>);
+pub(crate) type Node = (&'static Transform, &'static mut GlobalTransform, &'static ChildOf, Option<&'static Children>);
 
 #[derive(Default)]
-struct Work {
+pub(crate) struct Work {
     found: Vec<Entity>,
     /// Children to place, with where their parent is.
     below: Vec<(Entity, GlobalTransform)>,
@@ -77,7 +77,7 @@ struct Work {
 
 /// Works out where everything that moved is in the world.
 #[allow(clippy::type_complexity)]
-fn place(
+pub(crate) fn place(
     now: SystemChangeTick,
     mut work: Local<Work>,
     mut moved: ResMut<Moved>,
@@ -138,12 +138,12 @@ fn place_below(below: &mut Vec<(Entity, GlobalTransform)>, nodes: &mut Query<Nod
     }
 }
 
-type Unnoted = (With<Mesh3d>, Without<PreviousGlobalTransform>);
+pub(crate) type Unnoted = (With<Mesh3d>, Without<PreviousGlobalTransform>);
 
 /// Notes where each mesh was last frame, for effects that need to know how
 /// far it moved. Only what moved in that frame can be somewhere else than
 /// was noted.
-fn keep_previous(
+pub(crate) fn keep_previous(
     mut commands: Commands,
     mut moved: ResMut<Moved>,
     new: Query<(Entity, &GlobalTransform), Unnoted>,
