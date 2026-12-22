@@ -20,10 +20,12 @@ fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
 pub(crate) fn build(app: &mut App) {
     let main = app.main_mut();
     on_one_thread(main, First);
+    on_one_thread(main, PreUpdate);
     on_one_thread(main, SpawnScene);
     on_one_thread(main, Last);
     on_one_thread(main, FixedFirst);
     on_one_thread(main, FixedPreUpdate);
+    on_one_thread(main, FixedUpdate);
     on_one_thread(main, FixedPostUpdate);
     on_one_thread(main, FixedLast);
     // On Apple's systems one of the drawing systems has to run on the main

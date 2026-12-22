@@ -56,13 +56,7 @@ struct Found {
     pictures: Vec<(String, usize, Rect, Color32)>,
 }
 
-pub fn draw(mut contexts: bevy_egui::EguiContexts) {
-    if let Ok(ctx) = contexts.ctx_mut() {
-        paint(ctx);
-    }
-}
-
-fn paint(ctx: &Context) {
+pub fn paint(ctx: &Context) {
     let Some(pack) = pack() else { return };
     let scale = ctx.pixels_per_point();
     let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());

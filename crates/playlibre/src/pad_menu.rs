@@ -1,6 +1,6 @@
 use bevy::input::gamepad::{Gamepad, GamepadButton};
 use bevy::prelude::*;
-use bevy_egui::{EguiContext, EguiContexts, EguiInput, PrimaryEguiContext, egui};
+use bevy_egui::{EguiContext, EguiInput, PrimaryEguiContext, egui};
 use playlibre_engine::devices::PadsInMenu;
 use playlibre_engine::view::EngineState;
 
@@ -124,8 +124,7 @@ pub fn navigate(
     }
 }
 
-pub fn follow_focus(mut contexts: EguiContexts, mut focus: ResMut<PadFocus>) -> Result {
-    let ctx = contexts.ctx_mut()?;
+pub fn follow_focus(ctx: &egui::Context, focus: &mut PadFocus) {
     let now = ctx.memory(|m| m.focused());
     if now != focus.last
         && std::mem::take(&mut focus.moved)
@@ -134,7 +133,6 @@ pub fn follow_focus(mut contexts: EguiContexts, mut focus: ResMut<PadFocus>) -> 
         response.scroll_to_me(None);
     }
     focus.last = now;
-    Ok(())
 }
 
 #[cfg(test)]
