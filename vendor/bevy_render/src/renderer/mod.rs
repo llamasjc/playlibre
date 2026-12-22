@@ -5,7 +5,8 @@ mod render_device;
 mod wgpu_wrapper;
 
 pub use render_context::{
-    CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
+    CurrentView, FlushCommands, PendingCommandBuffers, RecordInOrder, RenderContext,
+    RenderContextState, ViewQuery,
 };
 pub use render_device::*;
 
@@ -93,6 +94,14 @@ pub fn render_system(
 
     world.run_schedule(RenderGraph);
 
+    // (Submitting also calls back whoever waits for the graphics card, so it is
+    // done each frame, even with nothing to draw.)
+    let submitted = world
+        .resource_mut::<PendingCommandBuffers>()
+        .take_finished();
+    if !submitted
+        || crate::view::screenshot::any_screenshots(world)
+        || crate::gpu_readback::any_readbacks(world)
     {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();

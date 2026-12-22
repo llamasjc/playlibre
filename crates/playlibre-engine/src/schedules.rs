@@ -9,6 +9,7 @@
 use bevy::app::{FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate};
 use bevy::ecs::schedule::{Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor};
 use bevy::prelude::*;
+use bevy::render::renderer::RecordInOrder;
 use bevy::render::{ExtractSchedule, RenderApp};
 
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
@@ -55,4 +56,6 @@ pub(crate) fn build(app: &mut App) {
             schedule.set_executor(SingleThreadedExecutor::new());
         }
     }
+    // The systems of a frame then share an encoder.
+    render.init_resource::<RecordInOrder>();
 }

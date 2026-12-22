@@ -53,7 +53,7 @@ pub(crate) fn build(app: &mut App) {
 }
 
 /// Adds the entities whose tick is newer than the system's last run.
-fn changed(entities: &[Entity], ticks: &[Tick], now: &SystemChangeTick, out: &mut Vec<Entity>) {
+pub(crate) fn changed(entities: &[Entity], ticks: &[Tick], now: &SystemChangeTick, out: &mut Vec<Entity>) {
     let (last, this) = (now.last_run(), now.this_run());
     let at = this.get();
     let age = at.wrapping_sub(last.get());

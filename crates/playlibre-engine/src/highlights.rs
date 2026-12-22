@@ -24,7 +24,7 @@ use bevy::pbr::{
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use bevy::render::batching::gpu_preprocessing::{
-    IndirectParametersMetadata, UntypedPhaseIndirectParametersBuffers, batch_and_prepare_sorted_render_phase,
+    IndirectParametersMetadata, UntypedPhaseIndirectParametersBuffers,
 };
 use bevy::render::batching::{GetBatchData, GetFullBatchData};
 use bevy::render::camera::ExtractedCamera;
@@ -123,7 +123,7 @@ pub(crate) fn build(app: &mut App) {
     embedded_asset!(app, "highlight.wesl");
     app.add_plugins((
         ExtractComponentPlugin::<HighlightPiece>::default(),
-        SortedRenderPhasePlugin::<MaskItem, MeshPipeline>::new(RenderDebugFlags::default()),
+        SortedRenderPhasePlugin::<MaskItem, MaskPipeline>::new(RenderDebugFlags::default()),
     ));
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
     render_app
@@ -141,8 +141,6 @@ pub(crate) fn build(app: &mut App) {
             (
                 queue_pieces.in_set(RenderSystems::QueueMeshes),
                 sort_phase_system::<MaskItem>.in_set(RenderSystems::PhaseSort),
-                batch_and_prepare_sorted_render_phase::<MaskItem, MaskPipeline>
-                    .in_set(RenderSystems::PrepareResources),
                 prepare_masks.in_set(RenderSystems::PrepareResources),
             ),
         )
@@ -578,7 +576,10 @@ impl GetBatchData for MaskPipeline {
         param: &SystemParamItem<Self::Param>,
         (_, main_entity): (Entity, MainEntity),
     ) -> Option<(MeshUniform, Option<(AssetId<Mesh>, ())>)> {
-        Some((mesh_uniform(param, main_entity)?, None))
+        let uniform = mesh_uniform(param, main_entity)?;
+        let RenderMeshInstances::CpuBuilding(ref instances) = *param.0 else { return None };
+        let instance = instances.get(&main_entity)?;
+        Some((uniform, instance.should_batch().then_some((instance.mesh_asset_id(), ()))))
     }
 }
 
@@ -647,25 +648,35 @@ fn queue_pieces(
     for view in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue };
         let Some(&view_key) = view_keys.get(&view.retained_view_entity) else { continue };
+        // Most pieces share a few meshes, and finding a pipeline is slow.
+        let mut found =
+            bevy::platform::collections::HashMap::<_, Option<(CachedRenderPipelineId, bool)>>::default();
         for (entity, main_entity, piece) in &pieces {
             let Some(instance) = instances.render_mesh_queue_data(*main_entity) else { continue };
-            let Some(mesh) = render_meshes.get(instance.mesh_asset_id()) else { continue };
-            let key = MaskKey {
-                mesh: view_key
-                    | MeshPipelineKey::from_primitive_topology_and_strip_index(
-                        mesh.primitive_topology(),
-                        mesh.index_format(),
-                    ),
-                occluded: piece.occluded,
+            let mesh_id = instance.mesh_asset_id();
+            let find = || {
+                let mesh = render_meshes.get(mesh_id)?;
+                let key = MaskKey {
+                    mesh: view_key
+                        | MeshPipelineKey::from_primitive_topology_and_strip_index(
+                            mesh.primitive_topology(),
+                            mesh.index_format(),
+                        ),
+                    occluded: piece.occluded,
+                };
+                let id = pipelines.specialize(&cache, &pipeline, key, &mesh.layout).ok()?;
+                Some((id, mesh.indexed()))
             };
-            let Ok(id) = pipelines.specialize(&cache, &pipeline, key, &mesh.layout) else { continue };
+            let Some((id, indexed)) = *found.entry((mesh_id, piece.occluded)).or_insert_with(find) else {
+                continue;
+            };
             phase.add_transient(MaskItem {
                 entity: (entity, *main_entity),
                 pipeline: id,
                 draw_function: draw,
                 batch_range: 0..1,
                 extra_index: PhaseItemExtraIndex::None,
-                indexed: mesh.indexed(),
+                indexed,
             });
         }
     }

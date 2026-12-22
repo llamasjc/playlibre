@@ -4,9 +4,7 @@ use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::{
-    NoFrustumCulling, VisibilitySystems, VisibleEntities, check_visibility_cpu_culling,
-};
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems, VisibleEntities};
 use bevy::math::{Affine3A, Vec3A};
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSlice};
@@ -116,10 +114,7 @@ struct Candidate {
 }
 
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<Occlusion>().add_systems(
-        PostUpdate,
-        cull.in_set(VisibilitySystems::CheckVisibility).after(check_visibility_cpu_culling),
-    );
+    app.init_resource::<Occlusion>().add_systems(PostUpdate, cull.in_set(VisibilitySystems::CheckVisibility));
 }
 
 type Blocker = (
@@ -358,7 +353,7 @@ impl Occlusion {
     }
 }
 
-fn cull(
+pub(crate) fn cull(
     mut state: ResMut<Occlusion>,
     quality: Option<Res<GraphicsQuality>>,
     clusters: Res<Clusters>,
