@@ -4657,6 +4657,7 @@ fn sync_lights(
     mut points: Query<(Entity, &mut LightLink, &mut PointLight, &mut Transform), Without<SpotLight>>,
     mut spots: Query<(Entity, &mut LightLink, &mut SpotLight, &mut Transform), Without<PointLight>>,
     cameras: Query<&GlobalTransform, With<CameraRig>>,
+    grids: Query<(Entity, Option<&bevy::light::cluster::ClusterConfig>), With<CameraRig>>,
     quality: Res<GraphicsQuality>,
     time: Res<Time>,
     mut dropped: Local<HashSet<InstanceId>>,
@@ -4688,6 +4689,17 @@ fn sync_lights(
             }
             keep
         });
+    }
+    let few = wanted.is_empty() && points.is_empty() && spots.is_empty();
+    for (camera, grid) in &grids {
+        if few != matches!(grid, Some(bevy::light::cluster::ClusterConfig::Single)) {
+            let grid = if few {
+                bevy::light::cluster::ClusterConfig::Single
+            } else {
+                bevy::light::cluster::ClusterConfig::default()
+            };
+            commands.entity(camera).insert(grid);
+        }
     }
     if wanted.len() > most {
         let eye = eye.unwrap_or(Vec3::ZERO);
@@ -4726,6 +4738,7 @@ fn sync_lights(
                 link.1 -= step;
                 if link.1 <= 0.0 || !dropped.contains(&link.0) {
                     commands.entity(entity).despawn();
+                    fading = true;
                 } else {
                     light.intensity *= link.1 / was;
                     fading = true;
@@ -4759,6 +4772,7 @@ fn sync_lights(
                 link.1 -= step;
                 if link.1 <= 0.0 || !dropped.contains(&link.0) {
                     commands.entity(entity).despawn();
+                    fading = true;
                 } else {
                     light.intensity *= link.1 / was;
                     fading = true;
