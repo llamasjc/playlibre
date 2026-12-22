@@ -932,7 +932,7 @@ const SWAP_FRAMES: u32 = 30;
 const WATER_WAVE_SPEED: f32 = 10.0;
 /// Texture repeats a second the ripples drift, for each unit of WaterWaveSpeed.
 const WATER_FLOW: f32 = 0.004;
-/// A mesh tag's mark for water (see `tint.wesl`).
+/// A mesh tag's mark for water (see `surface.wesl`).
 const WATER: u32 = 2 << 24;
 
 /// Water drawn by the terrain.

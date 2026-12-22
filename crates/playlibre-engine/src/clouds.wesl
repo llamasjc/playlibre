@@ -75,9 +75,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
 @if(TONEMAP_IN_SHADER) {
     colour = tone_mapping(vec4<f32>(colour, 1.0), view.color_grading).rgb;
 @if(DEBAND_DITHER) {
-    colour = pow(max(colour, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    colour += screen_space_dither(in.position.xy);
-    colour = pow(max(colour, vec3<f32>(0.0)), vec3<f32>(2.2));
+    colour = max(colour + 2.2 * screen_space_dither(in.position.xy) * sqrt(colour), vec3<f32>(0.0));
 }
 }
     return vec4<f32>(colour * c.a, c.a);

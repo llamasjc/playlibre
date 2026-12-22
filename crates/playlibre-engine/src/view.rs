@@ -1330,7 +1330,7 @@ impl Plugin for RenderPlugin {
             part_changes::check_noted.after(part_changes::note_changes).before(update_materials),
         );
         crate::view_effects::build(app);
-        crate::tint::build(app);
+        crate::bevy_shaders::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
         crate::corner_shading::build(app);
