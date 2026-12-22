@@ -7,6 +7,7 @@
 //!
 //! `cargo test --release -p playlibre-engine --test render_cost -- --ignored --nocapture`
 //!
+//! `RC_FPS=1000` counts frames as that short, `RC_LIGHTS=200` adds lamps, `RC_WALK=1` moves the camera.
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
 //! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, `RC_PASSES=1` prints each render pass's time, and `RC_STAGES=1` prints the processor time of each drawing stage.
@@ -21,8 +22,6 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin};
 use playlibre_instance::{ClassKind, InstanceTree, NormalId, Property, PropertyValue};
-
-const DT: f32 = 1.0 / 60.0;
 
 /// A PNG of `side` by `side` pixels, made from `pixel`.
 fn png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -174,6 +173,22 @@ fn map(dir: &std::path::Path) -> InstanceTree {
             tree.set(ball, Property::MeshTexture, PropertyValue::String("skin.png".into())).unwrap();
         }
     }
+    let lamps: usize = std::env::var("RC_LIGHTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if lamps > 0 {
+        let lighting = tree.service(ClassKind::Lighting).unwrap();
+        tree.set(lighting, Property::ClockTime, PropertyValue::Number(0.0)).unwrap();
+    }
+    for l in 0..lamps {
+        let part = tree.create(ClassKind::Part, "Lamp").unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        let (x, z) = ((l % 25) as f32 * 20.0 - 250.0, (l / 25) as f32 * 20.0 - 250.0);
+        tree.set(part, Property::Position, v(x, 9.0, z)).unwrap();
+        tree.set(part, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+        let kind = if l % 2 == 0 { ClassKind::PointLight } else { ClassKind::SpotLight };
+        let light = tree.create(kind, "Light").unwrap();
+        tree.set_parent(light, Some(part)).unwrap();
+        tree.set(light, Property::Range, PropertyValue::Number(24.0)).unwrap();
+    }
     tree
 }
 
@@ -201,7 +216,9 @@ fn a_decorated_map_draws_cheaply() {
             .disable::<bevy::audio::AudioPlugin>()
             .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() }),
     )
-    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / std::env::var("RC_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0),
+    )))
     .insert_non_send(EngineState::new(tree))
     // A fixed level, so slow frames here don't turn things off part way.
     .insert_resource(if std::env::var_os("RC_PHONE").is_some() {
@@ -303,10 +320,12 @@ fn aim_off_screen(
     mut images: ResMut<Assets<Image>>,
     mut cameras: Query<(Entity, &mut Transform), With<CameraRig>>,
     mut done: Local<bool>,
+    time: Res<Time>,
 ) {
+    let walk = if std::env::var_os("RC_WALK").is_some() { time.elapsed_secs() * 16.0 } else { 0.0 };
     for (entity, mut transform) in &mut cameras {
-        *transform =
-            Transform::from_xyz(-60.0, 40.0, -60.0).looking_at(Vec3::new(120.0, 0.0, 120.0), Vec3::Y);
+        *transform = Transform::from_xyz(-60.0 + walk, 40.0, -60.0)
+            .looking_at(Vec3::new(120.0 + walk, 0.0, 120.0), Vec3::Y);
         if !*done {
             let (w, h) = std::env::var("RC_SIZE")
                 .ok()

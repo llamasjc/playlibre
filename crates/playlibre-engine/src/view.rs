@@ -4569,6 +4569,83 @@ struct LightLink(InstanceId, f32);
 /// of the lights drawn.
 const LIGHT_FADE: f32 = 0.3;
 
+type Lamp = (bool, Transform, Color, f32, f32, f32);
+
+fn lamp(tree: &InstanceTree, light: InstanceId, part: Option<InstanceId>, spot: bool) -> Option<Lamp> {
+    if tree.get_bool(light, Property::Enabled) != Some(true) {
+        return None;
+    }
+    let part = part?;
+    let pos = tree.get_vec3(part, Property::Position)?;
+    let rotation =
+        crate::physics::orientation_quat(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
+    let c = tree.get_color(light, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
+    let brightness = tree.get_number(light, Property::Brightness).unwrap_or(1.0).max(0.0) as f32;
+    let range = tree.get_number(light, Property::Range).unwrap_or(8.0).max(0.0) as f32;
+    if brightness <= 0.0 || range <= 0.0 {
+        return None;
+    }
+    let angle = tree.get_number(light, Property::Angle).unwrap_or(90.0) as f32;
+    let transform = Transform::from_translation(to_bevy(pos)).with_rotation(rotation);
+    Some((spot, transform, Color::srgb(c.r, c.g, c.b), brightness, range, angle))
+}
+
+#[derive(Default)]
+struct Lamps {
+    tree: usize,
+    epochs: (u64, u64),
+    read: (usize, usize),
+    all: Vec<(InstanceId, Option<InstanceId>, Option<Lamp>)>,
+    at: HashMap<InstanceId, Vec<usize>>,
+    picked: Option<(Option<Vec3>, usize, f32)>,
+    fading: bool,
+}
+
+impl Lamps {
+    fn refresh(&mut self, tree: &InstanceTree) -> bool {
+        let points = tree.descendants_of_class(tree.workspace(), ClassKind::PointLight);
+        let spots = tree.descendants_of_class(tree.workspace(), ClassKind::SpotLight);
+        let first_spot = points.len();
+        let at = std::ptr::from_ref(tree) as usize;
+        let (touch_epoch, touched) = tree.touched_since(self.read.0);
+        let (move_epoch, moved) = tree.moved_since(self.read.1);
+        self.read = (tree.touched_len(), tree.moved_len());
+        let epochs = (tree.touched_epoch(), tree.moved_epoch());
+        let parent = |id| tree.parent(id).ok().flatten();
+        let ids = || points.iter().chain(&spots).copied();
+        let same = self.tree == at
+            && self.epochs == epochs
+            && epochs == (touch_epoch, move_epoch)
+            && self.all.len() == first_spot + spots.len()
+            && self.all.iter().zip(ids()).all(|(l, id)| l.0 == id && l.1 == parent(id));
+        if !same {
+            (self.tree, self.epochs) = (at, epochs);
+            self.all.clear();
+            self.at.clear();
+            for (i, id) in ids().enumerate() {
+                let part = parent(id);
+                self.all.push((id, part, lamp(tree, id, part, i >= first_spot)));
+                self.at.entry(id).or_default().push(i);
+                if let Some(part) = part {
+                    self.at.entry(part).or_default().push(i);
+                }
+            }
+            return true;
+        }
+        if self.all.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for i in touched.iter().chain(moved).filter_map(|id| self.at.get(id)).flatten() {
+            let (id, part, was) = &mut self.all[*i];
+            let now = lamp(tree, *id, *part, *i >= first_spot);
+            changed |= *was != now;
+            *was = now;
+        }
+        changed
+    }
+}
+
 /// Puts a Bevy light at every enabled point and spot light inside a part.
 #[allow(clippy::too_many_arguments)]
 fn sync_lights(
@@ -4580,45 +4657,27 @@ fn sync_lights(
     quality: Res<GraphicsQuality>,
     time: Res<Time>,
     mut dropped: Local<HashSet<InstanceId>>,
+    mut lamps: Local<Lamps>,
 ) {
+    let changed = lamps.refresh(&engine.tree.borrow());
+    let eye = cameras.iter().next().map(|t| t.translation());
+    let (most, reach) = (quality.lights(), quality.light_reach());
+    let picked = lamps.picked.is_some_and(|(at, m, r)| {
+        let near = match (at, eye) {
+            (Some(a), Some(b)) => a.distance_squared(b) < 1.0,
+            (a, b) => a == b,
+        };
+        near && m == most && r == reach
+    });
+    if picked && !changed && !lamps.fading {
+        return;
+    }
+    lamps.picked = Some((eye, most, reach));
     let step = time.delta_secs() / LIGHT_FADE;
     let was_dropped = std::mem::take(&mut *dropped);
-    let tree = engine.tree.borrow();
-    let mut wanted: HashMap<InstanceId, (bool, Transform, Color, f32, f32, f32)> = HashMap::new();
-    for class in [ClassKind::PointLight, ClassKind::SpotLight] {
-        for light in tree.descendants_of_class(tree.workspace(), class) {
-            if tree.get_bool(light, Property::Enabled) != Some(true) {
-                continue;
-            }
-            let Some(part) = tree.parent(light).ok().flatten() else { continue };
-            let Some(pos) = tree.get_vec3(part, Property::Position) else { continue };
-            let rotation = crate::physics::orientation_quat(
-                tree.get_vec3(part, Property::Orientation).unwrap_or_default(),
-            );
-            let c = tree.get_color(light, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
-            let brightness = tree.get_number(light, Property::Brightness).unwrap_or(1.0).max(0.0) as f32;
-            let range = tree.get_number(light, Property::Range).unwrap_or(8.0).max(0.0) as f32;
-            if brightness <= 0.0 || range <= 0.0 {
-                continue;
-            }
-            let angle = tree.get_number(light, Property::Angle).unwrap_or(90.0) as f32;
-            let transform = Transform::from_translation(to_bevy(pos)).with_rotation(rotation);
-            wanted.insert(
-                light,
-                (
-                    class == ClassKind::SpotLight,
-                    transform,
-                    Color::srgb(c.r, c.g, c.b),
-                    brightness,
-                    range,
-                    angle,
-                ),
-            );
-        }
-    }
-    let eye = cameras.iter().next().map(|t| t.translation());
+    let mut wanted: HashMap<InstanceId, Lamp> =
+        lamps.all.iter().filter_map(|(id, _, look)| Some((*id, (*look)?))).collect();
     if let Some(eye) = eye {
-        let reach = quality.light_reach();
         wanted.retain(|id, w| {
             let keep = w.1.translation.distance(eye) < w.4 + reach;
             if !keep {
@@ -4627,7 +4686,6 @@ fn sync_lights(
             keep
         });
     }
-    let most = quality.lights();
     if wanted.len() > most {
         let eye = eye.unwrap_or(Vec3::ZERO);
         // Lights already shown keep their place against ones only a little
@@ -4643,6 +4701,7 @@ fn sync_lights(
         dropped.extend(near.drain(most.min(near.len())..).map(|l| l.0));
         wanted.extend(near);
     }
+    let mut fading = false;
     // Brightness 1 lights the edge of the range about as much as a dim room.
     let intensity = |brightness: f32, range: f32| brightness * 4_000.0 * range.max(1.0).powi(2);
     for (entity, mut link, mut light, mut transform) in &mut points {
@@ -4650,6 +4709,7 @@ fn sync_lights(
             Some((false, t, color, brightness, range, _)) => {
                 wanted.remove(&link.0);
                 link.1 = (link.1 + step).min(1.0);
+                fading |= link.1 < 1.0;
                 let i = intensity(brightness, range) * link.1;
                 if light.color != color || light.intensity != i || light.range != range {
                     light.color = color;
@@ -4665,6 +4725,7 @@ fn sync_lights(
                     commands.entity(entity).despawn();
                 } else {
                     light.intensity *= link.1 / was;
+                    fading = true;
                 }
             }
         }
@@ -4674,6 +4735,7 @@ fn sync_lights(
             Some((true, t, color, brightness, range, angle)) => {
                 wanted.remove(&link.0);
                 link.1 = (link.1 + step).min(1.0);
+                fading |= link.1 < 1.0;
                 let i = intensity(brightness, range) * link.1;
                 let outer = (angle / 2.0).to_radians().min(1.5);
                 if light.color != color
@@ -4696,12 +4758,14 @@ fn sync_lights(
                     commands.entity(entity).despawn();
                 } else {
                     light.intensity *= link.1 / was;
+                    fading = true;
                 }
             }
         }
     }
     for (id, (spot, transform, color, brightness, range, angle)) in wanted {
         let first = if was_dropped.contains(&id) { step.min(1.0) } else { 1.0 };
+        fading |= first < 1.0;
         if spot {
             let outer = (angle / 2.0).to_radians().min(1.5);
             commands.spawn((
@@ -4731,6 +4795,7 @@ fn sync_lights(
             ));
         }
     }
+    lamps.fading = fading;
 }
 
 /// Marks the glowing ball drawn for an explosion.
@@ -5683,6 +5748,42 @@ mod tests {
         }
         assert_eq!(fixed.level, 1);
         assert!(!fixed.shadows() && !fixed.smoothing() && fixed.lights() == 0);
+    }
+
+    #[test]
+    fn lamps_follow_the_tree() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut lights = Vec::new();
+        for class in [ClassKind::PointLight, ClassKind::SpotLight, ClassKind::PointLight] {
+            let part = tree.create(ClassKind::Part, "Lamp").unwrap();
+            tree.set_parent(part, Some(ws)).unwrap();
+            let light = tree.create(class, "Light").unwrap();
+            tree.set_parent(light, Some(part)).unwrap();
+            lights.push((part, light));
+        }
+        let mut lamps = Lamps::default();
+        let mut check = |tree: &InstanceTree, changes: bool| {
+            assert_eq!(lamps.refresh(tree), changes);
+            let mut fresh = Lamps::default();
+            fresh.refresh(tree);
+            assert_eq!(lamps.all, fresh.all);
+            assert!(!lamps.refresh(tree));
+        };
+        check(&tree, true);
+        let up = PropertyValue::Vec3(playlibre_instance::Vec3::new(0.0, 9.0, 0.0));
+        tree.set(lights[1].0, Property::Position, up).unwrap();
+        check(&tree, true);
+        tree.set(lights[2].1, Property::Range, PropertyValue::Number(20.0)).unwrap();
+        check(&tree, true);
+        tree.set(lights[0].1, Property::Enabled, PropertyValue::Bool(false)).unwrap();
+        check(&tree, true);
+        tree.set(lights[0].1, Property::Name, PropertyValue::String("Off".into())).unwrap();
+        check(&tree, false);
+        tree.set_parent(lights[2].1, Some(lights[1].0)).unwrap();
+        check(&tree, true);
+        tree.destroy(lights[1].1).unwrap();
+        check(&tree, true);
     }
 
     #[test]

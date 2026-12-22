@@ -24,7 +24,7 @@ impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Emitters>()
             .init_resource::<StageMaterials>()
-            .add_plugins(crate::shadow_fade::ShadowFadePlugin)
+            .add_plugins(crate::light_shaders::LightShadersPlugin)
             .add_systems(Startup, setup_effect_meshes)
             .add_systems(Update, update_particles.after(EngineSet::Sync));
         crate::highlights::build(app);

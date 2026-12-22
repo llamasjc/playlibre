@@ -22,6 +22,22 @@ const SUN_LIGHT_FACING: &str = "        var light_contrib = vec3(0.0);
             light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
         }";
 
+const RANGE: (&str, &str) = (
+    "    let L = normalize(light_to_frag);\n    let distance_square = dot(light_to_frag, light_to_frag);\n    let distance = sqrt(distance_square);\n    let rangeAttenuation",
+    "    let distance_square = dot(light_to_frag, light_to_frag);\n    if (distance_square * (*light).color_inverse_square_range.w >= 1.0) {\n        return vec3<f32>(0.0);\n    }\n    let L = normalize(light_to_frag);\n    let distance = sqrt(distance_square);\n    let rangeAttenuation",
+);
+
+const CONE: [(&str, &str); 2] = [
+    (
+        "    // reuse the point light calculations\n    let point_light = point_light(light_id, input, enable_diffuse, false);\n",
+        "",
+    ),
+    (
+        "    let spot_attenuation = attenuation * attenuation;\n",
+        "    let spot_attenuation = attenuation * attenuation;\n    if (spot_attenuation <= 0.0) {\n        return vec3<f32>(0.0);\n    }\n    let point_light = point_light(light_id, input, enable_diffuse, false);\n",
+    ),
+];
+
 /// Changes to one of Bevy's shader files, found by a line of it. Its changes
 /// lean on each other, so they are made together or not at all.
 struct Patch {
@@ -29,9 +45,10 @@ struct Patch {
     changes: &'static [(&'static str, &'static str)],
 }
 
-const PATCHES: [Patch; 2] = [
+const PATCHES: [Patch; 3] = [
     Patch { mark: MARK, changes: &[(END, FADED)] },
     Patch { mark: SUN_LIGHT, changes: &[(SUN, SUN_FACING), (SUN_LIGHT, SUN_LIGHT_FACING)] },
+    Patch { mark: "fn getDistanceAttenuation(", changes: &[RANGE, CONE[0], CONE[1]] },
 ];
 
 impl Patch {
@@ -50,18 +67,18 @@ impl Patch {
     }
 }
 
-pub(crate) struct ShadowFadePlugin;
+pub(crate) struct LightShadersPlugin;
 
-impl Plugin for ShadowFadePlugin {
+impl Plugin for LightShadersPlugin {
     fn build(&self, app: &mut App) {
         if app.world().get_resource::<Assets<Shader>>().is_none() {
             return;
         }
-        app.add_systems(Update, fade);
+        app.add_systems(Update, patch);
     }
 }
 
-fn fade(mut shaders: ResMut<Assets<Shader>>, mut done: Local<[bool; PATCHES.len()]>) {
+fn patch(mut shaders: ResMut<Assets<Shader>>, mut done: Local<[bool; PATCHES.len()]>) {
     if done.iter().all(|d| *d) {
         return;
     }
@@ -87,9 +104,10 @@ fn fade(mut shaders: ResMut<Assets<Shader>>, mut done: Local<[bool; PATCHES.len(
 mod tests {
     use super::*;
 
-    const SHADERS: [&str; 2] = [
+    const SHADERS: [&str; 3] = [
         include_str!("../../../vendor/bevy_pbr/src/render/shadows.wesl"),
         include_str!("../../../vendor/bevy_pbr/src/render/pbr_functions.wesl"),
+        include_str!("../../../vendor/bevy_pbr/src/render/pbr_lighting.wesl"),
     ];
 
     #[test]
