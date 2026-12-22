@@ -174,17 +174,42 @@ struct Entry {
 /// A terrain chunk's position, in chunks.
 type Chunk = (i32, i32, i32);
 
+/// The fewest loose parts worth sharing out between cores.
 #[cfg(not(target_arch = "wasm32"))]
-fn start_workers() {
+const MANY_LOOSE: usize = 256;
+
+/// The threads a step with `loose` loose parts runs on. The solver hands
+/// even the smallest job to its pool and waits, several times a step, and
+/// on a busy computer each wait can take longer than the whole step: a
+/// step with few loose parts runs on the calling thread instead, as a pool
+/// of just that thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn threads_for(loose: usize) -> Option<std::sync::Arc<rapier3d::rayon::ThreadPool>> {
     use playlibre_script::cores;
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        let _ = rapier3d::rayon::ThreadPoolBuilder::new()
-            .num_threads(cores::fast_count())
-            .thread_name(|i| format!("physics-{i}"))
-            .start_handler(|_| cores::stay_fast())
-            .build_global();
-    });
+    use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
+    use std::sync::{Arc, OnceLock};
+    type Pool = Option<Arc<ThreadPool>>;
+    static SHARED: OnceLock<Pool> = OnceLock::new();
+    thread_local! {
+        static HERE: Pool =
+            ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok().map(Arc::new);
+    }
+    if loose < MANY_LOOSE
+        && let Some(here) = HERE.with(Clone::clone)
+    {
+        return Some(here);
+    }
+    SHARED
+        .get_or_init(|| {
+            ThreadPoolBuilder::new()
+                .num_threads(cores::fast_count())
+                .thread_name(|i| format!("physics-{i}"))
+                .start_handler(|_| cores::stay_fast())
+                .build()
+                .ok()
+                .map(Arc::new)
+        })
+        .clone()
 }
 
 /// The simulated world.
@@ -458,8 +483,6 @@ impl Rigid {
         // Fast things are caught by looking ahead along how they move
         // (soft CCD), not by stopping them dead where they would hit.
         p.max_ccd_substeps = 0;
-        #[cfg(not(target_arch = "wasm32"))]
-        start_workers();
     }
 
     fn remove_entry(&mut self, id: InstanceId) {
@@ -888,6 +911,8 @@ impl Rigid {
         self.world.gravity = RVec::new(0.0, -gravity, 0.0);
         let slices = ((dt * 45.0).ceil() as usize).clamp(1, 4);
         self.world.integration_parameters.dt = dt / slices as f32;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.world.set_thread_pool(threads_for(specs.iter().filter(|s| s.role == Role::Dynamic).count()));
         let filter = Filter { ignored, groups, pairs: Default::default() };
         for k in 1..=slices {
             filter.pairs.store(0, std::sync::atomic::Ordering::Relaxed);
