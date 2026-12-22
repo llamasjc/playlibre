@@ -1457,10 +1457,10 @@ impl ScriptRuntime {
             .iter()
             .flat_map(|lua| {
                 let mut merged: foldhash::HashMap<Rc<str>, (f64, u64)> = Default::default();
-                for (name, secs, runs) in bindings::host(lua).script_time.borrow().values() {
-                    let entry = merged.entry(name.clone()).or_default();
-                    entry.0 += secs;
-                    entry.1 += runs;
+                for time in bindings::host(lua).script_time.borrow().values() {
+                    let entry = merged.entry(time.name.clone()).or_default();
+                    entry.0 += time.seconds.get();
+                    entry.1 += time.runs.get();
                 }
                 merged.into_iter().map(|(k, v)| (k.to_string(), v.0, v.1)).collect::<Vec<_>>()
             })
