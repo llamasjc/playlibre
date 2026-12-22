@@ -94,6 +94,7 @@ debug = false
 
 # mlua with a cheap interrupt check (see vendor/mlua/Cargo.toml).
 [patch.crates-io]
+bevy_pbr = { path = "vendor/bevy_pbr" }
 bevy_render = { path = "vendor/bevy_render" }
 mlua = { path = "vendor/mlua" }
 luau0-src = { path = "vendor/luau0-src" }
