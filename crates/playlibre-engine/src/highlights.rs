@@ -10,7 +10,7 @@ use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::tonemapping;
-use bevy::ecs::entity::EntityHash;
+use bevy::ecs::entity::{EntityHash, EntityHashSet};
 use bevy::ecs::system::SystemParamItem;
 use bevy::ecs::system::lifetimeless::SRes;
 use bevy::math::FloatOrd;
@@ -58,6 +58,7 @@ use bevy::shader::Shader;
 use nonmax::NonMaxU32;
 use playlibre_instance::{ClassKind, InstanceId, Property};
 
+use crate::part_changes::{FILE, MESH, PLACE, PartChanges, SHAPE, SURFACE};
 use crate::view::{EngineState, PartEntities, PartLink, PartMeshes};
 
 pub(crate) const SLOTS: usize = 32;
@@ -98,19 +99,23 @@ struct Kept {
     slots: Vec<(InstanceId, bool, Vec<InstanceId>)>,
     /// The highlights and their parts, and the parts' drawn entities.
     watched: HashSet<InstanceId>,
-    drawn: Vec<Entity>,
+    drawn: EntityHashSet,
     /// Parts that had no drawn entity yet (copied from the tree instead).
     undrawn: Vec<InstanceId>,
     valid: bool,
 }
 
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<HighlightLooks>().init_resource::<Pieces>().init_resource::<Kept>().add_systems(
-        PostUpdate,
-        sync_highlights
-            .after(crate::clusters::cluster_parts)
-            .before(bevy::transform::TransformSystems::Propagate),
-    );
+    app.init_resource::<PartChanges>()
+        .init_resource::<HighlightLooks>()
+        .init_resource::<Pieces>()
+        .init_resource::<Kept>()
+        .add_systems(
+            PostUpdate,
+            sync_highlights
+                .after(crate::clusters::cluster_parts)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
     if app.get_sub_app(RenderApp).is_none() {
         return;
     }
@@ -154,7 +159,6 @@ fn linear(c: Vec3, transparency: f32) -> Vec4 {
 }
 
 type PartView = (&'static Mesh3d, &'static Transform, Has<SkinnedMesh>);
-type Moved = (With<PartLink>, Or<(Changed<Transform>, Changed<Mesh3d>)>);
 
 #[allow(clippy::too_many_arguments)]
 fn sync_highlights(
@@ -163,7 +167,7 @@ fn sync_highlights(
     entities: Option<Res<PartEntities>>,
     drawn: Query<PartView, With<PartLink>>,
     mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
-    moved: Query<(), Moved>,
+    changes: Res<PartChanges>,
     mut pieces: ResMut<Pieces>,
     mut looks: ResMut<HighlightLooks>,
     mut kept: ResMut<Kept>,
@@ -245,14 +249,14 @@ fn sync_highlights(
         && kept.epoch == epoch
         && kept.slots == slots
         && !touched.iter().any(|id| kept.watched.contains(id))
-        && !kept.drawn.iter().any(|e| moved.contains(*e))
+        && !changes.of(PLACE | MESH | SHAPE | FILE | SURFACE).any(|e| kept.drawn.contains(&e))
         && !kept.undrawn.iter().any(|p| entities.as_ref().is_some_and(|e| e.0.contains_key(p)));
     kept.read = read;
     if same {
         return;
     }
     let mut watched: HashSet<InstanceId> = HashSet::new();
-    let mut watched_drawn: Vec<Entity> = Vec::new();
+    let mut watched_drawn = EntityHashSet::default();
     let mut undrawn: Vec<InstanceId> = Vec::new();
     let mut seen: HashSet<(InstanceId, InstanceId)> = HashSet::new();
     for (i, (id, occluded, parts)) in slots.iter().enumerate() {
@@ -262,7 +266,9 @@ fn sync_highlights(
         for &part in parts {
             watched.insert(part);
             match entities.as_ref().and_then(|e| e.0.get(&part)) {
-                Some(e) => watched_drawn.push(*e),
+                Some(e) => {
+                    watched_drawn.insert(*e);
+                }
                 None => undrawn.push(part),
             }
             if tree.get_number(part, Property::Transparency).unwrap_or(0.0) >= 0.99 {

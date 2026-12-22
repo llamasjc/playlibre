@@ -40,6 +40,8 @@ pub mod labels;
 mod lane;
 pub mod mesh_files;
 pub mod movers;
+#[cfg(feature = "view")]
+mod moving;
 pub mod net;
 pub mod npc;
 #[cfg(feature = "view")]

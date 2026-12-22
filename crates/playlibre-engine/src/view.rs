@@ -1178,9 +1178,10 @@ fn sync_parts(
                     mesh_texture,
                     surface,
                 );
+                let placed = crate::moving::first_place(&transform);
                 let entity = match (dress.first_look(&appearance, shape), anchored) {
-                    (Some(look), true) => commands.spawn((pieces, look, PartAnchored)),
-                    (Some(look), false) => commands.spawn((pieces, look)),
+                    (Some(look), true) => commands.spawn((pieces, look, placed, PartAnchored)),
+                    (Some(look), false) => commands.spawn((pieces, look, placed)),
                     (None, true) => commands.spawn((pieces, PartAnchored)),
                     (None, false) => commands.spawn(pieces),
                 }
@@ -1279,6 +1280,7 @@ impl Plugin for RenderPlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        crate::moving::build(app);
         crate::ready::add(app);
         crate::schedules::build(app);
     }
