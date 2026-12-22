@@ -38,6 +38,8 @@ pub mod hinge;
 mod kept_joints;
 pub mod labels;
 mod lane;
+#[cfg(feature = "view")]
+mod light_shaders;
 pub mod mesh_files;
 pub mod movers;
 #[cfg(feature = "view")]
@@ -68,8 +70,6 @@ pub mod seat;
 mod seen;
 pub mod sensors;
 pub mod session;
-#[cfg(feature = "view")]
-mod shadow_fade;
 #[cfg(feature = "view")]
 pub mod skins;
 #[cfg(feature = "view")]
