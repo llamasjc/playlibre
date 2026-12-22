@@ -7,7 +7,8 @@
 //! graphics level and the picture size, `VC_SHOT=view.png` saves the last frame.
 //! `VC_WALL=-30` stands a big wall across the view at that Z (most of the
 //! factory behind it), to see what hidden things cost. `VC_NO_OCCLUSION=1`
-//! draws without occlusion culling.
+//! draws without occlusion culling. `VC_PASSES=1` prints each render pass's
+//! time on the graphics card (or on what stands in for one).
 
 use std::time::{Duration, Instant};
 
@@ -130,6 +131,19 @@ fn a_big_place_plays_smoothly() {
         drawn.len(),
         playlibre_engine::occlusion::hidden(),
     );
+    if let Some(store) = app.world().get_resource::<bevy::diagnostic::DiagnosticsStore>() {
+        let mut passes: Vec<(f64, &str)> = store
+            .iter()
+            .filter_map(|d| {
+                Some((d, d.path().as_str().strip_prefix("render/")?.strip_suffix("/elapsed_gpu")?))
+            })
+            .filter_map(|(d, name)| Some((d.average()?, name)))
+            .collect();
+        passes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (ms, name) in passes {
+            println!("  {name}: {ms:.2} ms");
+        }
+    }
     if let Some(path) = std::env::var_os("VC_SHOT") {
         let target = app.world().resource::<view::Target>().0.clone();
         app.world_mut()

@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
@@ -111,12 +111,43 @@ pub fn passes() -> Vec<Pass> {
     PASSES.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
+/// All the graphics card's timed work in a frame, in milliseconds. A pass
+/// timed inside another (`fxaa/fxaa`) is already in the outer one.
+pub fn gpu_total(passes: &[Pass]) -> f64 {
+    let inside = |name: &str| {
+        name.rsplit_once('/')
+            .is_some_and(|(outer, _)| passes.iter().any(|p| p.name == outer && p.gpu.is_some()))
+    };
+    passes.iter().filter(|p| !inside(&p.name)).filter_map(|p| p.gpu).sum()
+}
+
+/// How far back a pass's times count.
+const RECENT: Duration = Duration::from_secs(5);
+/// A pass not drawn for this long is off now, and left out.
+const GONE: Duration = Duration::from_secs(2);
+
+/// The average of a pass's times over the last seconds before `newest`, the
+/// last time any pass was drawn; `None` for an effect since turned off.
+fn recent_average(times: impl Iterator<Item = (Instant, f64)>, newest: Instant) -> Option<f64> {
+    let (mut sum, mut count, mut last) = (0.0, 0u32, None);
+    for (at, ms) in times {
+        if ms.is_finite() && newest.saturating_duration_since(at) <= RECENT {
+            sum += ms;
+            count += 1;
+            last = last.max(Some(at));
+        }
+    }
+    (newest.saturating_duration_since(last?) <= GONE).then(|| sum / f64::from(count))
+}
+
 fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
     *frames += 1;
     if !(*frames).is_multiple_of(30) {
         return;
     }
     let Some(store) = store else { return };
+    let timed = store.iter().filter(|d| d.path().as_str().starts_with("render/"));
+    let Some(newest) = timed.filter_map(|d| d.measurement().map(|m| m.time)).max() else { return };
     let mut passes: Vec<Pass> = Vec::new();
     for d in store.iter() {
         let path = d.path().as_str();
@@ -128,7 +159,7 @@ fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
         } else {
             continue;
         };
-        let Some(ms) = d.average() else { continue };
+        let Some(ms) = recent_average(d.measurements().map(|m| (m.time, m.value)), newest) else { continue };
         let at = match passes.iter().position(|p| p.name == name) {
             Some(i) => i,
             None => {
@@ -159,4 +190,32 @@ fn count_drawn(meshes: Query<&ViewVisibility, With<Mesh3d>>, mut frames: Local<u
     }
     let n = meshes.iter().filter(|v| v.get()).count();
     DRAWN.store(n as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_effect_turned_off_leaves_the_report() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let ssao = [(at(0), 13.0), (at(1), 14.0)];
+        assert_eq!(recent_average(ssao.into_iter(), at(1)), Some(13.5));
+        assert_eq!(recent_average(ssao.into_iter(), at(4)), None);
+        let bloom = [(at(0), 9.0), (at(7), 1.0), (at(8), 2.0), (at(9), f64::NAN)];
+        assert_eq!(recent_average(bloom.into_iter(), at(9)), Some(1.5), "old times don't count");
+    }
+
+    #[test]
+    fn a_pass_inside_another_counts_once() {
+        let pass = |name: &str, gpu| Pass { name: name.into(), cpu: 0.0, gpu };
+        let passes = [
+            pass("fxaa", Some(0.2)),
+            pass("fxaa/fxaa", Some(0.2)),
+            pass("post/alone", Some(0.5)),
+            pass("clustering", None),
+        ];
+        assert!((gpu_total(&passes) - 0.7).abs() < 1e-9);
+    }
 }

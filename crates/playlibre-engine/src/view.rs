@@ -1070,6 +1070,7 @@ impl Plugin for RenderPlugin {
         crate::tint::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
+        crate::corner_shading::build(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -1680,6 +1681,9 @@ impl GraphicsQuality {
     const SETTLE: f32 = 3.0;
     const LOOK_FLOOR: u8 = 3;
     const LOOK_AT: u8 = 3;
+    /// The highest level without corner shading, 4x edge smoothing or the
+    /// biggest shadow maps.
+    const LOOK_PLAIN: u8 = 7;
     const RETRY: f32 = 30.0;
     const RETRY_MAX: f32 = 300.0;
 
@@ -1809,6 +1813,11 @@ impl GraphicsQuality {
             }
             self.level = self.level.saturating_sub(step).max(1);
             self.ceiling = self.level;
+            // The costliest effects go with the first drop, not one by one
+            // after everything else.
+            if self.level <= Self::LOOK_PLAIN {
+                self.look = self.look.map(|l| l.min(Self::LOOK_PLAIN));
+            }
             self.since_drop = 0.0;
             self.since_climb = None;
             self.hold(Self::SETTLE);
@@ -5247,6 +5256,27 @@ mod tests {
         }
         assert!(!q.shadows());
         assert!(q.render_share() >= 0.6, "{}", q.render_share());
+    }
+
+    #[test]
+    fn auto_quality_soon_drops_the_costliest_effects() {
+        // Automatic picked while the graphics were at the top.
+        let mut q = GraphicsQuality::new(true, 10);
+        q.look = Some(10);
+        assert!(q.ambient_occlusion());
+        let mut seconds = 0.0;
+        while q.ambient_occlusion() && seconds < 60.0 {
+            q.frame(0.3);
+            seconds += 0.3;
+        }
+        assert!(seconds < 12.0, "{seconds}");
+        assert!(!q.msaa() && q.shadows(), "nothing dearer takes its place");
+        // Picked by hand, the top level keeps them however slow it runs.
+        let mut q = GraphicsQuality::new(false, 10);
+        for _ in 0..200 {
+            q.frame(0.3);
+        }
+        assert!(q.ambient_occlusion());
     }
 
     #[test]
