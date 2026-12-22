@@ -738,7 +738,8 @@ fn open(args: Vec<String>) {
                     // iPhones and iPads: no status bar, the home bar fades away
                     // while playing, and swipes in from an edge reach the game
                     // first (a second swipe still goes home), as in other games.
-                    present_mode: present_mode(),
+                    present_mode: present_mode(vsync()),
+                    desired_maximum_frame_latency: frame_latency(vsync()),
                     prefers_status_bar_hidden: MOBILE,
                     prefers_home_indicator_hidden: MOBILE,
                     preferred_screen_edges_deferring_system_gestures: if MOBILE {
@@ -920,19 +921,33 @@ pub(crate) fn save_vsync(on: bool) {
 }
 
 #[cfg(feature = "app")]
-fn present_mode() -> bevy::window::PresentMode {
+fn present_mode(vsync: bool) -> bevy::window::PresentMode {
     // Mailbox shows the newest finished frame at each refresh without
     // tearing; where the driver lacks it, Bevy falls back to drawing
     // straight away (Immediate), then to VSync.
-    if vsync() { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+    if vsync { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+}
+
+/// How many frames may be on their way to the screen; the window gets one
+/// picture more than that to draw into. `None` leaves it at Bevy's 2.
+///
+/// On Windows, asking for the next picture waits until one is free. With
+/// VSync off, one of the usual three is on the screen, one waits for the
+/// screen and the card is still drawing the third, so each frame would have
+/// to wait for the card to finish the one before. A fourth lets the two
+/// work side by side.
+#[cfg(feature = "app")]
+fn frame_latency(vsync: bool) -> Option<std::num::NonZero<u32>> {
+    if cfg!(windows) && !vsync { std::num::NonZero::new(3) } else { None }
 }
 
 #[cfg(feature = "app")]
 fn apply_vsync(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
-    let mode = present_mode();
+    let mode = present_mode(vsync());
     for mut window in &mut windows {
         if window.present_mode != mode {
             window.present_mode = mode;
+            window.desired_maximum_frame_latency = frame_latency(vsync());
         }
     }
 }

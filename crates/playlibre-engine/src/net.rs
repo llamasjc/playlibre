@@ -1130,6 +1130,7 @@ pub(crate) struct Hosting {
     rewind: crate::rewind::Rewind,
     /// The moment this step's moves are stamped with (see [`step_stamp`]).
     stamp: Option<f64>,
+    sends: SendClock,
 }
 
 impl Drop for Hosting {
@@ -1595,6 +1596,39 @@ const GLIDE_JUMP: f32 = 40.0;
 const PARTS_EVERY: Duration = Duration::from_millis(30);
 const PARTS_FULL_EVERY: Duration = Duration::from_secs(1);
 const PARTS_PER_MESSAGE: usize = 5;
+
+/// How often a host sends joined computers what changed, at most, in
+/// seconds. A dedicated server steps 60 times a second and sends every step,
+/// so this is a little less than that. A host's own screen can draw several
+/// times as fast, and looking through the game for changes every one of
+/// those frames would slow it down for nothing.
+const SEND_EVERY: f32 = 1.0 / 64.0;
+
+/// Counts the time since the last send. Gives back how much game time the
+/// send that is due now covers, if one is.
+#[derive(Debug, Default)]
+struct SendClock {
+    /// Time since the last send.
+    since: f32,
+    /// Time not yet made up for with a send (or, below 0, sent ahead of), so
+    /// that frames that don't fit [`SEND_EVERY`] evenly still get that many
+    /// sends a second.
+    owed: f32,
+}
+
+impl SendClock {
+    fn due(&mut self, dt: f32) -> Option<f32> {
+        self.since += dt;
+        self.owed += dt;
+        // A little early will do: a server's steps are never all exactly as
+        // long, and one that came a moment short must not go unsent.
+        if self.owed < SEND_EVERY * 0.75 {
+            return None;
+        }
+        self.owed = (self.owed - SEND_EVERY).min(SEND_EVERY / 2.0);
+        Some(std::mem::take(&mut self.since))
+    }
+}
 
 /// Something a joined player did, for the host to act on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3777,6 +3811,7 @@ impl PlaySession {
             clock_told: None,
             rewind: Default::default(),
             stamp: None,
+            sends: SendClock::default(),
         }));
         Ok(session)
     }
@@ -4736,8 +4771,11 @@ impl PlaySession {
         }
     }
 
-    /// Sends joined computers what changed this step and what scripts sent them.
+    /// Sends joined computers what changed since the last time and what
+    /// scripts sent them, every [`SEND_EVERY`] at most.
     pub(crate) fn serve_outgoing(&mut self, dt: f32) {
+        let Link::Host(host) = &mut self.link else { return };
+        let Some(dt) = host.sends.due(dt) else { return };
         let Link::Host(mut host) = std::mem::take(&mut self.link) else { return };
         host.stamp = Some(step_stamp(host.stamp, f64::from(dt)));
         let tree = self.runtime.tree().clone();
@@ -6072,6 +6110,32 @@ mod tests {
             .unwrap();
         tree.set_parent(script, Some(model)).unwrap();
         tree
+    }
+
+    /// However fast the host's screen draws, joined computers are sent the
+    /// changes at most 64 times a second, and no time goes missing.
+    #[test]
+    fn hosts_send_no_oftener_than_servers() {
+        for fps in [30.0f32, 60.0, 75.0, 144.0, 300.0] {
+            let mut clock = SendClock::default();
+            let mut covered = 0.0;
+            let mut sends = 0;
+            for _ in 0..(fps as usize * 10) {
+                if let Some(dt) = clock.due(1.0 / fps) {
+                    covered += dt;
+                    sends += 1;
+                }
+            }
+            let expected = fps.min(64.0) * 10.0;
+            assert!((sends as f32 / expected - 1.0).abs() <= 0.01, "{sends} sends in 10 s at {fps} fps");
+            assert!((covered - 10.0).abs() < 0.05, "{covered} s covered at {fps} fps");
+        }
+        // A server's uneven steps are all sent.
+        let mut clock = SendClock::default();
+        for step in 0..600 {
+            let uneven = if step % 2 == 0 { 0.0145 } else { 0.0188 };
+            assert!(clock.due(uneven).is_some(), "step {step}");
+        }
     }
 
     #[test]
