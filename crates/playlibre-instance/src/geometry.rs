@@ -156,14 +156,8 @@ fn boxes_overlap(ca: Vec3, ra: Rotation, ha: Vec3, cb: Vec3, rb: Rotation, hb: V
             |axes: &[Vec3; 3], e: &[f32; 3]| (0..3).map(|i| e[i] * axes[i].dot(axis).abs()).sum::<f32>();
         gap.dot(axis).abs() > reach(&a, &ea) + reach(&b, &eb) + 1e-4
     };
-    let mut axes = a.to_vec();
-    axes.extend(b);
-    for i in a {
-        for j in b {
-            axes.push(i.cross(j));
-        }
-    }
-    !axes.into_iter().any(separates)
+    let crossed = a.into_iter().flat_map(|i| b.into_iter().map(move |j| i.cross(j)));
+    !a.into_iter().chain(b).chain(crossed).any(separates)
 }
 
 /// Every part in the workspace that `keep` accepts and that overlaps
@@ -191,7 +185,7 @@ fn ray_shape(shape: PartShape, half: Vec3, o: Vec3, d: Vec3) -> Option<(f32, Vec
     match shape {
         PartShape::Ball => ray_sphere(half.x.min(half.y).min(half.z), o, d),
         PartShape::Cylinder => ray_cylinder(half.x, half.y.min(half.z), o, d),
-        PartShape::Block => ray_planes(&box_planes(half), o, d),
+        PartShape::Block => ray_box(half, o, d),
         PartShape::Wedge => {
             let mut planes = box_planes(half).to_vec();
             // Drop the top and front faces; the slope replaces both.
@@ -213,6 +207,35 @@ fn box_planes(half: Vec3) -> [(Vec3, f32); 6] {
         (Vec3::new(0.0, 0.0, 1.0), half.z),
         (Vec3::new(0.0, 0.0, -1.0), half.z),
     ]
+}
+
+/// [`ray_planes`] with [`box_planes`].
+fn ray_box(half: Vec3, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+    let (mut near, mut far) = (f32::NEG_INFINITY, f32::INFINITY);
+    let mut face = (0, 0.0);
+    for (axis, (h, o, d)) in
+        [(half.x, o.x, d.x), (half.y, o.y, d.y), (half.z, o.z, d.z)].into_iter().enumerate()
+    {
+        if d.abs() < 1e-9 {
+            if o - h > 0.0 || -o - h > 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let side = -d.signum();
+        let t = (h - o * side) / (d * side);
+        if t > near {
+            near = t;
+            face = (axis, side);
+        }
+        far = far.min((h + o * side) / (-d * side));
+    }
+    let normal = match face {
+        (0, side) => Vec3::new(side, 0.0, 0.0),
+        (1, side) => Vec3::new(0.0, side, 0.0),
+        (_, side) => Vec3::new(0.0, 0.0, side),
+    };
+    (near <= far && near >= 0.0).then_some((near, normal))
 }
 
 /// A ray against the convex shape where every `n · p <= offset`.
@@ -1158,8 +1181,11 @@ impl PartIndex {
     /// vector `dir` for `reach` studs, roughly nearest first.
     pub fn along_ray(&self, origin: Vec3, dir: Vec3, reach: f32) -> Vec<InstanceId> {
         let mut out = Vec::new();
+        let mut seen = foldhash::HashSet::default();
         self.visit_ray(origin, dir, reach, |part, _| {
-            out.push(part);
+            if seen.insert(part) {
+                out.push(part);
+            }
             true
         });
         out
@@ -1168,8 +1194,9 @@ impl PartIndex {
     /// Hands `visit` each part that might be along the ray (as
     /// [`along_ray`](Self::along_ray)), with how far along the ray the cell
     /// it was found in starts, nearest cells first. Stops once `visit`
-    /// returns false. A part is in every cell it overlaps, so once a hit is
-    /// nearer than where a cell starts, nothing further on can be nearer.
+    /// returns false; a part may come more than once. A part is in every cell
+    /// it overlaps, so once a hit is nearer than where a cell starts, nothing
+    /// further on can be nearer.
     pub fn visit_ray(&self, origin: Vec3, dir: Vec3, reach: f32, visit: impl FnMut(InstanceId, f32) -> bool) {
         self.visit_ray_with(origin, dir, reach, false, visit);
     }
@@ -1199,27 +1226,8 @@ impl PartIndex {
                 return;
             }
         }
-        thread_local! {
-            static SEEN: std::cell::Cell<foldhash::HashSet<InstanceId>> = Default::default();
-        }
-        let mut seen = SEEN.take();
-        seen.clear();
-        self.walk_ray(origin, dir, reach, close, &mut seen, visit);
-        if seen.capacity() <= 1 << 14 {
-            SEEN.set(seen);
-        }
-    }
-
-    fn walk_ray(
-        &self,
-        origin: Vec3,
-        dir: Vec3,
-        reach: f32,
-        close: bool,
-        seen: &mut foldhash::HashSet<InstanceId>,
-        mut visit: impl FnMut(InstanceId, f32) -> bool,
-    ) {
         let reach = reach.min(1.0e6);
+        let mut lately = [None; 64];
         // Walk the cells the ray passes through, in order (a voxel walk).
         let mut cell = index_cell(origin);
         let step = |d: f32| {
@@ -1255,11 +1263,15 @@ impl PartIndex {
         for _ in 0..max_cells {
             if let Some(list) = self.cells.get(&cell) {
                 for part in list {
-                    if close && self.placed.get(*part).is_some_and(|s| passes(s, origin, dir)) {
-                        continue;
-                    }
-                    if seen.insert(*part) && !visit(*part, entered) {
-                        return;
+                    let last = &mut lately[part.to_bits() as usize & 63];
+                    if *last != Some(*part) {
+                        *last = Some(*part);
+                        if close && self.placed.get(*part).is_some_and(|s| passes(s, origin, dir)) {
+                            continue;
+                        }
+                        if !visit(*part, entered) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1385,6 +1397,26 @@ pub fn raycast_filtered(
     best
 }
 
+/// Whether a part, however it is turned, might reach `region` (with bounds `lo` to `hi`).
+fn near_region(tree: &InstanceTree, part: InstanceId, region: Region, lo: Vec3, hi: Vec3) -> bool {
+    let (Some(pos), Some(size)) =
+        (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Size))
+    else {
+        return false;
+    };
+    let radius = size.length() * 0.5;
+    let gap = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
+    let (gap, reach) = match region {
+        Region::Ball { center, radius: ball } => ((pos - center).length(), radius + ball),
+        Region::Box { .. } => {
+            let gap = Vec3::new(gap(pos.x, lo.x, hi.x), gap(pos.y, lo.y, hi.y), gap(pos.z, lo.z, hi.z));
+            (gap.length(), radius)
+        }
+    };
+    let apart = gap > reach * 1.001 + pos.length() * 1e-5 + 1e-2;
+    !apart
+}
+
 /// [`parts_in`] with an index of where the parts are.
 pub fn parts_in_indexed(
     tree: &InstanceTree,
@@ -1395,17 +1427,18 @@ pub fn parts_in_indexed(
 ) -> Vec<InstanceId> {
     let (lo, hi) = region.bounds();
     let mut candidates = index.near_box(lo, hi);
+    candidates.retain(|part| near_region(tree, *part, region, lo, hi));
     // In the tree's order, as without the index.
-    candidates.sort_by_key(|id| id.to_bits() as u32);
+    candidates.sort_unstable_by_key(|id| (id.to_bits() as u32, id.to_bits()));
+    candidates.dedup();
     let mut found = Vec::new();
     for part in candidates {
         if found.len() >= limit {
             break;
         }
-        if tree.exists(part)
-            && !tree.is_destroyed(part).unwrap_or(true)
-            && keep(part)
+        if !tree.is_destroyed(part).unwrap_or(true)
             && Region::of_part(tree, part).is_some_and(|r| r.overlaps(region))
+            && keep(part)
         {
             found.push(part);
         }
