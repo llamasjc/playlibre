@@ -24,6 +24,7 @@ mod animation;
 mod bindings;
 mod bus;
 mod calls;
+mod cframe_fast;
 mod compat;
 pub mod cores;
 mod debugger;
