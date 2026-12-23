@@ -101,4 +101,5 @@ rapier3d = { path = "vendor/rapier3d" }
 rbx_binary = { path = "vendor/rbx_binary" }
 bevy_ecs = { path = "vendor/bevy_ecs" }
 rbx_types = { path = "vendor/rbx_types" }
+rbx_mesh = { path = "vendor/rbx_mesh" }
 wgpu-hal = { path = "vendor/wgpu-hal" }

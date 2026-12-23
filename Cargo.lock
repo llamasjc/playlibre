@@ -8061,8 +8061,6 @@ dependencies = [
 [[package]]
 name = "rbx_mesh"
 version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4ec9af3319029bbc8b3fc24eb02af030638497f07e822e1ac53845950be8eb"
 dependencies = [
  "binrw",
  "ruzstd 0.8.3",
