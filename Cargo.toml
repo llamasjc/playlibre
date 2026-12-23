@@ -96,6 +96,8 @@ debug = false
 [patch.crates-io]
 bevy_pbr = { path = "vendor/bevy_pbr" }
 bevy_render = { path = "vendor/bevy_render" }
+bevy_core_pipeline = { path = "vendor/bevy_core_pipeline" }
+bevy_post_process = { path = "vendor/bevy_post_process" }
 mlua = { path = "vendor/mlua" }
 luau0-src = { path = "vendor/luau0-src" }
 rbx_binary = { path = "vendor/rbx_binary" }
