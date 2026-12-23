@@ -103,3 +103,4 @@ luau0-src = { path = "vendor/luau0-src" }
 rbx_binary = { path = "vendor/rbx_binary" }
 bevy_ecs = { path = "vendor/bevy_ecs" }
 rbx_types = { path = "vendor/rbx_types" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
