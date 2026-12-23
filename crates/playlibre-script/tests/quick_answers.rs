@@ -697,3 +697,117 @@ fn joints_the_camera_and_tags_answer() {
         ["1, 2, 3 30 4, 5, 6", "false", "true false", "true Vector2", "7, 8, 9", "true false false"]
     );
 }
+
+#[test]
+fn small_values_compare_and_add_up_as_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local v, w = Vector2.new(3, 4), Vector2.new(1, 2)
+        print(v.X, v.Y, v.Magnitude, v.Unit, v + w, v - w, v * w, v / w)
+        print(v * 2, 2 * v, v / 2, 6 / w, v + 1, v:Dot(w), Vector2.new(), Vector2.new(5), Vector2.new("5", 6))
+        print(v == Vector2.new(3, 4), v == w, v ~= w, v == 3, v == UDim2.new())
+        for _, wrong in {
+            function() return v + "a" end,
+            function() return v.Nothing end,
+            function() return v + nil end,
+            function() return Vector2.new({}) end,
+        } do
+            print((pcall(wrong)))
+        end
+        local cf = CFrame.new(1, 2, 3)
+        print(cf == CFrame.new(1, 2, 3), cf == CFrame.new(1, 2, 4), cf == CFrame.Angles(0, 1, 0))
+        print(cf:FuzzyEq(CFrame.new(1, 2, 3.00005)), cf:FuzzyEq(CFrame.new(1, 2, 3.05)),
+            cf:FuzzyEq(CFrame.new(1, 2, 3.05), 0.1), cf:FuzzyEq(cf, nil), (pcall(cf.FuzzyEq, cf, 1)))
+        print(UDim2.new(1, 2, 3, 4) == UDim2.new(1, 2, 3, 4), UDim2.new(1, 2, 3, 4) == UDim2.new(1, 2, 3, 5),
+            UDim.new(1, 2) == UDim.new(1, 2), UDim.new(1, 2) == UDim.new(1, 3))
+        print(Color3.new(1, 0, 0) == Color3.new(1, 0, 0), Color3.new(1, 0, 0) == Color3.new(1, 0, 1))
+        print(Enum.Material.Wood == Enum.Material.Wood, Enum.Material.Wood == Enum.Material.Plastic)
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        print(a == a, a == b, a ~= b, a == nil, a == cf)
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "3 4 5 0.6, 0.8 4, 6 2, 2 3, 8 3, 2",
+            "6, 8 6, 8 1.5, 2 6, 3 4, 5 11 0, 0 5, 0 5, 6",
+            "true false true false false",
+            "false",
+            "true",
+            "false",
+            "false",
+            "true false false",
+            "true false true true false",
+            "true false true false",
+            "true false",
+            "true false",
+            "true false true false false",
+        ]
+    );
+}
+
+#[test]
+fn members_kept_on_the_object_are_set_at_once_and_still_heard() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local sign, other = Instance.new("BillboardGui"), Instance.new("BillboardGui")
+        print(sign.StudsOffsetWorldSpace, other.StudsOffsetWorldSpace)
+        for i = 1, 3 do
+            sign.StudsOffsetWorldSpace = Vector3.new(0, i, 0)
+            print(sign.StudsOffsetWorldSpace, other.StudsOffsetWorldSpace)
+        end
+        local heard = 0
+        other:GetPropertyChangedSignal("StudsOffsetWorldSpace"):Connect(function() heard += 1 end)
+        for i = 1, 3 do other.StudsOffsetWorldSpace = Vector3.new(i, 0, 0) end
+        print(other.StudsOffsetWorldSpace, heard)
+        print((pcall(function() sign.StudsOffsetWorldSpace = 3 end)), sign.StudsOffsetWorldSpace)
+
+        local turn = Instance.new("UIGradient")
+        for i = 1, 3 do turn.Rotation = i * 10 print(turn.Rotation) end
+        for i = 1, 2 do
+            turn.Color = ColorSequence.new(Color3.new(i / 2, 0, 0), Color3.new(0, 1, 0))
+            turn.Transparency = NumberSequence.new(i / 4, 1)
+        end
+        print(turn.Color.Keypoints[1].Value, turn.Transparency.Keypoints[1].Value)
+        "#,
+    );
+    assert_eq!(out[..4], ["0, 0, 0 0, 0, 0", "0, 1, 0 0, 0, 0", "0, 2, 0 0, 0, 0", "0, 3, 0 0, 0, 0"]);
+    assert_eq!(out[4], "3, 0, 0 3");
+    assert_eq!(out[6..], ["10", "20", "30", "1, 0, 0 0.5"]);
+}
+
+#[test]
+fn players_time_and_walking_are_answered_as_before() {
+    let rt = runtime();
+    let root = {
+        let mut tree = rt.tree().borrow_mut();
+        let workspace = tree.workspace();
+        let model = tree.create(ClassKind::Model, "Walker").unwrap();
+        tree.set_parent(model, Some(workspace)).unwrap();
+        let humanoid = tree.create(ClassKind::Humanoid, "Humanoid").unwrap();
+        tree.set_parent(humanoid, Some(model)).unwrap();
+        let root = tree.create(ClassKind::Part, names::character::ROOT_PART).unwrap();
+        tree.set_parent(root, Some(model)).unwrap();
+        root
+    };
+    rt.set_velocities([(root, Vec3::new(3.0, 9.0, 0.0))].into());
+    let out = run(
+        &rt,
+        r#"
+        local walker = workspace.Walker.Humanoid
+        for _ = 1, 2 do print(walker.MoveDirection, Instance.new("Humanoid").MoveDirection) end
+        workspace.Walker.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0.05, 5, 0)
+        print(walker.MoveDirection)
+        local players = game:GetService("Players")
+        print(#players:GetPlayers(), (pcall(function() return workspace:GetPlayers() end)))
+        local a = workspace:GetServerTimeNow()
+        local b = workspace:GetServerTimeNow()
+        print(b >= a, a > 1e9, (pcall(function() return players:GetServerTimeNow() end)))
+        "#,
+    );
+    assert_eq!(out, ["1, 0, 0 0, 0, 0", "1, 0, 0 0, 0, 0", "0, 0, 0", "0 false", "true true false"]);
+}

@@ -233,11 +233,15 @@ unsafe extern "C-unwind" fn get(
                 Some(Answer::Vector(v)) => vector(out, v),
                 Some(Answer::Number(n)) => number(out, n.into()),
                 Some(Answer::CFrame(cf)) => made(out, CFRAME, LuaCFrame(cf)),
-                None => NONE,
+                Some(Answer::Bool(_)) | None => NONE,
             },
             VECTOR2 => match key {
                 b"X" => number(out, value!(LuaVector2).x.into()),
                 b"Y" => number(out, value!(LuaVector2).y.into()),
+                b"Magnitude" => {
+                    let v = value!(LuaVector2);
+                    number(out, v.x.hypot(v.y).into())
+                }
                 _ => NONE,
             },
             UDIM2 => {
@@ -331,19 +335,22 @@ impl<'a> Given<'a> {
     #[inline]
     pub(crate) fn boolean(self) -> Option<bool> {
         // SAFETY: as said.
-        (self.type_ == ffi::LUA_TBOOLEAN).then(|| unsafe { self.value.payload.boolean } != 0)
+        if self.type_ == ffi::LUA_TBOOLEAN { Some(unsafe { self.value.payload.boolean } != 0) } else { None }
     }
 
     #[inline]
     pub(crate) fn number(self) -> Option<f64> {
         // SAFETY: as said.
-        (self.type_ == ffi::LUA_TNUMBER).then(|| unsafe { self.value.payload.number })
+        if self.type_ == ffi::LUA_TNUMBER { Some(unsafe { self.value.payload.number }) } else { None }
     }
 
     #[inline]
     pub(crate) fn vector(self) -> Option<Vec3> {
+        if self.type_ != ffi::LUA_TVECTOR {
+            return None;
+        }
         // SAFETY: as said.
-        let [x, y, z] = (self.type_ == ffi::LUA_TVECTOR).then(|| unsafe { self.value.payload.vector })?;
+        let [x, y, z] = unsafe { self.value.payload.vector };
         Some(Vec3::new(x, y, z))
     }
 

@@ -2010,7 +2010,7 @@ impl UserData for LuaInstance {
                 && !(class == ClassKind::Humanoid
                     && matches!(property, Property::Health | Property::MaxHealth))
                 && !(property == Property::Disabled && is_script_class(class))
-                && class != ClassKind::UIGradient
+                && !crate::effects::is_gradient_end(class, key)
                 && !crate::effects::is_range(property)
                 && (property.enum_kind().is_some()
                     || matches!(

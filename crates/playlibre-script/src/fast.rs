@@ -38,6 +38,9 @@ pub(crate) struct Members {
     children: RefCell<Vec<foldhash::HashSet<Box<[u8]>>>>,
     /// Whether any script listens for a part's `LocalTransparencyModifier`.
     pub(crate) fade_heard: Cell<bool>,
+    /// What scripts listen to for a change of some member that isn't one of
+    /// the saved properties.
+    pub(crate) heard: RefCell<foldhash::HashSet<InstanceId>>,
     kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
     /// The plain properties of `reads` again, by class and the number of
     /// their name (see [`known`]).
@@ -64,7 +67,12 @@ pub(crate) struct Members {
     lists_used: Cell<u64>,
 }
 
-type PlainMember = (Box<str>, Option<PropertyValue>);
+struct PlainMember {
+    class: Box<str>,
+    start: Option<PropertyValue>,
+    /// Whether setting it only keeps the value on the object.
+    settable: bool,
+}
 
 /// From how many objects on what `GetDescendants` gave is remembered, and
 /// for how many of the things asked about last.
@@ -231,26 +239,37 @@ impl Members {
     }
 
     pub(crate) fn knows_plain(&self, class: &str, key: &str) -> bool {
-        self.plain.borrow().get(key.as_bytes()).is_some_and(|of| of.iter().any(|(c, _)| &**c == class))
+        self.plain.borrow().get(key.as_bytes()).is_some_and(|of| of.iter().any(|m| &*m.class == class))
     }
 
     pub(crate) fn note_plain(&self, class: &str, key: &str, start: Option<PropertyValue>) {
         let mut plain = self.plain.borrow_mut();
         let of = plain.entry(key.as_bytes().into()).or_default();
-        match of.iter_mut().find(|(c, _)| &**c == class) {
-            Some(known) => known.1 = start,
-            None => of.push((class.into(), start)),
+        match of.iter_mut().find(|m| &*m.class == class) {
+            Some(known) => known.start = start,
+            None => of.push(PlainMember { class: class.into(), start, settable: false }),
         }
     }
 
-    /// What such a member of `id` reads as.
+    /// A script set such a member, which did nothing but keep the value.
+    pub(crate) fn note_plain_set(&self, class: &str, key: &str) {
+        let mut plain = self.plain.borrow_mut();
+        if let Some(of) = plain.get_mut(key.as_bytes())
+            && let Some(known) = of.iter_mut().find(|m| &*m.class == class)
+        {
+            known.settable = true;
+        }
+    }
+
+    /// What such a member of `id` reads as, and whether it is known to be
+    /// `settable`.
     fn plain_member(
         &self,
         tree: &InstanceTree,
         id: InstanceId,
         class: ClassKind,
         key: &[u8],
-    ) -> Option<PropertyValue> {
+    ) -> Option<(PropertyValue, bool)> {
         let plain = self.plain.borrow();
         let of = plain.get(key)?;
         let extras = tree.extras(id).ok()?;
@@ -263,13 +282,15 @@ impl Members {
             _ => String::new(),
         };
         let name = if other.is_empty() { names::class_name(class) } else { &other };
-        let start = of.iter().find(|(c, _)| &**c == name)?.1.as_ref()?;
-        match extras.get(std::str::from_utf8(key).ok()?) {
+        let known = of.iter().find(|m| &*m.class == name)?;
+        let start = known.start.as_ref()?;
+        let value = match extras.get(std::str::from_utf8(key).ok()?) {
             None => Some(start.clone()),
             Some(kept) => {
                 (std::mem::discriminant(kept) == std::mem::discriminant(start)).then(|| kept.clone())
             }
-        }
+        };
+        Some((value?, known.settable))
     }
 
     fn is_child(&self, class: ClassKind, key: &[u8]) -> bool {
@@ -322,7 +343,7 @@ const BOUND: ffi::lua_Integer = 9;
 
 type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
 
-const QUICK: [Method; 11] = [
+const QUICK: [Method; 13] = [
     (c"IsA", is_a),
     (c"GetAttribute", get_attribute),
     (c"SetAttribute", set_attribute),
@@ -334,6 +355,8 @@ const QUICK: [Method; 11] = [
     (c"FindFirstAncestorOfClass", find_first_ancestor_of_class),
     (c"GetChildren", get_children),
     (c"GetDescendants", get_descendants),
+    (c"GetPlayers", get_players),
+    (c"GetServerTimeNow", get_server_time_now),
 ];
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -551,6 +574,12 @@ fn worked_out(
         b"AssemblyAngularVelocity" if class.is_physical() => {
             Some(Read::Vector(crate::world::spin_in(host, id)))
         }
+        b"MoveDirection" if class == ClassKind::Humanoid => {
+            let model = tree.parent(id).ok()?;
+            let root = model.and_then(|m| tree.find_first_child(m, names::character::ROOT_PART).ok()?);
+            let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, root));
+            Some(Read::Vector(crate::compat::move_direction(v)))
+        }
         b"WorldPosition"
             if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>
         {
@@ -561,9 +590,10 @@ fn worked_out(
                 None => offset,
             }))
         }
-        _ => match host.fast.plain_member(tree, id, class, key)? {
+        _ => match host.fast.plain_member(tree, id, class, key)?.0 {
             PropertyValue::Bool(b) => Some(Read::Bool(b)),
             PropertyValue::Number(n) => Some(Read::Number(n)),
+            PropertyValue::Vec3(v) => Some(Read::Vector(v)),
             _ => None,
         },
     }
@@ -1092,6 +1122,43 @@ unsafe extern "C-unwind" fn get_children(state: *mut ffi::lua_State) -> c_int {
     }
 }
 
+/// `Players:GetPlayers()`. (A team's players are found the usual way.)
+unsafe extern "C-unwind" fn get_players(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let ids: Option<smallvec::SmallVec<[InstanceId; 32]>> = (|| {
+            let (id, host) = method_self(state)?;
+            let tree = host.tree.try_borrow().ok()?;
+            if tree.service(ClassKind::Players) != Some(id) {
+                return None;
+            }
+            let children = tree.children(id).ok()?.iter().copied();
+            Some(children.filter(|c| tree.class(*c) == Ok(ClassKind::Player)).collect())
+        })();
+        let Some(ids) = ids else { return original(state) };
+        push_list(state, &ids);
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn get_server_time_now(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let now = (|| {
+            let (id, host) = method_self(state)?;
+            if host.tree.try_borrow().ok()?.class(id) != Ok(ClassKind::Workspace) {
+                return None;
+            }
+            Some(crate::compat::server_time_now(host))
+        })();
+        match now {
+            Some(now) => {
+                ffi::lua_pushnumber(state, now);
+                1
+            }
+            None => original(state),
+        }
+    }
+}
+
 /// Asks for the memory at `at` ahead of its use, so that going through a long
 /// list of objects doesn't wait for each of them in turn.
 #[inline(always)]
@@ -1316,8 +1383,10 @@ pub(crate) fn write_quick(
     if write(host, id, atom, key, given) {
         return true;
     }
-    let plain = given.number().map(PropertyValue::Number).or(given.boolean().map(PropertyValue::Bool));
-    plain.is_some_and(|value| same_plain(host, id, key, &value))
+    let plain = given.number().map(PropertyValue::Number);
+    let plain = plain.or_else(|| given.boolean().map(PropertyValue::Bool));
+    let plain = plain.or_else(|| given.vector().map(PropertyValue::Vec3));
+    plain.is_some_and(|value| write_plain(host, id, key, value))
 }
 
 unsafe fn cframe_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Option<CFrame> {
@@ -1349,11 +1418,25 @@ fn same_parent(host: &Host, id: InstanceId, parent: Option<InstanceId>) -> bool 
         && (parent.is_some() || !host.fast.stand_in_parents.get())
 }
 
-/// Whether a member only the class database knows already is `value`.
-fn same_plain(host: &Host, id: InstanceId, key: &[u8], value: &PropertyValue) -> bool {
-    let Ok(tree) = host.tree.try_borrow() else { return false };
+/// Sets a member only the class database knows to another value of its kind,
+/// unless a script would hear of it.
+fn write_plain(host: &Host, id: InstanceId, key: &[u8], value: PropertyValue) -> bool {
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
     let Ok(class) = tree.class(id) else { return false };
-    host.fast.plain_member(&tree, id, class, key).as_ref() == Some(value)
+    let Some((before, settable)) = host.fast.plain_member(&tree, id, class, key) else { return false };
+    if before == value {
+        return true;
+    }
+    // (Classes there is no kind for may be the layer's, which hears of all.)
+    if !settable
+        || std::mem::discriminant(&before) != std::mem::discriminant(&value)
+        || tree.plain_class(id).is_none_or(|class| class == ClassKind::Other)
+        || crate::parallel::active()
+        || host.fast.heard.borrow().contains(&id)
+    {
+        return false;
+    }
+    std::str::from_utf8(key).is_ok_and(|key| tree.set_extra(id, key, Some(value)).is_ok())
 }
 
 fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
