@@ -124,7 +124,7 @@ fn blades(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Mesh> {
 #[derive(Resource, Default)]
 struct Grass {
     terrain: Option<playlibre_instance::InstanceId>,
-    version: u64,
+    version: (u64, u64),
     revision: u64,
     eye: Option<Vec3>,
     wanted: Vec<(i32, i32, i32)>,
@@ -211,7 +211,7 @@ fn sync_grass(
     grass.revision = revision;
     let Some(eye) = cameras.iter().next().map(|t| t.translation()) else { return };
     let reach = grass_reach(quality.as_deref());
-    let version = voxels.version();
+    let version = voxels.mark();
     let moved = grass.eye.is_none_or(|e| e.distance_squared(eye) > 16.0 * 16.0);
     if moved || version != grass.version {
         grass.eye = Some(eye);

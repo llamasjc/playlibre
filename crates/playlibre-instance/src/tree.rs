@@ -455,8 +455,8 @@ pub struct InstanceTree {
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
     tag_changes: u64,
     tagged_cache: Cache<TaggedCache>,
-    /// Bumped whenever something in the workspace is reparented or destroyed
-    /// (or something moves in or out of it).
+    /// A new number whenever something in the workspace is reparented or
+    /// destroyed (or something moves in or out of it), one no other tree had.
     structure: u64,
     /// Bumped whenever anything at all is reparented or destroyed.
     structure_all: u64,
@@ -734,7 +734,7 @@ impl InstanceTree {
             tag_index: Default::default(),
             tag_changes: 0,
             tagged_cache: Default::default(),
-            structure: 0,
+            structure: next_revision(),
             structure_all: 0,
             destroys: 0,
             class_cache: Default::default(),
@@ -1124,7 +1124,7 @@ impl InstanceTree {
         self.note_under(old_parent);
         self.note_under(new_parent);
         if from == Place::World || to == Place::World {
-            self.structure += 1;
+            self.structure = next_revision();
         }
         if from != Place::Nowhere || to != Place::Nowhere {
             let mut moved = vec![id];
@@ -2698,5 +2698,12 @@ mod tests {
             }
             assert_ne!(other.touched_since(usize::MAX).0, epoch);
         }
+        // Nor is how the workspace is put together, after as many changes.
+        let mut other = tree.clone();
+        for game in [&mut tree, &mut other] {
+            let new = part(game, "B");
+            game.set_parent(new, Some(game.workspace())).unwrap();
+        }
+        assert_ne!(tree.workspace_structure(), other.workspace_structure());
     }
 }
