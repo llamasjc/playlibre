@@ -428,10 +428,9 @@ impl PrepassPipeline {
         // or emulated by setting depth in the fragment shader for GPUs that don't support it natively.
         let emulate_unclipped_depth = mesh_key.contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && !self.depth_clip_control_supported;
-        if is_depth_only_opaque_prepass(mesh_key)
-            && !emulate_unclipped_depth
-            && !material_properties.prepass_reads_material()
-        {
+        let depth_only = is_depth_only_opaque_prepass(mesh_key)
+            && !material_properties.prepass_reads_material();
+        if depth_only {
             // The shaders for depth only opaque prepass doesn't need material's bind group.
             // We set an empty layout and batch them by setting `material_bind_group_index` to `None` in batch set key.
             bind_group_layouts.push(self.empty_layout.clone());
@@ -632,6 +631,8 @@ impl PrepassPipeline {
                     Some(frag_shader_handle) => frag_shader_handle,
                     None => self.default_prepass_shader.clone(),
                 }
+            } else if depth_only {
+                self.default_prepass_shader.clone()
             } else {
                 match material_properties.get_shader(PrepassFragmentShader) {
                     Some(frag_shader_handle) => frag_shader_handle,
@@ -1223,10 +1224,6 @@ pub(crate) fn specialize_prepass_material_meshes(
         pending_prepass_mesh_material_queues.expire_stale_views(&all_views);
     }
 
-    let depth_clip_control_supported = world
-        .resource::<PrepassPipeline>()
-        .depth_clip_control_supported;
-
     for item in work_items.drain(..) {
         let Some(prepass_specialize) = item.properties.prepass_specialize else {
             continue;
@@ -1238,17 +1235,13 @@ pub(crate) fn specialize_prepass_material_meshes(
             material_key: item.properties.material_key.clone(),
         };
 
-        let emulate_unclipped_depth = item
-            .mesh_key
-            .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
-            && !depth_clip_control_supported;
         let deferred = item.mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
         let draw_function = match item.properties.render_phase_type {
             RenderPhaseType::Opaque => {
                 if deferred {
                     item.properties
                         .get_draw_function(DeferredOpaqueDrawFunction)
-                } else if is_depth_only_opaque_prepass(item.mesh_key) && !emulate_unclipped_depth {
+                } else if is_depth_only_opaque_prepass(item.mesh_key) {
                     item.properties
                         .get_draw_function(PrepassOpaqueDepthOnlyDrawFunction)
                 } else {
