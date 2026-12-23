@@ -4328,7 +4328,9 @@ fn gui_navigation<'a>(
 ) {
     let nav = crate::devices::read_nav(gamepads);
     let keyboard = !capture.keyboard;
-    if session.gui_selected().is_some() {
+    let selected = session.gui_selected().is_some();
+    let mut asked = false;
+    if selected {
         // The stick moves once each time it's pushed a new way.
         let mut way = nav.step.or(nav.stick.filter(|w| *stick_was != Some(*w)));
         if keyboard {
@@ -4340,19 +4342,23 @@ fn gui_navigation<'a>(
         }
         if let Some(way) = way {
             session.gui_navigate(way.name());
+            asked = true;
         }
         if nav.press || (keyboard && keys.just_pressed(KeyCode::Enter)) {
             session.gui_press_selected();
+            asked = true;
         }
         if nav.back {
             session.gui_navigate("Clear");
+            asked = true;
         }
     }
     *stick_was = nav.stick;
     if nav.toggle || (keyboard && keys.just_pressed(KeyCode::Backslash)) {
         session.gui_navigate("Toggle");
+        asked = true;
     }
-    let navigating = session.gui_selected().is_some();
+    let navigating = if asked { session.gui_selected().is_some() } else { selected };
     crate::devices::GUI_NAVIGATING.store(navigating, std::sync::atomic::Ordering::Relaxed);
 }
 

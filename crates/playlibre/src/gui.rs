@@ -276,6 +276,22 @@ impl Projector {
     }
 }
 
+pub fn labels(
+    ui: &egui::Ui,
+    tree: &InstanceTree,
+    eye: Vec3,
+    viewer: Option<InstanceId>,
+    own: Option<InstanceId>,
+) -> Vec<playlibre_engine::labels::Label> {
+    thread_local! {
+        static SIGHT: std::cell::RefCell<playlibre_engine::labels::Sight> = std::cell::RefCell::default();
+    }
+    let now = ui.ctx().input(|i| i.time);
+    SIGHT.with_borrow_mut(|sight| {
+        playlibre_engine::labels::labels_with(tree, eye, viewer, own, Some((sight, now)))
+    })
+}
+
 /// Draws names and health bars over characters' heads (see
 /// [`playlibre_engine::labels`]).
 pub fn overhead_labels(
@@ -963,6 +979,7 @@ struct Memo {
     /// Counts drawing passes, to forget what hasn't been used for a while.
     pass: u64,
     prints: foldhash::HashMap<InstanceId, u64>,
+    printed: Marks,
     /// The parent each printed child had when its parent was printed, so
     /// that a child moving away reprints the parent it left.
     parents: foldhash::HashMap<InstanceId, InstanceId>,
@@ -1027,6 +1044,28 @@ fn sizes_off() {
     });
 }
 
+#[derive(Default)]
+struct Marks(Vec<u64>);
+
+impl Marks {
+    fn slot(id: InstanceId) -> usize {
+        id.to_bits() as u32 as usize
+    }
+
+    fn set(&mut self, id: InstanceId) {
+        let i = Self::slot(id);
+        if self.0.len() <= i / 64 {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    fn has(&self, id: InstanceId) -> bool {
+        let i = Self::slot(id);
+        self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+}
+
 /// The print of `id` from its own revision and its children's prints,
 /// printing children that have none yet.
 fn print_one(
@@ -1034,6 +1073,7 @@ fn print_one(
     id: InstanceId,
     prints: &mut foldhash::HashMap<InstanceId, u64>,
     parents: &mut foldhash::HashMap<InstanceId, InstanceId>,
+    printed: &mut Marks,
 ) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = foldhash::fast::FixedState::with_seed(0x9e37).build_hasher();
@@ -1043,13 +1083,14 @@ fn print_one(
     for &c in tree.children(id).unwrap_or_default() {
         let child = match prints.get(&c) {
             Some(p) => *p,
-            None => print_one(tree, c, prints, parents),
+            None => print_one(tree, c, prints, parents, printed),
         };
         parents.insert(c, id);
         h.write_u64(child);
     }
     let print = h.finish();
     prints.insert(id, print);
+    printed.set(id);
     print
 }
 
@@ -1069,11 +1110,12 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
             let (moved_epoch, moved) = tree.arranged_since(moved_read);
             if epoch != tree.touched_epoch()
                 || moved_epoch != tree.arranged_epoch()
-                || touched.len() + moved.len() > 4 * m.prints.len() + 256
+                || touched.len() + moved.len() > 16 * m.prints.len() + 4096
             {
                 true
             } else {
-                let mut seeds: Vec<InstanceId> = touched.to_vec();
+                let mut seeds: Vec<InstanceId> =
+                    touched.iter().copied().filter(|id| m.printed.has(*id)).collect();
                 for &id in moved {
                     if let Some(old) = m.parents.get(&id).copied() {
                         seeds.push(old);
@@ -1095,7 +1137,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
                 let mut seen = foldhash::HashSet::default();
                 for t in seeds {
                     let mut cur = Some(t);
-                    while let Some(id) = cur.filter(|id| m.prints.contains_key(id)) {
+                    while let Some(id) = cur.filter(|id| m.printed.has(*id) && m.prints.contains_key(id)) {
                         if !seen.insert(id) {
                             break;
                         }
@@ -1110,8 +1152,9 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
                     }
                 }
                 dirty.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
+                let Memo { prints, parents, printed, .. } = m;
                 for (_, id) in dirty {
-                    print_one(tree, id, &mut m.prints, &mut m.parents);
+                    print_one(tree, id, prints, parents, printed);
                 }
                 false
             }
@@ -1121,6 +1164,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
     if fresh {
         m.prints.clear();
         m.parents.clear();
+        m.printed.0.clear();
     }
     m.synced = Some(at);
 }
@@ -1129,8 +1173,8 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
 fn print_tree(tree: &InstanceTree, root: InstanceId) {
     MEMO.with_borrow_mut(|m| {
         if m.on && !m.prints.contains_key(&root) {
-            let Memo { prints, parents, .. } = m;
-            print_one(tree, root, prints, parents);
+            let Memo { prints, parents, printed, .. } = m;
+            print_one(tree, root, prints, parents, printed);
         }
     });
 }
@@ -2673,6 +2717,26 @@ fn board_blocked(
     })
 }
 
+type BoardsKey = Option<(usize, InstanceId, u64)>;
+
+fn player_boards(tree: &InstanceTree, root: InstanceId) -> Vec<InstanceId> {
+    thread_local! {
+        static FOUND: std::cell::RefCell<(BoardsKey, Vec<InstanceId>)> =
+            const { std::cell::RefCell::new((None, Vec::new())) };
+    }
+    let key = Some((tree as *const InstanceTree as usize, root, tree.watch_descendants(root)));
+    FOUND.with_borrow_mut(|found| {
+        if found.0 != key {
+            // From the whole game's class index, not a walk: a player's
+            // screens can hold thousands of objects and few billboards.
+            let all = tree.descendants_of_class(tree.root(), ClassKind::BillboardGui);
+            let mine = all.into_iter().filter(|b| tree.is_descendant_of(*b, root).unwrap_or(false));
+            *found = (key, mine.collect());
+        }
+        found.1.clone()
+    })
+}
+
 pub fn billboards(
     ui: &egui::Ui,
     tree: &InstanceTree,
@@ -2694,10 +2758,7 @@ pub fn billboards(
     crate::gui_pieces::begin_hanging(ui.ctx());
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
-        // From the whole game's class index, not a walk: a player's screens
-        // can hold thousands of objects and few billboards.
-        let all = tree.descendants_of_class(tree.root(), ClassKind::BillboardGui);
-        boards.extend(all.into_iter().filter(|b| tree.is_descendant_of(*b, root).unwrap_or(false)));
+        boards.extend(player_boards(tree, root));
     }
     for board in boards {
         if tree.get_bool(board, Property::Enabled) == Some(false) {

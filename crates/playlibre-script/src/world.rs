@@ -57,7 +57,7 @@ pub(crate) struct WorldState {
     /// The 3D view's size in pixels.
     pub(crate) viewport: Vec2,
     /// Where each screen GUI object was last drawn: corner and size.
-    pub(crate) gui_rects: HashMap<InstanceId, [f32; 4]>,
+    pub(crate) gui_rects: foldhash::HashMap<InstanceId, [f32; 4]>,
     /// The same, in the order they were drawn.
     gui_order: Vec<InstanceId>,
     /// What the player plays with.
@@ -70,6 +70,8 @@ pub(crate) struct WorldState {
     pub(crate) rumble: Option<[f32; 2]>,
     /// A script turned the player's own controls off (`ControlModule:Disable()`).
     pub(crate) controls_off: bool,
+    pub(crate) core_gui_changes: u64,
+    pub(crate) core_gui_seen: Vec<(String, u64, bool)>,
     /// Where the player's own controls point, in world space.
     pub(crate) move_input: Vec3,
     /// Humanoids asked to walk somewhere (or to stop, with `None`).
@@ -941,7 +943,7 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
         } else {
             gui_order.clear();
             gui_order.extend(rects.iter().map(|(id, _)| *id));
-            let new: HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
+            let new: foldhash::HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
             let old = std::mem::replace(gui_rects, new);
             for (id, rect) in gui_rects.iter() {
                 let before = old.get(id).copied();

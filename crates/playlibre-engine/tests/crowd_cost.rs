@@ -162,13 +162,19 @@ fn a_crowd_of_characters_is_cheap() {
     let mut labels_time = Duration::ZERO;
     let mut labels_count = 0;
     let mut times = Vec::with_capacity(frames);
+    let mut sight = playlibre_engine::labels::Sight::default();
+    let mut frame = 0;
     let mut label = |session: &PlaySession| {
         let t = Instant::now();
         let tree = session.shown_tree();
         let tree = tree.borrow();
         let eye = playlibre_instance::Vec3::new(0.0, 12.0, -20.0);
         let own = session.character().map(|c| c.model);
-        labels_count = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own).len();
+        let now = f64::from(frame) * f64::from(dt);
+        frame += 1;
+        let sight = Some((&mut sight, now));
+        labels_count =
+            playlibre_engine::labels::labels_with(&tree, eye, session.local_player(), own, sight).len();
         labels_time += t.elapsed();
     };
     if draw {
