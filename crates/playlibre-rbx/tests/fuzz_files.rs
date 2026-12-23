@@ -92,7 +92,11 @@ fn check(what: &str, bytes: &[u8], open: impl FnOnce(&[u8])) -> Option<String> {
             let _ = std::fs::write(&path, bytes);
             Some(format!("{what}: panicked ({why}); saved as {}", path.display()))
         }
-        Ok(()) if took > SLOW => Some(format!("{what}: took {:.1}s", took.as_secs_f32())),
+        Ok(()) if took > SLOW => {
+            let path = std::env::temp_dir().join(format!("playlibre-slow-{what}-{}", bytes.len()));
+            let _ = std::fs::write(&path, bytes);
+            Some(format!("{what}: took {:.1}s; saved as {}", took.as_secs_f32(), path.display()))
+        }
         Ok(()) => None,
     }
 }
@@ -177,4 +181,265 @@ fn deeply_nested_files_are_turned_down() {
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
     assert!(playlibre_rbx::read_dom(&bytes).is_ok());
+}
+
+fn blobs_in(dom: &rbx_dom_weak::WeakDom) -> Vec<Vec<u8>> {
+    use rbx_dom_weak::types::Variant;
+    let mut out = Vec::new();
+    for inst in dom.descendants() {
+        for value in inst.properties.values() {
+            match value {
+                Variant::BinaryString(b) => {
+                    let b: &[u8] = b.as_ref();
+                    if !b.is_empty() {
+                        out.push(b.to_vec());
+                    }
+                }
+                Variant::SharedString(s) if !s.data().is_empty() => out.push(s.data().to_vec()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn open_blob(bytes: &[u8]) {
+    let _ = playlibre_rbx::terrain::decode(bytes);
+    let _ = playlibre_rbx::terrain::decode_expanded(bytes, &Default::default());
+    let _ = playlibre_rbx::meshes::union_graphics(bytes);
+    let _ = playlibre_rbx::meshes::union_physics(bytes);
+    let _ = playlibre_rbx::meshes::union_pieces(bytes);
+    let _ = playlibre_rbx::meshes::union_collision(bytes);
+    if playlibre_rbx::is_animation_file(bytes) {
+        let _ = playlibre_rbx::animation_model(bytes);
+        let mut tree = InstanceTree::new();
+        let _ = playlibre_rbx::import_animation(&mut tree, bytes, "rbxassetid://1");
+    }
+}
+
+#[test]
+fn damaged_blobs_never_crash() {
+    let rounds: usize = std::env::var("FUZZ_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    let mut blobs = vec![std::fs::read(dir.join("expanded-terrain-sample.bin")).unwrap()];
+    let mut names: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    names.sort();
+    for path in names.iter().filter(|p| playlibre_rbx::is_place_file(p)) {
+        if let Ok(dom) = playlibre_rbx::read_dom(&std::fs::read(path).unwrap()) {
+            blobs.extend(blobs_in(&dom));
+        }
+    }
+    blobs.sort();
+    blobs.dedup();
+    assert!(blobs.len() > 1);
+
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut problems = Vec::new();
+    let mut rng = Rng(0x5eed_1234_abcd_0002);
+    for _ in 0..rounds {
+        for (i, blob) in blobs.iter().enumerate() {
+            let damaged = damage(&mut rng, blob);
+            problems.extend(check(&format!("blob{i}"), &damaged, open_blob));
+        }
+    }
+    std::panic::set_hook(quiet);
+    problems.sort();
+    problems.dedup();
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// An odd value for a property, of the type it has or another.
+fn odd_value(rng: &mut Rng, old: &rbx_dom_weak::types::Variant) -> rbx_dom_weak::types::Variant {
+    use rbx_dom_weak::types::*;
+    let f =
+        [0.0f32, -0.0, 1e30, -1e30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 1e-40][rng.below(9)];
+    let d = f64::from(f);
+    let v = Vector3::new(f, [f, 0.0, 1.0][rng.below(3)], f);
+    match rng.below(18) {
+        0 => Variant::Float32(f),
+        1 => Variant::Float64(d),
+        2 => Variant::Int32([0, -1, i32::MIN, i32::MAX][rng.below(4)]),
+        3 => Variant::Int64([0, -1, i64::MIN, i64::MAX][rng.below(4)]),
+        4 => Variant::String(
+            ["".into(), "\0".into(), "x".repeat(70_000), "rbxassetid://-1".into()][rng.below(4)].clone(),
+        ),
+        5 => Variant::Vector3(v),
+        6 => Variant::CFrame(CFrame::new(v, Matrix3::new(v, v, v))),
+        7 => Variant::Color3(Color3::new(f, f, f)),
+        8 => Variant::Color3uint8(Color3uint8::new(255, 0, 255)),
+        9 => Variant::Bool(true),
+        10 => Variant::Ref(Ref::new()),
+        11 => Variant::Enum(Enum::from_u32([0, 1, 255, u32::MAX][rng.below(4)])),
+        12 => Variant::UDim2(UDim2::new(UDim::new(f, i32::MAX), UDim::new(f, i32::MIN))),
+        13 => Variant::Vector2(Vector2::new(f, f)),
+        14 => Variant::NumberRange(NumberRange::new(f, -f)),
+        15 => Variant::BinaryString(vec![0xFF; rng.below(64)].into()),
+        16 => Variant::Vector3int16(Vector3int16::new(i16::MIN, i16::MAX, -1)),
+        _ => match old {
+            Variant::Float32(_) => Variant::Float32(f),
+            Variant::Float64(_) => Variant::Float64(d),
+            Variant::Vector3(_) => Variant::Vector3(v),
+            Variant::CFrame(_) => Variant::CFrame(CFrame::new(v, Matrix3::identity())),
+            Variant::Int32(_) => Variant::Int32(i32::MIN),
+            Variant::Enum(_) => Variant::Enum(Enum::from_u32(u32::MAX)),
+            other => other.clone(),
+        },
+    }
+}
+
+/// Files whose values are odd (NaN, huge, of another type, links to
+/// nothing) still open: a game can be saved by any tool.
+#[test]
+fn odd_values_never_crash() {
+    let rounds: usize = std::env::var("FUZZ_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    let mut doms = Vec::new();
+    let mut names: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    names.sort();
+    for path in names.iter().filter(|p| playlibre_rbx::is_place_file(p)) {
+        if let Ok(dom) = playlibre_rbx::read_dom(&std::fs::read(path).unwrap()) {
+            let refs: Vec<_> = dom.descendants().map(|i| i.referent()).collect();
+            doms.push((path.file_name().unwrap().to_string_lossy().into_owned(), dom, refs));
+        }
+    }
+
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut problems = Vec::new();
+    let mut rng = Rng(0x5eed_1234_abcd_0003);
+    for round in 0..rounds {
+        for (name, dom, refs) in &mut doms {
+            let mut changed = Vec::new();
+            for _ in 0..=rng.below(40) {
+                let at = refs[rng.below(refs.len())];
+                let Some(inst) = dom.get_by_ref_mut(at) else { continue };
+                let keys: Vec<_> = inst.properties.keys().copied().collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let key = keys[rng.below(keys.len())];
+                let old = inst.properties.get(&key).cloned().unwrap();
+                let new = odd_value(&mut rng, &old);
+                let mut note = format!("{}.{key}={new:?}", inst.class);
+                note.truncate(200);
+                changed.push(note);
+                inst.properties.insert(key, new);
+            }
+            let began = Instant::now();
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let mut tree = InstanceTree::new();
+                let _ = playlibre_rbx::import_place(&mut tree, dom);
+                let _ = place::save(&tree);
+            }));
+            match ran {
+                Err(why) => {
+                    let why = why
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    problems
+                        .push(format!("{name} round {round}: panicked ({why}) after {}", changed.join(", ")));
+                }
+                Ok(()) if began.elapsed() > SLOW => {
+                    problems.push(format!("{name} round {round}: took {:.1}s", began.elapsed().as_secs_f32()))
+                }
+                Ok(()) => {}
+            }
+            if !problems.is_empty() {
+                break;
+            }
+        }
+        if !problems.is_empty() {
+            break;
+        }
+    }
+    std::panic::set_hook(quiet);
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+fn zstd_raw(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 7 << 3];
+    let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(1 << 17).collect() };
+    for (i, chunk) in chunks.iter().enumerate() {
+        let head = (chunk.len() as u32) << 3 | u32::from(i + 1 == chunks.len());
+        out.extend(&head.to_le_bytes()[..3]);
+        out.extend(*chunk);
+    }
+    out
+}
+
+/// A CSGPHS v8 union physics blob holding `symbols` (each a bit string),
+/// with the counts given.
+fn physics_v8(hulls: u32, positions: u32, faces: u32, symbols: &[&str], points: &[f32]) -> Vec<u8> {
+    let bits: Vec<bool> = symbols.iter().flat_map(|s| s.bytes().map(|b| b == b'1')).collect();
+    let mut clers = Vec::new();
+    for word in bits.chunks(32) {
+        let mut w = 0u32;
+        for (i, b) in word.iter().enumerate() {
+            w |= u32::from(*b) << (word.len() - 1 - i);
+        }
+        clers.extend(w.to_le_bytes());
+    }
+    let mut raw = Vec::new();
+    for n in [hulls, positions, faces, 0, 0, 0, bits.len() as u32, clers.len() as u32, 0] {
+        raw.extend(n.to_le_bytes());
+    }
+    raw.extend([0u8; 24]);
+    raw.extend(&clers);
+    for p in points {
+        raw.extend(p.to_le_bytes());
+    }
+    let mut out = b"CSGPHS\x08\0\0\0".to_vec();
+    out.extend([0, 0]);
+    out.extend(zstd_raw(&raw));
+    out
+}
+
+fn open_physics(bytes: &[u8]) {
+    let _ = playlibre_rbx::meshes::union_physics(bytes);
+    let _ = playlibre_rbx::meshes::union_collision(bytes);
+}
+
+#[test]
+fn broken_union_physics_never_crashes() {
+    let points: Vec<f32> = (0..30).map(|i| i as f32).collect();
+    let splits = vec!["100"; 200_000];
+    let mut many = vec!["0"; 64];
+    many.push("111");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("nested splits", physics_v8(1, 10, 200_001, &splits, &points)),
+        ("faces past the count", physics_v8(1, 10, 1, &many, &points)),
+        ("position count overflow", physics_v8(1, 0x6000_0000, 2, &["0", "111"], &points)),
+        ("huge face count", physics_v8(1, 10, u32::MAX, &["0", "111"], &points)),
+        ("huge hull count", physics_v8(u32::MAX, 10, 2, &["0", "111"], &points)),
+        ("hulls past the points", physics_v8(2, 1, 8, &["0", "0", "111", "0", "0", "111"], &[0.0; 3])),
+    ];
+    let good =
+        physics_v8(1, 4, 3, &["0", "111"], &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    assert!(playlibre_rbx::meshes::union_physics(&good).is_some());
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut problems = Vec::new();
+    for (name, bytes) in &cases {
+        problems.extend(check(name, bytes, open_physics));
+    }
+    let rounds: usize = std::env::var("FUZZ_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(150) * 4;
+    let mut rng = Rng(0x5eed_1234_abcd_0004);
+    let words = ["0", "100", "101", "110", "111"];
+    for _ in 0..rounds {
+        let symbols: Vec<&str> = (0..rng.below(400)).map(|_| words[rng.below(5)]).collect();
+        let hulls = 1 + rng.below(4) as u32;
+        let faces = rng.below(symbols.len() + 8) as u32;
+        let positions = rng.below(64) as u32;
+        let bytes = physics_v8(hulls, positions, faces, &symbols, &points);
+        problems.extend(check("random hulls", &bytes, open_physics));
+    }
+    std::panic::set_hook(quiet);
+    problems.sort();
+    problems.dedup();
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
 }
