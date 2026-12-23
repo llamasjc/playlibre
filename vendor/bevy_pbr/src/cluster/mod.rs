@@ -481,11 +481,12 @@ pub fn prepare_clusters_for_cpu_clustering(
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(
+    mut views: Query<(
         Entity,
         &ExtractedClusterableObjects,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<&mut ViewClusterBindings>,
     )>,
 ) {
     let render_device = render_device.into_inner();
@@ -493,9 +494,18 @@ pub fn prepare_clusters_for_cpu_clustering(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters, maybe_environment_maps, maybe_irradiance_volumes) in &views {
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+    for (entity, extracted_clusters, maybe_environment_maps, maybe_irradiance_volumes, kept) in
+        &mut views
+    {
+        let mut fresh = None;
+        let view_clusters_bindings = match kept {
+            Some(kept) if kept.binding_type() == mesh_pipeline.clustered_forward_buffer_binding_type => {
+                kept.into_inner()
+            }
+            _ => fresh.insert(ViewClusterBindings::new(
+                mesh_pipeline.clustered_forward_buffer_binding_type,
+            )),
+        };
         view_clusters_bindings.clear();
 
         for record in &extracted_clusters.data {
@@ -577,7 +587,9 @@ pub fn prepare_clusters_for_cpu_clustering(
 
         view_clusters_bindings.write_buffers(render_device, &render_queue);
 
-        commands.entity(entity).insert(view_clusters_bindings);
+        if let Some(fresh) = fresh {
+            commands.entity(entity).insert(fresh);
+        }
     }
 }
 
@@ -594,7 +606,16 @@ impl ViewClusterBindings {
         }
     }
 
+    fn binding_type(&self) -> BufferBindingType {
+        match self.buffers {
+            ViewClusterBuffers::Uniform { .. } => BufferBindingType::Uniform,
+            ViewClusterBuffers::Storage { .. } => BufferBindingType::Storage { read_only: true },
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.n_indices = 0;
+        self.n_offsets = 0;
         match &mut self.buffers {
             ViewClusterBuffers::Uniform {
                 clusterable_object_index_lists,

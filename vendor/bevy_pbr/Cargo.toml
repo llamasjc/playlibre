@@ -253,6 +253,10 @@ version = "0.1"
 features = ["std"]
 default-features = false
 
+[dependencies.wgpu]
+version = "30"
+default-features = false
+
 [dependencies.wgpu-types]
 version = "30"
 

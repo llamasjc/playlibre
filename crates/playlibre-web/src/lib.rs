@@ -161,12 +161,22 @@ fn load_graphics() -> GraphicsQuality {
 
 const ACCESS: &str = "playlibre.access";
 
+thread_local! {
+    static SAVED_ACCESS: std::cell::Cell<Option<game_menu::Access>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn access() -> game_menu::Access {
+    if let Some(access) = SAVED_ACCESS.get() {
+        return access;
+    }
     let saved = storage().and_then(|s| s.get_item(ACCESS).ok().flatten()).unwrap_or_default();
-    game_menu::Access { scale: 1.0, ..game_menu::Access::from_text(&saved) }
+    let access = game_menu::Access { scale: 1.0, ..game_menu::Access::from_text(&saved) };
+    SAVED_ACCESS.set(Some(access));
+    access
 }
 
 pub(crate) fn save_access(access: game_menu::Access) {
+    SAVED_ACCESS.set(Some(game_menu::Access { scale: 1.0, ..access }));
     if let Some(storage) = storage() {
         let _ = storage.set_item(ACCESS, &access.to_text());
     }

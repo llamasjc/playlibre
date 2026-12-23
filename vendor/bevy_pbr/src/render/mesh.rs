@@ -4025,6 +4025,7 @@ pub fn prepare_mesh_bind_groups(
     render_lightmaps: Res<RenderLightmaps>,
     metadata_fallback_buffer: Res<MeshMetadataFallbackBuffer>,
     mut mesh_bind_groups: Option<ResMut<MeshBindGroups>>,
+    mut made_for: bevy_ecs::system::Local<Option<MeshBindGroupsKey>>,
 ) {
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
@@ -4032,6 +4033,35 @@ pub fn prepare_mesh_bind_groups(
             .into_inner()
             .instance_data_binding()
     {
+        let key = match &instance_data_binding {
+            BindingResource::Buffer(model)
+                if weights_uniform.current_buffer.buffer().is_none()
+                    && render_lightmaps.slabs.is_empty() =>
+            {
+                Some(MeshBindGroupsKey {
+                    model: (model.buffer.clone(), model.offset, model.size),
+                    metadata: mesh_allocator
+                        .metadata_slabs()
+                        .map(|slab| {
+                            let buffer = mesh_allocator
+                                .buffer_for_slab(slab)
+                                .unwrap_or(&metadata_fallback_buffer.buffer);
+                            (slab.id, buffer.id())
+                        })
+                        .collect(),
+                    skins: (skins_uniform.current_buffer.id(), skins_uniform.prev_buffer.id()),
+                })
+            }
+            _ => None,
+        };
+        if key.is_some()
+            && *made_for == key
+            && matches!(mesh_bind_groups.as_deref(), Some(MeshBindGroups::CpuPreprocessing(_)))
+        {
+            return;
+        }
+        *made_for = key;
+
         // Reuse allocations
         let mut cpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
             None | Some(MeshBindGroups::GpuPreprocessing(_)) => {
@@ -4115,6 +4145,13 @@ pub fn prepare_mesh_bind_groups(
 }
 
 /// Creates the per-mesh bind groups for each type of mesh, for a single phase.
+#[derive(PartialEq)]
+pub struct MeshBindGroupsKey {
+    model: (wgpu::Buffer, u64, Option<core::num::NonZero<u64>>),
+    metadata: Vec<(nonmax::NonMaxU32, BufferId)>,
+    skins: (BufferId, BufferId),
+}
+
 fn prepare_mesh_bind_groups_for_phase(
     groups: &mut MeshPhaseBindGroups,
     model: BindingResource,
