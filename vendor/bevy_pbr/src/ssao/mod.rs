@@ -11,7 +11,7 @@ use bevy_ecs::{
     reflect::ReflectComponent,
     resource::Resource,
     schedule::IntoScheduleConfigs,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_image::ToExtents;
@@ -534,6 +534,7 @@ fn prepare_ssao_textures(
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
     views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
+    mut kept_settings: Local<Option<(Vec<u8>, Buffer)>>,
 ) {
     for (entity, camera, ssao_settings) in &views {
         let Some(physical_viewport_size) = camera.physical_viewport_size else {
@@ -591,11 +592,20 @@ fn prepare_ssao_textures(
             })
             .unwrap();
 
-        let settings_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("ssao_settings_buffer"),
-            contents: settings_uniform_buffer.as_ref(),
-            usage: BufferUsages::UNIFORM,
-        });
+        // The same settings need no new buffer.
+        let settings = settings_uniform_buffer.into_inner();
+        let settings_buffer = match &*kept_settings {
+            Some((kept, buffer)) if *kept == settings => buffer.clone(),
+            _ => {
+                let buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("ssao_settings_buffer"),
+                    contents: &settings,
+                    usage: BufferUsages::UNIFORM,
+                });
+                *kept_settings = Some((settings, buffer.clone()));
+                buffer
+            }
+        };
 
         commands
             .entity(entity)

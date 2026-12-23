@@ -148,6 +148,16 @@ pub trait GetFullBatchData: GetBatchData {
         Option<(Self::BatchSetCompareData, Self::BatchCompareData)>,
     )>;
 
+    /// Whether two items of a sorted phase that follow each other, and can be
+    /// in one batch set, can also be instances of a single draw.
+    ///
+    /// With indirect drawing the GPU places the instances of a draw in any
+    /// order. `direct` says that they stay in the order of the phase.
+    fn same_batch(a: &Self::BatchCompareData, b: &Self::BatchCompareData, direct: bool) -> bool {
+        let _ = direct;
+        a == b
+    }
+
     /// Returns the index of the [`GetFullBatchData::BufferInputData`] that the
     /// GPU preprocessing phase will use.
     ///

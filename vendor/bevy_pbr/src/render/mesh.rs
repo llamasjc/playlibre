@@ -2936,7 +2936,8 @@ impl GetBatchData for MeshPipeline {
         SRes<MorphIndices>,
     );
     type BatchSetCompareData = MeshBatchSetCompareData;
-    type BatchCompareData = AssetId<Mesh>;
+    /// The mesh, and the material's place in its bind group.
+    type BatchCompareData = (AssetId<Mesh>, MaterialBindGroupSlot);
 
     type BufferData = MeshUniform;
 
@@ -2990,7 +2991,7 @@ impl GetBatchData for MeshPipeline {
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
-                mesh_instance.mesh_asset_id(),
+                (mesh_instance.mesh_asset_id(), material_bind_group_index.slot),
             )),
         ))
     }
@@ -2998,6 +2999,12 @@ impl GetBatchData for MeshPipeline {
 
 impl GetFullBatchData for MeshPipeline {
     type BufferInputData = MeshInputUniform;
+
+    /// Things that blend with what is behind them, and look different, have to
+    /// be drawn in the order of the phase.
+    fn same_batch(a: &Self::BatchCompareData, b: &Self::BatchCompareData, direct: bool) -> bool {
+        a.0 == b.0 && (direct || a.1 == b.1)
+    }
 
     fn get_index_and_compare_data(
         (mesh_instances, lightmaps, mesh_allocator, _, _): &SystemParamItem<Self::Param>,
@@ -3028,7 +3035,7 @@ impl GetFullBatchData for MeshPipeline {
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
-                mesh_instance.mesh_asset_id(),
+                (mesh_instance.mesh_asset_id(), material_bind_group_index.slot),
             )),
         ))
     }
