@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::beat::Beat;
 use crate::part_changes::{self, PartChanges};
 use bevy::app::MainScheduleOrder;
 use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
@@ -250,10 +251,10 @@ const DETAIL_FLOOR: f32 = 600.0;
 
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
-/// Frames the rolling look takes to go through the whole workspace.
-const ROLL_FRAMES: usize = 30;
-/// Frames the slower look takes, which checks each part against the tree.
-const CHECK_FRAMES: usize = 600;
+/// Sixtieths of a second the rolling look takes to go through the whole workspace.
+const ROLL_BEATS: usize = 30;
+/// Sixtieths of a second the slower look takes, which checks each part against the tree.
+const CHECK_BEATS: usize = 600;
 /// How far the camera moves in a frame, in studs, to count as a jump.
 const JUMP: f32 = 64.0;
 const MOVING_FRAMES: u64 = 60;
@@ -871,6 +872,7 @@ fn sync_parts(
     quality: Option<Res<GraphicsQuality>>,
     mut dress: Dress,
     mut motion: ResMut<crate::between::Motion>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::copying();
     let mut tree = engine.tree.borrow_mut();
@@ -1084,8 +1086,13 @@ fn sync_parts(
     if sync.roll_at >= count {
         sync.roll_at = 0;
     }
-    let looked =
-        if whole { 0..count } else { sync.roll_at..(sync.roll_at + count / ROLL_FRAMES + 1).min(count) };
+    let looked = if whole {
+        0..count
+    } else if beat.due() {
+        sync.roll_at..(sync.roll_at + count / ROLL_BEATS + 1).min(count)
+    } else {
+        sync.roll_at..sync.roll_at
+    };
     sync.roll_at = looked.end;
     let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
     if limited || whole {
@@ -1130,19 +1137,19 @@ fn sync_parts(
 
     // To be sure the logs left nothing out, each part is also held against
     // the tree now and then.
-    if !whole {
+    if !whole && beat.due() {
         if sync.check_at >= count {
             sync.check_at = 0;
             sync.miscounted = tree.descendants_of_class(tree.workspace(), ClassKind::Part).len() != count;
         }
-        let end = (sync.check_at + count / CHECK_FRAMES + 1).min(count);
+        let end = (sync.check_at + count / CHECK_BEATS + 1).min(count);
         for id in &sync.spots.ids[sync.check_at..end] {
             if seen.get(id).is_some_and(|s| s.revision != tree.revision(*id).unwrap_or(0)) {
                 work.push(*id);
             }
         }
         sync.check_at = end;
-    } else {
+    } else if whole {
         sync.miscounted = false;
     }
     sync.arranged_epoch = tree.arranged_epoch();
@@ -3654,11 +3661,10 @@ fn model_detail(
     cameras: Query<&GlobalTransform, MainCamera>,
     mut changes: ResMut<PartChanges>,
     mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), crate::clusters::Parts>,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) || files.is_empty() {
+    if !beat.every(10) || files.is_empty() {
         return;
     }
     let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
@@ -3713,11 +3719,10 @@ fn shadow_twins(
     mut changes: ResMut<PartChanges>,
     parts: Query<TwinPart, crate::clusters::Parts>,
     mut twins: Query<&mut Mesh3d, (With<ChildOf>, Without<PartLink>)>,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) {
+    if !beat.every(10) {
         return;
     }
     // (Only parts with a model, or that had one, have or need a twin.)
@@ -3786,11 +3791,10 @@ fn shape_detail(
         DetailedShape,
         (With<PartLink>, Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen),
     >,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) {
+    if !beat.every(10) {
         return;
     }
     let Some((eye, lens)) = cameras.iter().next() else {
@@ -5492,8 +5496,9 @@ struct DecalSync {
     fade: (u32, Option<InstanceId>),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
-    /// Those, and the parts they are on.
-    watched: FastSet<InstanceId>,
+    /// Those and the parts they are on, each with which of `ids` to look at
+    /// again when it changes.
+    watched: FastMap<InstanceId, Vec<u32>>,
     /// The models that clothes are on.
     clothed: FastSet<InstanceId>,
 }
@@ -5516,13 +5521,16 @@ impl DecalSync {
         self.ids.extend(Self::decals(tree));
         self.watched.clear();
         self.clothed.clear();
-        for &id in &self.ids {
-            self.watched.insert(id);
+        for (at, &id) in self.ids.iter().enumerate() {
+            let at = at as u32;
+            self.watched.entry(id).or_default().push(at);
             let Some(on) = tree.parent(id).ok().flatten() else { continue };
-            self.watched.insert(on);
+            self.watched.entry(on).or_default().push(at);
             // (Clothes are drawn on the parts next to them.)
             if crate::clothes::Layer::of(tree, id).is_some() {
-                self.watched.extend(tree.children(on).into_iter().flatten());
+                for beside in tree.children(on).into_iter().flatten() {
+                    self.watched.entry(*beside).or_default().push(at);
+                }
                 self.clothed.insert(on);
             }
         }
@@ -5537,7 +5545,7 @@ impl DecalSync {
         let (epoch, arranged) = tree.arranged_since(self.arranged);
         epoch != self.arranged_epoch
             || arranged.iter().any(|id| {
-                self.watched.contains(id)
+                self.watched.contains_key(id)
                     || tree.parent(*id).ok().flatten().is_some_and(|on| self.clothed.contains(&on))
             })
             || !Self::decals(tree).eq(self.ids.iter().copied())
@@ -5581,17 +5589,23 @@ fn sync_decals(
         || sync.arranged_again(&tree)
         || sync.fade != fade
         || forget != crate::pictures::Forget::Nothing;
-    let mut touched: FastSet<InstanceId> =
-        if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
+    // Which decals to look at.
+    let mut due: Vec<u32> = Vec::new();
     if full {
         pictures.waiting.clear();
-    } else if arrived {
-        touched.extend(pictures.waiting.drain());
+    } else {
+        let (_, touched) = tree.touched_since(sync.read);
+        due.extend(touched.iter().filter_map(|id| sync.watched.get(id)).flatten());
+        if arrived {
+            due.extend(pictures.waiting.drain().filter_map(|id| sync.watched.get(&id)).flatten());
+        }
+        due.sort_unstable();
+        due.dedup();
     }
     sync.read = tree.touched_len();
     sync.arranged = tree.arranged_len();
     sync.structure = tree.workspace_structure();
-    if !full && !touched.iter().any(|id| sync.watched.contains(id)) {
+    if !full && due.is_empty() {
         return;
     }
     if full {
@@ -5600,6 +5614,7 @@ fn sync_decals(
         sync.arranged_epoch = tree.arranged_epoch();
         sync.fade = fade;
         sync.look_for(&tree);
+        due.extend(0..sync.ids.len() as u32);
     }
 
     let see_through = |part: InstanceId| {
@@ -5624,7 +5639,7 @@ fn sync_decals(
     };
     // Each decal looked at, and how it should be drawn (None: not at all).
     let mut wanted: FastMap<(InstanceId, u8), Option<(Transform, DecalLook)>> = FastMap::default();
-    for &id in &sync.ids {
+    for id in due.into_iter().map(|at| sync.ids[at as usize]) {
         let part = tree.parent(id).ok().flatten();
         if let Some(layer) = crate::clothes::Layer::of(&tree, id) {
             // Clothes: their picture cut up over the model's body parts.
@@ -5634,9 +5649,6 @@ fn sync_decals(
                 .filter_map(|l| Some((l, tree.find_first_child(model, l.name()).ok().flatten()?)))
                 .filter(|(_, p)| tree.class(*p).is_ok_and(|c| c.is_physical()))
                 .collect();
-            if !full && !touched.contains(&id) && !limbs.iter().any(|(_, p)| touched.contains(p)) {
-                continue;
-            }
             let picture = layer.picture(&tree, id);
             let tint = crate::clothes::Layer::tint(&tree, id);
             for (limb, p) in limbs {
@@ -5670,9 +5682,6 @@ fn sync_decals(
                 })();
                 wanted.insert((id, limb as u8), look);
             }
-            continue;
-        }
-        if !full && !touched.contains(&id) && !part.is_some_and(|p| touched.contains(&p)) {
             continue;
         }
         let look = (|| {
