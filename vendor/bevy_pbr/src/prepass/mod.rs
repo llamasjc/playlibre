@@ -26,7 +26,7 @@ use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     AlphaMode, MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
-use bevy_math::{Affine3A, Mat4, Vec2, Vec4};
+use bevy_math::{Affine3A, Mat4, Vec2};
 use bevy_mesh::{Mesh, Mesh3d, MeshAttributeCompressionFlags, MeshVertexBufferLayoutRef};
 use bevy_render::{
     batching::gpu_preprocessing::GpuPreprocessingSupport,
@@ -40,7 +40,7 @@ use bevy_render::{
     sync_world::{MainEntityHashSet, RenderEntity},
     view::{
         ExtractedView, Msaa, RenderVisibilityRanges, RenderVisibleEntities, RetainedViewEntity,
-        ViewUniform, ViewUniformOffset, ViewUniforms, VISIBILITY_RANGES_STORAGE_BUFFER_COUNT,
+        ViewUniform, ViewUniformOffset, ViewUniforms, visibility_ranges_min_size, VISIBILITY_RANGES_STORAGE_BUFFER_COUNT,
     },
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderDebugFlags,
     RenderStartup, RenderSystems,
@@ -300,7 +300,7 @@ pub fn init_prepass_pipeline(
                     buffer_layout(
                         visibility_ranges_buffer_binding_type,
                         false,
-                        Some(Vec4::min_size()),
+                        Some(visibility_ranges_min_size(visibility_ranges_buffer_binding_type)),
                     )
                     .visibility(ShaderStages::VERTEX),
                 ),
@@ -323,7 +323,7 @@ pub fn init_prepass_pipeline(
                     buffer_layout(
                         visibility_ranges_buffer_binding_type,
                         false,
-                        Some(Vec4::min_size()),
+                        Some(visibility_ranges_min_size(visibility_ranges_buffer_binding_type)),
                     )
                     .visibility(ShaderStages::VERTEX),
                 ),
