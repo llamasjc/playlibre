@@ -164,7 +164,14 @@ impl Balls {
         }
         let table = &mut self.tables[n];
         table.at = entities.as_ptr() as usize;
-        table.used.clear();
+        // Balls of runs where all are hidden now aren't kept up to date.
+        for r in table.used.drain(..) {
+            let from = r as usize * RUN;
+            let run = shown.get(from..(from + RUN).min(shown.len())).unwrap_or_default();
+            if bits_of(run, |s| s.get()) == 0 {
+                table.runs[r as usize].shown = 0;
+            }
+        }
         table.entities.resize(entities.len(), Entity::PLACEHOLDER);
         table.stamps.resize(entities.len().div_ceil(RUN), 0);
         for (r, run) in shown.chunks(RUN).enumerate() {
@@ -1044,6 +1051,34 @@ mod tests {
             .collect();
         all.sort();
         all
+    }
+
+    /// What was hidden with everything next to it, went somewhere else and
+    /// came back is looked for where it is now.
+    #[test]
+    fn what_moved_while_hidden_is_seen_where_it_is() {
+        for ours in apps() {
+            let mut app = ours;
+            let camera = app.world_mut().spawn((Camera::default(), Transform::IDENTITY)).id();
+            let at = GlobalTransform::IDENTITY;
+            app.world_mut().entity_mut(camera).insert((VisibleEntities::default(), frustum(&at, 500.0)));
+            let aabb = Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5));
+            let thing = app
+                .world_mut()
+                .spawn((Mesh3d::default(), aabb, Transform::from_xyz(0.0, 0.0, 50.0), Visibility::Inherited))
+                .id();
+            app.update();
+            app.update();
+            let seen = |app: &App| app.world().get::<ViewVisibility>(thing).unwrap().get();
+            assert!(!seen(&app), "it is behind the camera");
+            app.world_mut().entity_mut(thing).insert(Visibility::Hidden);
+            app.update();
+            app.world_mut().get_mut::<Transform>(thing).unwrap().translation.z = -50.0;
+            app.update();
+            app.world_mut().entity_mut(thing).insert(Visibility::Inherited);
+            app.update();
+            assert!(seen(&app), "it is in front of the camera now");
+        }
     }
 
     #[test]
