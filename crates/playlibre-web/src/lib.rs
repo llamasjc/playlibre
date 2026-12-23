@@ -58,9 +58,13 @@ mod video_frame;
 #[path = "../../playlibre/src/viewport_frame.rs"]
 mod viewport_frame;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bevy::app::PanicHandlerPlugin;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
+use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
@@ -109,18 +113,23 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         join: Some((title, name)),
         ..Default::default()
     };
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "PlayLibre".into(),
-            canvas: Some("#game".into()),
-            fit_canvas_to_parent: true,
-            // Keys like Space and the arrows move the player, not the page.
-            prevent_default_event_handling: true,
-            visible: false,
-            ..default()
-        }),
-        ..default()
-    }));
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "PlayLibre".into(),
+                    canvas: Some("#game".into()),
+                    fit_canvas_to_parent: true,
+                    // Keys like Space and the arrows move the player, not the page.
+                    prevent_default_event_handling: true,
+                    visible: false,
+                    ..default()
+                }),
+                ..default()
+            })
+            .disable::<PanicHandlerPlugin>(),
+    );
+    app.insert_resource(RenderErrorHandler(render_failed));
     wake::setup(&mut app);
     kept_gui::add(&mut app);
     app.add_plugins(EguiPlugin::default())
@@ -155,6 +164,28 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
 pub fn join(socket_url: String) {
     play::join_when_ready(socket_url);
 }
+
+fn render_failed(error: &RenderError, _: &mut World, _: &mut World) -> RenderErrorPolicy {
+    if !RENDER_FAILED.swap(true, Ordering::Relaxed) && !(cfg!(feature = "webgpu") && use_webgl()) {
+        let text = format!("{:?}: {}", error.ty, error.description);
+        report_crash(&text);
+        report::crashed(&text);
+    }
+    RenderErrorPolicy::StopRendering
+}
+
+static RENDER_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn use_webgl() -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let Some(storage) = window.session_storage().ok().flatten() else { return false };
+    if storage.get_item(WEBGL).ok().flatten().is_some() || storage.set_item(WEBGL, "1").is_err() {
+        return false;
+    }
+    window.location().reload().is_ok()
+}
+
+const WEBGL: &str = "playlibre.webgl";
 
 const GRAPHICS: &str = "playlibre.graphics";
 
