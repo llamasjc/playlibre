@@ -309,6 +309,13 @@ fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
     layouts().starting(class)
 }
 
+impl ClassKind {
+    #[inline]
+    pub fn starting_value(self, property: Property) -> Option<&'static PropertyValue> {
+        starting_props(self).get(prop_slot(self, property)?)
+    }
+}
+
 /// `property`'s slot in instances of `class`.
 #[inline]
 fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {

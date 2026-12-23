@@ -66,7 +66,7 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 14: the sound service (and the sounds and sound groups in it) is shared.
 pub const PROTOCOL: u64 = 14;
 /// Messages longer than this many bytes are sent compressed.
-const COMPRESS_OVER: usize = 4096;
+pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
 const QUICK: flate2::Compression = flate2::Compression::new(2);
 /// The first byte of a compressed message, followed by the deflated
@@ -964,7 +964,7 @@ pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
 }
 
 /// `line` deflated behind a [`PACKED`] head, if that's shorter.
-fn pack(line: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn pack(line: &[u8]) -> Option<Vec<u8>> {
     deflate(line).filter(|packed| packed.len() < line.len())
 }
 
@@ -1732,7 +1732,7 @@ fn write_new(
         write_parent(w.key("p"), now.parent);
     }
     for (property, value) in &now.props {
-        if service || class.default_value(*property).as_ref() != Some(value) {
+        if service || class.starting_value(*property) != Some(value) {
             w.prop(class, *property, value, edits);
         }
     }
@@ -1767,7 +1767,7 @@ struct Picture {
     ops: Vec<Op>,
     bytes: usize,
     total: usize,
-    lines: Vec<std::sync::Arc<[u8]>>,
+    lines: Vec<Vec<u8>>,
 }
 
 /// About how many bytes of a [`Picture`] are written at a time.
@@ -2333,7 +2333,7 @@ impl Replicator {
 
     /// Writes the next part of the picture. Once it is whole: its lines,
     /// and how many operations they hold.
-    pub(crate) fn picture_part(&mut self, tree: &InstanceTree) -> Option<(Vec<std::sync::Arc<[u8]>>, usize)> {
+    pub(crate) fn picture_part(&mut self, tree: &InstanceTree) -> Option<(Vec<Vec<u8>>, usize)> {
         let number = self.pictures;
         let edits = self.edits;
         let picture = self.picture.as_mut()?;
@@ -2368,7 +2368,7 @@ impl Replicator {
         let whole = picture.left.is_empty();
         if !picture.ops.is_empty() && (whole || picture.ops.len() >= CHUNK || picture.bytes >= PICTURE_BYTES)
         {
-            picture.lines.push(encode_line(rep_line(&picture.ops, "")));
+            picture.lines.push(rep_line(&picture.ops, ""));
             picture.ops.clear();
             picture.bytes = 0;
         }
@@ -6386,7 +6386,7 @@ mod tests {
                     dig(&mut tree, random(100) as f32 + round as f32);
                     replicator.delta(&tree);
                 };
-                let got = read(lines);
+                let got = read(lines.into_iter().map(encode_line).collect());
                 assert_eq!(total, got.len());
                 assert_eq!(got, want);
             }

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use playlibre_instance::serde_json::{Map, Value as Json, json};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property};
@@ -138,9 +139,45 @@ pub(crate) struct Recorder {
     last: f64,
     last_key: f64,
     key_every: f64,
+    sized: bool,
     /// The first line of the keyframe being written.
     welcome: Map<String, Json>,
     pub(crate) me: Option<InstanceId>,
+    packer: Packer,
+}
+
+type Packed = (Arc<[u8]>, Arc<[u8]>);
+
+struct Packer {
+    jobs: Option<Sender<Arc<[u8]>>>,
+    done: Receiver<Packed>,
+}
+
+impl Packer {
+    fn new() -> Self {
+        let (jobs, todo) = channel::<Arc<[u8]>>();
+        let (back, done) = channel();
+        let work = move || {
+            for line in todo {
+                if let Some(packed) = net::pack(&line)
+                    && back.send((line, packed.into())).is_err()
+                {
+                    break;
+                }
+            }
+        };
+        let jobs = std::thread::Builder::new().name("replay-pack".into()).spawn(work).ok().map(|_| jobs);
+        Self { jobs, done }
+    }
+
+    fn line(&self, line: Vec<u8>) -> Arc<[u8]> {
+        let Some(jobs) = self.jobs.as_ref().filter(|_| line.len() > net::COMPRESS_OVER) else {
+            return net::encode_line(line);
+        };
+        let line: Arc<[u8]> = line.into();
+        let _ = jobs.send(line.clone());
+        line
+    }
 }
 
 impl Recorder {
@@ -152,8 +189,10 @@ impl Recorder {
             last: f64::NEG_INFINITY,
             last_key: f64::NEG_INFINITY,
             key_every: KEY_EVERY,
+            sized: false,
             welcome: Map::new(),
             me: None,
+            packer: Packer::new(),
         }
     }
 
@@ -168,6 +207,11 @@ impl Recorder {
             return;
         }
         self.last = now;
+        while let Ok((line, packed)) = self.packer.done.try_recv() {
+            if let Some(f) = self.frames.iter_mut().rev().find(|f| Arc::ptr_eq(&f.line, &line)) {
+                f.line = packed;
+            }
+        }
         let first = self.last_key == f64::NEG_INFINITY;
         let ops = self.replicator.delta(tree);
         if first {
@@ -175,8 +219,20 @@ impl Recorder {
             self.welcome = welcome(tree);
             self.add_keyframe(net::world_lines(&ops), ops.len());
         } else if !ops.is_empty() {
-            let line = net::encode_line(net::rep_line(&ops, ""));
+            let line = self.packer.line(net::rep_line(&ops, ""));
             self.frames.push_back(Frame { at: now, kind: DELTA, line });
+        }
+        if !self.sized && !self.replicator.picturing() && now - self.last_key >= KEY_EVERY {
+            self.sized = true;
+            let from = self.frames.partition_point(|f| f.at < self.last_key);
+            let size: usize = self
+                .frames
+                .range(from..)
+                .take_while(|f| f.at == self.last_key)
+                .filter(|f| f.kind == WORLD)
+                .map(|f| f.line.len())
+                .sum();
+            self.key_every = if size > BIG_KEY { KEY_EVERY_BIG } else { KEY_EVERY };
         }
         // Later keyframes are written a little at a time, over half the
         // time to the next one: a big world all at once is a long frame.
@@ -186,6 +242,7 @@ impl Recorder {
             self.replicator.begin_picture(tree, (self.key_every / EVERY / 2.0) as usize);
         }
         if let Some((lines, total)) = self.replicator.picture_part(tree) {
+            let lines = lines.into_iter().map(|line| self.packer.line(line)).collect();
             self.add_keyframe(lines, total);
         }
         let cut = now - KEEP;
@@ -200,8 +257,7 @@ impl Recorder {
         let mut welcome = std::mem::take(&mut self.welcome);
         welcome.insert("total".to_owned(), json!(total));
         let line = net::encode_line(playlibre_instance::serde_json::to_vec(&welcome).unwrap_or_default());
-        let size: usize = world.iter().map(|line| line.len()).sum();
-        self.key_every = if size > BIG_KEY { KEY_EVERY_BIG } else { KEY_EVERY };
+        self.sized = false;
         let since = self.frames.split_off(self.frames.partition_point(|f| f.at <= at));
         self.frames.push_back(Frame { at, kind: KEY, line });
         self.frames.extend(world.into_iter().map(|line| Frame { at, kind: WORLD, line }));
