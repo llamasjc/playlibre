@@ -517,7 +517,18 @@ pub fn extract_cameras(
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     extracted_swap_chains: Query<(MainEntity, &ExtractedWindow)>,
+    moved_only: Option<Res<crate::MovedOnly>>,
+    mut extracted: Query<(&mut ExtractedCamera, &mut ExtractedView)>,
 ) {
+    if moved_only.is_some_and(|moved| moved.0) {
+        for (_, render_entity, camera, _, _, transform, ..) in query.iter() {
+            if let Ok((mut extracted, mut view)) = extracted.get_mut(render_entity) {
+                extracted.output_mode = camera.output_mode;
+                view.world_from_view = *transform;
+            }
+        }
+        return;
+    }
     main_pass_formats.clear();
     let primary_window = primary_window.iter().next();
     type ExtractedCameraComponents = (

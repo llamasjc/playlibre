@@ -10,6 +10,7 @@ use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::input::touch::TouchInput;
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
+use bevy::render::MovedOnly;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::pipelined_rendering::DrawOnMainThread;
 use bevy::time::TimeUpdateStrategy;
@@ -303,11 +304,18 @@ fn draw_between(world: &mut World, pace: &mut Pace) {
     {
         world.get_resource_or_init::<DrawOnMainThread>().0 = true;
     }
+    let gizmos = world
+        .get_resource::<bevy::gizmos::GizmoHandles>()
+        .is_some_and(|gizmos| gizmos.handles().values().any(Option::is_some));
+    world.get_resource_or_init::<MovedOnly>().0 = !gizmos;
     world.run_schedule(Between);
 }
 
 fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     pace.was_between = false;
+    if let Some(mut moved) = world.get_resource_mut::<MovedOnly>() {
+        moved.0 = false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(mut here) = world.get_resource_mut::<DrawOnMainThread>() {
         here.0 = false;
@@ -834,5 +842,180 @@ mod tests {
             turns: true,
         };
         assert_eq!(rider.at(0.5).0, Vec3::new(1.0, 1.0, 0.0));
+    }
+
+    fn view(tree: InstanceTree, size: UVec2, level: u8) -> (App, Handle<Image>) {
+        use bevy::camera::RenderTarget;
+        use bevy::render::{pipelined_rendering::PipelinedRenderingPlugin, render_resource::TextureFormat};
+        let mut engine = EngineState::new(tree);
+        let mut session = crate::PlaySession::start(engine.tree.clone(), true).unwrap();
+        session.load_characters_now();
+        engine.session = Some(session);
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .build()
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .disable::<bevy::log::LogPlugin>()
+                .disable::<PipelinedRenderingPlugin>()
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                }),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(TICK)))
+        .insert_resource(crate::view::GraphicsQuality::new(false, level))
+        .insert_non_send(engine)
+        .add_plugins((crate::view::EnginePlugin, crate::view::RenderPlugin));
+        app.finish();
+        app.cleanup();
+        app.main_mut().update_schedule = Some(Main.intern());
+        app.update();
+        let image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        let camera = app.world_mut().query_filtered::<Entity, With<CameraRig>>().single(app.world()).unwrap();
+        app.world_mut().entity_mut(camera).insert(RenderTarget::Image(image.clone().into()));
+        (app, image)
+    }
+
+    fn whole(app: &mut App) {
+        let mut motion = app.world_mut().resource_mut::<Motion>();
+        motion.on = true;
+        motion.aside = true;
+        motion.gone = if motion.length > 0.0 { 1.0 / SPARE } else { 1.0 };
+        motion.riders.clear();
+        motion.look = None;
+        motion.since = 0.0;
+        motion.gap = TICK;
+        motion.length = TICK * SPARE;
+        app.main_mut().update_schedule = Some(Main.intern());
+        app.sub_app_mut(bevy::render::RenderApp).insert_resource(MovedOnly(false));
+        app.update();
+    }
+
+    fn pictures(tree: &InstanceTree, size: UVec2, level: u8, moved_only: bool) -> Vec<Vec<u8>> {
+        use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+        use std::sync::{Arc, Mutex};
+        let shots = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let (mut app, target) = view(tree.clone(), size, level);
+        for _ in 0..300 {
+            whole(&mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut n = 0;
+        let mut shoot = |app: &mut App| {
+            let (keep, at) = (shots.clone(), n);
+            n += 1;
+            app.world_mut().spawn(Screenshot::image(target.clone())).observe(
+                move |shot: On<ScreenshotCaptured>| {
+                    keep.lock().unwrap().insert(at, shot.image.data.clone().unwrap());
+                },
+            );
+        };
+        for _ in 0..12 {
+            shoot(&mut app);
+            whole(&mut app);
+            for i in 1..=4 {
+                let since = TICK * i as f32 / 5.0;
+                app.world_mut().resource_mut::<Motion>().turn_rate = Vec2::new(4.0, 1.0);
+                assert!(advance(app.world_mut(), &MessageCursor::default(), since));
+                app.main_mut().update_schedule = Some(Between.intern());
+                app.sub_app_mut(bevy::render::RenderApp).insert_resource(MovedOnly(moved_only));
+                shoot(&mut app);
+                let _ = app.world().resource::<bevy::time::TimeReceiver>().0.try_recv();
+                app.update();
+            }
+        }
+        for _ in 0..20 {
+            whole(&mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shots = std::mem::take(&mut *shots.lock().unwrap());
+        assert_eq!(shots.len(), n);
+        shots.into_values().collect()
+    }
+
+    #[test]
+    #[ignore = "draws with the machine's graphics; run by hand"]
+    fn frames_between_look_like_whole_ones() {
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run(
+            "scene",
+            r#"
+            local function part(name, pos, size, color)
+                local p = Instance.new("Part")
+                p.Name = name
+                p.Anchored = true
+                p.Position = pos
+                p.Size = size
+                p.Color = color
+                p.Parent = workspace
+                return p
+            end
+            part("Floor", Vector3.new(0, -0.5, 0), Vector3.new(200, 1, 200), Color3.new(0.4, 0.5, 0.4))
+            for i = 0, 199 do
+                part("Brick", Vector3.new(i % 20 * 4 - 40, 1, math.floor(i / 20) * 4 - 40), Vector3.new(2, 2, 2), Color3.new(i % 7 / 7, 0.5, 0.3))
+            end
+            local s = Instance.new("Script")
+            s.Source = [[
+                local moving = {}
+                for i = 1, 30 do
+                    local p = Instance.new("Part")
+                    p.Anchored = true
+                    p.Size = Vector3.new(2, 2, 2)
+                    p.Shape = i % 3 == 0 and Enum.PartType.Ball or Enum.PartType.Block
+                    p.Color = Color3.new(1, i / 30, 0)
+                    p.Transparency = i % 4 == 0 and 0.5 or 0
+                    p.Parent = workspace
+                    if i % 10 == 1 then
+                        local l = Instance.new("PointLight")
+                        l.Range = 20
+                        l.Brightness = 4
+                        l.Parent = p
+                    end
+                    moving[i] = p
+                end
+                local h = Instance.new("Highlight")
+                h.Parent = moving[2]
+                local loose = Instance.new("Part")
+                loose.Position = Vector3.new(6, 60, -6)
+                loose.Parent = workspace
+                local n = 0
+                local extra = {}
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    n += 1
+                    for i, p in moving do
+                        p.CFrame = CFrame.new(math.sin(n / 30 + i) * 15, 3 + i % 5, math.cos(n / 25 + i) * 15) * CFrame.Angles(0, n / 20, 0)
+                    end
+                    if n % 3 == 0 then
+                        local p = Instance.new("Part")
+                        p.Anchored = true
+                        p.Position = Vector3.new(n % 11 - 5, 8, n % 7)
+                        p.Color = Color3.new(0, 0, 1)
+                        p.Parent = workspace
+                        table.insert(extra, p)
+                        if #extra > 4 then table.remove(extra, 1):Destroy() end
+                    end
+                end)
+            ]]
+            s.Parent = game:GetService("ServerScriptService")
+            "#,
+        )
+        .unwrap();
+        let tree = rt.tree().borrow().clone();
+        let size = UVec2::new(480, 270);
+        for level in [1, 4, 8, 10] {
+            let [moved, again] = [true, false].map(|only| pictures(&tree, size, level, only));
+            let far = |a: &[u8], b: &[u8]| {
+                let pairs = a.chunks(4).zip(b.chunks(4));
+                pairs.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8)).count()
+            };
+            let off: Vec<usize> = moved.iter().zip(&again).map(|(a, b)| far(a, b)).collect();
+            let steps: Vec<usize> = again.windows(2).map(|w| far(&w[0], &w[1])).collect();
+            assert!(steps.iter().all(|n| *n > 500));
+            assert!(off.iter().all(|n| *n < 100), "level {level}: {off:?}");
+        }
     }
 }

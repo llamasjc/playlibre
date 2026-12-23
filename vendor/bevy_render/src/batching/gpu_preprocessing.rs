@@ -31,6 +31,7 @@ use static_assertions::assert_eq_size;
 use wgpu::{BindingResource, BufferUsages, DownlevelFlags, Features};
 
 use crate::{
+    MovedOnly,
     occlusion_culling::OcclusionCulling,
     render_phase::{
         BinnedPhaseItem, BinnedRenderPhaseBatch, BinnedRenderPhaseBatchSet,
@@ -2713,6 +2714,7 @@ pub fn write_batched_instance_buffers<GFBD>(
     mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
     mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
     sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
+    moved_only: Option<Res<MovedOnly>>,
 ) where
     GFBD: GetFullBatchData,
 {
@@ -2722,6 +2724,7 @@ pub fn write_batched_instance_buffers<GFBD>(
         phase_instance_buffers,
     } = gpu_array_buffer.into_inner();
 
+    let moved_only = moved_only.is_some_and(|moved| moved.0);
     let render_device = &*render_device;
     let render_queue = &*render_queue;
 
@@ -2742,9 +2745,13 @@ pub fn write_batched_instance_buffers<GFBD>(
             ref mut late_non_indexed_indirect_parameters_buffer,
         } = *phase_instance_buffers;
 
-        data_buffer.write_buffer(render_device);
         late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
         late_non_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+
+        if moved_only {
+            continue;
+        }
+        data_buffer.write_buffer(render_device);
 
         for phase_work_item_buffers in work_item_buffers.values_mut() {
             match *phase_work_item_buffers {
@@ -2778,12 +2785,14 @@ pub fn write_batched_instance_buffers<GFBD>(
         }
     }
 
-    bin_unpacking_buffers
-        .bin_unpacking_metadata
-        .write_buffer(render_device, render_queue);
-    bin_unpacking_buffers
-        .uniform_allocation_metadata
-        .write_buffer(render_device, render_queue);
+    if !moved_only {
+        bin_unpacking_buffers
+            .bin_unpacking_metadata
+            .write_buffer(render_device, render_queue);
+        bin_unpacking_buffers
+            .uniform_allocation_metadata
+            .write_buffer(render_device, render_queue);
+    }
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.

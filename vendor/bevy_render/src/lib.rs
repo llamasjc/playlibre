@@ -36,6 +36,16 @@ extern crate core;
 // Required to make proc macros work in bevy itself.
 extern crate self as bevy_render;
 
+/// PlayLibre: whether this frame draws what the last whole one did, only moved.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy, Default)]
+pub struct MovedOnly(pub bool);
+
+impl MovedOnly {
+    pub fn is(world: &World) -> bool {
+        world.get_resource::<Self>().is_some_and(|moved| moved.0)
+    }
+}
+
 pub mod batching;
 pub mod camera;
 pub mod combined_bind_group;

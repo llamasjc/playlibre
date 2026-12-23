@@ -51,6 +51,7 @@ use bevy_render::view::{
     RenderExtractedShadowMapVisibleEntities, RenderShadowLodOrigin, RenderShadowMapVisibleEntities,
     RenderVisibleEntities, VisibilityExtractionSystemParam,
 };
+use bevy_render::MovedOnly;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     camera::SortedCameras,
@@ -1149,7 +1150,7 @@ pub fn prepare_lights(
         Query<(Entity, &MainEntity, &ExtractedRectLight, &RenderLayers)>,
         Query<&mut DirectionalLightViewEntities>,
     ),
-    sorted_cameras: Res<SortedCameras>,
+    (sorted_cameras, moved_only): (Res<SortedCameras>, Option<Res<MovedOnly>>),
     (gpu_preprocessing_support, decals): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
@@ -1161,6 +1162,7 @@ pub fn prepare_lights(
     ),
 ) {
     let light_meta = &mut *light_meta;
+    let moved_only = moved_only.is_some_and(|moved| moved.0);
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
@@ -1683,10 +1685,12 @@ pub fn prepare_lights(
         for face_index in 0..6 {
             let retained_view_entity =
                 RetainedViewEntity::new(*light_main_entity, None, face_index);
-            shadow_render_phases.prepare_for_new_frame(
-                retained_view_entity,
-                gpu_preprocessing_support.max_supported_mode,
-            );
+            if !moved_only {
+                shadow_render_phases.prepare_for_new_frame(
+                    retained_view_entity,
+                    gpu_preprocessing_support.max_supported_mode,
+                );
+            }
             live_shadow_mapping_lights.insert(retained_view_entity);
         }
     }
@@ -1750,10 +1754,12 @@ pub fn prepare_lights(
             );
         }
 
-        shadow_render_phases.prepare_for_new_frame(
-            retained_view_entity,
-            gpu_preprocessing_support.max_supported_mode,
-        );
+        if !moved_only {
+            shadow_render_phases.prepare_for_new_frame(
+                retained_view_entity,
+                gpu_preprocessing_support.max_supported_mode,
+            );
+        }
         live_shadow_mapping_lights.insert(retained_view_entity);
     }
 
@@ -2105,8 +2111,10 @@ pub fn prepare_lights(
                 // Subsequent views with the same light entity will **NOT** reuse the same shadow map
                 // (Because the cascades are unique to each view)
                 // TODO: Implement GPU culling for shadow passes.
-                shadow_render_phases
-                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                if !moved_only {
+                    shadow_render_phases
+                        .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                }
                 live_shadow_mapping_lights.insert(retained_view_entity);
             }
         }

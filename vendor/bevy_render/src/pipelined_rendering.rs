@@ -13,7 +13,7 @@ use bevy_ecs::{
 use bevy_platform::cell::SyncCell;
 use bevy_tasks::ComputeTaskPool;
 
-use crate::{renderer::HoldBack, RenderApp};
+use crate::{renderer::HoldBack, MovedOnly, RenderApp};
 
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
@@ -242,6 +242,8 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .unwrap()
             });
             if let Some(mut render_app) = render_app {
+                let moved = world.get_resource::<MovedOnly>().copied().unwrap_or_default();
+                render_app.world_mut().insert_resource(moved);
                 let before = HoldBack::hand_over(world);
                 render_app.extract(world);
 

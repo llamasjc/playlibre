@@ -18,7 +18,7 @@ use bevy::gizmos::frustum::FrustumGizmoSystems;
 use bevy::post_process::dof::DepthOfField;
 use bevy::prelude::*;
 use bevy::render::renderer::RecordInOrder;
-use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, MovedOnly, Render, RenderApp};
 use bevy::time::run_fixed_main_schedule;
 
 /// Parts of Bevy that nothing here uses. Each of their systems found that out
@@ -51,6 +51,69 @@ const LAMP_SHADOWS: &str = "bevy_light::check_point_light_mesh_visibility";
 /// Of those, the ones that others count on.
 const NEEDED: &[&str] = &["::extract_transmissive_camera_phases"];
 
+/// What comes out the same as in the last whole frame while things only move
+/// (see [`crate::between`]).
+const SAME: &[&str] = &[
+    "bevy_core_pipeline::core_3d::extract_",
+    "bevy_core_pipeline::upscaling::prepare_",
+    "bevy_extract::extract_component::extract_components<",
+    "bevy_extract::extract_instances::",
+    "bevy_extract::extract_resource::extract_resource<",
+    "bevy_gizmos_render::",
+    "bevy_pbr::cluster::gpu::extract_",
+    "bevy_pbr::cluster::gpu::prepare_clustering_pipelines",
+    "bevy_pbr::decal::",
+    "bevy_pbr::light_probe::",
+    "bevy_pbr::material::",
+    "bevy_pbr::prepass::check_",
+    "bevy_pbr::prepass::queue_",
+    "bevy_pbr::prepass::specialize_",
+    "bevy_pbr::render::fog::",
+    "bevy_pbr::render::gpu_preprocess::prepare_preprocess_",
+    "bevy_pbr::render::light::check_",
+    "bevy_pbr::render::light::extract_ambient_",
+    "bevy_pbr::render::light::extract_shadow_filtering_",
+    "bevy_pbr::render::light::queue_",
+    "bevy_pbr::render::light::specialize_",
+    "bevy_pbr::render::mesh::check_",
+    "bevy_pbr::render::mesh::collect_gpu_culled_",
+    "bevy_pbr::render::morph::",
+    "bevy_pbr::ssao::extract_",
+    "bevy_pbr::ssao::prepare_ssao_pipelines",
+    "bevy_post_process::bloom::downsampling_pipeline::",
+    "bevy_post_process::bloom::upsampling_pipeline::",
+    "bevy_post_process::msaa_writeback::prepare_",
+    "bevy_render::batching::gpu_preprocessing::batch_",
+    "bevy_render::batching::gpu_preprocessing::clear_",
+    "bevy_render::batching::gpu_preprocessing::collect_",
+    "bevy_render::batching::gpu_preprocessing::delete_",
+    "bevy_render::batching::gpu_preprocessing::prepare_",
+    "bevy_render::batching::gpu_preprocessing::write_indirect_parameters_build_jobs",
+    "bevy_render::batching::sort_binned_",
+    "bevy_render::camera::clear_dirty_",
+    "bevy_render::camera::expire_",
+    "bevy_render::camera::sort_cameras",
+    "bevy_render::erased_render_asset::",
+    "bevy_render::globals::extract_time",
+    "bevy_render::material_bind_groups::",
+    "bevy_render::mesh::",
+    "bevy_render::render_asset::",
+    "bevy_render::render_phase::sort_phase_system<bevy_core_pipeline::core_3d::",
+    "bevy_render::render_phase::sort_phase_system<playlibre_engine::",
+    "bevy_render::render_resource::pipeline_cache::",
+    "bevy_render::storage::",
+    "bevy_render::uniform::",
+    "bevy_render::view::visibility::",
+    "playlibre_engine::colour_filter::prepare_",
+    "playlibre_engine::highlights::queue_",
+    "playlibre_engine::schedules::",
+    "playlibre_engine::sun_rays::prepare_",
+];
+
+/// Of those, the ones that have to run in every frame.
+const EACH_FRAME: &[&str] =
+    &["::Readback,", "::prepare_generated_environment_map_intermediate_", "::shadow_hold::Kept,"];
+
 type When = fn(&World) -> bool;
 
 /// The ones for what only some graphics levels or games have on.
@@ -65,6 +128,9 @@ fn choose(path: &'static str) -> Wanted {
     let has = |parts: &[&str]| parts.iter().any(|part| path.contains(part));
     if has(UNUSED) && !has(NEEDED) {
         return Wanted::No;
+    }
+    if SAME.iter().any(|part| path.starts_with(part)) && !has(EACH_FRAME) {
+        return Wanted::While(|world| !MovedOnly::is(world));
     }
     let sometimes = SOMETIMES.iter().find(|(part, _)| path.contains(part));
     sometimes.map_or(Wanted::Yes, |(_, when)| Wanted::While(*when))
@@ -211,7 +277,7 @@ mod tests {
     use bevy::window::ExitCondition;
     use playlibre_instance::InstanceTree;
 
-    use super::{LAMP_SHADOWS, MAIN_UNUSED, NEEDED, SOMETIMES, UNUSED};
+    use super::{EACH_FRAME, LAMP_SHADOWS, MAIN_UNUSED, NEEDED, SAME, SOMETIMES, UNUSED};
     use crate::view::{EnginePlugin, EngineState, RenderPlugin};
 
     #[test]
@@ -250,10 +316,13 @@ mod tests {
             paths.extend(schedule.unwrap().graph().systems.iter().map(|(_, system, _)| system.path()));
         }
         let sometimes = SOMETIMES.iter().map(|(part, _)| part);
+        let same = SAME.iter().filter(|part| !paths.iter().any(|path| path.starts_with(**part)));
+        assert_eq!(same.collect::<Vec<_>>(), Vec::<&&str>::new());
         for schedule in app.world().resource::<Schedules>().iter().map(|(_, s)| s) {
             paths.extend(schedule.graph().systems.iter().map(|(_, system, _)| system.path()));
         }
-        let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).chain(MAIN_UNUSED).collect::<Vec<_>>();
+        let lists = [EACH_FRAME, UNUSED, NEEDED, MAIN_UNUSED];
+        let mut gone = lists.into_iter().flatten().chain(sometimes).collect::<Vec<_>>();
         gone.retain(|part| !paths.iter().any(|path| path.contains(**part)));
         assert!(gone.is_empty(), "no systems of {gone:?}");
         app.world_mut().schedule_scope(PostUpdate, |world, schedule| {

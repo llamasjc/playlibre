@@ -54,6 +54,7 @@ use bevy_render::mesh::morph::{
     MorphTargetImage, MorphTargetsResource, RenderMorphTargetAllocator,
 };
 use bevy_render::mesh::MeshMetadataFallbackBuffer;
+use bevy_render::MovedOnly;
 use bevy_render::{
     batching::{
         gpu_preprocessing::{
@@ -2058,7 +2059,39 @@ pub fn extract_meshes_for_gpu_building(
     mut changed_entities: Local<Vec<Entity>>,
     mut reextract_entities: Local<EntityHashSet>,
     mut last_read: Local<LastRead>,
+    moved_only: Option<Res<MovedOnly>>,
 ) {
+    if moved_only.is_some_and(|moved| moved.0)
+        && let Some(found) = found.as_ref().filter(|found| found.follows(&mut last_read))
+    {
+        let RenderMeshInstances::GpuBuilding(ref mut instances) = *render_mesh_instances else {
+            return;
+        };
+        let any_gpu_culling = !gpu_culling_query.is_empty();
+        for queue in render_mesh_instance_queues.iter_mut() {
+            queue.init(any_gpu_culling);
+        }
+        let mut queue = render_mesh_instance_queues.borrow_local_mut();
+        changed_entities.clear();
+        changed_entities.extend_from_slice(&found.changed);
+        changed_entities.sort_unstable();
+        changed_entities.dedup();
+        for entity in &changed_entities {
+            if instances.contains_key(&MainEntity::from(*entity))
+                && let Ok(row) = all_meshes_query.get(*entity)
+                && row.1.get()
+            {
+                extract_mesh_for_gpu_building(
+                    row,
+                    &render_visibility_ranges,
+                    instances,
+                    &mut queue,
+                    any_gpu_culling,
+                );
+            }
+        }
+        return;
+    }
     changed_entities.clear();
     reextract_entities.clear();
 
@@ -2538,6 +2571,7 @@ pub fn collect_meshes_for_gpu_building(
     morph_indices: Res<MorphIndices>,
     frame_count: Res<FrameCount>,
     mut meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
+    moved_only: Option<Res<MovedOnly>>,
 ) {
     let RenderMeshInstances::GpuBuilding(render_mesh_instances) =
         render_mesh_instances.into_inner()
@@ -2546,7 +2580,9 @@ pub fn collect_meshes_for_gpu_building(
     };
 
     // We're going to rebuild `meshes_to_reextract_next_frame`.
-    meshes_to_reextract_next_frame.clear();
+    if moved_only.is_none_or(|moved| !moved.0) {
+        meshes_to_reextract_next_frame.clear();
+    }
 
     // Collect render mesh instances. Build up the uniform buffer.
     let gpu_preprocessing::BatchedInstanceBuffers {
