@@ -31,6 +31,8 @@ mod game_menu;
 #[path = "../../playlibre/src/gui.rs"]
 #[allow(dead_code)]
 mod gui;
+#[path = "../../playlibre/src/gui_pieces.rs"]
+mod gui_pieces;
 #[path = "../../playlibre/src/images.rs"]
 #[allow(dead_code)]
 mod images;
@@ -129,7 +131,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
         .add_systems(Startup, setup_ui_camera)
-        .add_systems(EguiPrimaryContextPass, (play::play_ui, emoji::draw).chain())
+        .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji).chain())
         .add_systems(Update, game_menu::apply_access)
         .add_systems(Last, forward_log)
         .run();
@@ -203,6 +205,12 @@ fn forward_log(mut engine: NonSendMut<EngineState>) {
 }
 
 /// egui draws with its own camera, over the 3D one (as in the app).
+fn draw_emoji(mut contexts: bevy_egui::EguiContexts) {
+    if let Ok(ctx) = contexts.ctx_mut() {
+        emoji::paint(ctx);
+    }
+}
+
 fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettings>) {
     settings.auto_create_primary_context = false;
     commands.spawn((

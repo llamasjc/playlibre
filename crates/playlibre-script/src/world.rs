@@ -8,8 +8,8 @@ use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec2, V
 
 use crate::ScriptError;
 use crate::bindings::{
-    LuaInstance, LuaVector3, SignalKind, as_vector3, fire, host, part_cframe, push_instance, require_class,
-    take_errors, tree_err,
+    Host, LuaInstance, LuaVector3, SignalKind, as_vector3, fire, host, part_cframe, push_instance,
+    require_class, take_errors, tree_err,
 };
 use crate::names::{extras, methods};
 use crate::types::LuaVector2;
@@ -246,7 +246,10 @@ fn mass(lua: &Lua, id: InstanceId) -> f32 {
 }
 
 fn velocity(lua: &Lua, id: InstanceId) -> Vec3 {
-    let host = host(lua);
+    velocity_in(host(lua), id)
+}
+
+pub(crate) fn velocity_in(host: &Host, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
     let mut v = world.velocities.get(&id).copied().unwrap_or_default();
     // Requests not yet applied are already visible to scripts.
@@ -263,7 +266,10 @@ fn velocity(lua: &Lua, id: InstanceId) -> Vec3 {
 }
 
 fn spin(lua: &Lua, id: InstanceId) -> Vec3 {
-    let host = host(lua);
+    spin_in(host(lua), id)
+}
+
+pub(crate) fn spin_in(host: &Host, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
     let mut spin = world.spins.get(&id).copied().unwrap_or_default();
     for (target, request) in &world.requests {
@@ -906,22 +912,54 @@ pub(crate) fn gui_at(lua: &Lua, container: InstanceId, x: f32, y: f32) -> Vec<In
 }
 
 pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
-    host(lua).world.borrow_mut().gui_order = rects.iter().map(|(id, _)| *id).collect();
-    let new: HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
-    let old = std::mem::replace(&mut host(lua).world.borrow_mut().gui_rects, new.clone());
-    if old != new {
+    let host = host(lua);
+    // Where each object that is new or moved was before.
+    let mut moved: Vec<(InstanceId, Option<[f32; 4]>, [f32; 4])> = Vec::new();
+    let gone = {
+        let mut world = host.world.borrow_mut();
+        let WorldState { gui_rects, gui_order, .. } = &mut *world;
+        // Mostly the same objects as last time, and few of them moved.
+        // (One listed twice counts where it was last.)
+        let same = gui_rects.len() == rects.len()
+            && gui_order.len() == rects.len()
+            && gui_order.iter().zip(&rects).all(|(a, (b, _))| a == b);
+        if same {
+            for (id, rect) in rects {
+                let kept = gui_rects.entry(id).or_insert(rect);
+                if *kept != rect {
+                    moved.push((id, Some(std::mem::replace(kept, rect)), rect));
+                }
+            }
+            false
+        } else {
+            gui_order.clear();
+            gui_order.extend(rects.iter().map(|(id, _)| *id));
+            let new: HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
+            let old = std::mem::replace(gui_rects, new);
+            for (id, rect) in gui_rects.iter() {
+                let before = old.get(id).copied();
+                if before != Some(*rect) {
+                    moved.push((*id, before, *rect));
+                }
+            }
+            old.keys().any(|id| !gui_rects.contains_key(id))
+        }
+    };
+    if gone || !moved.is_empty() {
         // What is on a billboard is sized by how that was drawn.
-        host(lua).gui_layout.borrow_mut().forget();
+        host.gui_layout.borrow_mut().forget();
     }
     // Scripts that lay things out by hand listen for these.
-    for (id, r) in &new {
-        let before = old.get(id);
-        let board = || host(lua).tree.borrow().class(*id) == Ok(ClassKind::BillboardGui);
+    for (id, before, r) in moved {
+        if !crate::lenient::has_kept(lua, id) {
+            continue;
+        }
+        let board = || host.tree.borrow().class(id) == Ok(ClassKind::BillboardGui);
         if before.map_or_else(board, |b| b[2] != r[2] || b[3] != r[3]) {
-            let _ = crate::lenient::fire_changed(lua, *id, "AbsoluteSize");
+            let _ = crate::lenient::fire_changed(lua, id, "AbsoluteSize");
         }
         if before.is_some_and(|b| b[0] != r[0] || b[1] != r[1]) {
-            let _ = crate::lenient::fire_changed(lua, *id, "AbsolutePosition");
+            let _ = crate::lenient::fire_changed(lua, id, "AbsolutePosition");
         }
     }
 }

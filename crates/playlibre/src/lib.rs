@@ -62,6 +62,8 @@ mod groups;
 #[cfg(feature = "app")]
 mod gui;
 #[cfg(feature = "app")]
+mod gui_pieces;
+#[cfg(feature = "app")]
 mod history;
 mod hosting;
 mod hub_assets;
@@ -146,6 +148,8 @@ mod theme;
 mod touch;
 #[cfg(feature = "app")]
 mod ui;
+#[cfg(feature = "app")]
+mod ui_pass;
 mod union_shapes;
 #[cfg(feature = "app")]
 mod update;
@@ -176,7 +180,7 @@ use bevy::prelude::*;
 #[cfg(feature = "app")]
 use bevy::render::render_resource::BlendState;
 #[cfg(feature = "app")]
-use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use bevy_egui::{EguiGlobalSettings, EguiPlugin, PrimaryEguiContext};
 #[cfg(feature = "app")]
 use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin};
 #[cfg(feature = "app")]
@@ -738,7 +742,8 @@ fn open(args: Vec<String>) {
                     // iPhones and iPads: no status bar, the home bar fades away
                     // while playing, and swipes in from an edge reach the game
                     // first (a second swipe still goes home), as in other games.
-                    present_mode: present_mode(),
+                    present_mode: present_mode(vsync()),
+                    desired_maximum_frame_latency: frame_latency(vsync()),
                     prefers_status_bar_hidden: MOBILE,
                     prefers_home_indicator_hidden: MOBILE,
                     preferred_screen_edges_deferring_system_gestures: if MOBILE {
@@ -750,13 +755,20 @@ fn open(args: Vec<String>) {
                 }),
                 ..default()
             })
-            .set(graphics::render_plugin()),
+            .set(graphics::render_plugin())
+            // PlayLibre has its own ways of doing what these are for, and
+            // their systems would run every frame with nothing to do.
+            .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() })
+            .disable::<bevy::gltf::GltfPlugin>()
+            .disable::<bevy::animation::AnimationPlugin>()
+            .disable::<bevy::text::TextPlugin>()
+            .disable::<bevy::scene::ScenePlugin>()
+            .disable::<bevy::world_serialization::WorldSerializationPlugin>()
+            .disable::<bevy::picking::input::PointerInputPlugin>()
+            .disable::<bevy::picking::PickingPlugin>()
+            .disable::<bevy::picking::InteractionPlugin>(),
     )
     .add_plugins(EguiPlugin::default())
-    .configure_sets(
-        PostUpdate,
-        bevy_egui::EguiPostUpdateSet::PostProcessOutput.before(bevy::asset::AssetEventSystems),
-    )
     .insert_non_send({
         let mut engine = EngineState::new(tree);
         engine.log.extend(notes.into_iter().map(|text| playlibre_engine::LogEntry {
@@ -778,7 +790,6 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPostUpdateSet::EndPass)
             .before(bevy::camera::CameraUpdateSystems),
     )
-    .add_systems(EguiPrimaryContextPass, (pad_menu::follow_focus, ui::editor_ui, emoji::draw).chain())
     .init_resource::<pad_menu::PadFocus>()
     .add_systems(
         PreUpdate,
@@ -846,6 +857,7 @@ fn open(args: Vec<String>) {
         );
     #[cfg(target_os = "android")]
     perf_hint::add(&mut app);
+    ui_pass::build(&mut app);
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
@@ -863,6 +875,7 @@ fn cap_frame_rate(
 ) {
     let saving = power::saving();
     playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    playlibre_engine::view::SCREEN_PACED.store(vsync(), std::sync::atomic::Ordering::Relaxed);
     let hz = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).unwrap_or(60_000);
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.
@@ -920,19 +933,33 @@ pub(crate) fn save_vsync(on: bool) {
 }
 
 #[cfg(feature = "app")]
-fn present_mode() -> bevy::window::PresentMode {
+fn present_mode(vsync: bool) -> bevy::window::PresentMode {
     // Mailbox shows the newest finished frame at each refresh without
     // tearing; where the driver lacks it, Bevy falls back to drawing
     // straight away (Immediate), then to VSync.
-    if vsync() { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+    if vsync { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+}
+
+/// How many frames may be on their way to the screen; the window gets one
+/// picture more than that to draw into. `None` leaves it at Bevy's 2.
+///
+/// On Windows, asking for the next picture waits until one is free. With
+/// VSync off, one of the usual three is on the screen, one waits for the
+/// screen and the card is still drawing the third, so each frame would have
+/// to wait for the card to finish the one before. A fourth lets the two
+/// work side by side.
+#[cfg(feature = "app")]
+fn frame_latency(vsync: bool) -> Option<std::num::NonZero<u32>> {
+    if cfg!(windows) && !vsync { std::num::NonZero::new(3) } else { None }
 }
 
 #[cfg(feature = "app")]
 fn apply_vsync(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
-    let mode = present_mode();
+    let mode = present_mode(vsync());
     for mut window in &mut windows {
         if window.present_mode != mode {
             window.present_mode = mode;
+            window.desired_maximum_frame_latency = frame_latency(vsync());
         }
     }
 }
@@ -989,6 +1016,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
     settings.auto_create_primary_context = false;
     commands.spawn((
         PrimaryEguiContext,
+        ui_pass::settings(),
         Camera2d,
         Msaa::Off,
         RenderLayers::none(),
@@ -1078,6 +1106,8 @@ fn fit_window(
 #[cfg(feature = "app")]
 fn match_window(
     _main_thread: bevy::ecs::system::NonSendMarker,
+    time: Res<Time<Real>>,
+    mut asked: Local<f32>,
     mut off: Local<u32>,
     mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
@@ -1093,6 +1123,12 @@ fn match_window(
             }
         });
     }
+    // On X11 the frame waits for the window server's answer, so not every frame.
+    *asked += time.delta_secs();
+    if *asked < 0.1 {
+        return;
+    }
+    *asked = 0.0;
     let Some(size) =
         bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
     else {
@@ -1106,7 +1142,7 @@ fn match_window(
         return;
     }
     *off += 1;
-    if *off >= 30 {
+    if *off >= 5 {
         *off = 0;
         window.resolution.set_physical_resolution(size.width, size.height);
     }

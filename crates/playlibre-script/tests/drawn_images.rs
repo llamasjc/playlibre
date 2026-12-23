@@ -50,7 +50,9 @@ fn pixels_drawn_in_heartbeat_show_that_frame() {
     .unwrap();
     let name = rt.take_output().remove(0).text;
     for frame in 1..=3u8 {
+        let before = playlibre_script::drawn::changes();
         assert!(rt.step(0.1).is_empty());
+        assert!(playlibre_script::drawn::changes() > before, "frame {frame}'s drawing is noticed");
         let drawn = playlibre_script::drawn::image(&name).expect("drawn");
         assert_eq!(drawn.rgba[0], frame, "frame {frame}'s pixels show in frame {frame}");
     }

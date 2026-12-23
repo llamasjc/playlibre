@@ -262,7 +262,7 @@ fn euler_xyz(r: Rotation) -> (f32, f32, f32) {
     }
 }
 
-fn rotation_xyz(x: f32, y: f32, z: f32) -> Rotation {
+pub(crate) fn rotation_xyz(x: f32, y: f32, z: f32) -> Rotation {
     Rotation::about_x(x) * Rotation::about_y(y) * Rotation::about_z(z)
 }
 
@@ -285,12 +285,12 @@ fn rotation_between(from: Vec3, to: Vec3) -> Rotation {
     Rotation::about_axis(axis, axis.length().atan2(cos))
 }
 
-fn rotation_yxz(x: f32, y: f32, z: f32) -> Rotation {
+pub(crate) fn rotation_yxz(x: f32, y: f32, z: f32) -> Rotation {
     Rotation::about_y(y) * Rotation::about_x(x) * Rotation::about_z(z)
 }
 
 /// A rotation from its rows, tidied into a proper one.
-fn rotation_rows(m: [f32; 9]) -> Rotation {
+pub(crate) fn rotation_rows(m: [f32; 9]) -> Rotation {
     let x = Vec3::new(m[0], m[3], m[6]).normalize_or_zero();
     let y0 = Vec3::new(m[1], m[4], m[7]);
     let z = x.cross(y0).normalize_or_zero();
@@ -672,6 +672,7 @@ impl UserData for LuaUDim2 {
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set(names::globals::CFRAME, cframe_lib(lua)?)?;
+    crate::cframe_fast::install(lua)?;
 
     let vector2 = lua.create_table()?;
     vector2.set(

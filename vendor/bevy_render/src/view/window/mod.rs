@@ -188,6 +188,9 @@ fn extract_windows(
             );
             extracted_window.present_mode = window.present_mode;
         }
+
+        // Taken over together with the next change of size or present mode.
+        extracted_window.desired_maximum_frame_latency = window.desired_maximum_frame_latency;
     }
 
     // Remove the components instead of despawn the synced render entity here:
@@ -467,6 +470,10 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            data.configuration.desired_maximum_frame_latency = window
+                .desired_maximum_frame_latency
+                .map(NonZero::<u32>::get)
+                .unwrap_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY);
             render_device.configure_surface(&data.surface, &data.configuration);
         }
     }

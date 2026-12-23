@@ -752,6 +752,10 @@ const REST_SPEED: f32 = 0.5;
 /// Every so many steps each sleeping part wakes for a moment, in case what
 /// it rested on went away without moving (made CanCollide false).
 const WAKE_ALL_STEPS: u32 = 600;
+/// At most about this many wake in one step of that round. Fewer sleeping
+/// parts wake together and less often, so the steps between have nothing
+/// loose to work out at all.
+const WAKE_TOGETHER: usize = 16;
 /// How many steps a part woken by that round stays awake if nothing moves it.
 const PEEK_STEPS: u32 = 4;
 
@@ -773,6 +777,22 @@ pub struct PhysicsTiming {
     /// Bodies looked at, moving ones, and loose parts, summed over steps.
     pub bodies: u64,
     pub movers: u64,
+}
+
+/// Whether two orientations (in degrees) are more than [`STILL_TURN`] apart.
+/// One lying flat can be written in two ways, half a turn apart in each angle.
+fn turned(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() > STILL_TURN
+        && orientation_quat(a).angle_between(orientation_quat(b)).to_degrees() > STILL_TURN
+}
+
+/// How many turns the `sleepers` wake in, and whose turn it is on `step` of
+/// a round of [`WAKE_ALL_STEPS`] (nobody's on most steps when there are few).
+fn wake_turn(sleepers: usize, step: u32) -> (u32, Option<u32>) {
+    let turns = [20, 60, 120, 300].into_iter().find(|t| sleepers <= *t as usize * WAKE_TOGETHER);
+    let turns = turns.unwrap_or(WAKE_ALL_STEPS);
+    let every = WAKE_ALL_STEPS / turns;
+    (turns, step.is_multiple_of(every).then_some(step / every))
 }
 
 /// Which collision groups pass through each other, and which group each
@@ -1217,12 +1237,15 @@ impl Physics {
     fn wake_moved(&mut self, tree: &InstanceTree) {
         // A few each step, in turn, so they don't all wake at once.
         self.since_wake_all = (self.since_wake_all + 1) % WAKE_ALL_STEPS;
-        let turn = self.since_wake_all;
         let (epoch, moved) = tree.moved_since(self.moved_read.1);
         // Parts that touch nothing (belt items, effects) wake nothing however
         // many move: thousands of them each frame woke every sleeping part.
+        let sleepers = self.rest.values().filter(|r| r.still >= SLEEP_STEPS).count();
+        let asleep = sleepers > 0;
+        let (turns, turn) = wake_turn(sleepers, self.since_wake_all);
         let moved: Vec<InstanceId> = moved
             .iter()
+            .take(if asleep { usize::MAX } else { 0 })
             .copied()
             .filter(|id| match self.rest.get(id) {
                 Some(r) => r.still >= SLEEP_STEPS || !self.settling(*id),
@@ -1234,7 +1257,7 @@ impl Physics {
             .collect();
         let all = epoch != self.moved_read.0 || moved.len() > 16384;
         let mut woken = Vec::new();
-        if !all && self.rest.values().any(|r| r.still >= SLEEP_STEPS) {
+        if !all && asleep {
             let bounds = |id: InstanceId, grow: f32| {
                 let pos = tree.get_vec3(id, Property::Position)?;
                 let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
@@ -1276,9 +1299,7 @@ impl Physics {
                         || tree
                             .get_vec3(*id, Property::Position)
                             .is_none_or(|p| (p - r.pos).length() > STILL_MOVE)
-                        || tree
-                            .get_vec3(*id, Property::Orientation)
-                            .is_none_or(|o| (o - r.orientation).length() > STILL_TURN);
+                        || tree.get_vec3(*id, Property::Orientation).is_none_or(|o| turned(o, r.orientation));
                     if !changed {
                         continue;
                     }
@@ -1351,7 +1372,7 @@ impl Physics {
                 r.pos = pos;
                 r.orientation = orientation;
                 wake.push(*id);
-            } else if (id.to_bits() % u64::from(WAKE_ALL_STEPS)) as u32 == turn {
+            } else if turn == Some((id.to_bits() % u64::from(turns)) as u32) {
                 r.still = SLEEP_STEPS - PEEK_STEPS;
             }
             true
@@ -1441,9 +1462,11 @@ impl Physics {
                 listed: false,
             });
             r.grounded = grounded;
-            if fast
-                || (pos - r.pos).length() > STILL_MOVE
-                || (orientation - r.orientation).length() > STILL_TURN
+            // A sleeper having its turn to wake is a new body to the solver,
+            // which often nudges it off what it rests on at first: only how
+            // far it went counts then, or it would be up five times as long.
+            let nudged = r.listed && r.still == SLEEP_STEPS - PEEK_STEPS;
+            if (fast && !nudged) || (pos - r.pos).length() > STILL_MOVE || turned(orientation, r.orientation)
             {
                 *r = Rest { pos, orientation, still: 0, grounded, terrain: 0, listed: false };
             } else {
@@ -1482,34 +1505,38 @@ impl Physics {
                 Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
             })
             .collect();
-        let mut out = index.near_boxes(&boxes);
-        // The index finds whole cells of parts. With few movers, those out
-        // of reach of all of them are dropped before anything more is read
-        // of them.
+        // The index finds whole cells of parts, and those too big for cells
+        // wherever they are. With few movers, those out of reach of all of
+        // them are dropped before anything more is read of them.
+        // (Anchored parts only, and not what moves without a box here:
+        // a weld's parts, which are found by their root's cells.)
+        let mut within = Vec::new();
         if boxes.len() <= FEW_BOXES && !index.is_empty() {
-            // (Anchored parts only, and not what moves without a box here:
-            // a weld's parts, which are found by their root's cells.)
-            let mut boxes = boxes;
-            boxes.extend(self.welded.keys().filter(|id| index.is_loose(**id)).filter_map(|id| {
+            within.extend_from_slice(&boxes);
+            within.extend(self.welded.keys().filter(|id| index.is_loose(**id)).filter_map(|id| {
                 let pos = tree.get_vec3(*id, Property::Position)?;
                 let r = reach(*id) + MOVER_MARGIN;
                 Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
             }));
-            if boxes.len() <= FEW_BOXES {
-                out.retain(|id| {
-                    let Some(pos) = tree.get_vec3(*id, Property::Position) else { return false };
-                    let r = reach(*id);
-                    let near = boxes.iter().any(|(lo, hi)| {
-                        pos.x + r >= lo.x
-                            && pos.x - r <= hi.x
-                            && pos.y + r >= lo.y
-                            && pos.y - r <= hi.y
-                            && pos.z + r >= lo.z
-                            && pos.z - r <= hi.z
-                    });
-                    near || index.is_loose(*id)
+        }
+        let few = !within.is_empty() && within.len() <= FEW_BOXES;
+        let mut out = index.near_boxes_of(&boxes, few.then_some(within.as_slice()));
+        if few {
+            out.retain(|id| {
+                let Some(PropertyValue::Vec3(pos)) = tree.peek(*id, Property::Position) else {
+                    return false;
+                };
+                let r = index.reach(*id).unwrap_or_else(|| reach(*id));
+                let near = within.iter().any(|(lo, hi)| {
+                    pos.x + r >= lo.x
+                        && pos.x - r <= hi.x
+                        && pos.y + r >= lo.y
+                        && pos.y - r <= hi.y
+                        && pos.z + r >= lo.z
+                        && pos.z - r <= hi.z
                 });
-            }
+                near || index.is_loose(*id)
+            });
         }
         out.extend(movers.iter().copied());
         out.extend(self.held.iter().copied());
@@ -1703,6 +1730,14 @@ impl Physics {
             });
         }
         specs
+    }
+
+    /// Whether a [`step`](Self::step) of `dt` seconds would run a tick. At
+    /// high frame rates most don't, and what is only for the tick (which
+    /// parts are carried, movers) needn't be worked out then.
+    pub(crate) fn tick_due(&self, dt: f32) -> bool {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.behind + dt + TICK_SLACK >= TICK
     }
 
     /// Advances the simulation by `dt` seconds, in whole [`TICK`]s: the
@@ -2315,6 +2350,25 @@ fn bounce(elasticity: f32) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_orientation_written_another_way_has_not_turned() {
+        assert!(!turned(Vec3::new(0.0, 30.0, 0.0), Vec3::new(180.0, -150.0, 180.0)));
+        assert!(!turned(Vec3::new(0.0, 0.0, 179.9), Vec3::new(0.0, 0.0, -179.9)));
+        assert!(turned(Vec3::new(0.0, 30.0, 0.0), Vec3::new(0.0, 35.0, 0.0)));
+    }
+
+    #[test]
+    fn each_sleeper_has_one_turn_to_wake_in_a_round() {
+        for sleepers in [1, 180, 2_000, 5_000, 100_000] {
+            let turns = wake_turn(sleepers, 0).0;
+            let mut had: Vec<u32> =
+                (0..WAKE_ALL_STEPS).filter_map(|step| wake_turn(sleepers, step).1).collect();
+            had.sort_unstable();
+            assert_eq!(had, (0..turns).collect::<Vec<_>>());
+        }
+        assert_eq!((wake_turn(180, 0).0, wake_turn(100_000, 0).0), (20, 600));
+    }
+
     fn add_part(tree: &mut InstanceTree, name: &str, pos: Vec3, size: Vec3, anchored: bool) -> InstanceId {
         let id = tree.create(ClassKind::Part, name).unwrap();
         tree.set_parent(id, Some(tree.workspace())).unwrap();
@@ -2495,6 +2549,41 @@ mod tests {
         }
         let after = tree.get_vec3(top, Property::Position).unwrap();
         assert!(before.y - after.y > 1.5, "fell from {before:?} to {after:?}");
+    }
+
+    #[test]
+    fn resting_parts_are_seldom_looked_at() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let part = |tree: &mut InstanceTree, at: Vec3, size: Vec3, turn: Vec3, anchored: bool| {
+            let part = tree.create(ClassKind::Part, "Confetti").unwrap();
+            tree.set(part, Property::Size, PropertyValue::Vec3(size)).unwrap();
+            tree.set(part, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
+            tree.set_pose(part, at, turn).unwrap();
+            tree.set_parent(part, Some(ws)).unwrap();
+            part
+        };
+        part(&mut tree, Vec3::new(0.0, -1.0, 0.0), Vec3::new(200.0, 2.0, 200.0), Vec3::ZERO, true);
+        let pieces: Vec<InstanceId> = (0..100)
+            .map(|i| {
+                let f = i as f32;
+                let at = Vec3::new((i % 10) as f32 * 4.0, 3.0 + f * 0.05, (i / 10) as f32 * 4.0);
+                part(&mut tree, at, Vec3::new(0.35, 0.08, 0.5), Vec3::new(f * 31.0, f * 17.0, 0.0), false)
+            })
+            .collect();
+        let mut physics = Physics::default();
+        for _ in 0..600 {
+            physics.step(&mut tree, TICK);
+        }
+        physics.take_timing();
+        let (mut busy, before) = (0, tree.pose(pieces[7]).unwrap().0);
+        for _ in 0..WAKE_ALL_STEPS {
+            physics.step(&mut tree, TICK);
+            busy += u32::from(physics.take_timing().movers > 0);
+        }
+        // They wake together, a few steps at a time, and stay where they are.
+        assert!(busy <= WAKE_ALL_STEPS / 3, "loose parts were up on {busy} steps");
+        assert!((tree.pose(pieces[7]).unwrap().0 - before).length() < 0.1);
     }
 
     #[test]

@@ -188,3 +188,21 @@ pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     app.cleanup();
     app
 }
+
+/// An app playing `tree` and keeping its parts' entities, drawing nothing.
+pub fn headless(tree: InstanceTree) -> App {
+    let mut engine = EngineState::new(InstanceTree::new());
+    *engine.tree.borrow_mut() = tree;
+    let mut session =
+        playlibre_engine::PlaySession::start(engine.tree.clone(), true).expect("the game starts");
+    session.load_characters_now();
+    engine.session = Some(session);
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
+        .insert_non_send(engine)
+        .add_plugins(EnginePlugin);
+    app.finish();
+    app.cleanup();
+    app
+}

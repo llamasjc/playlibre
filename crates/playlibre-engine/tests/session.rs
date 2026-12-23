@@ -1726,3 +1726,48 @@ fn ik_plants_a_foot_and_reaches_with_a_hand() {
     assert!(log.iter().any(|l| l == "foot 0.00"), "{log:?}");
     assert!(log.iter().any(|l| l == "hand 0.00"), "{log:?}");
 }
+
+#[test]
+fn destroyed_instances_are_freed_bit_by_bit_unless_a_script_holds_them() {
+    let mut tree = world();
+    script(
+        &mut tree,
+        "Maker",
+        r#"
+        local kept = Instance.new("Part")
+        kept.Name = "Kept"
+        kept.Parent = workspace
+        for i = 1, 3000 do
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Parent = workspace
+        end
+        task.wait()
+        for _, p in workspace:GetChildren() do
+            if p.Name == "Part" then p:Destroy() end
+        end
+        kept:Destroy()
+        _G.kept = kept
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let tree = session.runtime().tree().clone();
+    // Plays, and says what is waiting to be freed and the most that went in one step.
+    let play = |session: &mut playlibre_engine::PlaySession, steps: usize| {
+        let mut most = 0;
+        for _ in 0..steps {
+            let before = tree.borrow().len();
+            session.step(DT, CharacterInput::default());
+            most = most.max(before.saturating_sub(tree.borrow().len()));
+        }
+        (tree.borrow().destroyed(), most)
+    };
+    let (waiting, _) = play(&mut session, 5);
+    assert!(waiting.len() > 3000, "just destroyed: {}", waiting.len());
+    // (The scripts' garbage has to go first.)
+    session.runtime().collect_garbage();
+    let (left, most) = play(&mut session, 600);
+    assert!(left.len() < 100, "still waiting: {}", left.len());
+    assert!(left.iter().any(|id| tree.borrow().name(*id) == Ok("Kept")), "a script holds this one");
+    assert!(most > 0 && most <= 100, "never many in one step, but {most}");
+}

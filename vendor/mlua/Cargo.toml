@@ -5,7 +5,8 @@
 # every call. Also: `Lua::set_fixed_app_data`, app data that can't be
 # replaced, so it needs no borrow guard; and allocations skip their protected call while memory use is far
 # below the limit (src/state/raw.rs); `userdata_ptr`, to read a userdata from
-# a C function (src/userdata.rs); every VM shares one native code store, so a
+# a C function (src/userdata.rs); `Thread::run`, which runs event handlers on
+# one thread after another (src/thread.rs); every VM shares one native code store, so a
 # script compiled by one is bound by the others (build.rs,
 # src/luau/shared_codegen.cpp). Everything else is as published.
 #

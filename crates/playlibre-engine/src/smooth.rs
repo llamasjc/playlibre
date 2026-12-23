@@ -264,7 +264,7 @@ impl Track {
         let still = (b.position - a.position).length() < 1e-4;
         // Only parts moved every step or so carry on: one moved now and
         // then waits (its lag covers the time between its moves).
-        if still || span < 1.0 / 240.0 || span > 0.25 || ahead >= MOST_AHEAD * 4.0 {
+        if still || !(1.0 / 240.0..=0.25).contains(&span) || ahead >= MOST_AHEAD * 4.0 {
             return Some((b.position, b.orientation, true));
         }
         let velocity = (b.position - a.position) / span as f32;

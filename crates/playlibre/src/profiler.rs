@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bevy::diagnostic::DiagnosticsStore;
+use bevy::ecs::schedule::SingleThreadedExecutor;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RenderDiagnosticsPlugin;
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -41,7 +42,12 @@ struct Began(Option<Instant>);
 
 pub fn add(app: &mut App) {
     app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (read_passes, count_drawn));
-    app.init_schedule(FrameStart).init_schedule(FrameEnd).init_resource::<MainBegan>();
+    for mut mark in [Schedule::new(FrameStart), Schedule::new(FrameEnd)] {
+        // One tiny system each: waking another thread for it would cost more.
+        mark.set_executor(SingleThreadedExecutor::new());
+        app.add_schedule(mark);
+    }
+    app.init_resource::<MainBegan>();
     {
         let mut order = app.world_mut().resource_mut::<bevy::app::MainScheduleOrder>();
         order.insert_before(First, FrameStart);
@@ -143,7 +149,11 @@ fn recent_average(times: impl Iterator<Item = (Instant, f64)>, newest: Instant) 
     (newest.saturating_duration_since(last?) <= GONE).then(|| sum / f64::from(count))
 }
 
-fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
+fn read_passes(
+    store: Option<Res<DiagnosticsStore>>,
+    quality: Option<ResMut<playlibre_engine::view::GraphicsQuality>>,
+    mut frames: Local<u32>,
+) {
     *frames += 1;
     if !(*frames).is_multiple_of(30) {
         return;
@@ -177,6 +187,10 @@ fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
         }
     }
     passes.sort_by(|a, b| b.gpu.unwrap_or(b.cpu).total_cmp(&a.gpu.unwrap_or(a.cpu)));
+    if let Some(mut quality) = quality {
+        let timed = passes.iter().any(|p| p.gpu.is_some());
+        quality.card_time(timed.then(|| (gpu_total(&passes) / 1000.0) as f32));
+    }
     if let Ok(mut p) = PASSES.lock() {
         *p = passes;
     }

@@ -2,7 +2,9 @@
 //! script raycasts, and overlap tests for finding the parts in a box, a
 //! ball or another part.
 
-use crate::{ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, Rotation, Vec3};
+use crate::{
+    ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Rotation, Vec3,
+};
 
 /// Where a ray met a part.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,6 +317,100 @@ mod tests {
     }
 
     #[test]
+    fn big_anchored_parts_out_of_reach_are_left_out() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut part = |at: Vec3, anchored: bool| {
+            let part = tree.create(ClassKind::Part, "Floor").unwrap();
+            tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(400.0, 1.0, 400.0))).unwrap();
+            tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(part, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
+            tree.set_parent(part, Some(ws)).unwrap();
+            part
+        };
+        let here = part(Vec3::new(150.0, 0.0, 0.0), true);
+        let away = part(Vec3::new(900.0, 0.0, 0.0), true);
+        let loose = part(Vec3::new(900.0, 50.0, 0.0), false);
+        let mut index = PartIndex::new();
+        index.refresh(&tree);
+        let boxes = [(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 8.0, 5.0))];
+        assert_eq!(index.near_boxes(&boxes), [here, away, loose]);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, loose]);
+        // It is found again once it comes near.
+        tree.set(away, Property::Position, PropertyValue::Vec3(Vec3::ZERO)).unwrap();
+        index.refresh(&tree);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, away, loose]);
+    }
+
+    #[test]
+    fn an_index_kept_up_answers_as_a_new_one_does() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let model = tree.create(ClassKind::Model, "Model").unwrap();
+        tree.set_parent(model, Some(ws)).unwrap();
+        let mut parts: Vec<InstanceId> = Vec::new();
+        let mut index = PartIndex::new();
+        for round in 0..400 {
+            for _ in 0..12 {
+                let at = [next(180), next(18), next(180)].map(|n| n as f32 * 0.7 - 60.0);
+                let at = PropertyValue::Vec3(Vec3::new(at[0], at[1] + 60.0, at[2]));
+                let what = next(12);
+                if what < 3 || parts.is_empty() {
+                    let part = tree.create(ClassKind::Part, "Part").unwrap();
+                    tree.set(part, Property::Position, at).unwrap();
+                    tree.set_parent(part, Some(if next(2) == 0 { ws } else { model })).unwrap();
+                    parts.push(part);
+                    continue;
+                }
+                let pick = next(parts.len() as u64) as usize;
+                let part = parts[pick];
+                match what {
+                    3 => {
+                        let side = [0.2, 3.0, 40.0, 900.0][next(4) as usize];
+                        let size = PropertyValue::Vec3(Vec3::new(side, 1.0, side));
+                        tree.set(part, Property::Size, size).unwrap();
+                    }
+                    4 => tree.set(part, Property::Anchored, PropertyValue::Bool(next(2) == 0)).unwrap(),
+                    5 => tree.set_parent(part, [None, Some(ws), Some(model)][next(3) as usize]).unwrap(),
+                    6 => {
+                        tree.destroy(part).unwrap();
+                        parts.swap_remove(pick);
+                        if next(2) == 0 {
+                            // (Its place in the tree goes to the next one made.)
+                            index.refresh(&tree);
+                            tree.purge(&[part]);
+                        }
+                    }
+                    _ => tree.set(part, Property::Position, at).unwrap(),
+                }
+            }
+            match round % 40 {
+                20 => tree.set_parent(model, None).unwrap(),
+                30 => tree.set_parent(model, Some(ws)).unwrap(),
+                _ => {}
+            }
+            index.refresh(&tree);
+            let mut anew = PartIndex::new();
+            anew.refresh(&tree);
+            assert_eq!(index.len(), anew.len(), "round {round}");
+            let loose = |index: &PartIndex| index.loose().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(loose(&index), loose(&anew), "round {round}");
+            for corner in [-60.0, -20.0, 0.0, 25.0] {
+                let lo = Vec3::new(corner, 0.0, corner);
+                let hi = lo + Vec3::new(12.0, 9.0, 12.0);
+                let (kept, fresh) = (index.near_box(lo, hi), anew.near_box(lo, hi));
+                assert!(fresh.iter().all(|p| kept.contains(p)), "round {round}: a part went missing");
+                assert!(kept.iter().all(|p| anew.contains(*p)), "round {round}: a part was left behind");
+            }
+        }
+    }
+
+    #[test]
     fn the_part_index_finds_what_a_full_search_finds_as_parts_move() {
         let mut tree = InstanceTree::new();
         let mut parts = Vec::new();
@@ -468,6 +564,8 @@ pub struct PartIndex {
     built: bool,
     epoch: u64,
     read: usize,
+    /// The same for the arranged log.
+    arranged: (u64, usize),
     cells: Grid,
     /// Parts too big for the grid, checked by every query.
     huge: Huge,
@@ -527,6 +625,17 @@ fn misses_ball(to: Vec3, reach_sq: f32, dir: Vec3) -> bool {
     (far_sq > reach_sq + slack && along < 0.0) || far_sq - along * along > reach_sq * 1.001 + slack
 }
 
+/// Whether a ball (its middle and the square of its radius) reaches the box
+/// from `lo` to `hi`, give or take rounding. One that isn't anywhere
+/// (NaN) counts as reaching it.
+#[inline]
+fn ball_meets(middle: Vec3, radius_sq: f32, (lo, hi): (Vec3, Vec3)) -> bool {
+    let out = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
+    let gap = Vec3::new(out(middle.x, lo.x, hi.x), out(middle.y, lo.y, hi.y), out(middle.z, lo.z, hi.z));
+    let far = gap.dot(gap);
+    far <= radius_sq * 1.001 + 1.0e-3 || !radius_sq.is_finite()
+}
+
 /// A box of grid cells: its lowest and highest corners.
 type CellRange = ((i32, i32, i32), (i32, i32, i32));
 
@@ -534,41 +643,69 @@ type CellRange = ((i32, i32, i32), (i32, i32, i32));
 #[derive(Debug, Default, Clone)]
 struct Grid(foldhash::HashMap<(i32, i32, i32), foldhash::HashMap<u16, Vec<InstanceId>>>);
 
-/// Where each part was put, grouped by id, so growing never rehashes every part.
+/// Where each part was put, looked up by its place in the tree, in pages so
+/// growing never copies every part (and a hole in the ids costs little).
 #[derive(Debug, Default, Clone)]
 struct Placed {
-    groups: foldhash::HashMap<u32, foldhash::HashMap<InstanceId, Option<CellRange>>>,
+    pages: Vec<Option<Box<Page>>>,
     len: usize,
 }
 
+const PAGE: usize = 256;
+
+#[derive(Debug, Clone)]
+struct Page {
+    used: usize,
+    spots: [Option<Spot>; PAGE],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Spot {
+    id: InstanceId,
+    /// Half its diagonal, which stays what it is while it only moves.
+    reach: f32,
+    /// None for a huge part.
+    cells: Option<CellRange>,
+}
+
 impl Placed {
-    fn group(id: &InstanceId) -> u32 {
-        (id.to_bits() as u32) >> 10
+    #[inline(always)]
+    fn split(id: InstanceId) -> (usize, usize) {
+        let index = id.to_bits() as u32 as usize;
+        (index / PAGE, index % PAGE)
     }
 
     fn clear(&mut self) {
-        self.groups.clear();
+        self.pages.clear();
         self.len = 0;
     }
 
     #[inline(always)]
-    fn get(&self, id: &InstanceId) -> Option<&Option<CellRange>> {
-        self.groups.get(&Self::group(id))?.get(id)
+    fn get(&self, id: InstanceId) -> Option<&Spot> {
+        let (page, at) = Self::split(id);
+        self.pages.get(page)?.as_ref()?.spots[at].as_ref().filter(|s| s.id == id)
     }
 
-    fn insert(&mut self, id: InstanceId, at: Option<CellRange>) {
-        if self.groups.entry(Self::group(&id)).or_default().insert(id, at).is_none() {
+    fn insert(&mut self, id: InstanceId, reach: f32, cells: Option<CellRange>) {
+        let (page, at) = Self::split(id);
+        if self.pages.len() <= page {
+            self.pages.resize(page + 1, None);
+        }
+        let page = self.pages[page].get_or_insert_with(|| Box::new(Page { used: 0, spots: [None; PAGE] }));
+        if page.spots[at].replace(Spot { id, reach, cells }).is_none() {
+            page.used += 1;
             self.len += 1;
         }
     }
 
-    fn remove(&mut self, id: &InstanceId) -> Option<Option<CellRange>> {
-        let key = Self::group(id);
-        let group = self.groups.get_mut(&key)?;
-        let out = group.remove(id)?;
+    fn remove(&mut self, id: InstanceId) -> Option<Spot> {
+        let (number, at) = Self::split(id);
+        let page = self.pages.get_mut(number)?.as_mut()?;
+        let out = page.spots[at].take_if(|s| s.id == id)?;
+        page.used -= 1;
         self.len -= 1;
-        if group.is_empty() {
-            self.groups.remove(&key);
+        if page.used == 0 {
+            self.pages[number] = None;
         }
         Some(out)
     }
@@ -581,8 +718,10 @@ impl Placed {
         self.len == 0
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&InstanceId, &Option<CellRange>)> {
-        self.groups.values().flatten()
+    /// The parts in cells (all but the huge ones).
+    fn in_cells(&self) -> impl Iterator<Item = InstanceId> {
+        let spots = self.pages.iter().flatten().flat_map(|p| p.spots.iter().flatten());
+        spots.filter(|s| s.cells.is_some()).map(|s| s.id)
     }
 }
 
@@ -662,6 +801,32 @@ fn still_fits(old: CellRange, new: CellRange) -> bool {
         && count(old) <= (count(new) * 2).max(8)
 }
 
+/// Whether a part at `pos` is well inside the cells `old`, and they are few
+/// enough to keep it there: the quick answer for most parts that moved.
+#[inline]
+fn stays_in((lo, hi): CellRange, pos: Vec3, reach: f32) -> bool {
+    let inside = |lo: i32, hi: i32, at: f32| {
+        (lo as f32 * INDEX_CELL <= at - reach) & (at + reach < (hi as f32 + 1.0) * INDEX_CELL)
+    };
+    (hi.0 - lo.0 + 1) * (hi.1 - lo.1 + 1) * (hi.2 - lo.2 + 1) <= 8
+        && inside(lo.0, hi.0, pos.x) & inside(lo.1, hi.1, pos.y) & inside(lo.2, hi.2, pos.z)
+}
+
+/// The cells a part at `pos` reaching `reach` round it covers, or None for
+/// one too big (or far) for cells.
+#[inline]
+fn cells_round(pos: Vec3, reach: f32) -> Option<CellRange> {
+    if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && reach.is_finite()) {
+        return None;
+    }
+    let reach = Vec3::new(reach, reach, reach);
+    let (lo, hi) = (index_cell(pos - reach), index_cell(pos + reach));
+    let count = (i64::from(hi.0) - i64::from(lo.0) + 1)
+        * (i64::from(hi.1) - i64::from(lo.1) + 1)
+        * (i64::from(hi.2) - i64::from(lo.2) + 1);
+    (count <= INDEX_MAX_CELLS).then_some((lo, hi))
+}
+
 impl PartIndex {
     pub fn new() -> Self {
         Self::default()
@@ -687,8 +852,8 @@ impl PartIndex {
             .marked
             .iter()
             .copied()
-            .filter(|p| match self.placed.get(p) {
-                Some(Some((lo, hi))) => {
+            .filter(|p| match self.placed.get(*p).and_then(|s| s.cells) {
+                Some((lo, hi)) => {
                     lo.0 <= b.0 && hi.0 >= a.0 && lo.1 <= b.1 && hi.1 >= a.1 && lo.2 <= b.2 && hi.2 >= a.2
                 }
                 _ => true,
@@ -698,10 +863,17 @@ impl PartIndex {
         out
     }
 
+    /// Half the diagonal of a part in the index.
+    #[inline]
+    pub fn reach(&self, id: InstanceId) -> Option<f32> {
+        self.placed.get(id).map(|s| s.reach)
+    }
+
     /// Brings the index in line with the tree.
     pub fn refresh(&mut self, tree: &InstanceTree) {
-        let (epoch, _) = tree.moved_since(self.read);
-        if !self.built || epoch != self.epoch {
+        let (epoch, moved) = tree.moved_since(self.read);
+        let (arranged_epoch, arranged) = tree.arranged_since(self.arranged.1);
+        if !self.built || epoch != self.epoch || arranged_epoch != self.arranged.0 {
             self.cells.clear();
             self.huge.clear();
             self.placed.clear();
@@ -713,13 +885,13 @@ impl PartIndex {
             self.built = true;
             self.epoch = tree.moved_epoch();
             self.read = tree.moved_len();
+            self.arranged = (tree.arranged_epoch(), tree.arranged_len());
             return;
         }
-        let (_, moved) = tree.moved_since(self.read);
-        let moved = moved.to_vec();
         self.read = tree.moved_len();
+        self.arranged.1 = tree.arranged_len();
         let mut seen = foldhash::HashSet::default();
-        for id in moved {
+        for &id in arranged {
             if !seen.insert(id) {
                 continue;
             }
@@ -735,6 +907,19 @@ impl PartIndex {
                 }
             }
         }
+        // The rest only went somewhere else: what isn't in the index isn't a
+        // part of the workspace, and most of what is stays in its cells.
+        for &id in moved {
+            let Some(spot) = self.placed.get(id) else { continue };
+            if let Some(old) = spot.cells
+                && let Some(PropertyValue::Vec3(pos)) = tree.peek(id, Property::Position)
+                && (stays_in(old, *pos, spot.reach)
+                    || cells_round(*pos, spot.reach).is_some_and(|new| still_fits(old, new)))
+            {
+                continue;
+            }
+            self.update(tree, id);
+        }
     }
 
     fn update(&mut self, tree: &InstanceTree, id: InstanceId) {
@@ -746,11 +931,14 @@ impl PartIndex {
             // A part that moved a little usually stays in the same cells:
             // nothing to do then (animated machines move thousands a frame).
             let loose = tree.get_bool(id, Property::Anchored) == Some(false);
-            if let Some(&placed) = self.placed.get(&id)
-                && let (Some(old), Some(new)) = (placed, self.cells_for(tree, id))
-                && still_fits(old, new)
+            if let Some(old) = self.placed.get(id).and_then(|s| s.cells)
+                && let (Some(pos), Some(size)) =
+                    (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Size))
+                && let reach = size.length() * 0.5
+                && cells_round(pos, reach).is_some_and(|new| still_fits(old, new))
                 && self.loose.contains(&id) == loose
             {
+                self.placed.insert(id, reach, Some(old));
                 return;
             }
             self.remove(id);
@@ -760,25 +948,10 @@ impl PartIndex {
         }
     }
 
-    /// The cells a part covers, or None for one too big (or far) for cells.
-    fn cells_for(&self, tree: &InstanceTree, part: InstanceId) -> Option<CellRange> {
-        let (pos, size) = (tree.get_vec3(part, Property::Position)?, tree.get_vec3(part, Property::Size)?);
-        let r = size.length() * 0.5;
-        if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && r.is_finite()) {
-            return None;
-        }
-        let reach = Vec3::new(r, r, r);
-        let (lo, hi) = (index_cell(pos - reach), index_cell(pos + reach));
-        let count = (i64::from(hi.0) - i64::from(lo.0) + 1)
-            * (i64::from(hi.1) - i64::from(lo.1) + 1)
-            * (i64::from(hi.2) - i64::from(lo.2) + 1);
-        (count <= INDEX_MAX_CELLS).then_some((lo, hi))
-    }
-
     fn remove(&mut self, id: InstanceId) {
         self.loose.remove(&id);
         self.marked.remove(&id);
-        match self.placed.remove(&id) {
+        match self.placed.remove(id).map(|s| s.cells) {
             Some(Some((lo, hi))) => {
                 for x in lo.0..=hi.0 {
                     for y in lo.1..=hi.1 {
@@ -808,23 +981,12 @@ impl PartIndex {
             self.marked.insert(part);
         }
         let r = size.length() * 0.5;
-        if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() && r.is_finite()) {
-            self.huge.insert(part, pos, r);
-            self.placed.insert(part, None);
-            return;
+        let cells = cells_round(pos, r);
+        match cells {
+            Some(range) => self.cells.push_range(range, part),
+            None => self.huge.insert(part, pos, r),
         }
-        let reach = Vec3::new(r, r, r);
-        let (lo, hi) = (index_cell(pos - reach), index_cell(pos + reach));
-        let count = (i64::from(hi.0) - i64::from(lo.0) + 1)
-            * (i64::from(hi.1) - i64::from(lo.1) + 1)
-            * (i64::from(hi.2) - i64::from(lo.2) + 1);
-        if count > INDEX_MAX_CELLS {
-            self.huge.insert(part, pos, r);
-            self.placed.insert(part, None);
-            return;
-        }
-        self.cells.push_range((lo, hi), part);
-        self.placed.insert(part, Some((lo, hi)));
+        self.placed.insert(part, r, cells);
     }
 
     /// How many parts the index holds.
@@ -837,7 +999,7 @@ impl PartIndex {
     }
 
     pub fn contains(&self, id: InstanceId) -> bool {
-        self.placed.get(&id).is_some()
+        self.placed.get(id).is_some()
     }
 
     pub fn is_loose(&self, id: InstanceId) -> bool {
@@ -858,7 +1020,7 @@ impl PartIndex {
         let mut out: Vec<InstanceId> = self.huge.iter().copied().collect();
         if count > 4096 {
             // A very big box: every part is a candidate.
-            out.extend(self.placed.iter().filter(|(_, p)| p.is_some()).map(|(id, _)| *id));
+            out.extend(self.placed.in_cells());
             return out;
         }
         let huge = out.len();
@@ -882,6 +1044,12 @@ impl PartIndex {
     /// part once, in id order. Boxes that overlap (a character's parts, a
     /// crowd) look each cell up only once.
     pub fn near_boxes(&self, boxes: &[(Vec3, Vec3)]) -> Vec<InstanceId> {
+        self.near_boxes_of(boxes, None)
+    }
+
+    /// [`near_boxes`](Self::near_boxes), leaving out anchored parts too big
+    /// for the grid that are out of reach of every one of `reach`.
+    pub fn near_boxes_of(&self, boxes: &[(Vec3, Vec3)], reach: Option<&[(Vec3, Vec3)]>) -> Vec<InstanceId> {
         let mut spans = Vec::with_capacity(boxes.len());
         let (mut lo_all, mut hi_all) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
         for (lo, hi) in boxes {
@@ -941,7 +1109,18 @@ impl PartIndex {
         // Everything found, then sorted once to drop repeats: much cheaper
         // than checking each part against a set as it is found (a part is
         // in every cell it covers, and crowded cells are looked at often).
-        let mut out: Vec<InstanceId> = self.huge.iter().copied().collect();
+        let mut out: Vec<InstanceId> = match reach {
+            Some(reach) => self
+                .huge
+                .balls
+                .iter()
+                .filter(|(middle, radius_sq, id)| {
+                    reach.iter().any(|b| ball_meets(*middle, *radius_sq, *b)) || self.loose.contains(id)
+                })
+                .map(|(_, _, id)| *id)
+                .collect(),
+            None => self.huge.iter().copied().collect(),
+        };
         for cell in &cells {
             if let Some(list) = self.cells.get(cell) {
                 out.extend_from_slice(list);
@@ -1006,8 +1185,8 @@ impl PartIndex {
         let (dx, dy, dz) = (delta(dir.x), delta(dir.y), delta(dir.z));
         let max_cells = (reach / INDEX_CELL) as usize * 3 + 4;
         if max_cells > 60000 {
-            for (id, _) in self.placed.iter().filter(|(_, p)| p.is_some()) {
-                if !visit(*id, 0.0) {
+            for id in self.placed.in_cells() {
+                if !visit(id, 0.0) {
                     return;
                 }
             }

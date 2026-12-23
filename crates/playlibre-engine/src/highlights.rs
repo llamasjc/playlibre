@@ -10,7 +10,7 @@ use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::tonemapping;
-use bevy::ecs::entity::EntityHash;
+use bevy::ecs::entity::{EntityHash, EntityHashSet};
 use bevy::ecs::system::SystemParamItem;
 use bevy::ecs::system::lifetimeless::SRes;
 use bevy::math::FloatOrd;
@@ -24,7 +24,7 @@ use bevy::pbr::{
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use bevy::render::batching::gpu_preprocessing::{
-    IndirectParametersMetadata, UntypedPhaseIndirectParametersBuffers, batch_and_prepare_sorted_render_phase,
+    IndirectParametersMetadata, UntypedPhaseIndirectParametersBuffers,
 };
 use bevy::render::batching::{GetBatchData, GetFullBatchData};
 use bevy::render::camera::ExtractedCamera;
@@ -58,6 +58,7 @@ use bevy::shader::Shader;
 use nonmax::NonMaxU32;
 use playlibre_instance::{ClassKind, InstanceId, Property};
 
+use crate::part_changes::{FILE, MESH, PLACE, PartChanges, SHAPE, SURFACE};
 use crate::view::{EngineState, PartEntities, PartLink, PartMeshes};
 
 pub(crate) const SLOTS: usize = 32;
@@ -66,6 +67,7 @@ const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
+#[extract_component_filter(Changed<HighlightPiece>)]
 pub(crate) struct HighlightPiece {
     occluded: bool,
 }
@@ -96,21 +98,31 @@ struct Kept {
     /// Each highlight in its slot, whether it is hidden behind things, and
     /// its parts.
     slots: Vec<(InstanceId, bool, Vec<InstanceId>)>,
+    /// What each highlight is on, and everything in that.
+    targets: Vec<(InstanceId, bool, InstanceId)>,
+    members: HashSet<InstanceId>,
+    /// Where the log of instances put somewhere else was read up to.
+    arranged_epoch: u64,
+    arranged: usize,
     /// The highlights and their parts, and the parts' drawn entities.
     watched: HashSet<InstanceId>,
-    drawn: Vec<Entity>,
+    drawn: EntityHashSet,
     /// Parts that had no drawn entity yet (copied from the tree instead).
     undrawn: Vec<InstanceId>,
     valid: bool,
 }
 
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<HighlightLooks>().init_resource::<Pieces>().init_resource::<Kept>().add_systems(
-        PostUpdate,
-        sync_highlights
-            .after(crate::clusters::cluster_parts)
-            .before(bevy::transform::TransformSystems::Propagate),
-    );
+    app.init_resource::<PartChanges>()
+        .init_resource::<HighlightLooks>()
+        .init_resource::<Pieces>()
+        .init_resource::<Kept>()
+        .add_systems(
+            PostUpdate,
+            sync_highlights
+                .after(crate::clusters::cluster_parts)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
     if app.get_sub_app(RenderApp).is_none() {
         return;
     }
@@ -118,7 +130,7 @@ pub(crate) fn build(app: &mut App) {
     embedded_asset!(app, "highlight.wesl");
     app.add_plugins((
         ExtractComponentPlugin::<HighlightPiece>::default(),
-        SortedRenderPhasePlugin::<MaskItem, MeshPipeline>::new(RenderDebugFlags::default()),
+        SortedRenderPhasePlugin::<MaskItem, MaskPipeline>::new(RenderDebugFlags::default()),
     ));
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
     render_app
@@ -136,8 +148,6 @@ pub(crate) fn build(app: &mut App) {
             (
                 queue_pieces.in_set(RenderSystems::QueueMeshes),
                 sort_phase_system::<MaskItem>.in_set(RenderSystems::PhaseSort),
-                batch_and_prepare_sorted_render_phase::<MaskItem, MaskPipeline>
-                    .in_set(RenderSystems::PrepareResources),
                 prepare_masks.in_set(RenderSystems::PrepareResources),
             ),
         )
@@ -154,7 +164,6 @@ fn linear(c: Vec3, transparency: f32) -> Vec4 {
 }
 
 type PartView = (&'static Mesh3d, &'static Transform, Has<SkinnedMesh>);
-type Moved = (With<PartLink>, Or<(Changed<Transform>, Changed<Mesh3d>)>);
 
 #[allow(clippy::too_many_arguments)]
 fn sync_highlights(
@@ -163,7 +172,7 @@ fn sync_highlights(
     entities: Option<Res<PartEntities>>,
     drawn: Query<PartView, With<PartLink>>,
     mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
-    moved: Query<(), Moved>,
+    changes: Res<PartChanges>,
     mut pieces: ResMut<Pieces>,
     mut looks: ResMut<HighlightLooks>,
     mut kept: ResMut<Kept>,
@@ -226,33 +235,66 @@ fn sync_highlights(
     }
 
     // Nothing the pieces were made from changed: keep them as they are.
-    // (The parts are looked for every time: a busy game moves something in
-    // the tree every frame.)
-    let slots: Vec<(InstanceId, bool, Vec<InstanceId>)> = wanted
-        .iter()
-        .map(|&(id, _, _, occluded, target)| {
+    let at = std::ptr::from_ref(&*tree) as usize;
+    let targets: Vec<(InstanceId, bool, InstanceId)> =
+        wanted.iter().map(|&(id, _, _, occluded, target)| (id, occluded, target)).collect();
+    // The parts are the same as long as nothing went in or out of what the
+    // highlights are on. (A busy game puts something somewhere every frame.)
+    let (arranged_epoch, arranged) = tree.arranged_since(kept.arranged);
+    let still_there = kept.valid
+        && kept.tree == at
+        && kept.arranged_epoch == arranged_epoch
+        && kept.targets == targets
+        && !arranged.iter().any(|&id| {
+            let mut next = (!targets.is_empty()).then_some(id);
+            while let Some(id) = next {
+                if kept.members.contains(&id) {
+                    return true;
+                }
+                next = tree.parent(id).ok().flatten();
+            }
+            false
+        });
+    let arranged = tree.arranged_len();
+    let slots: Vec<(InstanceId, bool, Vec<InstanceId>)> = if still_there {
+        std::mem::take(&mut kept.slots)
+    } else {
+        let parts_of = |&(id, occluded, target): &(InstanceId, bool, InstanceId)| {
             let mut parts =
                 if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
             parts.extend(tree.descendants_of_class(target, ClassKind::Part));
             (id, occluded, parts)
-        })
-        .collect();
-    let at = std::ptr::from_ref(&*tree) as usize;
+        };
+        targets.iter().map(parts_of).collect()
+    };
     let (epoch, touched) = tree.touched_since(kept.read);
     let read = tree.touched_len();
     let same = kept.valid
         && kept.tree == at
         && kept.epoch == epoch
-        && kept.slots == slots
+        && (still_there || kept.slots == slots)
         && !touched.iter().any(|id| kept.watched.contains(id))
-        && !kept.drawn.iter().any(|e| moved.contains(*e))
+        && !changes.of(PLACE | MESH | SHAPE | FILE | SURFACE).any(|e| kept.drawn.contains(&e))
         && !kept.undrawn.iter().any(|p| entities.as_ref().is_some_and(|e| e.0.contains_key(p)));
     kept.read = read;
+    if !still_there {
+        kept.members.clear();
+        for &(_, _, target) in &targets {
+            kept.members.insert(target);
+            let _ = tree.visit_descendants(target, |id| {
+                kept.members.insert(id);
+            });
+        }
+    }
+    kept.arranged = arranged;
+    kept.arranged_epoch = tree.arranged_epoch();
+    kept.targets = targets;
     if same {
+        kept.slots = slots;
         return;
     }
     let mut watched: HashSet<InstanceId> = HashSet::new();
-    let mut watched_drawn: Vec<Entity> = Vec::new();
+    let mut watched_drawn = EntityHashSet::default();
     let mut undrawn: Vec<InstanceId> = Vec::new();
     let mut seen: HashSet<(InstanceId, InstanceId)> = HashSet::new();
     for (i, (id, occluded, parts)) in slots.iter().enumerate() {
@@ -262,7 +304,9 @@ fn sync_highlights(
         for &part in parts {
             watched.insert(part);
             match entities.as_ref().and_then(|e| e.0.get(&part)) {
-                Some(e) => watched_drawn.push(*e),
+                Some(e) => {
+                    watched_drawn.insert(*e);
+                }
                 None => undrawn.push(part),
             }
             if tree.get_number(part, Property::Transparency).unwrap_or(0.0) >= 0.99 {
@@ -326,7 +370,16 @@ fn sync_highlights(
         commands.entity(*entity).despawn();
         false
     });
-    *kept = Kept { tree: at, epoch, read, slots, watched, drawn: watched_drawn, undrawn, valid: true };
+    *kept = Kept {
+        tree: at,
+        epoch,
+        slots,
+        watched,
+        drawn: watched_drawn,
+        undrawn,
+        valid: true,
+        ..std::mem::take(&mut *kept)
+    };
 }
 
 fn extract(
@@ -572,7 +625,10 @@ impl GetBatchData for MaskPipeline {
         param: &SystemParamItem<Self::Param>,
         (_, main_entity): (Entity, MainEntity),
     ) -> Option<(MeshUniform, Option<(AssetId<Mesh>, ())>)> {
-        Some((mesh_uniform(param, main_entity)?, None))
+        let uniform = mesh_uniform(param, main_entity)?;
+        let RenderMeshInstances::CpuBuilding(ref instances) = *param.0 else { return None };
+        let instance = instances.get(&main_entity)?;
+        Some((uniform, instance.should_batch().then_some((instance.mesh_asset_id(), ()))))
     }
 }
 
@@ -641,25 +697,35 @@ fn queue_pieces(
     for view in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue };
         let Some(&view_key) = view_keys.get(&view.retained_view_entity) else { continue };
+        // Most pieces share a few meshes, and finding a pipeline is slow.
+        let mut found =
+            bevy::platform::collections::HashMap::<_, Option<(CachedRenderPipelineId, bool)>>::default();
         for (entity, main_entity, piece) in &pieces {
             let Some(instance) = instances.render_mesh_queue_data(*main_entity) else { continue };
-            let Some(mesh) = render_meshes.get(instance.mesh_asset_id()) else { continue };
-            let key = MaskKey {
-                mesh: view_key
-                    | MeshPipelineKey::from_primitive_topology_and_strip_index(
-                        mesh.primitive_topology(),
-                        mesh.index_format(),
-                    ),
-                occluded: piece.occluded,
+            let mesh_id = instance.mesh_asset_id();
+            let find = || {
+                let mesh = render_meshes.get(mesh_id)?;
+                let key = MaskKey {
+                    mesh: view_key
+                        | MeshPipelineKey::from_primitive_topology_and_strip_index(
+                            mesh.primitive_topology(),
+                            mesh.index_format(),
+                        ),
+                    occluded: piece.occluded,
+                };
+                let id = pipelines.specialize(&cache, &pipeline, key, &mesh.layout).ok()?;
+                Some((id, mesh.indexed()))
             };
-            let Ok(id) = pipelines.specialize(&cache, &pipeline, key, &mesh.layout) else { continue };
+            let Some((id, indexed)) = *found.entry((mesh_id, piece.occluded)).or_insert_with(find) else {
+                continue;
+            };
             phase.add_transient(MaskItem {
                 entity: (entity, *main_entity),
                 pipeline: id,
                 draw_function: draw,
                 batch_range: 0..1,
                 extra_index: PhaseItemExtraIndex::None,
-                indexed: mesh.indexed(),
+                indexed,
             });
         }
     }
@@ -872,6 +938,21 @@ mod tests {
             t.set(p, Property::Anchored, PropertyValue::Bool(true)).unwrap();
             t.set_parent(p, Some(model)).unwrap();
         }
+        run(&mut app, 3);
+        assert_eq!(pieces(&mut app).len(), 21);
+
+        // A part that leaves the model, and a model that comes in with one.
+        let inner = {
+            let mut t = tree.borrow_mut();
+            t.set_parent(parts[5], Some(ws)).unwrap();
+            let inner = t.create(ClassKind::Model, "Inner").unwrap();
+            t.set_parent(inner, Some(ws)).unwrap();
+            t.set_parent(parts[5], Some(inner)).unwrap();
+            inner
+        };
+        run(&mut app, 3);
+        assert_eq!(pieces(&mut app).len(), 20);
+        tree.borrow_mut().set_parent(inner, Some(model)).unwrap();
         run(&mut app, 3);
         assert_eq!(pieces(&mut app).len(), 21);
 

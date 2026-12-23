@@ -8,10 +8,9 @@ use crate::i18n::{t, tf};
 use crate::theme::{self, icon};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use bevy_egui::EguiContexts;
 use bevy_egui::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
-use playlibre_engine::view::{CameraMode, CameraRig, EngineState, InputCapture};
+use playlibre_engine::view::{CameraMode, CameraRig, EngineState};
 use playlibre_engine::{LogEntry, LogLevel, PlaySession};
 use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, place,
@@ -285,35 +284,38 @@ fn log(engine: &mut EngineState, level: LogLevel, text: impl Into<String>) {
     engine.log.push(LogEntry { level, time, text: text.into() });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn editor_ui(
-    mut contexts: EguiContexts,
-    mut engine: NonSendMut<EngineState>,
-    mut editor: NonSendMut<Editor>,
-    mut capture: ResMut<InputCapture>,
-    mut cameras: Query<(&mut Camera, &GlobalTransform, &mut Transform, &mut CameraRig)>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    time: Res<Time>,
-    mut touch_input: ResMut<playlibre_engine::devices::VirtualInput>,
-    mut screen_touches: ResMut<playlibre_engine::devices::ScreenTouches>,
-    render_scale: Res<crate::render_scale::RenderScale>,
-    adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
-    mut quality: Option<ResMut<playlibre_engine::view::GraphicsQuality>>,
-    captions: Option<Res<playlibre_engine::sounds::Captions>>,
-    (motion, wheel): (
-        Res<bevy::input::mouse::AccumulatedMouseMotion>,
-        Res<bevy::input::mouse::AccumulatedMouseScroll>,
-    ),
+    ctx: &egui::Context,
+    contexts: &mut EguiContexts,
+    world: &mut crate::ui_pass::UiWorld,
 ) -> Result {
     let ui_began = std::time::Instant::now();
-    let ctx = contexts.ctx_mut()?.clone();
+    let ctx = ctx.clone();
     if !crate::theme::install(&ctx) {
         ctx.request_repaint();
         return Ok(());
     }
+    let crate::ui_pass::UiWorld {
+        engine,
+        editor,
+        capture,
+        cameras,
+        window,
+        time,
+        touch_input,
+        screen_touches,
+        render_scale,
+        adapter,
+        quality: graphics,
+        captions,
+        motion,
+        wheel,
+        asks,
+    } = world;
+    let mut quality = graphics.as_deref().cloned();
     let now = time.elapsed_secs_f64();
-    let engine = &mut *engine;
-    let editor = &mut *editor;
+    let engine = &mut **engine;
+    let editor = &mut **editor;
     let tree_rc = engine.tree.clone();
     let playing = engine.is_playing();
     if editor.graphics_adapter.is_empty()
@@ -321,10 +323,20 @@ pub fn editor_ui(
     {
         editor.graphics_adapter = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
         log(engine, LogLevel::Info, format!("Graphics: {}", editor.graphics_adapter));
+        let integrated = format!("{:?}", info.device_type) == "IntegratedGpu";
+        if !crate::MOBILE
+            && playlibre_engine::view::slow_card(&info.name, integrated)
+            && let Some(q) = quality.as_mut()
+        {
+            q.weak_card();
+            // Handed over now: Home returns before the end.
+            asks.quality = quality.clone();
+        }
         if format!("{:?}", info.device_type) == "Cpu" {
             if let Some(q) = quality.as_mut() {
                 q.software();
             }
+            asks.quality = quality.clone();
             log(
                 engine,
                 LogLevel::Warn,
@@ -864,7 +876,9 @@ pub fn editor_ui(
             if let Some(session) = engine.session.as_mut() {
                 let adapter = editor.graphics_adapter.clone();
                 let level = quality.as_ref().map_or_else(String::new, |q| {
-                    format!("{}{}", q.level, if q.auto { " (auto)" } else { "" })
+                    let auto = if q.auto { " (auto)" } else { "" };
+                    let share = q.render_share() * 100.0;
+                    format!("{}{auto}, 3D view at {share:.0}% of the window's width", q.level)
                 });
                 let about = || {
                     let tree = tree_rc.borrow();
@@ -932,10 +946,10 @@ pub fn editor_ui(
     }
 
     if let Some(captions) = captions {
-        crate::game_menu::captions(&ctx, central, &captions);
+        crate::game_menu::captions(&ctx, central, captions);
     }
     if editor.player_mode {
-        game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_deref_mut());
+        game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_mut());
         if let Some(session) = engine.session.as_mut().filter(|_| !editor.paused) {
             replay_bar(&ctx, session, central, &mut actions);
             if session.in_killcam() {
@@ -1372,7 +1386,7 @@ pub fn editor_ui(
     }
 
     // Fit the 3D camera to the free space between panels.
-    if let (Ok(window), Ok((mut cam, _, mut transform, rig))) = (window.single(), cameras.single_mut()) {
+    if let (Ok(window), Ok((_, _, transform, rig))) = (window.single(), cameras.single()) {
         // In the window's pixels, or the smaller picture's on a phone.
         let scale = render_scale.pixels_per_point.max(0.01);
         let share = scale / window.scale_factor().max(0.01);
@@ -1383,16 +1397,20 @@ pub fn editor_ui(
         );
         let view = full_bleed(central, ctx.content_rect(), ctx.viewport_rect());
         let min = UVec2::new((view.min.x * scale) as u32, (view.min.y * scale) as u32);
-        let max =
-            UVec2::new(((view.max.x * scale) as u32).min(width), ((view.max.y * scale) as u32).min(height));
+        // Rounded up like the picture: a last pixel left out is a sky-blue
+        // line along the edge once the picture is stretched.
+        let end = |at: f32| (at * scale - 0.01).ceil() as u32;
+        let max = UVec2::new(end(view.max.x).min(width), end(view.max.y).min(height));
         if max.x > min.x + 8 && max.y > min.y + 8 {
-            cam.viewport = Some(Viewport { physical_position: min, physical_size: max - min, ..default() });
+            asks.view = Some(Viewport { physical_position: min, physical_size: max - min, ..default() });
         }
         if std::mem::take(&mut editor.focus_selection)
             && rig.mode == CameraMode::Fly
             && let Some(id) = editor.selection
         {
-            viewport::frame_selection(&tree_rc.borrow(), id, &mut transform);
+            let mut place = *transform;
+            viewport::frame_selection(&tree_rc.borrow(), id, &mut place);
+            asks.camera = Some((place, *rig));
         }
     }
 
@@ -1402,17 +1420,19 @@ pub fn editor_ui(
     }
 
     // Remember the editing camera while playing, and put it back after.
-    if let Ok((_, _, mut transform, mut rig)) = cameras.single_mut() {
+    if let Ok((_, _, transform, rig)) = cameras.single() {
         if engine.is_playing() && !playing {
             editor.saved_camera = Some((*transform, *rig));
-            rig.distance = 16.0;
+            asks.camera = Some((*transform, CameraRig { distance: 16.0, ..*rig }));
         } else if !engine.is_playing()
             && playing
-            && let Some((saved_transform, saved_rig)) = editor.saved_camera.take()
+            && let Some(saved) = editor.saved_camera.take()
         {
-            *transform = saved_transform;
-            *rig = saved_rig;
+            asks.camera = Some(saved);
         }
+    }
+    if quality.as_ref() != graphics.as_deref() {
+        asks.quality = quality;
     }
     editor.stats.report.ui_seconds += ui_began.elapsed().as_secs_f64();
     for (sum, part) in editor.stats.report.ui_parts.iter_mut().zip(take_ui_parts()) {
@@ -5055,9 +5075,13 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                     ..Default::default()
                 }));
             }
-            if matches!(action, Action::Play) && !editor.player_mode {
-                playlibre_engine::session::set_next_breakpoints(Some(editor.breakpoints.clone()));
-            }
+            // Scripts that can stop at a breakpoint look for one on every line,
+            // so only when there is one, and never in a game played from Home.
+            let stops = matches!(action, Action::Play)
+                && !editor.player_mode
+                && !editor.menu.open
+                && !editor.breakpoints.is_empty();
+            playlibre_engine::session::set_next_breakpoints(stops.then(|| editor.breakpoints.clone()));
             if editor.touch.seen {
                 playlibre_engine::session::set_next_devices(Some(playlibre_script::Devices {
                     touch: true,

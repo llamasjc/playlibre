@@ -10,7 +10,7 @@
 //! lane with work (threads that called `task.desynchronize()`, handlers
 //! connected with `ConnectParallel` or bound with `BindToMessageParallel`)
 //! runs it on a worker thread of its own, all at the same time, while the
-//! main thread waits. Threads that call `task.synchronize()` there go on
+//! main thread waits (lanes with very little work run on the main thread). Threads that call `task.synchronize()` there go on
 //! serially right after the phase, in the same step.
 //!
 //! In the phase, code may read the game but not change it, and may not use
@@ -38,6 +38,12 @@ const MOST_LANES: usize = 16;
 /// How many parallel phases one step may run: code that synchronizes and
 /// desynchronizes again in the same step runs again, up to this.
 const PHASES_PER_STEP: usize = 3;
+
+/// A lane that usually has less work in a phase than this many seconds runs
+/// on the main thread: waking a worker for it and waiting takes longer.
+const WORTH_A_WORKER: f64 = 100.0e-6;
+/// How much each phase counts in a lane's usual time.
+const USUAL: f64 = 0.1;
 
 /// A thread to resume, or a handler to start, in a parallel phase (or
 /// right after one, for threads that synchronized).
@@ -84,6 +90,9 @@ pub(crate) struct HostLanes {
     actor_lane: RefCell<foldhash::HashMap<InstanceId, usize>>,
     /// Work for the next parallel phase.
     pub(crate) parallel: RefCell<Vec<Job>>,
+    /// How long a phase's work usually takes, in seconds (endless until
+    /// the first one).
+    usual: Cell<f64>,
     /// Threads that synchronized during the phase.
     pub(crate) serial: RefCell<Vec<Job>>,
     /// Scripts disabled in one VM, to stop in all of them.
@@ -102,6 +111,7 @@ impl HostLanes {
             pool: RefCell::default(),
             actor_lane: RefCell::default(),
             parallel: RefCell::default(),
+            usual: Cell::new(f64::INFINITY),
             serial: RefCell::default(),
             to_stop: Shared::new(Vec::new(), "disabling scripts"),
             mail: Arc::default(),
@@ -115,6 +125,7 @@ impl HostLanes {
             pool: RefCell::default(),
             actor_lane: RefCell::default(),
             parallel: RefCell::default(),
+            usual: Cell::new(f64::INFINITY),
             serial: RefCell::default(),
             to_stop: self.to_stop.share(),
             mail: self.mail.clone(),
@@ -262,8 +273,9 @@ fn stop_disabled(vms: &[Lua]) {
     }
 }
 
-/// Runs a lane's parallel work (on a worker thread, in a phase).
+/// Runs a lane's parallel work, in a phase, and notes how long it took.
 fn run_jobs(lua: &Lua) {
+    let began = web_time::Instant::now();
     for _ in 0..8 {
         let jobs = std::mem::take(&mut *host(lua).lanes.parallel.borrow_mut());
         if jobs.is_empty() {
@@ -273,9 +285,32 @@ fn run_jobs(lua: &Lua) {
             crate::bindings::resume_job(lua, job);
         }
     }
+    let took = began.elapsed().as_secs_f64();
+    let usual = &host(lua).lanes.usual;
+    let before = usual.get();
+    usual.set(if before.is_finite() { before + (took - before) * USUAL } else { took });
 }
 
-/// One parallel phase: every lane with work runs it on its own thread.
+/// Which lanes run on the same thread in a phase, given how long each
+/// usually takes; the main thread runs the last group. Every lane worth a
+/// worker gets a thread of its own, and the main thread takes the shortest
+/// of those and all the small ones.
+fn share_out<T>(work: Vec<(f64, T)>) -> Vec<Vec<T>> {
+    let (mut big, small): (Vec<_>, Vec<_>) =
+        work.into_iter().partition(|(usual, _)| *usual >= WORTH_A_WORKER);
+    big.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut groups: Vec<Vec<T>> = big.into_iter().map(|(_, lane)| vec![lane]).collect();
+    if groups.is_empty() && !small.is_empty() {
+        groups.push(Vec::new());
+    }
+    if let Some(mine) = groups.last_mut() {
+        mine.extend(small.into_iter().map(|(_, lane)| lane));
+    }
+    groups
+}
+
+/// One parallel phase: every lane with work runs it, at the same time as
+/// the others where that is quicker.
 #[allow(unsafe_code)]
 fn run_phase(main: &Lua) {
     let host = host(main);
@@ -285,7 +320,12 @@ fn run_phase(main: &Lua) {
     let mut idle = Vec::new();
     let mut work = Vec::new();
     for (i, (lua, busy)) in lanes.into_iter().zip(busy).enumerate() {
-        if busy { work.push((i, lua)) } else { idle.push((i, lua)) }
+        if busy {
+            let usual = crate::bindings::host(&lua).lanes.usual.get();
+            work.push((usual, SendBox((i, lua))));
+        } else {
+            idle.push((i, lua));
+        }
     }
     let readings = crate::parallel::Readings {
         viewport: host.world.borrow().viewport,
@@ -297,20 +337,21 @@ fn run_phase(main: &Lua) {
     let mut index = host.part_index.raw();
     index.refresh(&tree);
     let (tree, index): (&InstanceTree, &playlibre_instance::geometry::PartIndex) = (&tree, &index);
-    let jobs: Vec<_> = work
+    let jobs: Vec<_> = share_out(work)
         .into_iter()
-        .map(|(i, lua)| {
-            let lane = SendBox((i, lua));
+        .map(|lanes| {
             move || {
-                let lane = lane;
-                // SAFETY: the main thread keeps `tree` and `index` borrowed,
-                // unchanged, until every lane is done.
-                unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lane.0.1)) };
-                lane
+                for lane in &lanes {
+                    // SAFETY: the main thread keeps `tree` and `index` borrowed,
+                    // unchanged, until every lane is done.
+                    unsafe { crate::parallel::enter(tree, index, readings, || run_jobs(&lane.0.1)) };
+                }
+                lanes
             }
         })
         .collect();
-    let mut done: Vec<(usize, Lua)> = crate::parallel::run_all(jobs).into_iter().map(|l| l.0).collect();
+    let mut done: Vec<(usize, Lua)> =
+        crate::parallel::run_all(jobs).into_iter().flatten().map(|l| l.0).collect();
     done.extend(idle);
     done.sort_by_key(|(i, _)| *i);
     *host.lanes.pool.borrow_mut() = done.into_iter().map(|(_, l)| l).collect();
@@ -377,4 +418,20 @@ pub(crate) fn send_message(lua: &Lua, actor: Value, topic: String, args: MultiVa
         .map_err(|e| mlua::Error::runtime(format!("SendMessage can't send that: {e}")))?;
     post(lua, Mail::Actor { actor, topic, args });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_lanes_run_on_the_main_thread_and_big_ones_on_their_own() {
+        let ms = |usual: f64, lane: usize| (usual / 1000.0, lane);
+        // Only small ones: all on the main thread, in one group.
+        assert_eq!(share_out(vec![ms(0.01, 0), ms(0.05, 1), ms(0.09, 2)]), [vec![0, 1, 2]]);
+        // Big ones each get a thread; the last group is the main thread's.
+        let mixed = vec![ms(0.01, 0), ms(3.0, 1), ms(0.4, 2), ms(0.02, 3), (f64::INFINITY, 4)];
+        assert_eq!(share_out(mixed), [vec![4], vec![1], vec![2, 0, 3]]);
+        assert!(share_out(Vec::<(f64, usize)>::new()).is_empty());
+    }
 }

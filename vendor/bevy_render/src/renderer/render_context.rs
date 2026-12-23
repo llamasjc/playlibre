@@ -19,11 +19,51 @@ use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_tasks::ComputeTaskPool;
 use core::marker::PhantomData;
+use std::sync::{Mutex, PoisonError};
 use wgpu::CommandBuffer;
+
+/// Says that every render schedule runs its systems one after another. They
+/// then record into the same encoder where they can, and it is finished on the
+/// thread that submits it.
+///
+/// Each command buffer costs a few allocations, a look through everything it
+/// uses and a second small command buffer in front of it. With one for each
+/// render system, that took longer than recording most of them.
+#[derive(Resource, Default)]
+pub struct RecordInOrder;
 
 #[derive(Default)]
 struct PendingCommandBuffersInner {
-    commands: Vec<PendingCommandBuffer>,
+    commands: Mutex<Vec<PendingCommandBuffer>>,
+    /// Whether any were finished since this was last asked.
+    finished: bool,
+}
+
+impl PendingCommandBuffersInner {
+    fn commands(&mut self) -> &mut Vec<PendingCommandBuffer> {
+        self.commands
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last encoder, if nothing has been recorded after it.
+    fn take_encoder(&self) -> Option<CommandEncoder> {
+        let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+        match commands.pop()? {
+            PendingCommandBuffer::Encoder { encoder, .. } => Some(encoder),
+            buffer => {
+                commands.push(buffer);
+                None
+            }
+        }
+    }
+
+    fn give(&self, more: &mut Vec<PendingCommandBuffer>) {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(more);
+    }
 }
 
 enum PendingCommandBuffer {
@@ -52,59 +92,96 @@ impl Default for PendingCommandBuffers {
 impl PendingCommandBuffers {
     pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
         self.0
-            .commands
+            .commands()
             .extend(buffers.into_iter().map(PendingCommandBuffer::Buffer));
     }
 
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
-        self.0.commands.append(commands);
+        self.0.commands().append(commands);
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
         #[cfg(not(feature = "trace"))]
         let _ = name;
 
-        self.0.commands.push(PendingCommandBuffer::Encoder {
+        self.0.commands().push(PendingCommandBuffer::Encoder {
             encoder,
             #[cfg(feature = "trace")]
             name: name.into(),
         });
     }
 
+    /// An encoder that comes after everything recorded so far.
+    pub fn last_encoder(&mut self, render_device: &RenderDevice) -> &mut CommandEncoder {
+        let commands = self.0.commands();
+        if !matches!(commands.last(), Some(PendingCommandBuffer::Encoder { .. })) {
+            commands.push(PendingCommandBuffer::Encoder {
+                encoder: render_device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default()),
+                #[cfg(feature = "trace")]
+                name: "last_encoder".into(),
+            });
+        }
+        match commands.last_mut() {
+            Some(PendingCommandBuffer::Encoder { encoder, .. }) => encoder,
+            _ => unreachable!("an encoder was just added"),
+        }
+    }
+
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
-        let commands = self.0.commands.drain(..);
+        let commands = core::mem::take(self.0.commands());
+        self.0.finished |= !commands.is_empty();
 
         #[cfg(target_arch = "wasm32")]
         {
             finish_sequential(commands)
         }
 
+        // Handing a few encoders to other threads takes longer than finishing
+        // them here.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            finish_parallel(commands)
+            let few = commands.len() <= 4;
+            let (here, spread) = if few {
+                (commands, Vec::new())
+            } else {
+                (Vec::new(), commands)
+            };
+            let spread = (!few).then(|| finish_parallel(spread.into_iter()));
+            finish_sequential(here).chain(spread.into_iter().flatten())
         }
     }
 
+    /// Whether anything was finished, and so submitted, since the last call.
+    pub(crate) fn take_finished(&mut self) -> bool {
+        core::mem::take(&mut self.0.finished)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.commands.is_empty()
+        self.0
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.commands.len()
+        self.0
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
 /// Finishes pending command buffers sequentially, preserving their order.
 ///
-/// Used on wasm, where wgpu command encoders and buffers are `!Send` and so
-/// cannot be finished across task pool threads.
-#[cfg(target_arch = "wasm32")]
-fn finish_sequential(
-    commands: impl Iterator<Item = PendingCommandBuffer>,
-) -> impl Iterator<Item = CommandBuffer> {
+/// Used where there are few, and on wasm, where wgpu command encoders and buffers
+/// are `!Send` and so cannot be finished across task pool threads.
+fn finish_sequential(commands: Vec<PendingCommandBuffer>) -> impl Iterator<Item = CommandBuffer> {
     commands.into_iter().map(|command| match command {
         PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
         PendingCommandBuffer::Encoder { encoder, .. } => encoder.finish(),
@@ -236,12 +313,31 @@ pub struct RenderContext<'w, 's> {
     system_name: SystemName,
     render_device: Res<'w, RenderDevice>,
     diagnostics_recorder: Option<Res<'w, DiagnosticsRecorder>>,
+    in_order: Option<Res<'w, RecordInOrder>>,
+    pending: Res<'w, PendingCommandBuffers>,
+}
+
+impl Drop for RenderContext<'_, '_> {
+    /// Hands the encoder on to the next system.
+    fn drop(&mut self) {
+        if self.in_order.is_some() {
+            self.state.flush_encoder();
+            self.pending.0.give(&mut self.state.0.commands);
+        }
+    }
 }
 
 impl<'w, 's> RenderContext<'w, 's> {
     fn ensure_device(&mut self) {
         if self.state.0.render_device.is_none() {
             self.state.0.render_device = Some(self.render_device.clone());
+        }
+        // What this system finished itself goes before what it records next.
+        if self.in_order.is_some()
+            && self.state.0.command_encoder.is_none()
+            && self.state.0.commands.is_empty()
+        {
+            self.state.0.command_encoder = self.pending.0.take_encoder();
         }
     }
 

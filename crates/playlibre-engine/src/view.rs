@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::part_changes::{self, PartChanges};
+use bevy::app::MainScheduleOrder;
+use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
@@ -337,10 +339,10 @@ struct PartSync {
     frames: u64,
     /// Frames the view was hidden (see [`view_hidden`]).
     hidden_frames: u64,
-    /// Where it last read the tree's log of what moved, came or went, and
-    /// that log's epoch.
-    moved_read: usize,
-    moved_epoch: u64,
+    /// Where it last read the tree's log of what came, went or was resized,
+    /// and that log's epoch.
+    arranged_read: usize,
+    arranged_epoch: u64,
     /// The game's material variants, gathered again when they change.
     variants: playlibre_instance::surface::Variants,
     /// Each surface appearance a drawn part uses, to the part, and back.
@@ -354,7 +356,6 @@ struct PartSync {
     check_at: usize,
     /// Whether that found parts the logs had left out.
     miscounted: bool,
-    moving: FastMap<InstanceId, u64>,
 }
 
 /// Where a part is and how big, as last read from the tree.
@@ -407,6 +408,17 @@ impl Spots {
         self.ids.push(id);
         self.spots.push(spot);
         Some(spot)
+    }
+
+    /// Notes where a part that only moved is now. `at` is where it was in
+    /// the table when last looked up. False for a part not in it.
+    fn moved(&mut self, id: InstanceId, at: &mut u32, centre: Vec3) -> bool {
+        if self.ids.get(*at as usize) != Some(&id) {
+            let Some(now) = self.at.get(&id) else { return false };
+            *at = *now;
+        }
+        self.spots[*at as usize].centre = centre;
+        true
     }
 
     fn show(&mut self, id: InstanceId, shown: bool) {
@@ -470,13 +482,13 @@ impl PartSync {
     fn surface_changes(&mut self, tree: &InstanceTree, tree_ptr: usize, out: &mut Vec<InstanceId>) -> bool {
         use playlibre_instance::surface::{MATERIAL_VARIANT, SURFACE_APPEARANCE, is_kept_class};
         let (epoch, touched) = tree.touched_since(self.read);
-        let (moved_epoch, moved) = tree.moved_since(self.moved_read);
-        if self.tree != tree_ptr || epoch != self.epoch || moved_epoch != self.moved_epoch {
+        let (arranged_epoch, arranged) = tree.arranged_since(self.arranged_read);
+        if self.tree != tree_ptr || epoch != self.epoch || arranged_epoch != self.arranged_epoch {
             return true;
         }
         let service = tree.service(playlibre_instance::ClassKind::MaterialService);
         let mut all = false;
-        for &id in touched.iter().chain(moved) {
+        for &id in touched.iter().chain(arranged) {
             if let Some(part) = self.appearance_part.get(&id) {
                 out.push(*part);
             }
@@ -503,7 +515,7 @@ impl PartSync {
             }
         }
         // A folder of variants moved out of the service.
-        if !all && !moved.is_empty() && !self.variants.is_empty() {
+        if !all && !arranged.is_empty() && !self.variants.is_empty() {
             all = self
                 .variants
                 .ids()
@@ -536,6 +548,11 @@ struct Shown {
     /// only moved. None for a part to be copied in full whatever changed,
     /// such as one drawn with a mesh object.
     still: Option<u64>,
+    entity: Entity,
+    /// Where it was in [`Spots`] when last looked up.
+    at: u32,
+    /// The last frame it changed in.
+    changed: Option<u64>,
 }
 
 /// Hash maps with a fast hash, for ones looked up thousands of times a frame.
@@ -748,6 +765,16 @@ impl Dress<'_> {
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
 type MainCamera = (With<Camera3d>, Without<PartLink>);
 
+fn put_at(
+    mut transform: Mut<Transform>,
+    pos: playlibre_instance::Vec3,
+    orientation: playlibre_instance::Vec3,
+) {
+    let scale = transform.scale;
+    let rotation = crate::physics::orientation_quat(orientation);
+    transform.set_if_neq(Transform { translation: to_bevy(pos), rotation, scale });
+}
+
 /// Mirrors workspace parts onto entities, reading only the ones that
 /// changed, came or went, as the tree's logs tell.
 #[allow(clippy::too_many_arguments)]
@@ -810,9 +837,10 @@ fn sync_parts(
     // Every part is read from the tree only when the logs don't reach back
     // to the last look. Otherwise parts that came or went (a game building
     // its world adds some nearly every frame) are found in the tree's log
-    // of what moved, and the rest are known by where they are.
-    let (moved_epoch, came_or_went) = tree.moved_since(sync.moved_read);
-    let anew = full || moved_epoch != sync.moved_epoch || came_or_went.len() >= 20_000 || sync.miscounted;
+    // of them, and the rest are known by where they are.
+    let (arranged_epoch, came_or_went) = tree.arranged_since(sync.arranged_read);
+    let anew =
+        full || arranged_epoch != sync.arranged_epoch || came_or_went.len() >= 20_000 || sync.miscounted;
 
     let mut work = std::mem::take(&mut sync.work);
     let mut once = std::mem::take(&mut sync.once);
@@ -837,8 +865,6 @@ fn sync_parts(
         }
     }
     if sync.frames.is_multiple_of(120) {
-        let frames = sync.frames;
-        sync.moving.retain(|_, f| frames - *f < MOVING_FRAMES);
         let PartEntities(spawned, _) = &*entities;
         sync.part_appearance.retain(|part, _| spawned.contains_key(part));
         let PartSync { part_appearance, appearance_part, .. } = &mut *sync;
@@ -857,11 +883,23 @@ fn sync_parts(
         let (_, touched) = tree.touched_since(sync.read);
         let PartEntities(spawned, seen) = &mut *entities;
         for id in touched {
-            if let Some(shown) = seen.get(id) {
-                if shown.revision != tree.revision(*id).unwrap_or(0) && once.insert(*id) {
+            if let Some(shown) = seen.get_mut(id) {
+                let revision = tree.revision(*id).unwrap_or(0);
+                if shown.revision == revision {
+                    continue;
+                }
+                shown.changed = Some(sync.frames);
+                // Only moved, as nearly all that change do: done here.
+                if shown.still.is_some()
+                    && shown.still == tree.still_revision(*id).ok()
+                    && let Some((pos, orientation)) = tree.pose(*id)
+                    && let Ok((t, ..)) = parts.get_mut(shown.entity)
+                    && sync.spots.moved(*id, &mut shown.at, to_bevy(pos))
+                {
+                    shown.revision = revision;
+                    put_at(t, pos, orientation);
+                } else if once.insert(*id) {
                     work.push(*id);
-                    let frame = sync.frames;
-                    sync.moving.insert(*id, frame);
                 }
             } else if limited && sync.spots.at.contains_key(id) {
                 if sync.spots.put(&tree, *id).is_some_and(|spot| range.reach(&spot) <= 1.0)
@@ -977,7 +1015,10 @@ fn sync_parts(
                     continue;
                 }
                 let id = sync.spots.ids[at];
-                let moving = sync.moving.get(&id).is_some_and(|f| sync.frames - f < MOVING_FRAMES);
+                let moving = seen
+                    .get(&id)
+                    .and_then(|s| s.changed)
+                    .is_some_and(|frame| sync.frames - frame < MOVING_FRAMES);
                 if whole || !moving {
                     spot.shown = false;
                     if let Some(entity) = spawned.remove(&id) {
@@ -1020,8 +1061,8 @@ fn sync_parts(
     } else {
         sync.miscounted = false;
     }
-    sync.moved_epoch = tree.moved_epoch();
-    sync.moved_read = tree.moved_len();
+    sync.arranged_epoch = tree.arranged_epoch();
+    sync.arranged_read = tree.arranged_len();
     VIEW_FILLING.store(sync.pending, std::sync::atomic::Ordering::Relaxed);
 
     for id in work.drain(..) {
@@ -1038,15 +1079,12 @@ fn sync_parts(
         if let Some(shown) = seen.get_mut(&id)
             && shown.still.is_some()
             && shown.still == still
-            && let Some((mut t, ..)) = spawned.get(&id).and_then(|e| parts.get_mut(*e).ok())
+            && let Ok((t, ..)) = parts.get_mut(shown.entity)
         {
             if shown.revision != revision {
                 shown.revision = revision;
-                let pos = tree.get_vec3(id, Property::Position).unwrap_or_default();
-                let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-                let translation = to_bevy(pos);
-                let rotation = crate::physics::orientation_quat(orientation);
-                t.set_if_neq(Transform { translation, rotation, scale: t.scale });
+                let (pos, orientation) = tree.pose(id).unwrap_or_default();
+                put_at(t, pos, orientation);
             }
             continue;
         }
@@ -1085,7 +1123,8 @@ fn sync_parts(
         let (mut mesh_file, mut mesh_texture) = (mesh_file, mesh_texture);
         let look = if drawn == size { mesh_look(&tree, id) } else { None };
         // (A mesh object in it can change or leave without the part changing.)
-        let shown = Shown { revision, still: still.filter(|_| drawn == size && look.is_none()) };
+        let still = still.filter(|_| drawn == size && look.is_none());
+        let shown = |entity: Entity, changed| Shown { revision, still, entity, at: 0, changed };
         if let Some(look) = look {
             let stretched = to_bevy(size).max(Vec3::splat(0.01)) * look.scale;
             let mut scale = stretched;
@@ -1164,7 +1203,8 @@ fn sync_parts(
                         commands.entity(entity).remove::<PartAnchored>();
                     }
                 }
-                seen.insert(id, shown);
+                let changed = seen.get(&id).and_then(|s| s.changed);
+                seen.insert(id, shown(entity, changed));
             }
             None if !spawned.contains_key(&id) && (!limited || range.reach(&spot) <= 1.1) => {
                 // (All at once: each piece added later moves the entity.)
@@ -1178,9 +1218,10 @@ fn sync_parts(
                     mesh_texture,
                     surface,
                 );
+                let placed = crate::moving::first_place(&transform);
                 let entity = match (dress.first_look(&appearance, shape), anchored) {
-                    (Some(look), true) => commands.spawn((pieces, look, PartAnchored)),
-                    (Some(look), false) => commands.spawn((pieces, look)),
+                    (Some(look), true) => commands.spawn((pieces, look, placed, PartAnchored)),
+                    (Some(look), false) => commands.spawn((pieces, look, placed)),
                     (None, true) => commands.spawn((pieces, PartAnchored)),
                     (None, false) => commands.spawn(pieces),
                 }
@@ -1191,7 +1232,7 @@ fn sync_parts(
                 dress.note(entity, part_changes::FRESH);
                 spawned.insert(id, entity);
                 sync.spots.show(id, true);
-                seen.insert(id, shown);
+                seen.insert(id, shown(entity, None));
             }
             None => {} // out of range, or spawned this frame and commands not applied yet
         }
@@ -1204,6 +1245,15 @@ fn sync_parts(
 // Rendering and cameras
 // ---------------------------------------------------------------------------
 
+/// Gives new and changed parts their meshes and materials, right before
+/// [`PostUpdate`].
+///
+/// Each of its systems waits for the one before, and most of them have
+/// nothing to do in a frame. In PostUpdate every step of that was handed to
+/// another thread, which took longer than the work itself.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DressParts;
+
 /// Draws parts, adds a light, and drives the [`CameraRig`] camera.
 pub struct RenderPlugin;
 
@@ -1213,6 +1263,10 @@ impl Plugin for RenderPlugin {
             |name| crate::pictures::decode_png(&crate::pictures::bytes_for(name)?),
             crate::mesh_files::corners,
         );
+        let mut dressing = Schedule::new(DressParts);
+        dressing.set_executor(SingleThreadedExecutor::new());
+        app.add_schedule(dressing);
+        app.world_mut().resource_mut::<MainScheduleOrder>().insert_before(PostUpdate, DressParts);
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
@@ -1228,7 +1282,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
             .add_systems(
-                PostUpdate,
+                DressParts,
                 (
                     part_changes::note_changes,
                     update_materials,
@@ -1268,7 +1322,7 @@ impl Plugin for RenderPlugin {
             .add_plugins((crate::effects::EffectsPlugin, crate::sounds::SoundPlugin));
         #[cfg(debug_assertions)]
         app.add_systems(
-            PostUpdate,
+            DressParts,
             part_changes::check_noted.after(part_changes::note_changes).before(update_materials),
         );
         crate::view_effects::build(app);
@@ -1279,8 +1333,11 @@ impl Plugin for RenderPlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        crate::moving::build(app);
+        crate::seen::build(app);
         crate::ready::add(app);
         crate::schedules::build(app);
+        crate::schedules::build_update(app);
     }
 }
 
@@ -1366,6 +1423,10 @@ pub static LOADING_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// The most frames a second the app draws, when it holds back to save
 /// power; 0 when it doesn't.
 pub static FPS_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Set by the app while frames wait for the screen's refresh (VSync), so
+/// automatic graphics doesn't aim for more frames than the screen shows.
+pub static SCREEN_PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set by the app while its menus cover the whole window.
 pub static MENU_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1817,7 +1878,7 @@ struct SkyFill;
 /// least and 10 everything. On automatic it steps down when frames come
 /// slower than it aims for (200 a second on computers, the screen's rate up
 /// to 60 on phones) and back up once there is room again.
-#[derive(Resource, Debug)]
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub struct GraphicsQuality {
     pub auto: bool,
     /// 1 to 10.
@@ -1845,6 +1906,14 @@ pub struct GraphicsQuality {
     squeeze: f32,
     /// Seconds left before frames count again.
     settle: f32,
+    /// A slow graphics card: see [`GraphicsQuality::weak_card`].
+    weak: bool,
+    /// Seconds the graphics card works on a frame, where it can be timed.
+    card: Option<f32>,
+    /// Seconds from one frame to the next, the game step included.
+    whole: f32,
+    /// How long the card has had plenty of time to spare.
+    spare_for: f32,
 }
 
 impl Default for GraphicsQuality {
@@ -1881,6 +1950,10 @@ impl GraphicsQuality {
             software: false,
             squeeze: 1.0,
             settle: Self::SETTLE,
+            weak: false,
+            card: None,
+            whole: 1.0 / 60.0,
+            spare_for: 0.0,
         }
     }
 
@@ -1892,13 +1965,54 @@ impl GraphicsQuality {
     const LOOK_PLAIN: u8 = 7;
     const RETRY: f32 = 30.0;
     const RETRY_MAX: f32 = 300.0;
+    /// The level automatic starts at with a slow graphics card.
+    const WEAK_START: u8 = 3;
+    /// The share of a frame's time the graphics card works from which it
+    /// is what frames wait for. Not every pass is timed (the menus and the
+    /// game's screens aren't), so well below all of it.
+    const CARD_BUSY: f32 = 0.6;
+    /// Below this share the card can take the next level's pixels, up to
+    /// twice as many, without becoming what frames wait for.
+    const CARD_SPARE: f32 = 0.3;
 
     /// Stops counting frames for `seconds`.
     pub fn hold(&mut self, seconds: f32) {
         self.settle = self.settle.max(seconds);
         self.slow_for = 0.0;
         self.fast_for = 0.0;
+        self.spare_for = 0.0;
         self.average = 1.0 / self.target;
+    }
+
+    /// For a slow graphics card (see [`slow_card`]): automatic starts with
+    /// fewer pixels and without shadows instead of finding out from slow
+    /// frames, and climbs from there.
+    pub fn weak_card(&mut self) {
+        self.weak = true;
+        if self.auto {
+            self.level = self.level.min(Self::WEAK_START);
+            self.look = self.look.map(|l| l.min(Self::WEAK_START));
+        }
+    }
+
+    /// Tells automatic how long the graphics card works on a frame, in
+    /// seconds; `None` where it can't be timed. Phones' chips draw passes
+    /// overlapping, so theirs doesn't count.
+    pub fn card_time(&mut self, seconds: Option<f32>) {
+        self.card = seconds.filter(|s| s.is_finite() && *s > 0.0 && !self.phone);
+    }
+
+    /// Counts the time from one frame to the next, the game step included.
+    fn whole_frame(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 1.0);
+        self.whole += (dt - self.whole) * dt.max(0.05);
+    }
+
+    /// Whether frames wait for the graphics card, as far as is known.
+    /// Only then does the 3D view lose pixels: with a slow processor that
+    /// would blur the picture and save nothing.
+    fn card_is_slow(&self) -> bool {
+        self.card.is_none_or(|card| card > self.whole * Self::CARD_BUSY)
     }
 
     /// For drawing without a graphics driver: automatic starts at the
@@ -1944,9 +2058,15 @@ impl GraphicsQuality {
         let average = self.average;
         let phone = self.phone;
         let software = self.software;
+        let (weak, card, whole) = (self.weak, self.card, self.whole);
         *self = Self::new(auto, level);
         self.phone = phone;
         self.software = software;
+        self.card = card;
+        self.whole = whole;
+        if weak {
+            self.weak_card();
+        }
         if software && auto {
             self.level = 1;
             self.ceiling = 1;
@@ -1989,6 +2109,35 @@ impl GraphicsQuality {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
+        if !self.card_is_slow() {
+            // The processor is the slow one. Shorter distances and fewer
+            // shadows and lights save it work too; fewer pixels don't.
+            if self.slow_for > 2.0
+                && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
+            {
+                self.look = Some(look.saturating_sub(self.step(goal)).max(Self::LOOK_FLOOR));
+                self.hold(Self::SETTLE);
+                return true;
+            }
+            let spare = self.card.is_some_and(|card| card < self.whole * Self::CARD_SPARE);
+            self.spare_for = if spare { self.spare_for + dt } else { 0.0 };
+            if self.spare_for > 5.0 && self.render_share() < 0.99 {
+                if self.level == 1 && self.squeeze < 1.0 {
+                    self.squeeze = (self.squeeze + 0.15).min(1.0);
+                    self.hold(Self::SETTLE);
+                    return false;
+                }
+                if self.level < self.ceiling {
+                    self.level += 1;
+                    self.since_climb = Some(0.0);
+                    self.hold(Self::SETTLE);
+                    return true;
+                }
+            }
+            if self.slow_for > 0.0 {
+                return false;
+            }
+        }
         if self.slow_for > 2.0
             && self.level <= Self::LOOK_AT
             && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
@@ -2009,11 +2158,7 @@ impl GraphicsQuality {
             return false;
         }
         if self.slow_for > 2.0 && self.level > 1 {
-            let step = match self.average / goal {
-                r if r > 2.5 => 3,
-                r if r > 1.6 => 2,
-                _ => 1,
-            };
+            let step = self.step(goal);
             if self.since_climb.is_some_and(|t| t < 30.0) {
                 self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
             }
@@ -2031,11 +2176,25 @@ impl GraphicsQuality {
         }
         if self.fast_for > 8.0 && self.level < self.ceiling {
             self.level += 1;
+            // Fast even at every pixel: a slow card gets the look others
+            // start with after all.
+            if self.weak && self.level == 6 {
+                self.look = self.look.map(|l| l.max(6));
+            }
             self.since_climb = Some(0.0);
             self.hold(Self::SETTLE);
             return true;
         }
         false
+    }
+
+    /// How many levels to drop at once, by how slow frames are.
+    fn step(&self, goal: f32) -> u8 {
+        match self.average / goal {
+            r if r > 2.5 => 3,
+            r if r > 1.6 => 2,
+            _ => 1,
+        }
     }
 
     /// The least share of its usual pixels the 3D view squeezes down to
@@ -2251,6 +2410,20 @@ impl GraphicsQuality {
     }
 }
 
+/// Whether a graphics card is a slow one, by its name: a laptop's small
+/// second chip (GeForce MX330) or an old entry-level card (GeForce GT 1030),
+/// or graphics built into the processor (`integrated`). Apple's count as
+/// built in, but are fast.
+pub fn slow_card(name: &str, integrated: bool) -> bool {
+    if integrated {
+        return !name.starts_with("Apple");
+    }
+    name.split_whitespace().any(|word| {
+        word == "GT"
+            || word.strip_prefix("MX").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
     bevy::pbr::ScreenSpaceAmbientOcclusion {
         quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::High,
@@ -2272,7 +2445,8 @@ fn auto_quality(
     mut commands: Commands,
 ) {
     let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
-    if !WEB && !quality.is_phone() && cap == 0 {
+    let paced = SCREEN_PACED.load(std::sync::atomic::Ordering::Relaxed);
+    if !WEB && !quality.is_phone() && cap == 0 && !paced {
         quality.set_target(COMPUTER_FPS);
     } else if let Some(hz) = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz) {
         let fps = hz as f32 / 1000.0;
@@ -2285,6 +2459,7 @@ fn auto_quality(
     if busy {
         quality.hold(GraphicsQuality::SETTLE);
     } else {
+        quality.whole_frame(time.delta_secs());
         quality.frame((time.delta_secs() - step.0).max(0.0));
     }
     if !quality.auto || quality.look.is_none() {
@@ -3126,6 +3301,10 @@ fn use_mesh_files(
                     waiting.insert(entity);
                     files.pending(&mut meshes)
                 }
+                crate::mesh_files::Found::Again => {
+                    waiting.insert(entity);
+                    part_meshes.get(geometry.0)
+                }
             }
         };
         if mesh.0 != wanted {
@@ -3348,8 +3527,16 @@ fn drawn_view(drawn: &playlibre_script::drawn::Drawn) -> Option<Image> {
     crate::pictures::view_from_pixels(pixels, w as u32, h as u32, bevy::image::ImageSampler::linear(), false)
 }
 
-fn refresh_drawn_images(mut drawn: ResMut<DrawnImages>, mut images: ResMut<Assets<Image>>) {
+fn refresh_drawn_images(
+    mut drawn: ResMut<DrawnImages>,
+    mut images: ResMut<Assets<Image>>,
+    mut seen: Local<u64>,
+) {
     let _timed = TimedSync::dressing();
+    let changes = playlibre_script::drawn::changes();
+    if std::mem::replace(&mut *seen, changes) == changes {
+        return;
+    }
     drawn.0.retain(|name, (version, handle)| {
         let Some(now) = playlibre_script::drawn::image(name) else {
             return false;
@@ -3662,7 +3849,8 @@ fn forward_keys(
     mut vibrating: Local<bool>,
     mut rumbling: Local<bool>,
     mut pad_axes: Local<[Vec3; 4]>,
-    mut labels_at: Local<f64>,
+    // When the labels and whether to show the touch controls were last asked.
+    mut asked: Local<(f64, Option<f64>)>,
     mut stick_was: Local<Option<crate::devices::NavDirection>>,
 ) {
     use playlibre_instance::UserInputType;
@@ -3719,7 +3907,10 @@ fn forward_keys(
         session.touch(one, now);
     }
     session.touch_tick(now);
-    screen.controls_hidden = !session.touch_controls_shown();
+    // (Asked in Luau, which takes longer than the rest of this together.)
+    if asked_again(&mut asked.1, now) {
+        screen.controls_hidden = !session.touch_controls_shown();
+    }
     screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
@@ -3798,8 +3989,8 @@ fn forward_keys(
             session.input_began(playlibre_script::UserInput::Key(key), false);
         }
     }
-    if now - *labels_at > 0.25 {
-        *labels_at = now;
+    if now - asked.0 > 0.25 {
+        asked.0 = now;
         session.refresh_action_labels();
     }
     // Releases always go through, so nothing is left held down.
@@ -4127,6 +4318,7 @@ fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,
     quality: Option<Res<GraphicsQuality>>,
+    mut asked: Local<(Option<f64>, (bool, f32, f32))>,
     mut rigs: Query<(&mut CameraRig, &mut Transform, &mut Projection, &Camera)>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -4171,7 +4363,18 @@ fn follow_camera(
         (scripted, Lens::of(&tree, cam))
     });
     let lens = if engine.is_playing() { lens } else { Lens::default() };
-    let limits = session.map_or((false, 0.0, f32::MAX), |s| s.runtime().camera_settings());
+    let limits = match session {
+        Some(session) => {
+            if asked_again(&mut asked.0, time.elapsed_secs_f64()) {
+                asked.1 = session.runtime().camera_settings();
+            }
+            asked.1
+        }
+        None => {
+            asked.0 = None;
+            (false, 0.0, f32::MAX)
+        }
+    };
     for (mut rig, mut transform, mut projection, view) in &mut rigs {
         set_lens(&mut projection, &lens, view, quality.as_deref());
         if engine.is_playing() {
@@ -4253,6 +4456,17 @@ fn follow_camera(
         let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, focus);
         rig.told = Some((pos, orientation));
     }
+}
+
+/// Whether to ask again for something scripts can change that takes a while
+/// to ask for: 60 times a second, as often as physics steps, is enough.
+fn asked_again(last: &mut Option<f64>, now: f64) -> bool {
+    // (A little less, so that a game at 60 frames a second does each frame.)
+    let again = last.is_none_or(|last| now < last || now - last > 0.9 / 60.0);
+    if again {
+        *last = Some(now);
+    }
+    again
 }
 
 /// How faded the player's own character is.
@@ -4804,9 +5018,61 @@ struct DecalSync {
     epoch: u64,
     read: usize,
     structure: u64,
+    arranged_epoch: u64,
+    arranged: usize,
     fade: (u32, Option<InstanceId>),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
+    /// Those, and the parts they are on.
+    watched: FastSet<InstanceId>,
+    /// The models that clothes are on.
+    clothed: FastSet<InstanceId>,
+}
+
+impl DecalSync {
+    fn decals(tree: &InstanceTree) -> impl Iterator<Item = InstanceId> {
+        [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
+            .into_iter()
+            .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
+            .chain(
+                tree.descendants_of_class(tree.workspace(), ClassKind::Other)
+                    .into_iter()
+                    .filter(|id| crate::clothes::Layer::of(tree, *id).is_some()),
+            )
+    }
+
+    /// Finds every decal, and what it is on.
+    fn look_for(&mut self, tree: &InstanceTree) {
+        self.ids.clear();
+        self.ids.extend(Self::decals(tree));
+        self.watched.clear();
+        self.clothed.clear();
+        for &id in &self.ids {
+            self.watched.insert(id);
+            let Some(on) = tree.parent(id).ok().flatten() else { continue };
+            self.watched.insert(on);
+            // (Clothes are drawn on the parts next to them.)
+            if crate::clothes::Layer::of(tree, id).is_some() {
+                self.watched.extend(tree.children(on).into_iter().flatten());
+                self.clothed.insert(on);
+            }
+        }
+    }
+
+    /// Whether decals, or what they are on, came, went or were put somewhere
+    /// else. (A busy game does that to other things every frame.)
+    fn arranged_again(&self, tree: &InstanceTree) -> bool {
+        if self.structure == tree.workspace_structure() {
+            return false;
+        }
+        let (epoch, arranged) = tree.arranged_since(self.arranged);
+        epoch != self.arranged_epoch
+            || arranged.iter().any(|id| {
+                self.watched.contains(id)
+                    || tree.parent(*id).ok().flatten().is_some_and(|on| self.clothed.contains(&on))
+            })
+            || !Self::decals(tree).eq(self.ids.iter().copied())
+    }
 }
 
 /// Draws every decal and texture on the side of its part.
@@ -4837,29 +5103,23 @@ fn sync_decals(
     let full = sync.tree != tree_ptr
         || sync.epoch != epoch
         || tree.touched_len() < sync.read
-        || sync.structure != tree.workspace_structure()
+        || sync.arranged_again(&tree)
         || sync.fade != fade
         || forget != crate::pictures::Forget::Nothing;
     let touched: FastSet<InstanceId> =
         if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
     sync.read = tree.touched_len();
-    if !full && touched.is_empty() {
+    sync.arranged = tree.arranged_len();
+    sync.structure = tree.workspace_structure();
+    if !full && !touched.iter().any(|id| sync.watched.contains(id)) {
         return;
     }
     if full {
         sync.tree = tree_ptr;
         sync.epoch = tree.touched_epoch();
-        sync.structure = tree.workspace_structure();
+        sync.arranged_epoch = tree.arranged_epoch();
         sync.fade = fade;
-        sync.ids = [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
-            .into_iter()
-            .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
-            .chain(
-                tree.descendants_of_class(tree.workspace(), ClassKind::Other)
-                    .into_iter()
-                    .filter(|id| crate::clothes::Layer::of(&tree, *id).is_some()),
-            )
-            .collect();
+        sync.look_for(&tree);
     }
 
     let see_through = |part: InstanceId| {
@@ -5491,6 +5751,62 @@ mod tests {
         assert!(q.ambient_occlusion());
     }
 
+    /// Runs automatic for `seconds` on a made-up computer, two frames in
+    /// flight: the processor takes `processor` seconds a frame, the graphics
+    /// card `card` at every pixel and the full look.
+    fn run_on(q: &mut GraphicsQuality, seconds: f32, processor: f32, card: f32) {
+        let mut at = 0.0;
+        while at < seconds {
+            let look = 0.3 + 0.07 * f32::from(q.look.unwrap_or(q.level));
+            let card = card * look * q.render_share().powi(2);
+            let dt = processor.max(card);
+            q.card_time(Some(card));
+            q.whole_frame(dt);
+            q.frame(dt);
+            at += dt;
+        }
+    }
+
+    #[test]
+    fn a_slow_processor_keeps_the_pixels() {
+        // The report from a laptop: 372 ms a frame, 23 of them the card's.
+        let mut q = GraphicsQuality::new(true, 6);
+        q.set_target(COMPUTER_FPS);
+        q.look = Some(6);
+        run_on(&mut q, 60.0, 0.372, 0.023);
+        assert!(q.render_share() > 0.99, "{}", q.render_share());
+        assert_eq!(q.look, Some(3), "what costs the processor still goes");
+        // With a fast processor the same card is the slow one.
+        run_on(&mut q, 120.0, 0.004, 0.023);
+        assert!(q.render_share() < 0.85, "{}", q.render_share());
+        // And the pixels come back when the processor is slow again.
+        run_on(&mut q, 400.0, 0.060, 0.023);
+        assert!(q.render_share() > 0.85, "{}", q.render_share());
+    }
+
+    #[test]
+    fn slow_cards_start_low() {
+        assert!(slow_card("NVIDIA GeForce MX330", false));
+        assert!(slow_card("NVIDIA GeForce GT 1030", false));
+        assert!(slow_card("Intel(R) UHD Graphics (CML GT2)", true));
+        assert!(!slow_card("NVIDIA GeForce RTX 3070 Ti", false));
+        assert!(!slow_card("NVIDIA GeForce GTX 1650", false));
+        assert!(!slow_card("Apple M2", true));
+        let mut q = GraphicsQuality::default();
+        q.set_target(COMPUTER_FPS);
+        q.look = Some(6);
+        q.weak_card();
+        assert_eq!((q.level, q.look), (3, Some(3)));
+        // Easy games still get to the usual start.
+        run_on(&mut q, 200.0, 0.004, 0.004);
+        assert!(q.level >= 6 && q.shadows(), "{}", q.level);
+        // A level picked by hand is kept.
+        q.set(false, 10);
+        assert_eq!(q.level, 10);
+        q.set(true, 10);
+        assert_eq!(q.level, 3);
+    }
+
     #[test]
     fn auto_quality_backs_off_from_a_level_it_cannot_hold() {
         let mut q = GraphicsQuality::new(true, 4).phone();
@@ -5584,6 +5900,49 @@ mod tests {
         let top = GraphicsQuality::new(false, 9);
         assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa());
         assert!(!GraphicsQuality::new(false, 10).phone().ambient_occlusion());
+    }
+
+    /// Unchanged pictures aren't looked through, but one a script draws on
+    /// again still reaches the screen.
+    #[test]
+    fn pictures_drawn_again_are_uploaded() {
+        let rt =
+            playlibre_script::ScriptRuntime::new_with_tree(playlibre_instance::InstanceTree::new()).unwrap();
+        rt.run(
+            "Draw",
+            r#"
+            local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(1, 1) })
+            local label = Instance.new("ImageLabel")
+            label.ImageContent = Content.fromObject(img)
+            print(label.Image)
+            local frame = 0
+            game:GetService("RunService").Heartbeat:Connect(function()
+                frame += 1
+                local b = buffer.create(4)
+                buffer.writeu32(b, 0, 0xff000000 + frame)
+                img:WritePixelsBuffer(Vector2.zero, Vector2.new(1, 1), b)
+            end)
+            "#,
+        )
+        .unwrap();
+        let name = rt.take_output().remove(0).text;
+        assert!(rt.step(0.1).is_empty());
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<DrawnImages>()
+            .add_systems(Update, refresh_drawn_images);
+        let handle = app.world_mut().resource_scope(|world, mut drawn: Mut<DrawnImages>| {
+            drawn.get(&name, &mut world.resource_mut::<Assets<Image>>()).unwrap()
+        });
+        let red = |app: &App| {
+            app.world().resource::<Assets<Image>>().get(&handle).unwrap().data.as_ref().unwrap()[0]
+        };
+        app.update();
+        app.update();
+        assert_eq!(red(&app), 1);
+        assert!(rt.step(0.1).is_empty());
+        app.update();
+        assert_eq!(red(&app), 2);
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {

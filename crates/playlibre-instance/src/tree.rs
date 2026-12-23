@@ -123,8 +123,8 @@ struct InstanceData {
     revision: u64,
     /// The same, but not for `Position` and `Orientation`.
     still: u64,
-    /// Where it was last put in the moved and touched logs.
-    logged: [u64; 2],
+    /// Where it was last put in the moved, touched and arranged logs.
+    logged: [u64; 3],
 }
 
 /// The extra naming the class an instance was made as, when it stands in for
@@ -174,7 +174,7 @@ impl InstanceData {
             rare: None,
             revision,
             still: revision,
-            logged: [u64::MAX; 2],
+            logged: [u64::MAX; 3],
         }
     }
 
@@ -187,6 +187,23 @@ impl InstanceData {
             return layouts.starting(self.class).get(slot);
         }
         self.props.get((self.set & (bit - 1)).count_ones() as usize)
+    }
+
+    /// [`store`](Self::store) for a Vector3, written in place where the
+    /// instance already has a value of its own.
+    #[inline]
+    fn store_vec3(&mut self, slot: usize, value: Vec3, start: Vec3) -> bool {
+        let bit = 1u32 << slot;
+        if self.set & bit != 0
+            && value != start
+            && let at = (self.set & (bit - 1)).count_ones() as usize
+            && let Some(PropertyValue::Vec3(now)) = self.props.get_mut(at)
+        {
+            let changed = *now != value;
+            *now = value;
+            return changed;
+        }
+        self.store(slot, PropertyValue::Vec3(value))
     }
 
     /// Writes the property in `slot`, returning whether its value changed.
@@ -326,10 +343,16 @@ pub struct InstanceTree {
     touched_epoch: u64,
     /// Where in the whole history `touched[0]` is (old entries are dropped).
     touched_base: usize,
-    /// How far into each log (moved, touched) anyone has read: an entry
+    /// The entries of `moved` that did more than move: made, resized,
+    /// reparented, destroyed, (un)anchored or given another shape.
+    arranged: Vec<InstanceId>,
+    arranged_epoch: u64,
+    /// Where in the whole history `arranged[0]` is (old entries are dropped).
+    arranged_base: usize,
+    /// How far into each log (moved, touched, arranged) anyone has read: an entry
     /// past that still waits for every reader, so the same instance needn't
     /// go in again.
-    read_up_to: [Mark; 2],
+    read_up_to: [Mark; 3],
     /// Each tag and the instances that carry it (some may have been
     /// destroyed since), so finding tagged instances doesn't walk the game.
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
@@ -427,7 +450,13 @@ struct ClassCache {
     kept: foldhash::HashMap<ClassKind, (u64, Vec<InstanceId>)>,
     /// The same for what is in one service, by service and class.
     in_services: foldhash::HashMap<(InstanceId, ClassKind), (u64, Vec<InstanceId>)>,
+    /// For each class [`InstanceTree::stand_ins`] was asked about, the stamp
+    /// and what it found by the class stood in for.
+    stand_ins: foldhash::HashMap<ClassKind, (u64, NamedLists)>,
 }
+
+/// Instances listed by the name of the class they stand in for.
+type NamedLists = Vec<(String, Vec<InstanceId>)>;
 
 fn numbers_of(fits: &mut foldhash::HashMap<ClassKind, Vec<u16>>, class: ClassKind) -> &[u16] {
     fits.entry(class)
@@ -533,6 +562,23 @@ impl ClassIndex {
         found.into_iter().map(|(_, id)| id).collect()
     }
 
+    /// `id`, of class number `number`, now stands in for another class: if it
+    /// is in the game, lookups of its class are made again.
+    fn renamed(&mut self, id: InstanceId, number: usize) {
+        let holds = |maps: &[foldhash::HashMap<InstanceId, u32>]| {
+            maps.get(number).is_some_and(|members| members.contains_key(&id))
+        };
+        let in_world = holds(&self.world);
+        if !in_world && !holds(&self.rest) {
+            return;
+        }
+        self.clock += 1;
+        if in_world {
+            self.world_stamps[number] = self.clock;
+        }
+        self.game_stamps[number] = self.clock;
+    }
+
     fn stamp(&self, fits: &[u16], game: bool) -> u64 {
         let stamps = if game { &self.game_stamps } else { &self.world_stamps };
         fits.iter().filter_map(|n| stamps.get(usize::from(*n))).max().copied().unwrap_or(0)
@@ -567,6 +613,9 @@ impl InstanceTree {
             touched: Vec::new(),
             touched_epoch: 0,
             touched_base: 0,
+            arranged: Vec::new(),
+            arranged_epoch: 0,
+            arranged_base: 0,
             read_up_to: Default::default(),
             changes: Vec::new(),
             tag_index: Default::default(),
@@ -914,7 +963,7 @@ impl InstanceTree {
         }
         self.structure_all += 1;
         self.changes.push(Change::Reparented { id, old_parent, new_parent });
-        self.note_moved(id);
+        self.note_arranged(id);
         Ok(())
     }
 
@@ -947,7 +996,7 @@ impl InstanceTree {
             data.parent_locked = true;
             data.destroyed = true;
             self.changes.push(Change::Destroyed(victim));
-            self.note_moved(victim);
+            self.note_arranged(victim);
         }
         Ok(())
     }
@@ -969,12 +1018,24 @@ impl InstanceTree {
 
     /// Every destroyed instance not purged yet.
     pub fn destroyed(&self) -> Vec<InstanceId> {
-        self.slots
+        self.destroyed_in(0..self.slots.len()).collect()
+    }
+
+    /// Those of [`destroyed`](Self::destroyed) in some of the tree's
+    /// [`len_slots`](Self::len_slots) places, to look a few at a time.
+    pub fn destroyed_in(&self, places: std::ops::Range<usize>) -> impl Iterator<Item = InstanceId> + '_ {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        self.slots[start..end]
             .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.data.as_ref().is_some_and(|d| d.destroyed))
-            .map(|(index, slot)| InstanceId { index: index as u32, generation: slot.generation })
-            .collect()
+            .zip(start..)
+            .filter(|(slot, _)| slot.data.as_ref().is_some_and(|d| d.destroyed))
+            .map(|(slot, index)| InstanceId { index: index as u32, generation: slot.generation })
+    }
+
+    /// How many places for instances the tree has, taken or free.
+    pub fn len_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Frees those of `ids` that are destroyed (live ones are left alone)
@@ -1129,15 +1190,10 @@ impl InstanceTree {
             }
             self.note_touched(id);
             self.changes.push(Change::PropertyChanged { id, property });
-            if matches!(
-                property,
-                Property::Position
-                    | Property::Size
-                    | Property::Orientation
-                    | Property::Shape
-                    | Property::Anchored
-            ) {
-                self.note_moved(id);
+            match property {
+                Property::Position | Property::Orientation => self.note_moved(id),
+                Property::Size | Property::Shape | Property::Anchored => self.note_arranged(id),
+                _ => {}
             }
             self.sync_vehicle_input(id, property)?;
         }
@@ -1187,7 +1243,12 @@ impl InstanceTree {
     }
 
     pub fn get_attribute(&self, id: InstanceId, name: &str) -> Result<Option<PropertyValue>> {
-        Ok(self.data(id)?.rare().attributes.get(name).cloned())
+        Ok(self.attribute(id, name)?.cloned())
+    }
+
+    /// The same without a copy.
+    pub fn attribute(&self, id: InstanceId, name: &str) -> Result<Option<&PropertyValue>> {
+        Ok(self.data(id)?.rare().attributes.get(name))
     }
 
     /// Sets an attribute, or removes it with `None`. Links and enum values
@@ -1236,7 +1297,11 @@ impl InstanceTree {
         if changed {
             data.revision = next_revision();
             data.still = data.revision;
+            let class = data.class;
             self.note_touched(id);
+            if name == STAND_IN {
+                self.classes.renamed(id, class as usize);
+            }
         }
         Ok(())
     }
@@ -1417,10 +1482,10 @@ impl InstanceTree {
         {
             let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
             let start = &starting_props(class)[slot];
-            if !matches!(start, PropertyValue::Vec3(_)) {
+            let PropertyValue::Vec3(start) = start else {
                 return Err(TreeError::WrongType { property, expected: "Vec3", got: start.kind_name() });
-            }
-            changed[at] = data.store(slot, PropertyValue::Vec3(v));
+            };
+            changed[at] = data.store_vec3(slot, v, *start);
         }
         if changed == [false; 2] {
             return Ok(());
@@ -1651,6 +1716,32 @@ impl InstanceTree {
         kept.clone()
     }
 
+    /// The instances of `class` in the game that stand in for the class named
+    /// `name` (their [`STAND_IN`] extra), in the order they came in. Kept
+    /// until one of `class` comes, goes, moves in the game or stands in for
+    /// something else, so asking every frame costs next to nothing.
+    pub fn stand_ins(&self, class: ClassKind, name: &str) -> Vec<InstanceId> {
+        let mut cache = self.root_cache.borrow_mut();
+        let ClassCache { fits, stand_ins, .. } = &mut *cache;
+        let fits = numbers_of(fits, class);
+        let stamp = self.classes.stamp(fits, true);
+        let (at, kept) = stand_ins.entry(class).or_insert_with(|| (stamp, Vec::new()));
+        if *at != stamp {
+            *at = stamp;
+            kept.clear();
+        }
+        if let Some((_, found)) = kept.iter().find(|(n, _)| n == name) {
+            return found.clone();
+        }
+        let mut found = self.classes.gather(fits, true);
+        found.retain(|id| {
+            self.extras(*id)
+                .is_ok_and(|e| matches!(e.get(STAND_IN), Some(PropertyValue::String(s)) if s == name))
+        });
+        kept.push((name.to_owned(), found.clone()));
+        found
+    }
+
     /// Whether `id` already waits unread in log `log`; if not, notes where
     /// it goes in (at `at`).
     #[inline]
@@ -1729,6 +1820,20 @@ impl InstanceTree {
         }
     }
 
+    /// Notes in both logs what did more than change where it is.
+    fn note_arranged(&mut self, id: InstanceId) {
+        self.note_moved(id);
+        if self.arranged.len() >= 1 << 18 {
+            let dropped = 1 << 17;
+            self.arranged.drain(..dropped);
+            self.arranged_base += dropped;
+        }
+        let (base, at) = (self.arranged_base, self.arranged_base + self.arranged.len());
+        if !self.logged(2, id, base, at) {
+            self.arranged.push(id);
+        }
+    }
+
     /// The parts of the workspace that might be along a ray (see
     /// [`PartIndex::along_ray`](crate::geometry::PartIndex::along_ray)).
     pub fn parts_along_ray(&self, origin: Vec3, dir: Vec3, reach: f32) -> Vec<InstanceId> {
@@ -1795,6 +1900,33 @@ impl InstanceTree {
         len
     }
 
+    /// The part of the moved log that matters to whoever only keeps what is
+    /// in the world, not where: instances made, resized, reparented,
+    /// destroyed, (un)anchored or given another shape, but not those that
+    /// only went somewhere else (in many games thousands do each frame).
+    /// Read as [`moved_since`](Self::moved_since) is.
+    #[inline]
+    pub fn arranged_since(&self, from: usize) -> (u64, &[InstanceId]) {
+        self.read_up_to[2].raise(self.arranged_base + self.arranged.len());
+        match from.checked_sub(self.arranged_base).and_then(|at| self.arranged.get(at..)) {
+            Some(entries) => (self.arranged_epoch, entries),
+            None => (self.arranged_epoch.wrapping_add(1), &[]),
+        }
+    }
+
+    #[inline]
+    pub fn arranged_epoch(&self) -> u64 {
+        self.arranged_epoch
+    }
+
+    /// How long the arranged log is now (where to read from next time).
+    #[inline]
+    pub fn arranged_len(&self) -> usize {
+        let len = self.arranged_base + self.arranged.len();
+        self.read_up_to[2].raise(len);
+        len
+    }
+
     /// Convenience for renaming.
     pub fn set_name(&mut self, id: InstanceId, name: impl Into<String>) -> Result<()> {
         self.set(id, Property::Name, PropertyValue::String(name.into()))
@@ -1837,6 +1969,29 @@ mod tests {
 
     fn part(tree: &mut InstanceTree, name: &str) -> InstanceId {
         tree.create(ClassKind::Part, name).unwrap()
+    }
+
+    #[test]
+    fn the_arranged_log_leaves_out_what_only_moves() {
+        let mut tree = InstanceTree::new();
+        let part = tree.create(ClassKind::Part, "Part").unwrap();
+        let ws = tree.workspace();
+        let mut logged = |change: &mut dyn FnMut(&mut InstanceTree)| {
+            let (moved, arranged) = (tree.moved_len(), tree.arranged_len());
+            change(&mut tree);
+            let has = |log: &[InstanceId]| log.contains(&part);
+            (has(tree.moved_since(moved).1), has(tree.arranged_since(arranged).1))
+        };
+        let v = PropertyValue::Vec3(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(logged(&mut |t| t.set_parent(part, Some(ws)).unwrap()), (true, true));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Position, v.clone()).unwrap()), (true, false));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Orientation, v.clone()).unwrap()), (true, false));
+        let still = Vec3::ZERO;
+        assert_eq!(logged(&mut |t| t.set_pose(part, still, still).unwrap()), (true, false));
+        assert_eq!(logged(&mut |t| t.set(part, Property::Size, v.clone()).unwrap()), (true, true));
+        let held = PropertyValue::Bool(true);
+        assert_eq!(logged(&mut |t| t.set(part, Property::Anchored, held.clone()).unwrap()), (true, true));
+        assert_eq!(logged(&mut |t| t.destroy(part).unwrap()), (true, true));
     }
 
     #[test]
@@ -1993,6 +2148,43 @@ mod tests {
         assert_eq!(sounds(&tree), vec![a]);
         tree.destroy(folder).unwrap();
         assert!(sounds(&tree).is_empty());
+    }
+
+    #[test]
+    fn stand_ins_are_found_again_after_they_change() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let gui = tree.service(ClassKind::Players).unwrap();
+        let videos = |tree: &InstanceTree| tree.stand_ins(ClassKind::Frame, "VideoFrame");
+        let named = |name: &str| Some(PropertyValue::String(name.to_owned()));
+        let frames: Vec<InstanceId> = (0..4)
+            .map(|i| {
+                let f = tree.create(ClassKind::Frame, format!("F{i}")).unwrap();
+                tree.set_parent(f, Some(if i % 2 == 0 { ws } else { gui })).unwrap();
+                f
+            })
+            .collect();
+        assert!(videos(&tree).is_empty());
+        // Named after it came into the game, in the world and outside it.
+        tree.set_extra(frames[1], STAND_IN, named("VideoFrame")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[1]]);
+        tree.set_extra(frames[0], STAND_IN, named("VideoFrame")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_extra(frames[2], STAND_IN, named("CanvasGroup")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        assert_eq!(tree.stand_ins(ClassKind::Frame, "CanvasGroup"), vec![frames[2]]);
+        // A copy isn't in the game until it has a parent there.
+        let copy = tree.clone_subtree(frames[1]).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_parent(copy, Some(frames[3])).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1], copy]);
+        // What it sits in goes, and it names something else, or nothing.
+        tree.destroy(frames[3]).unwrap();
+        assert_eq!(videos(&tree), vec![frames[0], frames[1]]);
+        tree.set_extra(frames[0], STAND_IN, named("CanvasGroup")).unwrap();
+        assert_eq!(videos(&tree), vec![frames[1]]);
+        tree.set_extra(frames[1], STAND_IN, None).unwrap();
+        assert!(videos(&tree).is_empty());
     }
 
     #[test]

@@ -9,7 +9,10 @@ use encase::{
     internal::WriteInto, DynamicStorageBuffer as DynamicStorageBufferWrapper, ShaderType,
     StorageBuffer as StorageBufferWrapper,
 };
-use wgpu::{util::BufferInitDescriptor, BindingResource, BufferBinding, BufferSize, BufferUsages};
+use wgpu::{
+    util::BufferInitDescriptor, BindingResource, BufferBinding, BufferDescriptor, BufferSize,
+    BufferUsages, COPY_BUFFER_ALIGNMENT,
+};
 
 use super::IntoBinding;
 
@@ -135,11 +138,25 @@ impl<T: ShaderType + WriteInto> StorageBuffer<T> {
         let size = self.scratch.as_ref().len() as u64;
 
         if capacity < size || self.changed {
-            self.buffer = Some(device.create_buffer_with_data(&BufferInitDescriptor {
-                label: make_buffer_label::<Self>(&self.label),
-                usage: self.buffer_usage,
-                contents: self.scratch.as_ref(),
-            }));
+            let label = make_buffer_label::<Self>(&self.label);
+            let usage = self.buffer_usage;
+            let contents = self.scratch.as_ref();
+            // PlayLibre: new buffers are all zero already. The big buffers the
+            // GPU sorts lights into are made anew each frame, full of zeros.
+            self.buffer = Some(if is_all_zero(contents) {
+                device.create_buffer(&BufferDescriptor {
+                    label,
+                    size: size.next_multiple_of(COPY_BUFFER_ALIGNMENT),
+                    usage,
+                    mapped_at_creation: false,
+                })
+            } else {
+                device.create_buffer_with_data(&BufferInitDescriptor {
+                    label,
+                    usage,
+                    contents,
+                })
+            });
             self.changed = false;
         } else if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, self.scratch.as_ref());
@@ -147,6 +164,13 @@ impl<T: ShaderType + WriteInto> StorageBuffer<T> {
 
         self.last_written_size = BufferSize::new(size);
     }
+}
+
+/// Whether all bytes are zero. This gives up early, so it's quick if they aren't.
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes
+        .chunks(1024)
+        .all(|chunk| chunk.iter().fold(0, |all, byte| all | byte) == 0)
 }
 
 impl<'a, T: ShaderType + WriteInto> IntoBinding<'a> for &'a StorageBuffer<T> {
@@ -284,5 +308,22 @@ impl<'a, T: ShaderType + WriteInto> IntoBinding<'a> for &'a DynamicStorageBuffer
     #[inline]
     fn into_binding(self) -> BindingResource<'a> {
         self.binding().expect("Failed to get buffer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_all_zero;
+
+    #[test]
+    fn finds_any_byte_that_is_not_zero() {
+        let mut bytes = [0; 3000];
+        assert!(is_all_zero(&[]));
+        assert!(is_all_zero(&bytes));
+        for index in [0, 1023, 1024, 2999] {
+            bytes[index] = 1;
+            assert!(!is_all_zero(&bytes));
+            bytes[index] = 0;
+        }
     }
 }

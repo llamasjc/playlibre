@@ -138,6 +138,34 @@ fn extra_vec3(tree: &InstanceTree, id: InstanceId, key: &str, fallback: Vec3) ->
     }
 }
 
+/// What a frame's picture is made for: the frame, its GUI print (see
+/// [`crate::gui`]) and its size in pixels.
+#[derive(Clone, Copy)]
+pub struct For {
+    id: InstanceId,
+    print: u64,
+    w: usize,
+    h: usize,
+}
+
+impl For {
+    fn quick(&self) -> u64 {
+        let mut quick = std::collections::hash_map::DefaultHasher::new();
+        (self.print, self.w, self.h, pictures::generation(), pictures::arrivals()).hash(&mut quick);
+        quick.finish()
+    }
+}
+
+/// The picture already made for `what`, if nothing it shows changed since.
+pub fn made(what: &For) -> Option<egui::TextureId> {
+    let quick = Some(what.quick());
+    MADE.with_borrow_mut(|(clock, made)| {
+        let m = made.get_mut(&what.id).filter(|m| m.quick == quick)?;
+        m.used = *clock;
+        Some(m.handle.id())
+    })
+}
+
 /// Draws the viewport frame `id` into `rect`.
 pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: egui::Rect) {
     let ppp = painter.ctx().pixels_per_point();
@@ -168,26 +196,22 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         return;
     }
 
-    let quick = crate::gui::print_of(id).map(|print| {
-        let mut quick = std::collections::hash_map::DefaultHasher::new();
-        (print, w, h, pictures::generation(), pictures::arrivals()).hash(&mut quick);
-        quick.finish()
-    });
-    let kept = MADE.with_borrow_mut(|(clock, made)| {
-        let m = made.get_mut(&id).filter(|m| quick.is_some() && m.quick == quick)?;
-        m.used = *clock;
-        Some(m.handle.id())
-    });
+    let what = crate::gui::print_of(id).map(|print| For { id, print, w, h });
+    let quick = what.map(|what| what.quick());
+    let kept = what.as_ref().and_then(made);
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
     let colour = egui::Color32::from_rgba_unmultiplied(to(tint.r), to(tint.g), to(tint.b), to(image_alpha));
     let paint = |texture| {
         painter.with_clip_rect(rect.intersect(painter.clip_rect())).image(texture, rect, uv, colour)
     };
-    if let Some(texture) = kept {
+    if let (Some(texture), Some(what)) = (kept, what) {
+        crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Models(what, texture));
         paint(texture);
         return;
     }
+    // Made now, or still to be made.
+    crate::gui_pieces::note_moving();
     let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (w, h, pictures::generation(), pictures::arrivals()).hash(&mut hasher);

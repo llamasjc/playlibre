@@ -17,6 +17,7 @@ pub struct Drawn {
 
 static IMAGES: Mutex<Option<HashMap<String, Arc<Drawn>>>> = Mutex::new(None);
 static VERSION: AtomicU64 = AtomicU64::new(1);
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// The prefix of the Image value that names a drawn picture.
 pub const PREFIX: &str = "editable://";
@@ -25,6 +26,12 @@ pub const PREFIX: &str = "editable://";
 pub fn image(name: &str) -> Option<Arc<Drawn>> {
     let key = name.strip_prefix(PREFIX)?;
     IMAGES.lock().ok()?.as_ref()?.get(key).cloned()
+}
+
+/// Goes up each time a picture is drawn or forgotten, so nobody has to look
+/// through them all to see that nothing changed.
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
 }
 
 /// A name no other drawn picture has.
@@ -39,6 +46,7 @@ pub(crate) fn store(key: &str, size: [usize; 2], rgba: Vec<u8>) {
         images
             .get_or_insert_with(HashMap::new)
             .insert(key.to_owned(), Arc::new(Drawn { version, size, rgba }));
+        CHANGES.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -47,6 +55,7 @@ pub(crate) fn forget(key: &str) {
         && let Some(images) = images.as_mut()
     {
         images.remove(key);
+        CHANGES.fetch_add(1, Ordering::Release);
     }
 }
 

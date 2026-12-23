@@ -725,7 +725,7 @@ fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<CFrame> {
 }
 
 /// The two saved halves (position, orientation) of a joint's C0 or C1.
-fn joint_halves(class: ClassKind, key: &str) -> Option<(Property, Property)> {
+pub(crate) fn joint_halves(class: ClassKind, key: &str) -> Option<(Property, Property)> {
     if !class.has_property(Property::C0Position) {
         return None;
     }

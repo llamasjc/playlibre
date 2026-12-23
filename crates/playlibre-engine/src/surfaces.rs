@@ -388,6 +388,7 @@ pub(crate) fn use_surfaces(
                         }
                         // (The usual model systems put it on once it's read.)
                         crate::mesh_files::Found::Loading => None,
+                        crate::mesh_files::Found::Again => Some(part_meshes.get(geometry.0)),
                     }
                 };
                 if let Some(usual) = usual
@@ -423,7 +424,7 @@ pub(crate) fn use_surfaces(
         } else if !look.normal_map.is_empty() {
             match files.find_with_tangents(&file.0) {
                 crate::mesh_files::Found::Ready(found) => found,
-                crate::mesh_files::Found::Loading => {
+                crate::mesh_files::Found::Loading | crate::mesh_files::Found::Again => {
                     cache.waiting.insert(entity);
                     None
                 }

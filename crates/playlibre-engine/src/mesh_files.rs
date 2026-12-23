@@ -517,6 +517,9 @@ pub(crate) enum Found {
     Ready(Option<Handle<Mesh>>),
     /// Still being read: show [`MeshFiles::pending`] for now.
     Loading,
+    /// Being tried again after it couldn't be read: what stands in for it
+    /// stays up meanwhile, or it would blink at every try.
+    Again,
 }
 
 /// Models already read, by name (None when a name couldn't be read).
@@ -530,6 +533,8 @@ pub(crate) enum Found {
 pub(crate) struct MeshFiles {
     loaded: HashMap<String, Option<Handle<Mesh>>>,
     loading: HashMap<String, bevy::tasks::Task<Made>>,
+    /// Names that couldn't be read last time, to be tried again.
+    missed: std::collections::HashSet<String>,
     /// Each detailed model's rough copy, by the model's mesh, and back.
     far_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
@@ -554,15 +559,12 @@ fn make(name: &str) -> Made {
 
 #[cfg(feature = "view")]
 impl MeshFiles {
-    /// Takes in the models finished since last time (and forgets what the
-    /// game's files changed); true when any arrived, so parts waiting for
-    /// one look again.
-    pub(crate) fn poll(&mut self, meshes: &mut Assets<Mesh>) -> bool {
-        let forget = self.seen.check();
+    fn forget(&mut self, forget: crate::pictures::Forget) {
         match forget {
             crate::pictures::Forget::All => {
                 self.loaded.clear();
                 self.loading.clear();
+                self.missed.clear();
                 self.far_of.clear();
                 self.near_of.clear();
                 self.shadow_of.clear();
@@ -572,11 +574,25 @@ impl MeshFiles {
             // Models already read keep their meshes (parts showing them
             // would blink while new copies went to the graphics card).
             crate::pictures::Forget::Missing => {
-                self.loaded.retain(|_, m| m.is_some());
+                let missed = &mut self.missed;
+                self.loaded.retain(|name, m| {
+                    if m.is_none() {
+                        missed.insert(name.clone());
+                    }
+                    m.is_some()
+                });
                 self.with_tangents.retain(|_, m| m.is_some());
             }
             crate::pictures::Forget::Nothing => {}
         }
+    }
+
+    /// Takes in the models finished since last time (and forgets what the
+    /// game's files changed); true when any arrived, so parts waiting for
+    /// one look again.
+    pub(crate) fn poll(&mut self, meshes: &mut Assets<Mesh>) -> bool {
+        let forget = self.seen.check();
+        self.forget(forget);
         let mut arrived = false;
         let with_tangents = &mut self.with_tangents;
         let before = with_tangents.len();
@@ -591,8 +607,8 @@ impl MeshFiles {
         if with_tangents.len() != before {
             self.tangent_arrivals += 1;
         }
-        let (loaded, far_of, near_of, shadow_of) =
-            (&mut self.loaded, &mut self.far_of, &mut self.near_of, &mut self.shadow_of);
+        let (loaded, missed) = (&mut self.loaded, &mut self.missed);
+        let (far_of, near_of, shadow_of) = (&mut self.far_of, &mut self.near_of, &mut self.shadow_of);
         self.loading.retain(|name, task| {
             if !task.is_finished() {
                 return true;
@@ -613,6 +629,7 @@ impl MeshFiles {
                     }
                     near
                 });
+            missed.remove(name);
             loaded.insert(name.clone(), made);
             arrived = true;
             false
@@ -630,7 +647,7 @@ impl MeshFiles {
             let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
             self.loading.insert(name.to_owned(), pool.spawn(async move { make(&owned) }));
         }
-        Found::Loading
+        if self.missed.contains(name) { Found::Again } else { Found::Loading }
     }
 
     /// What a part shows while its model is read: nothing.
@@ -785,6 +802,12 @@ mod tests {
         assert_eq!(files.get_now("no-such-model.obj", &mut meshes), None);
         assert!(matches!(files.find("no-such-model.obj"), Found::Ready(None)));
         assert!(files.loading.is_empty());
+        // Files came from the Hub, so it is tried again, and is still known
+        // to have been missing until there is an answer.
+        files.forget(crate::pictures::Forget::Missing);
+        assert!(matches!(files.find("no-such-model.obj"), Found::Again));
+        assert!(matches!(files.find("new-model.obj"), Found::Loading));
+        assert_eq!(files.get_now("no-such-model.obj", &mut meshes), None);
         // The stand-in draws nothing and is made once.
         let pending = files.pending(&mut meshes);
         assert_eq!(files.pending(&mut meshes), pending);

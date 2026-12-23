@@ -2,7 +2,7 @@
 //! helper service, and small helpers scripts expect to find: older global
 //! spellings, `task.defer`, colour conversions and a few instance lookups.
 
-use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value, Variadic};
+use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
 use playlibre_instance::{ClassKind, InstanceId, Property};
 
 use crate::bindings::{LuaColor3, as_instance, host, push_instance, tree_err};
@@ -446,17 +446,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let task: Table = g.get(globals::TASK)?;
     let delay: Function = task.get(names::task::DELAY)?;
     g.set(globals::SPAWN, task.get::<Function>(names::task::SPAWN)?)?;
-    g.set(globals::DELAY, delay.clone())?;
-    // Deferred: runs at the next step, like a zero-second delay.
-    task.set(
-        names::task::DEFER,
-        lua.create_function(move |_, (func, args): (Function, Variadic<Value>)| {
-            let mut all: MultiValue = args.into_iter().collect();
-            all.push_front(Value::Function(func));
-            all.push_front(Value::Number(0.0));
-            delay.call::<Value>(all)
-        })?,
-    )?;
+    g.set(globals::DELAY, delay)?;
 
     let color3: Table = g.get(globals::COLOR3)?;
     color3.set(

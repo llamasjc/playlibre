@@ -119,3 +119,39 @@ fn a_video_frame_plays_loops_and_ends() {
     let at = playlibre_engine::video::time_position(&shared.borrow(), frame);
     assert!(at > 0.4 && at < 0.6, "{at}");
 }
+
+/// Every way a video frame can come, go or change is noticed, though the
+/// tree keeps the list of them between frames.
+#[test]
+fn video_frames_are_heard_as_they_come_and_go() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/video");
+    playlibre_engine::pictures::set_folders(vec![dir]);
+    let mut tree = InstanceTree::new();
+    let store = tree.service(ClassKind::ReplicatedStorage).unwrap();
+    let players = tree.service(ClassKind::Players).unwrap();
+    let screen = tree.create(ClassKind::Folder, "PlayerGui").unwrap();
+    tree.set_parent(screen, Some(players)).unwrap();
+    let frame = tree.create(ClassKind::Frame, "Screen").unwrap();
+    let text = |s: &str| Some(PropertyValue::String(s.into()));
+    let heard = |tree: &InstanceTree| {
+        let sounds = playlibre_engine::sounds::sounds_heard(tree, None, |_| false);
+        sounds.into_iter().map(|(id, s)| (id, s.playing)).collect::<Vec<_>>()
+    };
+    tree.set_extra(frame, "Video", text("clip.mpg")).unwrap();
+    tree.set_extra(frame, "Playing", Some(PropertyValue::Bool(true))).unwrap();
+    tree.set_parent(frame, Some(screen)).unwrap();
+    assert!(heard(&tree).is_empty(), "a plain frame");
+    // Its class arrives after it does, as it can from a host.
+    tree.set_extra(frame, playlibre_instance::STAND_IN, text("VideoFrame")).unwrap();
+    assert_eq!(heard(&tree), [(frame, true)]);
+    tree.set_extra(frame, "Playing", Some(PropertyValue::Bool(false))).unwrap();
+    assert_eq!(heard(&tree), [(frame, false)]);
+    // Kept in storage it isn't shown or heard.
+    tree.set_parent(frame, Some(store)).unwrap();
+    assert!(heard(&tree).is_empty());
+    tree.set_parent(frame, Some(tree.workspace())).unwrap();
+    assert_eq!(heard(&tree), [(frame, false)]);
+    tree.set_parent(frame, Some(screen)).unwrap();
+    tree.destroy(screen).unwrap();
+    assert!(heard(&tree).is_empty());
+}
