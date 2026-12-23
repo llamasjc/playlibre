@@ -2442,7 +2442,7 @@ impl GraphicsQuality {
         }
         match self.look() {
             0..=4 => (1, 1024),
-            5 | 6 => (1, 2048),
+            5 | 6 => (2, 1024),
             7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
@@ -2457,11 +2457,14 @@ impl GraphicsQuality {
     /// How shadow edges are softened. A phone or tablet takes one blended
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
+    /// A computer takes four below level 7 (our bevy_pbr draws those for
+    /// `Temporal`).
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.look() < if self.phone { 8 } else { 7 } {
-            bevy::light::ShadowFilteringMethod::Hardware2x2
-        } else {
-            bevy::light::ShadowFilteringMethod::Gaussian
+        use bevy::light::ShadowFilteringMethod as Filter;
+        match (self.phone, self.look()) {
+            (true, 0..=7) => Filter::Hardware2x2,
+            (false, 0..=6) => Filter::Temporal,
+            _ => Filter::Gaussian,
         }
     }
 
@@ -3364,6 +3367,10 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             material.alpha_mode = AlphaMode::Add;
         }
     }
+    if let Some(depth) = relief(appearance.material) {
+        material.parallax_depth_scale = depth;
+        material.max_parallax_layer_count = 0.0;
+    }
     let shine = appearance.reflectance.clamp(0.0, 1.0);
     if shine > 0.0 && !material.unlit {
         let own = material.base_color.to_linear();
@@ -3375,6 +3382,35 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         material.perceptual_roughness = material.perceptual_roughness.min(1.0 - 0.9 * shine);
     }
     material
+}
+
+/// How deep, in studs, the dark parts of a material's texture sink below
+/// the light parts (negative: the light parts sink, like brick mortar).
+fn relief(material: Material) -> Option<f32> {
+    Some(match material {
+        Material::Wood | Material::WoodPlanks => 0.025,
+        Material::Brick => -0.08,
+        Material::Grass | Material::LeafyGrass => 0.03,
+        Material::Sand | Material::Snow | Material::Salt => 0.02,
+        Material::Rock
+        | Material::Slate
+        | Material::Granite
+        | Material::Basalt
+        | Material::Limestone
+        | Material::Cobblestone
+        | Material::Pebble
+        | Material::CrackedLava => 0.06,
+        Material::Marble => 0.015,
+        Material::Concrete
+        | Material::Asphalt
+        | Material::Pavement
+        | Material::Sandstone
+        | Material::Ground
+        | Material::Mud
+        | Material::Fabric => 0.015,
+        Material::DiamondPlate | Material::CorrodedMetal => 0.05,
+        _ => return None,
+    })
 }
 
 pub(crate) fn visibility_for(appearance: &PartAppearance) -> Visibility {
@@ -6317,6 +6353,10 @@ mod tests {
                 GraphicsQuality::new(false, 7).phone().shadow_filter()
             ),
             (Filter::Gaussian, Filter::Hardware2x2)
+        );
+        assert_eq!(
+            (computer.shadow_filter(), phone.shadow_filter()),
+            (Filter::Temporal, Filter::Hardware2x2)
         );
         assert!(phone.shadow_distance() < computer.shadow_distance());
         assert!(phone.small_part_reach() < 1.0 && computer.small_part_reach() == 1.0);

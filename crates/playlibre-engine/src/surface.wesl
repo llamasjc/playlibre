@@ -123,6 +123,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 }
 
+    var relief = 0.0;
+    var dh = vec2(0.0);
+    var dp1 = vec3(0.0);
+    var dp2 = vec3(0.0);
+@if(VERTEX_UVS_A) {
+    let textured = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u;
+    let depth = select(0.0, (*m).parallax_depth_scale, textured && (*m).max_parallax_layer_count == 0.0);
+    let texel = max(fwidth(uv).x, fwidth(uv).y);
+    let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+    let h = log2(max(lum, 1e-4));
+    dh = vec2(dpdxFine(h), dpdyFine(h));
+    dp1 = dpdx(in.world_position.xyz);
+    dp2 = dpdy(in.world_position.xyz);
+    let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
+    relief = select(0.0, depth * fade, lum > 1e-3);
+}
+
     let to_eye = view.world_position.xyz - in.world_position.xyz;
     let far = length(to_eye);
     var colour = base.rgb;
@@ -161,6 +178,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             bumps,
         );
 }
+        if relief != 0.0 {
+            let a = cross(dp2, N);
+            let b = cross(N, dp1);
+            let det = dot(dp1, a);
+            let inv = select(0.0, 1.0 / det, abs(det) > 1e-12);
+            N = normalize(N - (a * dh.x + b * dh.y) * (inv * relief * 0.5));
+        }
 
         var metallic = (*m).metallic;
         var rough = (*m).perceptual_roughness;
