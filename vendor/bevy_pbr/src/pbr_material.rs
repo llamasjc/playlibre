@@ -1477,8 +1477,10 @@ impl Material for StandardMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.shader_defs.push("SURFACE_IN_VERTEX".into());
         if let Some(fragment) = descriptor.fragment.as_mut() {
             let shader_defs = &mut fragment.shader_defs;
+            shader_defs.push("SURFACE_IN_VERTEX".into());
 
             for (flags, shader_def) in [
                 (

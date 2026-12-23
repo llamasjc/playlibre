@@ -223,6 +223,7 @@ bitflags::bitflags! {
     #[repr(transparent)]
     struct AmbientLightFlags: u32 {
         const AFFECTS_LIGHTMAPPED_MESHES        = 1 << 0;
+        const LAMPS                             = 1 << 1;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -1324,7 +1325,7 @@ pub fn prepare_lights(
     //   lights are chosen if the light count limit is exceeded.
     directional_light_entities.sort_by_cached_key(|entity| {
         let light = directional_lights.get(*entity).unwrap().2;
-        (light.volumetric, light.shadow_maps_enabled, *entity)
+        (!light.volumetric, !light.shadow_maps_enabled, *entity)
     });
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
@@ -1884,6 +1885,9 @@ pub fn prepare_lights(
 
         if ambient_light.affects_lightmapped_meshes {
             ambient_light_flags |= AmbientLightFlags::AFFECTS_LIGHTMAPPED_MESHES;
+        }
+        if global_clusterable_object_meta.gpu_clustered_lights.len() > 0 {
+            ambient_light_flags |= AmbientLightFlags::LAMPS;
         }
 
         let mut gpu_lights = GpuLights {

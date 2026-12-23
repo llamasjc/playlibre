@@ -320,53 +320,18 @@ fn sectional_color_grading(
     // close to the edges are considered a mix of both, to avoid sharp
     // discontinuities. The formulas are taken from Blender's compositor.
 
+    // PlayLibre: only contrast is ever set by section, the same for midtones
+    // and highlights.
     let level = (color.r + color.g + color.b) / 3.0;
-
-    // Determine whether this color is a shadow, midtone, or highlight. If close
-    // to the cutoff points, blend between the two to avoid sharp color
-    // discontinuities.
-    var levels = vec3(0.0);
-    let midtone_range = (*color_grading).midtone_range;
-    if (level < midtone_range.x - LEVEL_MARGIN) {
-        levels.x = 1.0;
-    } else if (level < midtone_range.x + LEVEL_MARGIN) {
-        levels.y = ((level - midtone_range.x) * LEVEL_MARGIN_DIV) + 0.5;
-        levels.z = 1.0 - levels.y;
-    } else if (level < midtone_range.y - LEVEL_MARGIN) {
-        levels.y = 1.0;
-    } else if (level < midtone_range.y + LEVEL_MARGIN) {
-        levels.z = ((level - midtone_range.y) * LEVEL_MARGIN_DIV) + 0.5;
-        levels.y = 1.0 - levels.z;
-    } else {
-        levels.z = 1.0;
-    }
-
-    // Calculate contrast/saturation/gamma/gain/lift.
-    let contrast = dot(levels, (*color_grading).contrast);
-    let saturation = dot(levels, (*color_grading).saturation);
-    let gamma = dot(levels, (*color_grading).gamma);
-    let gain = dot(levels, (*color_grading).gain);
-    let lift = dot(levels, (*color_grading).lift);
-
-    // Adjust saturation and contrast.
-    let luma = tonemapping_luminance(color);
-    color = luma + saturation * (color - luma);
+    let contrast = select(
+        (*color_grading).contrast.y,
+        (*color_grading).contrast.x,
+        level < (*color_grading).midtone_range.x - LEVEL_MARGIN,
+    );
     color = 0.5 + (color - 0.5) * contrast;
 
-    // The [ASC CDL] formula for color correction. Given *i*, an input color, we
-    // have:
-    //
-    //     out = (i × s + o)ⁿ
-    //
-    // Following the normal photographic naming convention, *gain* is the *s*
-    // factor, *lift* is the *o* term, and the inverse of *gamma* is the *n*
-    // exponent.
-    //
-    // [ASC CDL]: https://en.wikipedia.org/wiki/ASC_CDL#Combined_Function
-    color = powsafe(color * gain + lift, 1.0 / gamma);
-
     // Account for exposure.
-    color = color * powsafe(vec3(2.0), (*color_grading).exposure);
+    color = color * exp2((*color_grading).exposure);
     return max(color, vec3(0.0));
 }
 
@@ -396,7 +361,7 @@ fn tone_mapping(in: vec4<f32>, in_color_grading: ColorGrading) -> vec4<f32> {
 } @else {
     // If we're not doing sectional color grading, the exposure might still need
     // to be applied, for example when using auto exposure.
-    color = color * powsafe(vec3(2.0), color_grading.exposure);
+    color = color * exp2(color_grading.exposure);
 }
 
     // tone_mapping

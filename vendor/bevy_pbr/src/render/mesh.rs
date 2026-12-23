@@ -152,6 +152,7 @@ pub struct MeshPipelineSystems;
 impl Plugin for MeshRenderPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "forward_io.wesl");
+        load_shader_library!(app, "surface_vertex.wesl");
         load_shader_library!(app, "mesh_view_types.wesl", |settings| *settings =
             ShaderSettings {
                 shader_defs: vec![

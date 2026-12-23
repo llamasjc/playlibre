@@ -50,6 +50,7 @@ fn fetch_point_shadow(
     // If soft shadows are enabled, use the PCSS path. Cubemaps assume a
     // left-handed coordinate space, so we have to flip the z-axis when
     // sampling.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_cubemap_pcss(
             frag_ls * flip_z,
@@ -111,6 +112,7 @@ fn fetch_spot_shadow(
 
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             shadow_uv,
@@ -134,12 +136,11 @@ fn fetch_spot_shadow(
 fn get_cascade_index(light_id: u32, view_z: f32) -> u32 {
     let light = &view_bindings::lights.directional_lights[light_id];
 
-    for (var i: u32 = 0u; i < (*light).num_cascades; i = i + 1u) {
-        if (-view_z < (*light).cascades[i].far_bound) {
-            return i;
-        }
+    var index = 0u;
+    for (var i: u32 = 0u; i < u32(constants::MAX_CASCADES_PER_LIGHT); i = i + 1u) {
+        index += select(0u, 1u, i < (*light).num_cascades && -view_z >= (*light).cascades[i].far_bound);
     }
-    return (*light).num_cascades;
+    return index;
 }
 
 /// Converts from world space to the uv position in the light's shadow map.
@@ -175,6 +176,40 @@ fn world_to_directional_light_local(
     return vec4(light_local, depth, 1.0);
 }
 
+struct CascadeSpot {
+    // Outside the map when the depth is negative.
+    at: vec3<f32>,
+    texel_size: f32,
+    moving: vec2<u32>,
+}
+
+fn cascade_spot(
+    light_id: u32,
+    cascade_index: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+) -> CascadeSpot {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    var spot = CascadeSpot(vec3(0.0, 0.0, -1.0), 1.0, vec2(0u));
+    for (var i: u32 = 0u; i < u32(constants::MAX_CASCADES_PER_LIGHT); i = i + 1u) {
+        if (i == cascade_index) {
+            // The normal bias is scaled to the texel size.
+            let texel_size = (*light).cascades[i].texel_size;
+            let normal_offset = (*light).shadow_normal_bias * texel_size * surface_normal.xyz;
+            let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
+            // Cascades are never in perspective, so w is always 1.
+            let ndc = ((*light).cascades[i].clip_from_world
+                * vec4(frag_position.xyz + normal_offset + depth_offset, 1.0)).xyz;
+            if (all(abs(ndc.xy) <= vec2(1.0)) && ndc.z <= 1.0) {
+                spot.at = vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, ndc.z);
+            }
+            spot.texel_size = texel_size;
+            spot.moving = (*light).cascades[i].moving;
+        }
+    }
+    return spot;
+}
+
 fn sample_directional_cascade(
     light_id: u32,
     cascade_index: u32,
@@ -183,47 +218,40 @@ fn sample_directional_cascade(
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let light = &view_bindings::lights.directional_lights[light_id];
-    let cascade = &(*light).cascades[cascade_index];
-
-    // The normal bias is scaled to the texel size.
-    let normal_offset = (*light).shadow_normal_bias * (*cascade).texel_size * surface_normal.xyz;
-    let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
-    let offset_position = vec4<f32>(frag_position.xyz + normal_offset + depth_offset, frag_position.w);
-
-    let light_local = world_to_directional_light_local(light_id, cascade_index, offset_position);
-    if (light_local.w == 0.0) {
+    let spot = cascade_spot(light_id, cascade_index, frag_position, surface_normal);
+    if (spot.at.z < 0.0) {
         return 1.0;
     }
 
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
-    let texel_size = (*cascade).texel_size;
 
     // If soft shadows are enabled, use the PCSS path.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
-            light_local.xy,
-            light_local.z,
+            spot.at.xy,
+            spot.at.z,
             array_index,
             frag_coord_xy,
-            texel_size,
+            spot.texel_size,
             (*light).soft_shadow_size,
         );
     }
 
-    let shadow = sample_cascade_map(light_local.xy, light_local.z, array_index, frag_coord_xy, texel_size, cascade_index);
+    let shadow = sample_cascade_map(spot.at.xy, spot.at.z, array_index, frag_coord_xy, spot.texel_size, cascade_index);
 
     // PlayLibre: what moves has a map of its own.
-    if (shadow <= 0.0 || any(light_local.xy <= unpack2x16unorm((*cascade).moving.x))
-            || any(light_local.xy >= unpack2x16unorm((*cascade).moving.y))) {
+    if (shadow <= 0.0 || any(spot.at.xy <= unpack2x16unorm(spot.moving.x))
+            || any(spot.at.xy >= unpack2x16unorm(spot.moving.y))) {
         return shadow;
     }
     // Something on its way from one map to the other is in both.
     return min(shadow, sample_cascade_map(
-        light_local.xy,
-        light_local.z,
+        spot.at.xy,
+        spot.at.z,
         array_index + i32((*light).num_cascades),
         frag_coord_xy,
-        texel_size,
+        spot.texel_size,
         cascade_index,
     ));
 }
@@ -252,8 +280,18 @@ fn fetch_directional_shadow(
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let light = &view_bindings::lights.directional_lights[light_id];
-    let cascade_index = get_cascade_index(light_id, view_z);
-
+    let depth = -view_z;
+    var cascade_index = 0u;
+    var this_far_bound = 0.0;
+    var last = 0.0;
+    for (var i: u32 = 0u; i < u32(constants::MAX_CASCADES_PER_LIGHT); i = i + 1u) {
+        if (i < (*light).num_cascades) {
+            let bound = (*light).cascades[i].far_bound;
+            this_far_bound = select(bound, this_far_bound, depth < last);
+            cascade_index += select(0u, 1u, depth >= bound);
+            last = bound;
+        }
+    }
     if (cascade_index >= (*light).num_cascades) {
         return 1.0;
     }
@@ -267,22 +305,18 @@ fn fetch_directional_shadow(
     );
 
     // Blend with the next cascade, if there is one.
-    let next_cascade_index = cascade_index + 1u;
-    if (next_cascade_index < (*light).num_cascades) {
-        let this_far_bound = (*light).cascades[cascade_index].far_bound;
-        let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
-        if (-view_z >= next_near_bound) {
-            let next_shadow = sample_directional_cascade(
-                light_id,
-                next_cascade_index,
-                frag_position,
-                surface_normal,
-                frag_coord_xy,
-            );
-            shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
-        }
+    let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
+    if (cascade_index + 1u < (*light).num_cascades && depth >= next_near_bound) {
+        let next_shadow = sample_directional_cascade(
+            light_id,
+            cascade_index + 1u,
+            frag_position,
+            surface_normal,
+            frag_coord_xy,
+        );
+        shadow = mix(shadow, next_shadow, (depth - next_near_bound) / (this_far_bound - next_near_bound));
     }
-    return shadow;
+    return mix(shadow, 1.0, smoothstep(0.4 * last, last, depth));
 }
 
 fn cascade_debug_visualization(
