@@ -14,7 +14,7 @@ use bevy_core_pipeline::{
     tonemapping::Tonemapping,
 };
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::change_detection::Tick;
+use bevy_ecs::change_detection::{DetectChanges, Tick};
 use bevy_ecs::system::SystemParam;
 use bevy_ecs::{
     prelude::*,
@@ -737,7 +737,8 @@ fn extract_mesh_materials<M: Material>(
     if found.as_ref().is_some_and(|found| {
         let follows = found.follows(&mut last_read);
         if follows {
-            for &entity in found.seen.iter().chain(&changed.changed) {
+            let changed = if changed.is_changed() { &changed.changed[..] } else { &[] };
+            for &entity in found.seen.iter().chain(changed) {
                 let Ok((_, visibility, material)) = meshes_query.get(entity) else {
                     continue;
                 };
@@ -855,6 +856,9 @@ pub fn extract_entities_needs_specialization<M>(
 ) where
     M: Material,
 {
+    if !entities_needing_specialization.is_changed() {
+        return;
+    }
     // Drain the list of entities needing specialization from the main world
     // into the render-world `DirtySpecializations` table.
     for entity in entities_needing_specialization.changed.iter() {
@@ -872,6 +876,9 @@ pub fn extract_entities_that_need_specializations_removed<M>(
 ) where
     M: Material,
 {
+    if !entities_needing_specialization.is_changed() {
+        return;
+    }
     for entity in entities_needing_specialization.removed.iter() {
         dirty_specializations
             .removed_renderables
