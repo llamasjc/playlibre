@@ -129,7 +129,7 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
-                    let asked = std::time::Instant::now();
+                    let asked = bevy_platform::time::Instant::now();
                     window.present(&render_queue);
                     add_screen_wait(asked.elapsed());
                     window.needs_initial_present = false;

@@ -315,7 +315,7 @@ pub fn prepare_windows(
         };
 
         let surface = &surface_data.surface;
-        let asked = std::time::Instant::now();
+        let asked = bevy_platform::time::Instant::now();
         let current = surface.get_current_texture();
         crate::renderer::add_screen_wait(asked.elapsed());
         match current {

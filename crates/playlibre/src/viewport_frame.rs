@@ -39,7 +39,7 @@ fn within_budget(pass: u64) -> bool {
     at != pass || spent < BUDGET
 }
 
-fn spend(pass: u64, began: std::time::Instant) {
+fn spend(pass: u64, began: bevy::platform::time::Instant) {
     let (at, spent) = SPENT.get();
     let spent = if at == pass { spent } else { 0.0 };
     SPENT.set((pass, spent + began.elapsed().as_secs_f64()));
@@ -274,7 +274,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
             if m.signature == signature {
                 m.quick = quick;
             } else if within_budget(pass) {
-                let began = std::time::Instant::now();
+                let began = bevy::platform::time::Instant::now();
                 m.handle.set(
                     render(&solids, cam_cf, fov, w, h, ambient, light, light_dir),
                     egui::TextureOptions::LINEAR,
@@ -288,7 +288,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         if !within_budget(pass) {
             return None;
         }
-        let began = std::time::Instant::now();
+        let began = bevy::platform::time::Instant::now();
         let image = render(&solids, cam_cf, fov, w, h, ambient, light, light_dir);
         spend(pass, began);
         let handle =
