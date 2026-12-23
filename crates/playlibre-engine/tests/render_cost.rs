@@ -9,7 +9,7 @@
 //!
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
-//! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, and `RC_PASSES=1` prints each render pass's time.
+//! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, `RC_PASSES=1` prints each render pass's time, and `RC_STAGES=1` prints the processor time of each drawing stage.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -221,12 +221,18 @@ fn a_decorated_map_draws_cheaply() {
     if std::env::var_os("RC_PASSES").is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
+    if std::env::var_os("RC_STAGES").is_some() {
+        stages::add(&mut app);
+    }
     app.finish();
     app.cleanup();
 
     let mut frames = Vec::new();
     let count: usize = std::env::var("RC_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(420);
-    for _ in 0..count {
+    for i in 0..count {
+        if i + 120 == count {
+            stages::reset();
+        }
         let t = Instant::now();
         app.update();
         frames.push(t.elapsed());
@@ -270,6 +276,9 @@ fn a_decorated_map_draws_cheaply() {
             println!("{ms:8.3} ms  {name}");
         }
     }
+    if std::env::var_os("RC_STAGES").is_some() {
+        stages::print();
+    }
     // RC_SHOT=file.png saves what the view drew, to compare by eye.
     if let Some(path) = std::env::var_os("RC_SHOT") {
         let target = app.world().resource::<Target>().0.clone();
@@ -308,5 +317,99 @@ fn aim_off_screen(
             commands.insert_resource(Target(image));
             *done = true;
         }
+    }
+}
+
+mod stages {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use bevy::prelude::*;
+    use bevy::render::{Render, RenderApp, RenderSystems as S};
+
+    const NAMES: [&str; 12] = [
+        "main",
+        "extract",
+        "extract commands",
+        "prepare meshes",
+        "views",
+        "specialize",
+        "prepare views",
+        "queue",
+        "sort",
+        "prepare",
+        "render",
+        "cleanup",
+    ];
+
+    struct Times {
+        last: Option<Instant>,
+        frames: usize,
+        sums: [Duration; 12],
+    }
+
+    static TIMES: Mutex<Times> = Mutex::new(Times { last: None, frames: 0, sums: [Duration::ZERO; 12] });
+
+    fn mark(i: usize) {
+        let now = Instant::now();
+        let mut t = TIMES.lock().unwrap();
+        if let Some(last) = t.last
+            && i > 0
+        {
+            t.sums[i + 1] += now - last;
+        }
+        t.last = Some(now);
+    }
+
+    static MAIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub fn add(app: &mut App) {
+        app.add_systems(First, || *MAIN.lock().unwrap() = Some(Instant::now()));
+        app.add_systems(Last, || {
+            if let Some(t) = MAIN.lock().unwrap().take() {
+                TIMES.lock().unwrap().sums[0] += t.elapsed();
+            }
+        });
+        let render = app.sub_app_mut(RenderApp);
+        let mut extract = render.take_extract().unwrap();
+        render.set_extract(move |main, sub| {
+            let t = Instant::now();
+            extract(main, sub);
+            let mut times = TIMES.lock().unwrap();
+            times.sums[1] += t.elapsed();
+            times.frames += 1;
+        });
+        let sets = [
+            S::ExtractCommands,
+            S::PrepareMeshes,
+            S::CreateViews,
+            S::Specialize,
+            S::PrepareViews,
+            S::Queue,
+            S::PhaseSort,
+            S::Prepare,
+            S::Render,
+            S::Cleanup,
+        ];
+        render.add_systems(Render, (|| mark(0)).before(S::ExtractCommands));
+        for (i, set) in sets.iter().enumerate() {
+            let next = sets.get(i + 1).cloned().unwrap_or(S::PostCleanup);
+            render.add_systems(Render, (move || mark(i + 1)).after(set.clone()).before(next));
+        }
+    }
+
+    pub fn reset() {
+        let mut t = TIMES.lock().unwrap();
+        t.frames = 0;
+        t.sums = [Duration::ZERO; 12];
+    }
+
+    pub fn print() {
+        let mut t = TIMES.lock().unwrap();
+        let n = t.frames.max(1) as u32;
+        for (name, sum) in NAMES.iter().zip(t.sums) {
+            println!("{:8.3} ms  {name}", (sum / n).as_secs_f64() * 1e3);
+        }
+        t.frames = 0;
     }
 }

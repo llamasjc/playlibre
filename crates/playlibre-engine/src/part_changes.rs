@@ -12,8 +12,6 @@ use bevy::ecs::change_detection::Tick;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::prelude::*;
 
-use crate::view::PartLink;
-
 pub(crate) const LOOK: u16 = 1;
 pub(crate) const SHAPE: u16 = 1 << 1;
 pub(crate) const FILE: u16 = 1 << 2;
@@ -67,7 +65,7 @@ impl PartChanges {
 pub(crate) fn note_changes(
     ticks: SystemChangeTick,
     mut changes: ResMut<PartChanges>,
-    parts: Query<(Entity, Ref<Transform>), With<PartLink>>,
+    parts: Query<(Entity, Ref<Transform>), crate::clusters::Parts>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
     let changes = &mut *changes;
@@ -110,7 +108,7 @@ pub(crate) fn check_noted(
             Ref<crate::view::PartMeshFile>,
             Ref<crate::view::PartSurface>,
         ),
-        With<PartLink>,
+        crate::clusters::Parts,
     >,
 ) {
     for (part, look, shape, file, surface) in &parts {
@@ -129,6 +127,7 @@ pub(crate) fn check_noted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::PartLink;
 
     fn take(app: &mut App) -> Vec<(Entity, u16)> {
         app.update();

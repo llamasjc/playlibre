@@ -358,8 +358,8 @@ pub(crate) fn cull(
     quality: Option<Res<GraphicsQuality>>,
     clusters: Res<Clusters>,
     mut cameras: Query<(&Camera, &GlobalTransform, &mut VisibleEntities), With<CameraRig>>,
-    parts: Query<(Entity, &PartGeometry, &PartMeshFile, &GlobalTransform), With<PartLink>>,
-    blockers: Query<Blocker, With<PartLink>>,
+    parts: Query<(Entity, &PartGeometry, &PartMeshFile, &GlobalTransform), crate::clusters::Parts>,
+    blockers: Query<Blocker, crate::clusters::Parts>,
     shapes: Query<(&GlobalTransform, &Aabb), Shown>,
 ) {
     let _timed = crate::view::TimedSync::hiding();

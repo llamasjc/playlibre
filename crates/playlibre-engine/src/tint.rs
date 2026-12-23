@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use playlibre_instance::Material;
 
 use crate::part_changes::{self, PartChanges};
-use crate::view::{PartAppearance, PartLink, SharedMaterials};
+use crate::view::{PartAppearance, SharedMaterials};
 
 const TINTED: u32 = 1 << 24;
 const PATH: &str = "bevy_pbr/render/pbr.wesl";
@@ -59,7 +59,7 @@ pub(crate) fn tint_parts(
     mut commands: Commands,
     shared: Res<SharedMaterials>,
     changes: Res<PartChanges>,
-    parts: Query<TintedPart, With<PartLink>>,
+    parts: Query<TintedPart, crate::clusters::Parts>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
     for entity in changes.of(part_changes::LOOK | part_changes::MATERIAL) {
