@@ -12,7 +12,7 @@ use bevy_light::{
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, CommandEncoder, DownlevelFlags,
+        BindingResource, BufferBindingType, BufferId, BufferUsages, CommandEncoder, DownlevelFlags,
         RawBufferVec, ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
@@ -633,6 +633,17 @@ impl ViewClusterBindings {
                 clusterable_object_index_lists.get_mut().data.clear();
                 cluster_offsets_and_counts.get_mut().data.clear();
             }
+        }
+    }
+
+    /// The buffer with what is in each cluster, unless it is a uniform one.
+    pub(crate) fn storage_id(&self) -> Option<BufferId> {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform { .. } => None,
+            ViewClusterBuffers::Storage {
+                clusterable_object_index_lists,
+                ..
+            } => Some(clusterable_object_index_lists.buffer()?.id()),
         }
     }
 
