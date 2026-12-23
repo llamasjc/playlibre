@@ -598,5 +598,10 @@
  "Take out": "移除",
  "That file holds no animation.": "该文件不包含动画。",
  "That kind of file can't go in the library.": "这种文件不能放进素材库。",
- "Took {name} out of the library.": "已将 {name} 移出素材库。"
+ "Took {name} out of the library.": "已将 {name} 移出素材库。",
+ "Save your changes?": "要保存更改吗？",
+ "This game has changes that aren't saved. Opening something else loses them.": "此游戏有未保存的更改。打开其他内容会丢失这些更改。",
+ "Don't save": "不保存",
+ "Keep editing": "继续编辑",
+ "{file} already exists. Save again to replace it.": "{file} 已存在。再次保存即可替换它。"
 }
