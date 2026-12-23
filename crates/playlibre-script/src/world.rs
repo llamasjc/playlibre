@@ -57,7 +57,7 @@ pub(crate) struct WorldState {
     /// The 3D view's size in pixels.
     pub(crate) viewport: Vec2,
     /// Where each screen GUI object was last drawn: corner and size.
-    pub(crate) gui_rects: HashMap<InstanceId, [f32; 4]>,
+    pub(crate) gui_rects: foldhash::HashMap<InstanceId, [f32; 4]>,
     /// The same, in the order they were drawn.
     gui_order: Vec<InstanceId>,
     /// What the player plays with.
@@ -941,7 +941,7 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
         } else {
             gui_order.clear();
             gui_order.extend(rects.iter().map(|(id, _)| *id));
-            let new: HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
+            let new: foldhash::HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
             let old = std::mem::replace(gui_rects, new);
             for (id, rect) in gui_rects.iter() {
                 let before = old.get(id).copied();
