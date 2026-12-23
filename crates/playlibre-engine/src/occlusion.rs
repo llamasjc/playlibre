@@ -63,6 +63,9 @@ pub struct Occlusion {
     cut: f32,
     /// The view and the blocks `levels` was drawn from.
     drawn: (Eye, Vec<Affine3A>),
+    /// Which of those showed when they were ranked. Many are behind others,
+    /// and are left out until the next time.
+    showed: Vec<bool>,
     /// The blocks to draw this frame.
     blocks: Vec<Affine3A>,
     /// What was hidden last frame, sorted.
@@ -92,6 +95,7 @@ impl Default for Occlusion {
             ranked: Vec::new(),
             cut: 0.0,
             drawn: (Eye::default(), Vec::new()),
+            showed: Vec::new(),
             blocks: Vec::new(),
             hidden: Vec::new(),
             due: Vec::new(),
@@ -215,7 +219,8 @@ impl Occlusion {
         }
     }
 
-    fn draw(&mut self, eye: &Eye, world: &Affine3A) {
+    /// Whether any of it is nearer than what was drawn before.
+    fn draw(&mut self, eye: &Eye, world: &Affine3A) -> bool {
         let m = eye.view * *world;
         let c = m.translation;
         let mut units = [Vec3A::ZERO; 3];
@@ -224,14 +229,14 @@ impl Occlusion {
         for (k, axis) in [m.matrix3.x_axis, m.matrix3.y_axis, m.matrix3.z_axis].into_iter().enumerate() {
             let length = axis.length();
             if length < 1e-4 {
-                return;
+                return false;
             }
             units[k] = axis / length;
             half[k] = length * 0.5;
             from[k] = -c.dot(units[k]);
         }
         if (0..3).all(|k| from[k].abs() < half[k]) {
-            return;
+            return false;
         }
         let (w, h) = (self.width, self.height);
         let (i0, j0, i1, j1) = match eye.rect(world, Vec3A::ZERO, Vec3A::splat(0.5)) {
@@ -248,7 +253,7 @@ impl Occlusion {
             None => (0, 0, w, h),
         };
         if i0 >= i1 || j0 >= j1 {
-            return;
+            return false;
         }
         // How far along each of the block's axes the view ray through the
         // corner of a cell goes for each step into the view.
@@ -276,6 +281,7 @@ impl Occlusion {
             }
         }
         let closest = 1.0 / eye.near;
+        let mut showed = false;
         let (enter, exit) = (&mut self.enter[i0..=i1], &mut self.exit[i0..=i1]);
         let (mut above, mut below) = (&mut self.above[i0..=i1], &mut self.below[i0..=i1]);
         // Plain loops over whole rows, so the compiler can do several
@@ -307,11 +313,13 @@ impl Occlusion {
                     let ab = if a < b { *a } else { *b };
                     let cd = if c < d { *c } else { *d };
                     let far = if ab < cd { ab } else { cd };
+                    showed |= far > *px;
                     *px = if far > *px { far } else { *px };
                 }
             }
             std::mem::swap(&mut above, &mut below);
         }
+        showed
     }
 
     fn shrink(&mut self) {
@@ -418,7 +426,8 @@ pub(crate) fn cull(
     // Rank every candidate from what was gathered (cheap), then look up only
     // the best ones until enough are found that can still hide things.
     let most = if small { 24 } else { 48 };
-    if state.frame >= state.rank_at {
+    let ranking = state.frame >= state.rank_at;
+    if ranking {
         state.rank_at = state.frame + RANK_EVERY;
         let eye_at = at.translation_vec3a();
         let take = most * 3;
@@ -493,8 +502,14 @@ pub(crate) fn cull(
     if state.drawn.0 != eye || state.drawn.1 != state.blocks {
         state.levels[0].2.fill(0.0);
         let blocks = std::mem::take(&mut state.blocks);
-        for block in &blocks {
-            state.draw(&eye, block);
+        if ranking || state.showed.len() != blocks.len() {
+            state.showed = blocks.iter().map(|block| state.draw(&eye, block)).collect();
+        } else {
+            for (at, block) in blocks.iter().enumerate() {
+                if state.showed[at] {
+                    state.draw(&eye, block);
+                }
+            }
         }
         state.shrink();
         state.blocks = std::mem::replace(&mut state.drawn.1, blocks);
