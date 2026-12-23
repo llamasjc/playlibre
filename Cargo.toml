@@ -67,7 +67,7 @@ overflow-checks = false
 # The builds attached to GitHub Releases: `cargo build --profile dist`.
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
 
