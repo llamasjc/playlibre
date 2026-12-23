@@ -1807,6 +1807,34 @@ impl InstanceTree {
         id: InstanceId,
         copies: &mut foldhash::HashMap<InstanceId, InstanceId>,
     ) -> Result<InstanceId> {
+        let (new_id, children) = self.clone_one(id, copies)?;
+        let mut stack = vec![(new_id, children.into_iter())];
+        while let Some((copy, children)) = stack.last_mut() {
+            let copy = *copy;
+            match children.next() {
+                Some(child) => {
+                    if self.data(child)?.destroyed || !self.archivable(child) {
+                        continue;
+                    }
+                    let (child_copy, grandchildren) = self.clone_one(child, copies)?;
+                    stack.push((child_copy, grandchildren.into_iter()));
+                }
+                None => {
+                    stack.pop();
+                    if let Some(&(parent, _)) = stack.last() {
+                        self.set_parent(copy, Some(parent))?;
+                    }
+                }
+            }
+        }
+        Ok(new_id)
+    }
+
+    fn clone_one(
+        &mut self,
+        id: InstanceId,
+        copies: &mut foldhash::HashMap<InstanceId, InstanceId>,
+    ) -> Result<(InstanceId, Vec<InstanceId>)> {
         let source = self.data(id)?;
         if !source.class.is_creatable() {
             return Err(TreeError::NotCreatable(source.class));
@@ -1819,14 +1847,7 @@ impl InstanceTree {
         let new_id = self.alloc(copy);
         copies.insert(id, new_id);
         self.changes.push(Change::Created(new_id));
-        for child in children {
-            if self.data(child)?.destroyed || !self.archivable(child) {
-                continue;
-            }
-            let child_copy = self.clone_inner(child, copies)?;
-            self.set_parent(child_copy, Some(new_id))?;
-        }
-        Ok(new_id)
+        Ok((new_id, children))
     }
 
     /// Everything under the workspace, in tree order (cached while nothing
