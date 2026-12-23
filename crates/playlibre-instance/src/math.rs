@@ -286,9 +286,9 @@ impl Rotation {
         if degrees == Vec3::ZERO {
             return Rotation::IDENTITY;
         }
-        let (sx, cx) = degrees.x.to_radians().sin_cos();
-        let (sy, cy) = degrees.y.to_radians().sin_cos();
-        let (sz, cz) = degrees.z.to_radians().sin_cos();
+        // (Most things stand upright.)
+        let turn = |d: f32| if d == 0.0 { (d, 1.0) } else { d.to_radians().sin_cos() };
+        let ((sx, cx), (sy, cy), (sz, cz)) = (turn(degrees.x), turn(degrees.y), turn(degrees.z));
         // about_y * about_x * about_z, multiplied out.
         let (x, y) = (Vec3::new(cy, 0.0, -sy), Vec3::new(sy * sx, cx, cy * sx));
         Rotation {
@@ -302,6 +302,21 @@ impl Rotation {
     pub fn to_orientation(self) -> Vec3 {
         if self == Rotation::IDENTITY {
             return Vec3::ZERO;
+        }
+        let round = |r: f32| {
+            let d = (r.to_degrees() * 1000.0).round() / 1000.0;
+            if d == 0.0 {
+                0.0
+            } else if d == -180.0 {
+                180.0
+            } else {
+                d
+            }
+        };
+        // Upright: turned about Y alone.
+        let upright = self.x.y == 0.0 && self.z.y == 0.0;
+        if upright && self.x.x * self.z.z - self.x.z * self.z.x > 0.0 {
+            return Vec3::new(0.0, round(self.z.x.atan2(self.z.z)), 0.0);
         }
         let (m02, m12, m22) = (self.z.x as f64, self.z.y as f64, self.z.z as f64);
         let flat = m02 * m02 + m22 * m22;
@@ -321,16 +336,6 @@ impl Rotation {
         let (a, b, c) = (self.x.x as f64, self.x.y as f64, self.x.z as f64);
         let up = sy * sx * a + if cx > 1e-4 { cx / long } else { 0.0 } * b + cy * sx * c;
         let z = (up as f32).atan2((cy * a - sy * c) as f32);
-        let round = |r: f32| {
-            let d = (r.to_degrees() * 1000.0).round() / 1000.0;
-            if d == 0.0 {
-                0.0
-            } else if d == -180.0 {
-                180.0
-            } else {
-                d
-            }
-        };
         Vec3::new(round(x), round(y), round(z))
     }
 
@@ -493,6 +498,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_only_turns_about_y_keeps_its_orientation() {
+        for y in -1799..=1800 {
+            let y = y as f32 / 10.0;
+            let back = Rotation::from_orientation(Vec3::new(0.0, y, 0.0)).to_orientation();
+            assert!((back - Vec3::new(0.0, y, 0.0)).length() < 2e-3, "{y}: {back:?}");
+        }
+        // Mirrored: no turn, but what comes back is a turn about Z too.
+        let x = Vec3::new(-1.0, 0.0, 0.0);
+        let mirrored = Rotation { x, ..Rotation::IDENTITY };
+        assert_eq!(mirrored.to_orientation(), Vec3::new(0.0, 0.0, 180.0));
     }
 
     #[test]

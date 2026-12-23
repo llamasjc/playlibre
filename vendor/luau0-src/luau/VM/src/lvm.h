@@ -29,6 +29,8 @@ LUAI_FUNC void luaV_concat(lua_State* L, int total, int last);
 LUAI_FUNC void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t id, bool propagatenil);
 LUAI_FUNC void luaV_prepareFORN(lua_State* L, StkId plimit, StkId pstep, StkId pinit);
 LUAI_FUNC void luaV_callTM(lua_State* L, int nparams, int res);
+LUAI_FUNC bool luaV_quickget(lua_State* L, const TValue* obj, TString* key, int res);
+LUAI_FUNC bool luaV_quickset(lua_State* L, const TValue* obj, TString* key, const TValue* val);
 LUAI_FUNC void luaV_tryfuncTM(lua_State* L, StkId func);
 
 LUAI_FUNC void luau_execute(lua_State* L);

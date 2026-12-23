@@ -774,9 +774,14 @@ fn groups(lua: &Lua, class: ClassKind, other: Option<&str>) -> mlua::Result<Tabl
 /// Drops what scripts kept on destroyed instances.
 pub(crate) fn forget(lua: &Lua, ids: &[InstanceId]) {
     let keys: Vec<String> = {
-        let mut kept = crate::bindings::host(lua).lenient_keys.borrow_mut();
+        let host = crate::bindings::host(lua);
+        let mut kept = host.lenient_keys.borrow_mut();
         if kept.is_empty() {
             return;
+        }
+        let mut heard = host.fast.heard.borrow_mut();
+        if !heard.is_empty() {
+            ids.iter().for_each(|id| _ = heard.remove(id));
         }
         ids.iter().filter(|id| kept.remove(id)).map(|id| id.to_bits().to_string()).collect()
     };
@@ -886,14 +891,14 @@ pub(crate) fn index(
     let kept = crate::bindings::host(lua).tree.borrow().get_extra(id, key).ok().flatten();
     let other = (api_name != names::class_name(class)).then_some(&*api_name);
     if let Some(kept) = kept {
-        if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_)) {
+        if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_) | PropertyValue::Vec3(_)) {
             note_plain(lua, &api_name, key, &groups(lua, class, other)?)?;
         }
         return crate::reflection::extra_to_lua(lua, &api_name, key, kept).map(Some);
     }
     let groups = groups(lua, class, other)?;
     if let Some(found) = lookup(lua, instance_key(lua, id), Value::UserData(obj), key, groups.clone())? {
-        if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_)) {
+        if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_) | Value::Vector(_)) {
             note_plain(lua, &api_name, key, &groups)?;
         }
         return Ok(Some(found));
@@ -903,7 +908,7 @@ pub(crate) fn index(
 }
 
 /// Remembers what member `key` of `class` starts as, when it is a plain
-/// number or boolean the class database knows and the layer does nothing
+/// number, boolean or vector the class database knows and the layer does nothing
 /// more with: then it reads as what is kept on the instance or else that,
 /// without asking the layer.
 fn note_plain(lua: &Lua, class: &str, key: &str, groups: &Table) -> mlua::Result<()> {
@@ -915,6 +920,7 @@ fn note_plain(lua: &Lua, class: &str, key: &str, groups: &Table) -> mlua::Result
         Value::Boolean(b) => Some(PropertyValue::Bool(b)),
         Value::Number(n) => Some(PropertyValue::Number(n)),
         Value::Integer(n) => Some(PropertyValue::Number(n as f64)),
+        Value::Vector(v) => Some(PropertyValue::Vec3(Vec3::new(v.x(), v.y(), v.z()))),
         _ => None,
     };
     let mut start = crate::reflection::default_value(lua, class, key)?.and_then(plain);
@@ -960,6 +966,10 @@ pub(crate) fn new_index(
             .or_else(|| crate::items::rich_from_lua(lua, &value).map(Some));
         if let Some(plain) = plain {
             let _ = host.tree.borrow_mut().set_extra(id, key, plain);
+            if in_database {
+                note_plain(lua, &api_name, key, &groups)?;
+                host.fast.note_plain_set(&api_name, key);
+            }
             fire_changed(lua, id, key)?;
             return Ok(true);
         }
@@ -1082,6 +1092,7 @@ pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Resu
     if key == "LocalTransparencyModifier" {
         crate::bindings::host(lua).fast.fade_heard.set(true);
     }
+    crate::bindings::host(lua).fast.heard.borrow_mut().insert(id);
     layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(lua, id), key))
 }
 
