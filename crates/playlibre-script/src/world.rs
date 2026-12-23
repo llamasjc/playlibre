@@ -670,10 +670,10 @@ pub(crate) fn release(lua: &Lua, enter: bool) {
 // Random numbers.
 
 /// A seeded random number generator (a 64-bit permuted congruential one).
-struct LuaRandom(std::cell::Cell<u64>);
+pub(crate) struct LuaRandom(std::cell::Cell<u64>);
 
 impl LuaRandom {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let r = LuaRandom(std::cell::Cell::new(seed.wrapping_add(0x9E37_79B9_7F4A_7C15)));
         r.next();
         r
@@ -690,6 +690,15 @@ impl LuaRandom {
         x ^= x >> 33;
         (x >> 11) as f64 / (1u64 << 53) as f64
     }
+
+    pub(crate) fn number(&self, min: f64, max: f64) -> f64 {
+        min + (max - min) * self.next()
+    }
+
+    pub(crate) fn integer(&self, min: i64, max: i64) -> i64 {
+        let span = (max - min + 1) as f64;
+        min + ((self.next() * span).floor() as i64).min(max - min)
+    }
 }
 
 impl UserData for LuaRandom {
@@ -700,15 +709,13 @@ impl UserData for LuaRandom {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         use crate::names::random::*;
         m.add_method(NEXT_NUMBER, |_, this, (min, max): (Option<f64>, Option<f64>)| {
-            let (min, max) = (min.unwrap_or(0.0), max.unwrap_or(1.0));
-            Ok(min + (max - min) * this.next())
+            Ok(this.number(min.unwrap_or(0.0), max.unwrap_or(1.0)))
         });
         m.add_method(NEXT_INTEGER, |_, this, (min, max): (i64, i64)| {
             if max < min {
                 return Err(runtime_err("NextInteger: the largest number is smaller than the smallest"));
             }
-            let span = (max - min + 1) as f64;
-            Ok(min + ((this.next() * span).floor() as i64).min(max - min))
+            Ok(this.integer(min, max))
         });
         m.add_method("NextUnitVector", |_, this, ()| {
             // A point on the sphere, picked evenly.
@@ -753,7 +760,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     lua.globals().set(crate::names::globals::RANDOM, random)?;
-    Ok(())
+    crate::random_fast::install(lua)
 }
 
 // Host entry points.
