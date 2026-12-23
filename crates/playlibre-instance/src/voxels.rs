@@ -26,6 +26,7 @@ pub const CHUNK_STUDS: f32 = CHUNK as f32 * CELL;
 
 const HEADER: &str = "v2";
 const CHUNK_CELLS: usize = (CHUNK * CHUNK * CHUNK) as usize;
+const MAX_CHUNK: u32 = (i32::MAX / CHUNK / 2) as u32;
 
 /// Materials terrain cells can be, in the order of their codes (code 0 is air).
 pub const TERRAIN_MATERIALS: &[Material] = &[
@@ -988,6 +989,9 @@ impl Voxels {
             let Some((at, runs)) = chunk.split_once(':') else { continue };
             let at: Vec<i32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
             let [cx, cy, cz] = at[..] else { continue };
+            if [cx, cy, cz].iter().any(|c| c.unsigned_abs() > MAX_CHUNK) {
+                continue;
+            }
             let mut cells = [0u8; CHUNK_CELLS];
             let mut i: usize = 0;
             for run in runs.split(',') {
@@ -1183,6 +1187,12 @@ mod tests {
         let mut v = Voxels::new();
         v.patch(&text);
         assert!(Voxels::decode("1,2,3:;;:;,,,:*").is_empty());
+        for at in ["2147483647,0,0", "-2147483648,5,5", "0,134217727,0"] {
+            let text = format!("{at}:1*4096");
+            let mut v = Voxels::decode(&text);
+            v.patch(&text);
+            let _ = v.encode_chunks(v.chunks());
+        }
     }
 
     #[test]
