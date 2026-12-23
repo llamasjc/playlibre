@@ -558,6 +558,7 @@ impl Drop for DeviceShared {
 pub struct Device {
     mem_allocator: Mutex<gpu_allocator::vulkan::Allocator>,
     desc_allocator: Mutex<descriptor::DescriptorAllocator>,
+    staging: Mutex<(Vec<Buffer>, u64)>,
     valid_ash_memory_types: u32,
     naga_options: naga::back::spv::Options<'static>,
     #[cfg(feature = "renderdoc")]
@@ -569,7 +570,12 @@ pub struct Device {
 }
 
 impl Drop for Device {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        let (kept, _) = mem::take(&mut *self.staging.lock());
+        for buffer in kept {
+            unsafe { self.free_buffer(buffer) };
+        }
+    }
 }
 
 /// Semaphores for forcing queue submissions to run in order.
@@ -731,6 +737,7 @@ enum BufferOwnership {
 #[derive(Debug)]
 pub struct Buffer {
     raw: vk::Buffer,
+    kept_size: u64,
 
     // This field must be last, because it may contain a `DropGuard` which needs to be dropped after all other fields.
     ownership: BufferOwnership,
@@ -743,6 +750,7 @@ impl Buffer {
     pub unsafe fn from_raw(vk_buffer: vk::Buffer) -> Self {
         Self {
             raw: vk_buffer,
+            kept_size: 0,
             ownership: BufferOwnership::RawHandle,
         }
     }
@@ -758,6 +766,7 @@ impl Buffer {
     ) -> Self {
         Self {
             raw: vk_buffer,
+            kept_size: 0,
             ownership: BufferOwnership::External(crate::DropGuard::new(drop_callback)),
         }
     }
@@ -774,6 +783,7 @@ impl Buffer {
     ) -> Self {
         Self {
             raw: vk_buffer,
+            kept_size: 0,
             ownership: BufferOwnership::Managed(Mutex::new(BufferMemoryBacking::VulkanMemory {
                 memory,
                 offset,

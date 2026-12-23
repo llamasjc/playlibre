@@ -981,6 +981,50 @@ impl super::Device {
     }
 }
 
+const STAGING_KEPT: usize = 256;
+const STAGING_BYTES: u64 = 64 << 20;
+
+fn staging_size(desc: &crate::BufferDescriptor) -> u64 {
+    if desc.usage == wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC
+        && desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT)
+        && desc.size <= 4 << 20
+    {
+        desc.size.max(256).next_power_of_two()
+    } else {
+        0
+    }
+}
+
+impl super::Device {
+    pub(super) unsafe fn free_buffer(&self, buffer: super::Buffer) {
+        match buffer.ownership {
+            super::BufferOwnership::Managed(allocation) => {
+                unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
+                let allocation = allocation.into_inner();
+                self.counters.buffer_memory.sub(allocation.size() as isize);
+                match allocation {
+                    super::BufferMemoryBacking::Managed(allocation) => {
+                        let result = self.mem_allocator.lock().free(allocation);
+                        if let Err(err) = result {
+                            log::warn!("Failed to free buffer allocation: {err}");
+                        }
+                    }
+                    super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
+                        self.shared.raw.free_memory(memory, None);
+                    },
+                }
+            }
+            super::BufferOwnership::RawHandle => {
+                unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
+            }
+            super::BufferOwnership::External(_drop_guard) => {
+                // The caller owns the `vk::Buffer` and its memory. Dropping
+                // `_drop_guard` at the end of this arm runs the cleanup callback.
+            }
+        }
+    }
+}
+
 impl crate::Device for super::Device {
     type A = super::Api;
 
@@ -988,8 +1032,17 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BufferDescriptor,
     ) -> Result<super::Buffer, crate::DeviceError> {
+        let kept_size = staging_size(desc);
+        if kept_size != 0 {
+            let mut staging = self.staging.lock();
+            if let Some(at) = staging.0.iter().position(|b| b.kept_size == kept_size) {
+                staging.1 -= kept_size;
+                self.counters.buffers.add(1);
+                return Ok(staging.0.swap_remove(at));
+            }
+        }
         let vk_info = vk::BufferCreateInfo::default()
-            .size(desc.size)
+            .size(desc.size.max(kept_size))
             .usage(conv::map_buffer_usage(desc.usage))
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
@@ -1065,38 +1118,23 @@ impl crate::Device for super::Device {
 
         Ok(super::Buffer {
             raw,
+            kept_size,
             ownership: super::BufferOwnership::Managed(Mutex::new(
                 super::BufferMemoryBacking::Managed(allocation),
             )),
         })
     }
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
-        match buffer.ownership {
-            super::BufferOwnership::Managed(allocation) => {
-                unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
-                let allocation = allocation.into_inner();
-                self.counters.buffer_memory.sub(allocation.size() as isize);
-                match allocation {
-                    super::BufferMemoryBacking::Managed(allocation) => {
-                        let result = self.mem_allocator.lock().free(allocation);
-                        if let Err(err) = result {
-                            log::warn!("Failed to free buffer allocation: {err}");
-                        }
-                    }
-                    super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
-                        self.shared.raw.free_memory(memory, None);
-                    },
-                }
-            }
-            super::BufferOwnership::RawHandle => {
-                unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
-            }
-            super::BufferOwnership::External(_drop_guard) => {
-                // The caller owns the `vk::Buffer` and its memory. Dropping
-                // `_drop_guard` at the end of this arm runs the cleanup callback.
+        if buffer.kept_size != 0 {
+            let mut staging = self.staging.lock();
+            if staging.0.len() < STAGING_KEPT && staging.1 + buffer.kept_size <= STAGING_BYTES {
+                staging.1 += buffer.kept_size;
+                staging.0.push(buffer);
+                self.counters.buffers.sub(1);
+                return;
             }
         }
-
+        unsafe { self.free_buffer(buffer) };
         self.counters.buffers.sub(1);
     }
 
