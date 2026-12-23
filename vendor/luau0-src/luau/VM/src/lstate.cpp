@@ -372,7 +372,12 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
         g->gcstats = GCStats();
         g->lastprotoid = 1;
 
-        g->builtinPcall = NULL;
+        g->quickmeta = NULL;
+    g->quickmethods = NULL;
+    g->quickcache = NULL;
+    g->quickdata = NULL;
+    g->quickindex = NULL;
+    g->builtinPcall = NULL;
         g->builtinXpcall = NULL;
 
 #ifdef LUAI_GCMETRICS

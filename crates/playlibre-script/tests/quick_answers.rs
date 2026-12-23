@@ -640,6 +640,45 @@ fn tables_keyed_by_cells_hold_every_cell() {
 }
 
 #[test]
+fn hundreds_of_lists_are_remembered_and_let_go_of() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local houses = {}
+        _G.houses = houses
+        for i = 1, 600 do
+            local house = Instance.new("Model")
+            for j = 1, 60 do Instance.new("Folder", house).Name = "F" .. j end
+            house.Parent = workspace
+            houses[i] = house
+        end
+        for round = 1, 3 do
+            local n = 0
+            for _, house in houses do
+                local list = house:GetDescendants()
+                n += #list
+                assert(list[60].Name == "F60")
+                list[1] = nil
+            end
+            print(n)
+        end
+        houses[7].F3:Destroy()
+        houses[8]:Destroy()
+        houses[8] = nil
+        "#,
+    );
+    assert_eq!(out, ["36000"; 3]);
+    let gone = rt.tree().borrow().destroyed();
+    assert_eq!(gone.len(), 62);
+    rt.held(&gone);
+    rt.collect_garbage();
+    rt.collect_garbage();
+    assert!(rt.held(&gone).is_empty());
+    assert_eq!(run(&rt, "print(#_G.houses[7]:GetDescendants(), #_G.houses[9]:GetDescendants())"), ["59 60"]);
+}
+
+#[test]
 fn numbers_join_text_as_they_print() {
     let rt = runtime();
     let out = run(
@@ -670,4 +709,55 @@ fn numbers_join_text_as_they_print() {
         "{out:?}"
     );
     assert_eq!(out[2], "numbertable anumbertable tablestring");
+}
+
+#[test]
+fn quick_reads_follow_every_change() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        local spot = Instance.new("Attachment")
+        spot.Position = Vector3.new(0, 1, 0)
+        spot.Parent = part
+        local value = Instance.new("ObjectValue")
+        local function look()
+            return part.Name, part.ClassName, part.Parent and part.Parent.Name, part.Anchored, part.Transparency,
+                part.Position, spot.WorldPosition, value.Value and value.Value.Name
+        end
+        for _ = 1, 2 do print(look()) end
+        part.Name = ""
+        part.Anchored = true
+        part.Transparency = 0.5
+        part.Position = Vector3.new(1, 2, 3)
+        value.Value = part
+        print(look())
+        part.Name = string.rep("n", 300)
+        print(#part.Name, value.Value == part, spot.Parent == part, spot.Parent.Parent == workspace)
+        part.Parent = nil
+        print(part.Parent, spot.WorldPosition)
+        spot.Parent = nil
+        print(spot.WorldPosition)
+        part:Destroy()
+        print(#part.Name, part.Parent, part.ClassName)
+        local n = 0
+        for i = 1, 20000 do
+            part.Name = "Name " .. i
+            n += #part.Name
+        end
+        print(n)
+        print(pcall(function() return part.NoSuchThing end))
+        "#,
+    );
+    assert_eq!(out[0], out[1]);
+    assert_eq!(out[0], "Part Part Workspace false 0 0, 0, 0 0, 1, 0 nil");
+    assert_eq!(out[2], " Part Workspace true 0.5 1, 2, 3 1, 3, 3 ");
+    assert_eq!(out[3], "300 true true true");
+    assert_eq!(out[4], "nil 1, 3, 3");
+    assert_eq!(out[5], "0, 1, 0");
+    assert_eq!(out[6], "300 nil Part");
+    assert_eq!(out[7], "188894");
+    assert!(out[8].starts_with("false"), "{out:?}");
 }

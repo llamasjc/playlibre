@@ -1272,6 +1272,38 @@ pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index:
     }
 }
 
+/// A userdata's value with a number next to it. The value comes first, so
+/// that everything else finds it where it always is.
+#[repr(C)]
+pub(crate) struct Numbered<T> {
+    pub(crate) data: UserDataStorage<T>,
+    pub(crate) number: u64,
+}
+
+/// The number of a userdata made with one.
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn userdata_number<T: 'static>(data: *const std::os::raw::c_void) -> u64 {
+    (*data.cast::<Numbered<T>>()).number
+}
+
+#[doc(hidden)]
+pub unsafe fn push_numbered_userdata<T: 'static>(
+    state: *mut crate::ffi::lua_State,
+    value: T,
+    number: u64,
+    metatable: std::os::raw::c_int,
+) {
+    let ud = crate::ffi::lua_newuserdatadtor(
+        state,
+        std::mem::size_of::<Numbered<T>>(),
+        collect_userdata::<Numbered<T>>,
+    ) as *mut Numbered<T>;
+    std::ptr::write(ud, Numbered { data: UserDataStorage::new(value), number });
+    crate::ffi::lua_pushvalue(state, metatable);
+    crate::ffi::lua_setmetatable(state, -2);
+}
+
 #[doc(hidden)]
 pub unsafe fn push_owned_userdata<T: 'static>(
     state: *mut crate::ffi::lua_State,

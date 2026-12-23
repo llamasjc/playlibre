@@ -16,11 +16,12 @@ const NO_ATOM: c_int = -1;
 
 /// The first numbers are of names that are no plain property, but asked for
 /// as often.
-const FIRST: [&str; 4] = ["Name", "Parent", "ClassName", "CFrame"];
+const FIRST: [&str; 5] = ["Name", "Parent", "ClassName", "CFrame", "WorldPosition"];
 pub(crate) const NAME: usize = 0;
 pub(crate) const PARENT: usize = 1;
 pub(crate) const CLASS_NAME: usize = 2;
 pub(crate) const CFRAME: usize = 3;
+pub(crate) const WORLD_POSITION: usize = 4;
 
 struct Known {
     names: Vec<&'static [u8]>,

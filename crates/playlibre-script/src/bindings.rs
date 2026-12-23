@@ -1125,7 +1125,7 @@ pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserDa
     if let Some(existing) = cache.raw_get::<Option<AnyUserData>>(key)? {
         return Ok(existing);
     }
-    let ud = lua.create_userdata(LuaInstance(id))?;
+    let ud = lua.create_numbered_userdata(LuaInstance(id), id.to_bits())?;
     cache.raw_set(key, &ud)?;
     Ok(ud)
 }
@@ -1135,6 +1135,7 @@ pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserDa
 /// running script, or Debris or a tween will still touch it. The rest
 /// can be freed.
 pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
+    crate::fast::drop_outdated_lists(lua);
     let host = host(lua);
     let cache = host.instance_cache.borrow().clone();
     let connections = host.connections.borrow();

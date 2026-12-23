@@ -558,6 +558,18 @@ reentry:
                 }
                 else
                 {
+                    // playlibre: properties of instances
+                    if (ttisuserdata(rb) && uvalue(rb)->metatable && uvalue(rb)->metatable == L->global->quickmeta)
+                    {
+                        L->ci->savedpc = pc;
+                        if (luaV_quickindex(L, rb, kv, ra))
+                        {
+                            if (ttisstring(ra))
+                                VM_PROTECT(luaC_checkGC(L));
+                            VM_NEXT();
+                        }
+                    }
+
                     // fast-path: registered direct field handler
                     if (ttisuserdata(rb))
                     {
@@ -976,13 +988,14 @@ reentry:
                     LuaTable* mt = ttisuserdata(rb) ? uvalue(rb)->metatable : L->global->mt[ttype(rb)];
                     const TValue* tmi = 0;
 
-                    const TValue* tmn = fasttm(L, mt, TM_NAMECALL);
+                    LuaTable* quick = mt && mt == L->global->quickmeta ? L->global->quickmethods : nullptr;
+                    const TValue* tmn = quick ? nullptr : fasttm(L, mt, TM_NAMECALL);
                     const TValue* method = nullptr;
 
                     // PlayLibre: __namecall may be a table of methods, for when __index is a function; what it lacks is looked up as usual
-                    if (tmn && ttistable(tmn))
+                    if (quick || (tmn && ttistable(tmn)))
                     {
-                        LuaTable* h = hvalue(tmn);
+                        LuaTable* h = quick ? quick : hvalue(tmn);
                         LuaNode* n = &h->node[LUAU_INSN_C(insn) & h->nodemask8];
 
                         if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))

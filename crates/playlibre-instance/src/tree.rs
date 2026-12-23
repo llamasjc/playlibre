@@ -479,7 +479,7 @@ pub struct InstanceTree {
 }
 
 /// How many of those there are at most, before they all start over.
-const MOST_WATCHED: usize = 256;
+const MOST_WATCHED: usize = 8192;
 
 /// A cache the tree fills in as it is read. Behind a lock, so that a tree
 /// can be read from several threads at once (scripts of different Actors

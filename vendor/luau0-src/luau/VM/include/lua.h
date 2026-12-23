@@ -608,6 +608,29 @@ LUA_API void lua_getcounters(lua_State* L, int funcindex, void* context, lua_Cou
  *
  * Note: interrupt is safe to set from an arbitrary thread but all other callbacks
  * can only be changed when the VM is not running any code */
+/*
+** playlibre: properties of one kind of userdata, answered without calling its __index
+*/
+#define LUA_QUICKNONE 0
+#define LUA_QUICKNIL 1
+#define LUA_QUICKBOOLEAN 2
+#define LUA_QUICKNUMBER 3
+#define LUA_QUICKVECTOR 4
+#define LUA_QUICKSTRING 5
+#define LUA_QUICKOBJECT 6 // the userdata kept under this number in the cache
+
+typedef struct lua_QuickValue
+{
+    double number;
+    const char* text;
+    size_t length;
+    float vector[3];
+} lua_QuickValue;
+
+typedef int (*lua_QuickIndex)(const void* data, const void* userdata, int atom, lua_QuickValue* value);
+
+LUA_API void lua_setquickindex(lua_State* L, int metatable, int cache, const void* data, lua_QuickIndex index);
+
 struct lua_Callbacks
 {
     void* userdata; // arbitrary userdata pointer that is never overwritten by Luau

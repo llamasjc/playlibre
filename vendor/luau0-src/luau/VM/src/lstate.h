@@ -266,6 +266,13 @@ typedef struct global_State
     // per-tag direct field dispatch tables; NULL until first field is registered for that tag
     struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT];
 
+    // playlibre: see lua_setquickindex
+    struct LuaTable* quickmeta;
+    struct LuaTable* quickmethods;
+    struct LuaTable* quickcache;
+    const void* quickdata;
+    lua_QuickIndex quickindex;
+
     // cached closures for fast protected calls
     struct Closure* builtinPcall;
     struct Closure* builtinXpcall;

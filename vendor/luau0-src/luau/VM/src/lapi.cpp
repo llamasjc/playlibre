@@ -514,6 +514,20 @@ const char* lua_tolstring(lua_State* L, int idx, size_t* len)
     return svalue(o);
 }
 
+// The registry has to keep the metatable and the cache.
+void lua_setquickindex(lua_State* L, int metatable, int cache, const void* data, lua_QuickIndex index)
+{
+    global_State* g = L->global;
+    LuaTable* mt = hvalue(index2addr(L, metatable));
+    const TValue* methods = luaH_getstr(mt, g->tmname[TM_NAMECALL]);
+
+    g->quickmeta = mt;
+    g->quickmethods = ttistable(methods) ? hvalue(methods) : NULL;
+    g->quickcache = hvalue(index2addr(L, cache));
+    g->quickdata = data;
+    g->quickindex = index;
+}
+
 const char* lua_tostringatom(lua_State* L, int idx, int* atom)
 {
     StkId o = index2addr(L, idx);

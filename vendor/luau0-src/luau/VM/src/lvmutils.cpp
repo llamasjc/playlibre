@@ -51,6 +51,48 @@ int luaV_tostring(lua_State* L, StkId obj)
     }
 }
 
+// playlibre: see lua_setquickindex; doesn't collect garbage or move the stack
+bool luaV_quickindex(lua_State* L, StkId obj, const TValue* key, StkId res)
+{
+    global_State* g = L->global;
+    TString* name = tsvalue(key);
+    luaS_updateatom(L, name);
+    if (name->atom < 0)
+        return false;
+
+    lua_QuickValue v;
+    switch (g->quickindex(g->quickdata, uvalue(obj)->data, name->atom, &v))
+    {
+    case LUA_QUICKNIL:
+        setnilvalue(res);
+        return true;
+    case LUA_QUICKBOOLEAN:
+        setbvalue(res, v.number != 0);
+        return true;
+    case LUA_QUICKNUMBER:
+        setnvalue(res, v.number);
+        return true;
+    case LUA_QUICKVECTOR:
+        setvvalue(L, res, v.vector[0], v.vector[1], v.vector[2], 0.0f);
+        return true;
+    case LUA_QUICKSTRING:
+        setsvalue(L, res, luaS_newlstr(L, v.text, v.length));
+        return true;
+    case LUA_QUICKOBJECT:
+    {
+        TValue id;
+        setnvalue(&id, v.number);
+        const TValue* found = luaH_get(g->quickcache, &id);
+        if (!ttisuserdata(found))
+            return false;
+        setobj2s(L, res, found);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 const LUA_VECTOR_TYPE* luaV_tovector(const TValue* obj)
 {
     if (ttisvector(obj))

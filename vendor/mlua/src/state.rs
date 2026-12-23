@@ -1701,6 +1701,14 @@ impl Lua {
         unsafe { self.lock().make_userdata(UserDataStorage::new(data)) }
     }
 
+    #[doc(hidden)]
+    pub fn create_numbered_userdata<T>(&self, data: T, number: u64) -> Result<AnyUserData>
+    where
+        T: UserData + MaybeSend + MaybeSync + 'static,
+    {
+        unsafe { self.lock().make_numbered_userdata(data, number) }
+    }
+
     /// Creates a Lua userdata object from a custom serializable userdata type.
     #[cfg(feature = "serde")]
     #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
