@@ -1728,6 +1728,80 @@ fn ik_plants_a_foot_and_reaches_with_a_hand() {
 }
 
 #[test]
+fn what_scripts_take_out_of_the_game_and_forget_is_freed() {
+    let mut tree = world();
+    script(
+        &mut tree,
+        "Maker",
+        r#"
+        local function model(name)
+            local m = Instance.new("Model")
+            m.Name = name
+            local p = Instance.new("Part")
+            p.Name = name .. "Part"
+            p.Anchored = true
+            p.Parent = m
+            return m, p
+        end
+        for i = 1, 500 do
+            local m = model("Forgotten")
+            m.Parent = workspace
+            m.Parent = nil
+            Instance.new("Part").Name = "Forgotten"
+        end
+        -- Held by a script.
+        _G.kept = model("Kept")
+        -- Held by a script through something inside.
+        local m, p = model("Inside")
+        _G.inside = p
+        -- Named by something in the game.
+        local value = Instance.new("ObjectValue")
+        value.Name = "Pointer"
+        value.Value = model("Named")
+        value.Parent = workspace
+        -- Listened to.
+        local heard = Instance.new("BindableEvent")
+        heard.Name = "Heard"
+        heard.Event:Connect(function() end)
+        -- Soon to be put back.
+        task.delay(8, function()
+            _G.kept.Parent = workspace
+            _G.inside.Parent.Parent = workspace
+            workspace.Pointer.Value.Parent = workspace
+        end)
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let tree = session.runtime().tree().clone();
+    let count = |name: &str| {
+        let tree = tree.borrow();
+        let tops: Vec<_> = tree.loose_in(0..tree.len_slots()).collect();
+        tops.iter().filter(|id| tree.name(**id) == Ok(name)).count()
+    };
+    for _ in 0..5 {
+        session.step(DT, CharacterInput::default());
+    }
+    assert!(count("Forgotten") >= 900, "just made: {}", count("Forgotten"));
+    session.runtime().collect_garbage();
+    let mut most = 0;
+    for _ in 0..1000 {
+        let before = tree.borrow().len();
+        session.step(DT, CharacterInput::default());
+        most = most.max(before.saturating_sub(tree.borrow().len()));
+    }
+    assert_eq!(count("Forgotten"), 0);
+    assert_eq!(count("Heard"), 1);
+    assert!(most <= 100, "never many in one step, but {most}");
+    let tree = tree.borrow();
+    let ws = tree.workspace();
+    for name in ["Kept", "Inside", "Named"] {
+        let model = tree.find_first_child(ws, name).unwrap().unwrap_or_else(|| panic!("no {name}"));
+        let part = format!("{name}Part");
+        assert!(tree.find_first_child(model, &part).unwrap().is_some(), "{name} is whole");
+    }
+}
+
+#[test]
 fn destroyed_instances_are_freed_bit_by_bit_unless_a_script_holds_them() {
     let mut tree = world();
     script(

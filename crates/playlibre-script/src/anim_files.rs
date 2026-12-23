@@ -146,6 +146,10 @@ impl Files {
         Found::Waiting
     }
 
+    pub(crate) fn holder(&self) -> Option<InstanceId> {
+        self.holder
+    }
+
     /// Makes the sequence a file holds, outside the game.
     fn read(&mut self, tree: &mut InstanceTree, bytes: &[u8]) -> Option<InstanceId> {
         let text = if bytes.first() == Some(&b'{') {

@@ -1154,6 +1154,24 @@ pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<I
         .collect()
 }
 
+/// Those of `ids`, instances outside the game, that something other than
+/// a script's object for them may still need (see [`held`] for the rest):
+/// animations, and what a script put in a service that only stands in.
+pub(crate) fn held_outside(lua: &Lua, ids: &[InstanceId]) -> Vec<InstanceId> {
+    let host = host(lua);
+    let named: foldhash::HashSet<InstanceId> = host.animations.borrow().named().collect();
+    let stand_ins = host.fast.stand_in_parents.get().then(|| stand_in_parents(lua).ok()).flatten();
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            named.contains(id)
+                || stand_ins
+                    .as_ref()
+                    .is_some_and(|t| t.raw_get::<Value>(id.to_bits().to_string()).is_ok_and(|v| !v.is_nil()))
+        })
+        .collect()
+}
+
 /// A script table holding the objects for `ids`, in order.
 pub(crate) fn instance_list(lua: &Lua, ids: Vec<InstanceId>) -> mlua::Result<Table> {
     let out = lua.create_sequence_from(ids.into_iter().map(|id| id.to_bits() as f64))?;

@@ -2,15 +2,13 @@
 //! connections that drop and come back. The player must keep seeing the
 //! world they had (never an empty sky) and get back in by themselves.
 //!
-//! The network is pretended by [`bad_network::Proxy`] on this machine.
-
-mod bad_network;
+//! The network is pretended by [`playlibre_engine::weather::Proxy`] on this machine.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bad_network::{Proxy, Weather};
+use playlibre_engine::weather::{Proxy, Weather};
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 

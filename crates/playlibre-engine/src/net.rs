@@ -808,8 +808,12 @@ impl Conn {
         buf.resize(256 * 1024, 0);
         let mut taken = 0;
         // Messages still waiting from last time come first: no more is read
-        // until they're down to one step's worth.
-        while !self.closed && taken < READ_BUDGET && self.received.len() < READ_BUDGET {
+        // until they're down to one step's worth. Unless it's all one
+        // message that hasn't wholly arrived: the rest of it has to be read,
+        // or it never would be (a big game's scripts over a slow connection).
+        let room =
+            self.received.len() < READ_BUDGET || next_message(&self.received, self.max_message).is_none();
+        while !self.closed && taken < READ_BUDGET && room {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.closed = true,
                 Ok(n) => {
@@ -1447,6 +1451,65 @@ impl Peer {
     }
 }
 
+/// What the host said each property that names an instance (a weld's
+/// parts, a seat's occupant, an `ObjectValue`'s value) points at, by the
+/// host's ids. What one points at may come after it, or go and come back
+/// (streamed out and in, or out of the workspace for a while) as a new
+/// instance here, and the host doesn't say again where it points.
+#[derive(Default)]
+struct Links {
+    from: HashMap<InstanceId, Vec<(Property, u64)>>,
+    to: HashMap<u64, HashSet<(InstanceId, Property)>>,
+}
+
+impl Links {
+    fn say(&mut self, id: InstanceId, property: Property, target: Option<u64>) {
+        let said = self.from.entry(id).or_default();
+        if let Some(at) = said.iter().position(|(p, _)| *p == property) {
+            let (_, old) = said.swap_remove(at);
+            Self::drop_to(&mut self.to, old, (id, property));
+        }
+        if let Some(target) = target {
+            said.push((property, target));
+            self.to.entry(target).or_default().insert((id, property));
+        } else if said.is_empty() {
+            self.from.remove(&id);
+        }
+    }
+
+    fn drop_to(
+        to: &mut HashMap<u64, HashSet<(InstanceId, Property)>>,
+        target: u64,
+        from: (InstanceId, Property),
+    ) {
+        if let Some(set) = to.get_mut(&target) {
+            set.remove(&from);
+            if set.is_empty() {
+                to.remove(&target);
+            }
+        }
+    }
+
+    /// `id` is gone, with what it pointed at.
+    fn forget(&mut self, id: InstanceId) {
+        for (property, target) in self.from.remove(&id).unwrap_or_default() {
+            Self::drop_to(&mut self.to, target, (id, property));
+        }
+    }
+
+    fn wants(&self, target: u64) -> bool {
+        self.to.contains_key(&target)
+    }
+
+    fn to(&self, target: u64) -> Vec<(InstanceId, Property)> {
+        self.to.get(&target).map(|set| set.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn len(&self) -> usize {
+        self.from.len() + self.to.len()
+    }
+}
+
 /// A joined game: the connection and how the host's ids map to ours.
 pub(crate) struct Joined {
     conn: Conn,
@@ -1479,7 +1542,7 @@ pub(crate) struct Joined {
     /// The host's clock as seen from here, and the moment drawn.
     timeline: crate::smooth::Timeline,
     inbox: VecDeque<Incoming>,
-    waiting: Vec<(InstanceId, Property, u64)>,
+    links: Links,
     total: usize,
     got: usize,
     wrong_version: bool,
@@ -1727,6 +1790,25 @@ pub(crate) struct Sent {
     pass: u64,
     /// The last [`Picture`] it was written in.
     pictured: u64,
+}
+
+/// One instance as [`PlaySession::shared_world`] shows it.
+#[derive(Debug, Clone)]
+pub struct SharedInstance {
+    pub class: ClassKind,
+    pub name: String,
+    /// By the host's id.
+    pub parent: Option<u64>,
+    pub props: Vec<(Property, SharedValue)>,
+    pub attributes: NamedValues,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharedValue {
+    Plain(PropertyValue),
+    /// An instance by the host's id.
+    Instance(Option<u64>),
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
@@ -3122,6 +3204,7 @@ impl Joined {
     /// Applies the host's operations to our tree.
     fn apply(&mut self, tree: &mut InstanceTree, ops: &[InOp]) {
         let mut links: Vec<(InstanceId, Property, Option<u64>)> = Vec::new();
+        let mut made = Vec::new();
         for op in ops {
             let (host, name, parent) = match &op.kind {
                 Kind::Create { host, class, name, parent } if !self.ids.contains_key(host) => {
@@ -3131,6 +3214,9 @@ impl Joined {
                     let Ok(id) = tree.create(*class, name.as_str()) else { continue };
                     self.ids.insert(*host, id);
                     self.back.insert(id, *host);
+                    if self.links.wants(*host) {
+                        made.push(*host);
+                    }
                     Self::fields(tree, id, op, false, &mut links);
                     let _ = tree.set_parent(id, parent.and_then(|p| self.local(p)));
                     continue;
@@ -3141,6 +3227,7 @@ impl Joined {
                     if let Some(id) = self.ids.remove(host) {
                         self.back.remove(&id);
                         self.motion_at.remove(&id);
+                        self.links.forget(id);
                         let _ = tree.destroy(id);
                     }
                     continue;
@@ -3191,33 +3278,20 @@ impl Joined {
         }
         // Links last: they may point at instances made later in the batch.
         for (id, property, target) in links {
-            match target.map(|t| (t, self.local(t))) {
-                Some((t, None)) if self.me.is_none() => self.waiting.push((id, property, t)),
-                Some((_, local)) => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(local));
-                }
-                None => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(None));
-                }
-            }
+            self.links.say(id, property, target);
+            let local = target.and_then(|t| self.local(t));
+            let _ = tree.set(id, property, PropertyValue::Ref(local));
         }
-        self.link_waiting(tree);
-    }
-
-    fn link_waiting(&mut self, tree: &mut InstanceTree) {
-        if self.waiting.is_empty() {
-            return;
-        }
-        let done = self.me.is_some();
-        let waiting = std::mem::take(&mut self.waiting);
-        for (id, property, target) in waiting {
-            match self.local(target) {
-                Some(local) => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(Some(local)));
-                }
-                None if !done && tree.exists(id) => self.waiting.push((id, property, target)),
-                None => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(None));
+        // What came now may be what earlier links point at: a seat's
+        // occupant whose character wasn't in the world yet, or a weld's
+        // part that hadn't streamed in or had been away.
+        for host in made {
+            let Some(target) = self.local(host) else { continue };
+            for (id, property) in self.links.to(host) {
+                // Anything else there now, a script here put.
+                let free = tree.get_ref(id, property).is_none_or(|t| tree.is_destroyed(t).unwrap_or(true));
+                if free && tree.exists(id) {
+                    let _ = tree.set(id, property, PropertyValue::Ref(Some(target)));
                 }
             }
         }
@@ -3948,7 +4022,7 @@ impl PlaySession {
             glide: HashMap::new(),
             timeline: crate::smooth::Timeline::default(),
             inbox: VecDeque::new(),
-            waiting: Vec::new(),
+            links: Links::default(),
             total: 0,
             got: 0,
             wrong_version: false,
@@ -4041,6 +4115,12 @@ impl PlaySession {
             Link::Client(joined) => joined.silence = limit,
             Link::Alone => {}
         }
+    }
+
+    /// Whether `id` is the host's, here in a joined game: the host may
+    /// still change it or put it back, whatever scripts here did with it.
+    pub(crate) fn is_the_hosts(&self, id: InstanceId) -> bool {
+        matches!(&self.link, Link::Client(joined) if joined.back.contains_key(&id))
     }
 
     /// Lets go of what the network side remembers about instances freed
@@ -4150,8 +4230,51 @@ impl PlaySession {
                 host.replicator.as_ref().map_or(0, |r| r.sent.len() + r.later.len())
                     + host.peers.iter().map(|p| p.stream.sent.len() + p.stream.later.len()).sum::<usize>()
             }
-            Link::Client(j) => j.ids.len() + j.back.len() + j.glide.len() + j.started.len() + j.waiting.len(),
+            Link::Client(j) => j.ids.len() + j.back.len() + j.glide.len() + j.started.len() + j.links.len(),
         }
+    }
+
+    /// What this side holds of the world every computer shares, by the
+    /// host's ids: for a host everything players are sent, for a joined
+    /// computer everything it was sent (not what its own scripts made).
+    /// Comparing the two finds what went out of step.
+    pub fn shared_world(&self) -> std::collections::HashMap<u64, SharedInstance> {
+        let t = self.runtime.tree().borrow();
+        let host_id = |id: InstanceId| match &self.link {
+            Link::Client(j) => j.back.get(&id).copied(),
+            _ => Some(id.to_bits()),
+        };
+        let mut world = std::collections::HashMap::new();
+        for service in SHARED.iter().filter_map(|c| t.service(*c)) {
+            for id in t.descendants(service).unwrap_or_default() {
+                let Some(key) = host_id(id) else { continue };
+                if !shared_with_guests(&t, id) {
+                    continue;
+                }
+                let Some(sent) = snapshot(&t, id) else { continue };
+                let props = sent
+                    .props
+                    .into_iter()
+                    .filter(|(p, _)| *p != Property::Source)
+                    .map(|(p, v)| match v {
+                        PropertyValue::Ref(target) => (p, SharedValue::Instance(target.and_then(host_id))),
+                        other => (p, SharedValue::Plain(other)),
+                    })
+                    .collect();
+                world.insert(
+                    key,
+                    SharedInstance {
+                        class: sent.class,
+                        name: sent.name,
+                        parent: sent.parent.and_then(host_id),
+                        props,
+                        attributes: sent.attributes,
+                        tags: sent.tags,
+                    },
+                );
+            }
+        }
+        world
     }
 
     /// Removes `player` from the game, telling them `why`: a joined
@@ -5284,7 +5407,6 @@ impl PlaySession {
                 }
                 "you" => {
                     joined.me = message.get("player").and_then(Json::as_u64);
-                    joined.link_waiting(&mut tree.borrow_mut());
                     if !joined.clock.done {
                         joined.clock.done = true;
                         // What this frame has spent so far counts too.

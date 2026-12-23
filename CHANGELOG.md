@@ -20,6 +20,17 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   Reconnect and Leave buttons. It used to show only in the pause menu's
   Settings. The loading screen says the same and stays up while the
   connection comes back, instead of leaving to an empty world.
+- **Multiplayer:** big games no longer load forever on a slow connection.
+  A message over 1 MB that arrived in pieces was never read to its end.
+- **Multiplayer:** a seat or kart is free again when the player in it
+  leaves the game.
+- **Multiplayer:** welds, seats and values that point at something which
+  arrives later, or goes and comes back, find it on joined computers.
+- **Memory:** things a script takes out of the game (`Parent = nil`) and
+  forgets are freed. They used to stay for as long as the game ran.
+- **Command line:** `playlibre test <game> --players <n>` lets a crowd of
+  pretend players join over bad networks and compares their worlds with
+  the host's.
 
 ## 0.1.61 (2026-12-21)
 
