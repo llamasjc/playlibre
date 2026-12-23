@@ -103,6 +103,12 @@ impl Instance {
         let context_options = js_sys::Object::new();
         js_sys::Reflect::set(&context_options, &"antialias".into(), &JsValue::FALSE)
             .expect("Cannot create context options");
+        js_sys::Reflect::set(
+            &context_options,
+            &"powerPreference".into(),
+            &"high-performance".into(),
+        )
+        .expect("Cannot create context options");
         context_options
     }
 }
