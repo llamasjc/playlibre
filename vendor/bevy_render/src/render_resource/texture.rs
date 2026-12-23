@@ -7,6 +7,7 @@ use bevy_ecs::{
 use bevy_image::ImageSamplerDescriptor;
 use bevy_utils::define_atomic_id;
 use core::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError};
 
 define_atomic_id!(TextureId);
 
@@ -32,7 +33,12 @@ wgpu_wrapper! {
 pub struct Texture {
     id: TextureId,
     value: WgpuTexture,
+    views: Views,
 }
+
+type Views = Arc<Mutex<Vec<(wgpu::wgt::TextureViewDescriptor<()>, TextureView)>>>;
+
+const MAX_VIEWS: usize = 64;
 
 impl Texture {
     /// Returns the [`TextureId`].
@@ -41,9 +47,18 @@ impl Texture {
         self.id
     }
 
-    /// Creates a view of this texture.
+    /// Creates a view of this texture, or returns the one made before.
     pub fn create_view(&self, desc: &wgpu::TextureViewDescriptor) -> TextureView {
-        TextureView::from(self.value.create_view(desc))
+        let key = desc.map_label(|_| ());
+        let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, view)) = views.iter().find(|(kept, _)| *kept == key) {
+            return view.clone();
+        }
+        let view = TextureView::from(self.value.create_view(desc));
+        if views.len() < MAX_VIEWS {
+            views.push((key, view.clone()));
+        }
+        view
     }
 }
 
@@ -52,6 +67,7 @@ impl From<wgpu::Texture> for Texture {
         Texture {
             id: TextureId::new(),
             value: WgpuTexture::new(value),
+            views: Views::default(),
         }
     }
 }

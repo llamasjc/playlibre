@@ -5,20 +5,100 @@ use crate::render_resource::{
 };
 use crate::renderer::wgpu_wrapper;
 use bevy_ecs::resource::Resource;
+use bevy_platform::{collections::HashMap, hash::FixedHasher};
+use core::hash::{BuildHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::{
     util::DeviceExt, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BufferAsyncError, BufferBindingType, PollError, PollStatus,
+    BindGroupLayoutEntry, BindingResource, BufferAsyncError, BufferBindingType, PollError,
+    PollStatus,
 };
 
 wgpu_wrapper! {
     #[derive(Clone)]
     struct WgpuDevice(wgpu::Device);
+
+    #[derive(Default)]
+    struct WgpuKeptBindGroups(Mutex<KeptBindGroups>);
+}
+
+#[derive(PartialEq, Eq)]
+enum KeptResource {
+    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
+    Sampler(wgpu::Sampler),
+    TextureView(wgpu::TextureView),
+}
+
+struct KeptBindGroup {
+    layout: BindGroupLayout,
+    entries: Vec<(u32, KeptResource)>,
+    group: BindGroup,
+    used: bool,
+}
+
+#[derive(Default)]
+struct KeptBindGroups {
+    groups: HashMap<u64, KeptBindGroup>,
+    frame: u32,
+}
+
+const KEEP_FRAMES: u32 = 8;
+
+impl KeptBindGroup {
+    fn is(&self, layout: &BindGroupLayout, entries: &[BindGroupEntry]) -> bool {
+        self.layout == *layout
+            && self.entries.len() == entries.len()
+            && self.entries.iter().zip(entries).all(|((at, kept), entry)| {
+                *at == entry.binding
+                    && match (kept, &entry.resource) {
+                        (KeptResource::Buffer(buffer, offset, size), BindingResource::Buffer(b)) => {
+                            buffer == b.buffer && *offset == b.offset && *size == b.size
+                        }
+                        (KeptResource::Sampler(sampler), BindingResource::Sampler(s)) => sampler == *s,
+                        (KeptResource::TextureView(view), BindingResource::TextureView(v)) => view == *v,
+                        _ => false,
+                    }
+            })
+    }
+}
+
+fn hash_bind_group(layout: &BindGroupLayout, entries: &[BindGroupEntry]) -> Option<u64> {
+    let mut hasher = FixedHasher.build_hasher();
+    layout.hash(&mut hasher);
+    for entry in entries {
+        entry.binding.hash(&mut hasher);
+        match &entry.resource {
+            BindingResource::Buffer(b) => (b.buffer, b.offset, b.size).hash(&mut hasher),
+            BindingResource::Sampler(sampler) => sampler.hash(&mut hasher),
+            BindingResource::TextureView(view) => view.hash(&mut hasher),
+            _ => return None,
+        }
+    }
+    Some(hasher.finish())
+}
+
+fn keep_resources(entries: &[BindGroupEntry]) -> Option<Vec<(u32, KeptResource)>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let resource = match &entry.resource {
+                BindingResource::Buffer(b) => {
+                    KeptResource::Buffer(b.buffer.clone(), b.offset, b.size)
+                }
+                BindingResource::Sampler(sampler) => KeptResource::Sampler((*sampler).clone()),
+                BindingResource::TextureView(view) => KeptResource::TextureView((*view).clone()),
+                _ => return None,
+            };
+            Some((entry.binding, resource))
+        })
+        .collect()
 }
 
 /// This GPU device is responsible for the creation of most rendering and compute resources.
 #[derive(Resource, Clone)]
 pub struct RenderDevice {
     device: WgpuDevice,
+    bind_groups: Arc<WgpuKeptBindGroups>,
 }
 
 impl From<wgpu::Device> for RenderDevice {
@@ -31,6 +111,7 @@ impl RenderDevice {
     pub fn new(device: wgpu::Device) -> Self {
         Self {
             device: WgpuDevice::new(device),
+            bind_groups: Arc::new(WgpuKeptBindGroups::new(Mutex::default())),
         }
     }
 
@@ -149,7 +230,7 @@ impl RenderDevice {
         self.device.create_render_bundle_encoder(desc)
     }
 
-    /// Creates a new [`BindGroup`](wgpu::BindGroup).
+    /// Creates a new [`BindGroup`](wgpu::BindGroup), or returns the same one made lately.
     #[inline]
     pub fn create_bind_group<'a>(
         &self,
@@ -157,12 +238,47 @@ impl RenderDevice {
         layout: &'a BindGroupLayout,
         entries: &'a [BindGroupEntry<'a>],
     ) -> BindGroup {
-        let wgpu_bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: label.into(),
-            layout,
-            entries,
-        });
-        BindGroup::from(wgpu_bind_group)
+        let create = || {
+            BindGroup::from(self.device.create_bind_group(&BindGroupDescriptor {
+                label: label.into(),
+                layout,
+                entries,
+            }))
+        };
+        let Some(hash) = hash_bind_group(layout, entries) else {
+            return create();
+        };
+        if let Some(kept) = self.kept_bind_groups().groups.get_mut(&hash)
+            && kept.is(layout, entries)
+        {
+            kept.used = true;
+            return kept.group.clone();
+        }
+        let group = create();
+        if let Some(entries) = keep_resources(entries) {
+            let kept = KeptBindGroup {
+                layout: layout.clone(),
+                entries,
+                group: group.clone(),
+                used: true,
+            };
+            self.kept_bind_groups().groups.insert(hash, kept);
+        }
+        group
+    }
+
+    fn kept_bind_groups(&self) -> std::sync::MutexGuard<'_, KeptBindGroups> {
+        self.bind_groups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops bind groups that weren't used for some frames. Called once a frame.
+    pub(crate) fn drop_unused_bind_groups(&self) {
+        let mut kept = self.kept_bind_groups();
+        kept.frame += 1;
+        if kept.frame >= KEEP_FRAMES {
+            kept.frame = 0;
+            kept.groups.retain(|_, group| core::mem::take(&mut group.used));
+        }
     }
 
     /// Creates a [`BindGroupLayout`](wgpu::BindGroupLayout).
