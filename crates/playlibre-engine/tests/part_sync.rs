@@ -165,3 +165,24 @@ fn many_parts_changing_every_way_are_shown_as_they_are() {
         assert_eq!(seen, there, "round {round}");
     }
 }
+
+/// Another game opened in the same place: its logs may well be longer than
+/// what was read of the last one's.
+#[test]
+fn another_world_in_its_place_is_shown_at_once() {
+    let mut app = app();
+    tree(&mut app, |t| (0..3).map(|i| add_part(t, i as f32)).count());
+    assert_eq!(shown(&mut app).len(), 3);
+    for (parts, from) in [(40, 100.0), (90, 500.0), (91, 900.0)] {
+        tree(&mut app, |t| {
+            *t = InstanceTree::new();
+            for i in 0..parts {
+                add_part(t, from + i as f32);
+            }
+        });
+        let mut at: Vec<f32> = shown(&mut app).iter().map(|p| p.1.translation.x).collect();
+        at.sort_by(f32::total_cmp);
+        let wanted: Vec<f32> = (0..parts).map(|i| from + i as f32).collect();
+        assert_eq!(at, wanted, "{parts} parts");
+    }
+}

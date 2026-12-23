@@ -4912,7 +4912,7 @@ impl PlaySession {
             // The logs are read up to here, in the copy: what changes again
             // from now on must be logged again.
             let _ = (t.touched_len(), t.moved_len());
-            worlds_for(t.clone(), joining, primed.take())
+            worlds_for(t.clone_to_follow(), joining, primed.take())
         } else {
             Vec::new()
         };

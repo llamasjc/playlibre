@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn a_kart_race_from_the_menu_to_the_results() {
-        let mut session = start_on(kart_race(), true).unwrap();
+        let mut session = start_race();
         steps(&mut session, 10);
         let gui = "game.Players.Player1.PlayerGui.KartScreen";
         assert_eq!(value(&session, &format!("{gui}.Menu.Visible")), "true");
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn every_kart_track_builds_and_loops() {
-        let mut session = start_on(kart_race(), true).unwrap();
+        let mut session = start_race();
         steps(&mut session, 5);
         for track in 1..=3 {
             kart_control(&session, &format!("'track', {track}"));
@@ -877,9 +877,17 @@ mod tests {
         });
     }
 
+    /// The kart race with its dice falling the same each time: about one
+    /// race in thirty, what the rivals chose to do spoiled a check.
+    fn start_race() -> playlibre_engine::session::PlaySession {
+        let session = start_on(kart_race(), true).unwrap();
+        session.runtime().run("seed", "math.randomseed(7)").unwrap();
+        session
+    }
+
     #[test]
     fn kart_drives_with_a_thumbstick() {
-        let mut session = start_on(kart_race(), true).unwrap();
+        let mut session = start_race();
         on_touch_screen(&mut session);
         steps(&mut session, 5);
         kart_control(&session, "'start'");
@@ -949,7 +957,7 @@ mod tests {
 
     #[test]
     fn drifting_charges_a_boost() {
-        let mut session = start_on(kart_race(), true).unwrap();
+        let mut session = start_race();
         steps(&mut session, 5);
         kart_control(&session, "'start'");
         race_until(&mut session, PHASE, "race", 6.0, CharacterInput::default());

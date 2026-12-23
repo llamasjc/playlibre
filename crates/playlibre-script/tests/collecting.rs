@@ -78,6 +78,31 @@ fn churn(key: &str) {
     ));
 }
 
+/// A map a script looked all through isn't kept in memory once it is gone,
+/// however few lists scripts ask for after it.
+#[test]
+fn a_destroyed_map_that_was_searched_is_let_go() {
+    let rt = runtime();
+    rt.run(
+        "Round",
+        r#"
+        local map = Instance.new("Model")
+        for i = 1, 300 do Instance.new("Part").Parent = map end
+        map.Parent = workspace
+        for i = 1, 4 do assert(#map:GetDescendants() == 300) end
+        map:Destroy()
+        "#,
+    )
+    .unwrap();
+    for _ in 0..5 {
+        rt.step(1.0 / 60.0);
+    }
+    rt.collect_garbage();
+    let gone = rt.tree().borrow().destroyed();
+    assert_eq!(gone.len(), 301);
+    assert_eq!(rt.held(&gone).len(), 0, "still held by a remembered list");
+}
+
 #[test]
 fn huge_tables_keyed_by_text_survive_changes_while_collected() {
     churn(r#""k" .. i"#);
