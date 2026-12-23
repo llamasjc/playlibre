@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use crate::part_changes::{ANCHOR, FILE, LOOK, MATERIAL, MESH, PICTURE, PLACE, PartChanges, SHAPE, SURFACE};
 use crate::view::{
-    MaterialTextures, PartAnchored, PartAppearance, PartLink, PartMeshFile, PartMeshTexture, material_for,
-    visibility_for,
+    MaterialTextures, PartAnchored, PartAppearance, PartLink, PartMeshFile, PartMeshTexture, TEXTURE_STUDS,
+    face_size, material_for, visibility_for,
 };
 
 type FastMap<K, V> = bevy::platform::collections::HashMap<K, V>;
@@ -730,7 +730,7 @@ fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
         // Only the corners the kept triangles use.
         remap.clear();
         remap.resize(points.len(), u32::MAX);
-        let (colour, repeat) = (piece.colour, piece.repeat);
+        let (colour, repeat, size) = (piece.colour, piece.repeat, piece.place.scale);
         for &i in &kept {
             let i = i as usize;
             if remap[i] == u32::MAX {
@@ -744,7 +744,15 @@ fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
                     None => [0.0, 1.0, 0.0],
                 });
                 uvs.push(match uvs_in {
-                    Some(uv) => [uv[i][0] * repeat, uv[i][1] * repeat],
+                    Some(uv) => {
+                        let times = match normals_in {
+                            Some(n) if repeat == 0.0 => {
+                                face_size(size, Vec3::from_array(n[i])) / TEXTURE_STUDS
+                            }
+                            _ => Vec2::splat(repeat),
+                        };
+                        (Vec2::from_array(uv[i]) * times).to_array()
+                    }
                     None => [0.0, 0.0],
                 });
                 colours.push(colour);
