@@ -391,7 +391,12 @@ pub fn play_ui(
     // The loading screen, until the world is in.
     if web.loading.active() {
         let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
-        if web.loading.show(&ctx, central, now, session.joining(), filling) {
+        // (A dropped connection has a page of its own here, see above.)
+        let trouble = session
+            .host_quiet()
+            .filter(|q| *q >= std::time::Duration::from_secs(3))
+            .map(|_| "Your connection is weak · still loading…");
+        if web.loading.show(&ctx, central, now, session.joining(), filling, trouble) {
             web.loading.stop();
         }
         if let Some(text) = web.loading.take_finished() {
