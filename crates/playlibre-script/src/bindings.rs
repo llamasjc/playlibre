@@ -1856,7 +1856,7 @@ impl UserData for LuaInstance {
             if key == CLASS_NAME {
                 let class = host(lua).tree.borrow().class(id).map_err(tree_err)?;
                 let name = crate::lenient::api_class(lua, id, class);
-                return Ok(Value::String(lua.create_string(name)?));
+                return Ok(Value::String(lua.create_string(&*name)?));
             }
             if key == PARENT {
                 let parent = host(lua).tree.borrow().parent(id).map_err(tree_err)?;
