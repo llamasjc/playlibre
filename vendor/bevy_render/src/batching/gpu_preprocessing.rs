@@ -402,6 +402,11 @@ where
         self.buffer.set(uniform_index, element);
     }
 
+    /// PlayLibre: the data at the given index, to change parts of it.
+    pub fn change(&self, uniform_index: u32) -> &BDI::Blob {
+        self.buffer.change(uniform_index)
+    }
+
     // Ensures that the buffers are nonempty, which the GPU requires before an
     // upload can take place.
     pub fn ensure_nonempty(&mut self) {

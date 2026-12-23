@@ -168,6 +168,8 @@ pub struct ChangedMeshes {
     /// Those that are hidden by themselves are left out: they are extracted
     /// when they come into view.
     pub(crate) changed: Vec<Entity>,
+    /// Only where they are changed. None of these are in `changed`.
+    pub(crate) moved: Vec<Entity>,
     /// How many times `changed` was filled.
     changed_frame: u32,
     /// They came into view or left it.
@@ -183,7 +185,8 @@ impl ChangedMeshes {
     /// For a frame that only moved things.
     pub fn only_moved(&mut self, moved: impl IntoIterator<Item = Entity>) {
         self.changed.clear();
-        self.changed.extend(moved);
+        self.moved.clear();
+        self.moved.extend(moved);
         self.changed_frame = self.changed_frame.wrapping_add(1);
         self.seen.clear();
         self.seen_frame = self.seen_frame.wrapping_add(1);
@@ -199,7 +202,7 @@ impl ChangedMeshes {
     }
 }
 
-/// Fills [`ChangedMeshes::changed`].
+/// Fills [`ChangedMeshes::changed`] and [`ChangedMeshes::moved`].
 #[expect(clippy::type_complexity, reason = "It looks at many components.")]
 pub(crate) fn find_changed_meshes(
     meshes: Query<(GpuMeshChangesQuery, Option<&InheritedVisibility>), With<ViewVisibility>>,
@@ -207,6 +210,7 @@ pub(crate) fn find_changed_meshes(
 ) {
     let found = &mut *found;
     found.changed.clear();
+    found.moved.clear();
     found.changed_frame = found.changed_frame.wrapping_add(1);
     for (
         (
@@ -233,10 +237,10 @@ pub(crate) fn find_changed_meshes(
             if shown == 0 {
                 continue;
             }
+            let moved =
+                shown & (newer(&transform, start) | newer_if_any(&previous_transform, start));
             let changed = shown
-                & (newer(&transform, start)
-                    | newer(&mesh, start)
-                    | newer_if_any(&previous_transform, start)
+                & (newer(&mesh, start)
                     | newer_if_any(&lightmap, start)
                     | newer_if_any(&aabb, start)
                     | newer_if_any(&tag, start)
@@ -252,6 +256,9 @@ pub(crate) fn find_changed_meshes(
             found
                 .changed
                 .extend(bits(changed).map(|at| entities[start + at]));
+            found
+                .moved
+                .extend(bits(moved & !changed).map(|at| entities[start + at]));
         }
     }
 }

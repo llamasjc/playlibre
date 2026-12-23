@@ -37,7 +37,7 @@ use bevy_light::{
 };
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
-    skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
+    morph::MeshMorphWeights, skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
     MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
@@ -110,7 +110,6 @@ use bevy_render::view::{
     RenderShadowMapVisibleEntities, RenderVisibleEntities,
 };
 use bevy_render::RenderSystems::PrepareAssets;
-use bevy_tasks::ComputeTaskPool;
 
 use bytemuck::{Pod, Zeroable};
 use nonmax::{NonMaxU16, NonMaxU32};
@@ -268,6 +267,7 @@ impl Plugin for MeshRenderPlugin {
                         MeshInputUniform
                     >>()
                     .init_gpu_resource::<RenderMeshInstanceGpuQueues>()
+                    .init_gpu_resource::<MovedMeshInstances>()
                     .init_resource::<MeshesToReextractNextFrame>()
                     .add_systems(
                         RenderStartup,
@@ -677,7 +677,14 @@ impl BufferDataInput for MeshInputUniform {
     type Previous = PreviousMeshInputUniform;
 }
 
-impl_atomic_pod!(MeshInputUniform, MeshInputUniformBlob);
+impl_atomic_pod!(
+    MeshInputUniform,
+    MeshInputUniformBlob,
+    field(world_from_local: [Vec4; 3], world_from_local, set_world_from_local),
+    field(flags: u32, flags, set_flags),
+    field(previous_input_index: u32, previous_input_index, set_previous_input_index),
+    field(timestamp: u32, timestamp, set_timestamp),
+);
 
 impl_atomic_pod!(PreviousMeshInputUniform, PreviousMeshInputUniformBlob);
 
@@ -1080,8 +1087,6 @@ pub struct RenderMeshInstanceGpuBuilder {
     /// (MSB: most significant bit; LSB: least significant bit.)
     /// ```
     pub lightmap_uv_rect: UVec2,
-    /// The index of the previous mesh input.
-    pub previous_input_index: Option<NonMaxU32>,
     /// The render layers that this mesh instance belongs to.
     pub render_layers: Option<RenderLayers>,
     /// Various flags.
@@ -1140,6 +1145,63 @@ pub enum RenderMeshInstanceGpuQueue {
 /// [`collect_meshes_for_gpu_building`].
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct RenderMeshInstanceGpuQueues(Parallel<RenderMeshInstanceGpuQueue>);
+
+/// PlayLibre: an instance of which only the place changed.
+struct MovedMeshInstance {
+    uniform_index: u32,
+    world_from_local: [Vec4; 3],
+    mirrored: bool,
+}
+
+/// Filled in [`extract_meshes_for_gpu_building`] and consumed in
+/// [`collect_meshes_for_gpu_building`].
+#[derive(Resource, Default)]
+pub struct MovedMeshInstances(Vec<MovedMeshInstance>);
+
+impl MovedMeshInstance {
+    /// `None` when the whole mesh has to be extracted.
+    fn new(
+        instance: &RenderMeshInstanceGpu,
+        (transform, has_previous, skinned, morphed): (&GlobalTransform, bool, bool, bool),
+    ) -> Option<Self> {
+        let had_previous = instance
+            .shared
+            .flags()
+            .contains(RenderMeshInstanceFlags::HAS_PREVIOUS_TRANSFORM);
+        if skinned || morphed || had_previous != has_previous {
+            return None;
+        }
+        let affine = transform.affine();
+        Some(Self {
+            uniform_index: instance.gpu_specific.current_uniform_index(),
+            world_from_local: Affine3::from(affine).to_transpose(),
+            mirrored: !affine.matrix3.determinant().is_sign_positive(),
+        })
+    }
+
+    fn update(
+        &self,
+        current: &InstanceInputUniformBuffer<MeshInputUniform>,
+        previous: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
+        frame: FrameCount,
+    ) {
+        let uniform = current.change(self.uniform_index);
+        // (The same one can be listed twice.)
+        if uniform.timestamp() != frame.0 {
+            uniform.set_timestamp(frame.0);
+            uniform.set_previous_input_index(previous.push(PreviousMeshInputUniform {
+                world_from_local: uniform.world_from_local(),
+            }));
+        }
+        uniform.set_world_from_local(self.world_from_local);
+        let sign = MeshFlags::SIGN_DETERMINANT_MODEL_3X3.bits();
+        uniform.set_flags(if self.mirrored {
+            uniform.flags() & !sign
+        } else {
+            uniform.flags() | sign
+        });
+    }
+}
 
 /// Holds a list of meshes that couldn't be extracted this frame because their
 /// materials weren't prepared yet.
@@ -2009,6 +2071,13 @@ pub(crate) type GpuMeshChangesQuery = (
     ),
 );
 
+type MovedMeshQuery = (
+    Read<GlobalTransform>,
+    Has<PreviousGlobalTransform>,
+    Has<SkinnedMesh>,
+    Has<MeshMorphWeights>,
+);
+
 /// Extracts meshes from the main world to thread-local buffers in the render
 /// world.
 ///
@@ -2018,7 +2087,7 @@ pub(crate) type GpuMeshChangesQuery = (
 /// This is the variant of the system that runs when we're using GPU
 /// [`MeshUniform`] building.
 pub fn extract_meshes_for_gpu_building(
-    mut render_mesh_instances: ResMut<RenderMeshInstances>,
+    render_mesh_instances: Res<RenderMeshInstances>,
     render_visibility_ranges: Res<RenderVisibilityRanges>,
     mut render_mesh_instance_queues: ResMut<RenderMeshInstanceGpuQueues>,
     mesh_changes_query: Extract<Query<(Ref<ViewVisibility>, GpuMeshChangesQuery)>>,
@@ -2053,6 +2122,8 @@ pub fn extract_meshes_for_gpu_building(
         Extract<RemovedComponents<RenderLayers>>,
     ),
     all_meshes_query: Extract<Query<GpuMeshExtractionQuery>>,
+    moved_meshes_query: Extract<Query<MovedMeshQuery, With<Mesh3d>>>,
+    mut moved_instances: ResMut<MovedMeshInstances>,
     mut removed_meshes_query: Extract<RemovedComponents<Mesh3d>>,
     gpu_culling_query: Extract<Query<(), (With<Camera>, Without<NoIndirectDrawing>)>>,
     meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
@@ -2064,27 +2135,37 @@ pub fn extract_meshes_for_gpu_building(
     if moved_only.is_some_and(|moved| moved.0)
         && let Some(found) = found.as_ref().filter(|found| found.follows(&mut last_read))
     {
-        let RenderMeshInstances::GpuBuilding(ref mut instances) = *render_mesh_instances else {
+        let RenderMeshInstances::GpuBuilding(ref instances) = *render_mesh_instances else {
             return;
         };
         let any_gpu_culling = !gpu_culling_query.is_empty();
         for queue in render_mesh_instance_queues.iter_mut() {
             queue.init(any_gpu_culling);
         }
-        let mut queue = render_mesh_instance_queues.borrow_local_mut();
+        moved_instances.0.clear();
         changed_entities.clear();
-        changed_entities.extend_from_slice(&found.changed);
+        for &entity in &found.moved {
+            let Some(instance) = instances.get(&MainEntity::from(entity)) else {
+                continue;
+            };
+            let Ok(row) = moved_meshes_query.get(entity) else {
+                continue;
+            };
+            match MovedMeshInstance::new(instance, row) {
+                Some(moved) => moved_instances.0.push(moved),
+                None => changed_entities.push(entity),
+            }
+        }
         changed_entities.sort_unstable();
         changed_entities.dedup();
+        let mut queue = render_mesh_instance_queues.borrow_local_mut();
         for entity in &changed_entities {
-            if instances.contains_key(&MainEntity::from(*entity))
-                && let Ok(row) = all_meshes_query.get(*entity)
+            if let Ok(row) = all_meshes_query.get(*entity)
                 && row.1.get()
             {
                 extract_mesh_for_gpu_building(
                     row,
                     &render_visibility_ranges,
-                    instances,
                     &mut queue,
                     any_gpu_culling,
                 );
@@ -2094,6 +2175,7 @@ pub fn extract_meshes_for_gpu_building(
     }
     changed_entities.clear();
     reextract_entities.clear();
+    moved_instances.0.clear();
 
     // Initialize the queues.
     let any_gpu_culling = !gpu_culling_query.is_empty();
@@ -2128,7 +2210,7 @@ pub fn extract_meshes_for_gpu_building(
 
     // Collect render mesh instances. Build up the uniform buffer.
 
-    let RenderMeshInstances::GpuBuilding(ref mut render_mesh_instances) = *render_mesh_instances
+    let RenderMeshInstances::GpuBuilding(ref render_mesh_instances) = *render_mesh_instances
     else {
         panic!(
             "`extract_meshes_for_gpu_building` should only be called if we're \
@@ -2152,6 +2234,30 @@ pub fn extract_meshes_for_gpu_building(
         // (Some are in both lists.)
         changed_entities.sort_unstable();
         changed_entities.dedup();
+
+        let whole = changed_entities.len();
+        for &entity in &found.moved {
+            if changed_entities[..whole].binary_search(&entity).is_ok()
+                || reextract_entities.contains(&entity)
+            {
+                continue;
+            }
+            let Ok(row) = moved_meshes_query.get(entity) else {
+                continue;
+            };
+            let moved = render_mesh_instances
+                .get(&MainEntity::from(entity))
+                .and_then(|instance| MovedMeshInstance::new(instance, row));
+            match moved {
+                Some(moved) => moved_instances.0.push(moved),
+                None if visible(&entity) => changed_entities.push(entity),
+                None => {}
+            }
+        }
+        if changed_entities.len() > whole {
+            changed_entities.sort_unstable();
+            changed_entities.dedup();
+        }
     } else {
         for (view_visibility, changes) in mesh_changes_query.contiguous_iter().into_iter().flatten() {
             let (
@@ -2206,7 +2312,6 @@ pub fn extract_meshes_for_gpu_building(
             extract_mesh_for_gpu_building(
                 query_row,
                 &render_visibility_ranges,
-                render_mesh_instances,
                 &mut queue,
                 any_gpu_culling,
             );
@@ -2219,7 +2324,6 @@ pub fn extract_meshes_for_gpu_building(
             extract_mesh_for_gpu_building(
                 query_row,
                 &render_visibility_ranges,
-                render_mesh_instances,
                 &mut queue,
                 any_gpu_culling,
             );
@@ -2264,7 +2368,6 @@ fn extract_mesh_for_gpu_building(
         render_layers,
     ): <GpuMeshExtractionQuery as QueryData>::Item<'_, '_>,
     render_visibility_ranges: &RenderVisibilityRanges,
-    render_mesh_instances: &RenderMeshInstancesGpu,
     queue: &mut RenderMeshInstanceGpuQueue,
     any_gpu_culling: bool,
 ) {
@@ -2306,21 +2409,6 @@ fn extract_mesh_for_gpu_building(
     // Calculate data needed to cull the mesh on GPU.
     let gpu_mesh_culling_data = any_gpu_culling.then(|| MeshCullingData::new(aabb));
 
-    // Determine where the mesh was in the buffer on the previous frame, if
-    // applicable. This is used for motion vector computation.
-    let previous_input_index = if shared
-        .flags
-        .contains(RenderMeshInstanceFlags::HAS_PREVIOUS_TRANSFORM)
-    {
-        render_mesh_instances
-            .get(&MainEntity::from(entity))
-            .and_then(|render_mesh_instance| {
-                NonMaxU32::new(render_mesh_instance.gpu_specific.current_uniform_index())
-            })
-    } else {
-        None
-    };
-
     // Gather up all the data needed to update the GPU buffers in
     // `collect_meshes_for_gpu_building`.
     let gpu_mesh_instance_builder = RenderMeshInstanceGpuBuilder {
@@ -2328,7 +2416,6 @@ fn extract_mesh_for_gpu_building(
         world_from_local: (transform.affine()).into(),
         lightmap_uv_rect,
         mesh_flags,
-        previous_input_index,
         render_layers: render_layers.cloned(),
     };
 
@@ -2562,6 +2649,7 @@ pub fn collect_meshes_for_gpu_building(
     >,
     mut mesh_culling_data_buffer: ResMut<MeshCullingDataBuffer>,
     mut render_mesh_instance_queues: ResMut<RenderMeshInstanceGpuQueues>,
+    mut moved_instances: ResMut<MovedMeshInstances>,
     mut render_gpu_culled_entities: ResMut<RenderGpuCulledEntities>,
     mesh_allocator: Res<MeshAllocator>,
     mesh_material_ids: Res<RenderMaterialInstances>,
@@ -2603,6 +2691,10 @@ pub fn collect_meshes_for_gpu_building(
     // `RenderGpuCulledEntities`, so clear them out.
     render_gpu_culled_entities.prepare_for_new_frame();
 
+    for moved in moved_instances.0.drain(..) {
+        moved.update(current_input_buffer, previous_input_buffer, *frame_count);
+    }
+
     // Channels used by parallel workers to send data to the single consumer.
     let (prepared_tx, prepared_rx) = mpsc::channel();
     let (reextract_tx, reextract_rx) = mpsc::channel();
@@ -2624,162 +2716,145 @@ pub fn collect_meshes_for_gpu_building(
 
         // Prepare and update meshes here: extraction fills a single queue, and
         // waking another thread for the few changes of most frames takes longer.
-        ComputeTaskPool::get().scope(|scope| {
-            // Iterate through each queue, spawning a task for each queue. This loop completes quickly
-            // as it does very little work, it is just spawning and moving data into tasks in a loop.
-            for queue in render_mesh_instance_queues.iter_mut() {
-                match *queue {
-                    RenderMeshInstanceGpuQueue::None => {
-                        // This can only happen if the queue is empty.
-                    }
+        for queue in render_mesh_instance_queues.iter_mut() {
+            match *queue {
+                RenderMeshInstanceGpuQueue::None => {
+                    // This can only happen if the queue is empty.
+                }
 
-                    RenderMeshInstanceGpuQueue::CpuCulling {
-                        ref mut changed,
-                        ref mut removed,
-                    } => {
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
-                        scope.spawn_on_scope(async move {
-                            #[cfg(feature = "trace")]
-                            let _span = info_span!("prepared_mesh_producer").entered();
-                            let mut mesh_places = MeshPlaces::default();
-                            changed
-                                .drain(..)
-                                .for_each(|(entity, mesh_instance_builder)| {
-                                    match mesh_instance_builder.prepare(
-                                        entity,
-                                        mesh_allocator,
-                                        &mut mesh_places,
-                                        mesh_material_ids,
-                                        render_material_bindings,
-                                        render_lightmaps,
-                                        skin_uniforms,
-                                        morph_indices,
-                                        frame_count,
-                                    ) {
-                                        Some(prepared) => {
-                                            prepared_tx.send((entity, prepared, None)).ok();
-                                        }
-                                        None => {
-                                            reextract_tx.send(entity).ok();
-                                        }
-                                    }
-                                });
-
-                            for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
-                            }
-                        });
-                    }
-
-                    RenderMeshInstanceGpuQueue::GpuCulling {
-                        ref mut changed_cpu_culling,
-                        ref mut changed_gpu_culling,
-                        ref mut removed,
-                    } => {
-                        let prepared_tx = prepared_tx.clone();
-                        let reextract_tx = reextract_tx.clone();
-                        let removed_tx = removed_tx.clone();
-                        scope.spawn_on_scope(async move {
-                            #[cfg(feature = "trace")]
-                            let _span = info_span!("prepared_mesh_producer").entered();
-                            let mut mesh_places = MeshPlaces::default();
-                            for (entity, mesh_instance_builder, mesh_culling_builder) in
-                                changed_cpu_culling
-                                    .drain(..)
-                                    .chain(changed_gpu_culling.drain(..))
-                            {
-                                let Some(mut prepared) = mesh_instance_builder.prepare(
-                                    entity,
-                                    mesh_allocator,
-                                    &mut mesh_places,
-                                    mesh_material_ids,
-                                    render_material_bindings,
-                                    render_lightmaps,
-                                    skin_uniforms,
-                                    morph_indices,
-                                    frame_count,
-                                ) else {
-                                    reextract_tx.send(entity).ok();
-                                    continue;
-                                };
-
-                                let Some(render_mesh_instance) = render_mesh_instances.get(&entity)
-                                else {
-                                    // We must take the slow path because we
-                                    // haven't seen the mesh instance yet. Send
-                                    // the mesh instance to the collection sink.
-                                    let _ = prepared_tx.send((
-                                        entity,
-                                        prepared,
-                                        Some(mesh_culling_builder),
-                                    ));
-                                    continue;
-                                };
-
-                                if prepared.render_layers != render_mesh_instance.render_layers
-                                    || prepared
-                                        .shared
-                                        .flags
-                                        .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
-                                        != render_mesh_instance
-                                            .shared
-                                            .flags()
-                                            .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
-                                {
-                                    // We must take the slow path because the
-                                    // instance either changed render layers or
-                                    // CPU/GPU culling mode. Send the mesh
-                                    // instance to the collection sink.
-                                    let _ = prepared_tx.send((
-                                        entity,
-                                        prepared,
-                                        Some(mesh_culling_builder),
-                                    ));
-                                    continue;
+                RenderMeshInstanceGpuQueue::CpuCulling {
+                    ref mut changed,
+                    ref mut removed,
+                } => {
+                    #[cfg(feature = "trace")]
+                    let _span = info_span!("prepared_mesh_producer").entered();
+                    let mut mesh_places = MeshPlaces::default();
+                    changed
+                        .drain(..)
+                        .for_each(|(entity, mesh_instance_builder)| {
+                            match mesh_instance_builder.prepare(
+                                entity,
+                                mesh_allocator,
+                                &mut mesh_places,
+                                mesh_material_ids,
+                                render_material_bindings,
+                                render_lightmaps,
+                                skin_uniforms,
+                                morph_indices,
+                                frame_count,
+                            ) {
+                                Some(prepared) => {
+                                    prepared_tx.send((entity, prepared, None)).ok();
                                 }
-
-                                // If we got here, we can take a fast path and
-                                // write directly to shared memory, since the
-                                // only fields that changed are POD fields.
-
-                                prepared.shared.write_to_blob(&render_mesh_instance.shared);
-
-                                let current_uniform_index =
-                                    render_mesh_instance.gpu_specific.current_uniform_index();
-
-                                let previous_world_from_local = current_input_buffer
-                                    .get_unchecked(current_uniform_index)
-                                    .world_from_local;
-                                let previous_input_index =
-                                    previous_input_buffer.push(PreviousMeshInputUniform {
-                                        world_from_local: previous_world_from_local,
-                                    });
-                                prepared.mesh_input_uniform.previous_input_index =
-                                    previous_input_index;
-
-                                current_input_buffer
-                                    .set(current_uniform_index, prepared.mesh_input_uniform);
-                                mesh_culling_data_buffer
-                                    .set(current_uniform_index, mesh_culling_builder);
-                            }
-
-                            for entity in removed.drain(..) {
-                                removed_tx.send(entity).unwrap();
+                                None => {
+                                    reextract_tx.send(entity).ok();
+                                }
                             }
                         });
+
+                    for entity in removed.drain(..) {
+                        removed_tx.send(entity).unwrap();
+                    }
+                }
+
+                RenderMeshInstanceGpuQueue::GpuCulling {
+                    ref mut changed_cpu_culling,
+                    ref mut changed_gpu_culling,
+                    ref mut removed,
+                } => {
+                    #[cfg(feature = "trace")]
+                    let _span = info_span!("prepared_mesh_producer").entered();
+                    let mut mesh_places = MeshPlaces::default();
+                    for (entity, mesh_instance_builder, mesh_culling_builder) in
+                        changed_cpu_culling
+                            .drain(..)
+                            .chain(changed_gpu_culling.drain(..))
+                    {
+                        let Some(mut prepared) = mesh_instance_builder.prepare(
+                            entity,
+                            mesh_allocator,
+                            &mut mesh_places,
+                            mesh_material_ids,
+                            render_material_bindings,
+                            render_lightmaps,
+                            skin_uniforms,
+                            morph_indices,
+                            frame_count,
+                        ) else {
+                            reextract_tx.send(entity).ok();
+                            continue;
+                        };
+
+                        let Some(render_mesh_instance) = render_mesh_instances.get(&entity)
+                        else {
+                            // We must take the slow path because we
+                            // haven't seen the mesh instance yet. Send
+                            // the mesh instance to the collection sink.
+                            let _ = prepared_tx.send((
+                                entity,
+                                prepared,
+                                Some(mesh_culling_builder),
+                            ));
+                            continue;
+                        };
+
+                        if prepared.render_layers != render_mesh_instance.render_layers
+                            || prepared
+                                .shared
+                                .flags
+                                .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
+                                != render_mesh_instance
+                                    .shared
+                                    .flags()
+                                    .contains(RenderMeshInstanceFlags::NO_CPU_CULLING)
+                        {
+                            // We must take the slow path because the
+                            // instance either changed render layers or
+                            // CPU/GPU culling mode. Send the mesh
+                            // instance to the collection sink.
+                            let _ = prepared_tx.send((
+                                entity,
+                                prepared,
+                                Some(mesh_culling_builder),
+                            ));
+                            continue;
+                        }
+
+                        // If we got here, we can take a fast path and
+                        // write directly to shared memory, since the
+                        // only fields that changed are POD fields.
+
+                        prepared.shared.write_to_blob(&render_mesh_instance.shared);
+
+                        let current_uniform_index =
+                            render_mesh_instance.gpu_specific.current_uniform_index();
+
+                        let previous_world_from_local = current_input_buffer
+                            .get_unchecked(current_uniform_index)
+                            .world_from_local;
+                        let previous_input_index =
+                            previous_input_buffer.push(PreviousMeshInputUniform {
+                                world_from_local: previous_world_from_local,
+                            });
+                        prepared.mesh_input_uniform.previous_input_index =
+                            previous_input_index;
+
+                        current_input_buffer
+                            .set(current_uniform_index, prepared.mesh_input_uniform);
+                        mesh_culling_data_buffer
+                            .set(current_uniform_index, mesh_culling_builder);
+                    }
+
+                    for entity in removed.drain(..) {
+                        removed_tx.send(entity).unwrap();
                     }
                 }
             }
+        }
 
-            // Drop the senders owned by the scope, so the only senders left are those captured by the
-            // spawned tasks. When the tasks are complete, the channels will close, and the consumer
-            // will finish. Without this, the scope would deadlock on the blocked consumer.
-            drop(prepared_tx);
-            drop(reextract_tx);
-            drop(removed_tx);
-        });
+        drop(prepared_tx);
+        drop(reextract_tx);
+        drop(removed_tx);
     }
 
     while let Ok(batch) = prepared_rx.recv() {
