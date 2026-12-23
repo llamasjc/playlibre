@@ -728,6 +728,7 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
             args: MultiValue::new(),
             script: script.clone(),
             owner,
+            since: host.clock.get(),
         });
         return;
     }
@@ -3693,6 +3694,7 @@ pub(crate) fn stop_script(lua: &Lua, id: InstanceId) {
         let host = host(lua);
         let gone = host.connections.borrow_mut().take_where(|c| c.owner == Some(id));
         host.waiting.borrow_mut().retain(|w| w.owner != Some(id));
+        host.lanes.held.borrow_mut().retain(|j| j.owner != Some(id));
         gone
     };
     for conn in gone {
@@ -3882,21 +3884,21 @@ fn stop_destroyed_scripts(lua: &Lua) {
 /// Advances the clock, resumes due threads, then fires the frame signal.
 /// How long threads resumed from waits may run in one step before the rest
 /// are left for the next one.
-const RESUME_BUDGET: Duration = Duration::from_millis(4);
+pub(crate) const RESUME_BUDGET: Duration = Duration::from_millis(4);
 
 /// Heavy work held back this long (seconds) past when it was due runs
 /// anyway: game logic waiting on it (a drop onto a belt, the ground near
 /// the player) mustn't lag behind by seconds.
-const MAX_LATE: f64 = 0.1;
+pub(crate) const MAX_LATE: f64 = 0.1;
 
 /// A resume this long marks its thread as heavy background work.
-const HEAVY_RESUME: Duration = Duration::from_micros(400);
+pub(crate) const HEAVY_RESUME: Duration = Duration::from_micros(400);
 
 /// The share of a frame waiting threads get while the 3D view is turned off
 /// (`Set3dRenderingEnabled(false)`, a loading screen): nobody plays yet, so
 /// a long frame costs nothing, and the loading itself (often heavy
 /// background work, like building the world) finishes sooner.
-const LOADING_BUDGET: Duration = Duration::from_millis(30);
+pub(crate) const LOADING_BUDGET: Duration = Duration::from_millis(30);
 
 /// The part of a frame's length waiting threads may use while playing, and
 /// while a loading screen is up.
@@ -4043,6 +4045,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
                 args,
                 script: w.script,
                 owner: w.owner,
+                since: now,
             });
             continue;
         }

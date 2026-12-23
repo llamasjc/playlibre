@@ -23,13 +23,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mlua::{Lua, MultiValue, Thread, Value};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, PropertyValue};
 use serde_json::Value as Json;
 
 use crate::ScriptError;
-use crate::bindings::{SignalKind, host};
+use crate::bindings::{HEAVY_RESUME, LOADING_BUDGET, MAX_LATE, RESUME_BUDGET, SignalKind, host};
 use crate::parallel::{SendBox, Shared};
 
 /// The most lanes (and so worker threads) a game gets.
@@ -52,6 +53,8 @@ pub(crate) struct Job {
     pub(crate) args: MultiValue,
     pub(crate) script: Rc<str>,
     pub(crate) owner: Option<InstanceId>,
+    /// When it could first run, by the game's clock.
+    pub(crate) since: f64,
 }
 
 /// What goes from one VM to the others.
@@ -93,6 +96,10 @@ pub(crate) struct HostLanes {
     /// How long a phase's work usually takes, in seconds (endless until
     /// the first one).
     usual: Cell<f64>,
+    /// Long jobs left for the next step.
+    pub(crate) held: RefCell<Vec<Job>>,
+    /// What each script's jobs lately took, at most.
+    costs: RefCell<foldhash::HashMap<Rc<str>, Duration>>,
     /// Threads that synchronized during the phase.
     pub(crate) serial: RefCell<Vec<Job>>,
     /// Scripts disabled in one VM, to stop in all of them.
@@ -111,6 +118,8 @@ impl HostLanes {
             pool: RefCell::default(),
             actor_lane: RefCell::default(),
             parallel: RefCell::default(),
+            held: RefCell::default(),
+            costs: RefCell::default(),
             usual: Cell::new(f64::INFINITY),
             serial: RefCell::default(),
             to_stop: Shared::new(Vec::new(), "disabling scripts"),
@@ -125,6 +134,8 @@ impl HostLanes {
             pool: RefCell::default(),
             actor_lane: RefCell::default(),
             parallel: RefCell::default(),
+            held: RefCell::default(),
+            costs: RefCell::default(),
             usual: Cell::new(f64::INFINITY),
             serial: RefCell::default(),
             to_stop: self.to_stop.share(),
@@ -275,20 +286,47 @@ fn stop_disabled(vms: &[Lua]) {
     }
 }
 
-/// Runs a lane's parallel work, in a phase, and notes how long it took.
+/// Runs a lane's parallel work, in a phase, and notes how long it took. The
+/// game waits for it, so of several long jobs only what fits in the step's
+/// share runs, but always one; the rest go first in the next step.
 fn run_jobs(lua: &Lua) {
     let began = web_time::Instant::now();
+    let host = host(lua);
+    let loading = !crate::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed);
+    let share = if loading { LOADING_BUDGET } else { RESUME_BUDGET };
+    let mut ran_long = false;
     for _ in 0..8 {
-        let jobs = std::mem::take(&mut *host(lua).lanes.parallel.borrow_mut());
+        let jobs = std::mem::take(&mut *host.lanes.parallel.borrow_mut());
         if jobs.is_empty() {
             break;
         }
         for job in jobs {
+            let expected = host.lanes.costs.borrow().get(&job.script).copied().unwrap_or_default();
+            if ran_long
+                && expected > HEAVY_RESUME
+                && !host.steady.get()
+                && host.clock.get() - job.since < MAX_LATE
+                && began.elapsed() + expected > share
+            {
+                host.lanes.held.borrow_mut().push(job);
+                continue;
+            }
+            let script = job.script.clone();
+            let started = web_time::Instant::now();
             crate::bindings::resume_job(lua, job);
+            let took = started.elapsed();
+            ran_long |= took > HEAVY_RESUME;
+            let mut costs = host.lanes.costs.borrow_mut();
+            match costs.get_mut(&script) {
+                Some(cost) => *cost = took.max(cost.mul_f32(0.9)),
+                None => {
+                    costs.insert(script, took);
+                }
+            }
         }
     }
     let took = began.elapsed().as_secs_f64();
-    let usual = &host(lua).lanes.usual;
+    let usual = &host.lanes.usual;
     let before = usual.get();
     usual.set(if before.is_finite() { before + (took - before) * USUAL } else { took });
 }
@@ -377,6 +415,12 @@ pub(crate) fn advance(main: &Lua, dt: f64) -> Vec<ScriptError> {
     let mut errors = deliver_mail(&vms);
     errors.extend(crate::bindings::step(main, dt));
     for lane in &vms[1..] {
+        let lanes = &host(lane).lanes;
+        let mut held = std::mem::take(&mut *lanes.held.borrow_mut());
+        let mut parallel = lanes.parallel.borrow_mut();
+        held.append(&mut parallel);
+        *parallel = held;
+        drop(parallel);
         errors.extend(crate::bindings::step(lane, dt));
     }
     errors.extend(deliver_mail(&vms));
