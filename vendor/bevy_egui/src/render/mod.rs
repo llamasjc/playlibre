@@ -8,6 +8,7 @@ use crate::{EguiOutput, EguiPixelsPerPoint, EguiRenderOutput};
 use bevy_asset::{Handle, RenderAssetUsages, uuid_handle};
 use bevy_camera::{Camera, Hdr};
 use bevy_ecs::{
+    change_detection::DetectChangesMut,
     component::Component,
     entity::Entity,
     entity_disabling::Disabled,
@@ -99,8 +100,13 @@ pub fn extract_egui_camera_view_system(
         is_disabled,
     ) in &mut q.iter_mut(&mut world)
     {
-        // Move Egui shapes and textures out of the main world into the render one.
-        let egui_render_output = std::mem::take(egui_render_output.as_mut());
+        // The shapes stay, for frames drawn before the next pass.
+        let output = egui_render_output.bypass_change_detection();
+        let egui_render_output = EguiRenderOutput {
+            paint_jobs: output.paint_jobs.clone(),
+            moved: output.moved.clone(),
+            textures_delta: std::mem::take(&mut output.textures_delta),
+        };
 
         // Ignore inactive cameras.
         if !camera.is_active || is_disabled {
@@ -378,6 +384,7 @@ pub(crate) struct PaintCallbackDraw {
 }
 
 pub(crate) struct EguiDraw {
+    pub(crate) first_index: u32,
     pub(crate) vertices_count: usize,
     pub(crate) egui_texture: EguiTextureId,
 }

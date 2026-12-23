@@ -17,7 +17,10 @@ struct Mark {
     /// Where it hangs, going by where `part` really is.
     world: Vec3,
     drawn: egui::Pos2,
+    /// What of it lands on a whole pixel.
+    corner: egui::Pos2,
     zoom: f32,
+    pixels_per_point: f32,
     area: egui::Rect,
 }
 
@@ -36,8 +39,9 @@ fn with_marks<R>(f: impl FnOnce(&mut Marks) -> R) -> R {
     f(MARKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// The batches of each screen that hang over something, and by which mark.
 #[derive(Resource, Default)]
-struct Kept(Vec<(Entity, Vec<egui::ClippedPrimitive>)>);
+struct Kept(Vec<(Entity, Vec<(usize, usize)>)>);
 
 pub fn add(app: &mut App) {
     app.init_resource::<Kept>()
@@ -60,9 +64,22 @@ fn begin(motion: Res<Motion>) {
 
 fn keep(motion: Res<Motion>, mut kept: ResMut<Kept>, outputs: Query<(Entity, &EguiRenderOutput)>) {
     kept.0.clear();
-    if motion.is_on() {
-        kept.0.extend(outputs.iter().map(|(e, o)| (e, o.paint_jobs.clone())));
+    if !motion.is_on() {
+        return;
     }
+    with_marks(|m| {
+        if m.clips.is_empty() {
+            return;
+        }
+        kept.0.extend(outputs.iter().map(|(entity, output)| {
+            let marked = output
+                .paint_jobs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, job)| Some((i, *m.clips.get(&bits(job.clip_rect))?)));
+            (entity, marked.collect())
+        }));
+    });
 }
 
 /// How far from where it is `part` is drawn this frame.
@@ -74,8 +91,13 @@ fn bits(clip: egui::Rect) -> [u32; 4] {
     [clip.min.x, clip.min.y, clip.max.x, clip.max.y].map(f32::to_bits)
 }
 
+pub fn whole_pixels(at: egui::Pos2, pixels_per_point: f32) -> egui::Pos2 {
+    (at * pixels_per_point).round() / pixels_per_point
+}
+
 /// Runs `draw`, which draws something at `drawn` that hangs at `world` over
-/// `part`, so that it follows that place in the frames between.
+/// `part`, so that it follows that place in the frames between. `corner` of
+/// it stays on whole pixels.
 ///
 /// Its shapes are told from the rest by their clip rectangles, made
 /// bigger by less than a hundredth of a pixel.
@@ -84,6 +106,7 @@ pub fn hanging<R>(
     part: Option<InstanceId>,
     world: Vec3,
     drawn: egui::Pos2,
+    corner: egui::Pos2,
     draw: impl FnOnce() -> R,
 ) -> R {
     if !with_marks(|m| m.on) {
@@ -96,7 +119,15 @@ pub fn hanging<R>(
     let end = next();
     with_marks(|m| {
         let index = m.marks.len();
-        m.marks.push(Mark { part, world, drawn, zoom: ctx.zoom_factor(), area: ui.max_rect() });
+        m.marks.push(Mark {
+            part,
+            world,
+            drawn,
+            corner,
+            zoom: ctx.zoom_factor(),
+            pixels_per_point: ctx.pixels_per_point(),
+            area: ui.max_rect(),
+        });
         ctx.graphics_mut(|g| {
             let Some(list) = g.get_mut(layer) else { return };
             for i in start..end {
@@ -119,38 +150,36 @@ fn put_back(
     cameras: Query<(&Camera, &Transform), With<CameraRig>>,
     mut outputs: Query<&mut EguiRenderOutput>,
 ) {
+    if kept.0.iter().all(|(_, marked)| marked.is_empty()) {
+        return;
+    }
     let Some((camera, at)) = cameras.iter().next() else { return };
     let at = GlobalTransform::from(*at);
     with_marks(|m| {
-        let lags: HashMap<InstanceId, Vec3> =
-            if m.marks.is_empty() { HashMap::new() } else { motion.lags().collect() };
+        let lags: HashMap<InstanceId, Vec3> = motion.lags().collect();
         let moves: Vec<Option<egui::Vec2>> = m
             .marks
             .iter()
             .map(|mark| {
                 let lag = mark.part.and_then(|p| lags.get(&p)).copied().unwrap_or_default();
                 let p = camera.world_to_viewport(&at, mark.world + lag).ok()? / mark.zoom;
-                Some(egui::pos2(p.x, p.y) - mark.drawn)
+                let whole = |at| whole_pixels(at, mark.pixels_per_point);
+                let to = mark.corner + (egui::pos2(p.x, p.y) - mark.drawn);
+                Some(whole(to) - whole(mark.corner))
             })
             .collect();
-        for (entity, jobs) in &kept.0 {
+        for (entity, marked) in &kept.0 {
             let Ok(mut output) = outputs.get_mut(*entity) else { continue };
-            output.paint_jobs = jobs
-                .iter()
-                .filter_map(|job| {
-                    let Some(index) = m.clips.get(&bits(job.clip_rect)) else { return Some(job.clone()) };
-                    let by = moves[*index]?;
-                    let mut job = job.clone();
-                    let area = m.marks[*index].area;
-                    if !job.clip_rect.contains_rect(area.shrink(0.5)) {
-                        job.clip_rect = job.clip_rect.translate(by).intersect(area);
-                    }
-                    if let egui::epaint::Primitive::Mesh(mesh) = &mut job.primitive {
-                        mesh.translate(by);
-                    }
-                    Some(job)
-                })
-                .collect();
+            let EguiRenderOutput { paint_jobs, moved, .. } = &mut *output;
+            moved.clear();
+            moved.extend(marked.iter().map(|&(i, mark)| {
+                let to = moves[mark].map(|by| {
+                    let (clip, area) = (paint_jobs[i].clip_rect, m.marks[mark].area);
+                    let whole = clip.contains_rect(area.shrink(0.5));
+                    (by, if whole { clip } else { clip.translate(by).intersect(area) })
+                });
+                (i, to)
+            }));
         }
     });
 }

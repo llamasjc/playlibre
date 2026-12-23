@@ -285,14 +285,34 @@ pub fn overhead_labels(
 ) {
     let painter = ui.painter();
     let area = ui.max_rect();
+    let ppp = ui.ctx().pixels_per_point();
+    let (mut hit, mut boxes) = (None, TextBoxes::default());
     for label in labels {
         let at = bevy::prelude::Vec3::new(label.at.x, label.at.y, label.at.z);
         let Some(p) = to_screen(ui.ctx(), view, at + crate::kept_gui::lag(label.head)) else { continue };
         if !area.contains(p) {
             continue;
         }
-        crate::kept_gui::hanging(ui, Some(label.head), at, p, || overhead_label(painter, label, p));
+        let print = hash(&(&label.name, label.health.map(f32::to_bits), ppp.to_bits()));
+        let spot = crate::kept_gui::whole_pixels(p, ppp);
+        crate::kept_gui::hanging(ui, Some(label.head), at, p, p, || {
+            crate::gui_pieces::hanging(
+                painter,
+                label.head,
+                print,
+                spot,
+                None,
+                &mut hit,
+                &mut boxes,
+                |painter, _, _| overhead_label(painter, label, spot),
+            );
+        });
     }
+}
+
+fn hash(of: &impl std::hash::Hash) -> u64 {
+    use std::hash::BuildHasher;
+    foldhash::fast::FixedState::with_seed(0x51).hash_one(of)
 }
 
 fn overhead_label(painter: &egui::Painter, label: &playlibre_engine::labels::Label, p: Pos2) {
@@ -2598,23 +2618,27 @@ pub fn draw_prompt(
 
 /// Draws every enabled billboard in the world at its part, facing the
 /// camera, and returns the topmost GUI object under the pointer.
-/// How many frames a billboard's "is something in front of it" answer is
-/// kept: each answer is a ray through the world, and a game with a hundred
-/// boards (health bars over every building) spent milliseconds a frame on
-/// them. A board shows or hides at most this many frames late.
-const BLOCKED_FOR: u64 = 6;
+/// How long a billboard's "is something in front of it" answer is kept, in
+/// milliseconds: each answer is a ray through the world, and a game with a
+/// hundred boards (health bars over every building) spent milliseconds a
+/// frame on them. A board shows or hides at most this late.
+const BLOCKED_FOR: u64 = 100;
+
+fn millis(ctx: &egui::Context) -> u64 {
+    (ctx.input(|i| i.time) * 1000.0) as u64
+}
 
 thread_local! {
-    /// Each billboard's last answer, and the frame it was found in.
+    /// Each billboard's last answer, and when it was found.
     static BLOCKED: std::cell::RefCell<std::collections::HashMap<InstanceId, (u64, bool)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Whether something stands in front of a billboard or surface GUI, as
-/// `cast` finds it, kept for [`BLOCKED_FOR`] frames.
-fn blocked_kept(frame: u64, board: InstanceId, cast: impl FnOnce() -> bool) -> bool {
+/// `cast` finds it, kept for [`BLOCKED_FOR`].
+fn blocked_kept(now: u64, board: InstanceId, cast: impl FnOnce() -> bool) -> bool {
     if let Some((then, blocked)) = BLOCKED.with_borrow(|b| b.get(&board).copied())
-        && frame.wrapping_sub(then) < BLOCKED_FOR
+        && now.wrapping_sub(then) < BLOCKED_FOR
     {
         return blocked;
     }
@@ -2622,9 +2646,9 @@ fn blocked_kept(frame: u64, board: InstanceId, cast: impl FnOnce() -> bool) -> b
     BLOCKED.with_borrow_mut(|b| {
         // Boards long gone are let go now and then.
         if b.len() > 4096 {
-            b.retain(|_, (then, _)| frame.wrapping_sub(*then) < BLOCKED_FOR);
+            b.retain(|_, (then, _)| now.wrapping_sub(*then) < BLOCKED_FOR);
         }
-        b.insert(board, (frame, blocked));
+        b.insert(board, (now, blocked));
     });
     blocked
 }
@@ -2632,14 +2656,14 @@ fn blocked_kept(frame: u64, board: InstanceId, cast: impl FnOnce() -> bool) -> b
 /// Whether something solid stands between the eye and a billboard at `at`
 /// on `part` (the part's own model doesn't count).
 fn board_blocked(
-    frame: u64,
+    now: u64,
     tree: &InstanceTree,
     board: InstanceId,
     part: InstanceId,
     at: Vec3,
     eye: bevy::prelude::Vec3,
 ) -> bool {
-    blocked_kept(frame, board, || {
+    blocked_kept(now, board, || {
         let model = tree.parent(part).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model));
         let own =
             |p: InstanceId| p == part || model.is_some_and(|m| tree.is_descendant_of(p, m).unwrap_or(false));
@@ -2665,7 +2689,9 @@ pub fn billboards(
     let eye = gt.translation();
     let right = gt.right().as_vec3();
     let mut hit = None;
+    let now = millis(ui.ctx());
     sizes_on(tree);
+    crate::gui_pieces::begin_hanging(ui.ctx());
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
         // From the whole game's class index, not a walk: a player's screens
@@ -2714,13 +2740,16 @@ pub fn billboards(
             Some(&PropertyValue::Vec2(v)) => egui::vec2(v.x * size.x, -v.y * size.y),
             _ => egui::Vec2::ZERO,
         };
-        let rect = Rect::from_center_size(Pos2::new(centre.x, centre.y) + shift, size);
+        let ppp = ui.ctx().pixels_per_point();
+        let corner = centre + shift - size / 2.0;
+        let size = (size * ppp).round() / ppp;
+        let rect = Rect::from_min_size(crate::kept_gui::whole_pixels(corner, ppp), size);
         if !rect.intersects(area) {
             continue;
         }
         // Hidden behind other parts unless it's always on top.
         if tree.get_bool(board, Property::AlwaysOnTop) != Some(true)
-            && board_blocked(ui.ctx().cumulative_pass_nr(), tree, board, part, at, eye)
+            && board_blocked(now, tree, board, part, at, eye)
         {
             continue;
         }
@@ -2734,18 +2763,24 @@ pub fn billboards(
             );
         }
         print_tree(tree, board);
-        crate::kept_gui::hanging(ui, Some(part), hangs, centre, || {
-            draw_children(
+        let scale = own_scale(tree, board) * px;
+        let print = hash(&(
+            (print_of(board), FONTS.get(), boxes.typing, boxes.navigated, selected),
+            [size.x, size.y, scale, ppp].map(f32::to_bits),
+        ));
+        crate::kept_gui::hanging(ui, Some(part), hangs, centre, corner, || {
+            crate::gui_pieces::hanging(
                 &painter,
-                tree,
                 board,
-                rect,
-                own_scale(tree, board) * px,
+                print,
+                rect.min,
                 pointer,
-                selected,
                 &mut hit,
                 boxes,
-            )
+                |painter, hit, boxes| {
+                    draw_children(painter, tree, board, rect, scale, pointer, selected, hit, boxes);
+                },
+            );
         });
     }
     sizes_off();
@@ -2821,6 +2856,64 @@ pub fn canvas_to_world(face: &bevy::prelude::Transform, canvas: egui::Vec2, at: 
     face.transform_point(local)
 }
 
+/// A surface GUI bent onto its face, and what from.
+struct Bent {
+    flat: Vec<std::sync::Arc<egui::Mesh>>,
+    place: (bevy::prelude::Mat4, bevy::math::Rect, f32),
+    used: u64,
+    /// `None` when some of it is behind the camera.
+    meshes: Option<Vec<std::sync::Arc<egui::Mesh>>>,
+}
+
+thread_local! {
+    static BENT: std::cell::RefCell<foldhash::HashMap<InstanceId, Bent>> = std::cell::RefCell::default();
+}
+
+/// `flat` on `canvas` as seen on `face`, kept until either changes.
+fn bend(
+    projector: &Projector,
+    pass: u64,
+    board: InstanceId,
+    face: &bevy::prelude::Transform,
+    canvas: egui::Vec2,
+    flat: Vec<std::sync::Arc<egui::Mesh>>,
+) -> Option<Vec<std::sync::Arc<egui::Mesh>>> {
+    use bevy::prelude::{Mat4, Vec3 as BVec3};
+    let on_canvas = Mat4::from_translation(BVec3::new(-0.5, 0.5, 0.0))
+        * Mat4::from_scale(BVec3::new(1.0 / canvas.x, -1.0 / canvas.y, 1.0));
+    let seen = Projector {
+        clip_from_world: projector.clip_from_world * face.to_matrix() * on_canvas,
+        viewport: projector.viewport,
+        zoom: projector.zoom,
+    };
+    let place = (seen.clip_from_world, seen.viewport, seen.zoom);
+    use std::sync::Arc;
+    BENT.with_borrow_mut(|kept| {
+        if let Some(bent) = kept.get_mut(&board)
+            && bent.place == place
+            && bent.flat.len() == flat.len()
+            && bent.flat.iter().zip(&flat).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            bent.used = pass;
+            return bent.meshes.clone();
+        }
+        let meshes: Option<Vec<_>> = flat
+            .iter()
+            .map(|mesh| {
+                let mut mesh = egui::Mesh::clone(mesh);
+                for v in &mut mesh.vertices {
+                    let (x, y) = (v.pos.x.clamp(0.0, canvas.x), v.pos.y.clamp(0.0, canvas.y));
+                    v.pos = seen.to_screen(BVec3::new(x, y, 0.0))?;
+                }
+                Some(std::sync::Arc::new(mesh))
+            })
+            .collect();
+        kept.retain(|_, bent| pass.wrapping_sub(bent.used) < 120);
+        kept.insert(board, Bent { flat, place, used: pass, meshes: meshes.clone() });
+        meshes
+    })
+}
+
 /// Draws every surface GUI in the world on its part's face, and returns
 /// the topmost GUI object under the pointer.
 pub fn surfaces(
@@ -2837,7 +2930,9 @@ pub fn surfaces(
     let eye = gt.translation();
     let mut hit = None;
     let projector = Projector::new(ctx, (cam, gt))?;
+    let now = millis(ctx);
     sizes_on(tree);
+    crate::gui_pieces::begin_hanging(ctx);
     for board in tree.descendants_of_class(tree.workspace(), ClassKind::SurfaceGui) {
         let Some((face, canvas)) = surface_canvas(tree, board) else { continue };
         let centre = face.translation;
@@ -2862,7 +2957,7 @@ pub fn surfaces(
             let part = tree.get_ref(board, Property::Adornee).or_else(|| tree.parent(board).ok().flatten());
             let from = Vec3::new(eye.x, eye.y, eye.z);
             let toward = Vec3::new(centre.x, centre.y, centre.z) - from;
-            if blocked_kept(ctx.cumulative_pass_nr(), board, || {
+            if blocked_kept(now, board, || {
                 playlibre_instance::geometry::raycast(tree, from, toward * 0.98, |p| Some(p) != part)
                     .is_some()
             }) {
@@ -2887,16 +2982,22 @@ pub fn surfaces(
         let flat = egui::Painter::new(ctx.clone(), layer, rect);
         let mut scratch = TextBoxes::default();
         print_tree(tree, board);
-        draw_children(
+        let scale = own_scale(tree, board);
+        let print = hash(&(
+            (print_of(board), FONTS.get(), selected),
+            [canvas.x, canvas.y, scale, ctx.pixels_per_point()].map(f32::to_bits),
+        ));
+        crate::gui_pieces::hanging(
             &flat,
-            tree,
             board,
-            rect,
-            own_scale(tree, board),
+            print,
+            Pos2::ZERO,
             on_canvas,
-            selected,
             &mut hit,
             &mut scratch,
+            |flat, hit, boxes| {
+                draw_children(flat, tree, board, rect, scale, on_canvas, selected, hit, boxes);
+            },
         );
         let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
             let list = g.entry(layer);
@@ -2906,25 +3007,20 @@ pub fn surfaces(
             }
             shapes
         });
-        let mut meshes = Vec::new();
-        let mut behind = false;
-        for primitive in ctx.tessellate(shapes, ctx.pixels_per_point()) {
-            let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else { continue };
-            for v in &mut mesh.vertices {
-                let at = Pos2::new(v.pos.x.clamp(0.0, canvas.x), v.pos.y.clamp(0.0, canvas.y));
-                match projector.to_screen(canvas_to_world(&face, canvas, at)) {
-                    Some(p) => v.pos = p,
-                    None => behind = true,
-                }
-            }
-            meshes.push(egui::Shape::mesh(mesh));
-        }
-        if behind {
+        let made = bevy_egui::output::paint_jobs(ctx, shapes, ctx.pixels_per_point());
+        let meshes = made.into_iter().filter_map(|job| match job.primitive {
+            bevy_egui::EguiPrimitive::Mesh(placed) => Some(placed.mesh),
+            bevy_egui::EguiPrimitive::Callback(_) => None,
+        });
+        let Some(meshes) = bend(&projector, ctx.cumulative_pass_nr(), board, &face, canvas, meshes.collect())
+        else {
             continue;
-        }
+        };
         let part = tree.get_ref(board, Property::Adornee).or_else(|| tree.parent(board).ok().flatten());
         if let Some(drawn) = to_screen(ctx, (cam, gt), centre) {
-            crate::kept_gui::hanging(ui, part, centre, drawn, || screen.extend(meshes));
+            crate::kept_gui::hanging(ui, part, centre, drawn, drawn, || {
+                screen.extend(meshes.into_iter().map(egui::Shape::Mesh));
+            });
         }
         if selected == Some(board) {
             let corners = [(0.0, 0.0), (canvas.x, 0.0), (canvas.x, canvas.y), (0.0, canvas.y), (0.0, 0.0)];
@@ -3728,6 +3824,124 @@ mod tests {
             }
         }
         assert!(checked > 500, "most points are in front of the camera: {checked}");
+    }
+
+    /// Billboards, name tags and surface GUIs kept while the camera turns
+    /// come out as if they were drawn anew.
+    #[test]
+    fn what_hangs_in_the_world_is_kept_as_it_moves() {
+        use bevy::prelude::{Camera, GlobalTransform, PerspectiveProjection, Transform, UVec2, default};
+        let mut tree = InstanceTree::new();
+        let workspace = tree.workspace();
+        let root = tree.root();
+        let mut labels = Vec::new();
+        for i in 0..12 {
+            let part = gui(&mut tree, ClassKind::Part, workspace, "Part");
+            let at = Vec3::new(i as f32 * 5.0 - 30.0, (i % 3) as f32 * 4.0, 0.0);
+            set(&mut tree, part, Property::Position, PropertyValue::Vec3(at));
+            set(&mut tree, part, Property::Size, PropertyValue::Vec3(Vec3::new(4.0, 4.0, 1.0)));
+            if i % 4 == 3 {
+                let face = gui(&mut tree, ClassKind::SurfaceGui, part, "Face");
+                set(&mut tree, face, Property::AlwaysOnTop, PropertyValue::Bool(true));
+                let text = gui(&mut tree, ClassKind::TextLabel, face, "Text");
+                set(&mut tree, text, Property::Text, PropertyValue::String(format!("Face {i}")));
+                let size = UDim2::new(1.0, 0.0, 1.0, 0.0);
+                set(&mut tree, text, Property::GuiSize, PropertyValue::UDim2(size));
+                continue;
+            }
+            labels.push(playlibre_engine::labels::Label {
+                humanoid: part,
+                head: part,
+                at,
+                name: Some(format!("Player {i}")),
+                health: Some(0.5),
+            });
+            let board = gui(&mut tree, ClassKind::BillboardGui, part, "Board");
+            set(&mut tree, board, Property::AlwaysOnTop, PropertyValue::Bool(true));
+            set(&mut tree, board, Property::MaxDistance, PropertyValue::Number(1000.0));
+            let size = UDim2::new(0.0, 121.0, 0.0, 41.0);
+            set(&mut tree, board, Property::GuiSize, PropertyValue::UDim2(size));
+            let holder = gui(&mut tree, ClassKind::Frame, board, "Holder");
+            set(&mut tree, holder, Property::ClipsDescendants, PropertyValue::Bool(true));
+            let half = UDim2::new(0.5, 0.0, 1.0, 0.0);
+            set(&mut tree, holder, Property::GuiSize, PropertyValue::UDim2(half));
+            let text = gui(&mut tree, ClassKind::TextButton, holder, "Text");
+            set(&mut tree, text, Property::Text, PropertyValue::String(format!("Tower number {i}")));
+            let wide = UDim2::new(2.0, 0.0, 1.0, 0.0);
+            set(&mut tree, text, Property::GuiSize, PropertyValue::UDim2(wide));
+        }
+        let ctx = egui::Context::default();
+        let draw_at = |turn: f32| {
+            let mut cam = Camera::default();
+            let lens =
+                PerspectiveProjection { fov: 70f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() };
+            cam.computed.clip_from_view = bevy::camera::CameraProjection::get_clip_from_view(&lens);
+            cam.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+                physical_size: UVec2::new(1600, 900),
+                scale_factor: 1.0,
+            });
+            let eye = Transform::from_xyz(0.0, 6.0, -30.0)
+                .looking_at(bevy::prelude::Vec3::new(turn, 2.0, 0.0), bevy::prelude::Vec3::Y);
+            let gt = GlobalTransform::from(eye);
+            let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 900.0));
+            let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
+            let mut boxes = TextBoxes::default();
+            let out = ctx.run_ui(input, |ui| {
+                boxes = TextBoxes::default();
+                surfaces(ui, &tree, (&cam, &gt), None);
+                billboards(ui, &tree, (&cam, &gt), Some(root), None, &mut boxes);
+                overhead_labels(ui, (&cam, &gt), &labels);
+            });
+            let mut drawn: Vec<(Rect, Vec<egui::epaint::Vertex>)> = Vec::new();
+            for job in bevy_egui::output::paint_jobs(&ctx, out.shapes, out.pixels_per_point) {
+                let bevy_egui::EguiPrimitive::Mesh(placed) = job.primitive else { panic!("not a mesh") };
+                let corners: Vec<_> = placed
+                    .mesh
+                    .indices
+                    .iter()
+                    .map(|i| {
+                        let v = placed.mesh.vertices[*i as usize];
+                        egui::epaint::Vertex { pos: v.pos + placed.at, ..v }
+                    })
+                    .collect();
+                // Only what shows.
+                let shown = corners.chunks(3).filter(|t| {
+                    let around = Rect::from_points(&[t[0].pos, t[1].pos, t[2].pos]);
+                    around.intersect(job.clip_rect).size().min_elem() > 0.02
+                });
+                let corners: Vec<_> = shown.flatten().copied().collect();
+                match drawn.last_mut() {
+                    _ if corners.is_empty() => {}
+                    Some((clip, all)) if *clip == job.clip_rect => all.extend(corners),
+                    _ => drawn.push((job.clip_rect, corners)),
+                }
+            }
+            (drawn, boxes.rects, boxes.inputs)
+        };
+        let near = |a: Rect, b: Rect| (a.min - b.min).length() < 0.02 && (a.max - b.max).length() < 0.02;
+        for turn in [0.0, 0.0, 0.0, 0.4, 3.0, 11.0, -14.0, -14.0, 25.0] {
+            let kept = draw_at(turn);
+            crate::gui_pieces::forget();
+            BENT.with_borrow_mut(|b| b.clear());
+            let fresh = draw_at(turn);
+            assert!(kept.1.len() > 5);
+            assert_eq!(kept.0.len(), fresh.0.len(), "at {turn}");
+            for ((clip, a), (fresh_clip, b)) in kept.0.iter().zip(&fresh.0) {
+                assert!(near(*clip, *fresh_clip), "{clip:?} {fresh_clip:?}");
+                assert_eq!(a.len(), b.len(), "at {turn}");
+                for (a, b) in a.iter().zip(b) {
+                    assert!((a.pos - b.pos).length() < 0.02 && a.uv == b.uv && a.color == b.color);
+                }
+            }
+            for (a, b) in kept.1.iter().zip(&fresh.1) {
+                assert!(a.0 == b.0 && near(a.1, b.1));
+            }
+            for (a, b) in kept.2.iter().zip(&fresh.2) {
+                assert!(a.0 == b.0 && (near(a.2, b.2) || a.2 == b.2), "{a:?} {b:?}");
+            }
+            // Kept for the next turn.
+            draw_at(turn);
+        }
     }
 
     /// A camera behind and above the first character in the world, looking

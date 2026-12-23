@@ -1,6 +1,6 @@
 use crate::{
-    EguiContextSettings, EguiManagedTextures, EguiPixelsPerPoint, EguiRenderOutput,
-    EguiUserTextures,
+    EguiContextSettings, EguiManagedTextures, EguiPaintJob, EguiPixelsPerPoint, EguiPrimitive,
+    EguiRenderOutput, EguiUserTextures, PlacedMesh,
     render::{
         DrawCommand, DrawPrimitive, EguiBevyPaintCallback, EguiCameraView, EguiDraw, EguiPipeline,
         EguiPipelineKey, EguiViewTarget, PaintCallbackDraw,
@@ -11,7 +11,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_image::Image;
 use bevy_log as log;
-use bevy_math::{URect, UVec2, Vec2};
+use bevy_math::{URect, UVec2, UVec4, Vec2};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
     RenderApp,
@@ -20,8 +20,9 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
         BindGroup, BindGroupEntry, BindingResource, Buffer, BufferAddress, BufferDescriptor,
-        BufferId, BufferUsages, CachedRenderPipelineId, DynamicUniformBuffer, PipelineCache,
-        SpecializedRenderPipelines,
+        BufferId, BufferUsages, CachedRenderPipelineId, DynamicUniformBuffer, Extent3d, Origin3d,
+        PipelineCache, SamplerId, SpecializedRenderPipelines, TexelCopyBufferLayout,
+        TexelCopyTextureInfo, TextureAspect, TextureViewId,
     },
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -30,6 +31,7 @@ use bevy_render::{
 };
 use bytemuck::cast_slice;
 use itertools::Itertools;
+use std::{ops::Range, sync::Arc};
 use wgpu_types::TextureFormat;
 
 /// Extracted Egui settings.
@@ -48,7 +50,7 @@ impl ExtractResource<RenderApp> for ExtractedEguiManagedTextures {
 }
 
 /// Corresponds to Egui's [`egui::TextureId`].
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EguiTextureId {
     /// Textures allocated via Egui.
     Managed(MainEntity, u64),
@@ -95,11 +97,13 @@ pub struct EguiTransforms {
     pub offsets: HashMap<MainEntity, u32>,
     /// Bind group.
     pub bind_group: Option<(BufferId, BindGroup)>,
+    /// What the buffer holds.
+    written: Vec<(MainEntity, EguiTransform)>,
 }
 
 /// Scale and translation for rendering Egui shapes. Is needed to transform Egui coordinates from
 /// the screen space with the center at (0, 0) to the normalised viewport space.
-#[derive(encase::ShaderType, Default)]
+#[derive(encase::ShaderType, Clone, Copy, Default, PartialEq)]
 pub struct EguiTransform {
     /// Is affected by render target size and [`EguiPixelsPerPoint::pixels_per_point`].
     pub scale: Vec2,
@@ -130,9 +134,7 @@ pub fn prepare_egui_transforms_system(
     pipeline_cache: Res<PipelineCache>,
     egui_pipeline: Res<EguiPipeline>,
 ) -> Result {
-    egui_transforms.buffer.clear();
-    egui_transforms.offsets.clear();
-
+    let mut transforms = Vec::new();
     for (view, camera, egui_camera_view) in render_targets.iter() {
         let Some(target_size) = camera.physical_target_size else {
             continue;
@@ -141,17 +143,25 @@ pub fn prepare_egui_transforms_system(
         let &EguiPixelsPerPoint {
             pixels_per_point: scale_factor,
         } = views.get(egui_camera_view.0)?;
-        let offset = egui_transforms
-            .buffer
-            .push(&EguiTransform::new(target_size.as_vec2(), scale_factor));
-        egui_transforms
-            .offsets
-            .insert(view.retained_view_entity.main_entity, offset);
+        transforms.push((
+            view.retained_view_entity.main_entity,
+            EguiTransform::new(target_size.as_vec2(), scale_factor),
+        ));
+    }
+    if transforms == egui_transforms.written && egui_transforms.bind_group.is_some() {
+        return Ok(());
     }
 
-    egui_transforms
-        .buffer
-        .write_buffer(&render_device, &render_queue);
+    let EguiTransforms {
+        buffer, offsets, ..
+    } = &mut *egui_transforms;
+    buffer.clear();
+    offsets.clear();
+    for (entity, transform) in &transforms {
+        offsets.insert(*entity, buffer.push(transform));
+    }
+    buffer.write_buffer(&render_device, &render_queue);
+    egui_transforms.written = transforms;
 
     if let Some(buffer) = egui_transforms.buffer.buffer() {
         match egui_transforms.bind_group {
@@ -174,55 +184,59 @@ pub fn prepare_egui_transforms_system(
     Ok(())
 }
 
-/// Maps Egui textures to bind groups.
-#[derive(Resource, Deref, DerefMut, Default)]
-pub struct EguiTextureBindGroups(pub HashMap<EguiTextureId, (BindGroup, Option<u32>)>);
+/// What a texture's bind group was made of.
+type TextureKey = (EguiTextureId, TextureViewId, SamplerId);
 
-/// Queues bind groups.
+/// Maps Egui textures to bind groups.
+#[derive(Resource, Default)]
+pub struct EguiTextureBindGroups {
+    /// The groups, and which place in them a texture has.
+    pub groups: HashMap<EguiTextureId, (BindGroup, Option<u32>)>,
+    made_of: Vec<TextureKey>,
+}
+
+/// Makes the bind groups again when a texture was added, changed or removed.
 pub fn queue_bind_groups_system(
-    mut commands: Commands,
+    mut bind_groups: ResMut<EguiTextureBindGroups>,
     egui_textures: ExtractedEguiTextures,
     render_device: Res<RenderDevice>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     pipeline_cache: Res<PipelineCache>,
     egui_pipeline: Res<EguiPipeline>,
+    mut found: Local<Vec<TextureKey>>,
 ) {
-    let egui_texture_iterator = egui_textures.handles().filter_map(|(texture, handle_id)| {
-        let gpu_image = gpu_images.get(handle_id)?;
-        Some((texture, gpu_image))
-    });
+    let textures = || {
+        egui_textures
+            .handles()
+            .filter_map(|(texture, handle_id)| Some((texture, gpu_images.get(handle_id)?)))
+    };
+    found.clear();
+    found.extend(textures().map(|(t, image)| (t, image.texture_view.id(), image.sampler.id())));
+    if *found == bind_groups.made_of {
+        return;
+    }
 
-    let bind_groups = if let Some(bindless) = egui_pipeline.bindless {
+    let layout = pipeline_cache.get_bind_group_layout(&egui_pipeline.texture_bind_group_layout);
+    let groups = &mut bind_groups.groups;
+    groups.clear();
+    if let Some(bindless) = egui_pipeline.bindless {
         let bindless = u32::from(bindless) as usize;
-        let mut bind_groups = HashMap::new();
-
-        let mut texture_array = Vec::new();
-        let mut sampler_array = Vec::new();
-        let mut egui_texture_ids = Vec::new();
-
-        for textures in egui_texture_iterator.chunks(bindless).into_iter() {
-            texture_array.clear();
-            sampler_array.clear();
-            egui_texture_ids.clear();
-
-            for (egui_texture_id, gpu_image) in textures {
-                egui_texture_ids.push(egui_texture_id);
-                // Dereference needed to convert from bevy to wgpu type
-                texture_array.push(&*gpu_image.texture_view);
-                sampler_array.push(&*gpu_image.sampler);
-            }
-
+        for textures in textures().chunks(bindless).into_iter() {
+            let (ids, images): (Vec<_>, Vec<_>) = textures.unzip();
+            // Dereference needed to convert from bevy to wgpu type
+            let views: Vec<_> = images.iter().map(|i| &*i.texture_view).collect();
+            let samplers: Vec<_> = images.iter().map(|i| &*i.sampler).collect();
             let bind_group = render_device.create_bind_group(
                 None,
-                &pipeline_cache.get_bind_group_layout(&egui_pipeline.texture_bind_group_layout),
+                &layout,
                 &[
                     BindGroupEntry {
                         binding: 0,
-                        resource: BindingResource::TextureViewArray(texture_array.as_slice()),
+                        resource: BindingResource::TextureViewArray(&views),
                     },
                     BindGroupEntry {
                         binding: 1,
-                        resource: BindingResource::SamplerArray(sampler_array.as_slice()),
+                        resource: BindingResource::SamplerArray(&samplers),
                     },
                 ],
             );
@@ -230,33 +244,134 @@ pub fn queue_bind_groups_system(
             // Simply assign bind group to egui texture
             // Additional code is not needed because bevy RenderPass set_bind_group
             // removes redundant switching between bind groups
-            for (offset, egui_texture_id) in egui_texture_ids.drain(..).enumerate() {
-                bind_groups.insert(egui_texture_id, (bind_group.clone(), Some(offset as u32)));
+            for (offset, id) in ids.into_iter().enumerate() {
+                groups.insert(id, (bind_group.clone(), Some(offset as u32)));
             }
         }
-        bind_groups
     } else {
-        egui_texture_iterator
-            .map(|(texture, gpu_image)| {
-                let bind_group = render_device.create_bind_group(
-                    None,
-                    &pipeline_cache.get_bind_group_layout(&egui_pipeline.texture_bind_group_layout),
-                    &[
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: BindingResource::TextureView(&gpu_image.texture_view),
-                        },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: BindingResource::Sampler(&gpu_image.sampler),
-                        },
-                    ],
-                );
-                (texture, (bind_group, None::<u32>))
-            })
-            .collect()
-    };
-    commands.insert_resource(EguiTextureBindGroups(bind_groups))
+        for (id, image) in textures() {
+            let bind_group = render_device.create_bind_group(
+                None,
+                &layout,
+                &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&image.texture_view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(&image.sampler),
+                    },
+                ],
+            );
+            groups.insert(id, (bind_group, None));
+        }
+    }
+    bind_groups.made_of = std::mem::take(&mut *found);
+}
+
+/// A piece of a texture that changed.
+#[derive(Clone, Debug)]
+pub struct TexturePiece {
+    image: AssetId<Image>,
+    origin: UVec2,
+    size: UVec2,
+    pixels: Vec<u8>,
+    tries: u32,
+}
+
+/// Pieces of Egui's textures on their way to the graphics card.
+#[derive(Resource, Default, Debug)]
+pub struct EguiTexturePieces(pub Vec<TexturePiece>);
+
+/// Puts `src` into `image` at `pos`, and gives it back as a piece to send on;
+/// `None` when it doesn't fit.
+pub(crate) fn write_piece(
+    id: AssetId<Image>,
+    image: &mut Image,
+    pos: [usize; 2],
+    src: &egui::ColorImage,
+) -> Option<TexturePiece> {
+    let width = image.width() as usize * 4;
+    let (left, row) = (pos[0] * 4, src.width() * 4);
+    if left + row > width || pos[1] + src.height() > image.height() as usize {
+        return None;
+    }
+    let pixels: Vec<u8> = src.pixels.iter().flat_map(|c| c.to_array()).collect();
+    let data = image.data.as_mut()?;
+    if row > 0 {
+        for (y, from) in pixels.chunks_exact(row).enumerate() {
+            let start = (pos[1] + y) * width + left;
+            data.get_mut(start..start + row)?.copy_from_slice(from);
+        }
+    }
+    Some(TexturePiece {
+        image: id,
+        origin: UVec2::new(pos[0] as u32, pos[1] as u32),
+        size: UVec2::new(src.width() as u32, src.height() as u32),
+        pixels,
+        tries: 0,
+    })
+}
+
+/// Hands the changed pieces to the render world.
+pub fn extract_texture_pieces_system(
+    mut world: ResMut<bevy_render::MainWorld>,
+    mut pieces: ResMut<EguiTexturePieces>,
+) {
+    if let Some(mut new) = world.get_resource_mut::<EguiTexturePieces>()
+        && !new.0.is_empty()
+    {
+        pieces.0.append(&mut new.0);
+    }
+}
+
+/// Writes the changed pieces into textures that are on the graphics card.
+/// Those of one that isn't there yet wait for it.
+pub fn write_texture_pieces_system(
+    mut pieces: ResMut<EguiTexturePieces>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    render_queue: Res<RenderQueue>,
+) {
+    if pieces.0.is_empty() {
+        return;
+    }
+    const TRIES: u32 = 300;
+    pieces.0.retain_mut(|piece| {
+        let Some(image) = gpu_images.get(piece.image) else {
+            piece.tries += 1;
+            return piece.tries < TRIES;
+        };
+        let end = piece.origin + piece.size;
+        let size = image.texture_descriptor.size;
+        if piece.size.min_element() == 0 || end.x > size.width || end.y > size.height {
+            return false;
+        }
+        render_queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &image.texture,
+                mip_level: 0,
+                origin: Origin3d {
+                    x: piece.origin.x,
+                    y: piece.origin.y,
+                    z: 0,
+                },
+                aspect: TextureAspect::All,
+            },
+            &piece.pixels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(piece.size.x * 4),
+                rows_per_image: None,
+            },
+            Extent3d {
+                width: piece.size.x,
+                height: piece.size.y,
+                depth_or_array_layers: 1,
+            },
+        );
+        false
+    });
 }
 
 /// Cached Pipeline IDs for the specialized instances of `EguiPipeline`.
@@ -302,17 +417,28 @@ pub struct EguiRenderData(pub(crate) HashMap<MainEntity, EguiRenderTargetData>);
 pub(crate) struct EguiRenderTargetData {
     keep: bool,
     pub(crate) render_entity: RenderEntity,
-    pub(crate) vertex_data: Vec<u8>,
-    pub(crate) vertex_buffer_capacity: usize,
+    /// What the buffers hold.
+    vertex_data: Vec<egui::epaint::Vertex>,
+    vertex_buffer_capacity: usize,
     pub(crate) vertex_buffer: Option<Buffer>,
-    pub(crate) index_data: Vec<u32>,
-    pub(crate) index_buffer_capacity: usize,
+    index_data: Vec<u32>,
+    index_buffer_capacity: usize,
     pub(crate) index_buffer: Option<Buffer>,
     pub(crate) draw_commands: Vec<DrawCommand>,
     pub(crate) postponed_updates: Vec<(egui::Rect, PaintCallbackDraw)>,
     pub(crate) pixels_per_point: f32,
     pub(crate) target_size: UVec2,
     pub(crate) key: Option<EguiPipelineKey>,
+    /// What the buffers were filled from, and for which pixels per point and
+    /// viewport.
+    shown: Option<(Arc<Vec<EguiPaintJob>>, f32, UVec4)>,
+    /// Each job's draw command and which of `parts` it is, if any.
+    jobs: Vec<Option<(usize, usize)>>,
+    parts: Vec<Part>,
+    /// The jobs that aren't where they were made for.
+    moved: Vec<usize>,
+    vertex_changes: Changes,
+    index_changes: Changes,
 }
 
 impl Default for EguiRenderTargetData {
@@ -331,11 +457,322 @@ impl Default for EguiRenderTargetData {
             pixels_per_point: 1.0,
             target_size: UVec2::ZERO,
             key: None,
+            shown: None,
+            jobs: Vec::new(),
+            parts: Vec::new(),
+            moved: Vec::new(),
+            vertex_changes: Changes::default(),
+            index_changes: Changes::default(),
         }
     }
 }
 
-/// Prepares Egui transforms.
+/// Which elements of a buffer have to be sent.
+#[derive(Default)]
+struct Changes(Vec<Range<usize>>);
+
+impl Changes {
+    /// How far apart changes are sent as one, and how many are sent at most.
+    const NEAR: usize = 256;
+    const MOST: usize = 16;
+
+    fn add(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some(last)
+                if range.start <= last.end + Self::NEAR && last.start <= range.end + Self::NEAR =>
+            {
+                last.start = last.start.min(range.start);
+                last.end = last.end.max(range.end);
+            }
+            _ => self.0.push(range),
+        }
+    }
+
+    /// Sends the changes to `buffer`, made anew when `data` has outgrown it.
+    fn send<T: bytemuck::NoUninit>(
+        &mut self,
+        data: &[T],
+        buffer: &mut Option<Buffer>,
+        capacity: &mut usize,
+        (label, usage): (&'static str, BufferUsages),
+        render_device: &RenderDevice,
+        render_queue: &RenderQueue,
+    ) {
+        let bytes: &[u8] = cast_slice(data);
+        if bytes.len() > *capacity {
+            *capacity = bytes.len().next_power_of_two();
+            *buffer = Some(render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: *capacity as BufferAddress,
+                usage: BufferUsages::COPY_DST | usage,
+                mapped_at_creation: false,
+            }));
+            self.0.clear();
+            self.0.push(0..data.len());
+        }
+        if self.0.len() > Self::MOST {
+            let start = self.0.iter().map(|r| r.start).min().unwrap_or(0);
+            let end = self.0.iter().map(|r| r.end).max().unwrap_or(0);
+            self.0.clear();
+            self.0.push(start..end);
+        }
+        if let Some(buffer) = buffer {
+            for range in self.0.drain(..) {
+                let size = std::mem::size_of::<T>();
+                render_queue.write_buffer(
+                    buffer,
+                    (range.start * size) as BufferAddress,
+                    &bytes[range.start * size..range.end * size],
+                );
+            }
+        }
+        self.0.clear();
+    }
+}
+
+/// A mesh in the buffers.
+struct Part {
+    mesh: Arc<egui::Mesh>,
+    at: egui::Vec2,
+    vertex: usize,
+    index: usize,
+    /// Drawn somewhere else than at `at`.
+    moved: bool,
+}
+
+const CHUNK: usize = 256;
+
+/// Makes room for `len` elements at `at`.
+fn make_room<T: Copy + Default>(data: &mut Vec<T>, at: usize, len: usize, changes: &mut Changes) {
+    if data.len() < at + len {
+        // Whatever was past the end is not what's in the buffer there.
+        changes.add(data.len()..at + len);
+        data.resize(at + len, T::default());
+    }
+}
+
+/// Puts the vertices of a mesh, moved by `by`, into `data` and notes the
+/// chunks of them that weren't there already.
+fn put_vertices(
+    data: &mut Vec<egui::epaint::Vertex>,
+    at: usize,
+    new: &[egui::epaint::Vertex],
+    by: egui::Vec2,
+    changes: &mut Changes,
+) {
+    make_room(data, at, new.len(), changes);
+    let olds = data[at..at + new.len()].chunks_mut(CHUNK);
+    if by != egui::Vec2::ZERO {
+        for (old, new) in olds.zip(new.chunks(CHUNK)) {
+            for (old, new) in old.iter_mut().zip(new) {
+                *old = *new;
+                old.pos += by;
+            }
+        }
+        changes.add(at..at + new.len());
+        return;
+    }
+    for (i, (old, new)) in olds.zip(new.chunks(CHUNK)).enumerate() {
+        if cast_slice::<_, u8>(old) != cast_slice::<_, u8>(new) {
+            old.copy_from_slice(new);
+            let start = at + i * CHUNK;
+            changes.add(start..start + new.len());
+        }
+    }
+}
+
+/// [`put_vertices`] for the indices of a mesh whose first vertex is `base`.
+fn put_indices(data: &mut Vec<u32>, at: usize, new: &[u32], base: u32, changes: &mut Changes) {
+    make_room(data, at, new.len(), changes);
+    let olds = data[at..at + new.len()].chunks_mut(CHUNK);
+    for (i, (old, new)) in olds.zip(new.chunks(CHUNK)).enumerate() {
+        let mut other = 0;
+        for (old, new) in old.iter_mut().zip(new) {
+            let new = new + base;
+            other |= *old ^ new;
+            *old = new;
+        }
+        if other != 0 {
+            let start = at + i * CHUNK;
+            changes.add(start..start + new.len());
+        }
+    }
+}
+
+impl EguiRenderTargetData {
+    /// Goes through the jobs of a new pass.
+    fn fill(&mut self, view: &ExtractedView, paint_jobs: &[EguiPaintJob]) {
+        self.draw_commands.clear();
+        self.jobs.clear();
+        self.moved.clear();
+        let (mut count, mut vertices, mut indices) = (0, 0, 0);
+        for EguiPaintJob {
+            clip_rect,
+            primitive,
+        } in paint_jobs
+        {
+            let clip_rect = *clip_rect;
+            let clip_urect = URect {
+                min: UVec2 {
+                    x: (clip_rect.min.x * self.pixels_per_point).round() as u32,
+                    y: (clip_rect.min.y * self.pixels_per_point).round() as u32,
+                },
+                max: UVec2 {
+                    x: (clip_rect.max.x * self.pixels_per_point).round() as u32,
+                    y: (clip_rect.max.y * self.pixels_per_point).round() as u32,
+                },
+            };
+
+            if clip_urect
+                .intersect(URect::new(
+                    view.viewport.x,
+                    view.viewport.y,
+                    view.viewport.x + view.viewport.z,
+                    view.viewport.y + view.viewport.w,
+                ))
+                .is_empty()
+            {
+                self.jobs.push(None);
+                continue;
+            }
+
+            let PlacedMesh { mesh, at } = match primitive {
+                EguiPrimitive::Mesh(mesh) => mesh,
+                EguiPrimitive::Callback(paint_callback) => {
+                    self.jobs.push(None);
+                    let callback = match paint_callback
+                        .callback
+                        .clone()
+                        .downcast::<EguiBevyPaintCallback>()
+                    {
+                        Ok(callback) => callback,
+                        Err(err) => {
+                            log::error!("Unsupported Egui paint callback type: {err:?}");
+                            continue;
+                        }
+                    };
+                    self.draw_commands.push(DrawCommand {
+                        primitive: DrawPrimitive::PaintCallback(PaintCallbackDraw {
+                            callback,
+                            rect: paint_callback.rect,
+                        }),
+                        clip_rect,
+                    });
+                    continue;
+                }
+            };
+
+            let egui_texture = match mesh.texture_id {
+                egui::TextureId::Managed(id) => {
+                    EguiTextureId::Managed(view.retained_view_entity.main_entity, id)
+                }
+                egui::TextureId::User(id) => EguiTextureId::User(id),
+            };
+            match self.draw_commands.last_mut() {
+                Some(DrawCommand {
+                    clip_rect: last,
+                    primitive: DrawPrimitive::Egui(draw),
+                }) if *last == clip_rect && draw.egui_texture == egui_texture => {
+                    draw.vertices_count += mesh.indices.len();
+                }
+                _ => self.draw_commands.push(DrawCommand {
+                    primitive: DrawPrimitive::Egui(EguiDraw {
+                        first_index: indices as u32,
+                        vertices_count: mesh.indices.len(),
+                        egui_texture,
+                    }),
+                    clip_rect,
+                }),
+            }
+            self.jobs.push(Some((self.draw_commands.len() - 1, count)));
+
+            let there = self.parts.get(count).is_some_and(|p| {
+                Arc::ptr_eq(&p.mesh, mesh)
+                    && !p.moved
+                    && (p.at, p.vertex, p.index) == (*at, vertices, indices)
+            });
+            if !there {
+                put_vertices(
+                    &mut self.vertex_data,
+                    vertices,
+                    &mesh.vertices,
+                    *at,
+                    &mut self.vertex_changes,
+                );
+                put_indices(
+                    &mut self.index_data,
+                    indices,
+                    &mesh.indices,
+                    vertices as u32,
+                    &mut self.index_changes,
+                );
+                let part = Part {
+                    mesh: mesh.clone(),
+                    at: *at,
+                    vertex: vertices,
+                    index: indices,
+                    moved: false,
+                };
+                match self.parts.get_mut(count) {
+                    Some(old) => *old = part,
+                    None => self.parts.push(part),
+                }
+            }
+            count += 1;
+            vertices += mesh.vertices.len();
+            indices += mesh.indices.len();
+        }
+        self.parts.truncate(count);
+        self.vertex_data.truncate(vertices);
+        self.index_data.truncate(indices);
+    }
+
+    /// Puts the jobs in `moved` where they are now, and those that were moved
+    /// before and aren't any more back.
+    fn place(
+        &mut self,
+        paint_jobs: &[EguiPaintJob],
+        moved: &[(usize, Option<(egui::Vec2, egui::Rect)>)],
+    ) {
+        let was = std::mem::take(&mut self.moved);
+        for i in was {
+            if !moved.iter().any(|(m, _)| *m == i)
+                && let Some(job) = paint_jobs.get(i)
+            {
+                self.place_one(i, Some((egui::Vec2::ZERO, job.clip_rect)));
+            }
+        }
+        for &(i, to) in moved {
+            self.place_one(i, to);
+            self.moved.push(i);
+        }
+    }
+
+    fn place_one(&mut self, job: usize, to: Option<(egui::Vec2, egui::Rect)>) {
+        let Some(&Some((command, part))) = self.jobs.get(job) else {
+            return;
+        };
+        let Some((by, clip_rect)) = to else {
+            self.draw_commands[command].clip_rect = egui::Rect::ZERO;
+            return;
+        };
+        self.draw_commands[command].clip_rect = clip_rect;
+        let part = &mut self.parts[part];
+        part.moved = by != egui::Vec2::ZERO;
+        put_vertices(
+            &mut self.vertex_data,
+            part.vertex,
+            &part.mesh.vertices,
+            part.at + by,
+            &mut self.vertex_changes,
+        );
+    }
+}
+
+/// Fills the buffers with what changed since the last frame.
 pub fn prepare_egui_render_target_data_system(
     mut render_data: ResMut<EguiRenderData>,
     render_targets: Query<(
@@ -384,128 +821,145 @@ pub fn prepare_egui_render_target_data_system(
             continue;
         }
 
-        let mut index_offset = 0;
+        let paint_jobs = &render_output.paint_jobs;
+        let same = data.shown.as_ref().is_some_and(|(jobs, scale, viewport)| {
+            Arc::ptr_eq(jobs, paint_jobs)
+                && *scale == data.pixels_per_point
+                && *viewport == view.viewport
+        });
+        if !same {
+            data.fill(view, paint_jobs);
+            data.shown = Some((paint_jobs.clone(), data.pixels_per_point, view.viewport));
+        }
+        data.place(paint_jobs, &render_output.moved);
 
-        data.draw_commands.clear();
-        data.vertex_data.clear();
-        data.index_data.clear();
         data.postponed_updates.clear();
-
-        for egui::epaint::ClippedPrimitive {
-            clip_rect,
-            primitive,
-        } in render_output.paint_jobs.as_slice()
-        {
-            let clip_rect = *clip_rect;
-
-            let clip_urect = URect {
-                min: UVec2 {
-                    x: (clip_rect.min.x * data.pixels_per_point).round() as u32,
-                    y: (clip_rect.min.y * data.pixels_per_point).round() as u32,
-                },
-                max: UVec2 {
-                    x: (clip_rect.max.x * data.pixels_per_point).round() as u32,
-                    y: (clip_rect.max.y * data.pixels_per_point).round() as u32,
-                },
-            };
-
-            if clip_urect
-                .intersect(URect::new(
-                    view.viewport.x,
-                    view.viewport.y,
-                    view.viewport.x + view.viewport.z,
-                    view.viewport.y + view.viewport.w,
-                ))
-                .is_empty()
-            {
-                continue;
+        for command in &data.draw_commands {
+            if let DrawPrimitive::PaintCallback(draw) = &command.primitive {
+                data.postponed_updates.push((
+                    command.clip_rect,
+                    PaintCallbackDraw {
+                        callback: draw.callback.clone(),
+                        rect: draw.rect,
+                    },
+                ));
             }
-
-            let mesh = match primitive {
-                egui::epaint::Primitive::Mesh(mesh) => mesh,
-                egui::epaint::Primitive::Callback(paint_callback) => {
-                    let callback = match paint_callback
-                        .callback
-                        .clone()
-                        .downcast::<EguiBevyPaintCallback>()
-                    {
-                        Ok(callback) => callback,
-                        Err(err) => {
-                            log::error!("Unsupported Egui paint callback type: {err:?}");
-                            continue;
-                        }
-                    };
-
-                    data.postponed_updates.push((
-                        clip_rect,
-                        PaintCallbackDraw {
-                            callback: callback.clone(),
-                            rect: paint_callback.rect,
-                        },
-                    ));
-
-                    data.draw_commands.push(DrawCommand {
-                        primitive: DrawPrimitive::PaintCallback(PaintCallbackDraw {
-                            callback,
-                            rect: paint_callback.rect,
-                        }),
-                        clip_rect,
-                    });
-                    continue;
-                }
-            };
-
-            data.vertex_data
-                .extend_from_slice(cast_slice::<_, u8>(mesh.vertices.as_slice()));
-            data.index_data
-                .extend(mesh.indices.iter().map(|i| i + index_offset));
-            index_offset += mesh.vertices.len() as u32;
-
-            let texture_handle = match mesh.texture_id {
-                egui::TextureId::Managed(id) => {
-                    EguiTextureId::Managed(view.retained_view_entity.main_entity, id)
-                }
-                egui::TextureId::User(id) => EguiTextureId::User(id),
-            };
-
-            data.draw_commands.push(DrawCommand {
-                primitive: DrawPrimitive::Egui(EguiDraw {
-                    vertices_count: mesh.indices.len(),
-                    egui_texture: texture_handle,
-                }),
-                clip_rect,
-            });
         }
 
-        if data.vertex_data.len() > data.vertex_buffer_capacity {
-            data.vertex_buffer_capacity = data.vertex_data.len().next_power_of_two();
-            data.vertex_buffer = Some(render_device.create_buffer(&BufferDescriptor {
-                label: Some("egui vertex buffer"),
-                size: data.vertex_buffer_capacity as BufferAddress,
-                usage: BufferUsages::COPY_DST | BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            }));
-        }
+        data.vertex_changes.send(
+            &data.vertex_data,
+            &mut data.vertex_buffer,
+            &mut data.vertex_buffer_capacity,
+            ("egui vertex buffer", BufferUsages::VERTEX),
+            &render_device,
+            &render_queue,
+        );
+        data.index_changes.send(
+            &data.index_data,
+            &mut data.index_buffer,
+            &mut data.index_buffer_capacity,
+            ("egui index buffer", BufferUsages::INDEX),
+            &render_device,
+            &render_queue,
+        );
+    }
+}
 
-        let index_data_size = data.index_data.len() * std::mem::size_of::<u32>();
-        if index_data_size > data.index_buffer_capacity {
-            data.index_buffer_capacity = index_data_size.next_power_of_two();
-            data.index_buffer = Some(render_device.create_buffer(&BufferDescriptor {
-                label: Some("egui index buffer"),
-                size: data.index_buffer_capacity as BufferAddress,
-                usage: BufferUsages::COPY_DST | BufferUsages::INDEX,
-                mapped_at_creation: false,
-            }));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let (vertex_buffer, index_buffer) = match (&data.vertex_buffer, &data.index_buffer) {
-            (Some(vertex), Some(index)) => (vertex, index),
-            _ => {
-                continue;
+    fn job(x: f32, n: usize) -> EguiPaintJob {
+        let mut mesh = egui::Mesh::default();
+        for i in 0..n {
+            let at = egui::pos2(x + i as f32, 0.0);
+            mesh.add_colored_rect(
+                egui::Rect::from_min_size(at, egui::Vec2::splat(1.0)),
+                egui::Color32::RED,
+            );
+        }
+        EguiPaintJob {
+            clip_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(100.0)),
+            primitive: EguiPrimitive::Mesh(PlacedMesh {
+                mesh: Arc::new(mesh),
+                at: egui::vec2(0.0, x),
+            }),
+        }
+    }
+
+    fn view() -> ExtractedView {
+        ExtractedView {
+            retained_view_entity: bevy_render::view::RetainedViewEntity::new(
+                Entity::PLACEHOLDER.into(),
+                None,
+                0,
+            ),
+            clip_from_view: Default::default(),
+            world_from_view: Default::default(),
+            clip_from_world: None,
+            target_format: TextureFormat::Rgba8UnormSrgb,
+            viewport: UVec4::new(0, 0, 100, 100),
+            color_grading: Default::default(),
+            invert_culling: false,
+        }
+    }
+
+    /// The buffer as the graphics card has it, by only the changes.
+    fn send<T: Copy + Default>(card: &mut Vec<T>, data: &[T], changes: &mut Changes) -> usize {
+        card.resize(card.len().max(data.len()), T::default());
+        let mut sent = 0;
+        for r in changes.0.drain(..) {
+            let r = r.start..r.end.min(data.len());
+            sent += r.len();
+            card[r.clone()].copy_from_slice(&data[r]);
+        }
+        sent
+    }
+
+    #[test]
+    fn the_card_gets_only_what_changed() {
+        let mut data = EguiRenderTargetData::default();
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+        let mut pass = |jobs: &[EguiPaintJob], moved: &[(usize, Option<_>)], new: bool| {
+            if new {
+                data.fill(&view(), jobs);
             }
+            data.place(jobs, moved);
+            let sent = send(&mut vertices, &data.vertex_data, &mut data.vertex_changes)
+                + send(&mut indices, &data.index_data, &mut data.index_changes);
+            let mut want = (Vec::new(), Vec::new());
+            for (i, job) in jobs.iter().enumerate() {
+                let EguiPrimitive::Mesh(PlacedMesh { mesh, at }) = &job.primitive else {
+                    unreachable!()
+                };
+                let by = moved
+                    .iter()
+                    .find(|m| m.0 == i)
+                    .and_then(|m| m.1)
+                    .map_or(egui::Vec2::ZERO, |m: (egui::Vec2, egui::Rect)| m.0);
+                let base = want.0.len() as u32;
+                want.1.extend(mesh.indices.iter().map(|i| i + base));
+                want.0
+                    .extend(mesh.vertices.iter().map(|v| egui::epaint::Vertex {
+                        pos: v.pos + (*at + by),
+                        ..*v
+                    }));
+            }
+            assert_eq!(vertices[..want.0.len()], want.0);
+            assert_eq!(indices[..want.1.len()], want.1);
+            sent
         };
-
-        render_queue.write_buffer(vertex_buffer, 0, &data.vertex_data);
-        render_queue.write_buffer(index_buffer, 0, cast_slice(&data.index_data));
+        let all = egui::Rect::EVERYTHING;
+        let a = [job(0.0, 900), job(5.0, 3), job(9.0, 700)];
+        assert!(pass(&a, &[], true) > 9000);
+        assert_eq!(pass(&a, &[], true), 0);
+        let by = egui::vec2(3.0, 4.0);
+        assert!(pass(&a, &[(1, Some((by, all)))], false) < 1000);
+        assert!(pass(&a, &[], false) > 0);
+        pass(&a, &[(0, Some((by, all))), (2, Some((by, all)))], false);
+        pass(&[job(0.0, 2), job(5.0, 30)], &[], true);
+        pass(&a, &[], true);
+        assert!(pass(&[a[0].clone(), job(6.0, 3), a[2].clone()], &[], true) < 1000);
+        pass(&[job(0.0, 900), job(6.0, 3), job(9.0, 700)], &[], true);
     }
 }
