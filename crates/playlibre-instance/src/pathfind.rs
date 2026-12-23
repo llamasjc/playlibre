@@ -78,17 +78,20 @@ struct World {
 
 const BUCKET: f32 = 8.0;
 
+/// Finds the parts that might be in a box.
+pub(crate) type Near<'a> = &'a dyn Fn(Vec3, Vec3) -> Vec<InstanceId>;
+
 fn bucket_of(x: f32, z: f32) -> (i32, i32) {
     ((x / BUCKET).floor() as i32, (z / BUCKET).floor() as i32)
 }
 
 impl World {
     /// The world's parts that might be in the box from `lo` to `hi`.
-    fn new(tree: &InstanceTree, lo: Vec3, hi: Vec3, keep: &dyn Fn(InstanceId) -> bool) -> Self {
+    fn new(tree: &InstanceTree, near: Near, lo: Vec3, hi: Vec3, keep: &dyn Fn(InstanceId) -> bool) -> Self {
         let mut parts = Vec::new();
         let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         let mut huge = Vec::new();
-        for part in tree.parts_near_box(lo, hi) {
+        for part in near(lo, hi) {
             if !tree.class(part).is_ok_and(|c| c.is_a(ClassKind::Part))
                 || tree.get_bool(part, Property::CanCollide) == Some(false)
                 || !keep(part)
@@ -241,7 +244,13 @@ struct Tile {
 }
 
 impl Tile {
-    fn bake(tree: &InstanceTree, key: TileKey, agent: &Agent, keep: &dyn Fn(InstanceId) -> bool) -> Self {
+    fn bake(
+        tree: &InstanceTree,
+        near: Near,
+        key: TileKey,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+    ) -> Self {
         let edge = agent.radius + 4.0 * CELL;
         let span = TILE as f32 * CELL;
         let lo = Vec3::new(
@@ -254,7 +263,7 @@ impl Tile {
             (key.2 + 1) as f32 * BAND + BAND_MARGIN,
             (key.1 + 1) as f32 * span + edge,
         );
-        Self { lo, hi, world: World::new(tree, lo, hi, keep), steps: HashMap::new() }
+        Self { lo, hi, world: World::new(tree, near, lo, hi, keep), steps: HashMap::new() }
     }
 
     fn step(&mut self, ground: &Ground, agent: &Agent, node: Node, dx: i32, dz: i32) -> Landing {
@@ -312,6 +321,7 @@ impl Mesh {
     fn tile(
         &mut self,
         tree: &InstanceTree,
+        near: Near,
         key: TileKey,
         agent: &Agent,
         keep: &dyn Fn(InstanceId) -> bool,
@@ -321,7 +331,7 @@ impl Mesh {
                 self.tiles.clear();
                 self.baked.clear();
             }
-            let tile = Tile::bake(tree, key, agent, keep);
+            let tile = Tile::bake(tree, near, key, agent, keep);
             for &(id, _, low, high) in &tile.world.parts {
                 self.baked.insert(id, (low, high));
             }
@@ -337,6 +347,7 @@ impl Mesh {
     fn search(
         &mut self,
         tree: &InstanceTree,
+        near: Near,
         start: Vec3,
         goal: Vec3,
         agent: Agent,
@@ -347,14 +358,14 @@ impl Mesh {
         let (min_x, max_x) = (sx.min(gx) - MARGIN, sx.max(gx) + MARGIN);
         let (min_z, max_z) = (sz.min(gz) - MARGIN, sz.max(gz) + MARGIN);
         let reach = agent.height + MAX_DROP;
-        let start_ground = self.tile(tree, tile_of(sx, sz, start.y), &agent, keep).world.ground(
+        let start_ground = self.tile(tree, near, tile_of(sx, sz, start.y), &agent, keep).world.ground(
             &ground,
             start.x,
             start.z,
             start.y + agent.step,
             reach,
         )?;
-        let goal_tile = self.tile(tree, tile_of(gx, gz, goal.y), &agent, keep);
+        let goal_tile = self.tile(tree, near, tile_of(gx, gz, goal.y), &agent, keep);
         let goal_ground = goal_tile.world.ground(&ground, goal.x, goal.z, goal.y + agent.step, reach)?;
         // Nowhere to stand at the goal: no need to look everywhere first.
         if !goal_tile.world.room(&ground, middle(gx), goal_ground, middle(gz), &agent) {
@@ -387,7 +398,7 @@ impl Mesh {
                 return None;
             }
             let here = cost[&node];
-            let tile = self.tile(tree, tile_of(node.0, node.1, node.2 as f32 / 4.0), &agent, keep);
+            let tile = self.tile(tree, near, tile_of(node.0, node.1, node.2 as f32 / 4.0), &agent, keep);
             let mut step_to = |dx: i32, dz: i32| -> Landing {
                 let (nx, nz) = (node.0 + dx, node.1 + dz);
                 if nx < min_x || nx > max_x || nz < min_z || nz > max_z {
@@ -500,7 +511,7 @@ pub fn find_path(
     agent: Agent,
     keep: impl Fn(InstanceId) -> bool,
 ) -> Option<Vec<Waypoint>> {
-    Mesh::default().search(tree, start, goal, agent, &keep)
+    Mesh::default().search(tree, &|lo, hi| tree.parts_near_box(lo, hi), start, goal, agent, &keep)
 }
 
 fn agent_key(agent: &Agent) -> [u32; 4] {
@@ -567,9 +578,10 @@ impl std::fmt::Debug for NavMeshes {
 
 impl NavMeshes {
     /// [`find_path`] among everything but characters, on the navmesh.
-    pub fn find_path(
+    pub(crate) fn find_path(
         &mut self,
         tree: &InstanceTree,
+        near: Near,
         start: Vec3,
         goal: Vec3,
         agent: Agent,
@@ -579,7 +591,7 @@ impl NavMeshes {
             self.meshes.clear();
         }
         let mesh = self.meshes.entry(agent_key(&agent)).or_default();
-        mesh.search(tree, start, goal, agent, &|part| !in_character(tree, part))
+        mesh.search(tree, near, start, goal, agent, &|part| !in_character(tree, part))
     }
 
     /// How many tiles are baked, over every agent shape.
@@ -822,7 +834,10 @@ mod tests {
         assert_eq!(Some(&first), path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).as_ref());
         let tiles = tree.nav_tiles();
         assert!(tiles > 1);
-        assert_eq!(tree.find_path(from, to, Agent::default()), Some(first));
+        assert_eq!(tree.find_path(from, to, Agent::default()).as_ref(), Some(&first));
+        let mut index = crate::geometry::PartIndex::new();
+        index.refresh(&tree);
+        assert_eq!(tree.clone().find_path_in(&index, from, to, Agent::default()), Some(first));
         assert_eq!(tree.nav_tiles(), tiles);
 
         // Far off: nothing on the way changes.
@@ -833,14 +848,22 @@ mod tests {
         // The wall goes: only the tiles round it are baked again.
         let mut nav = NavMeshes::default();
         let far = Vec3::new(-40.0, 2.0, 40.0);
-        nav.find_path(&tree, from, to, Agent::default()).unwrap();
-        nav.find_path(&tree, far, far + Vec3::new(2.0, 0.0, 0.0), Agent::default()).unwrap();
+        nav.find_path(&tree, &|lo, hi| tree.parts_near_box(lo, hi), from, to, Agent::default()).unwrap();
+        nav.find_path(
+            &tree,
+            &|lo, hi| tree.parts_near_box(lo, hi),
+            far,
+            far + Vec3::new(2.0, 0.0, 0.0),
+            Agent::default(),
+        )
+        .unwrap();
         let before = nav.tiles();
         tree.set(wall, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
         nav.refresh(&tree);
         let after = nav.tiles();
         assert!(after > 0 && after < before, "{after} {before}");
-        let straight = nav.find_path(&tree, from, to, Agent::default()).unwrap();
+        let straight =
+            nav.find_path(&tree, &|lo, hi| tree.parts_near_box(lo, hi), from, to, Agent::default()).unwrap();
         assert_eq!(straight.len(), 2, "{straight:?}");
         let now = nav.tiles();
         tree.set(wall, Property::Size, PropertyValue::Vec3(Vec3::new(1.0, 10.0, 31.0))).unwrap();
