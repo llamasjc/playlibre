@@ -2579,7 +2579,7 @@ add(methods, "Actor", {
 	end,
 	BindToMessageParallel = function(_, topic, fn)
 		return bind_to_message(topic, function(...)
-			task.desynchronize()
+			task.__desynchronize_message()
 			return fn(...)
 		end)
 	end,
@@ -2587,6 +2587,11 @@ add(methods, "Actor", {
 		task.__actor_send(self, topic, ...)
 	end,
 })
+function L.actor_hears(key_id, topic)
+	local s = store[key_id]
+	local list = s and s.topics and s.topics[topic]
+	return list ~= nil and #list > 0
+end
 -- A message for an Actor reached this VM: its handlers here run.
 function L.actor_receive(key_id, topic, ...)
 	local s = store[key_id]

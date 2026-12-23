@@ -412,6 +412,29 @@ fn time_of(host: &Host, script: &Rc<str>) -> Rc<ScriptTime> {
         .clone()
 }
 
+impl Host {
+    /// Whether this VM hears no events, so it misses none while it is away.
+    pub(crate) fn hears_nothing(&self) -> bool {
+        self.connections.borrow().len() == 0
+            && !self.tag_sets_heard.get()
+            && self.to_client.borrow().is_empty()
+            && self.debug.borrow().is_none()
+    }
+
+    /// The VM is back: its clock goes on from `now`, without the
+    /// instances destroyed meanwhile.
+    pub(crate) fn catch_up(&self, lua: &Lua, now: f64, destroyed: &[Change]) {
+        self.clock.set(now);
+        self.destroys_seen.set(None);
+        forget_destroyed(lua, destroyed);
+    }
+
+    /// Whether anything in this VM is connected to `signal`.
+    pub(crate) fn is_heard(&self, signal: SignalKind) -> bool {
+        self.connections.borrow().by_signal.contains_key(&signal)
+    }
+}
+
 /// Host state stored in the VM's app data.
 pub(crate) struct Host {
     /// How much memory the game's scripts may use (see [`crate::MEMORY_LIMIT`]).
@@ -620,6 +643,7 @@ static WAIT_MARK: u8 = 0;
 /// What `task.desynchronize()` and `task.synchronize()` yield after the wait mark.
 static DESYNC_MARK: u8 = 0;
 static SYNC_MARK: u8 = 0;
+static MESSAGE_MARK: u8 = 0;
 
 fn mark_value(mark: &'static u8) -> Value {
     Value::LightUserData(mlua::LightUserData(std::ptr::from_ref(mark) as *mut std::ffi::c_void))
@@ -694,7 +718,10 @@ fn resume_returning(
     host.current_owner.set(previous_owner);
     // A thread of a script destroyed before the last look (one it didn't
     // find waiting) may have waited or connected again: look again.
-    if owner.is_some() && host.tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner)) {
+    if owner.is_some()
+        && !crate::parallel::active()
+        && host.tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner))
+    {
         host.destroys_seen.set(None);
     }
     match result {
@@ -722,7 +749,8 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
     }
     // Parallel Luau: on in the next parallel phase, or serially
     // right after this one.
-    let queue = if is_mark(yielded.get(1), &DESYNC_MARK) {
+    let message = is_mark(yielded.get(1), &MESSAGE_MARK);
+    let queue = if message || is_mark(yielded.get(1), &DESYNC_MARK) {
         Some(&host.lanes.parallel)
     } else if is_mark(yielded.get(1), &SYNC_MARK) {
         Some(&host.lanes.serial)
@@ -736,6 +764,7 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
             script: script.clone(),
             owner,
             since: host.clock.get(),
+            message,
         });
         return;
     }
@@ -865,6 +894,11 @@ pub(crate) fn resume_job(lua: &Lua, job: crate::lanes::Job) {
     if !owner_alive(&host(lua).tree.borrow(), job.owner) {
         return;
     }
+    run_job(lua, job);
+}
+
+pub(crate) fn run_job(lua: &Lua, job: crate::lanes::Job) {
+    crate::parallel::take_read();
     if let Some(err) = resume(lua, job.thread, job.args, &job.script, job.owner) {
         host(lua).errors.borrow_mut().push(err);
     }
@@ -1160,6 +1194,19 @@ pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<I
                 || soon.contains(id)
         })
         .collect()
+}
+
+/// Every instance a VM that [`hears_nothing`](Host::hears_nothing) holds,
+/// as [`held`] would find them.
+pub(crate) fn holding(lua: &Lua) -> std::collections::HashSet<InstanceId> {
+    let host = host(lua);
+    let mut all = std::collections::HashSet::new();
+    if let Some(cache) = host.instance_cache.borrow().as_ref() {
+        all.extend(cache.pairs::<f64, Value>().flatten().map(|(bits, _)| InstanceId::from_bits(bits as u64)));
+    }
+    all.extend(host.debris.borrow().iter().map(|(d, _)| *d));
+    all.extend(host.tweens.borrow().list.iter().map(|t| t.instance));
+    all
 }
 
 /// A script table holding the objects for `ids`, in order.
@@ -2925,12 +2972,13 @@ fn prelude() -> String {
     format!(
         r#"
         local yield = coroutine.yield
-        local lib, load_module, side, mark, desync_mark, sync_mark, can_desync, in_parallel = ...
+        local lib, load_module, side, mark, desync_mark, sync_mark, message_mark, can_desync, in_parallel = ...
         lib["{wait}"] = function(seconds) return yield(mark, seconds or 0) end
         -- Parallel Luau: under an Actor, the rest of the thread runs in the
         -- next parallel phase (desynchronize), or serially right after it
         -- (synchronize). Elsewhere there is nothing to switch.
         lib.desynchronize = function() if can_desync() then yield(mark, desync_mark) end end
+        lib.__desynchronize_message = function() if can_desync() then yield(mark, message_mark) end end
         lib.synchronize = function() if in_parallel() then yield(mark, sync_mark) end end
         local wait = lib["{wait}"]
         local wait_for_child = function(self, name, timeout)
@@ -3418,6 +3466,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             wait_mark(),
             mark_value(&DESYNC_MARK),
             mark_value(&SYNC_MARK),
+            mark_value(&MESSAGE_MARK),
             lua.create_function(|lua, ()| {
                 Ok(!cfg!(target_arch = "wasm32") && host(lua).lanes.is_lane() && !crate::parallel::active())
             })?,
@@ -3907,7 +3956,7 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
 }
 
 /// Whether the script that owns a thread or connection still exists.
-fn owner_alive(tree: &playlibre_instance::InstanceTree, owner: Option<InstanceId>) -> bool {
+pub(crate) fn owner_alive(tree: &playlibre_instance::InstanceTree, owner: Option<InstanceId>) -> bool {
     owner.is_none_or(|id| tree.exists(id) && !tree.is_destroyed(id).unwrap_or(true))
 }
 
@@ -4107,6 +4156,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
                 script: w.script,
                 owner: w.owner,
                 since: now,
+                message: false,
             });
             continue;
         }

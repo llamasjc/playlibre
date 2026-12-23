@@ -381,3 +381,122 @@ fn long_jobs_sent_together_are_spread_over_steps() {
     }
     assert_eq!(jobs, [(0, "job 1".into()), (0, "job 2".into()), (0, "job 3".into())]);
 }
+
+const LONG_JOBS: &str = r#"
+    local flags = game:GetService("SharedTableRegistry"):GetSharedTable("flags")
+    local actor = script:GetActor()
+    actor:BindToMessageParallel("job", function(kind)
+        local started = os.clock()
+        local seen = "done"
+        if kind == "wait" then
+            while not flags.go and os.clock() - started < 5 do end
+            seen = if flags.go then "went on" else "stuck"
+        else
+            while os.clock() - started < 0.002 do end
+        end
+        if kind == "read" then
+            seen = workspace:GetAttribute("Level") .. " " .. workspace:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, -100, 0)).Instance.Name
+        end
+        task.synchronize()
+        print(kind, seen)
+    end)
+"#;
+
+fn can_leave() -> bool {
+    std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+}
+
+fn play_until(rt: &ScriptRuntime, lines: usize) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..500 {
+        play(rt, 1);
+        seen.extend(rt.take_output().into_iter().map(|l| l.text));
+        if seen.len() >= lines {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    seen
+}
+
+#[test]
+fn the_game_goes_on_during_long_message_jobs() {
+    if !can_leave() {
+        return;
+    }
+    let mut tree = InstanceTree::new();
+    add_actor(&mut tree, "Worker", LONG_JOBS);
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Boss",
+        r#"
+        local flags = game:GetService("SharedTableRegistry"):GetSharedTable("flags")
+        task.wait()
+        workspace.Worker:SendMessage("job", "first")
+        for i = 1, 4 do task.wait() end
+        workspace.Worker:SendMessage("job", "wait")
+        for i = 1, 4 do task.wait() end
+        workspace.Worker:SendMessage("job", "after")
+        flags.go = true
+        "#,
+    );
+    let rt = start(tree);
+    assert_eq!(play_until(&rt, 3), ["first done", "wait went on", "after done"]);
+}
+
+#[test]
+fn a_long_message_job_may_still_read_the_game() {
+    let mut tree = InstanceTree::new();
+    add_actor(&mut tree, "Worker", LONG_JOBS);
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Boss",
+        r#"
+        local floor = Instance.new("Part")
+        floor.Name = "Floor"
+        floor.Anchored = true
+        floor.Parent = workspace
+        workspace:SetAttribute("Level", 7)
+        task.wait()
+        for _, kind in { "first", "read", "read", "last" } do
+            workspace.Worker:SendMessage("job", kind)
+            for i = 1, 4 do task.wait() end
+        end
+        "#,
+    );
+    let rt = start(tree);
+    assert_eq!(play_until(&rt, 4), ["first done", "read 7 Floor", "read 7 Floor", "last done"]);
+}
+
+#[test]
+fn a_game_can_end_during_a_long_message_job() {
+    for kind in ["first", "read"] {
+        let mut tree = InstanceTree::new();
+        let actor = add_actor(&mut tree, "Worker", LONG_JOBS);
+        let workspace = tree.workspace();
+        let boss = format!(
+            r#"
+            workspace:SetAttribute("Level", 1)
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Parent = workspace
+            task.wait()
+            workspace.Worker:SendMessage("job", "first")
+            for i = 1, 3 do task.wait() end
+            while true do
+                workspace.Worker:SendMessage("job", "{kind}")
+                task.wait()
+            end
+            "#
+        );
+        add_script(&mut tree, workspace, "Boss", &boss);
+        let rt = start(tree);
+        play(&rt, 6);
+        rt.tree().borrow_mut().destroy(actor).unwrap();
+        drop(rt);
+    }
+}

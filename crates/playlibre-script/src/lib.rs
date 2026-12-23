@@ -429,8 +429,17 @@ impl ScriptRuntime {
 
     /// Runs `f` in every VM, with the errors each raised.
     fn each(&self, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
-        self.vms()
-            .iter()
+        Self::each_of(self.vms(), f)
+    }
+
+    /// [`each`](Self::each) for the events a VM away with a long job (which
+    /// has nothing connected) can miss.
+    fn each_here(&self, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+        Self::each_of(lanes::vms_here(&self.lua), f)
+    }
+
+    fn each_of(vms: Vec<Lua>, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+        vms.iter()
             .flat_map(|lua| {
                 let mut errors = f(lua);
                 errors.extend(bindings::take_errors(lua));
@@ -453,7 +462,7 @@ impl ScriptRuntime {
     /// alive in a script, or something is connected to its events), so
     /// they must not be freed yet.
     pub fn held(&self, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
-        self.vms().iter().flat_map(|lua| bindings::held(lua, ids)).collect()
+        lanes::held(&self.lua, ids)
     }
 
     /// Runs source code as a new script. Signal handlers it connects stay
@@ -602,12 +611,12 @@ impl ScriptRuntime {
 
     /// Fires `part`'s touch event with `other` as the argument.
     pub fn fire_touched(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_touched(lua, part, other))
+        self.each_here(|lua| bindings::fire_touched(lua, part, other))
     }
 
     /// Fires `part.TouchEnded(other)`.
     pub fn fire_touch_ended(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_touch_ended(lua, part, other))
+        self.each_here(|lua| bindings::fire_touch_ended(lua, part, other))
     }
 
     /// Takes the parts `Part:Break()` was called on since the last call.
@@ -837,7 +846,7 @@ impl ScriptRuntime {
 
     /// Adds the parts with a `Touched` or `TouchEnded` connection to `out`.
     pub fn touch_listeners(&self, out: &mut Vec<InstanceId>) {
-        for lua in self.vms().iter() {
+        for lua in lanes::vms_here(&self.lua).iter() {
             bindings::touch_listeners(lua, out);
         }
     }
@@ -971,7 +980,8 @@ impl ScriptRuntime {
     /// Fires change events (`Changed`, `GetPropertyChangedSignal`,
     /// `ChildAdded`) for changes the host has drained from the tree.
     pub fn fire_changes(&self, changes: &[playlibre_instance::Change]) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_changes(lua, changes))
+        lanes::note_destroyed(&self.lua, changes);
+        self.each_here(|lua| bindings::fire_changes(lua, changes))
     }
 
     /// Fires a text button's click events, as if the player clicked it.
@@ -1379,12 +1389,7 @@ impl ScriptRuntime {
 
     /// Where the parts players drag with Physical DragDetectors should go.
     pub fn drag_goals(&self) -> Vec<DragGoal> {
-        let vms = self.vms();
-        vms.iter()
-            .flat_map(|lua| {
-                bindings::host(lua).world.borrow().drag_goals.values().copied().collect::<Vec<_>>()
-            })
-            .collect()
+        bindings::host(&self.lua).world.borrow().drag_goals.values().copied().collect()
     }
 
     /// A player pressed on (`DragPhase::Start`), dragged over (`Move`) or
@@ -1484,7 +1489,7 @@ impl ScriptRuntime {
 
     /// Takes everything scripts have printed since the last call.
     pub fn take_output(&self) -> Vec<OutputLine> {
-        self.vms().iter().flat_map(bindings::take_output).collect()
+        lanes::vms_here(&self.lua).iter().flat_map(bindings::take_output).collect()
     }
 
     /// The number of live signal connections.

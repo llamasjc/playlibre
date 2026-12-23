@@ -816,10 +816,16 @@ pub(crate) fn actor_receive(
     topic: &str,
     args: &serde_json::Value,
 ) -> mlua::Result<()> {
-    let receive: Function = layer(lua)?.get("actor_receive")?;
+    let layer = layer(lua)?;
+    let key = lua.create_string(actor.to_bits().to_string())?;
+    let topic = lua.create_string(topic)?;
+    if !layer.get::<Function>("actor_hears")?.call::<bool>((&key, &topic))? {
+        return Ok(());
+    }
+    let receive: Function = layer.get("actor_receive")?;
     let mut all = crate::net::decode_args(lua, args)?;
-    all.push_front(Value::String(lua.create_string(topic)?));
-    all.push_front(Value::String(lua.create_string(instance_key(lua, actor))?));
+    all.push_front(Value::String(topic));
+    all.push_front(Value::String(key));
     receive.call::<()>(all)
 }
 
