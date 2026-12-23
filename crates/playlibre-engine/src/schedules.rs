@@ -8,12 +8,10 @@
 
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
-use bevy::app::{
-    FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, RunFixedMainLoop, TransformGizmoRenderStep,
-};
+use bevy::app::{RunFixedMainLoop, TransformGizmoRenderStep};
 use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::schedule::Core3d;
-use bevy::ecs::component::ComponentId;
+use bevy::ecs::message::{MessageRegistry, ShouldUpdateMessages};
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::schedule::{Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor, Wanted};
 use bevy::gizmos::frustum::FrustumGizmoSystems;
@@ -21,6 +19,7 @@ use bevy::post_process::dof::DepthOfField;
 use bevy::prelude::*;
 use bevy::render::renderer::RecordInOrder;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
+use bevy::time::run_fixed_main_schedule;
 
 /// Parts of Bevy that nothing here uses. Each of their systems found that out
 /// again in every frame, and there are over a hundred of them.
@@ -121,20 +120,11 @@ const MAIN_UNUSED: &[&str] = &[
 
 fn choose_main(path: &'static str) -> Wanted {
     let fixed_gizmos = path.starts_with("bevy_gizmos::") && path.ends_with("bevy_time::fixed::Fixed>");
-    if fixed_gizmos || MAIN_UNUSED.iter().any(|part| path.contains(part)) {
+    if fixed_gizmos || path == LAMP_SHADOWS || MAIN_UNUSED.iter().any(|part| path.contains(part)) {
         Wanted::No
-    } else if path == "bevy_light::check_point_light_mesh_visibility" {
-        Wanted::While(any_lamps)
     } else {
         Wanted::Yes
     }
-}
-
-fn any_lamps(world: &World) -> bool {
-    let has = |id: Option<ComponentId>| {
-        id.is_some_and(|id| world.archetypes().iter().any(|a| !a.is_empty() && a.contains(id)))
-    };
-    has(world.component_id::<PointLight>()) || has(world.component_id::<SpotLight>())
 }
 
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
@@ -148,12 +138,7 @@ fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
 /// stays on the main thread anyway.
 pub(crate) fn build_update(app: &mut App) {
     on_one_thread(app.main_mut(), Update);
-    app.edit_schedule(PostUpdate, |schedule| {
-        schedule.set_executor(SingleThreadedExecutor::choosing(|path| match path {
-            LAMP_SHADOWS => Wanted::No,
-            _ => Wanted::Yes,
-        }));
-    });
+    on_one_thread(app.main_mut(), PostUpdate);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.init_resource::<InUse>().add_systems(ExtractSchedule, look_what_is_used);
         render.edit_schedule(ExtractSchedule, |schedule| {
@@ -177,14 +162,16 @@ pub(crate) fn build(app: &mut App) {
     let main = app.main_mut();
     on_one_thread(main, First);
     on_one_thread(main, PreUpdate);
-    on_one_thread(main, SpawnScene);
+    // No scenes are ever spawned, and nothing runs at Bevy's fixed rate.
+    main.edit_schedule(SpawnScene, |schedule| {
+        schedule.set_executor(SingleThreadedExecutor::choosing(|_| Wanted::No));
+    });
+    let _ = main.remove_systems_in_set(RunFixedMainLoop, run_fixed_main_schedule, RemoveSystemsOnly);
+    // (Messages would wait for it before they are dropped.)
+    if let Some(mut messages) = main.world_mut().get_resource_mut::<MessageRegistry>() {
+        messages.should_update = ShouldUpdateMessages::Always;
+    }
     on_one_thread(main, Last);
-    on_one_thread(main, RunFixedMainLoop);
-    on_one_thread(main, FixedFirst);
-    on_one_thread(main, FixedPreUpdate);
-    on_one_thread(main, FixedUpdate);
-    on_one_thread(main, FixedPostUpdate);
-    on_one_thread(main, FixedLast);
     let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
     if THREADED {
         return;
@@ -217,6 +204,7 @@ pub(crate) fn build(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use bevy::app::RunFixedMainLoop;
     use bevy::core_pipeline::schedule::Core3d;
     use bevy::prelude::*;
     use bevy::render::{ExtractSchedule, Render, RenderApp};
@@ -244,6 +232,18 @@ mod tests {
         .insert_non_send(EngineState::new(InstanceTree::new()))
         .add_plugins((EnginePlugin, RenderPlugin));
         app.finish();
+        assert!(
+            app.get_schedule(RunFixedMainLoop)
+                .unwrap()
+                .graph()
+                .systems
+                .iter()
+                .all(|(_, system, _)| { !system.path().contains("run_fixed_main_schedule") })
+        );
+        app.world_mut().write_message(AppExit::Success);
+        app.world_mut().run_schedule(First);
+        app.world_mut().run_schedule(First);
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
         let schedules = app.sub_app(RenderApp).world().resource::<Schedules>();
         let mut paths = Vec::new();
         for schedule in [schedules.get(ExtractSchedule), schedules.get(Render), schedules.get(Core3d)] {
