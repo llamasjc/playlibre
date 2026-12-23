@@ -790,6 +790,9 @@ impl InstanceTree {
     /// ([`StarterPlayerScripts`](ClassKind::StarterPlayerScripts) or
     /// [`StarterCharacterScripts`](ClassKind::StarterCharacterScripts)).
     pub fn starter_scripts(&self, class: ClassKind) -> Option<InstanceId> {
+        if !matches!(class, ClassKind::StarterPlayerScripts | ClassKind::StarterCharacterScripts) {
+            return None;
+        }
         let starter = self.service(ClassKind::StarterPlayer)?;
         self.find_first_child_of_class(starter, class).ok().flatten()
     }

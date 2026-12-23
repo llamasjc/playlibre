@@ -282,6 +282,10 @@ impl<'de> Visitor<'de> for RawVisitor {
             match x {
                 Raw::Number(n) if len < 4 => xs[len] = n as f32,
                 Raw::Whole(n) if len < 4 => xs[len] = n as f32,
+                Raw::Text(word) if len < 4 => match place::endless_from_word(&word) {
+                    Some(n) => xs[len] = n as f32,
+                    None => ok = false,
+                },
                 _ => ok = false,
             }
             len += 1;
@@ -319,6 +323,7 @@ fn value_of(property: Property, raw: Raw) -> Option<PropertyValue> {
         "number" => match raw {
             Raw::Number(n) => PropertyValue::Number(n),
             Raw::Whole(n) => PropertyValue::Number(n as f64),
+            Raw::Text(word) => PropertyValue::Number(place::endless_from_word(&word)?),
             _ => return None,
         },
         "string" => match raw {
@@ -327,6 +332,9 @@ fn value_of(property: Property, raw: Raw) -> Option<PropertyValue> {
         },
         "Vec3" => {
             let [x, y, z, _] = floats(3)?;
+            if ![x, y, z].iter().all(|n| n.is_finite()) && !place::may_be_endless(property) {
+                return None;
+            }
             PropertyValue::Vec3(Vec3::new(x, y, z))
         }
         "Color3" => {
