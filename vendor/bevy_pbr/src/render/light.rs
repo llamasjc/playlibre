@@ -2609,10 +2609,6 @@ pub(crate) fn specialize_shadows(
         pending_shadow_queues.expire_stale_views(&all_shadow_views);
     }
 
-    let depth_clip_control_supported = world
-        .resource::<PrepassPipeline>()
-        .depth_clip_control_supported;
-
     for item in work_items.drain(..) {
         let Some(prepass_specialize) = item.properties.prepass_specialize else {
             continue;
@@ -2624,14 +2620,9 @@ pub(crate) fn specialize_shadows(
             material_key: item.properties.material_key.clone(),
         };
 
-        let emulate_unclipped_depth = item
-            .mesh_key
-            .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
-            && !depth_clip_control_supported;
         let is_depth_only_opaque = !item
             .mesh_key
-            .intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
-            && !emulate_unclipped_depth;
+            .intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL);
         let draw_function = if is_depth_only_opaque {
             item.properties
                 .get_draw_function(ShadowsDepthOnlyDrawFunction)
