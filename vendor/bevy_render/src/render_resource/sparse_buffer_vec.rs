@@ -96,11 +96,7 @@ const SPARSE_BUFFER_UPDATE_WORKGROUP_SIZE: u32 = 256;
 
 /// The fraction of the buffer that may be changed before we fall back to full
 /// reupload.
-///
-/// This is set to 15% by default. This was obtained experimentally by testing
-/// very large scenes and roughly matches the values used by other engines that
-/// perform sparse buffer updates.
-const SPARSE_UPLOAD_THRESHOLD: f64 = 0.15;
+const SPARSE_UPLOAD_THRESHOLD: f64 = 0.5;
 
 /// The WebGPU limit on the number of workgroups that can be dispatched.
 const MAX_WORKGROUPS: u32 = 65535;
