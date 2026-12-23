@@ -1078,8 +1078,9 @@ pub(crate) fn enum_items(lua: &Lua) -> mlua::Result<Table> {
     Ok(t)
 }
 
-pub(crate) fn enum_key(item: EnumValue) -> i64 {
-    item.kind() as i64 * 65_536 + item.index() as i64
+/// Its key there. Lua's integers are 32 bits on 32-bit phones and in browsers.
+pub(crate) fn enum_key(item: EnumValue) -> mlua::ffi::lua_Integer {
+    item.kind() as mlua::ffi::lua_Integer * 65_536 + item.index() as mlua::ffi::lua_Integer
 }
 
 pub(crate) fn enum_item(lua: &Lua, item: EnumValue) -> mlua::Result<Value> {
