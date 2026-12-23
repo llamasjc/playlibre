@@ -130,6 +130,13 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          # For ARM, LLVM looks for repeated machine code to share between
+          # functions, and to do so it keeps the machine code of the whole
+          # program in memory at once. With fat LTO that ran the runner out of
+          # memory and it was shut down (exit code 143). It only shares code
+          # in functions marked as built for size, so this costs next to nothing.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
         run: |
           cargo build --locked --profile dist -p playlibre --target ${{ matrix.target }}
 
