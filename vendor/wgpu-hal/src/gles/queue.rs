@@ -5,9 +5,14 @@ use core::sync::atomic::Ordering;
 use arrayvec::ArrayVec;
 use glow::HasContext;
 
-use super::{conv::is_layered_target, lock, Command as C, PrivateCapabilities};
+use super::{
+    bound::{Attribute, Blend, Bound},
+    conv::is_layered_target,
+    lock, Command as C, PrivateCapabilities,
+};
 
 const DEBUG_ID: u32 = 0;
+const DEPTH_STENCIL_BIT: u32 = 1 << 31;
 
 fn extract_marker<'a>(data: &'a [u8], range: &core::ops::Range<u32>) -> &'a str {
     core::str::from_utf8(&data[range.start as usize..range.end as usize]).unwrap()
@@ -85,21 +90,21 @@ impl super::Queue {
         }
     }
 
-    unsafe fn reset_state(&self, gl: &glow::Context) {
-        unsafe { gl.use_program(None) };
+    unsafe fn reset_state(&self, gl: &glow::Context, bound: &mut Bound) {
+        unsafe { bound.program(gl, None) };
         unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
-        unsafe { gl.disable(glow::DEPTH_TEST) };
-        unsafe { gl.disable(glow::STENCIL_TEST) };
-        unsafe { gl.disable(glow::SCISSOR_TEST) };
-        unsafe { gl.disable(glow::BLEND) };
-        unsafe { gl.disable(glow::CULL_FACE) };
-        unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
-        unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
+        unsafe { bound.cap(gl, glow::DEPTH_TEST, false) };
+        unsafe { bound.cap(gl, glow::STENCIL_TEST, false) };
+        unsafe { bound.cap(gl, glow::SCISSOR_TEST, false) };
+        unsafe { bound.cap(gl, glow::BLEND, false) };
+        unsafe { bound.cap(gl, glow::CULL_FACE, false) };
+        unsafe { bound.cap(gl, glow::POLYGON_OFFSET_FILL, false) };
+        unsafe { bound.cap(gl, glow::SAMPLE_ALPHA_TO_COVERAGE, false) };
         if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
-            unsafe { gl.disable(glow::DEPTH_CLAMP) };
+            unsafe { bound.cap(gl, glow::DEPTH_CLAMP, false) };
         }
 
-        unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None) };
+        unsafe { bound.index_buffer(gl, None) };
         let mut current_index_buffer = self.current_index_buffer.lock();
         *current_index_buffer = None;
     }
@@ -195,7 +200,28 @@ impl super::Queue {
         command: &C,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] data_bytes: &[u8],
         queries: &[glow::Query],
+        bound: &mut Bound,
     ) {
+        match *command {
+            C::Draw { .. }
+            | C::DrawIndexed { .. }
+            | C::DrawIndirect { .. }
+            | C::DrawIndexedIndirect { .. } => {
+                unsafe { bound.drop_attributes(gl) };
+            }
+            C::Dispatch(_)
+            | C::DispatchIndirect { .. }
+            | C::ClearBuffer { .. }
+            | C::CopyBufferToBuffer { .. }
+            | C::CopyTextureToTexture { .. }
+            | C::CopyBufferToTexture { .. }
+            | C::CopyTextureToBuffer { .. }
+            | C::CopyQueryResults { .. }
+            | C::BufferBarrier(..) => bound.forget(),
+            #[cfg(webgl)]
+            C::CopyExternalImageToTexture { .. } => bound.forget(),
+            _ => {}
+        }
         match *command {
             C::Draw {
                 topology,
@@ -222,7 +248,7 @@ impl super::Queue {
                     }
                 } else {
                     unsafe {
-                        gl.uniform_1_u32(first_instance_location.as_ref(), first_instance);
+                        bound.first_instance(gl, first_instance_location.as_ref(), first_instance);
                     }
 
                     // Don't use `gl.draw_arrays` for `instance_count == 1`.
@@ -266,7 +292,9 @@ impl super::Queue {
                         )
                     }
                 } else {
-                    unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), first_instance) };
+                    unsafe {
+                        bound.first_instance(gl, first_instance_location.as_ref(), first_instance)
+                    };
 
                     if base_vertex == 0 {
                         unsafe {
@@ -994,7 +1022,7 @@ impl super::Queue {
                 }
             }
             C::SetIndexBuffer(buffer) => {
-                unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer)) };
+                unsafe { bound.index_buffer(gl, Some(buffer)) };
                 let mut current_index_buffer = self.current_index_buffer.lock();
                 *current_index_buffer = Some(buffer);
             }
@@ -1109,16 +1137,22 @@ impl super::Queue {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
-                    unsafe {
-                        gl.framebuffer_texture_2d(
-                            glow::DRAW_FRAMEBUFFER,
-                            glow::DEPTH_STENCIL_ATTACHMENT,
-                            glow::TEXTURE_2D,
-                            None,
-                            0,
-                        )
-                    };
+                    let attached = self.attached.swap(0, Ordering::Relaxed);
+                    if attached & DEPTH_STENCIL_BIT != 0 {
+                        unsafe {
+                            gl.framebuffer_texture_2d(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::DEPTH_STENCIL_ATTACHMENT,
+                                glow::TEXTURE_2D,
+                                None,
+                                0,
+                            )
+                        };
+                    }
                     for i in 0..self.shared.limits.max_color_attachments {
+                        if attached & (1 << i) == 0 {
+                            continue;
+                        }
                         let target = glow::COLOR_ATTACHMENT0 + i;
                         unsafe {
                             gl.framebuffer_texture_2d(
@@ -1131,12 +1165,13 @@ impl super::Queue {
                         };
                     }
                 }
-                unsafe { gl.color_mask(true, true, true, true) };
-                unsafe { gl.depth_mask(true) };
+                unsafe { bound.color_mask(gl, [true; 4]) };
+                unsafe { bound.depth_mask(gl, true) };
                 unsafe { gl.stencil_mask(!0) };
-                unsafe { gl.disable(glow::DEPTH_TEST) };
-                unsafe { gl.disable(glow::STENCIL_TEST) };
-                unsafe { gl.disable(glow::SCISSOR_TEST) };
+                bound.forget_stencil();
+                unsafe { bound.cap(gl, glow::DEPTH_TEST, false) };
+                unsafe { bound.cap(gl, glow::STENCIL_TEST, false) };
+                unsafe { bound.cap(gl, glow::SCISSOR_TEST, false) };
             }
             C::BindAttachment {
                 attachment,
@@ -1144,6 +1179,13 @@ impl super::Queue {
                 depth_slice,
                 sample_count,
             } => {
+                let bit = match attachment {
+                    glow::DEPTH_ATTACHMENT
+                    | glow::STENCIL_ATTACHMENT
+                    | glow::DEPTH_STENCIL_ATTACHMENT => DEPTH_STENCIL_BIT,
+                    color => 1 << (color - glow::COLOR_ATTACHMENT0),
+                };
+                self.attached.fetch_or(bit, Ordering::Relaxed);
                 unsafe {
                     self.set_attachment(
                         gl,
@@ -1218,6 +1260,7 @@ impl super::Queue {
                     && is_srgb
                 {
                     unsafe { self.perform_shader_clear(gl, draw_buffer, *color) };
+                    bound.forget();
                 } else {
                     unsafe { gl.clear_buffer_f32_slice(glow::COLOR, draw_buffer, color) };
                 }
@@ -1329,7 +1372,7 @@ impl super::Queue {
             }
             C::SetScissor(ref rect) => {
                 unsafe { gl.scissor(rect.x, rect.y, rect.w, rect.h) };
-                unsafe { gl.enable(glow::SCISSOR_TEST) };
+                unsafe { bound.cap(gl, glow::SCISSOR_TEST, true) };
             }
             C::SetStencilFunc {
                 face,
@@ -1337,25 +1380,38 @@ impl super::Queue {
                 reference,
                 read_mask,
             } => {
-                unsafe { gl.stencil_func_separate(face, function, reference as i32, read_mask) };
+                unsafe { bound.stencil_func(gl, face, function, reference, read_mask) };
             }
             C::SetStencilOps {
                 face,
                 write_mask,
                 ref ops,
             } => {
-                unsafe { gl.stencil_mask_separate(face, write_mask) };
-                unsafe { gl.stencil_op_separate(face, ops.fail, ops.depth_fail, ops.pass) };
+                unsafe { bound.stencil_ops(gl, face, write_mask, ops) };
             }
             C::SetVertexAttribute {
                 buffer,
                 ref buffer_desc,
                 attribute_desc: ref vat,
             } => {
-                unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
-                unsafe { gl.enable_vertex_attrib_array(vat.location) };
+                if let Some(buffer) = buffer {
+                    let to = Attribute {
+                        buffer,
+                        count: vat.format_desc.element_count,
+                        format: vat.format_desc.element_format,
+                        integer: matches!(
+                            vat.format_desc.attrib_kind,
+                            super::VertexAttribKind::Integer
+                        ),
+                        stride: buffer_desc.stride,
+                        offset: vat.offset,
+                        step: buffer_desc.step as u32,
+                    };
+                    unsafe { bound.attribute(gl, vat.location, to) };
+                } else {
+                    unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, None) };
+                    unsafe { gl.enable_vertex_attrib_array(vat.location) };
 
-                if buffer.is_none() {
                     match vat.format_desc.attrib_kind {
                         super::VertexAttribKind::Float => unsafe {
                             gl.vertex_attrib_format_f32(
@@ -1379,33 +1435,10 @@ impl super::Queue {
                     //Note: there is apparently a bug on AMD 3500U:
                     // this call is ignored if the current array is disabled.
                     unsafe { gl.vertex_attrib_binding(vat.location, vat.buffer_index) };
-                } else {
-                    match vat.format_desc.attrib_kind {
-                        super::VertexAttribKind::Float => unsafe {
-                            gl.vertex_attrib_pointer_f32(
-                                vat.location,
-                                vat.format_desc.element_count,
-                                vat.format_desc.element_format,
-                                true, // always normalized
-                                buffer_desc.stride as i32,
-                                vat.offset as i32,
-                            )
-                        },
-                        super::VertexAttribKind::Integer => unsafe {
-                            gl.vertex_attrib_pointer_i32(
-                                vat.location,
-                                vat.format_desc.element_count,
-                                vat.format_desc.element_format,
-                                buffer_desc.stride as i32,
-                                vat.offset as i32,
-                            )
-                        },
-                    }
-                    unsafe { gl.vertex_attrib_divisor(vat.location, buffer_desc.step as u32) };
                 }
             }
             C::UnsetVertexAttribute(location) => {
-                unsafe { gl.disable_vertex_attrib_array(location) };
+                bound.unused_attribute(location);
             }
             C::SetVertexBuffer {
                 index,
@@ -1423,53 +1456,53 @@ impl super::Queue {
                 };
             }
             C::SetDepth(ref depth) => {
-                unsafe { gl.depth_func(depth.function) };
-                unsafe { gl.depth_mask(depth.mask) };
+                unsafe { bound.depth_func(gl, depth.function) };
+                unsafe { bound.depth_mask(gl, depth.mask) };
             }
             C::SetDepthBias(bias) => {
                 if bias.is_enabled() {
-                    unsafe { gl.enable(glow::POLYGON_OFFSET_FILL) };
+                    unsafe { bound.cap(gl, glow::POLYGON_OFFSET_FILL, true) };
                     unsafe { gl.polygon_offset(bias.slope_scale, bias.constant as f32) };
                 } else {
-                    unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
+                    unsafe { bound.cap(gl, glow::POLYGON_OFFSET_FILL, false) };
                 }
             }
             C::ConfigureDepthStencil(aspects) => {
                 if aspects.contains(crate::FormatAspects::DEPTH) {
-                    unsafe { gl.enable(glow::DEPTH_TEST) };
+                    unsafe { bound.cap(gl, glow::DEPTH_TEST, true) };
                 } else {
-                    unsafe { gl.disable(glow::DEPTH_TEST) };
+                    unsafe { bound.cap(gl, glow::DEPTH_TEST, false) };
                 }
                 if aspects.contains(crate::FormatAspects::STENCIL) {
-                    unsafe { gl.enable(glow::STENCIL_TEST) };
+                    unsafe { bound.cap(gl, glow::STENCIL_TEST, true) };
                 } else {
-                    unsafe { gl.disable(glow::STENCIL_TEST) };
+                    unsafe { bound.cap(gl, glow::STENCIL_TEST, false) };
                 }
             }
             C::SetAlphaToCoverage(enabled) => {
                 if enabled {
-                    unsafe { gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
+                    unsafe { bound.cap(gl, glow::SAMPLE_ALPHA_TO_COVERAGE, true) };
                 } else {
-                    unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
+                    unsafe { bound.cap(gl, glow::SAMPLE_ALPHA_TO_COVERAGE, false) };
                 }
             }
             C::SetProgram(program) => {
-                unsafe { gl.use_program(Some(program)) };
+                unsafe { bound.program(gl, Some(program)) };
             }
             C::SetPrimitive(ref state) => {
-                unsafe { gl.front_face(state.front_face) };
+                unsafe { bound.front_face(gl, state.front_face) };
                 if state.cull_face != 0 {
-                    unsafe { gl.enable(glow::CULL_FACE) };
-                    unsafe { gl.cull_face(state.cull_face) };
+                    unsafe { bound.cap(gl, glow::CULL_FACE, true) };
+                    unsafe { bound.cull_face(gl, state.cull_face) };
                 } else {
-                    unsafe { gl.disable(glow::CULL_FACE) };
+                    unsafe { bound.cap(gl, glow::CULL_FACE, false) };
                 }
                 if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
                     //Note: this is a bit tricky, since we are controlling the clip, not the clamp.
                     if state.unclipped_depth {
-                        unsafe { gl.enable(glow::DEPTH_CLAMP) };
+                        unsafe { bound.cap(gl, glow::DEPTH_CLAMP, true) };
                     } else {
-                        unsafe { gl.disable(glow::DEPTH_CLAMP) };
+                        unsafe { bound.cap(gl, glow::DEPTH_CLAMP, false) };
                     }
                 }
                 // POLYGON_MODE_LINE also implies POLYGON_MODE_POINT
@@ -1486,6 +1519,7 @@ impl super::Queue {
             } => {
                 use wgt::ColorWrites as Cw;
                 if let Some(index) = draw_buffer_index {
+                    bound.forget_blending();
                     unsafe {
                         gl.color_mask_draw_buffer(
                             index,
@@ -1525,36 +1559,25 @@ impl super::Queue {
                     }
                 } else {
                     unsafe {
-                        gl.color_mask(
-                            mask.contains(Cw::RED),
-                            mask.contains(Cw::GREEN),
-                            mask.contains(Cw::BLUE),
-                            mask.contains(Cw::ALPHA),
+                        bound.color_mask(
+                            gl,
+                            [Cw::RED, Cw::GREEN, Cw::BLUE, Cw::ALPHA].map(|c| mask.contains(c)),
                         )
                     };
                     if let Some(ref blend) = *blend {
-                        unsafe { gl.enable(glow::BLEND) };
-                        if blend.color != blend.alpha {
-                            unsafe {
-                                gl.blend_equation_separate(
-                                    blend.color.equation,
-                                    blend.alpha.equation,
-                                )
-                            };
-                            unsafe {
-                                gl.blend_func_separate(
-                                    blend.color.src,
-                                    blend.color.dst,
-                                    blend.alpha.src,
-                                    blend.alpha.dst,
-                                )
-                            };
-                        } else {
-                            unsafe { gl.blend_equation(blend.color.equation) };
-                            unsafe { gl.blend_func(blend.color.src, blend.color.dst) };
-                        }
+                        unsafe { bound.cap(gl, glow::BLEND, true) };
+                        let (color, alpha) = (&blend.color, &blend.alpha);
+                        unsafe {
+                            bound.blend(
+                                gl,
+                                Blend {
+                                    equation: [color.equation, alpha.equation],
+                                    func: [color.src, color.dst, alpha.src, alpha.dst],
+                                },
+                            )
+                        };
                     } else {
-                        unsafe { gl.disable(glow::BLEND) };
+                        unsafe { bound.cap(gl, glow::BLEND, false) };
                     }
                 }
             }
@@ -1565,10 +1588,10 @@ impl super::Queue {
                 offset,
                 size,
             } => {
-                unsafe { gl.bind_buffer_range(target, slot, Some(buffer), offset, size) };
+                unsafe { bound.buffer_range(gl, target, slot, buffer, offset, size) };
             }
             C::BindSampler(texture_index, sampler) => {
-                unsafe { gl.bind_sampler(texture_index, sampler) };
+                unsafe { bound.sampler(gl, texture_index, sampler) };
             }
             C::BindTexture {
                 slot,
@@ -1577,17 +1600,24 @@ impl super::Queue {
                 aspects,
                 ref mip_levels,
             } => {
-                unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
-                unsafe { gl.bind_texture(target, Some(texture)) };
-
                 let levels = (mip_levels.start, mip_levels.end - 1);
-                if self.shared.texture_levels.lock().insert(texture, levels) != Some(levels) {
+                if unsafe { bound.texture(gl, slot, target, texture, levels) }
+                    && self.shared.texture_levels.lock().insert(texture, levels) != Some(levels)
+                {
                     unsafe {
                         gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, levels.0 as i32)
                     };
-                    unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, levels.1 as i32) };
+                    unsafe {
+                        gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, levels.1 as i32)
+                    };
                 }
 
+                if !matches!(
+                    aspects,
+                    crate::FormatAspects::DEPTH | crate::FormatAspects::STENCIL
+                ) {
+                    return;
+                }
                 let version = gl.version();
                 let is_min_es_3_1 = version.is_embedded && (version.major, version.minor) >= (3, 1);
                 let is_min_4_3 = !version.is_embedded && (version.major, version.minor) >= (4, 3);
@@ -1598,6 +1628,7 @@ impl super::Queue {
                         _ => None,
                     };
                     if let Some(mode) = mode {
+                        unsafe { bound.active_texture(gl, slot) };
                         unsafe {
                             gl.tex_parameter_i32(
                                 target,
@@ -1905,12 +1936,13 @@ impl crate::Queue for super::Queue {
     ) -> Result<(), crate::DeviceError> {
         let shared = Arc::clone(&self.shared);
         let gl = &shared.context.lock();
+        let bound = &mut Bound::default();
         for cmd_buf in command_buffers.iter() {
             // The command encoder assumes a default state when encoding the command buffer.
             // Always reset the state between command_buffers to reflect this assumption. Do
             // this at the beginning of the loop in case something outside of wgpu modified
             // this state prior to commit.
-            unsafe { self.reset_state(gl) };
+            unsafe { self.reset_state(gl, bound) };
             if let Some(ref label) = cmd_buf.label {
                 if self
                     .shared
@@ -1928,8 +1960,10 @@ impl crate::Queue for super::Queue {
             }
 
             for command in cmd_buf.commands.iter() {
-                unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+                unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries, bound) };
             }
+
+            unsafe { bound.drop_attributes(gl) };
 
             if cmd_buf.label.is_some()
                 && self

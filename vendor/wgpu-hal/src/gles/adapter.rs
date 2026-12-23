@@ -1,5 +1,5 @@
 use alloc::{borrow::ToOwned as _, format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicU32, AtomicU8};
 
 use glow::HasContext;
 use parking_lot::Mutex;
@@ -1132,6 +1132,7 @@ impl crate::Adapter for super::Adapter {
                 zero_buffer,
                 temp_query_results: Mutex::new(Vec::new()),
                 draw_buffer_count: AtomicU8::new(1),
+                attached: AtomicU32::new(0),
                 current_index_buffer: Mutex::new(None),
             },
         })

@@ -90,6 +90,7 @@ mod web;
 mod wgl;
 
 mod adapter;
+mod bound;
 mod command;
 mod conv;
 mod device;
@@ -375,6 +376,7 @@ pub struct Queue {
     zero_buffer: glow::Buffer,
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
+    attached: AtomicU32,
     current_index_buffer: Mutex<Option<glow::Buffer>>,
 }
 
