@@ -996,14 +996,13 @@ fn present_mode(vsync: bool) -> bevy::window::PresentMode {
 /// How many frames may be on their way to the screen; the window gets one
 /// picture more than that to draw into. `None` leaves it at Bevy's 2.
 ///
-/// On Windows, asking for the next picture waits until one is free. With
-/// VSync off, one of the usual three is on the screen, one waits for the
-/// screen and the card is still drawing the third, so each frame would have
-/// to wait for the card to finish the one before. A fourth lets the two
-/// work side by side.
+/// Asking for the next picture waits until one is free. With VSync off, one
+/// of the usual three is on the screen, one waits for the screen and the
+/// card is still drawing the third, so each frame would have to wait for the
+/// card to finish the one before. A fourth lets the two work side by side.
 #[cfg(feature = "app")]
 fn frame_latency(vsync: bool) -> Option<std::num::NonZero<u32>> {
-    if cfg!(windows) && !vsync { std::num::NonZero::new(3) } else { None }
+    if vsync { None } else { std::num::NonZero::new(3) }
 }
 
 #[cfg(feature = "app")]
@@ -1250,7 +1249,20 @@ fn follow_lifecycle(
 }
 
 #[cfg(feature = "app")]
-fn update_title(editor: NonSend<Editor>, engine: NonSend<EngineState>, mut windows: Query<&mut Window>) {
+fn update_title(
+    editor: NonSend<Editor>,
+    engine: NonSend<EngineState>,
+    mut windows: Query<&mut Window>,
+    mut shown: Local<Option<(Option<PathBuf>, bool, bool)>>,
+) {
+    let playing = engine.is_playing();
+    if shown
+        .as_ref()
+        .is_some_and(|(file, dirty, was)| *file == editor.file && *dirty == editor.dirty && *was == playing)
+    {
+        return;
+    }
+    *shown = Some((editor.file.clone(), editor.dirty, playing));
     let name = editor
         .file
         .as_ref()
@@ -1261,7 +1273,7 @@ fn update_title(editor: NonSend<Editor>, engine: NonSend<EngineState>, mut windo
         "{}{}{} - PlayLibre {}",
         name,
         if editor.dirty { " *" } else { "" },
-        if engine.is_playing() { " (playing)" } else { "" },
+        if playing { " (playing)" } else { "" },
         update::tag()
     );
     for mut window in &mut windows {
