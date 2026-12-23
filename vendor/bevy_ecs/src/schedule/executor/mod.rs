@@ -171,6 +171,10 @@ impl System for ApplyDeferred {
         DebugName::borrowed("bevy_ecs::apply_deferred")
     }
 
+    fn path(&self) -> &'static str {
+        "bevy_ecs::apply_deferred"
+    }
+
     fn flags(&self) -> SystemStateFlags {
         // non-send , no deferred
         SystemStateFlags::NON_SEND

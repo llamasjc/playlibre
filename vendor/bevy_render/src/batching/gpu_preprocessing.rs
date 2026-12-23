@@ -2706,6 +2706,34 @@ pub fn prepare_indirect_parameters_build_jobs(
     }
 }
 
+/// Writes only what tells where the meshes are, in place of
+/// [`write_batched_instance_buffers`], for a frame that draws the batches of the
+/// last one.
+pub fn write_instance_input_buffers<GFBD>(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    mut buffers: ResMut<BatchedInstanceBuffers<GFBD::BufferData, GFBD::BufferInputData>>,
+    pipeline_cache: Res<PipelineCache>,
+    mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
+    mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
+    sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
+) where
+    GFBD: GetFullBatchData,
+{
+    buffers
+        .previous_input_buffer
+        .write_buffer(&render_device, &render_queue);
+    let current = &mut buffers.current_input_buffer.buffer;
+    current.write_buffers(&render_device, &render_queue);
+    current.prepare_to_populate_buffers(
+        &render_device,
+        &pipeline_cache,
+        &mut sparse_buffer_update_jobs,
+        &mut sparse_buffer_update_bind_groups,
+        &sparse_buffer_update_pipelines,
+    );
+}
+
 /// A system that writes all instance buffers to the GPU.
 pub fn write_batched_instance_buffers<GFBD>(
     render_device: Res<RenderDevice>,

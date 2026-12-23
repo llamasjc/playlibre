@@ -80,6 +80,12 @@ impl ColorAttachment {
         }
     }
 
+    /// Marks this attachment as unused this frame so that it'll be cleared at
+    /// first use.
+    pub fn prepare_for_new_frame(&self) {
+        self.is_first_call.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn mark_as_cleared(&self) {
         self.is_first_call.store(false, Ordering::SeqCst);
     }
@@ -376,24 +382,25 @@ impl DepthStencilViewAttachment {
     pub fn prepare_for_new_frame(&self) {
         match &self.depth_stencil_data {
             DepthStencilData::DepthStencil {
+                depth_clear_value,
+                stencil_clear_value,
                 depth_is_first_call,
                 stencil_is_first_call,
-                ..
             } => {
-                depth_is_first_call.store(true, Ordering::Relaxed);
-                stencil_is_first_call.store(true, Ordering::Relaxed);
+                depth_is_first_call.store(depth_clear_value.is_some(), Ordering::Relaxed);
+                stencil_is_first_call.store(stencil_clear_value.is_some(), Ordering::Relaxed);
             }
             DepthStencilData::DepthOnly {
+                depth_clear_value,
                 depth_is_first_call,
-                ..
             } => {
-                depth_is_first_call.store(true, Ordering::Relaxed);
+                depth_is_first_call.store(depth_clear_value.is_some(), Ordering::Relaxed);
             }
             DepthStencilData::StencilOnly {
+                stencil_clear_value,
                 stencil_is_first_call,
-                ..
             } => {
-                stencil_is_first_call.store(true, Ordering::Relaxed);
+                stencil_is_first_call.store(stencil_clear_value.is_some(), Ordering::Relaxed);
             }
         }
     }

@@ -19,6 +19,8 @@ use bevy::prelude::*;
 use bevy::render::renderer::RecordInOrder;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
 
+use crate::again;
+
 /// Parts of Bevy that nothing here uses. Each of their systems found that out
 /// again in every frame, and there are over a hundred of them.
 const UNUSED: &[&str] = &[
@@ -60,6 +62,45 @@ fn choose(path: &'static str) -> Wanted {
     }
     let sometimes = SOMETIMES.iter().find(|(part, _)| path.contains(part));
     sometimes.map_or(Wanted::Yes, |(_, when)| Wanted::While(*when))
+}
+
+/// Like [`choose`], for the systems that make a frame ready to be drawn.
+fn choose_preparing(path: &'static str) -> Wanted {
+    let has = |parts: &[&str]| parts.iter().any(|part| path.contains(part));
+    if path.contains(again::NEVER) {
+        return Wanted::No;
+    }
+    // What the systems before it asked for has to be done.
+    if path == "bevy_ecs::apply_deferred" {
+        return Wanted::Yes;
+    }
+    if has(again::AGAIN) {
+        return choose(path);
+    }
+    if has(again::STEPPED) {
+        return Wanted::While(|world| !again::same(world) || again::after_step(world));
+    }
+    if has(again::REBIND) {
+        return Wanted::While(again::rebind);
+    }
+    match choose(path) {
+        Wanted::Yes => Wanted::While(|world| !again::same(world)),
+        Wanted::While(_) => {
+            let first = SOMETIMES.iter().position(|(part, _)| path.contains(part));
+            Wanted::While(match first {
+                Some(0) => |world| !again::same(world) && SOMETIMES[0].1(world),
+                Some(1) => |world| !again::same(world) && SOMETIMES[1].1(world),
+                Some(2) => |world| !again::same(world) && SOMETIMES[2].1(world),
+                _ => |world| !again::same(world) && SOMETIMES[3].1(world),
+            })
+        }
+        other => other,
+    }
+}
+
+/// Whether each frame shows some of the one before.
+pub(crate) fn smooths_over_time(world: &World) -> bool {
+    InUse::any(world, |n| n.taa)
 }
 
 /// For how many more frames the systems of [`SOMETIMES`] run. (They tidy up after themselves in
@@ -119,7 +160,7 @@ pub(crate) fn build_update(app: &mut App) {
             schedule.set_executor(if THREADED {
                 SingleThreadedExecutor::new()
             } else {
-                SingleThreadedExecutor::choosing(choose)
+                SingleThreadedExecutor::choosing(choose_preparing)
             });
         });
     }
@@ -143,10 +184,11 @@ pub(crate) fn build(app: &mut App) {
     on_one_thread(main, FixedUpdate);
     on_one_thread(main, FixedPostUpdate);
     on_one_thread(main, FixedLast);
-    let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
     if THREADED {
         return;
     }
+    again::build(app);
+    let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
     // This is every schedule of drawing, also those for 2D cameras and the one
     // that runs the others. If just one still used the other threads, drawing
     // would be handed the main thread's long jobs while it waited for them.
@@ -155,8 +197,9 @@ pub(crate) fn build(app: &mut App) {
     for (label, schedule) in schedules.iter_mut() {
         if *label != *ExtractSchedule.intern().0 {
             // (What they set up at the start, others still ask for.)
-            let each_frame = [Render.intern(), Core3d.intern()].iter().any(|each| *label == *each.0);
-            schedule.set_executor(if each_frame {
+            schedule.set_executor(if *label == *Render.intern().0 {
+                SingleThreadedExecutor::choosing(choose_preparing)
+            } else if *label == *Core3d.intern().0 {
                 SingleThreadedExecutor::choosing(choose)
             } else {
                 SingleThreadedExecutor::new()
@@ -175,6 +218,7 @@ pub(crate) fn build(app: &mut App) {
 mod tests {
     use bevy::core_pipeline::schedule::Core3d;
     use bevy::prelude::*;
+    use bevy::render::diagnostic::RenderDiagnosticsPlugin;
     use bevy::render::{ExtractSchedule, Render, RenderApp};
     use bevy::window::ExitCondition;
     use playlibre_instance::InstanceTree;
@@ -198,7 +242,7 @@ mod tests {
                 }),
         )
         .insert_non_send(EngineState::new(InstanceTree::new()))
-        .add_plugins((EnginePlugin, RenderPlugin));
+        .add_plugins((EnginePlugin, RenderPlugin, RenderDiagnosticsPlugin));
         app.finish();
         let schedules = app.sub_app(RenderApp).world().resource::<Schedules>();
         let mut paths = Vec::new();
@@ -207,6 +251,14 @@ mod tests {
         }
         let sometimes = SOMETIMES.iter().map(|(part, _)| part);
         let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).collect::<Vec<_>>();
+        let again = [crate::again::AGAIN, crate::again::REBIND, crate::again::STEPPED].concat();
+        // (The interface is drawn by the app, which has a test of its own.)
+        gone.extend(again.iter().filter(|part| {
+            !["egui", "playlibre::ui_screen", "texture_pieces", "queue_bind_groups"]
+                .iter()
+                .any(|ui| part.contains(ui))
+        }));
+        gone.push(&crate::again::NEVER);
         gone.retain(|part| !paths.iter().any(|path| path.contains(**part)));
         assert!(gone.is_empty(), "no systems of {gone:?}");
     }

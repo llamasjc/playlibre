@@ -1157,7 +1157,9 @@ pub fn prepare_lights(
         ResMut<LightKeyCache>,
         ResMut<SpecializedShadowMaterialPipelineCache>,
     ),
+    mut last: ResMut<LastLights>,
 ) {
+    last.0.clear();
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
@@ -1921,6 +1923,7 @@ pub fn prepare_lights(
         }
 
         let mut directional_depth_texture_array_index = 0u32;
+        let mut suns = Vec::new();
         for (light_index, light_entity) in directional_light_entities
             .iter()
             .filter(|light_entity| {
@@ -1985,6 +1988,12 @@ pub fn prepare_lights(
                 despawn_entities(&mut commands, entities);
                 light_view_entities.extend((0..maps).map(|_| commands.spawn_empty().id()));
             }
+            suns.push(LastSun {
+                light: *light_entity,
+                index: light_index,
+                cascades: num_cascades,
+                views: light_view_entities.clone(),
+            });
 
             for (cascade_index, (((cascade, frustum), bound), view_light_entity)) in
                 iter.zip(light_view_entities.iter().copied()).enumerate()
@@ -2136,6 +2145,13 @@ pub fn prepare_lights(
             }
         }
 
+        last.0.push(LastView {
+            view: entity,
+            gpu_lights,
+            lights: view_lights.clone(),
+            suns,
+        });
+
         commands.entity(entity).insert((
             ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
@@ -2173,6 +2189,183 @@ pub fn prepare_lights(
     light_key_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     specialized_shadow_material_pipeline_cache
         .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
+}
+
+/// What [`prepare_lights`] made for each camera.
+#[derive(Resource, Default)]
+pub struct LastLights(Vec<LastView>);
+
+struct LastView {
+    view: Entity,
+    gpu_lights: GpuLights,
+    /// The shadow views of the camera.
+    lights: Vec<Entity>,
+    suns: Vec<LastSun>,
+}
+
+struct LastSun {
+    light: Entity,
+    /// Where it is in [`GpuLights::directional_lights`].
+    index: usize,
+    cascades: usize,
+    /// For [`MovingShadows`], those of the second maps come after the others.
+    views: Vec<Entity>,
+}
+
+/// Takes over where lights are, in place of [`extract_lights`], for a frame that
+/// draws the same things as the last one.
+pub fn extract_moved_lights(
+    suns: Extract<
+        Query<(
+            RenderEntity,
+            &DirectionalLight,
+            &Cascades,
+            Option<&MovingShadows>,
+        )>,
+    >,
+    lamps: Extract<
+        Query<
+            (RenderEntity, &GlobalTransform),
+            (
+                Changed<GlobalTransform>,
+                Or<(With<PointLight>, With<SpotLight>)>,
+            ),
+        >,
+    >,
+    mapper: Extract<Query<RenderEntity>>,
+    mut extracted_suns: Query<&mut ExtractedDirectionalLight>,
+    mut extracted_lamps: Query<&mut ExtractedPointLight>,
+) {
+    for (entity, sun, cascades, moving) in &suns {
+        if !sun.shadow_maps_enabled {
+            continue;
+        }
+        let Ok(mut extracted) = extracted_suns.get_mut(entity) else {
+            continue;
+        };
+        for (view, cascades) in &cascades.cascades {
+            if let Ok(view) = mapper.get(*view)
+                && let Some(last) = extracted.cascades.get_mut(&view)
+            {
+                last.clone_from(cascades);
+            }
+        }
+        let Some((moving, last)) = moving.zip(extracted.moving.as_mut()) else {
+            continue;
+        };
+        last.clear();
+        last.extend(
+            moving
+                .areas
+                .iter()
+                .filter_map(|(view, areas)| Some((mapper.get(*view).ok()?, areas.clone()))),
+        );
+    }
+    for (entity, transform) in &lamps {
+        // (The maps of one with shadows are drawn for where it was.)
+        if let Ok(mut lamp) = extracted_lamps.get_mut(entity)
+            && !lamp.shadow_maps_enabled
+        {
+            lamp.transform = *transform;
+        }
+    }
+}
+
+/// Puts the lights where they are now, in place of [`prepare_lights`], for a
+/// frame that draws the same things as the last one.
+pub fn move_lights(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    mut last: ResMut<LastLights>,
+    mut light_meta: ResMut<LightMeta>,
+    mut clustered: ResMut<GlobalClusterableObjectMeta>,
+    suns: Query<&ExtractedDirectionalLight>,
+    lamps: Query<(Entity, &ExtractedPointLight), Changed<ExtractedPointLight>>,
+    mut cameras: Query<(&mut ViewLightEntities, &mut ViewLightsUniformOffset)>,
+    mut shadow_views: Query<(&mut ExtractedView, &mut Frustum), With<ShadowView>>,
+    maps: Query<&ShadowView>,
+) {
+    for map in &maps {
+        map.depth_attachment.prepare_for_new_frame();
+    }
+
+    let clustered = &mut *clustered;
+    let mut moved = false;
+    for (entity, lamp) in &lamps {
+        if lamp.shadow_maps_enabled {
+            continue;
+        }
+        let index = clustered.entity_to_index.get(&entity);
+        let Some(light) = index.and_then(|at| clustered.gpu_clustered_lights.get_mut(*at)) else {
+            continue;
+        };
+        moved = true;
+        light.position_radius = lamp.transform.translation().extend(lamp.radius);
+        if lamp.spot_light_angles.is_some() {
+            let direction = lamp.transform.forward();
+            light.light_custom_data.x = direction.x;
+            light.light_custom_data.y = direction.z;
+            let down = PointLightFlags::SPOT_LIGHT_Y_NEGATIVE.bits();
+            light.flags &= !down;
+            if direction.y.is_sign_negative() {
+                light.flags |= down;
+            }
+        }
+    }
+    if moved {
+        clustered
+            .gpu_clustered_lights
+            .write_buffer(&render_device, &render_queue);
+    }
+
+    let count = last.0.len();
+    let Some(mut writer) =
+        light_meta
+            .view_gpu_lights
+            .get_writer(count, &render_device, &render_queue)
+    else {
+        return;
+    };
+    for camera in &mut last.0 {
+        for sun in &camera.suns {
+            let Ok(light) = suns.get(sun.light) else {
+                continue;
+            };
+            let Some(cascades) = light.cascades.get(&camera.view) else {
+                continue;
+            };
+            let areas = light.moving.as_ref().and_then(|m| m.get(&camera.view));
+            let gpu = &mut camera.gpu_lights.directional_lights[sun.index];
+            for (index, cascade) in cascades.iter().take(sun.cascades).enumerate() {
+                let to = &mut gpu.cascades[index];
+                to.moving = areas
+                    .and_then(|areas| areas.get(index).copied())
+                    .unwrap_or_default();
+                if to.clip_from_world == cascade.clip_from_world {
+                    continue;
+                }
+                to.clip_from_world = cascade.clip_from_world;
+                to.texel_size = cascade.texel_size;
+                let mut around = ViewFrustum::from_clip_from_world(&cascade.clip_from_world);
+                // (As in `prepare_lights`.)
+                let near = &mut around.half_spaces[ViewFrustum::NEAR_PLANE_IDX];
+                *near = HalfSpace::new(near.normal().extend(f32::INFINITY));
+                for view in sun.views.iter().skip(index).step_by(sun.cascades) {
+                    let Ok((mut view, mut frustum)) = shadow_views.get_mut(*view) else {
+                        continue;
+                    };
+                    view.world_from_view = GlobalTransform::from(cascade.world_from_cascade);
+                    view.clip_from_view = cascade.clip_from_cascade;
+                    view.clip_from_world = Some(cascade.clip_from_world);
+                    *frustum = Frustum(around);
+                }
+            }
+        }
+        if let Ok((mut lights, mut offset)) = cameras.get_mut(camera.view) {
+            lights.lights.clone_from(&camera.lights);
+            offset.offset = writer.write(&camera.gpu_lights);
+        }
+    }
 }
 
 /// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`

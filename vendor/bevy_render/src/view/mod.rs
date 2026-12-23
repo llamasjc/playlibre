@@ -206,6 +206,11 @@ impl Plugin for ViewPlugin {
                         .after(prepare_windows)
                         .after(crate::render_asset::prepare_assets::<GpuImage>)
                         .ambiguous_with(crate::camera::sort_cameras), // doesn't use `sorted_camera_index_for_target`
+                    renew_view_targets
+                        .in_set(RenderSystems::PrepareViews)
+                        .after(prepare_windows)
+                        .after(prepare_view_targets)
+                        .run_if(resource_exists_and_equals(crate::SameScene(true))),
                     prepare_view_uniforms.in_set(RenderSystems::PrepareResources),
                     collect_visible_cpu_culled_entities.in_set(RenderSystems::PrepareAssets),
                 ),
@@ -790,6 +795,10 @@ pub struct ViewTarget {
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
+    /// Whether it had one when it was made.
+    has_output: bool,
+    /// What the output is cleared with, if this view draws right into it.
+    straight: Option<Option<LinearRgba>>,
 }
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
@@ -1009,6 +1018,7 @@ impl ViewTarget {
         self.main_textures.a = main.clone();
         self.main_textures.b = main;
         self.main_texture_format = out.view_format;
+        self.straight = Some(clear_color);
         true
     }
 
@@ -1358,6 +1368,42 @@ pub fn prepare_view_attachments(
     }
 }
 
+/// Readies the targets of the last frame to be drawn to once more, in place of
+/// [`prepare_view_targets`].
+pub fn renew_view_targets(
+    images: Res<RenderAssets<GpuImage>>,
+    manual_texture_views: Res<ManualTextureViews>,
+    windows: Query<(MainEntity, &ExtractedWindow)>,
+    mut attachments: ResMut<ViewTargetAttachments>,
+    mut views: Query<(&ExtractedCamera, &mut ViewTarget)>,
+    depths: Query<&ViewDepthStencilTexture>,
+) {
+    attachments.clear();
+    for (camera, mut view) in &mut views {
+        view.main_textures.a.prepare_for_new_frame();
+        view.main_textures.b.prepare_for_new_frame();
+        let Some(target) = camera.target.as_ref().filter(|_| view.has_output) else {
+            continue;
+        };
+        if !attachments.contains_key(target)
+            && let Some(texture) =
+                target.get_texture_view(&windows, &images, &manual_texture_views)
+            && let Some(format) =
+                target.get_texture_view_format(&windows, &images, &manual_texture_views)
+        {
+            let attachment = OutputColorAttachment::new(texture.clone(), format);
+            attachments.insert(target.clone(), attachment);
+        }
+        view.out_texture = attachments.get(target).cloned();
+        if let Some(clear_color) = view.straight {
+            view.draw_to_output(clear_color);
+        }
+    }
+    for depth in &depths {
+        depth.attachment.prepare_for_new_frame();
+    }
+}
+
 /// Clears the view target [`OutputColorAttachment`]s.
 pub fn clear_view_attachments(mut view_target_attachments: ResMut<ViewTargetAttachments>) {
     view_target_attachments.clear();
@@ -1533,6 +1579,8 @@ pub fn prepare_view_targets(
             main_textures,
             main_texture_format,
             out_texture: out_attachment.cloned(),
+            has_output: out_attachment.is_some(),
+            straight: None,
         });
     }
 }

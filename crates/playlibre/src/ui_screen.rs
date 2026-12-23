@@ -18,13 +18,19 @@ use bevy::render::renderer::{RenderContext, ViewQuery};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::GpuImage;
 use bevy::render::view::ViewTarget;
-use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
+use bevy::render::{ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+use bevy_egui::input::EguiContextImeState;
 use bevy_egui::render::systems::{EguiPipelines, prepare_egui_render_target_data_system};
-use bevy_egui::render::{EguiCameraView, EguiPipeline, EguiPipelineKey, egui_pass};
-use bevy_egui::{
-    EguiPaintJob, EguiPixelsPerPoint, EguiPrimitive, EguiRenderOutput, EguiUserTextures, PlacedMesh, egui,
+use bevy_egui::render::{
+    EguiCameraView, EguiPipeline, EguiPipelineKey, EguiViewTarget, egui_pass, extract_egui_camera_view_system,
 };
+use bevy_egui::{
+    EguiContext, EguiFullOutput, EguiInput, EguiOutput, EguiPaintJob, EguiPixelsPerPoint, EguiPrimitive,
+    EguiRenderOutput, EguiUserTextures, PlacedMesh, egui,
+};
+
+use playlibre_engine::again::leave_unwatched;
 
 use crate::render_scale::RenderScale;
 
@@ -36,6 +42,12 @@ pub fn graph() -> CameraRenderGraph {
 pub fn build(app: &mut App) {
     embedded_asset!(app, "stretch.wesl");
     app.add_plugins(ExtractResourcePlugin::<WorldPicture>::default());
+    leave_unwatched::<EguiContext>(app);
+    leave_unwatched::<EguiContextImeState>(app);
+    leave_unwatched::<EguiFullOutput>(app);
+    leave_unwatched::<EguiInput>(app);
+    leave_unwatched::<EguiOutput>(app);
+    leave_unwatched::<EguiRenderOutput>(app);
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
     let mut schedule = Schedule::new(UiScreen);
     schedule.set_build_settings(ScheduleBuildSettings { auto_insert_apply_deferred: false, ..default() });
@@ -45,6 +57,10 @@ pub fn build(app: &mut App) {
         .add_schedule(schedule)
         .add_systems(RenderStartup, init_pipeline)
         .add_systems(
+            ExtractSchedule,
+            forget.before(extract_egui_camera_view_system).run_if(playlibre_engine::again::same_after_step),
+        )
+        .add_systems(
             Render,
             (straight, lift)
                 .chain()
@@ -52,6 +68,13 @@ pub fn build(app: &mut App) {
                 .before(prepare_egui_render_target_data_system)
                 .ambiguous_with_all(),
         );
+}
+
+/// The interface is made anew also where the rest stays.
+fn forget(mut commands: Commands, old: Query<Entity, With<EguiViewTarget>>) {
+    for view in &old {
+        commands.entity(view).despawn();
+    }
 }
 
 fn straight(
@@ -231,7 +254,35 @@ fn stretch(
 
 #[cfg(test)]
 mod tests {
+    use bevy::ecs::system::System;
+    use bevy_egui::render::systems::{
+        extract_texture_pieces_system, prepare_egui_transforms_system, queue_bind_groups_system,
+        write_texture_pieces_system,
+    };
+    use playlibre_engine::again::runs_after_steps;
+
     use super::*;
+
+    fn path<M>(system: impl IntoSystem<(), (), M>) -> &'static str {
+        IntoSystem::into_system(system).path()
+    }
+
+    /// The interface is drawn anew also where the rest is drawn again.
+    #[test]
+    fn the_interface_never_rests() {
+        for path in [
+            path(forget),
+            path(lift),
+            path(extract_egui_camera_view_system),
+            path(extract_texture_pieces_system),
+            path(prepare_egui_render_target_data_system),
+            path(prepare_egui_transforms_system),
+            path(queue_bind_groups_system),
+            path(write_texture_pieces_system),
+        ] {
+            assert!(runs_after_steps(path), "{path}");
+        }
+    }
 
     fn job(from: egui::Pos2, to: egui::Pos2, whole: egui::Vec2) -> EguiPaintJob {
         let mut mesh = egui::Mesh::with_texture(egui::TextureId::User(3));
