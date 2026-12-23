@@ -6,6 +6,7 @@ use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::prelude::*;
+use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
@@ -245,6 +246,9 @@ fn filter(
         &cache.get_bind_group_layout(&pipeline.layout),
         &BindGroupEntries::sequential((post.source, &pipeline.sampler, binding)),
     );
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(ctx.command_encoder(), "colour filter");
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("colour filter"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -261,6 +265,8 @@ fn filter(
     pass.set_pipeline(render_pipeline);
     pass.set_bind_group(0, &bind_group, &[index.index()]);
     pass.draw(0..3, 0..1);
+    drop(pass);
+    span.end(ctx.command_encoder());
 }
 
 #[cfg(test)]

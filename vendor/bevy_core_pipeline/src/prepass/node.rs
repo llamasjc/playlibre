@@ -187,6 +187,7 @@ fn run_prepass_system(
 
     let depth_stencil_attachment = Some(view_depth_texture.get_attachment(StoreOp::Store));
 
+    let time_span = diagnostics.time_span(ctx.command_encoder(), label);
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
         color_attachments: &color_attachments,
@@ -195,7 +196,6 @@ fn run_prepass_system(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let pass_span = diagnostics.pass_span(&mut render_pass, label);
 
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
@@ -239,8 +239,8 @@ fn run_prepass_system(
         render_pass.draw(0..3, 0..1);
     }
 
-    pass_span.end(&mut render_pass);
     drop(render_pass);
+    time_span.end(ctx.command_encoder());
 
     if deferred_prepass.is_none()
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
