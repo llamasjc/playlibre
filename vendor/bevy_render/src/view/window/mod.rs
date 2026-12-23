@@ -235,6 +235,13 @@ pub struct SurfaceData {
     surface: WgpuSurface,
     configuration: SurfaceConfiguration,
     texture_view_format: Option<TextureFormat>,
+    render_queue: RenderQueue,
+}
+
+impl Drop for SurfaceData {
+    fn drop(&mut self) {
+        self.render_queue.finish_submitting();
+    }
 }
 
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
@@ -314,6 +321,8 @@ pub fn prepare_windows(
             })[0]
         };
 
+        surface_data.render_queue.finish_submitting();
+
         let surface = &surface_data.surface;
         let asked = bevy_platform::time::Instant::now();
         let current = surface.get_current_texture();
@@ -385,7 +394,9 @@ pub fn create_surfaces(
     render_instance: Res<RenderInstance>,
     render_adapter: Res<RenderAdapter>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
 ) {
+    render_queue.finish_submitting();
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
         let Some(data) = maybe_surface_data.as_mut() else {
             let surface_target = SurfaceTargetUnsafe::RawHandle {
@@ -452,6 +463,7 @@ pub fn create_surfaces(
                 surface: WgpuSurface::new(surface),
                 configuration,
                 texture_view_format,
+                render_queue: render_queue.clone(),
             });
             continue;
         };

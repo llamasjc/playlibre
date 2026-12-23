@@ -2,6 +2,8 @@
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
+#[cfg(not(target_arch = "wasm32"))]
+mod submit;
 mod wgpu_wrapper;
 
 pub use render_context::{
@@ -9,6 +11,8 @@ pub use render_context::{
     RenderContextState, ViewQuery,
 };
 pub use render_device::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use submit::{RenderQueue, SubmitAside};
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
 
@@ -26,7 +30,7 @@ use bevy_log::{debug, info, warn};
 use bevy_render::camera::ExtractedCamera;
 use bevy_window::RawHandleWrapperHolder;
 use wgpu::{
-    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance, Queue,
+    Adapter, AdapterInfo, Backends, DeviceType, ForceShaderModelToken, Instance,
     RequestAdapterOptions, Trace,
 };
 
@@ -77,6 +81,35 @@ pub enum RenderGraphSystems {
     Finish,
 }
 
+type PresentState<'w, 's> = SystemState<(
+    Query<'w, 's, (&'static ViewTarget, &'static ExtractedCamera)>,
+    Query<'w, 's, (MainEntity, &'static mut ExtractedWindow)>,
+    Res<'w, RenderQueue>,
+)>;
+
+fn present_windows(
+    world: &mut World,
+    state: &mut PresentState,
+    mut present: impl FnMut(&mut ExtractedWindow, &RenderQueue),
+) {
+    let Ok((views, mut windows, render_queue)) = state.get_mut(world) else {
+        return;
+    };
+    for (window_entity, mut window) in &mut windows {
+        let view_needs_present = views.iter().any(|(view_target, camera)| {
+            matches!(
+                camera.target,
+                Some(NormalizedRenderTarget::Window(w)) if w.entity() == window_entity
+            ) && view_target.needs_present()
+        });
+
+        if view_needs_present || window.needs_initial_present {
+            present(&mut window, &render_queue);
+            window.needs_initial_present = false;
+        }
+    }
+}
+
 /// The main render system that drives the rendering process. This system runs the [`RenderGraph`]
 /// schedule, runs any finalization commands like screenshot captures and GPU readbacks, and
 /// calls present on swap chains that need to be presented.
@@ -92,7 +125,30 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let aside = world.contains_resource::<SubmitAside>()
+        && world.resource::<RenderAdapterInfo>().backend != wgpu::Backend::Gl
+        && !crate::view::screenshot::any_screenshots(world)
+        && !crate::gpu_readback::any_readbacks(world);
+    #[cfg(not(target_arch = "wasm32"))]
+    world
+        .resource_mut::<PendingCommandBuffers>()
+        .leave_for_later(aside);
+
     world.run_schedule(RenderGraph);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if aside {
+        let commands = world.resource_mut::<PendingCommandBuffers>().take();
+        let mut pictures = Vec::new();
+        present_windows(world, present_state, |window, _| {
+            pictures.extend(window.swap_chain_texture.take());
+        });
+        world
+            .resource::<RenderQueue>()
+            .submit_aside(commands, pictures);
+        return;
+    }
 
     // (Submitting also calls back whoever waits for the graphics card, so it is
     // done each frame, even with nothing to draw.)
@@ -119,23 +175,11 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
-        if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
-            for (window_entity, mut window) in &mut windows {
-                let view_needs_present = views.iter().any(|(view_target, camera)| {
-                    matches!(
-                        camera.target,
-                        Some(NormalizedRenderTarget::Window(w)) if w.entity() == window_entity
-                    ) && view_target.needs_present()
-                });
-
-                if view_needs_present || window.needs_initial_present {
-                    let asked = bevy_platform::time::Instant::now();
-                    window.present(&render_queue);
-                    add_screen_wait(asked.elapsed());
-                    window.needs_initial_present = false;
-                }
-            }
-        }
+        present_windows(world, present_state, |window, render_queue| {
+            let asked = bevy_platform::time::Instant::now();
+            window.present(render_queue);
+            add_screen_wait(asked.elapsed());
+        });
 
         #[cfg(feature = "tracing-tracy")]
         bevy_log::event!(
@@ -148,11 +192,19 @@ pub fn render_system(
     crate::view::screenshot::collect_screenshots(world);
 }
 
+#[cfg(target_arch = "wasm32")]
 wgpu_wrapper! {
     /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
     #[derive(Resource, Clone)]
-    pub struct RenderQueue(Queue);
+    pub struct RenderQueue(wgpu::Queue);
+}
 
+#[cfg(target_arch = "wasm32")]
+impl RenderQueue {
+    pub fn finish_submitting(&self) {}
+}
+
+wgpu_wrapper! {
     /// The handle to the physical device being used for rendering.
     /// See [`Adapter`] for more info.
     #[derive(Resource, Clone, Debug)]

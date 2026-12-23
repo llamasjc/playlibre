@@ -89,6 +89,11 @@ impl SurfaceTexture {
     pub fn present(self, render_queue: &RenderQueue) {
         render_queue.present(self.value.into_inner());
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_inner(self) -> wgpu::SurfaceTexture {
+        self.value.into_inner()
+    }
 }
 
 impl TextureView {
