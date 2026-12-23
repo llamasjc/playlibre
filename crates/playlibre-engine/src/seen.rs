@@ -7,8 +7,13 @@
 //! quick look, and remember what was seen last frame, so only what came into
 //! view or left it is written to. Where the others are is remembered too, as
 //! a ball round each and one round each run, so a view needs only a few sums
-//! to leave out most of the map. That is little enough for one thread. The
-//! answers are the same as Bevy's.
+//! to leave out most of the map. That is little enough for one thread.
+//!
+//! The game's own camera is looked from with some room round its view (see
+//! [`Room`]). Until it leaves that room only the runs where something changed
+//! are looked at again, and the lists of what is in view are not touched while
+//! they stay the same. Of the views without that room the answers are the same
+//! as Bevy's.
 
 use std::any::TypeId;
 
@@ -22,50 +27,175 @@ use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::light::{Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
-use bevy::math::{Affine3A, Vec4};
+use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::pbr::MovingShadows;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use bevy::shape::HalfSpace;
 
 use crate::moving::changed;
 use crate::shadow_hold::Casters;
+use crate::view::CameraRig;
 
 /// Parts looked at together: a run where all are hidden is passed over.
 const RUN: usize = 64;
 
-/// What was seen this frame, by any camera or light.
+/// What is seen, by any camera or light.
 #[derive(Resource, Default)]
-struct Seen {
-    /// A bit for each entity index.
-    bits: Vec<u64>,
-    /// The same as a list, each once.
-    list: Vec<Entity>,
-    /// The list of the frame before.
-    before: Vec<Entity>,
-    /// Scratch: what was seen and isn't marked as visible yet.
-    new: Vec<Entity>,
+pub(crate) struct Seen {
+    counts: Counts,
+    /// What left a list in this frame.
+    gone: Vec<Entity>,
     balls: Balls,
-    /// What was in view of each camera.
-    views: bevy::platform::collections::HashMap<Entity, Cast>,
-    /// What was in each view of each sun.
-    casts: bevy::platform::collections::HashMap<(Entity, Entity), Cast>,
+    /// What is in view of each camera: meshes, and what is something else too.
+    views: HashMap<Entity, View>,
+    /// What is in each view of each sun.
+    casts: HashMap<(Entity, Entity), Cast>,
+    /// What the other lights with shadows saw in the last frame.
+    lamps: Vec<Entity>,
+    /// [`Casters::version`] when the suns were last looked from.
+    casters: u32,
 }
 
-impl Seen {
-    fn has(&self, entity: Entity) -> bool {
-        let at = entity.index_u32() as usize;
-        self.bits.get(at / 64).is_some_and(|word| word >> (at % 64) & 1 == 1)
+/// In how many lists each entity is, by its index.
+#[derive(Default)]
+struct Counts(Vec<u16>);
+
+impl Counts {
+    fn seen(&self, entity: Entity) -> bool {
+        self.0.get(entity.index_u32() as usize).is_some_and(|n| *n > 0)
     }
 
     fn add(&mut self, entity: Entity) {
         let at = entity.index_u32() as usize;
-        if self.bits.len() <= at / 64 {
-            self.bits.resize(at / 64 + 1, 0);
+        if self.0.len() <= at {
+            self.0.resize(at + 1, 0);
         }
-        let (word, bit) = (&mut self.bits[at / 64], 1 << (at % 64));
-        if *word & bit == 0 {
-            *word |= bit;
-            self.list.push(entity);
+        self.0[at] += 1;
+    }
+
+    fn take(&mut self, entity: Entity) {
+        if let Some(n) = self.0.get_mut(entity.index_u32() as usize) {
+            *n = n.saturating_sub(1);
         }
+    }
+}
+
+/// The view of a camera with room round it: how far it can move and turn
+/// before it has to be looked from again.
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    pub at: Affine3A,
+    /// Half the width and height of the view one stud ahead, with the room.
+    pub reach: Vec2,
+    /// How far the eye may go, in studs.
+    pub slack: f32,
+    planes: [Vec4; 5],
+}
+
+/// The room for turning at each edge of the view, in radians, and for moving,
+/// in studs: at least this much, and at most.
+const TURN: (f32, f32) = (0.05, 0.15);
+const MOVE: (f32, f32) = (0.75, 1.5);
+/// For how many frames of going on as in the last there should be room.
+const AHEAD: f32 = 12.0;
+
+/// Half the width and height of what is in a view one stud ahead, when it is
+/// the same to both sides.
+fn reach_of(frustum: &Frustum, at: &Affine3A) -> Option<Vec2> {
+    let back = at.matrix3.transpose();
+    let side = |n: usize| back * frustum.half_spaces[n].normal();
+    let (left, right, low, high) = (side(0), side(1), side(2), side(3));
+    let reach = Vec2::new(-left.z / left.x, -low.z / low.y);
+    let other = Vec2::new(right.z / right.x, high.z / high.y);
+    let fine = reach.is_finite() && reach.min_element() > 1e-3 && reach.max_element() < 50.0;
+    (fine && reach.abs_diff_eq(other, 1e-3 * (1.0 + reach.max_element()))).then_some(reach)
+}
+
+impl Room {
+    fn new(frustum: &Frustum, at: Affine3A, was: Option<Affine3A>) -> Option<Self> {
+        let exact = reach_of(frustum, &at)?;
+        let (turned, moved) = was.map_or((0.0, 0.0), |was| {
+            let (a, b) = (Quat::from_mat3a(&was.matrix3), Quat::from_mat3a(&at.matrix3));
+            (a.angle_between(b), was.translation.distance(at.translation))
+        });
+        let turn = (turned * AHEAD).clamp(TURN.0, TURN.1);
+        let slack = (moved * AHEAD).clamp(MOVE.0, MOVE.1);
+        let wider = |t: f32| (t.atan() + turn).min(1.5).tan();
+        let reach = Vec2::new(wider(exact.x), wider(exact.y));
+        let eye = at.translation;
+        let plane = |n: Vec3A, out: f32| {
+            let n = (at.matrix3 * n).normalize();
+            n.extend(slack + out - n.dot(eye))
+        };
+        // (The one in front starts at the eye rather than a little before it.)
+        let planes = [
+            plane(Vec3A::new(1.0, 0.0, -reach.x), 0.0),
+            plane(Vec3A::new(-1.0, 0.0, -reach.x), 0.0),
+            plane(Vec3A::new(0.0, 1.0, -reach.y), 0.0),
+            plane(Vec3A::new(0.0, -1.0, -reach.y), 0.0),
+            plane(Vec3A::NEG_Z, 0.1),
+        ];
+        Some(Self { at, reach, slack, planes })
+    }
+
+    /// Whether all of the view is still in the room.
+    fn holds(&self, frustum: &Frustum, at: &Affine3A) -> bool {
+        let Some(reach) = reach_of(frustum, at) else { return false };
+        at.translation.distance_squared(self.at.translation) <= self.slack * self.slack
+            && [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().all(|(x, y)| {
+                let along = at.matrix3 * Vec3A::new(x * reach.x, y * reach.y, -1.0);
+                self.planes.iter().all(|plane| Vec3A::from_vec4(*plane).dot(along) >= 0.0)
+            })
+    }
+}
+
+/// What is in view of a camera.
+#[derive(Default)]
+pub(crate) struct View {
+    cast: Cast,
+    /// Meshes, and what is something else than just a mesh.
+    lists: [Vec<Entity>; 2],
+    room: Option<Room>,
+    /// The planes it was looked from when there is no room, and the layers.
+    planes: [Vec4; 5],
+    layers: RenderLayers,
+    all: bool,
+    /// Where the camera was in the last frame.
+    was: Option<Affine3A>,
+    /// Counts up with each look over everything.
+    looks: u32,
+    /// Whether the list of meshes is another one in this frame.
+    changed: bool,
+}
+
+impl View {
+    /// All the meshes in the room, sorted.
+    pub(crate) fn meshes(&self) -> &[Entity] {
+        &self.lists[0]
+    }
+
+    pub(crate) fn room(&self) -> Option<&Room> {
+        self.room.as_ref()
+    }
+
+    pub(crate) fn looks(&self) -> u32 {
+        self.looks
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        self.changed
+    }
+}
+
+impl Seen {
+    pub(crate) fn view(&self, camera: Entity) -> Option<&View> {
+        self.views.get(&camera)
+    }
+
+    /// What may have moved, come or gone in this frame, of all that is shown.
+    pub(crate) fn stirred(&self) -> &[Entity] {
+        &self.balls.stirred
     }
 }
 
@@ -82,6 +212,8 @@ struct Balls {
     tables: Vec<Table>,
     /// Counts up each time the entities in a run change.
     stamp: u32,
+    /// What changed in this frame.
+    stirred: Vec<Entity>,
 }
 
 #[derive(Default)]
@@ -93,8 +225,8 @@ struct Table {
     /// frame and the balls only when something is near an edge of the view.
     entities: Vec<Entity>,
     runs: Vec<Run>,
-    /// The runs that have something in them that isn't hidden.
-    used: Vec<u32>,
+    /// The runs where something changed in this frame.
+    stirred: Vec<u32>,
     /// For each run, [`Balls::stamp`] when its entities last changed.
     stamps: Vec<u32>,
 }
@@ -158,18 +290,23 @@ impl Balls {
         shown: &[InheritedVisibility],
         places: (&[GlobalTransform], &[Tick]),
         boxes: Option<(&[Aabb], &[Tick])>,
+        layers: Option<&[Tick]>,
     ) {
         if self.tables.len() <= n {
             self.tables.resize_with(n + 1, Table::default);
         }
         let table = &mut self.tables[n];
         table.at = entities.as_ptr() as usize;
-        table.used.clear();
+        table.stirred.clear();
         table.entities.resize(entities.len(), Entity::PLACEHOLDER);
         table.stamps.resize(entities.len().div_ceil(RUN), 0);
         for (r, run) in shown.chunks(RUN).enumerate() {
             let shown = bits_of(run, |s| s.get());
             if shown == 0 {
+                if let Some(kept) = table.runs.get_mut(r).filter(|kept| kept.shown != 0) {
+                    kept.shown = 0;
+                    table.stirred.push(r as u32);
+                }
                 continue;
             }
             let from = r * RUN;
@@ -182,16 +319,20 @@ impl Balls {
             if table.runs.len() <= r {
                 table.runs.resize_with(r + 1, Run::default);
             }
-            table.used.push(r as u32);
             let kept = &mut table.runs[r];
             if kept.shown == shown && kept.stamp == table.stamps[r] {
                 let moved = newer(&places.1[all.clone()], now)
-                    | boxes.map_or(0, |(_, ticks)| newer(&ticks[all.clone()], now));
+                    | boxes.map_or(0, |(_, ticks)| newer(&ticks[all.clone()], now))
+                    | layers.map_or(0, |ticks| newer(&ticks[all.clone()], now));
                 if moved & shown != 0 {
                     kept.measure(from, moved, places.0, boxes.map(|b| b.0));
+                    table.stirred.push(r as u32);
+                    self.stirred.extend(bits(moved & shown).map(|at| entities[from + at]));
                 }
                 continue;
             }
+            table.stirred.push(r as u32);
+            self.stirred.extend(bits(shown).map(|at| entities[from + at]));
             kept.shown = shown;
             kept.stamp = table.stamps[r];
             kept.measure(from, u64::MAX, places.0, boxes.map(|b| b.0));
@@ -368,13 +509,15 @@ fn inherit(
     }
 }
 
-type View = (
+type Views = (
     Entity,
     &'static mut VisibleEntities,
     &'static Frustum,
     Option<&'static RenderLayers>,
     &'static Camera,
     Has<NoCpuCulling>,
+    Option<&'static GlobalTransform>,
+    Has<CameraRig>,
 );
 
 type Thing = (
@@ -390,64 +533,94 @@ type Thing = (
     Has<VisibilityRange>,
 );
 
-type Placed =
-    (Entity, &'static InheritedVisibility, Ref<'static, GlobalTransform>, Option<Ref<'static, Aabb>>);
+type Placed = (
+    Entity,
+    &'static InheritedVisibility,
+    Ref<'static, GlobalTransform>,
+    Option<Ref<'static, Aabb>>,
+    Option<Ref<'static, RenderLayers>>,
+);
 
 /// Finds the things in view of each camera.
 #[allow(clippy::type_complexity)]
-fn look_from_cameras(
+pub(crate) fn look_from_cameras(
     now: SystemChangeTick,
     mut seen: ResMut<Seen>,
-    mut views: Query<View>,
+    mut views: Query<Views>,
     mut things: ParamSet<(
         Query<Thing, Without<NoCpuCulling>>,
         Query<&mut ViewVisibility, Without<NoCpuCulling>>,
         Query<(), With<Mesh3d>>,
         Query<Placed, (With<ViewVisibility>, Without<NoCpuCulling>)>,
     )>,
+    kinds: Query<&VisibilityClass>,
     ranges: Option<Res<VisibleEntityRanges>>,
     mut scratch: Local<Scratch>,
+    mut fresh: Local<Vec<Entity>>,
 ) {
     let seen = &mut *seen;
-    let mut balls = std::mem::take(&mut seen.balls);
+    let balls = &mut seen.balls;
     let mut tables = 0;
-    for (entities, shown, places, boxes) in things.p3().contiguous_iter().into_iter().flatten() {
+    balls.stirred.clear();
+    for (entities, shown, places, boxes, layers) in things.p3().contiguous_iter().into_iter().flatten() {
         let boxes = boxes.as_ref().map(|b| (&**b, b.changed_ticks_slice()));
-        balls.refresh(tables, &now, entities, shown, (&places, places.changed_ticks_slice()), boxes);
+        let layers = layers.as_ref().map(|l| l.changed_ticks_slice());
+        let places = (&*places, places.changed_ticks_slice());
+        balls.refresh(tables, &now, entities, shown, places, boxes, layers);
         tables += 1;
     }
     balls.tables.truncate(tables);
-    std::mem::swap(&mut seen.list, &mut seen.before);
-    seen.list.clear();
-    seen.bits.fill(0);
-    seen.new.clear();
+    let balls = &seen.balls;
+    seen.gone.clear();
+    fresh.clear();
     let everywhere = RenderLayers::default();
     let mesh = TypeId::of::<Mesh3d>();
     let scratch = &mut *scratch;
-    scratch.size(1);
-    let mut casts = std::mem::take(&mut seen.views);
-    for (view, mut visible, frustum, mask, camera, all) in &mut views {
+    scratch.size(2);
+    for (camera_id, mut visible, frustum, mask, camera, all, at, ours) in &mut views {
         if !camera.is_active {
             continue;
         }
         let mask = mask.unwrap_or(&everywhere);
         let plain = mask.intersects(&everywhere);
-        // (Nearly everything is a mesh, so that list is kept at hand.)
-        let mut meshes = std::mem::take(visible.get_mut(mesh));
-        visible.clear_all();
-        let cast = casts.entry(view).or_default();
-        cast.check(&mut [&mut meshes]);
+        let view = seen.views.entry(camera_id).or_default();
+        view.cast.looked = true;
+        view.changed = false;
         // (The far side isn't looked at, and neither does Bevy.)
-        let planes: [Vec4; 5] = std::array::from_fn(|n| frustum.half_spaces[n].normal_d());
+        let exact: [Vec4; 5] = std::array::from_fn(|n| frustum.half_spaces[n].normal_d());
+        let at = at.map(GlobalTransform::affine).filter(|_| ours);
+        let stays = match (&view.room, &at) {
+            (Some(room), Some(at)) => room.holds(frustum, at),
+            (None, _) => view.looks > 0 && view.planes == exact,
+            _ => false,
+        };
+        let whole = !(stays && view.layers == *mask && view.all == all);
+        if whole {
+            view.looks = view.looks.wrapping_add(1).max(1);
+            view.room = at.and_then(|at| Room::new(frustum, at, view.was));
+            view.planes = exact;
+            view.layers = mask.clone();
+            view.all = all;
+        }
+        view.was = at;
+        let planes = view.room.as_ref().map_or(view.planes, |room| room.planes);
+        let mut wide = *frustum;
+        if view.room.is_some() {
+            for (side, plane) in wide.half_spaces.iter_mut().zip(planes) {
+                *side = HalfSpace::new(plane);
+            }
+        }
+        let cast = &mut view.cast;
         let mut n = 0;
         for (entities, shown, states, classes, layers, boxes, spheres, places, uncut, ranged) in
             things.p0().contiguous_iter().into_iter().flatten()
         {
             let found = balls.of(entities);
             let table = found.filter(|_| !uncut && !all);
-            let runs = cast.runs(n, entities, 1, &mut scratch.gone);
+            let (runs, new) = cast.runs(n, entities, 2, &mut scratch.gone);
             n += 1;
-            for (r, marks) in runs.iter_mut().enumerate() {
+            for r in which(whole || new || ranged, runs.len(), found) {
+                let marks = &mut runs[r];
                 let from = r * RUN;
                 let run = &entities[from..(from + RUN).min(entities.len())];
                 let on = bits_of(&shown[from..from + run.len()], |s| s.get());
@@ -456,7 +629,10 @@ fn look_from_cameras(
                 }
                 let stamp = found.map(|t| t.stamps[r]);
                 let same = marks.same(run, stamp);
-                let plain_meshes = if same { marks.plain } else { 0 };
+                if !same {
+                    marks.plain =
+                        classes.map_or(0, |c| bits_of(&c[from..from + run.len()], |c| c.0[..] == [mesh]));
+                }
                 let (sure, unsure) = match table.filter(|_| on != 0).and_then(|t| t.runs.get(r)) {
                     Some(balls) => {
                         let found = balls.test(&planes);
@@ -465,90 +641,105 @@ fn look_from_cameras(
                     None if uncut || all => (on, 0),
                     None => (0, on),
                 };
-                let mut shown_meshes = 0;
-                for at in bits(sure | unsure) {
-                    let entity = run[at];
-                    if (layers.is_some() || ranged || !plain)
-                        && (!mask.intersects(layers.map_or(&everywhere, |l| &l[from + at]))
+                let mut found = sure | unsure;
+                if layers.is_some() || ranged || !plain {
+                    for at in bits(found) {
+                        if !mask.intersects(layers.map_or(&everywhere, |l| &l[from + at]))
                             || (ranged
                                 && ranges
                                     .as_ref()
-                                    .is_some_and(|r| !r.entity_is_in_range_of_view(entity, view))))
-                    {
-                        continue;
-                    }
-                    if unsure >> at & 1 == 1 {
-                        if let Some(boxes) = boxes {
-                            let (aabb, place) = (&boxes[from + at], &places[from + at]);
-                            let world = place.affine();
-                            let sphere = Sphere {
-                                center: world.transform_point3a(aabb.center),
-                                radius: place.radius_vec3a(aabb.half_extents),
-                            };
-                            if !frustum.intersects_sphere(&sphere, false)
-                                || !frustum.intersects_obb(aabb, &world, true, false)
-                            {
-                                continue;
-                            }
-                        } else if let Some(spheres) = spheres
-                            && !frustum.intersects_sphere(&spheres[from + at], false)
+                                    .is_some_and(|r| !r.entity_is_in_range_of_view(run[at], camera_id)))
                         {
-                            continue;
-                        }
-                    }
-                    seen.add(entity);
-                    if !states[from + at].get() {
-                        seen.new.push(entity);
-                    }
-                    if plain_meshes >> at & 1 == 1 {
-                        shown_meshes |= 1 << at;
-                        continue;
-                    }
-                    for class in classes.iter().flat_map(|c| c[from + at].iter()) {
-                        if *class == mesh {
-                            shown_meshes |= 1 << at;
-                        } else {
-                            visible.push(entity, *class);
+                            found &= !(1 << at);
                         }
                     }
                 }
-                marks.mark((run, same, stamp), &[shown_meshes], &mut scratch.gone, &mut scratch.new);
-                if !same {
-                    marks.plain =
-                        classes.map_or(0, |c| bits_of(&c[from..from + run.len()], |c| c.0[..] == [mesh]));
+                for at in bits(found & unsure) {
+                    let inside = if let Some(boxes) = boxes {
+                        let (aabb, place) = (&boxes[from + at], &places[from + at]);
+                        let world = place.affine();
+                        let sphere = Sphere {
+                            center: world.transform_point3a(aabb.center),
+                            radius: place.radius_vec3a(aabb.half_extents),
+                        };
+                        wide.intersects_sphere(&sphere, false)
+                            && wide.intersects_obb(aabb, &world, true, false)
+                    } else {
+                        spheres.is_none_or(|spheres| wide.intersects_sphere(&spheres[from + at], false))
+                    };
+                    if !inside {
+                        found &= !(1 << at);
+                    }
                 }
+                let mut meshes = found & marks.plain;
+                for at in bits(found & !marks.plain) {
+                    if classes.is_some_and(|c| c[from + at].contains(&mesh)) {
+                        meshes |= 1 << at;
+                    }
+                }
+                let lists = [meshes, found & !marks.plain];
+                let came = marks.mark((run, same, stamp), &lists, &mut scratch.gone, &mut scratch.new);
+                fresh.extend(bits(came).filter(|at| !states[from + at].get()).map(|at| run[at]));
             }
         }
-        cast.finish(n, &mut [&mut meshes], (&mut scratch.gone, &mut scratch.new, &mut scratch.merged));
-        for list in visible.entities.values_mut() {
-            list.sort_unstable();
+        let [meshes, others] = &mut view.lists;
+        let changed = cast.finish(n, &mut [meshes, others], scratch, &mut seen.counts, &mut seen.gone);
+        let first = view.looks == 1 && whole;
+        if changed[0] || changed[1] || first {
+            let visible = &mut *visible;
+            visible.clear_all();
+            for &entity in &view.lists[1] {
+                for class in kinds.get(entity).into_iter().flat_map(|c| c.iter()).filter(|c| **c != mesh) {
+                    visible.push(entity, *class);
+                }
+            }
+            visible.get_mut(mesh).extend_from_slice(&view.lists[0]);
+            view.changed = true;
         }
-        *visible.get_mut(mesh) = meshes;
     }
-    casts.retain(|_, cast| std::mem::take(&mut cast.looked));
-    seen.views = casts;
-    let mut states = things.p1();
-    for entity in seen.new.drain(..) {
+    seen.views.retain(|_, view| {
+        let stays = std::mem::take(&mut view.cast.looked);
+        if !stays {
+            for entity in view.lists.iter().flatten() {
+                seen.counts.take(*entity);
+                seen.gone.push(*entity);
+            }
+        }
+        stays
+    });
+    show(&mut things.p1(), fresh.drain(..));
+    // Lights cast shadows of meshes only, so everything else that no camera
+    // sees is hidden now. The lights themselves are looked at next.
+    if !seen.gone.is_empty() {
+        let meshes = things.p2();
+        let mut settled = std::mem::take(&mut *fresh);
+        seen.gone.retain(|&entity| {
+            let stays = !seen.counts.seen(entity) && meshes.contains(entity);
+            if !stays && !seen.counts.seen(entity) {
+                settled.push(entity);
+            }
+            stays
+        });
+        hide(&mut things.p1(), settled.drain(..));
+        *fresh = settled;
+    }
+}
+
+/// The runs of a table to look at.
+fn which(all: bool, count: usize, table: Option<&Table>) -> impl Iterator<Item = usize> {
+    let some = table.filter(|_| !all).map_or(&[][..], |table| &table.stirred);
+    let every = if all || table.is_none() { 0..count } else { 0..0 };
+    every.chain(some.iter().map(|r| *r as usize))
+}
+
+fn show(states: &mut Query<&mut ViewVisibility, Without<NoCpuCulling>>, new: impl Iterator<Item = Entity>) {
+    for entity in new {
         if let Ok(mut state) = states.get_mut(entity)
             && !state.get()
         {
             *state = ViewVisibility::VISIBLE;
         }
     }
-    // Lights cast shadows of meshes only, so everything else that no camera
-    // sees is hidden now. The lights themselves are looked at next.
-    let mut before = std::mem::take(&mut seen.before);
-    let meshes = things.p2();
-    let mut gone = std::mem::take(&mut seen.new);
-    before.retain(|&entity| {
-        let settled = !seen.has(entity) && !meshes.contains(entity);
-        if settled {
-            gone.push(entity);
-        }
-        !settled
-    });
-    hide(&mut things.p1(), gone.drain(..));
-    (seen.before, seen.new, seen.balls) = (before, gone, balls);
 }
 
 fn hide(states: &mut Query<&mut ViewVisibility, Without<NoCpuCulling>>, gone: impl Iterator<Item = Entity>) {
@@ -595,6 +786,11 @@ struct Cast {
     /// How long the lists were left.
     lengths: Vec<usize>,
     looked: bool,
+    /// The planes the sun looked past, and the layers.
+    planes: Vec<[Vec4; 5]>,
+    layers: RenderLayers,
+    /// Whether something still has to go into each piece's still map.
+    waiting: Vec<bool>,
 }
 
 /// What was in a run, and a bit for each place in it that was in each
@@ -611,25 +807,32 @@ struct Marks {
 }
 
 impl Cast {
-    /// Starts again when the lists aren't as they were left.
-    fn check(&mut self, lists: &mut [&mut Vec<Entity>]) {
-        if self.lengths.len() != lists.len()
-            || lists.iter().zip(&self.lengths).any(|(list, len)| list.len() != *len)
-        {
-            lists.iter_mut().for_each(|list| list.clear());
-            *self = Self { lengths: vec![0; lists.len()], ..default() };
-        }
-        self.looked = true;
+    fn fits(&self, lists: &[&mut Vec<Entity>]) -> bool {
+        self.lengths.len() == lists.len()
+            && lists.iter().zip(&self.lengths).all(|(list, len)| list.len() == *len)
     }
 
-    /// The runs of the table that is number `n` this frame.
+    /// Starts again when the lists aren't as they were left. Gives whether so.
+    fn check(&mut self, lists: &mut [&mut Vec<Entity>]) -> bool {
+        self.looked = true;
+        let again = !self.fits(lists);
+        if again {
+            lists.iter_mut().for_each(|list| list.clear());
+            *self = Self { lengths: vec![0; lists.len()], looked: true, ..default() };
+        }
+        again
+    }
+
+    /// The runs of the table that is number `n` this frame, and whether they
+    /// are new ones.
     fn runs(
         &mut self,
         n: usize,
         entities: &[Entity],
         pieces: usize,
         gone: &mut [Vec<Entity>],
-    ) -> &mut [Marks] {
+    ) -> (&mut [Marks], bool) {
+        let mut new = self.tables.len() <= n;
         let at = entities.as_ptr() as usize;
         if self.tables.len() <= n {
             self.tables.push(at);
@@ -637,6 +840,7 @@ impl Cast {
         }
         if self.tables[n] != at {
             self.tables[n] = at;
+            new = true;
             self.runs[n].drain(..).for_each(|marks| marks.forget(gone));
         }
         let runs = &mut self.runs[n];
@@ -644,25 +848,39 @@ impl Cast {
         if runs.len() > used {
             runs.drain(used..).for_each(|marks| marks.forget(gone));
         }
+        new |= runs.is_empty();
         runs.resize_with(used, || Marks::new(pieces));
-        runs
+        (runs, new)
     }
 
     /// Forgets the tables after the first `n`, and brings the lists up to date.
+    /// Gives which of them changed.
     fn finish(
         &mut self,
         n: usize,
         lists: &mut [&mut Vec<Entity>],
-        (gone, new, merged): (&mut [Vec<Entity>], &mut [Vec<Entity>], &mut Vec<Entity>),
-    ) {
+        Scratch { gone, new, merged, changed, .. }: &mut Scratch,
+        counts: &mut Counts,
+        all_gone: &mut Vec<Entity>,
+    ) -> [bool; 2] {
         for runs in self.runs.drain(n.min(self.runs.len())..) {
             runs.iter().for_each(|marks| marks.forget(gone));
         }
         self.tables.truncate(n);
+        self.lengths.resize(lists.len(), 0);
+        changed.clear();
         for (((list, gone), new), len) in lists.iter_mut().zip(gone).zip(new).zip(&mut self.lengths) {
-            update(list, gone, new, merged);
+            changed.push(update(list, gone, new, merged, |entity, came| {
+                if came {
+                    counts.add(entity);
+                } else {
+                    counts.take(entity);
+                    all_gone.push(entity);
+                }
+            }));
             *len = list.len();
         }
+        [0, 1].map(|n| changed.get(n).is_some_and(|c| *c))
     }
 }
 
@@ -684,6 +902,11 @@ impl Marks {
             Some(stamp) => self.stamp == stamp,
             None => self.len == entities.len() && self.entities[..entities.len()] == *entities,
         }
+    }
+
+    /// Each entity once for each list it is in.
+    fn everything(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.pieces.iter().flat_map(|piece| bits(*piece).map(|at| self.entities[at]))
     }
 
     fn empty(&self) -> bool {
@@ -716,13 +939,45 @@ impl Marks {
     }
 }
 
-/// Takes `gone` out of the sorted `list` and puts `new` in.
-fn update(list: &mut Vec<Entity>, gone: &mut Vec<Entity>, new: &mut Vec<Entity>, scratch: &mut Vec<Entity>) {
+/// Takes `gone` out of the sorted `list` and puts `new` in, telling `note`
+/// what came and went. (What is in both only changed places.) Gives whether
+/// the list is another one now.
+fn update(
+    list: &mut Vec<Entity>,
+    gone: &mut Vec<Entity>,
+    new: &mut Vec<Entity>,
+    scratch: &mut Vec<Entity>,
+    mut note: impl FnMut(Entity, bool),
+) -> bool {
     if gone.is_empty() && new.is_empty() {
-        return;
+        return false;
     }
     gone.sort_unstable();
     new.sort_unstable();
+    let mut n = 0;
+    let mut stayed = std::mem::take(scratch);
+    stayed.clear();
+    gone.retain(|entity| {
+        while n < new.len() && new[n] < *entity {
+            n += 1;
+        }
+        let both = n < new.len() && new[n] == *entity;
+        if both {
+            stayed.push(*entity);
+            n += 1;
+        }
+        !both
+    });
+    if !stayed.is_empty() {
+        let mut stayed = stayed.iter().peekable();
+        new.retain(|entity| stayed.next_if_eq(&entity).is_none());
+    }
+    *scratch = stayed;
+    gone.iter().for_each(|entity| note(*entity, false));
+    new.iter().for_each(|entity| note(*entity, true));
+    if gone.is_empty() && new.is_empty() {
+        return false;
+    }
     scratch.clear();
     scratch.reserve(list.len() + new.len());
     let (mut g, mut n) = (0, 0);
@@ -744,17 +999,19 @@ fn update(list: &mut Vec<Entity>, gone: &mut Vec<Entity>, new: &mut Vec<Entity>,
     std::mem::swap(list, scratch);
     gone.clear();
     new.clear();
+    true
 }
 
 /// Scratch for looking from the cameras and the sun.
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     planes: Vec<[Vec4; 5]>,
     sure: Vec<u64>,
     unsure: Vec<u64>,
     gone: Vec<Vec<Entity>>,
     new: Vec<Vec<Entity>>,
     merged: Vec<Entity>,
+    changed: Vec<bool>,
 }
 
 impl Scratch {
@@ -790,22 +1047,31 @@ fn look_from_the_sun(
     ranges: Option<Res<VisibleEntityRanges>>,
     mut scratch: Local<Scratch>,
     mut casters: Option<ResMut<Casters>>,
+    mut fresh: Local<Vec<Entity>>,
 ) {
     let seen = &mut *seen;
     let scratch = &mut *scratch;
-    let mut casts = std::mem::take(&mut seen.casts);
+    fresh.clear();
+    let version = casters.as_ref().map_or(0, |c| c.version());
+    let stirred = std::mem::replace(&mut seen.casters, version) != version;
     let everywhere = RenderLayers::default();
     for (light, frusta, mut visible, mask, sun, turns, split) in &mut suns {
-        visible.entities.retain(|view, _| frusta.frusta.contains_key(view));
-        if !light.shadow_maps_enabled || !seen.has(sun) {
-            visible.entities.clear();
+        if visible.entities.keys().any(|view| !frusta.frusta.contains_key(view)) {
+            visible.entities.retain(|view, _| frusta.frusta.contains_key(view));
+        }
+        if !light.shadow_maps_enabled || !seen.counts.seen(sun) {
+            if !visible.entities.is_empty() {
+                visible.entities.clear();
+            }
             continue;
         }
+        let mut changed = false;
         let mask = mask.unwrap_or(&everywhere);
         let plain = mask.intersects(&everywhere);
         for (view, cascades) in &frusta.frusta {
             let count = cascades.len();
-            let lists = visible.entities.entry(*view).or_default();
+            // (Marked as changed only once something in it is.)
+            let lists = visible.bypass_change_detection().entities.entry(*view).or_default();
             // What moves is in lists of its own, after the others.
             let mut casters = casters.as_deref_mut().filter(|_| split);
             let pieces = if casters.is_some() { count * 2 } else { count };
@@ -814,7 +1080,6 @@ fn look_from_the_sun(
                 held = casters.lists.remove(&(sun, *view)).unwrap_or_default();
                 held.resize_with(count, Default::default);
             }
-            let mut waiting = vec![false; count];
             let mut areas = vec![(Vec2::INFINITY, Vec2::NEG_INFINITY); count];
             let axes = |n: usize| {
                 let turn = turns.and_then(|t| t.cascades.get(view)?.get(n));
@@ -824,12 +1089,25 @@ fn look_from_the_sun(
             };
             let axes: Vec<(Vec3, Vec3)> = (0..count).map(axes).collect();
             if lists.len() != pieces {
+                changed = true;
                 lists.clear();
                 lists.resize(pieces, VisibleMeshEntities::default());
             }
             let mut lists: Vec<&mut Vec<Entity>> = lists.iter_mut().map(|list| &mut list.entities).collect();
-            let cast = casts.entry((sun, *view)).or_default();
-            cast.check(&mut lists);
+            let cast = seen.casts.entry((sun, *view)).or_default();
+            // (Its lists were counted, but aren't there to be taken back any more.)
+            let left = std::mem::take(&mut cast.runs);
+            let whole = if cast.fits(&lists) {
+                cast.runs = left;
+                cast.looked = true;
+                false
+            } else {
+                for entity in left.iter().flatten().flat_map(Marks::everything) {
+                    seen.counts.take(entity);
+                    seen.gone.push(entity);
+                }
+                cast.check(&mut lists)
+            };
             // (The near side isn't looked at, as what is before it still casts
             // a shadow.)
             scratch.planes.clear();
@@ -837,15 +1115,30 @@ fn look_from_the_sun(
                 cascades.iter().map(|frustum| [0, 1, 2, 3, 5].map(|n| frustum.half_spaces[n].normal_d())),
             );
             scratch.size(pieces);
+            // Only what changed is looked at again, unless the sun's own view
+            // did or a still map is being drawn again.
+            let whole = whole
+                || stirred
+                || cast.planes != scratch.planes
+                || cast.layers != *mask
+                || held.iter().any(|h| h.renewed());
+            if whole {
+                cast.planes.clone_from(&scratch.planes);
+                cast.layers = mask.clone();
+                cast.waiting.clear();
+            }
+            cast.waiting.resize(count, false);
+            let mut waiting = std::mem::take(&mut cast.waiting);
             let mut n = 0;
             for (entities, shown, states, layers, boxes, places, ranged, uncut) in
                 things.p0().contiguous_iter().into_iter().flatten()
             {
                 let balls = seen.balls.of(entities);
                 let table = balls.filter(|_| !uncut);
-                let runs = cast.runs(n, entities, pieces, &mut scratch.gone);
+                let (runs, new) = cast.runs(n, entities, pieces, &mut scratch.gone);
                 n += 1;
-                for (r, marks) in runs.iter_mut().enumerate() {
+                for r in which(whole || new || ranged, runs.len(), balls) {
+                    let marks = &mut runs[r];
                     let from = r * RUN;
                     let run = &entities[from..(from + RUN).min(entities.len())];
                     let on = bits_of(&shown[from..from + run.len()], |s| s.get());
@@ -917,53 +1210,52 @@ fn look_from_the_sun(
                             let apart = on & moving | late;
                             scratch.sure[i] = on & !apart;
                             scratch.sure.push(apart);
-                            let (low, high) = &mut areas[i];
-                            for at in bits(apart) {
-                                let fitted = boxes.zip(places).filter(|_| !uncut);
-                                let (center, radius) = fitted
-                                    .map_or((Vec3::ZERO, f32::INFINITY), |(b, p)| {
-                                        ball(&b[from + at], &p[from + at].affine())
-                                    });
-                                let at = Vec2::new(axes[i].0.dot(center), axes[i].1.dot(center));
-                                (*low, *high) = (low.min(at - radius), high.max(at + radius));
-                            }
                         }
                     }
-                    let fresh =
+                    let came =
                         marks.mark((run, same, stamp), &scratch.sure, &mut scratch.gone, &mut scratch.new);
-                    for at in bits(fresh) {
-                        if !states[from + at].get() {
-                            seen.new.push(run[at]);
-                        }
-                    }
+                    fresh.extend(bits(came).filter(|at| !states[from + at].get()).map(|at| run[at]));
                 }
             }
-            cast.finish(n, &mut lists, (&mut scratch.gone, &mut scratch.new, &mut scratch.merged));
+            cast.finish(n, &mut lists, scratch, &mut seen.counts, &mut seen.gone);
+            changed |= scratch.changed.iter().any(|c| *c);
             if let Some(casters) = casters {
+                let things = things.p0();
+                for (i, (low, high)) in areas.iter_mut().enumerate() {
+                    for entity in lists[count + i].iter() {
+                        let (center, radius) = match things.get(*entity) {
+                            Ok((.., Some(aabb), Some(place), _, false)) => ball(aabb, &place.affine()),
+                            _ => (Vec3::ZERO, f32::INFINITY),
+                        };
+                        let at = Vec2::new(axes[i].0.dot(center), axes[i].1.dot(center));
+                        (*low, *high) = (low.min(at - radius), high.max(at + radius));
+                    }
+                }
                 for (n, held) in held.iter_mut().enumerate() {
                     let (low, high) = areas[n];
                     held.found(lists[n], waiting[n], (low.x <= high.x).then_some((low, high)), axes[n]);
                 }
                 casters.lists.insert((sun, *view), held);
             }
-            for list in lists {
-                list.iter().for_each(|entity| seen.add(*entity));
-            }
-            for list in visible.entities.get_mut(view).into_iter().flatten() {
+            cast.waiting = waiting;
+        }
+        if changed {
+            for list in visible.entities.values_mut().flatten() {
                 list.shrink();
             }
         }
     }
-    casts.retain(|_, cast| std::mem::take(&mut cast.looked));
-    seen.casts = casts;
-    let mut states = things.p1();
-    for entity in seen.new.drain(..) {
-        if let Ok(mut state) = states.get_mut(entity)
-            && !state.get()
-        {
-            *state = ViewVisibility::VISIBLE;
+    seen.casts.retain(|_, cast| {
+        let stays = std::mem::take(&mut cast.looked);
+        if !stays {
+            for entity in cast.runs.iter().flatten().flat_map(Marks::everything) {
+                seen.counts.take(entity);
+                seen.gone.push(entity);
+            }
         }
-    }
+        stays
+    });
+    show(&mut things.p1(), fresh.drain(..));
 }
 
 /// Hides what was seen last frame and isn't any more.
@@ -975,12 +1267,18 @@ fn hide_the_rest(
 ) {
     let seen = &mut *seen;
     // (Bevy looks from the other lights with shadows, and marks what it finds.)
+    let mut before = std::mem::take(&mut seen.lamps);
+    before.iter().for_each(|entity| seen.counts.take(*entity));
+    seen.gone.append(&mut before);
     for list in lamps.iter().flat_map(CubemapVisibleEntities::iter).chain(&spots) {
-        list.entities.iter().for_each(|entity| seen.add(*entity));
+        for entity in &list.entities {
+            seen.counts.add(*entity);
+            before.push(*entity);
+        }
     }
-    let before = std::mem::take(&mut seen.before);
-    hide(&mut states, before.iter().copied().filter(|entity| !seen.has(*entity)));
-    seen.before = before;
+    seen.lamps = before;
+    let counts = &seen.counts;
+    hide(&mut states, seen.gone.drain(..).filter(|entity| !counts.seen(*entity)));
 }
 
 #[cfg(test)]
@@ -1183,5 +1481,60 @@ mod tests {
             news += changed[0].len();
         }
         assert!(all.len() > 100 && seen > 5000 && news > 200, "{} {seen} {news}", all.len());
+    }
+
+    /// The game's camera is looked from with room round it: all that is in
+    /// view is in the list, little else, and while the camera hardly moves
+    /// the list isn't touched.
+    #[test]
+    fn room_round_the_view_leaves_nothing_out() {
+        let mut apps = apps();
+        let mesh = TypeId::of::<Mesh3d>();
+        let mut parts = [Vec::new(), Vec::new()];
+        for (app, parts) in apps.iter_mut().zip(&mut parts) {
+            for n in 0..2000 {
+                let at = |k: i32| (n * k % 200) as f32 - 100.0;
+                let at = Transform::from_xyz(at(37), at(71) * 0.2, at(113));
+                let aabb = Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5));
+                parts.push(app.world_mut().spawn((at, Mesh3d::default(), aabb)).id());
+            }
+        }
+        let cameras = [0, 1].map(|n| {
+            let camera = (Camera::default(), CameraRig::default(), VisibleEntities::default());
+            apps[n].world_mut().spawn((camera, Transform::default(), Frustum::default())).id()
+        });
+        let (mut exact, mut wide, mut rested) = (0, 0, 0);
+        for step in 0..600 {
+            // Slowly, then fast, then not at all.
+            let speed = [0.002, 0.05, 0.0][step / 200];
+            let t = [step as f32 * speed, step as f32 * speed, 3.0][step / 200];
+            let at = Transform::from_xyz(20.0 * t.sin(), 3.0 * t.cos(), 5.0 * t)
+                .looking_to(Vec3::new(t.cos(), 0.2 * (t * 2.0).sin(), t.sin()), Vec3::Y);
+            let lists = [0, 1].map(|n| {
+                let world = apps[n].world_mut();
+                let moved = parts[n][step * 7 % 2000];
+                world.get_mut::<Transform>(moved).unwrap().translation.y += 1.0;
+                world.entity_mut(cameras[n]).insert((at, frustum(&at.into(), 300.0)));
+                let before = world.change_tick();
+                apps[n].update();
+                let world = apps[n].world();
+                let visible = world.entity(cameras[n]).get_ref::<VisibleEntities>().unwrap();
+                let touched = visible.last_changed().is_newer_than(before, world.read_change_tick());
+                assert!(visible.get(mesh).is_sorted());
+                let places = visible.get(mesh).iter().map(|e| parts[n].iter().position(|p| p == e).unwrap());
+                let mut places: Vec<_> = places.collect();
+                places.sort_unstable();
+                (places, touched)
+            });
+            let [(ours, touched), (bevys, _)] = lists;
+            for place in &bevys {
+                assert!(ours.binary_search(place).is_ok(), "part {place} is missing at step {step}");
+            }
+            exact += bevys.len();
+            wide += ours.len();
+            rested += usize::from(!touched);
+        }
+        assert!(exact > 20_000 && wide < exact * 2, "{wide} for {exact}");
+        assert!(rested > 250, "{rested}");
     }
 }
