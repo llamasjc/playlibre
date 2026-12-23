@@ -3,6 +3,7 @@
 //! stand-ins. The bindings ask it only after every real member, property
 //! and child has said no.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use mlua::chunk::ChunkMode;
@@ -841,15 +842,18 @@ fn store(
 }
 
 /// The API-style class name scripts see for an instance.
-pub(crate) fn api_class(lua: &Lua, id: InstanceId, class: ClassKind) -> String {
+pub(crate) fn api_class(lua: &Lua, id: InstanceId, class: ClassKind) -> Cow<'static, str> {
     let host = crate::bindings::host(lua);
     let tree = host.tree.borrow();
     if class == ClassKind::Other
         && let Ok(PropertyValue::String(name)) = tree.get(id, Property::OtherClass)
     {
-        return name;
+        return Cow::Owned(name);
     }
-    stand_in_class(&tree, id).unwrap_or_else(|| names::class_name(class).to_owned())
+    match tree.extras(id).ok().and_then(|e| e.get(names::STAND_IN)) {
+        Some(PropertyValue::String(name)) => Cow::Owned(name.clone()),
+        _ => Cow::Borrowed(names::class_name(class)),
+    }
 }
 
 /// The class a stand-in (such as a ViewportFrame made as a Frame) was
@@ -880,7 +884,7 @@ pub(crate) fn index(
         }
     }
     let kept = crate::bindings::host(lua).tree.borrow().get_extra(id, key).ok().flatten();
-    let other = (api_name != names::class_name(class)).then_some(api_name.as_str());
+    let other = (api_name != names::class_name(class)).then_some(&*api_name);
     if let Some(kept) = kept {
         if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_)) {
             note_plain(lua, &api_name, key, &groups(lua, class, other)?)?;
@@ -938,7 +942,7 @@ pub(crate) fn new_index(
     value: Value,
 ) -> mlua::Result<bool> {
     let api_name = api_class(lua, id, class);
-    let other = (api_name != names::class_name(class)).then_some(api_name.as_str());
+    let other = (api_name != names::class_name(class)).then_some(&*api_name);
     let groups = groups(lua, class, other)?;
     let host = crate::bindings::host(lua);
     let kept = host.tree.borrow().get_extra(id, key).ok().flatten().is_some();
