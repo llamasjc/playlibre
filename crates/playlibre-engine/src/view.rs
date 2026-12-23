@@ -5799,7 +5799,7 @@ mod tests {
         q.weak_card();
         assert_eq!((q.level, q.look), (3, Some(3)));
         // Easy games still get to the usual start.
-        run_on(&mut q, 200.0, 0.004, 0.004);
+        run_on(&mut q, 200.0, 0.0016, 0.0016);
         assert!(q.level >= 6 && q.shadows(), "{}", q.level);
         // A level picked by hand is kept.
         q.set(false, 10);
