@@ -30,11 +30,6 @@ const VECTOR3: c_int = 7;
 /// None of them.
 pub(crate) const NO_KIND: c_int = -1;
 
-/// The tables Luau finds objects in: each instance's one, and the
-/// enumeration items.
-const INSTANCES: c_int = 0;
-const ENUM_ITEMS: c_int = 1;
-
 /// `lua_QuickAnswer`.
 const NONE: c_int = 0;
 const NIL: c_int = 1;
@@ -42,8 +37,9 @@ const BOOLEAN: c_int = 2;
 const NUMBER: c_int = 3;
 const VECTOR: c_int = 4;
 const STRING: c_int = 5;
-const OBJECT: c_int = 6;
-const NEW: c_int = 7;
+const ITEM: c_int = 6;
+const FOUND: c_int = 7;
+const NEW: c_int = 8;
 
 /// Room for what a new userdata contains.
 const ROOM: usize = 32;
@@ -108,8 +104,8 @@ unsafe extern "C-unwind" {
 }
 
 /// Has Luau ask `host`. On the stack are the metatables of the [`KINDS`] in
-/// order, the table of instances' objects and that of enumeration items; all
-/// of them live as long as the VM.
+/// order and the table of enumeration items; all of them live as long as the
+/// VM.
 ///
 /// # Safety
 /// `host` must outlive every script of the VM, and the stack be as said.
@@ -130,11 +126,6 @@ unsafe fn made<T: 'static>(out: &mut Value, kind: c_int, value: T) -> c_int {
     }
 }
 
-fn object(out: &mut Value, list: c_int, key: f64) -> c_int {
-    (out.payload.number, out.kind) = (key, list);
-    OBJECT
-}
-
 fn number(out: &mut Value, n: f64) -> c_int {
     out.payload.number = n;
     NUMBER
@@ -150,7 +141,7 @@ fn text(out: &mut Value, data: *const u8, len: usize) -> c_int {
     STRING
 }
 
-unsafe fn answer(out: &mut Value, value: Read) -> c_int {
+unsafe fn answer(host: &Host, out: &mut Value, value: Read) -> c_int {
     unsafe {
         match value {
             Read::Nil => NIL,
@@ -164,8 +155,17 @@ unsafe fn answer(out: &mut Value, value: Read) -> c_int {
             Read::Static(s) => text(out, s.as_ptr(), s.len()),
             // (Gone when this returns.)
             Read::Text(_) => NONE,
-            Read::Instance(id) => object(out, INSTANCES, id.to_bits() as f64),
-            Read::Enum(item) => object(out, ENUM_ITEMS, crate::bindings::enum_key(item) as f64),
+            Read::Instance(id) => match host.objects.get(id) {
+                Some(object) => {
+                    out.payload.userdata = object;
+                    FOUND
+                }
+                None => NONE,
+            },
+            Read::Enum(item) => {
+                out.payload.number = crate::bindings::enum_key(item) as f64;
+                ITEM
+            }
             Read::CFrame(cf) => made(out, CFRAME, LuaCFrame(cf)),
             Read::Color3(c) => made(out, COLOR3, LuaColor3(c)),
             Read::Vector2(v) => made(out, VECTOR2, LuaVector2(v)),
@@ -202,7 +202,7 @@ unsafe extern "C-unwind" fn get(
             let host = &*(host as *const Host);
             let id: InstanceId = value!(LuaInstance);
             return match fast::read_quick(host, id, usize::try_from(atom).ok(), bytes(key, len)) {
-                Some(value) => answer(out, value),
+                Some(value) => answer(host, out, value),
                 None => NONE,
             };
         }
@@ -364,12 +364,12 @@ impl<'a> Given<'a> {
     }
 
     #[inline]
-    fn userdata<T: Copy + 'static>(self, kind: c_int) -> Option<T> {
+    fn userdata<T: 'static>(self, kind: c_int) -> Option<&'a T> {
         if self.type_ != ffi::LUA_TUSERDATA || self.value.kind != kind {
             return None;
         }
         // SAFETY: as said.
-        unsafe { mlua::userdata::userdata_in::<T>(self.value.payload.userdata).map(|v| *v) }
+        unsafe { mlua::userdata::userdata_in::<T>(self.value.payload.userdata).map(|v| &*v) }
     }
 
     pub(crate) fn instance(self) -> Option<InstanceId> {

@@ -20,6 +20,17 @@ Udata* luaU_newudata(lua_State* L, size_t s, int tag)
     return u;
 }
 
+// PlayLibre: the userdata whose data is at `data`, ready to be used (see lua_pushfoundudata)
+Udata* luaU_found(lua_State* L, const void* data)
+{
+    Udata* u = (Udata*)((char*)data - offsetof(Udata, data));
+    LUAU_ASSERT(u->tt == LUA_TUSERDATA);
+    LUAU_ASSERT(!u->metatable || !isdead(L->global, obj2gco(u->metatable)));
+    if (isdead(L->global, obj2gco(u)))
+        changewhite(obj2gco(u));
+    return u;
+}
+
 void luaU_freeudata(lua_State* L, Udata* u, lua_Page* page)
 {
     lua_Destructor dtor = nullptr;

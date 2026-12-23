@@ -1311,6 +1311,31 @@ pub unsafe fn push_owned_userdata<T: 'static>(
     crate::ffi::lua_setmetatable(state, -2);
 }
 
+unsafe extern "C-unwind" {
+    /// Pushes the userdata whose data is at `data`; see `Lua::found_userdata`
+    /// (it is only in our copy of Luau).
+    #[doc(hidden)]
+    pub fn lua_pushfoundudata(state: *mut crate::ffi::lua_State, data: *mut std::os::raw::c_void);
+}
+
+impl crate::Lua {
+    /// The userdata whose data is at `data`, found by a pointer the program
+    /// kept without keeping the userdata itself.
+    ///
+    /// Luau must not have freed it yet. It may have found it to be garbage,
+    /// and then changes its mind, so its metatable has to be one that is
+    /// always in use.
+    #[doc(hidden)]
+    pub unsafe fn found_userdata(&self, data: *mut std::os::raw::c_void) -> crate::Result<AnyUserData> {
+        let lua = self.lock();
+        let state = lua.state();
+        let _sg = crate::util::StackGuard::new(state);
+        crate::util::check_stack(state, 1)?;
+        lua_pushfoundudata(state, data);
+        Ok(AnyUserData(lua.try_pop_ref()?))
+    }
+}
+
 mod cell;
 mod lock;
 mod object;

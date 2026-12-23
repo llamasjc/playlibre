@@ -142,6 +142,7 @@ LUA_API int lua_absindex(lua_State* L, int idx);
 LUA_API int lua_gettop(lua_State* L);
 LUA_API void lua_settop(lua_State* L, int idx);
 LUA_API void lua_pushvalue(lua_State* L, int idx);
+LUA_API void lua_pushfoundudata(lua_State* L, void* data);
 LUA_API void lua_remove(lua_State* L, int idx);
 LUA_API void lua_insert(lua_State* L, int idx);
 LUA_API void lua_replace(lua_State* L, int idx);
@@ -464,7 +465,8 @@ enum lua_QuickAnswer
     LUA_QUICK_NUMBER,  // n
     LUA_QUICK_VECTOR,  // v
     LUA_QUICK_STRING,  // s
-    LUA_QUICK_OBJECT,  // n: a key of the table `lists[kind]`
+    LUA_QUICK_ITEM,    // n: a key of the table of items
+    LUA_QUICK_FOUND,   // ud: a userdata the host has kept a pointer to (see lua_pushfoundudata)
     LUA_QUICK_NEW,     // a new userdata of `kind` with `data` as its contents, which `dtor` drops
 };
 
@@ -480,7 +482,7 @@ typedef struct lua_QuickValue
             const char* data;
             size_t len;
         } s;
-        // (in lua_QuickSet only) what is in a userdata of `kind`
+        // what is in a userdata (in lua_QuickSet, one of `kind`)
         const void* ud;
         char data[LUA_QUICKSIZE];
     };
@@ -494,7 +496,7 @@ typedef int (*lua_QuickGet)(void* host, int kind, const void* ud, int atom, cons
 typedef int (*lua_QuickEqual)(int kind, const void* a, const void* b);
 typedef int (*lua_QuickSet)(void* host, int kind, const void* ud, int atom, const char* key, size_t len, int type, const lua_QuickValue* value);
 
-// The metatables of the kinds and the tables of objects are on the stack: LUA_QUICKKINDS metatables (or nil), then two tables.
+// The metatables of the kinds and the table of items are on the stack: LUA_QUICKKINDS metatables (or nil), then the table.
 // All of them must be kept alive by the host. Pops them.
 LUA_API void lua_setquickaccess(lua_State* L, void* host, lua_QuickGet get, lua_QuickSet set, lua_QuickEqual equal);
 

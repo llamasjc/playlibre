@@ -183,3 +183,391 @@ fn past_half_the_limit_garbage_goes_bit_by_bit() {
     assert!(dropped < 300, "it was all collected at once in {dropped} of 1500 frames");
     assert!(most < limit, "it stays under the limit: {most} of {limit}");
 }
+
+/// Scripts come across objects nothing holds at every stage of a collection:
+/// each time it must be the one object for that instance, and a working one.
+#[test]
+fn objects_read_from_a_property_while_garbage_is_collected_are_whole() {
+    let rt = runtime();
+    rt.run(
+        "Folder",
+        r#"
+        local leaves = {}
+        for i = 1, 3000 do
+            local folder = Instance.new("Folder")
+            folder.Name = "f" .. i
+            folder.Parent = workspace
+            local leaf = Instance.new("IntValue")
+            leaf.Value = i
+            leaf.Parent = folder
+            leaves[i] = leaf
+        end
+        local seed = 5
+        local function rand(n)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            return seed // 65536 % n + 1
+        end
+        local kept = {}
+        game:GetService("RunService").Heartbeat:Connect(function()
+            -- (Nothing holds the folders but the stack.)
+            for _ = 1, 150 do
+                local i = rand(3000)
+                local folder = leaves[i].Parent
+                assert(folder.Name == "f" .. i, "found the wrong object")
+                assert(rawequal(folder, leaves[i].Parent), "one instance has two objects")
+                kept[rand(300)] = folder
+            end
+            for _, folder in kept do
+                assert(rawequal(folder, folder:FindFirstChildOfClass("IntValue").Parent), "a kept object was made again")
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    // Little room, so that one collection follows another, a bit each frame.
+    rt.set_memory_limit(rt.used_memory() / 2 * 3);
+    for _ in 0..1500 {
+        let errors = rt.step(1.0 / 60.0);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[test]
+fn objects_found_again_while_garbage_is_collected_are_whole() {
+    let rt = runtime();
+    rt.run(
+        "Folder",
+        r#"
+        local folder = Instance.new("Folder")
+        folder.Parent = workspace
+        for i = 1, 6000 do
+            local value = Instance.new("IntValue")
+            value.Name = "v" .. i
+            value.Value = i
+            value.Parent = folder
+        end
+        local seed = 11
+        local function rand(n)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            return seed // 65536 % n + 1
+        end
+        local kept = {}
+        game:GetService("RunService").Heartbeat:Connect(function()
+            -- (Nothing holds these but the stack.)
+            for _ = 1, 60 do
+                local i = rand(6000)
+                local value = folder:FindFirstChild("v" .. i)
+                assert(value.Value == i and value.Parent == folder, "found the wrong object")
+                assert(value == folder["v" .. i], "one instance has two objects")
+                kept[rand(500)] = value
+            end
+            if rand(20) == 1 then
+                local all = folder:GetChildren()
+                for i, value in all do
+                    assert(value.Name == "v" .. value.Value, "a list has a broken object")
+                end
+                for _, value in kept do
+                    assert(table.find(all, value), "a kept object isn't the one in the list")
+                end
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    // Little room, so that one collection follows another, a bit each frame.
+    rt.set_memory_limit(rt.used_memory() / 2 * 3);
+    for _ in 0..1500 {
+        let errors = rt.step(1.0 / 60.0);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// A script's object goes when nothing holds it, and what a script keeps by
+/// it goes with it.
+#[test]
+fn objects_nothing_holds_are_collected() {
+    let rt = runtime();
+    rt.run(
+        "Holder",
+        r#"
+        _G.seen = setmetatable({}, { __mode = "k" })
+        for i = 1, 5000 do
+            local part = Instance.new("Part")
+            part.Parent = workspace
+            _G.seen[part] = i
+            if i <= 10 then _G.first = _G.first or {}; _G.first[i] = part end
+        end
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    rt.collect_garbage();
+    rt.run(
+        "Check",
+        r#"
+        local left = 0
+        for part, i in _G.seen do
+            left += 1
+            assert(_G.first[i] == part, "only those held are left")
+        end
+        assert(left == 10, "left " .. left)
+        local found = 0
+        for _, part in workspace:GetChildren() do
+            if _G.seen[part] then found += 1 end
+        end
+        assert(found == 10, "the held ones are found again, got " .. found)
+        "#,
+    )
+    .unwrap();
+}
+
+/// Instances that take the place of freed ones get objects of their own.
+#[test]
+fn objects_of_freed_instances_are_not_found_again() {
+    let rt = runtime();
+    for _ in 0..5 {
+        rt.run(
+            "Churn",
+            r#"
+            for i = 1, 2000 do
+                local part = Instance.new("Part")
+                part.Name = "old"
+                part:Destroy()
+            end
+            "#,
+        )
+        .unwrap();
+        rt.collect_garbage();
+        let gone: Vec<_> = {
+            let tree = rt.tree().borrow();
+            tree.destroyed_in(0..tree.len_slots()).collect()
+        };
+        assert!(rt.held(&gone).is_empty(), "nothing holds them");
+        rt.tree().borrow_mut().purge(&gone);
+        rt.run(
+            "Again",
+            r#"
+            local model = Instance.new("Model")
+            for i = 1, 2000 do
+                local part = Instance.new("Part")
+                part.Name = "new" .. i
+                part.Parent = model
+            end
+            for i, part in model:GetChildren() do assert(part.Name == "new" .. i) end
+            model:Destroy()
+            "#,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_tween_gives_the_one_object_of_its_instance() {
+    let rt = runtime();
+    rt.run(
+        "Tween",
+        r#"
+        local part = Instance.new("Part")
+        local tween = game:GetService("TweenService"):Create(part, TweenInfo.new(1), { Transparency = 1 })
+        assert(tween.Instance == part, "it is the same object")
+        "#,
+    )
+    .unwrap();
+}
+
+/// Big tables that don't hold their keys, their values or either: entries
+/// go when what they are about is garbage, and only then, whatever scripts do
+/// to the table while the collector is part of the way through it.
+fn weak_churn(mode: &str) {
+    finish(&format!(
+        r#"
+        local MODE = "{mode}"
+        local weak_keys, weak_values = MODE:find("k") ~= nil, MODE:find("v") ~= nil
+        local seed = 5
+        local function rand(n)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            return seed // 65536 % n + 1
+        end
+        local meta = {{ __mode = MODE }}
+        local t = setmetatable({{}}, meta)
+        local live, next_id = {{}}, 0
+        -- Every key and value is {{ id, {{ id }} }}, so a freed one shows.
+        local function whole(x, id)
+            return type(x) == "table" and x[1] == id and type(x[2]) == "table" and x[2][1] == id
+        end
+        local function add(hold)
+            next_id += 1
+            local k, v = {{ next_id, {{ next_id }} }}, {{ next_id, {{ next_id }} }}
+            t[k] = v
+            if hold then live[#live + 1] = {{ k, v }} end
+        end
+        local function drop(i)
+            live[i] = live[#live]
+            live[#live] = nil
+        end
+        local function check(e)
+            local v = t[e[1]]
+            assert(v == e[2] and whole(v, e[1][1]) and whole(e[1], v[1]), "a held entry was lost")
+        end
+        local function check_all()
+            for _, e in live do check(e) end
+            for k, v in t do assert(whole(k, v[1]) and whole(v, k[1]), "a freed thing is in the table") end
+        end
+        for i = 1, 6000 do add(true) end
+        for round = 1, 30000 do
+            local what = rand(10)
+            if what <= 3 then
+                add(true)
+            elseif what <= 5 then
+                add(false)
+            elseif what <= 8 and #live > 4000 then
+                drop(rand(#live))
+            elseif what == 9 then
+                -- Out and in again.
+                local e = live[rand(#live)]
+                check(e)
+                t[e[1]] = nil
+                t[e[1]] = e[2]
+            else
+                -- A new value or key for a held one.
+                local e = live[rand(#live)]
+                local id = e[1][1]
+                if rand(2) == 1 then
+                    e[2] = {{ id, {{ id }} }}
+                else
+                    t[e[1]] = nil
+                    e[1] = {{ id, {{ id }} }}
+                end
+                t[e[1]] = e[2]
+            end
+            if round % 500 == 0 then check_all() end
+            if round % 700 == 0 then task.wait() end
+            if round % 6000 == 0 then
+                -- No longer weak for a while, then weak again.
+                setmetatable(t, nil)
+                for i = 1, 300 do add(true) end
+                task.wait()
+                setmetatable(t, meta)
+            end
+            if round % 9000 == 0 then
+                table.clear(t)
+                for _, e in live do t[e[1]] = e[2] end
+            end
+        end
+        check_all()
+        "#
+    ));
+}
+
+#[test]
+fn big_tables_with_weak_keys_survive_changes_while_collected() {
+    weak_churn("k");
+}
+
+#[test]
+fn big_tables_with_weak_values_survive_changes_while_collected() {
+    weak_churn("v");
+}
+
+#[test]
+fn big_tables_with_weak_keys_and_values_survive_changes_while_collected() {
+    weak_churn("kv");
+}
+
+#[test]
+fn big_weak_tables_lose_garbage_and_nothing_else() {
+    let rt = runtime();
+    rt.run(
+        "Holder",
+        r#"
+        _G.keys = setmetatable({}, { __mode = "k" })
+        _G.values = setmetatable({}, { __mode = "v" })
+        _G.held = {}
+        for i = 1, 20000 do
+            local x = { i }
+            _G.keys[x] = { i }
+            _G.values[i] = x
+            _G.values["k" .. i] = "text stays" .. i
+            if i % 100 == 0 then _G.held[i] = x end
+        end
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    rt.run(
+        "Check",
+        r#"
+        local keys, values, texts = 0, 0, 0
+        for x, v in _G.keys do
+            keys += 1
+            assert(_G.held[x[1]] == x and v[1] == x[1])
+        end
+        for i, x in _G.values do
+            if type(i) == "string" then
+                texts += 1
+                assert(x == "text stays" .. i:sub(2))
+            else
+                values += 1
+                assert(_G.held[i] == x)
+            end
+        end
+        assert(keys == 200 and values == 200 and texts == 20000, `{keys} {values} {texts}`)
+        "#,
+    )
+    .unwrap();
+}
+
+/// The same with the collector a small step further after every few changes, and
+/// tables so full that every few new keys lay them out anew, sometimes
+/// smaller.
+#[test]
+fn full_weak_tables_keep_what_is_held() {
+    let lua = mlua::Lua::new();
+    let step = lua.create_function(|lua, ()| lua.gc_step()).unwrap();
+    lua.load(
+        r#"
+        local step = ...
+        for _, mode in { "k", "v", "kv" } do
+            local t, held = setmetatable({}, { __mode = mode }), {}
+            local function put(i)
+                held[i] = { { i }, { i, { i } } }
+                t[held[i][1]] = held[i][2]
+            end
+            local function check()
+                for _, e in held do
+                    local v = t[e[1]]
+                    assert(v == e[2] and v[2][1] == e[1][1], "a held entry was lost")
+                end
+                for k, v in t do
+                    assert(k[1] == v[1] and v[2][1] == v[1], "a freed thing is in the table")
+                end
+            end
+            for i = 1, 1950 do put(i) end
+            for round = 1, 60000 do
+                local i = round * 31 % 1950 + 1
+                if round % 40 == 0 then
+                    -- (Left to the collector.)
+                    put(i)
+                else
+                    t[held[i][1]] = nil
+                    put(i)
+                end
+                if round % 10 == 0 then step() end
+                if round % 700 == 0 then
+                    for i = 200, 1950 do t[held[i][1]] = nil end
+                    for i = 200, 1950 do
+                        put(i)
+                        if i % 10 == 0 then step() end
+                    end
+                end
+                if round % 500 == 0 then check() end
+            end
+            check()
+        end
+        "#,
+    )
+    .call::<()>(step)
+    .unwrap();
+}

@@ -820,16 +820,23 @@ bool luaV_quickget(lua_State* L, const TValue* obj, TString* key, int res)
         setvvalue(L, &L->base[res], out.v[0], out.v[1], out.v[2], 0.0f);
         return true;
 
-    case LUA_QUICK_OBJECT:
+    case LUA_QUICK_ITEM:
     {
         TValue k;
         setnvalue(&k, out.n);
-        const TValue* found = luaH_get(g->quicklists[out.kind], &k);
+        const TValue* found = luaH_get(g->quickitems, &k);
 
         if (!ttisuserdata(found))
             return false;
 
         setobj2s(L, &L->base[res], found);
+        return true;
+    }
+
+    case LUA_QUICK_FOUND:
+    {
+        Udata* found = luaU_found(L, out.ud);
+        setuvalue(L, &L->base[res], found);
         return true;
     }
 

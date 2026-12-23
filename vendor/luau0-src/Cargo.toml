@@ -2,7 +2,10 @@
 # luau/VM/src the garbage collector marks tables of more than 1,024 slots in
 # pieces (`marktablepart` in lgc.cpp, and what it needs in lgc.h, lgcdebug.cpp, lstate.h,
 # lstate.cpp and ltable.cpp), so collecting never stops a game for the
-# milliseconds it takes to look through one huge table. And the host may answer
+# milliseconds it takes to look through one huge table; big weak tables are looked
+# through in pieces as well, before the last step (`startweakscan`); and
+# `lua_pushfoundudata` (lapi.cpp, ludata.cpp) pushes a userdata found by a pointer
+# to it. And the host may answer
 # fields of userdata, set them and compare two without a call of `__index`,
 # `__newindex` or `__eq` (`lua_setquickaccess` in luau/VM/include/lua.h;
 # `luaV_quickget`, `luaV_quickset` and `luaV_equalval` in lvmutils.cpp, asked

@@ -116,6 +116,8 @@ static void close_state(lua_State* L)
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
     freestack(L, L);
+    if (g->weakslots)
+        (*g->frealloc)(g->ud, g->weakslots, g->weakslotssize * sizeof(int), 0);
     for (int i = 0; i < LUA_SIZECLASSES; i++)
     {
         LUAU_ASSERT(g->freepages[i] == NULL);
@@ -309,6 +311,10 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
         g->parttable = NULL;
         g->partindex = 0;
         g->partrestarts = 0;
+        g->weakscanned = 0;
+        g->weakslots = NULL;
+        g->weakslotsused = 0;
+        g->weakslotssize = 0;
         g->weak = NULL;
         g->totalbytes = sizeof(LG);
         g->gcgoal = LUAI_GCGOAL;
@@ -371,8 +377,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
         for (i = 0; i < LUA_QUICKKINDS; i++)
             g->quickkinds[i] = NULL;
 
-        for (i = 0; i < 2; i++)
-            g->quicklists[i] = NULL;
+        g->quickitems = NULL;
 
         g->cb = lua_Callbacks();
 
