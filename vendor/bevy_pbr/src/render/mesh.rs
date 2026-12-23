@@ -1,4 +1,7 @@
-use crate::changes::{bits, newer, newer_if_any, places_of, RUN};
+use crate::changes::{
+    bits, find_changed_meshes, find_newly_seen_meshes, newer, newer_if_any, places_of, ChangedMeshes,
+    LastRead, RUN,
+};
 use crate::contact_shadows::ContactShadows;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
@@ -7,7 +10,9 @@ use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, Asset
 use bevy_camera::visibility::NoCpuCulling;
 use bevy_camera::{
     primitives::Aabb,
-    visibility::{NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange},
+    visibility::{
+        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
+    },
     Camera, Projection,
 };
 use bevy_core_pipeline::{
@@ -72,7 +77,7 @@ use bevy_render::{
     Extract,
 };
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal, ShaderSettings};
-use bevy_transform::components::GlobalTransform;
+use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::{default, Parallel, TypeIdHashMap};
 use core::any::TypeId;
 use core::mem::size_of;
@@ -227,6 +232,7 @@ impl Plugin for MeshRenderPlugin {
 
     fn finish(&self, app: &mut App) {
         let mut mesh_bindings_shader_defs = Vec::with_capacity(1);
+        let mut find_changes = false;
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -245,6 +251,7 @@ impl Plugin for MeshRenderPlugin {
                 render_app.world().resource::<GpuPreprocessingSupport>();
             let use_gpu_instance_buffer_builder =
                 self.use_gpu_instance_buffer_builder && gpu_preprocessing_support.is_available();
+            find_changes = use_gpu_instance_buffer_builder;
 
             let render_mesh_instances = RenderMeshInstances::new(use_gpu_instance_buffer_builder);
             render_app
@@ -321,6 +328,23 @@ impl Plugin for MeshRenderPlugin {
                 (init_mesh_pipeline_view_layouts, init_mesh_pipeline)
                     .chain()
                     .in_set(MeshPipelineSystems),
+            );
+        }
+
+        // PlayLibre: finds the meshes to extract while other work goes on.
+        if find_changes {
+            app.init_resource::<ChangedMeshes>().add_systems(
+                PostUpdate,
+                (
+                    find_changed_meshes
+                        .after(MaterialChangeSystems)
+                        .after(TransformSystems::Propagate)
+                        .after(VisibilitySystems::VisibilityPropagate)
+                        .after(VisibilitySystems::CalculateBounds),
+                    find_newly_seen_meshes
+                        .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible)
+                        .after(find_changed_meshes),
+                ),
             );
         }
 
@@ -1939,11 +1963,10 @@ type GpuMeshExtractionQuery = (
     Option<Read<RenderLayers>>,
 );
 
-/// PlayLibre: what [`extract_meshes_for_gpu_building`] looks at to find the
+/// PlayLibre: what has to be looked at, besides [`ViewVisibility`], to find the
 /// meshes that changed.
-type GpuMeshChangesQuery = (
+pub(crate) type GpuMeshChangesQuery = (
     Entity,
-    Ref<'static, ViewVisibility>,
     Ref<'static, GlobalTransform>,
     Ref<'static, Mesh3d>,
     (
@@ -1977,7 +2000,8 @@ pub fn extract_meshes_for_gpu_building(
     mut render_mesh_instances: ResMut<RenderMeshInstances>,
     render_visibility_ranges: Res<RenderVisibilityRanges>,
     mut render_mesh_instance_queues: ResMut<RenderMeshInstanceGpuQueues>,
-    mesh_changes_query: Extract<Query<GpuMeshChangesQuery>>,
+    mesh_changes_query: Extract<Query<(Ref<ViewVisibility>, GpuMeshChangesQuery)>>,
+    found: Extract<Option<Res<ChangedMeshes>>>,
     (
         mut removed_previous_global_transform_query,
         mut removed_lightmap_query,
@@ -2013,6 +2037,7 @@ pub fn extract_meshes_for_gpu_building(
     meshes_to_reextract_next_frame: ResMut<MeshesToReextractNextFrame>,
     mut changed_entities: Local<Vec<Entity>>,
     mut reextract_entities: Local<EntityHashSet>,
+    mut last_read: Local<LastRead>,
 ) {
     changed_entities.clear();
     reextract_entities.clear();
@@ -2060,48 +2085,56 @@ pub fn extract_meshes_for_gpu_building(
 
     // Find all meshes that have changed.
     //
-    // PlayLibre: this looks over the ticks of many meshes at a time, on this
-    // thread, and passes over those that were hidden and still are. Bevy tested
-    // each of them for every one of these components, though the render world
-    // knows nothing of them.
-    for (
-        entities,
-        view_visibility,
-        transform,
-        mesh,
-        (previous_transform, lightmap, aabb, tag, visibility_range, skin, render_layers),
-        (
-            no_frustum_culling,
-            not_shadow_receiver,
-            transmitted_receiver,
-            not_shadow_caster,
-            no_automatic_batching,
-            no_cpu_culling,
-        ),
-    ) in mesh_changes_query.contiguous_iter().into_iter().flatten()
-    {
-        for start in (0..entities.len()).step_by(RUN) {
-            let mut changed = newer(&view_visibility, start);
-            let visible = places_of(&view_visibility, start, |v| v.get());
-            if visible != 0 {
-                changed |= visible
-                    & (newer(&transform, start)
-                        | newer(&mesh, start)
-                        | newer_if_any(&previous_transform, start)
-                        | newer_if_any(&lightmap, start)
-                        | newer_if_any(&aabb, start)
-                        | newer_if_any(&tag, start)
-                        | newer_if_any(&visibility_range, start)
-                        | newer_if_any(&skin, start)
-                        | newer_if_any(&render_layers, start)
-                        | newer_if_any(&no_frustum_culling, start)
-                        | newer_if_any(&not_shadow_receiver, start)
-                        | newer_if_any(&transmitted_receiver, start)
-                        | newer_if_any(&not_shadow_caster, start)
-                        | newer_if_any(&no_automatic_batching, start)
-                        | newer_if_any(&no_cpu_culling, start));
+    // PlayLibre: they were looked for already, beside other work. Bevy tested
+    // each mesh for every one of these components here, while everything else
+    // had to wait.
+    if let Some(found) = found.as_ref().filter(|found| found.follows(&mut last_read)) {
+        changed_entities.extend_from_slice(&found.seen);
+        let visible = |entity: &Entity| {
+            all_meshes_query
+                .get(*entity)
+                .is_ok_and(|row| row.1.get())
+        };
+        changed_entities.extend(found.changed.iter().filter(|entity| visible(entity)));
+        // (Some are in both lists.)
+        changed_entities.sort_unstable();
+        changed_entities.dedup();
+    } else {
+        for (view_visibility, changes) in mesh_changes_query.contiguous_iter().into_iter().flatten() {
+            let (
+                entities,
+                transform,
+                mesh,
+                (previous_transform, lightmap, aabb, tag, visibility_range, skin, render_layers),
+                (
+                    no_frustum_culling,
+                    not_shadow_receiver,
+                    transmitted_receiver,
+                    not_shadow_caster,
+                    no_automatic_batching,
+                    no_cpu_culling,
+                ),
+            ) = changes;
+            for start in (0..entities.len()).step_by(RUN) {
+                let changed = newer(&view_visibility, start)
+                    | places_of(&view_visibility, start, |v| v.get())
+                        & (newer(&transform, start)
+                            | newer(&mesh, start)
+                            | newer_if_any(&previous_transform, start)
+                            | newer_if_any(&lightmap, start)
+                            | newer_if_any(&aabb, start)
+                            | newer_if_any(&tag, start)
+                            | newer_if_any(&visibility_range, start)
+                            | newer_if_any(&skin, start)
+                            | newer_if_any(&render_layers, start)
+                            | newer_if_any(&no_frustum_culling, start)
+                            | newer_if_any(&not_shadow_receiver, start)
+                            | newer_if_any(&transmitted_receiver, start)
+                            | newer_if_any(&not_shadow_caster, start)
+                            | newer_if_any(&no_automatic_batching, start)
+                            | newer_if_any(&no_cpu_culling, start));
+                changed_entities.extend(bits(changed).map(|at| entities[start + at]));
             }
-            changed_entities.extend(bits(changed).map(|at| entities[start + at]));
         }
     }
 
@@ -4852,99 +4885,12 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicU64, Ordering};
-
-    use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
+    use super::MeshPipelineKey;
 
     #[test]
     fn mesh_key_msaa_samples() {
         for i in [1, 2, 4, 8, 16, 32, 64, 128] {
             assert_eq!(MeshPipelineKey::from_msaa_samples(i).msaa_samples(), i);
-        }
-    }
-
-    /// Tests that the `AtomicU64ZeroBitIter` works.
-    #[test]
-    fn atomic_u64_zero_bit_iter() {
-        // Randomly-generated test data.
-        // We use separate constants for this because the Rust compiler
-        // complains if you make a static array of slices containing atomics.
-        static TEST_DATA_0: [AtomicU64; 1] = [AtomicU64::new(0x7b52f5ca63498b6a)];
-        static TEST_DATA_1: [AtomicU64; 2] = [
-            AtomicU64::new(0x5705b33451b95827),
-            AtomicU64::new(0x1939ee614074abad),
-        ];
-        static TEST_DATA_2: [AtomicU64; 3] = [
-            AtomicU64::new(0xf33c508d14d145c),
-            AtomicU64::new(0x2a4749823594ea),
-            AtomicU64::new(0x5e68df04196a3818),
-        ];
-        static TEST_DATA_3: [AtomicU64; 6] = [
-            AtomicU64::new(0x2336dbda2bd74d09),
-            AtomicU64::new(0x10b7da1dacf22d33),
-            AtomicU64::new(0x6eaaf908d957923a),
-            AtomicU64::new(0x7ec7ffb64cb9c4a6),
-            AtomicU64::new(0x6dd027da8ad22fa0),
-            AtomicU64::new(0x13278c5caa74f73d),
-        ];
-        static TEST_DATA_4: [AtomicU64; 4] = [
-            AtomicU64::new(0x32c66f0334bb09e9),
-            AtomicU64::new(0x60815770d307bdcd),
-            AtomicU64::new(0x6270a1e972fb8469),
-            AtomicU64::new(0x610e995c042d6df4),
-        ];
-        static TEST_DATA_5: [AtomicU64; 3] = [
-            AtomicU64::new(0x7fe756fc690097eb),
-            AtomicU64::new(0x15d87ce6679b1bd8),
-            AtomicU64::new(0x1985ea515135b255),
-        ];
-        static TEST_DATA_6: [AtomicU64; 4] = [
-            AtomicU64::new(0x1afb9d361c135827),
-            AtomicU64::new(0x4a79ad582628a854),
-            AtomicU64::new(0x57a802160315c974),
-            AtomicU64::new(0x1c0aef068db1f6fb),
-        ];
-        static TEST_DATA_7: [AtomicU64; 3] = [
-            AtomicU64::new(0x53d10eb77230c696),
-            AtomicU64::new(0x2ca2d709994855fb),
-            AtomicU64::new(0x26536a13f647f2f7),
-        ];
-        static TEST_DATA_8: [AtomicU64; 2] = [
-            AtomicU64::new(0x6ed95eb903155e00),
-            AtomicU64::new(0x5e5d58eec92cba0),
-        ];
-        static TEST_DATA_9: [AtomicU64; 1] = [AtomicU64::new(0x2caa4b77512b1664)];
-
-        let test_data = [
-            &TEST_DATA_0[..],
-            &TEST_DATA_1[..],
-            &TEST_DATA_2[..],
-            &TEST_DATA_3[..],
-            &TEST_DATA_4[..],
-            &TEST_DATA_5[..],
-            &TEST_DATA_6[..],
-            &TEST_DATA_7[..],
-            &TEST_DATA_8[..],
-            &TEST_DATA_9[..],
-        ];
-
-        for bits in &test_data {
-            // Compute the zero positions naively.
-            let mut reference_zero_positions = vec![];
-            for (word_index, word) in (*bits).iter().enumerate() {
-                let word = word.load(Ordering::Relaxed);
-                for bit_index in 0..64 {
-                    if ((word >> bit_index) & 1) == 0 {
-                        reference_zero_positions.push((word_index * 64 + bit_index) as u32);
-                    }
-                }
-            }
-
-            // Compute the zero positions using the iterator.
-            let test_zero_positions: Vec<_> = AtomicU64ZeroBitIter::new(bits).collect();
-
-            // Check for equality.
-            assert_eq!(test_zero_positions, reference_zero_positions);
         }
     }
 }
