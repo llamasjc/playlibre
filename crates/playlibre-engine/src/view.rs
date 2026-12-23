@@ -1853,7 +1853,7 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: crate::pictures::slant_samples(),
         ..default()
     });
     image
@@ -2089,7 +2089,18 @@ impl CameraRig {
     }
 }
 
-fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>) {
+fn setup_scene(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    card: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+) {
+    if card.is_some_and(|card| {
+        let kind = format!("{:?}", card.device_type);
+        kind == "Cpu" || slow_card(&card.name, kind == "IntegratedGpu")
+    }) {
+        crate::pictures::use_few_slant_samples();
+    }
     // Parts are unit meshes scaled by their Size.
     commands.insert_resource(PartMeshes {
         block: meshes.add(block_mesh()),
@@ -2188,8 +2199,6 @@ pub struct GraphicsQuality {
     since_drop: f32,
     since_climb: Option<f32>,
     retry: f32,
-    /// Automatic turned edge smoothing off; it stays off until a manual pick.
-    smoothing_dropped: bool,
     look: Option<u8>,
     applied: Option<(u8, bool)>,
     upscaled: bool,
@@ -2232,7 +2241,6 @@ impl GraphicsQuality {
             since_drop: 0.0,
             since_climb: None,
             retry: Self::RETRY,
-            smoothing_dropped: false,
             look: None,
             applied: None,
             upscaled: false,
@@ -2290,6 +2298,7 @@ impl GraphicsQuality {
     /// most, stay off unless a level of 8 or more is picked.
     pub fn phone(mut self) -> Self {
         self.phone = true;
+        crate::pictures::use_few_slant_samples();
         if self.auto {
             self.level = self.level.min(Self::PHONE_START);
             self.ceiling = Self::PHONE_TOP;
@@ -2528,9 +2537,11 @@ impl GraphicsQuality {
         if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
     }
 
-    /// Whether edges are smoothed (MSAA).
+    /// Whether edges are smoothed. On a computer that goes down to the
+    /// lowest level automatic drops to: it costs far less than what the
+    /// levels above add, and jagged edges show more than any of it.
     pub fn smoothing(&self) -> bool {
-        self.look() >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
+        self.look() >= if self.phone { 8 } else { Self::LOOK_FLOOR }
     }
 
     fn look(&self) -> u8 {
@@ -2538,9 +2549,10 @@ impl GraphicsQuality {
     }
 
     /// Whether edges are smoothed with MSAA, which draws each pixel four
-    /// times; below level 8 they are smoothed after drawing (FXAA) instead.
+    /// times; otherwise they are smoothed after drawing (see
+    /// [`crate::finish`]).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion() && !self.temporal()
+        self.look() >= 8 && !self.ambient_occlusion() && !self.temporal()
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2722,9 +2734,6 @@ fn auto_quality(
     let upscaled = quality.upscaled;
     if quality.applied == Some((look, upscaled)) {
         return;
-    }
-    if quality.auto && look < 4 {
-        quality.smoothing_dropped = true;
     }
     quality.applied = Some((look, upscaled));
     LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6409,7 +6418,25 @@ mod tests {
         assert!(mid.smoothing() && !mid.msaa());
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
-        assert!(!GraphicsQuality::new(false, 3).smoothing());
+        assert!(!GraphicsQuality::new(false, 2).smoothing());
+    }
+
+    /// Automatic settles at level 3 on most computers, aiming as high as it
+    /// does: edges stay smooth there.
+    #[test]
+    fn automatic_never_leaves_edges_jagged_on_a_computer() {
+        for weak in [false, true] {
+            let mut q = GraphicsQuality::default();
+            if weak {
+                q.weak_card();
+            }
+            q.set_target(COMPUTER_FPS);
+            for _ in 0..20_000 {
+                q.frame(1.0 / 120.0);
+                assert!(q.smoothing(), "level {}", q.look());
+            }
+            assert_eq!(q.look(), 3);
+        }
     }
 
     #[test]
