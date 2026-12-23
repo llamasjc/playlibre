@@ -151,6 +151,49 @@ fn far_emitters_start_when_they_or_the_camera_come_near() {
 }
 
 #[test]
+fn resting_emitters_start_when_switched_on_or_put_elsewhere() {
+    let mut app = app_with(
+        r#"
+        local function part(x)
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.Position = Vector3.new(x, 5, 0)
+            return p
+        end
+        local near = part(0)
+        local off = Instance.new("ParticleEmitter", near)
+        off.Rate = 600
+        off.Enabled = false
+        off.Lifetime = NumberRange.new(0.1)
+        local spot = Instance.new("Attachment", part(5000))
+        local moved = Instance.new("ParticleEmitter", spot)
+        moved.Rate = 600
+        moved.Lifetime = NumberRange.new(0.1)
+        task.wait(0.5)
+        off.Enabled = true
+        task.wait(0.25)
+        off.Enabled = false
+        task.wait(0.5)
+        spot.Parent = near
+        "#,
+    );
+    app.add_plugins(bevy::asset::AssetPlugin::default());
+    app.init_asset::<Mesh>().init_asset::<StandardMaterial>();
+    app.add_plugins(playlibre_engine::effects::EffectsPlugin);
+    let rig = playlibre_engine::view::CameraRig::default();
+    app.world_mut().spawn((rig, GlobalTransform::default()));
+    let mut counts = Vec::new();
+    for _ in 0..100 {
+        app.update();
+        counts.push(playlibre_engine::effects::particle_count(app.world()) > 0);
+    }
+    assert!(!counts[..28].contains(&true), "{counts:?}");
+    assert!(counts[34..44].iter().all(|on| *on), "{counts:?}");
+    assert!(!counts[60..72].contains(&true), "{counts:?}");
+    assert!(counts[82..].iter().all(|on| *on), "{counts:?}");
+}
+
+#[test]
 fn a_part_moved_into_view_shows_at_once() {
     let mut app = app_with(
         r#"
