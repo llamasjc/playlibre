@@ -29,7 +29,6 @@ pub mod coedit;
 pub mod collision_shapes;
 #[cfg(feature = "view")]
 pub mod colour_filter;
-#[cfg(feature = "view")]
 pub mod devices;
 #[cfg(feature = "view")]
 pub mod effects;
@@ -89,6 +88,7 @@ mod snap;
 pub mod sound_effects;
 #[cfg(feature = "view")]
 pub mod sounds;
+#[cfg(feature = "view")]
 mod sprites;
 #[cfg(feature = "view")]
 pub mod sun_rays;
