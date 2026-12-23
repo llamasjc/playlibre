@@ -607,6 +607,8 @@ pub struct PartIndex {
 struct Huge {
     /// Each part's middle, the square of the radius round it, and the part.
     balls: Vec<(Vec3, f32, InstanceId)>,
+    /// Those that aren't anchored.
+    loose: foldhash::HashSet<InstanceId>,
     /// Where each part is in `balls`.
     at: foldhash::HashMap<InstanceId, usize>,
 }
@@ -614,17 +616,22 @@ struct Huge {
 impl Huge {
     fn clear(&mut self) {
         self.balls.clear();
+        self.loose.clear();
         self.at.clear();
     }
 
-    fn insert(&mut self, id: InstanceId, middle: Vec3, radius: f32) {
+    fn insert(&mut self, id: InstanceId, middle: Vec3, radius: f32, loose: bool) {
         self.remove(&id);
+        if loose {
+            self.loose.insert(id);
+        }
         self.at.insert(id, self.balls.len());
         self.balls.push((middle, radius * radius, id));
     }
 
     fn remove(&mut self, id: &InstanceId) {
         let Some(i) = self.at.remove(id) else { return };
+        self.loose.remove(id);
         self.balls.swap_remove(i);
         if let Some((_, _, moved)) = self.balls.get(i) {
             self.at.insert(*moved, i);
@@ -799,6 +806,23 @@ impl Grid {
         }
     }
 
+    /// Takes `id` from the cells `old` to the cells `new`.
+    fn shift(&mut self, old: CellRange, new: CellRange, id: InstanceId) {
+        let within = |(lo, hi): CellRange, (x, y, z): (i32, i32, i32)| {
+            lo.0 <= x && x <= hi.0 && lo.1 <= y && y <= hi.1 && lo.2 <= z && z <= hi.2
+        };
+        let each = |(lo, hi): CellRange| {
+            (lo.0..=hi.0)
+                .flat_map(move |x| (lo.1..=hi.1).flat_map(move |y| (lo.2..=hi.2).map(move |z| (x, y, z))))
+        };
+        for cell in each(old).filter(|cell| !within(new, *cell)) {
+            self.take(cell, id);
+        }
+        for cell in each(new).filter(|cell| !within(old, *cell)) {
+            self.push_range((cell, cell), id);
+        }
+    }
+
     fn take(&mut self, cell: (i32, i32, i32), id: InstanceId) {
         let (block, at) = Self::split(cell);
         let Some(cells) = self.0.get_mut(&block) else { return };
@@ -958,11 +982,24 @@ impl PartIndex {
             let Some(spot) = self.placed.get_mut(id) else { continue };
             if let Some(old) = spot.cells
                 && let Some(PropertyValue::Vec3(pos)) = tree.peek(id, Property::Position)
-                && (stays_in(old, *pos, spot.reach)
-                    || cells_round(*pos, spot.reach).is_some_and(|new| still_fits(old, new)))
             {
                 spot.middle = *pos;
-                continue;
+                if stays_in(old, *pos, spot.reach) {
+                    continue;
+                }
+                if let Some(new) = cells_round(*pos, spot.reach) {
+                    if !still_fits(old, new) {
+                        let reach = spot.reach;
+                        self.cells.shift(old, new, id);
+                        self.placed.insert(id, reach, *pos, Some(new));
+                        if self.mark.is_some_and(|mark| mark(tree, id)) {
+                            self.marked.insert(id);
+                        } else {
+                            self.marked.remove(&id);
+                        }
+                    }
+                    continue;
+                }
             }
             self.update(tree, id);
         }
@@ -1020,7 +1057,8 @@ impl PartIndex {
         else {
             return;
         };
-        if tree.get_bool(part, Property::Anchored) == Some(false) {
+        let loose = tree.get_bool(part, Property::Anchored) == Some(false);
+        if loose {
             self.loose.insert(part);
         }
         if self.mark.is_some_and(|mark| mark(tree, part)) {
@@ -1030,7 +1068,7 @@ impl PartIndex {
         let cells = cells_round(pos, r);
         match cells {
             Some(range) => self.cells.push_range(range, part),
-            None => self.huge.insert(part, pos, r),
+            None => self.huge.insert(part, pos, r, loose),
         }
         self.placed.insert(part, r, pos, cells);
     }
@@ -1160,10 +1198,9 @@ impl PartIndex {
                 .huge
                 .balls
                 .iter()
-                .filter(|(middle, radius_sq, id)| {
-                    reach.iter().any(|b| ball_meets(*middle, *radius_sq, *b)) || self.loose.contains(id)
-                })
+                .filter(|(middle, radius_sq, _)| reach.iter().any(|b| ball_meets(*middle, *radius_sq, *b)))
                 .map(|(_, _, id)| *id)
+                .chain(self.huge.loose.iter().copied())
                 .collect(),
             None => self.huge.iter().copied().collect(),
         };

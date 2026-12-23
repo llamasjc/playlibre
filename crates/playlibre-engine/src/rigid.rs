@@ -14,7 +14,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 
 use bevy::math::{Quat, Vec3 as GVec3};
 use playlibre_instance::{
-    InstanceId, PartShape, Vec3,
+    ClassKind, InstanceId, InstanceTree, PartShape, Vec3,
     voxels::{CELL, CHUNK, CHUNK_STUDS, Voxels, cell_at},
 };
 use rapier3d::glamx::{Quat as RQuat, Vec3 as RVec};
@@ -169,6 +169,9 @@ struct Entry {
     offset: (Vec3, Quat),
     /// How a dynamic part was moving when the last step ended.
     velocity: (RVec, RVec),
+    /// How a dynamic part was turned then.
+    turn: Quat,
+    friction: f32,
     /// The last step that had it.
     wanted: u64,
 }
@@ -238,7 +241,16 @@ pub(crate) struct Rigid {
     water_chunks: Option<(u64, HashSet<Chunk>)>,
     idle: bool,
     steps: u64,
+    /// What the last step had that wasn't anchored.
+    moving: Vec<InstanceId>,
+    /// How far the tree's logs of changed and rearranged instances have
+    /// been read (and their epochs).
+    read: [(u64, usize); 2],
 }
+
+/// Every so many steps the anchored parts left behind by what moved past
+/// them go.
+const TIDY_STEPS: u64 = 120;
 
 /// How heavy water is for its size, in the same units as a part's density
 /// (plastic is 0.7, so it floats seven tenths under).
@@ -352,15 +364,17 @@ fn id_bits(id: InstanceId) -> u128 {
     u128::from(id.to_bits())
 }
 
-/// The reference platform's cylinders lie along their X axis; the engine's stand up along Y.
-fn set_friction(colliders: &mut ColliderSet, handle: ColliderHandle, friction: f32) {
-    if colliders.get(handle).is_some_and(|c| c.friction() != friction)
-        && let Some(c) = colliders.get_mut(handle)
-    {
+fn set_friction(colliders: &mut ColliderSet, entry: &mut Entry, friction: f32) {
+    if entry.friction == friction {
+        return;
+    }
+    entry.friction = friction;
+    if let Some(c) = colliders.get_mut(entry.collider) {
         c.set_friction(friction);
     }
 }
 
+/// The reference platform's cylinders lie along their X axis; the engine's stand up along Y.
 fn shape_for(size: Vec3, shape: PartShape) -> (SharedShape, Pose) {
     let h = GVec3::new(size.x, size.y, size.z) * 0.5;
     let h = h.max(GVec3::splat(0.01));
@@ -472,6 +486,8 @@ pub(crate) struct Moved {
     pub id: InstanceId,
     pub pos: Vec3,
     pub orientation: Vec3,
+    /// How it was turned before the step, and is after it.
+    pub turns: (Quat, Quat),
 }
 
 impl Rigid {
@@ -505,6 +521,38 @@ impl Rigid {
             None => {
                 self.world.remove_collider(entry.collider);
             }
+        }
+    }
+
+    /// Takes out what the step (`self.steps`) doesn't have. Anchored parts
+    /// that nothing loose is near any more stay a while as long as nothing
+    /// changes them: they can't be hit, and taking them out and putting
+    /// them back as things move past costs more than the rest of a step.
+    fn drop_unwanted(&mut self, tree: &InstanceTree) {
+        let steps = self.steps;
+        let unwanted = |e: &Entry| e.wanted != steps;
+        let (touched_epoch, touched) = tree.touched_since(self.read[0].1);
+        let (arranged_epoch, arranged) = tree.arranged_since(self.read[1].1);
+        // (A model that comes or goes takes its parts along, unlisted.)
+        let all = steps.is_multiple_of(TIDY_STEPS)
+            || touched_epoch != self.read[0].0
+            || arranged_epoch != self.read[1].0
+            || arranged.iter().any(|id| {
+                !tree.class(*id).is_ok_and(|c| c.is_a(ClassKind::Part))
+                    || !tree.children(*id).is_ok_and(|c| c.is_empty())
+            });
+        let mut gone: Vec<InstanceId> = if all {
+            self.parts.iter().filter(|(_, e)| unwanted(e)).map(|(id, _)| *id).collect()
+        } else {
+            let moving = self.moving.iter().chain(touched).chain(arranged);
+            moving.filter(|id| self.parts.get(*id).is_some_and(unwanted)).copied().collect()
+        };
+        self.read =
+            [(tree.touched_epoch(), tree.touched_len()), (tree.arranged_epoch(), tree.arranged_len())];
+        gone.sort_unstable();
+        gone.dedup();
+        for id in gone {
+            self.remove_entry(id);
         }
     }
 
@@ -743,6 +791,7 @@ impl Rigid {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
+        tree: &InstanceTree,
         specs: &[Spec],
         ignored: Ignored<'_>,
         groups: &crate::physics::Groups,
@@ -763,26 +812,29 @@ impl Rigid {
         self.sync_terrain(voxels, specs);
         self.steps += 1;
         let steps = self.steps;
-        let mut kept = 0;
+        // Most are anchored parts just as they were: nothing to do for those.
+        let mut changed: Vec<&Spec> = Vec::new();
         for spec in specs {
             if let Some(entry) = self.parts.get_mut(&spec.id) {
                 entry.wanted = steps;
-                kept += 1;
+                if spec.role == Role::Fixed
+                    && entry.pose == (spec.pos, spec.orientation)
+                    && entry.friction == spec.friction
+                    && entry.key == Key::of(spec)
+                {
+                    continue;
+                }
             }
+            changed.push(spec);
         }
-        if kept < self.parts.len() {
-            let mut gone: Vec<InstanceId> =
-                self.parts.iter().filter(|(_, e)| e.wanted != steps).map(|(id, _)| *id).collect();
-            gone.sort_unstable();
-            for id in gone {
-                self.remove_entry(id);
-            }
-        }
+        self.drop_unwanted(tree);
+        self.moving.clear();
+        self.moving.extend(changed.iter().filter(|s| s.role != Role::Fixed).map(|s| s.id));
 
         // Bodies first, then the members riding on them.
         let mut kinematic: Vec<(RigidBodyHandle, Pose, Pose)> = Vec::new();
         let (members, owners): (Vec<&Spec>, Vec<&Spec>) =
-            specs.iter().partition(|s| matches!(s.role, Role::Member { .. }));
+            changed.into_iter().partition(|s| matches!(s.role, Role::Member { .. }));
         for spec in owners {
             let key = Key::of(spec);
             let fits = self.parts.get(&spec.id).map(|e| e.key == key);
@@ -813,6 +865,8 @@ impl Rigid {
                         pose: (spec.pos, spec.orientation),
                         offset: (Vec3::ZERO, Quat::IDENTITY),
                         velocity: (RVec::NAN, RVec::NAN),
+                        turn: spec.rot(),
+                        friction: spec.friction,
                         wanted: steps,
                     },
                 );
@@ -821,7 +875,7 @@ impl Rigid {
                 }
             }
             let Some(entry) = self.parts.get_mut(&spec.id) else { continue };
-            set_friction(&mut self.world.colliders, entry.collider, spec.friction);
+            set_friction(&mut self.world.colliders, entry, spec.friction);
             let Some(handle) = entry.body else { continue };
             let moved = entry.pose != (spec.pos, spec.orientation);
             match spec.role {
@@ -871,6 +925,7 @@ impl Rigid {
                     // Moved by a script since the last step: put it there.
                     if moved {
                         body.set_position(pose(), true);
+                        entry.turn = spec.rot();
                     }
                     if body.gravity_scale() != scale {
                         body.set_gravity_scale(scale, true);
@@ -911,7 +966,7 @@ impl Rigid {
             let local = pose_of(offset.0, offset.1);
             match self.parts.get_mut(&spec.id) {
                 Some(entry) => {
-                    set_friction(&mut self.world.colliders, entry.collider, spec.friction);
+                    set_friction(&mut self.world.colliders, entry, spec.friction);
                     if entry.offset != offset {
                         let (_, shape_local) = shape_for(spec.size, spec.shape);
                         if let Some(c) = self.world.colliders.get_mut(entry.collider) {
@@ -935,6 +990,8 @@ impl Rigid {
                             pose: (spec.pos, spec.orientation),
                             offset,
                             velocity: (RVec::ZERO, RVec::ZERO),
+                            turn: Quat::IDENTITY,
+                            friction: spec.friction,
                             wanted: steps,
                         },
                     );
@@ -981,6 +1038,7 @@ impl Rigid {
             let (velocity, spin) = (lv(body.linvel()), lv(body.angvel()));
             let orientation = crate::physics::degrees_of(rot);
             entry.pose = (pos, orientation);
+            let turns = (std::mem::replace(&mut entry.turn, rot), rot);
             velocities.insert(spec.id, velocity);
             if spin.length() > 1e-5 {
                 spins.insert(spec.id, spin);
@@ -1001,7 +1059,7 @@ impl Rigid {
             if on_ground {
                 self.grounded.insert(spec.id);
             }
-            moved.push(Moved { id: spec.id, pos, orientation });
+            moved.push(Moved { id: spec.id, pos, orientation, turns });
         }
         moved
     }

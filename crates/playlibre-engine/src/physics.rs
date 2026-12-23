@@ -236,6 +236,8 @@ struct Body {
     /// A loose part the rigid-body simulation moves (characters don't
     /// move it themselves; it is in their way like a wall, though they shove it).
     sim: bool,
+    /// Held still only because it is asleep.
+    asleep: bool,
     /// For a humanoid's root that doesn't collide itself (as in most games for the reference platform
     /// rigs): how far its legs reach below it. The body is stretched down by
     /// this much so the humanoid stands on its feet, like the reference platform's hip height.
@@ -433,6 +435,12 @@ fn meeting(a: &(Vec3, Vec3), sides: &[Vec<f32>; 6], hits: &mut [u8]) {
         );
     }
 }
+
+/// A box that meets nothing.
+const NOWHERE: (Vec3, Vec3) = (
+    Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+    Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+);
 
 type Cells = FastMap<(i32, i32, i32), Vec<usize>>;
 
@@ -1168,7 +1176,8 @@ impl Physics {
         gravity: f32,
         everything: bool,
     ) -> Vec<Body> {
-        let mut bodies = self.part_bodies(tree, parts);
+        let ears = self.ears(tree, parts);
+        let mut bodies = self.part_bodies(tree, parts, ears.as_deref());
         // Loose things in water float (or, for characters, hang there).
         self.mark_wet(tree, &mut bodies);
         self.add_terrain(tree, &mut bodies, dt, gravity, everything);
@@ -1181,19 +1190,40 @@ impl Physics {
         let terrain = tree.terrain();
         let mut again = Vec::new();
         let mut out = Vec::with_capacity(bodies.len());
+        // Where a body can be now, whichever way it turned.
+        let room = |body: &Body| {
+            let pos = self.blends.get(&body.id).filter(|_| body.sim).map_or(body.pos, |b| b.after.0);
+            let r = body.half.length() + (pos - body.pos).length() + 1.0;
+            (body.pos - Vec3::new(r, r, r), body.pos + Vec3::new(r, r, r))
+        };
+        // With few parts heard, loose ones away from all of those are left out.
+        let listeners: Option<Vec<(Vec3, Vec3)>> =
+            self.heard.as_ref().filter(|h| terrain.is_none_or(|t| !h.contains(&t))).and_then(|heard| {
+                let found: Vec<_> =
+                    bodies.iter().filter(|b| heard.contains(&b.id)).take(FEW_BOXES + 1).map(room).collect();
+                (found.len() <= FEW_BOXES).then_some(found)
+            });
+        let alone = |body: &Body| {
+            let (lo, hi) = room(body);
+            listeners.as_ref().is_some_and(|all| {
+                !all.iter().any(|(a, b)| {
+                    lo.x <= b.x && a.x <= hi.x && lo.y <= b.y && a.y <= hi.y && lo.z <= b.z && a.z <= hi.z
+                })
+            })
+        };
         for body in bodies {
             if Some(body.id) == terrain {
                 continue;
             }
             if body.sim && (self.blends.contains_key(&body.id) || self.asleep(body.id)) {
-                if again.last() != Some(&body.id) {
+                if again.last() != Some(&body.id) && !alone(&body) {
                     again.push(body.id);
                 }
                 continue;
             }
             out.push(body);
         }
-        let mut redone = self.part_bodies(tree, &again);
+        let mut redone = self.part_bodies(tree, &again, None);
         self.mark_wet(tree, &mut redone);
         out.append(&mut redone);
         self.add_terrain(tree, &mut out, dt, gravity, true);
@@ -1235,6 +1265,7 @@ impl Physics {
                         climb: TERRAIN_STEP,
                         water: None,
                         sim: false,
+                        asleep: false,
                         hip: 0.0,
                         slope: GENTLE,
                         walks: false,
@@ -1251,6 +1282,9 @@ impl Physics {
     /// Whether `id` is a loose part asleep (at rest, left out of steps).
     fn asleep(&self, id: InstanceId) -> bool {
         // A welded group sleeps and wakes as one, as its root does.
+        if self.rest.is_empty() {
+            return false;
+        }
         let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
         self.rest.get(&root).is_some_and(|r| r.still >= SLEEP_STEPS)
     }
@@ -1455,11 +1489,11 @@ impl Physics {
         if self.rest.is_empty() {
             return;
         }
-        let sleepers: Vec<InstanceId> = parts
+        let (sleepers, awake): (Vec<InstanceId>, Vec<InstanceId>) = parts
             .iter()
             .copied()
-            .filter(|id| tree.get_bool(*id, Property::Anchored) == Some(false) && self.asleep(*id))
-            .collect();
+            .filter(|id| tree.get_bool(*id, Property::Anchored) == Some(false))
+            .partition(|id| self.asleep(*id));
         if sleepers.is_empty() {
             return;
         }
@@ -1468,10 +1502,8 @@ impl Physics {
             let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
             Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
         };
-        let fast: Vec<(Vec3, Vec3)> = parts
-            .iter()
-            .copied()
-            .filter(|id| !self.asleep(*id) && tree.get_bool(*id, Property::Anchored) == Some(false))
+        let fast: Vec<(Vec3, Vec3)> = awake
+            .into_iter()
             .filter_map(|id| {
                 let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
                 let speed = self.velocity(root).length();
@@ -1499,19 +1531,16 @@ impl Physics {
         let mut roots: HashSet<InstanceId> = self.welded.values().map(|(r, _)| *r).collect();
         // Nor do parts joined by hinges, ropes or springs.
         roots.extend(self.joints.iter().flat_map(|j| [j.part0, j.part1]));
-        let mut done = HashSet::new();
+        let mut last = None;
         for body in bodies
             .iter()
             .filter(|b| b.sim && !b.held && !roots.contains(&b.id) && !self.welded.contains_key(&b.id))
         {
-            if !done.insert(body.id) {
+            // (A part that is several bodies has them in a row.)
+            if last.replace(body.id) == Some(body.id) {
                 continue;
             }
-            let (Some(pos), Some(orientation)) =
-                (tree.get_vec3(body.id, Property::Position), tree.get_vec3(body.id, Property::Orientation))
-            else {
-                continue;
-            };
+            let Some((pos, orientation)) = tree.pose(body.id) else { continue };
             let fast = self.velocity(body.id).length() > REST_SPEED
                 || self.spins.get(&body.id).is_some_and(|v| v.length() > REST_SPEED);
             let grounded = self.grounded.contains(&body.id);
@@ -1600,23 +1629,87 @@ impl Physics {
                 near || index.is_loose(*id)
             });
         }
-        out.extend(movers.iter().copied());
-        out.extend(self.held.iter().copied());
+        // In tree order, so steps don't depend on hashing. (What moves was
+        // nearly always found with the rest.)
+        let found = out.len();
+        let missing = |id: &InstanceId| out.binary_search_by_key(&id.to_bits(), |o| o.to_bits()).is_err();
         // What a joint holds is needed however far away it is.
-        out.extend(self.joints.iter().flat_map(|j| [j.part0, j.part1]).filter(|id| index.contains(*id)));
-        // In tree order, so steps don't depend on hashing.
-        out.sort_unstable_by_key(|id| id.to_bits());
-        out.dedup();
+        let jointed = self.joints.iter().flat_map(|j| [j.part0, j.part1]).filter(|id| index.contains(*id));
+        let more: Vec<InstanceId> =
+            movers.iter().chain(&self.held).copied().chain(jointed).filter(missing).collect();
+        out.extend(more);
+        if out.len() > found {
+            out.sort_unstable_by_key(|id| id.to_bits());
+            out.dedup();
+        }
         out
     }
 
-    fn part_bodies(&self, tree: &InstanceTree, parts: &[InstanceId]) -> Vec<Body> {
+    /// The boxes round the moving parts whose touches are heard, as
+    /// [`parts_near_movers`](Self::parts_near_movers) makes them. `None`
+    /// when every touch is, or there are too many to be worth comparing with.
+    fn ears(&self, tree: &InstanceTree, parts: &[InstanceId]) -> Option<Vec<(Vec3, Vec3)>> {
+        let heard = self.heard.as_ref()?;
+        let mut boxes = Vec::new();
+        for id in parts.iter().filter(|id| heard.contains(*id)) {
+            let still = tree.get_bool(*id, Property::Anchored) != Some(false)
+                || self.is_carried(*id)
+                || self.asleep(*id);
+            if still && !self.held.contains(id) {
+                continue;
+            }
+            if boxes.len() == FEW_BOXES {
+                return None;
+            }
+            let pos = tree.get_vec3(*id, Property::Position)?;
+            let hip = self.hips.get(id).copied().unwrap_or_else(|| hip_height(tree, *id));
+            let size = tree.get_vec3(*id, Property::Size)?.length() * 0.5;
+            let r = size + hip + self.velocity(*id).length() * 0.1 + MOVER_MARGIN;
+            boxes.push((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)));
+        }
+        Some(boxes)
+    }
+
+    /// The bodies of `parts`. With `ears`, those that can't collide or be
+    /// moved, and are out of reach of anything heard, are left out.
+    fn part_bodies(
+        &self,
+        tree: &InstanceTree,
+        parts: &[InstanceId],
+        ears: Option<&[(Vec3, Vec3)]>,
+    ) -> Vec<Body> {
         let mut out = Vec::with_capacity(parts.len());
+        let jointed = if ears.is_some() { self.jointed() } else { HashSet::new() };
+        let unheard = |id: InstanceId, size: Vec3| {
+            let (Some(ears), Some(heard)) = (ears, &self.heard) else { return false };
+            let root = self.welded.get(&id).map(|(r, _)| *r);
+            if heard.contains(&id)
+                || self.held.contains(&id)
+                || jointed.contains(&id)
+                || root.is_some_and(|r| tree.name(r) != Ok(names::character::ROOT_PART))
+            {
+                return false;
+            }
+            let Some(pos) = tree.get_vec3(id, Property::Position) else { return false };
+            let r = size.length() * 0.5;
+            !ears.iter().any(|(lo, hi)| {
+                pos.x + r >= lo.x
+                    && pos.x - r <= hi.x
+                    && pos.y + r >= lo.y
+                    && pos.y - r <= hi.y
+                    && pos.z + r >= lo.z
+                    && pos.z - r <= hi.z
+            })
+        };
         for &id in parts {
             let Some(size) = tree.get_vec3(id, Property::Size) else { continue };
             let Some(anchored) = tree.get_bool(id, Property::Anchored) else { continue };
             // A sleeping part stands still like an anchored one until woken.
-            let anchored = anchored || self.is_carried(id) || self.asleep(id);
+            let asleep = !anchored && self.asleep(id);
+            let anchored = anchored || asleep || self.is_carried(id);
+            if anchored && tree.get_bool(id, Property::CanCollide) == Some(false) && unheard(id, size) {
+                continue;
+            }
             let shape = match tree.get_enum(id, Property::Shape) {
                 Some(EnumValue::Shape(shape)) => shape,
                 _ => PartShape::Block,
@@ -1641,6 +1734,7 @@ impl Physics {
                         climb: STEP_HEIGHT,
                         water: None,
                         sim,
+                        asleep,
                         hip: 0.0,
                         slope: GENTLE,
                         walks: false,
@@ -1677,6 +1771,7 @@ impl Physics {
                 climb: STEP_HEIGHT,
                 water: None,
                 sim,
+                asleep,
                 hip,
                 slope: if character { max_slope(tree, id) } else { GENTLE },
                 walks: character && !anchored && !held && walks(tree, id),
@@ -1712,7 +1807,8 @@ impl Physics {
             let character = !body.anchored && !body.sim && !body.held;
             let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
             let orientation = if character { Vec3::ZERO } else { orientation };
-            let tree_anchored = tree.get_bool(id, Property::Anchored) != Some(false) || self.asleep(id);
+            let tree_anchored =
+                body.asleep || (body.anchored && tree.get_bool(id, Property::Anchored) != Some(false));
             let role = if tree_anchored {
                 rigid::Role::Fixed
             } else if let Some((root, offset)) = self.welded.get(&id).filter(|(r, _)| dynamic.contains(r)) {
@@ -1927,6 +2023,7 @@ impl Physics {
         let specs = self.specs(tree, &bodies);
         let voxels = tree.terrain().and_then(|t| tree.voxels(t).ok());
         let moved = self.rigid.step(
+            tree,
             &specs,
             (&self.ignored, &self.passing),
             &self.groups,
@@ -1966,13 +2063,7 @@ impl Physics {
             if let Some((pos, orientation)) = was
                 && (pos != m.pos || orientation != m.orientation)
             {
-                self.blends.insert(
-                    m.id,
-                    Blend {
-                        before: (pos, orientation_quat(orientation)),
-                        after: (m.pos, orientation_quat(m.orientation)),
-                    },
-                );
+                self.blends.insert(m.id, Blend { before: (pos, m.turns.0), after: (m.pos, m.turns.1) });
             }
             if was.is_some() {
                 let _ = tree.set_pose(m.id, m.pos, m.orientation);
@@ -2038,7 +2129,9 @@ impl Physics {
         // still touch.
         let mut looked = std::mem::take(&mut self.ids);
         looked.clear();
-        looked.extend(bodies.iter().filter(|b| !b.anchored).map(|b| b.id));
+        if !self.contacts.is_empty() {
+            looked.extend(bodies.iter().filter(|b| !b.anchored).map(|b| b.id));
+        }
         for pair in &self.contacts {
             if !looked.contains(&pair.0)
                 && !looked.contains(&pair.1)
@@ -2085,6 +2178,10 @@ impl Physics {
         let grown: Vec<(Vec3, Vec3)> = bodies
             .iter()
             .map(|b| {
+                // Walkers go through what doesn't collide.
+                if walkers_only && !b.can_collide && b.anchored {
+                    return NOWHERE;
+                }
                 let reach = if b.anchored || !walkers_only {
                     TOUCH_MARGIN + EPS
                 } else {
@@ -2119,7 +2216,9 @@ impl Physics {
                 && a.0.z <= b.1.z
                 && b.0.z <= a.1.z
         };
-        if movers.len() * n <= FEW_PAIRS {
+        let listened: Vec<usize> = (0..n).filter(|&j| heard.is_some() && is_heard(j)).collect();
+        let hearing = movers.iter().filter(|m| is_heard(**m)).count();
+        if hearing * n + (movers.len() - hearing) * listened.len() <= FEW_PAIRS {
             let mut near = vec![Vec::new(); n];
             let sides: [Vec<f32>; 6] = [
                 grown.iter().map(|b| b.0.x).collect(),
@@ -2129,7 +2228,6 @@ impl Physics {
                 grown.iter().map(|b| b.1.y).collect(),
                 grown.iter().map(|b| b.1.z).collect(),
             ];
-            let listened: Vec<usize> = (0..n).filter(|&j| heard.is_some() && is_heard(j)).collect();
             let mut hits = vec![0u8; n];
             for &m in &movers {
                 let a = grown[m];
@@ -2139,7 +2237,12 @@ impl Physics {
                 }
                 meeting(&a, &sides, &mut hits);
                 hits[m] = 0;
-                near[m] = hits.iter().enumerate().filter(|(_, hit)| **hit != 0).map(|(j, _)| j).collect();
+                // (Eight at a time: nearly all are misses.)
+                for (k, eight) in hits.chunks(8).enumerate() {
+                    if eight.iter().fold(0, |any, hit| any | hit) != 0 {
+                        near[m].extend((0..eight.len()).filter(|i| eight[*i] != 0).map(|i| k * 8 + i));
+                    }
+                }
             }
             return near;
         }
@@ -2163,6 +2266,9 @@ impl Physics {
                         near[m].push(j);
                     }
                 }
+                continue;
+            }
+            if grown[j] == NOWHERE {
                 continue;
             }
             let (lo, hi) = grown[j];
@@ -2525,6 +2631,47 @@ mod tests {
         physics.take_timing();
         physics.step(&mut tree, 1.0);
         assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
+    }
+
+    #[test]
+    fn a_crate_falls_when_its_floor_goes() {
+        let ways: [fn(&mut InstanceTree, InstanceId, InstanceId); 4] = [
+            |tree, floor, _| tree.set(floor, Property::CanCollide, PropertyValue::Bool(false)).unwrap(),
+            |tree, floor, _| {
+                tree.set(floor, Property::Position, PropertyValue::Vec3(Vec3::new(500.0, 0.0, 0.0))).unwrap()
+            },
+            |tree, _, model| tree.set_parent(model, None).unwrap(),
+            |tree, _, model| tree.destroy(model).unwrap(),
+        ];
+        for (way, go) in ways.into_iter().enumerate() {
+            for big in [false, true] {
+                let mut tree = InstanceTree::new();
+                let model = tree.create(ClassKind::Model, "House").unwrap();
+                tree.set_parent(model, Some(tree.workspace())).unwrap();
+                let size = Vec3::new(40.0, 2.0, 40.0);
+                let floor = add_part(&mut tree, "Floor", Vec3::new(0.0, -1.0, 0.0), size, true);
+                tree.set_parent(floor, Some(model)).unwrap();
+                for i in 0..if big { 400 } else { 0 } {
+                    let at = Vec3::new(100.0 + i as f32 * 5.0, 0.0, 0.0);
+                    add_part(&mut tree, "Post", at, Vec3::new(1.0, 1.0, 1.0), true);
+                }
+                let at = Vec3::new(0.0, 1.5, 0.0);
+                let load = add_part(&mut tree, "Crate", at, Vec3::new(2.0, 2.0, 2.0), false);
+                let mut physics = Physics::default();
+                physics.step(&mut tree, TICK);
+                for _ in 0..10 {
+                    physics.step(&mut tree, TICK);
+                }
+                assert!(tree.get_vec3(load, Property::Position).unwrap().y > 0.8);
+                go(&mut tree, floor, model);
+                physics.set_velocity(load, Vec3::new(0.0, -1.0, 0.0));
+                for _ in 0..30 {
+                    physics.step(&mut tree, TICK);
+                }
+                let y = tree.get_vec3(load, Property::Position).unwrap().y;
+                assert!(y < -5.0, "way {way}, big {big}: still at {y}");
+            }
+        }
     }
 
     #[test]
