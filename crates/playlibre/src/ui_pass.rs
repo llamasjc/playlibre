@@ -79,8 +79,9 @@ pub fn build(app: &mut App) {
     app.init_resource::<UiAsks>()
         .init_resource::<NewTextures>()
         .init_resource::<Triangles>()
-        // Not as soon as the cameras are placed: that was tried, and the
-        // whole took 0.3 ms longer.
+        // Not as soon as the cameras are placed: then the whole takes 0.3 ms
+        // longer. Fitting the bounds adds components, that needs the world to
+        // itself, and so every visibility check would wait for the UI.
         .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.after(VisibilitySystems::CalculateBounds))
         .add_systems(
             PostUpdate,

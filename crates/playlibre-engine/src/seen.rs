@@ -5,7 +5,9 @@
 //! In a big map nearly every part is hidden, being drawn as a piece of a
 //! cluster instead. The systems here pass over runs of hidden parts with one
 //! quick look, and remember what was seen last frame, so only what came into
-//! view or left it is written to. That is little enough for one thread. The
+//! view or left it is written to. Where the others are is remembered too, as
+//! a ball round each and one round each run, so a view needs only a few sums
+//! to leave out most of the map. That is little enough for one thread. The
 //! answers are the same as Bevy's.
 
 use std::any::TypeId;
@@ -16,9 +18,11 @@ use bevy::camera::visibility::{
     VisibilityClass, VisibilityRange, VisibilitySystems, VisibleEntities, VisibleEntityRanges,
     VisibleMeshEntities, check_visibility_cpu_culling, check_visibility_ranges,
 };
+use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::light::{NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
+use bevy::math::{Affine3A, Vec4};
 use bevy::prelude::*;
 
 use crate::moving::changed;
@@ -37,6 +41,7 @@ struct Seen {
     before: Vec<Entity>,
     /// Scratch: what was seen and isn't marked as visible yet.
     new: Vec<Entity>,
+    balls: Balls,
 }
 
 impl Seen {
@@ -54,6 +59,242 @@ impl Seen {
         if *word & bit == 0 {
             *word |= bit;
             self.list.push(entity);
+        }
+    }
+}
+
+/// The sun's shadows are cut in at most this many pieces.
+const MOST_CASCADES: usize = 4;
+
+/// How far a ball has to be on one side of a plane for that to be sure, for
+/// rounding. Whatever is closer gets Bevy's own test.
+const MARGIN: f32 = 0.05;
+
+/// Balls round everything that isn't hidden, by table and place in it.
+///
+/// Between frames next to nothing moves, so they are kept as long as the same
+/// entities are in a run and none of them changed.
+#[derive(Default)]
+struct Balls {
+    tables: Vec<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    /// Where its entities are in memory. No two tables share that, and while
+    /// a frame's views are looked from it stays the same.
+    at: usize,
+    /// What the balls were made for. On its own, as all of it is read in each
+    /// frame and the balls only when something is near an edge of the view.
+    entities: Vec<Entity>,
+    runs: Vec<Run>,
+    /// The runs that have something in them that isn't hidden.
+    used: Vec<u32>,
+}
+
+struct Run {
+    len: usize,
+    /// A bit for each one that isn't hidden. Only those are in the lists
+    /// below, one after the other.
+    shown: u64,
+    x: [f32; RUN],
+    y: [f32; RUN],
+    z: [f32; RUN],
+    /// Endless for what has no box, so it is never surely in or out.
+    radius: [f32; RUN],
+    /// A ball round all of them.
+    center: Vec3,
+    reach: f32,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            shown: 0,
+            x: [0.0; RUN],
+            y: [0.0; RUN],
+            z: [0.0; RUN],
+            radius: [0.0; RUN],
+            center: Vec3::ZERO,
+            reach: 0.0,
+        }
+    }
+}
+
+/// What came of testing a run: a bit for each in the order of the run.
+#[derive(Clone, Copy)]
+struct Found {
+    /// Surely in view.
+    sure: u64,
+    /// Close to an edge.
+    unsure: u64,
+}
+
+impl Found {
+    const NONE: Self = Self { sure: 0, unsure: 0 };
+}
+
+impl Balls {
+    /// The table that these are all the entities of.
+    fn of(&self, entities: &[Entity]) -> Option<&Table> {
+        self.tables.iter().find(|table| table.at == entities.as_ptr() as usize)
+    }
+
+    /// Brings the balls of the table that is number `n` up to date.
+    fn refresh(
+        &mut self,
+        n: usize,
+        now: &SystemChangeTick,
+        entities: &[Entity],
+        shown: &[InheritedVisibility],
+        places: (&[GlobalTransform], &[Tick]),
+        boxes: Option<(&[Aabb], &[Tick])>,
+    ) {
+        if self.tables.len() <= n {
+            self.tables.resize_with(n + 1, Table::default);
+        }
+        let table = &mut self.tables[n];
+        table.at = entities.as_ptr() as usize;
+        table.used.clear();
+        table.entities.resize(entities.len(), Entity::PLACEHOLDER);
+        for (r, run) in shown.chunks(RUN).enumerate() {
+            let shown = bits_of(run, |s| s.get());
+            if shown == 0 {
+                continue;
+            }
+            if table.runs.len() <= r {
+                table.runs.resize_with(r + 1, Run::default);
+            }
+            table.used.push(r as u32);
+            let (kept, from) = (&mut table.runs[r], r * RUN);
+            let all = from..from + run.len();
+            if kept.shown == shown
+                && kept.len == run.len()
+                && table.entities[all.clone()] == entities[all.clone()]
+                && !any_newer(&places.1[all.clone()], now)
+                && !boxes.is_some_and(|(_, ticks)| any_newer(&ticks[all.clone()], now))
+            {
+                continue;
+            }
+            kept.shown = shown;
+            kept.len = run.len();
+            table.entities[all.clone()].copy_from_slice(&entities[all]);
+            kept.measure(from, places.0, boxes.map(|b| b.0));
+        }
+    }
+}
+
+impl Run {
+    fn measure(&mut self, from: usize, places: &[GlobalTransform], boxes: Option<&[Aabb]>) {
+        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for (i, bit) in bits(self.shown).enumerate() {
+            let (center, radius) = match boxes {
+                Some(boxes) => ball(&boxes[from + bit], &places[from + bit].affine()),
+                None => (places[from + bit].translation(), f32::INFINITY),
+            };
+            (self.x[i], self.y[i], self.z[i], self.radius[i]) = (center.x, center.y, center.z, radius);
+            low = low.min(center - radius);
+            high = high.max(center + radius);
+        }
+        self.center = (low + high) * 0.5;
+        self.reach = (high - low).length() * 0.5;
+        // (Something without a box, or with a place that isn't a number.)
+        if !self.reach.is_finite() || !self.center.is_finite() {
+            (self.center, self.reach) = (Vec3::ZERO, f32::INFINITY);
+        }
+    }
+
+    /// Tests them all against the planes of a view.
+    fn test(&self, planes: &[Vec4]) -> Found {
+        let mut least = f32::INFINITY;
+        for plane in planes {
+            least = least.min(plane.truncate().dot(self.center) + plane.w);
+        }
+        if least + self.reach < -MARGIN {
+            return Found::NONE;
+        }
+        let count = self.shown.count_ones() as usize;
+        let all = u64::MAX >> (RUN - count);
+        if least - self.reach > MARGIN {
+            return Found { sure: all, unsure: 0 };
+        }
+        // Whole steps of eight, so that the compiler can do them at once.
+        // (What is left in the lists from before doesn't matter.)
+        let end = count.next_multiple_of(8);
+        let mut nearest = [f32::INFINITY; RUN];
+        let (nearest, x, y, z) = (&mut nearest[..end], &self.x[..end], &self.y[..end], &self.z[..end]);
+        for plane in planes {
+            for i in 0..end {
+                let away = plane.x * x[i] + plane.y * y[i] + plane.z * z[i] + plane.w;
+                nearest[i] = if away < nearest[i] { away } else { nearest[i] };
+            }
+        }
+        let mut out = [false; RUN];
+        let mut sure = [false; RUN];
+        for (i, radius) in self.radius[..end].iter().enumerate() {
+            out[i] = nearest[i] + radius < -MARGIN;
+            sure[i] = nearest[i] - radius > MARGIN;
+        }
+        let (out, sure) = (bits_of(&out, |o| *o) & all, bits_of(&sure, |s| *s) & all);
+        Found { sure, unsure: all & !out & !sure }
+    }
+}
+
+/// The smallest ball round the box when it is there.
+fn ball(aabb: &Aabb, world: &Affine3A) -> (Vec3, f32) {
+    let half = aabb.half_extents;
+    let axes = world.matrix3;
+    let (x, y, z) = (axes.x_axis * half.x, axes.y_axis * half.y, axes.z_axis * half.z);
+    // (The box may lean, and then its corners aren't all as far away.)
+    let corner = |c: bevy::math::Vec3A| c.length_squared();
+    let far = corner(x + y + z).max(corner(x + y - z)).max(corner(x - y + z)).max(corner(x - y - z));
+    (world.transform_point3a(aabb.center).into(), far.sqrt())
+}
+
+/// A bit for each that passes the test.
+fn bits_of<T>(all: &[T], test: impl Fn(&T) -> bool) -> u64 {
+    let mut found = 0;
+    for (n, eight) in all.chunks(8).enumerate() {
+        let mut bytes = [0u8; 8];
+        for (byte, one) in bytes.iter_mut().zip(eight) {
+            *byte = u8::from(test(one));
+        }
+        // Moves the lowest bit of each byte next to each other.
+        let packed = u64::from_le_bytes(bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        found |= packed << (n * 8);
+    }
+    found
+}
+
+/// The places of the bits that are set.
+fn bits(mut word: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let at = word.trailing_zeros() as usize;
+        word &= word.wrapping_sub(1);
+        (at < 64).then_some(at)
+    })
+}
+
+fn any_newer(ticks: &[Tick], now: &SystemChangeTick) -> bool {
+    let at = now.this_run().get();
+    let age = at.wrapping_sub(now.last_run().get());
+    ticks.iter().fold(false, |any, t| any | (at.wrapping_sub(t.get()) < age))
+}
+
+/// Calls `found` with the place of each thing in the table that isn't surely
+/// out of view, and whether it surely is in view.
+fn each_in_view(table: &Table, planes: &[Vec4], mut found: impl FnMut(usize, bool)) {
+    for &r in &table.used {
+        let run = &table.runs[r as usize];
+        let test = run.test(planes);
+        if test.sure | test.unsure == 0 {
+            continue;
+        }
+        for (i, at) in bits(run.shown).enumerate() {
+            if (test.sure | test.unsure) >> i & 1 == 1 {
+                found(r as usize * RUN + at, test.sure >> i & 1 == 1);
+            }
         }
     }
 }
@@ -146,19 +387,32 @@ type Thing = (
     Has<VisibilityRange>,
 );
 
+type Placed =
+    (Entity, &'static InheritedVisibility, Ref<'static, GlobalTransform>, Option<Ref<'static, Aabb>>);
+
 /// Finds the things in view of each camera.
 #[allow(clippy::type_complexity)]
 fn look_from_cameras(
+    now: SystemChangeTick,
     mut seen: ResMut<Seen>,
     mut views: Query<View>,
     mut things: ParamSet<(
         Query<Thing, Without<NoCpuCulling>>,
         Query<&mut ViewVisibility, Without<NoCpuCulling>>,
         Query<(), With<Mesh3d>>,
+        Query<Placed, (With<ViewVisibility>, Without<NoCpuCulling>)>,
     )>,
     ranges: Option<Res<VisibleEntityRanges>>,
 ) {
     let seen = &mut *seen;
+    let mut balls = std::mem::take(&mut seen.balls);
+    let mut tables = 0;
+    for (entities, shown, places, boxes) in things.p3().contiguous_iter().into_iter().flatten() {
+        let boxes = boxes.as_ref().map(|b| (&**b, b.changed_ticks_slice()));
+        balls.refresh(tables, &now, entities, shown, (&places, places.changed_ticks_slice()), boxes);
+        tables += 1;
+    }
+    balls.tables.truncate(tables);
     std::mem::swap(&mut seen.list, &mut seen.before);
     seen.list.clear();
     seen.bits.fill(0);
@@ -171,20 +425,22 @@ fn look_from_cameras(
         }
         let mask = mask.unwrap_or(&everywhere);
         visible.clear_all();
+        // (The far side isn't looked at, and neither does Bevy.)
+        let planes: [Vec4; 5] = std::array::from_fn(|n| frustum.half_spaces[n].normal_d());
         // (Nearly everything is a mesh, so that list is kept at hand.)
         let mut meshes = std::mem::take(visible.get_mut(mesh));
         for (entities, shown, states, classes, layers, boxes, spheres, places, uncut, ranged) in
             things.p0().contiguous_iter().into_iter().flatten()
         {
-            for at in shown_ones(shown) {
+            let mut look = |at: usize, sure: bool| {
                 let entity = entities[at];
                 if !mask.intersects(layers.map_or(&everywhere, |l| &l[at]))
                     || (ranged
                         && ranges.as_ref().is_some_and(|r| !r.entity_is_in_range_of_view(entity, view)))
                 {
-                    continue;
+                    return;
                 }
-                if !uncut && !all {
+                if !sure && !uncut && !all {
                     if let Some(boxes) = boxes {
                         let (aabb, place) = (&boxes[at], &places[at]);
                         let world = place.affine();
@@ -195,12 +451,12 @@ fn look_from_cameras(
                         if !frustum.intersects_sphere(&sphere, false)
                             || !frustum.intersects_obb(aabb, &world, true, false)
                         {
-                            continue;
+                            return;
                         }
                     } else if let Some(spheres) = spheres
                         && !frustum.intersects_sphere(&spheres[at], false)
                     {
-                        continue;
+                        return;
                     }
                 }
                 seen.add(entity);
@@ -214,6 +470,10 @@ fn look_from_cameras(
                         visible.push(entity, *class);
                     }
                 }
+            };
+            match balls.of(entities) {
+                Some(table) if !uncut && !all => each_in_view(table, &planes, look),
+                _ => shown_ones(shown).for_each(|at| look(at, false)),
             }
         }
         *visible.get_mut(mesh) = meshes;
@@ -242,7 +502,7 @@ fn look_from_cameras(
         !settled
     });
     hide(&mut things.p1(), gone.drain(..));
-    (seen.before, seen.new) = (before, gone);
+    (seen.before, seen.new, seen.balls) = (before, gone, balls);
 }
 
 /// The places in `shown` of what isn't hidden.
@@ -292,6 +552,8 @@ fn look_from_the_sun(
     mut suns: Query<Sun, Without<SpotLight>>,
     mut things: ParamSet<(Query<Caster, Casting>, Query<&mut ViewVisibility, Without<NoCpuCulling>>)>,
     ranges: Option<Res<VisibleEntityRanges>>,
+    // What casts a shadow, and whether it isn't marked as visible yet.
+    mut marks: Local<Vec<(Entity, bool)>>,
 ) {
     let seen = &mut *seen;
     let everywhere = RenderLayers::default();
@@ -306,35 +568,71 @@ fn look_from_the_sun(
             let lists = visible.entities.entry(*view).or_default();
             lists.resize(cascades.len(), VisibleMeshEntities::default());
             lists.iter_mut().for_each(|list| list.entities.clear());
+            // (The near side isn't looked at, as what is before it still casts
+            // a shadow.)
+            let planes: Vec<[Vec4; 5]> = cascades
+                .iter()
+                .map(|frustum| [0, 1, 2, 3, 5].map(|n| frustum.half_spaces[n].normal_d()))
+                .collect();
             for (entities, shown, states, layers, boxes, places, ranged, uncut) in
                 things.p0().contiguous_iter().into_iter().flatten()
             {
-                for at in shown_ones(shown) {
+                // One bit for each piece of the view, from the balls where they
+                // are enough to tell.
+                let table = seen.balls.of(entities).filter(|_| !uncut && cascades.len() <= MOST_CASCADES);
+                let mut look = |at: usize, sure: u64, unsure: u64| {
                     let entity = entities[at];
                     if !mask.intersects(layers.map_or(&everywhere, |l| &l[at]))
                         || (ranged
                             && ranges.as_ref().is_some_and(|r| !r.entity_is_in_range_of_view(entity, *view)))
                     {
-                        continue;
+                        return;
                     }
                     let fitted = boxes.zip(places).filter(|_| !uncut).map(|(b, p)| (&b[at], p[at].affine()));
                     let mut any = fitted.is_none();
-                    for (frustum, list) in cascades.iter().zip(lists.iter_mut()) {
+                    for (n, (frustum, list)) in cascades.iter().zip(lists.iter_mut()).enumerate() {
                         // (Something before the near side still casts a shadow.)
-                        if fitted
-                            .as_ref()
-                            .is_none_or(|(aabb, world)| frustum.intersects_obb(aabb, world, false, true))
+                        if sure >> n & 1 == 1
+                            || unsure >> n & 1 == 1
+                                && fitted.as_ref().is_none_or(|(aabb, world)| {
+                                    frustum.intersects_obb(aabb, world, false, true)
+                                })
                         {
                             any = true;
                             list.entities.push(entity);
                         }
                     }
                     if any {
-                        seen.add(entity);
-                        if !states[at].get() {
-                            seen.new.push(entity);
-                        }
+                        marks.push((entity, !states[at].get()));
                     }
+                };
+                let Some(table) = table else {
+                    shown_ones(shown).for_each(|at| look(at, 0, u64::MAX));
+                    continue;
+                };
+                for &r in &table.used {
+                    let run = &table.runs[r as usize];
+                    let mut found = [Found::NONE; MOST_CASCADES];
+                    let mut some = 0;
+                    for (found, planes) in found.iter_mut().zip(&planes) {
+                        *found = run.test(planes);
+                        some |= found.sure | found.unsure;
+                    }
+                    if some == 0 {
+                        continue;
+                    }
+                    for (i, at) in bits(run.shown).enumerate().filter(|(i, _)| some >> i & 1 == 1) {
+                        let of = |pick: fn(&Found) -> u64| {
+                            found.iter().enumerate().fold(0, |all, (n, f)| all | (pick(f) >> i & 1) << n)
+                        };
+                        look(r as usize * RUN + at, of(|f| f.sure), of(|f| f.unsure));
+                    }
+                }
+            }
+            for (entity, new) in marks.drain(..) {
+                seen.add(entity);
+                if new {
+                    seen.new.push(entity);
                 }
             }
             for list in lists {
