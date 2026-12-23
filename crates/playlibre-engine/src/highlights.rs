@@ -1,10 +1,12 @@
 //! Highlights: a screen mask of the parts, filled flat and outlined at a fixed width.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::Viewport;
+use bevy::camera::visibility::VisibilityClass;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, KeepDepth, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -30,7 +32,7 @@ use bevy::render::camera::ExtractedCamera;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::mesh::RenderMesh;
 use bevy::render::mesh::allocator::MeshAllocator;
-use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_asset::{ExtractedAssets, RenderAssets};
 use bevy::render::render_phase::{
     AddRenderCommand, CachedRenderPipelinePhaseItem, DrawFunctionId, DrawFunctions, PhaseItem,
     PhaseItemExtraIndex, SetItemPipeline, SortedPhaseItem, SortedRenderPhasePlugin, ViewSortedRenderPhases,
@@ -49,7 +51,9 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::{CachedTexture, TextureCache};
-use bevy::render::view::{ExtractedView, Msaa, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget};
+use bevy::render::view::{
+    ExtractedView, Msaa, RenderVisibleEntities, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget,
+};
 use bevy::render::{
     Extract, GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderStartup, RenderSystems,
 };
@@ -68,6 +72,7 @@ const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 #[extract_app(RenderApp)]
 #[extract_component_filter(Changed<HighlightPiece>)]
 pub(crate) struct HighlightPiece {
+    slot: u32,
     occluded: bool,
 }
 
@@ -76,6 +81,7 @@ pub(crate) struct HighlightLooks {
     fill: [Vec4; SLOTS],
     line: [Vec4; SLOTS],
     shown: bool,
+    pieces: u64,
 }
 
 #[derive(bevy::ecs::schedule::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -109,6 +115,7 @@ struct Kept {
     /// Parts that had no drawn entity yet (copied from the tree instead).
     undrawn: Vec<InstanceId>,
     valid: bool,
+    changes: u64,
 }
 
 pub(crate) fn build(app: &mut App) {
@@ -224,7 +231,7 @@ fn sync_highlights(
     }
     wanted.sort_by_key(|w| w.0);
     wanted.truncate(SLOTS - 1);
-    *looks = HighlightLooks { shown: !wanted.is_empty(), ..default() };
+    *looks = HighlightLooks { shown: !wanted.is_empty(), pieces: kept.changes, ..default() };
     for (i, (_, fill, line, ..)) in wanted.iter().enumerate() {
         looks.fill[i + 1] = *fill;
         looks.line[i + 1] = *line;
@@ -289,6 +296,10 @@ fn sync_highlights(
         kept.slots = slots;
         return;
     }
+    let mut class = VisibilityClass::default();
+    class.push(TypeId::of::<HighlightPiece>());
+    kept.changes += 1;
+    looks.pieces = kept.changes;
     let mut watched: HashSet<InstanceId> = HashSet::new();
     let mut watched_drawn = EntityHashSet::default();
     let mut undrawn: Vec<InstanceId> = Vec::new();
@@ -330,7 +341,7 @@ fn sync_highlights(
             let key = (id, part);
             seen.insert(key);
             let tag = MeshTag::new(slot as u32);
-            let piece = HighlightPiece { occluded };
+            let piece = HighlightPiece { slot: slot as u32, occluded };
             if let Some(entity) = pieces.0.get(&key)
                 && let Ok((mut m, mut t, mut g, mut p)) = copies.get_mut(*entity)
             {
@@ -341,7 +352,7 @@ fn sync_highlights(
                 if g.value != tag.value {
                     *g = tag;
                 }
-                if p.occluded != occluded {
+                if (p.slot, p.occluded) != (piece.slot, occluded) {
                     *p = piece;
                 }
                 continue;
@@ -355,6 +366,7 @@ fn sync_highlights(
                     bevy::light::NotShadowCaster,
                     Visibility::Visible,
                 ))
+                .insert(class.clone())
                 .id();
             pieces.0.insert(key, entity);
         }
@@ -676,6 +688,13 @@ impl GetFullBatchData for MaskPipeline {
     }
 }
 
+struct Queued {
+    pieces: u64,
+    key: MeshPipelineKey,
+    missing: bool,
+    items: Vec<(Entity, MainEntity, CachedRenderPipelineId, bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn queue_pieces(
     draw_functions: Res<DrawFunctions<MaskItem>>,
@@ -685,19 +704,61 @@ fn queue_pieces(
     render_meshes: Res<RenderAssets<RenderMesh>>,
     instances: Res<RenderMeshInstances>,
     mut phases: ResMut<ViewSortedRenderPhases<MaskItem>>,
-    views: Query<&ExtractedView>,
+    views: Query<(&ExtractedView, &RenderVisibleEntities)>,
+    looks: Res<HighlightLooks>,
+    changed_meshes: Res<ExtractedAssets<RenderMesh>>,
+    mut queued: Local<HashMap<RetainedViewEntity, Queued>>,
     view_keys: Res<ViewKeyCache>,
     pieces: Query<(Entity, &MainEntity, &HighlightPiece)>,
 ) {
+    queued.retain(|view, _| phases.contains_key(view));
+    if phases.is_empty() {
+        return;
+    }
     let draw = draw_functions.read().id::<DrawMask>();
-    for view in &views {
+    let same_meshes = changed_meshes.added.is_empty()
+        && changed_meshes.modified.is_empty()
+        && changed_meshes.removed.is_empty();
+    for (view, visible) in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue };
         let Some(&view_key) = view_keys.get(&view.retained_view_entity) else { continue };
+        let Some(visible) = visible.get::<HighlightPiece>() else { continue };
+        let mut add = |&(entity, main_entity, pipeline, indexed): &(Entity, MainEntity, _, _)| {
+            phase.add_transient(MaskItem {
+                entity: (entity, main_entity),
+                pipeline,
+                draw_function: draw,
+                batch_range: 0..1,
+                extra_index: PhaseItemExtraIndex::None,
+                indexed,
+            });
+        };
+        if let Some(q) = queued.get(&view.retained_view_entity)
+            && q.pieces == looks.pieces
+            && q.key == view_key
+            && !q.missing
+            && same_meshes
+            && visible.added_entities.is_empty()
+            && visible.removed_entities.is_empty()
+        {
+            q.items.iter().for_each(&mut add);
+            continue;
+        }
+        let mut items = Vec::new();
+        let mut missing = false;
         // Most pieces share a few meshes, and finding a pipeline is slow.
         let mut found =
             bevy::platform::collections::HashMap::<_, Option<(CachedRenderPipelineId, bool)>>::default();
         for (entity, main_entity, piece) in &pieces {
-            let Some(instance) = instances.render_mesh_queue_data(*main_entity) else { continue };
+            if visible.entities_cpu_culling.binary_search_by_key(main_entity, |(_, e)| *e).is_err()
+                && !visible.entities_gpu_culling.contains_key(main_entity)
+            {
+                continue;
+            }
+            let Some(instance) = instances.render_mesh_queue_data(*main_entity) else {
+                missing = true;
+                continue;
+            };
             let mesh_id = instance.mesh_asset_id();
             let find = || {
                 let mesh = render_meshes.get(mesh_id)?;
@@ -713,17 +774,18 @@ fn queue_pieces(
                 Some((id, mesh.indexed()))
             };
             let Some((id, indexed)) = *found.entry((mesh_id, piece.occluded)).or_insert_with(find) else {
+                missing = true;
                 continue;
             };
-            phase.add_transient(MaskItem {
-                entity: (entity, *main_entity),
-                pipeline: id,
-                draw_function: draw,
-                batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::None,
-                indexed,
-            });
+            items.push(((piece.slot, mesh_id, entity), (entity, *main_entity, id, indexed)));
         }
+        items.sort_unstable_by_key(|(order, _)| *order);
+        let items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
+        items.iter().for_each(&mut add);
+        queued.insert(
+            view.retained_view_entity,
+            Queued { pieces: looks.pieces, key: view_key, missing, items },
+        );
     }
 }
 
