@@ -512,6 +512,7 @@ pub mod user_input {
     /// Whether a game controller is plugged in.
     pub const GAMEPAD_ENABLED: &str = "GamepadEnabled";
     /// The kind of input the player used last.
+    pub const GET_MOUSE_LOCATION: &str = "GetMouseLocation";
     pub const GET_LAST_INPUT_TYPE: &str = "GetLastInputType";
     /// Whether there is a keyboard, and a mouse (not on phones and tablets).
     pub const KEYBOARD_ENABLED: &str = "KeyboardEnabled";
@@ -1206,6 +1207,12 @@ pub mod services {
     pub const STEPPED: &str = "Stepped";
     /// Fires each frame after everything else, with the frame time.
     pub const RENDER_STEPPED: &str = "RenderStepped";
+    /// The newer names, each with the frame time: before animations play,
+    /// before physics, after physics and before drawing.
+    pub const PRE_ANIMATION: &str = "PreAnimation";
+    pub const PRE_SIMULATION: &str = "PreSimulation";
+    pub const POST_SIMULATION: &str = "PostSimulation";
+    pub const PRE_RENDER: &str = "PreRender";
     /// There is one computer, so both are always true.
     pub const IS_CLIENT: &str = "IsClient";
     pub const IS_SERVER: &str = "IsServer";

@@ -3136,20 +3136,6 @@ add(methods, "RunService", {
 	Pause = function() end,
 	Stop = function() end,
 })
-local function alias(name)
-	return function(self, sig)
-		self[name]:Connect(function(...)
-			sig:Fire(...)
-		end)
-	end
-end
-add(signals, "RunService", {
-	PreSimulation = alias("Stepped"),
-	PostSimulation = alias("Heartbeat"),
-	PreRender = alias("RenderStepped"),
-	PreAnimation = alias("Stepped"),
-})
-
 local function mouse()
 	local p = game:GetService("Players").LocalPlayer
 	return p and p:GetMouse()
@@ -3182,10 +3168,6 @@ add(setters, "UserInputService", {
 	end,
 })
 add(methods, "UserInputService", {
-	GetMouseLocation = function()
-		local m = mouse()
-		return m and Vector2.new(m.X, m.Y) or Vector2.zero
-	end,
 	GetLastInputType = function()
 		return Enum.UserInputType.Keyboard
 	end,
@@ -9437,6 +9419,28 @@ do
 		keyDown = "KeyDown",
 	}
 
+	-- The methods made below for instances, by the instance's number.
+	L.bound = {}
+
+	-- Whether the layer has more for `key` in these groups than a value it
+	-- starts as, and that value if it has one.
+	function L.plain_start(groups, key)
+		for _, group in ipairs(groups) do
+			for _, kind in ipairs({ getters, setters, signals, methods }) do
+				if kind[group] and kind[group][key] ~= nil then
+					return true, nil
+				end
+			end
+		end
+		for _, group in ipairs(groups) do
+			local p = props[group] and props[group][key]
+			if p ~= nil then
+				return p == NIL or enum_default[p] ~= nil, p
+			end
+		end
+		return false, nil
+	end
+
 	-- (found, value) for member `key` of `obj`, whose groups are `groups`.
 	function L.index(key_id, obj, key, groups)
 		local s = slot(key_id)
@@ -9493,6 +9497,13 @@ do
 				end
 				s.bound = s.bound or {}
 				s.bound[key] = bound
+				-- (fast.rs looks here first the next time.)
+				local id = tonumber(key_id)
+				if id then
+					local known = L.bound[id] or {}
+					L.bound[id] = known
+					known[key] = bound
+				end
 				return true, bound
 			end
 		end
@@ -9709,6 +9720,10 @@ do
 		for _, key_id in ipairs(keys) do
 			L.forget_input_action(key_id)
 			store[key_id] = nil
+			local id = tonumber(key_id)
+			if id then
+				L.bound[id] = nil
+			end
 		end
 	end
 

@@ -69,6 +69,10 @@ pub(crate) enum SignalKind {
     MoveToFinished(InstanceId),
     Stepped,
     RenderStepped,
+    PreAnimation,
+    PreSimulation,
+    PostSimulation,
+    PreRender,
     TextBoxFocusLost(InstanceId),
     ExplosionHit(InstanceId),
     TouchEnded(InstanceId),
@@ -1951,6 +1955,7 @@ impl UserData for LuaInstance {
                     // for: the instance goes out of the tree, but reads
                     // back as being in it.
                     Value::Table(_) => {
+                        host(lua).fast.stand_in_parents.set(true);
                         host(lua).tree.borrow_mut().set_parent(id, None).map_err(tree_err)?;
                         return stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), value);
                     }
@@ -2046,6 +2051,16 @@ impl UserData for RunService {
         fields.add_field_method_get(names::services::RENDER_STEPPED, |_, _| {
             Ok(Signal(SignalKind::RenderStepped))
         });
+        fields.add_field_method_get(names::services::PRE_ANIMATION, |_, _| {
+            Ok(Signal(SignalKind::PreAnimation))
+        });
+        fields.add_field_method_get(names::services::PRE_SIMULATION, |_, _| {
+            Ok(Signal(SignalKind::PreSimulation))
+        });
+        fields.add_field_method_get(names::services::POST_SIMULATION, |_, _| {
+            Ok(Signal(SignalKind::PostSimulation))
+        });
+        fields.add_field_method_get(names::services::PRE_RENDER, |_, _| Ok(Signal(SignalKind::PreRender)));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -4105,17 +4120,23 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     }
     host(lua).heavy_debt.set(debt.min(Duration::from_millis(250)));
     step_tweens(lua, dt);
+    let frame = || Ok(std::iter::once(Value::Number(dt)).collect());
+    fire(lua, SignalKind::PreAnimation, frame);
     crate::animation::step(lua);
     crate::services::step_debris(lua, now);
     fire(lua, SignalKind::Stepped, || Ok([Value::Number(now), Value::Number(dt)].into_iter().collect()));
-    fire(lua, SignalKind::Heartbeat, || Ok(std::iter::once(Value::Number(dt)).collect()));
+    fire(lua, SignalKind::PreSimulation, frame);
+    fire(lua, SignalKind::PostSimulation, frame);
+    fire(lua, SignalKind::Heartbeat, frame);
     take_errors(lua)
 }
 
 /// Fires RenderStepped, after the Changed events of the rest of the step,
 /// so what a handler marks there is put right before the frame is drawn.
 pub(crate) fn render_step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
-    fire(lua, SignalKind::RenderStepped, || Ok(std::iter::once(Value::Number(dt)).collect()));
+    let frame = || Ok(std::iter::once(Value::Number(dt)).collect());
+    fire(lua, SignalKind::PreRender, frame);
+    fire(lua, SignalKind::RenderStepped, frame);
     let _ = crate::lenient::run_render_steps(lua, dt);
     crate::styles::step(lua, host(lua).clock.get());
     // Last, so pictures drawn in this frame's Heartbeat or RenderStepped

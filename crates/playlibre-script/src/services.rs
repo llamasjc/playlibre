@@ -168,6 +168,10 @@ impl UserData for UserInputService {
             let last = host(lua).world.borrow().devices.last;
             enum_item(lua, EnumValue::UserInputType(last))
         });
+        methods.add_method(user_input::GET_MOUSE_LOCATION, |lua, _, ()| {
+            let (x, y) = local_player(lua).map_or((0.0, 0.0), |_| host(lua).mouse_at.get());
+            Ok(crate::types::LuaVector2(playlibre_instance::Vec2::new(x, y)))
+        });
         crate::lenient::add_service_members(methods, services::USER_INPUT_SERVICE);
     }
 }
