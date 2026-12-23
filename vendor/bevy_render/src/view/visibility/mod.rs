@@ -199,7 +199,13 @@ impl RenderVisibleEntitiesClass {
         #[cfg(feature = "trace")]
         let _update_from = info_span!("update_from", name = "update_from").entered();
 
+        if self.entities_cpu_culling == visible_mesh_entities_cpu_culling {
+            return;
+        }
+
         let old_entities_cpu_culling = mem::take(&mut self.entities_cpu_culling);
+        self.entities_cpu_culling
+            .reserve(visible_mesh_entities_cpu_culling.len());
 
         // March over the old and new visible CPU culling entity lists in
         // lockstep, diffing as we go to determine the added and removed
