@@ -83,12 +83,15 @@ fn run(job: Job) {
 /// A step being run.
 pub(crate) struct Away(SyncCell<Option<Receiver<Done>>>);
 
-/// Whether this computer has a core to spare for it.
-pub(crate) fn possible() -> bool {
+/// Whether this is a computer with a core to spare for another busy thread.
+pub(crate) fn spare_core() -> bool {
     static CORES: OnceLock<bool> = OnceLock::new();
     !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
         && *CORES.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
-        && thread().is_some()
+}
+
+pub(crate) fn possible() -> bool {
+    spare_core() && thread().is_some()
 }
 
 pub(crate) fn start(engine: EngineState, dt: f32, input: CharacterInput) -> Away {

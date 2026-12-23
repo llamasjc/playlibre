@@ -67,4 +67,8 @@ pub(crate) fn build(app: &mut App) {
     }
     // The systems of a frame then share an encoder.
     render.init_resource::<RecordInOrder>();
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::aside::spare_core() {
+        render.init_resource::<bevy::render::renderer::SubmitAside>();
+    }
 }

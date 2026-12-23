@@ -37,6 +37,9 @@ struct PendingCommandBuffersInner {
     commands: Mutex<Vec<PendingCommandBuffer>>,
     /// Whether any were finished since this was last asked.
     finished: bool,
+    /// They are taken at the end of the frame, for another thread to finish.
+    #[cfg(not(target_arch = "wasm32"))]
+    later: bool,
 }
 
 impl PendingCommandBuffersInner {
@@ -66,7 +69,7 @@ impl PendingCommandBuffersInner {
     }
 }
 
-enum PendingCommandBuffer {
+pub(super) enum PendingCommandBuffer {
     Buffer(CommandBuffer),
     Encoder {
         encoder: CommandEncoder,
@@ -128,11 +131,37 @@ impl PendingCommandBuffers {
         }
     }
 
+    /// Nothing, if another thread is to finish them.
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let commands = if self.0.later {
+            Vec::new()
+        } else {
+            core::mem::take(self.0.commands())
+        };
+        #[cfg(target_arch = "wasm32")]
+        let commands = core::mem::take(self.0.commands());
+        self.finish_these(commands)
+    }
+
+    /// Has [`Self::finish`] leave everything for [`Self::take`], or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn leave_for_later(&mut self, later: bool) {
+        self.0.later = later;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take(&mut self) -> Vec<PendingCommandBuffer> {
+        core::mem::take(self.0.commands())
+    }
+
+    fn finish_these(
+        &mut self,
+        commands: Vec<PendingCommandBuffer>,
+    ) -> impl Iterator<Item = CommandBuffer> {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
-        let commands = core::mem::take(self.0.commands());
         self.0.finished |= !commands.is_empty();
 
         #[cfg(target_arch = "wasm32")]
@@ -181,7 +210,9 @@ impl PendingCommandBuffers {
 ///
 /// Used where there are few, and on wasm, where wgpu command encoders and buffers
 /// are `!Send` and so cannot be finished across task pool threads.
-fn finish_sequential(commands: Vec<PendingCommandBuffer>) -> impl Iterator<Item = CommandBuffer> {
+pub(super) fn finish_sequential(
+    commands: Vec<PendingCommandBuffer>,
+) -> impl Iterator<Item = CommandBuffer> {
     commands.into_iter().map(|command| match command {
         PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
         PendingCommandBuffer::Encoder { encoder, .. } => encoder.finish(),
@@ -397,7 +428,8 @@ pub struct FlushCommands<'w> {
 impl<'w> FlushCommands<'w> {
     /// Flushes all pending command buffers to the render queue.
     pub fn flush(&mut self) {
-        let mut buffers = self.pending.finish().peekable();
+        let commands = core::mem::take(self.pending.0.commands());
+        let mut buffers = self.pending.finish_these(commands).peekable();
         if buffers.peek().is_some() {
             self.queue.submit(buffers);
         }

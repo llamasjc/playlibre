@@ -236,6 +236,20 @@ struct FrameData {
     tracy_gpu_context: Option<tracy_client::GpuContext>,
 }
 
+fn note_mapped(
+    is_mapped: &Arc<AtomicBool>,
+) -> impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static {
+    let is_mapped = is_mapped.clone();
+    move |res| {
+        if let Err(e) = res {
+            bevy_log::warn!("Failed to download render statistics buffer: {e}");
+            return;
+        }
+
+        is_mapped.store(true, Ordering::Release);
+    }
+}
+
 impl FrameData {
     fn new(
         device: &RenderDevice,
@@ -510,6 +524,8 @@ impl FrameData {
         };
 
         encoder.copy_buffer_to_buffer(resolve_buffer, 0, read_buffer, 0, self.buffer_size);
+        #[cfg(not(target_arch = "wasm32"))]
+        encoder.map_buffer_on_submit(read_buffer, MapMode::Read, .., note_mapped(&self.is_mapped));
     }
 
     fn diagnostic_path(&self, range: &Range<usize>, field: &str) -> DiagnosticPath {
@@ -558,15 +574,12 @@ impl FrameData {
 
         self.callback = Some(Box::new(callback));
 
-        let is_mapped = self.is_mapped.clone();
-        read_buffer.slice(..).map_async(MapMode::Read, move |res| {
-            if let Err(e) = res {
-                bevy_log::warn!("Failed to download render statistics buffer: {e}");
-                return;
-            }
-
-            is_mapped.store(true, Ordering::Release);
-        });
+        #[cfg(target_arch = "wasm32")]
+        read_buffer
+            .slice(..)
+            .map_async(MapMode::Read, note_mapped(&self.is_mapped));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = read_buffer;
     }
 
     // returns true if the frame is considered finished, false otherwise
