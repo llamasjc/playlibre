@@ -25,6 +25,8 @@ use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, Walking
 
 /// Steps a second for games light enough, as a multiple of the physics rate.
 const MOST_STEPS: u32 = 4;
+/// The same while they run on their own thread.
+const MOST_ASIDE: u32 = 2;
 /// The camera moving further than this in one step was a cut.
 const JUMP: f32 = 16.0;
 /// A part moving further than this in one step, and much further than in
@@ -33,8 +35,8 @@ const NEAR: f32 = 2.0;
 const MOST_GLIDES: usize = 4000;
 /// Steps slower than this run on their own thread, until they are quicker
 /// than the second.
-const SLOW_STEP: f32 = 0.006;
-const QUICK_STEP: f32 = 0.004;
+const SLOW_STEP: f32 = 0.002;
+const QUICK_STEP: f32 = 0.0012;
 /// How much longer than the usual time between game frames glides last.
 const SPARE: f32 = 1.2;
 const WORTH: f32 = 0.2;
@@ -233,9 +235,9 @@ pub fn was_between(world: &World) -> bool {
     world.get_resource::<Pace>().is_some_and(|p| p.was_between)
 }
 
-fn gap(extra: f32) -> f32 {
+fn gap(extra: f32, most: u32) -> f32 {
     let steps = (TICK / (2.0 * extra).max(1e-4)) as u32;
-    TICK / steps.clamp(1, MOST_STEPS) as f32
+    TICK / steps.clamp(1, most) as f32
 }
 
 fn frame(world: &mut World) {
@@ -321,7 +323,7 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
         // Only worth it where the main thread takes clearly longer over a
         // game frame than a frame between takes to be drawn.
         let extra = (pace.busy - pace.between_cost).max(0.0);
-        let gap = gap(extra);
+        let gap = gap(extra, if aside { MOST_ASIDE } else { MOST_STEPS });
         let mut motion = world.resource_mut::<Motion>();
         motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && extra > pace.busy * WORTH));
         if !motion.on {
@@ -754,8 +756,8 @@ mod tests {
 
     #[test]
     fn heavy_games_step_at_the_physics_rate_and_light_ones_faster() {
-        assert_eq!(gap(0.02), TICK);
-        assert_eq!(gap(0.0001), TICK / MOST_STEPS as f32);
+        assert_eq!(gap(0.02, MOST_STEPS), TICK);
+        assert_eq!(gap(0.0001, MOST_STEPS), TICK / MOST_STEPS as f32);
     }
 
     #[test]
