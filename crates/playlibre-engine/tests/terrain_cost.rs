@@ -10,7 +10,7 @@
 //! `TC_LEVEL=8` draws at that graphics level. `TC_DIG=1` digs a hole in the
 //! hills every frame (as a digging tool or a script carving terrain does)
 //! and prints what those frames cost. `TC_LAKE=1` looks at a lake from close
-//! by instead.
+//! by instead. `TC_PASSES=1` prints each render pass's time.
 
 use std::time::{Duration, Instant};
 
@@ -67,15 +67,23 @@ fn big_terrain_draws_cheaply() {
     .insert_resource(quality)
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, (aim_off_screen, dig));
+    if std::env::var_os("TC_PASSES").is_some() {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.finish();
     app.cleanup();
     let count: usize = std::env::var("TC_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(360);
     let mut frames = Vec::new();
-    for _ in 0..count {
+    let mut busy = 0;
+    for i in 0..count {
         let t = Instant::now();
+        if i + 120 == count {
+            busy = cpu_ns();
+        }
         app.update();
         frames.push(t.elapsed());
     }
+    let busy = (cpu_ns() - busy) as f64 / 120.0 / 1e6;
     let settled = &frames[frames.len() - 120..];
     let mean = settled.iter().sum::<Duration>() / settled.len() as u32;
     if std::env::var_os("TC_DIG").is_some() {
@@ -93,7 +101,22 @@ fn big_terrain_draws_cheaply() {
     let world = app.world_mut();
     let mut drawn = world.query::<&ViewVisibility>();
     let entities = drawn.iter(world).filter(|seen| seen.get()).count();
-    println!("terrain cost: settled frame {:.2} ms, {entities} things in view", mean.as_secs_f64() * 1e3);
+    println!(
+        "terrain cost: settled frame {:.2} ms ({busy:.2} ms of it on the main thread), {entities} things in view",
+        mean.as_secs_f64() * 1e3
+    );
+    if std::env::var_os("TC_PASSES").is_some() {
+        let store = app.world().resource::<bevy::diagnostic::DiagnosticsStore>();
+        let mut passes: Vec<(String, f64)> = store
+            .iter()
+            .filter(|d| d.path().as_str().starts_with("render/"))
+            .filter_map(|d| Some((d.path().as_str().to_owned(), d.average()?)))
+            .collect();
+        passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, ms) in passes {
+            println!("{ms:8.3} ms  {name}");
+        }
+    }
     if let Some(path) = std::env::var_os("TC_SHOT") {
         let target = app.world().resource::<Target>().0.clone();
         app.world_mut()
@@ -103,6 +126,14 @@ fn big_terrain_draws_cheaply() {
             app.update();
         }
     }
+}
+
+/// Nanoseconds this thread has run for (0 where Linux doesn't say).
+fn cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
 }
 
 #[derive(Resource)]
