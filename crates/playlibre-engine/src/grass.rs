@@ -288,6 +288,7 @@ fn sway_grass(
 #[derive(Resource, Default)]
 struct Leaves {
     frame: u32,
+    grassy: HashSet<Entity>,
     swaying: HashMap<Entity, (Transform, Transform, f32)>,
 }
 
@@ -306,17 +307,28 @@ fn leafy(tree: &InstanceTree, id: playlibre_instance::InstanceId, look: &PartApp
 fn sway_leaves(
     engine: NonSend<EngineState>,
     time: Res<Time>,
+    changes: Res<crate::part_changes::PartChanges>,
     mut leaves: ResMut<Leaves>,
-    mut parts: Query<(Entity, &PartLink, &PartAppearance, &mut Transform)>,
+    mut parts: Query<(&PartLink, &PartAppearance, &mut Transform)>,
 ) {
     let leaves = &mut *leaves;
+    for e in changes.of(crate::part_changes::LOOK) {
+        if parts
+            .get(e)
+            .is_ok_and(|(_, look, _)| matches!(look.material, Material::LeafyGrass | Material::Grass))
+        {
+            leaves.grassy.insert(e);
+        } else {
+            leaves.grassy.remove(&e);
+        }
+    }
     let tree = engine.tree.borrow();
     let wind = crate::view::to_bevy(global_wind(&tree));
     let flat = Vec3::new(wind.x, 0.0, wind.z);
     let s = strength(flat);
     if s <= 0.0 {
         for (e, (rest, _, _)) in leaves.swaying.drain() {
-            if let Ok((_, _, _, mut t)) = parts.get_mut(e) {
+            if let Ok((_, _, mut t)) = parts.get_mut(e) {
                 *t = rest;
             }
         }
@@ -325,7 +337,9 @@ fn sway_leaves(
     leaves.frame = leaves.frame.wrapping_add(1);
     if leaves.frame % 30 == 1 {
         let mut now = HashMap::new();
-        for (e, link, look, t) in &parts {
+        let grassy = &mut leaves.grassy;
+        grassy.retain(|e| parts.contains(*e));
+        for (e, (link, look, t)) in grassy.iter().filter_map(|e| Some((*e, parts.get(*e).ok()?))) {
             if !leafy(&tree, link.0, look) {
                 continue;
             }
@@ -338,7 +352,7 @@ fn sway_leaves(
             );
         }
         for (e, (rest, _, _)) in leaves.swaying.drain() {
-            if let Ok((_, _, _, mut t)) = parts.get_mut(e) {
+            if let Ok((_, _, mut t)) = parts.get_mut(e) {
                 *t = rest;
             }
         }
@@ -347,7 +361,7 @@ fn sway_leaves(
     let axis = Vec3::Y.cross(flat.normalize_or_zero());
     let t = time.elapsed_secs();
     leaves.swaying.retain(|e, (rest, swayed, phase)| {
-        let Ok((_, _, _, mut now)) = parts.get_mut(*e) else { return false };
+        let Ok((_, _, mut now)) = parts.get_mut(*e) else { return false };
         if *now != *swayed {
             *rest = *now;
         }

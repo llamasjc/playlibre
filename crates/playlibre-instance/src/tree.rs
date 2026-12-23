@@ -515,6 +515,10 @@ impl Clone for Mark {
     }
 }
 
+/// A class lookup among the workspace's children goes through the class
+/// index when it has more children than this and few of the class.
+const FEW_CHILDREN: usize = 16;
+
 /// Parents with fewer children than this are searched in order instead.
 const CHILD_NAME_INDEX_MIN: usize = 32;
 
@@ -966,6 +970,30 @@ impl InstanceTree {
     /// The first direct child of class `class` (or a subclass of it).
     pub fn find_first_child_of_class(&self, id: InstanceId, class: ClassKind) -> Result<Option<InstanceId>> {
         let data = self.data(id)?;
+        if id == self.workspace && data.children.len() > FEW_CHILDREN {
+            let mut cache = self.class_cache.borrow_mut();
+            let fits = numbers_of(&mut cache.fits, class);
+            let mut members =
+                fits.iter().filter_map(|n| self.classes.world.get(usize::from(*n))).flat_map(|m| m.keys());
+            let mut found = None;
+            let mut few = true;
+            for (n, member) in members.by_ref().enumerate() {
+                if n >= FEW_CHILDREN {
+                    few = false;
+                    break;
+                }
+                if self.data(*member).is_ok_and(|m| m.parent == Some(id)) {
+                    if found.is_some() {
+                        few = false;
+                        break;
+                    }
+                    found = Some(*member);
+                }
+            }
+            if few {
+                return Ok(found);
+            }
+        }
         Ok(data.children.iter().copied().find(|child| self.data(*child).is_ok_and(|c| c.class.is_a(class))))
     }
 
@@ -2212,6 +2240,38 @@ mod tests {
         assert_eq!(tree.children(ws).unwrap(), &[folder, a]);
     }
 
+    #[test]
+    fn class_lookup_among_many_workspace_children() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let walk = |tree: &InstanceTree, class: ClassKind| {
+            tree.children(ws).unwrap().iter().copied().find(|c| tree.class(*c).is_ok_and(|k| k.is_a(class)))
+        };
+        for n in 0..40 {
+            let p = part(&mut tree, &format!("P{n}"));
+            tree.set_parent(p, Some(ws)).unwrap();
+        }
+        assert_eq!(tree.find_first_child_of_class(ws, ClassKind::Camera).unwrap(), None);
+        let folder = tree.create(ClassKind::Folder, "F").unwrap();
+        tree.set_parent(folder, Some(ws)).unwrap();
+        let inner = tree.create(ClassKind::Camera, "Inner").unwrap();
+        tree.set_parent(inner, Some(folder)).unwrap();
+        assert_eq!(tree.find_first_child_of_class(ws, ClassKind::Camera).unwrap(), None);
+        let second = tree.create(ClassKind::Camera, "B").unwrap();
+        tree.set_parent(second, Some(ws)).unwrap();
+        assert_eq!(tree.find_first_child_of_class(ws, ClassKind::Camera).unwrap(), Some(second));
+        let first = tree.create(ClassKind::Camera, "A").unwrap();
+        tree.set_parent(first, Some(ws)).unwrap();
+        tree.set_parent(second, None).unwrap();
+        tree.set_parent(second, Some(ws)).unwrap();
+        for class in
+            [ClassKind::Camera, ClassKind::Folder, ClassKind::Part, ClassKind::Model, ClassKind::Terrain]
+        {
+            assert_eq!(tree.find_first_child_of_class(ws, class).unwrap(), walk(&tree, class), "{class:?}");
+        }
+        tree.set_parent(first, None).unwrap();
+        assert_eq!(tree.find_first_child_of_class(ws, ClassKind::Camera).unwrap(), Some(second));
+    }
     #[test]
     fn cycles_are_rejected() {
         let mut tree = InstanceTree::new();
