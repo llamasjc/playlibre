@@ -14,6 +14,8 @@ pub mod audio;
 pub mod between;
 #[cfg(feature = "view")]
 mod bevy_shaders;
+#[cfg(feature = "view")]
+mod bodies;
 pub mod breaking;
 pub mod camera;
 pub mod character;

@@ -6,8 +6,8 @@
 //! `cargo test --release -p playlibre-engine --features bevy/multi_threaded --test crowd_cost -- --ignored --nocapture`
 //!
 //! `CROWD=100` sets how many, `CROWD_FRAMES=600` how many frames,
-//! `CROWD_RATE=500` how many frames a second, and `CROWD_DRAW=0` steps the
-//! game alone.
+//! `CROWD_RATE=500` how many frames a second, `CROWD_CLOTHES=1` dresses
+//! them in a shirt and pants, and `CROWD_DRAW=0` steps the game alone.
 
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,14 @@ const CROWD: &str = r#"
     local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
     character:WaitForChild("Humanoid")
     character.Archivable = true
+    if CLOTHES then
+        local shirt = Instance.new("Shirt")
+        shirt.ShirtTemplate = "crowd-shirt.png"
+        shirt.Parent = character
+        local pants = Instance.new("Pants")
+        pants.PantsTemplate = "crowd-pants.png"
+        pants.Parent = character
+    end
     local count = COUNT
     for i = 1, count do
         local model = character:Clone()
@@ -73,6 +81,31 @@ const CROWD: &str = r#"
     end
     print("ready")
 "#;
+
+fn clothes() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("playlibre-crowd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, colour) in [("crowd-shirt.png", [190u8, 50, 45]), ("crowd-pants.png", [45, 60, 110])] {
+        let (w, h) = (585u32, 559u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let stripe = (x / 8 + y / 8) % 2 == 0;
+                let c = colour.map(|c| if stripe { c } else { c / 2 + 20 });
+                px.extend([c[0], c[1], c[2], 255]);
+            }
+        }
+        let image = Image::new(
+            bevy::render::render_resource::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            bevy::render::render_resource::TextureDimension::D2,
+            px,
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::all(),
+        );
+        image.try_into_dynamic().unwrap().save(dir.join(name)).unwrap();
+    }
+    dir
+}
 
 fn world(count: usize) -> InstanceTree {
     let mut tree = InstanceTree::new();
@@ -96,8 +129,12 @@ fn world(count: usize) -> InstanceTree {
     let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
     let id = tree.create(ClassKind::LocalScript, "Crowd").unwrap();
     tree.set_parent(id, Some(starter)).unwrap();
-    tree.set(id, Property::Source, PropertyValue::String(CROWD.replace("COUNT", &count.to_string())))
-        .unwrap();
+    let dressed = env("CROWD_CLOTHES", 0u8) == 1;
+    if dressed {
+        playlibre_engine::pictures::set_folders(vec![clothes()]);
+    }
+    let source = CROWD.replace("COUNT", &count.to_string()).replace("CLOTHES", &dressed.to_string());
+    tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     tree
 }
 
@@ -171,6 +208,10 @@ fn a_crowd_of_characters_is_cheap() {
             times.push(t.elapsed());
         }
         let sync = playlibre_engine::view::take_sync_seconds();
+        let world = app.world_mut();
+        let meshes =
+            world.query::<(&Mesh3d, &InheritedVisibility)>().iter(world).filter(|(_, v)| v.get()).count();
+        println!("{meshes} meshes shown");
         let mut engine = app.world_mut().non_send_mut::<EngineState>();
         report(count, &times, labels_time, labels_count, Some(sync), engine.session.as_mut().unwrap());
     } else {
