@@ -63,6 +63,9 @@ impl History {
     }
 
     pub fn redo(&mut self, tree: &mut InstanceTree) -> bool {
+        // An edit made since the undo that hasn't settled yet counts: there
+        // is nothing to redo after it.
+        self.commit();
         let Some(next) = self.redo.pop() else { return false };
         self.undo.push(std::mem::replace(tree, next));
         true
@@ -111,5 +114,22 @@ mod tests {
         assert!(history.redo(&mut tree));
         assert_eq!(count(&tree), 3);
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn an_edit_right_after_an_undo_is_kept_by_redo() {
+        let mut tree = InstanceTree::new();
+        let mut history = History::default();
+        history.begin_edit(&tree, 0.0);
+        add(&mut tree);
+        assert!(history.undo(&mut tree));
+        // Two more parts, and redo is asked for before the edit settles.
+        history.begin_edit(&tree, 1.0);
+        add(&mut tree);
+        add(&mut tree);
+        assert!(!history.redo(&mut tree), "the edit replaced what could be redone");
+        assert_eq!(count(&tree), 2);
+        assert!(history.undo(&mut tree));
+        assert_eq!(count(&tree), 0);
     }
 }

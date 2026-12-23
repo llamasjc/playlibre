@@ -119,6 +119,13 @@ pub fn write_in_background(dir: &Path, tree: InstanceTree, file: Option<&Path>) 
     }
 }
 
+/// Writes the copy as the app closes, in place of any on its way.
+pub fn write_last(dir: &Path, tree: &InstanceTree, file: Option<&Path>) -> Result<(), String> {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    write(dir, tree, file)
+}
+
 /// Why the last copy written on its own thread failed, once.
 pub fn take_failure() -> Option<String> {
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).take()

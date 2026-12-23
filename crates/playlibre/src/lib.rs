@@ -214,6 +214,8 @@ pub enum Dialog {
     },
     SaveAs {
         path: String,
+        /// The file that is there already and saving again replaces.
+        replace: Option<PathBuf>,
     },
     /// Joining a game someone hosts: where, and the name to play as.
     Join {
@@ -388,6 +390,8 @@ pub struct Editor {
     pub autosave: autosave::Autosave,
     /// Unsaved work from last time, while the player is asked about it.
     pub recovered: Option<autosave::Recovered>,
+    /// What waits for an answer about unsaved changes.
+    pub leaving: Option<ui::Leaving>,
     pub prefs: prefs::Prefs,
     pub prefs_saver: prefs::Saver,
 }
@@ -529,6 +533,7 @@ impl Default for Editor {
             sending: Default::default(),
             autosave: autosave::Autosave::default(),
             recovered: None,
+            leaving: None,
             prefs: prefs::Prefs::default(),
             prefs_saver: prefs::Saver::default(),
         }
@@ -716,7 +721,14 @@ fn open(args: Vec<String>) {
             }
             Err(err) => {
                 eprintln!("could not open {path}: {err}");
-                std::process::exit(1);
+                if smoke {
+                    std::process::exit(1);
+                }
+                // Opened by double-clicking the file, there is no terminal
+                // to read that in.
+                editor.menu.open = true;
+                editor.menu.error = Some(format!("Could not open {path}: {err}"));
+                templates::blank()
             }
         },
         None => {
@@ -824,7 +836,9 @@ fn open(args: Vec<String>) {
             apply_vsync,
         ),
     )
-    .add_systems(Last, stop_on_exit);
+    // Any earlier in `Last`, a closed window hasn't been noticed yet and the
+    // app is gone before the next frame.
+    .add_systems(Last, stop_on_exit.in_set(bevy::app::OnAppExitSystems));
     playlibre_engine::aside::set_setup(gui::share_text_context);
     kept_gui::add(&mut app);
     app.add_systems(Last, pace_menus);
@@ -1213,6 +1227,7 @@ fn stop_on_exit(
     mut editor: NonSendMut<Editor>,
 ) {
     if exits.read().next().is_some() {
+        ui::keep_work_on_exit(&engine, &editor);
         ui::end_session(&mut engine, &mut editor);
     }
 }
