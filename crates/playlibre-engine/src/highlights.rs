@@ -767,6 +767,9 @@ fn prepare_masks(
     for (entity, camera, view, msaa, _) in &views {
         let Some(size) = camera.physical_target_size else { continue };
         let mut texture = |label: &'static str, samples: u32| {
+            // WebGL 2 can't make one with samples that shaders could read;
+            // only the resolved one is read anyway.
+            let read = if samples > 1 { TextureUsages::empty() } else { TextureUsages::TEXTURE_BINDING };
             textures.get(
                 &device,
                 TextureDescriptor {
@@ -776,7 +779,7 @@ fn prepare_masks(
                     sample_count: samples,
                     dimension: TextureDimension::D2,
                     format: MASK_FORMAT,
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    usage: TextureUsages::RENDER_ATTACHMENT | read,
                     view_formats: &[],
                 },
             )
