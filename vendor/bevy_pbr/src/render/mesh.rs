@@ -1836,6 +1836,22 @@ impl RenderGpuCulledEntities {
     }
 }
 
+type CpuMeshExtractionQuery = (
+    Entity,
+    Read<ViewVisibility>,
+    Read<GlobalTransform>,
+    Option<Read<PreviousGlobalTransform>>,
+    Read<Mesh3d>,
+    Option<Read<MeshTag>>,
+    Has<NoFrustumCulling>,
+    Has<NotShadowReceiver>,
+    Has<TransmittedShadowReceiver>,
+    Has<NotShadowCaster>,
+    Has<NoAutomaticBatching>,
+    Option<Read<VisibilityRange>>,
+    Option<Read<RenderLayers>>,
+);
+
 /// Extracts meshes from the main world into the render world, populating the
 /// [`RenderMeshInstances`].
 ///
@@ -1847,94 +1863,74 @@ pub fn extract_meshes_for_cpu_building(
     render_material_bindings: Res<RenderMaterialBindings>,
     render_visibility_ranges: Res<RenderVisibilityRanges>,
     mut render_mesh_instance_queues: Local<Parallel<Vec<(Entity, RenderMeshInstanceCpu)>>>,
-    meshes_query: Extract<
-        Query<(
-            Entity,
-            &ViewVisibility,
-            &GlobalTransform,
-            Option<&PreviousGlobalTransform>,
-            &Mesh3d,
-            Option<&MeshTag>,
-            Has<NoFrustumCulling>,
-            Has<NotShadowReceiver>,
-            Has<TransmittedShadowReceiver>,
-            Has<NotShadowCaster>,
-            Has<NoAutomaticBatching>,
-            Option<&VisibilityRange>,
-            Option<&RenderLayers>,
-        )>,
-    >,
+    meshes_query: Extract<Query<CpuMeshExtractionQuery>>,
 ) {
-    meshes_query.par_iter().for_each_init(
-        || render_mesh_instance_queues.borrow_local_mut(),
-        |queue,
-         (
-            entity,
-            view_visibility,
+    let instance = |(
+        entity,
+        view_visibility,
+        transform,
+        previous_transform,
+        mesh,
+        tag,
+        no_frustum_culling,
+        not_shadow_receiver,
+        transmitted_receiver,
+        not_shadow_caster,
+        no_automatic_batching,
+        visibility_range,
+        render_layers,
+    ): ROQueryItem<CpuMeshExtractionQuery>| {
+        if !view_visibility.get() {
+            return None;
+        }
+
+        let mut lod_index = None;
+        if visibility_range.is_some() {
+            lod_index = render_visibility_ranges.lod_index_for_entity(entity.into());
+        }
+
+        let mesh_flags = MeshFlags::from_components(
             transform,
-            previous_transform,
-            mesh,
-            tag,
+            lod_index,
+            visibility_range,
             no_frustum_culling,
             not_shadow_receiver,
             transmitted_receiver,
+        );
+
+        let mesh_material = mesh_material_ids.mesh_material(MainEntity::from(entity));
+
+        let material_bindings_index = mesh_material
+            .and_then(|mesh_material| render_material_bindings.get(&mesh_material).copied())
+            .unwrap_or_default();
+
+        let shared = RenderMeshInstanceSharedFlat::for_cpu_building(
+            previous_transform,
+            mesh,
+            tag,
+            material_bindings_index,
             not_shadow_caster,
             no_automatic_batching,
-            visibility_range,
-            render_layers,
-        )| {
-            if !view_visibility.get() {
-                return;
-            }
+        );
 
-            let mut lod_index = None;
-            if visibility_range.is_some() {
-                lod_index = render_visibility_ranges.lod_index_for_entity(entity.into());
-            }
+        let world_from_local = transform.affine();
+        let previous_world_from_local = previous_transform
+            .map(|previous_transform| previous_transform.0)
+            .unwrap_or(world_from_local);
 
-            let mesh_flags = MeshFlags::from_components(
-                transform,
-                lod_index,
-                visibility_range,
-                no_frustum_culling,
-                not_shadow_receiver,
-                transmitted_receiver,
-            );
-
-            let mesh_material = mesh_material_ids.mesh_material(MainEntity::from(entity));
-
-            let material_bindings_index = mesh_material
-                .and_then(|mesh_material| render_material_bindings.get(&mesh_material).copied())
-                .unwrap_or_default();
-
-            let shared = RenderMeshInstanceSharedFlat::for_cpu_building(
-                previous_transform,
-                mesh,
-                tag,
-                material_bindings_index,
-                not_shadow_caster,
-                no_automatic_batching,
-            );
-
-            let world_from_local = transform.affine();
-            let previous_world_from_local = previous_transform
-                .map(|previous_transform| previous_transform.0)
-                .unwrap_or(world_from_local);
-
-            queue.push((
-                entity,
-                RenderMeshInstanceCpu {
-                    transforms: MeshTransforms {
-                        world_from_local: world_from_local.into(),
-                        previous_world_from_local: previous_world_from_local.into(),
-                        flags: mesh_flags.bits(),
-                    },
-                    shared: (&shared).into(),
-                    render_layers: render_layers.cloned(),
+        Some((
+            entity,
+            RenderMeshInstanceCpu {
+                transforms: MeshTransforms {
+                    world_from_local: world_from_local.into(),
+                    previous_world_from_local: previous_world_from_local.into(),
+                    flags: mesh_flags.bits(),
                 },
-            ));
-        },
-    );
+                shared: (&shared).into(),
+                render_layers: render_layers.cloned(),
+            },
+        ))
+    };
 
     // Collect the render mesh instances.
     let RenderMeshInstances::CpuBuilding(ref mut render_mesh_instances) = *render_mesh_instances
@@ -1946,6 +1942,17 @@ pub fn extract_meshes_for_cpu_building(
     };
 
     render_mesh_instances.clear();
+    if cfg!(target_arch = "wasm32") {
+        for (entity, render_mesh_instance) in meshes_query.iter().filter_map(instance) {
+            render_mesh_instances.insert(entity.into(), render_mesh_instance);
+        }
+        return;
+    }
+
+    meshes_query.par_iter().for_each_init(
+        || render_mesh_instance_queues.borrow_local_mut(),
+        |queue, mesh| queue.extend(instance(mesh)),
+    );
     for queue in render_mesh_instance_queues.iter_mut() {
         for (entity, render_mesh_instance) in queue.drain(..) {
             render_mesh_instances.insert(entity.into(), render_mesh_instance);

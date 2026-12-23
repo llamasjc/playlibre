@@ -419,7 +419,7 @@ pub fn extract_clusters_for_cpu_clustering(
             }
         };
 
-        let mut data = vec![];
+        let mut data = Vec::with_capacity(clusterable_objects.len());
         for cluster_objects in clusterable_objects {
             data.push(ExtractedClusterableObjectElement::ClusterHeader(
                 cluster_objects.counts,
