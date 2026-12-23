@@ -1390,8 +1390,8 @@ pub(crate) struct PartMeshes {
     pub(crate) cylinder: Handle<Mesh>,
     pub(crate) wedge: Handle<Mesh>,
     /// Rougher balls and cylinders, for parts far from the camera.
-    pub(crate) ball_far: Handle<Mesh>,
-    pub(crate) cylinder_far: Handle<Mesh>,
+    balls: [(f32, Handle<Mesh>); 2],
+    cylinders: [(f32, Handle<Mesh>); 1],
     /// A 1 by 1 square facing +Z, for decals.
     pub(crate) quad: Handle<Mesh>,
     pub(crate) clothes: [Handle<Mesh>; 4],
@@ -1407,13 +1407,19 @@ impl PartMeshes {
         }
     }
 
-    /// The rough copy of `shape`'s mesh, if it has one.
-    fn far(&self, shape: PartShape) -> Option<&Handle<Mesh>> {
+    /// The rough copies of `shape`'s mesh, and how many times its size away
+    /// each is drawn from: their outlines are then within half a pixel of
+    /// round on a 1080p screen.
+    fn rough(&self, shape: PartShape) -> &[(f32, Handle<Mesh>)] {
         match shape {
-            PartShape::Ball => Some(&self.ball_far),
-            PartShape::Cylinder => Some(&self.cylinder_far),
-            _ => None,
+            PartShape::Ball => &self.balls,
+            PartShape::Cylinder => &self.cylinders,
+            _ => &[],
         }
+    }
+
+    pub(crate) fn is_rough(&self, mesh: &Handle<Mesh>) -> bool {
+        self.balls.iter().chain(&self.cylinders).any(|(_, rough)| rough == mesh)
     }
 }
 
@@ -1852,8 +1858,11 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         ball: meshes.add(Sphere::new(0.5).mesh().uv(24, 14)),
         cylinder: meshes.add(cylinder_mesh(24)),
         wedge: meshes.add(wedge_mesh()),
-        ball_far: meshes.add(Sphere::new(0.5).mesh().uv(12, 8)),
-        cylinder_far: meshes.add(cylinder_mesh(10)),
+        balls: [
+            (30.0, meshes.add(Sphere::new(0.5).mesh().uv(12, 8))),
+            (60.0, meshes.add(Sphere::new(0.5).mesh().uv(8, 5))),
+        ],
+        cylinders: [(60.0, meshes.add(cylinder_mesh(10)))],
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
         clothes: crate::clothes::Shape::ALL.map(|s| meshes.add(clothes_mesh(s))),
     });
@@ -3425,9 +3434,8 @@ fn shadow_twins(
     });
 }
 
-/// How far away, in times its biggest side, a ball or cylinder is drawn
-/// with its rough copy.
-const FAR_SHAPE: f32 = 60.0;
+/// The view angle the distances rough shapes are drawn from are for.
+const WIDE_LENS: f32 = 70.0 * std::f32::consts::PI / 180.0;
 
 /// A part whose shape may be drawn with fewer sides far away.
 type DetailedShape = (
@@ -3442,7 +3450,7 @@ type DetailedShape = (
 /// times a second. Parts merged into a cluster are left as they are.
 fn shape_detail(
     part_meshes: Res<PartMeshes>,
-    cameras: Query<&GlobalTransform, MainCamera>,
+    cameras: Query<(&GlobalTransform, &Projection), MainCamera>,
     mut parts: Query<
         DetailedShape,
         (With<PartLink>, Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen),
@@ -3454,24 +3462,29 @@ fn shape_detail(
     if !frame.is_multiple_of(10) {
         return;
     }
-    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
+    let Some((eye, lens)) = cameras.iter().next() else {
         return;
     };
+    let eye = eye.translation();
+    let zoom = match lens {
+        Projection::Perspective(lens) => (WIDE_LENS / 2.0).tan() / (lens.fov / 2.0).tan(),
+        _ => 1.0,
+    };
     for (geometry, file, transform, visibility, mut mesh) in &mut parts {
-        let Some(far) = part_meshes.far(geometry.0) else {
+        let rough = part_meshes.rough(geometry.0);
+        if rough.is_empty() {
             continue;
-        };
+        }
         if !file.0.is_empty() || *visibility == Visibility::Hidden {
             continue;
         }
         let size = transform.scale.max_element().max(0.01);
-        let away = transform.translation.distance(eye) / size;
-        let showing_far = mesh.0 == *far;
-        let wanted = if away > FAR_SHAPE || (showing_far && away > FAR_SHAPE * 0.9) {
-            far.clone()
-        } else {
-            part_meshes.get(geometry.0)
-        };
+        let away = transform.translation.distance(eye) / (size * zoom);
+        let showing = rough.iter().position(|(_, m)| *m == mesh.0);
+        let wanted = rough.iter().enumerate().rev().find(|(step, (from, _))| {
+            away > if showing.is_some_and(|s| s >= *step) { from * 0.9 } else { *from }
+        });
+        let wanted = wanted.map_or_else(|| part_meshes.get(geometry.0), |(_, (_, m))| m.clone());
         if mesh.0 != wanted {
             mesh.0 = wanted;
         }
