@@ -1146,6 +1146,7 @@ pub(crate) fn sync_terrain(
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut levels: Query<(&TerrainLevel, &mut bevy::camera::visibility::VisibilityRange)>,
     mut water: Query<&mut bevy::mesh::MeshTag, With<TerrainWater>>,
+    mut hills: ResMut<crate::hills::Hills>,
     cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
 ) {
     let Some(textures) = textures else { return };
@@ -1204,6 +1205,12 @@ pub(crate) fn sync_terrain(
         look_near(&mut drawn, &mut commands, &ready);
     }
     let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or((0, 0), |v| v.mark());
+    let settled = drawn.swap.is_none()
+        && drawn.stale.is_empty()
+        && terrain == drawn.terrain
+        && drawn.version == Some(version)
+        && drawn.mesher.as_ref().is_none_or(|m| !m.busy);
+    hills.follow(terrain.and_then(|t| tree.voxels(t).ok()), settled);
     let revision = terrain.and_then(|t| tree.revision(t).ok()).unwrap_or(0);
     let kept = |name: &str| terrain.and_then(|t| tree.get_extra(t, name).ok().flatten());
     // A place (or a script) can change what colour each material is.
@@ -2260,12 +2267,12 @@ mod tests {
 }
 
 #[cfg(test)]
-mod speed {
+pub(crate) mod speed {
     use super::*;
     use playlibre_instance::Vec3;
 
     /// Rolling hills 512 by 512 cells, grass over rock, with a lake.
-    pub(super) fn hills() -> Voxels {
+    pub(crate) fn hills() -> Voxels {
         let mut v = Voxels::new();
         let mut cells = Vec::new();
         for x in 0..512 {

@@ -10,7 +10,9 @@
 //! `TC_LEVEL=8` draws at that graphics level. `TC_DIG=1` digs a hole in the
 //! hills every frame (as a digging tool or a script carving terrain does)
 //! and prints what those frames cost. `TC_LAKE=1` looks at a lake from close
-//! by instead. `TC_PASSES=1` prints each render pass's time.
+//! by instead, `TC_LOW=1` stands in a valley, and `TC_FLAT=1` makes the ground
+//! mostly flat. `TC_NO_OCCLUSION=1` also draws what is hidden. `TC_PASSES=1`
+//! prints each render pass's time.
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,7 @@ const DT: f32 = 1.0 / 60.0;
 fn hills() -> InstanceTree {
     let mut tree = InstanceTree::new();
     let terrain = tree.terrain_or_make().unwrap();
+    let flat = std::env::var_os("TC_FLAT").is_some();
     let mut cells = Vec::new();
     for x in -256..256 {
         for z in -256..256 {
@@ -34,6 +37,7 @@ fn hills() -> InstanceTree {
             let h =
                 (14.0 + 9.0 * (fx * 0.045).sin() + 7.0 * (fz * 0.06).cos() + 4.0 * ((fx + fz) * 0.11).sin())
                     as i32;
+            let h = if flat { h.clamp(12, 14) } else { h };
             for y in 0..h {
                 cells.push(((x, y, z), Some(if y + 2 >= h { Material::Grass } else { Material::Rock })));
             }
@@ -67,6 +71,9 @@ fn big_terrain_draws_cheaply() {
     .insert_resource(quality)
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, (aim_off_screen, dig));
+    if std::env::var_os("TC_NO_OCCLUSION").is_some() {
+        app.world_mut().resource_mut::<playlibre_engine::occlusion::Occlusion>().on = false;
+    }
     if std::env::var_os("TC_PASSES").is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
@@ -99,18 +106,23 @@ fn big_terrain_draws_cheaply() {
         );
     }
     let world = app.world_mut();
-    let mut drawn = world.query::<&ViewVisibility>();
-    let entities = drawn.iter(world).filter(|seen| seen.get()).count();
+    let mut views = world.query_filtered::<&bevy::camera::visibility::VisibleEntities, With<CameraRig>>();
+    let entities: usize = views.iter(world).map(|v| v.get(std::any::TypeId::of::<Mesh3d>()).len()).sum();
     println!(
-        "terrain cost: settled frame {:.2} ms ({busy:.2} ms of it on the main thread), {entities} things in view",
-        mean.as_secs_f64() * 1e3
+        "terrain cost: settled frame {:.2} ms ({busy:.2} ms of it on the main thread), {entities} things in view, {} hidden",
+        mean.as_secs_f64() * 1e3,
+        playlibre_engine::occlusion::hidden()
     );
     if std::env::var_os("TC_PASSES").is_some() {
         let store = app.world().resource::<bevy::diagnostic::DiagnosticsStore>();
         let mut passes: Vec<(String, f64)> = store
             .iter()
             .filter(|d| d.path().as_str().starts_with("render/"))
-            .filter_map(|d| Some((d.path().as_str().to_owned(), d.average()?)))
+            .map(|d| {
+                let late = d.history_len() / 2;
+                let count = (d.history_len() - late).max(1) as f64;
+                (d.path().as_str().to_owned(), d.values().skip(late).sum::<f64>() / count)
+            })
             .collect();
         passes.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (name, ms) in passes {
@@ -164,6 +176,8 @@ fn aim_off_screen(
     for (entity, mut transform) in &mut cameras {
         *transform = if std::env::var_os("TC_LAKE").is_some() {
             Transform::from_xyz(-60.0, 90.0, 300.0).looking_at(Vec3::new(-150.0, 30.0, 200.0), Vec3::Y)
+        } else if std::env::var_os("TC_LOW").is_some() {
+            Transform::from_xyz(-84.0, 54.0, -312.0).looking_at(Vec3::new(300.0, 54.0, 72.0), Vec3::Y)
         } else {
             Transform::from_xyz(-900.0, 140.0, -900.0).looking_at(Vec3::new(300.0, 20.0, 300.0), Vec3::Y)
         };

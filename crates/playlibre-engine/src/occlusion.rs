@@ -1,4 +1,5 @@
-//! Skips drawing parts and clusters wholly hidden behind big blocks.
+//! Skips drawing parts, clusters and terrain wholly hidden behind big blocks
+//! or hills.
 
 use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,8 @@ use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use playlibre_instance::{Material, PartShape};
 
 use crate::clusters::{Cluster, Clusters};
+use crate::hills::Hills;
+use crate::terrain_view::{TerrainLevel, TerrainWater};
 use crate::view::{
     CameraRig, GraphicsQuality, PartAppearance, PartGeometry, PartLink, PartMeshFile, PartSurface,
 };
@@ -114,7 +117,9 @@ struct Candidate {
 }
 
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<Occlusion>().add_systems(PostUpdate, cull.in_set(VisibilitySystems::CheckVisibility));
+    app.init_resource::<Occlusion>()
+        .init_resource::<Hills>()
+        .add_systems(PostUpdate, cull.in_set(VisibilitySystems::CheckVisibility));
 }
 
 type Blocker = (
@@ -126,7 +131,8 @@ type Blocker = (
     Option<&'static PartSurface>,
 );
 
-type Shown = (Or<(With<PartLink>, With<Cluster>)>, Without<NoFrustumCulling>);
+type Shown =
+    (Or<(With<PartLink>, With<Cluster>, With<TerrainLevel>, With<TerrainWater>)>, Without<NoFrustumCulling>);
 
 fn opaque_block(
     geometry: &PartGeometry,
@@ -353,8 +359,10 @@ impl Occlusion {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cull(
     mut state: ResMut<Occlusion>,
+    mut hills: ResMut<Hills>,
     quality: Option<Res<GraphicsQuality>>,
     clusters: Res<Clusters>,
     mut cameras: Query<(&Camera, &GlobalTransform, &mut VisibleEntities), With<CameraRig>>,
@@ -471,7 +479,11 @@ pub(crate) fn cull(
         }
         state.blocks.push(transform.affine());
     }
-    if state.blocks.is_empty() {
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|(x, y)| at.affine().transform_vector3a(Vec3A::new(x / eye.sx, y / eye.sy, -1.0)));
+    let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
+    let hilly = hills.look(at.translation_vec3a(), corners, ranges);
+    if state.blocks.is_empty() && !hilly {
         state.hidden.clear();
         state.cull_at = state.frame + REST;
         HIDDEN.store(0, Ordering::Relaxed);
@@ -500,13 +512,16 @@ pub(crate) fn cull(
         while was.next_if(|w| *w < entity).is_some() {}
         all || was.next_if_eq(&entity).is_some() || entity.index_u32() % TURNS == turn
     }));
-    let state_ref = &*state;
+    let (state_ref, hills) = (&*state, &*hills);
     let behind = |entity: Entity| {
         let Ok((transform, aabb)) = shapes.get(entity) else {
             return false;
         };
         let world = transform.affine();
         let center = world.transform_point3a(aabb.center);
+        if hilly && hills.hide(center, world.matrix3.abs() * aabb.half_extents) {
+            return true;
+        }
         let radius = transform.radius_vec3a(aabb.half_extents);
         let Some((r, nearest)) = eye.sphere_rect(center, radius) else {
             return false;
@@ -711,7 +726,10 @@ mod tests {
 
     fn world() -> App {
         let mut app = App::new();
-        app.init_resource::<Occlusion>().init_resource::<Clusters>().add_systems(Update, cull);
+        app.init_resource::<Occlusion>()
+            .init_resource::<Hills>()
+            .init_resource::<Clusters>()
+            .add_systems(Update, cull);
         let mut camera = Camera::default();
         camera.computed.clip_from_view =
             PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, near: 0.1, ..default() }
