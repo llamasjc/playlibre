@@ -124,7 +124,6 @@ pub fn egui_pass(
         }
     };
 
-    let mut vertex_offset: u32 = 0;
     for draw_command in &data.draw_commands {
         if requires_reset {
             render_pass.set_render_pipeline(pipeline);
@@ -178,9 +177,8 @@ pub fn egui_pass(
         match &draw_command.primitive {
             DrawPrimitive::Egui(command) => {
                 let Some((texture_bind_group, bindless_offset)) =
-                    bind_groups.get(&command.egui_texture)
+                    bind_groups.groups.get(&command.egui_texture)
                 else {
-                    vertex_offset += command.vertices_count as u32;
                     continue;
                 };
 
@@ -200,12 +198,10 @@ pub fn egui_pass(
                 }
 
                 render_pass.draw_indexed(
-                    vertex_offset..(vertex_offset + command.vertices_count as u32),
+                    command.first_index..(command.first_index + command.vertices_count as u32),
                     0,
                     0..1,
                 );
-
-                vertex_offset += command.vertices_count as u32;
             }
             DrawPrimitive::PaintCallback(command) => {
                 let info = egui::PaintCallbackInfo {

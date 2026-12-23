@@ -111,6 +111,19 @@ struct Pieces {
     pieces: foldhash::HashMap<InstanceId, Piece>,
     /// Of the piece being drawn to be kept.
     notes: Option<Notes>,
+    /// What hangs over things in the world, kept wherever on the screen it is.
+    hanging: foldhash::HashMap<InstanceId, Hanging>,
+    /// Counts the times that is drawn.
+    hung: u64,
+}
+
+struct Hanging {
+    print: u64,
+    used: u64,
+    wait: u64,
+    /// The corner it was drawn at.
+    at: Pos2,
+    kept: Option<Rc<Kept>>,
 }
 
 /// How many passes a piece not drawn is kept, and how long one that
@@ -128,16 +141,39 @@ fn fonts(ctx: &egui::Context) -> ([usize; 2], f32) {
     ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()))
 }
 
+impl Pieces {
+    fn check(&mut self, fonts: ([usize; 2], f32)) {
+        if self.fonts.0 != fonts.0 || fonts.1 < self.fonts.1 {
+            self.pieces.clear();
+            self.hanging.clear();
+        }
+        self.fonts = fonts;
+    }
+}
+
+/// Starts drawing what hangs over things in the world.
+pub fn begin_hanging(ctx: &egui::Context) {
+    let fonts = fonts(ctx);
+    PIECES.with_borrow_mut(|p| {
+        p.check(fonts);
+        p.hung += 1;
+        if p.hung.is_multiple_of(64) {
+            let since = p.hung.saturating_sub(KEEP);
+            p.hanging.retain(|_, h| h.used >= since);
+        }
+    });
+}
+
 /// Starts drawing the game's screens. `setting` is a hash of what they
 /// depend on besides the instances themselves.
 pub fn begin(ctx: &egui::Context, setting: u64) {
     let fonts = fonts(ctx);
     PIECES.with_borrow_mut(|p| {
-        if p.setting != setting || p.fonts.0 != fonts.0 || fonts.1 < p.fonts.1 {
+        p.check(fonts);
+        if p.setting != setting {
             p.pieces.clear();
         }
         p.setting = setting;
-        p.fonts = fonts;
         p.pass += 1;
         p.on = true;
         p.paused = 0;
@@ -157,9 +193,10 @@ pub fn end() {
 /// font picture grow after some of it was already made into triangles.
 pub fn check_fonts(ctx: &egui::Context) {
     let grown = PIECES.with_borrow_mut(|p| {
-        let grown = !p.pieces.is_empty() && p.fonts.0 != fonts(ctx).0;
+        let grown = !(p.pieces.is_empty() && p.hanging.is_empty()) && p.fonts.0 != fonts(ctx).0;
         if grown {
             p.pieces.clear();
+            p.hanging.clear();
         }
         grown
     });
@@ -170,7 +207,10 @@ pub fn check_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 pub fn forget() {
-    PIECES.with_borrow_mut(|p| p.pieces.clear());
+    PIECES.with_borrow_mut(|p| {
+        p.pieces.clear();
+        p.hanging.clear();
+    });
 }
 
 /// Batches as egui makes them, with neighbours that could have been one put
@@ -275,7 +315,7 @@ pub fn piece(
         Do::Draw => draw(hit, boxes),
         Do::Keep => keep(painter, id, pointer, hit, boxes, draw),
         Do::Again(kept) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
-            again(painter, &kept, pointer, hit, boxes);
+            again(painter, &kept, egui::Vec2::ZERO, pointer, hit, boxes);
             kept.reach
         }
         Do::Again(_) => {
@@ -285,22 +325,116 @@ pub fn piece(
     }
 }
 
-/// Puts a kept piece on the screen again.
+/// Draws what hangs with its corner at `at`, a whole pixel, with `draw`, or
+/// puts back what it drew before somewhere else on the screen. `print` is a
+/// hash of everything that decides how it comes out.
+#[allow(clippy::too_many_arguments)]
+pub fn hanging(
+    painter: &egui::Painter,
+    id: InstanceId,
+    print: u64,
+    at: Pos2,
+    pointer: Option<Pos2>,
+    hit: &mut GuiHit,
+    boxes: &mut TextBoxes,
+    draw: impl FnOnce(&egui::Painter, &mut GuiHit, &mut TextBoxes),
+) {
+    let what = PIECES.with_borrow_mut(|p| {
+        let hung = p.hung;
+        match p.hanging.get_mut(&id) {
+            Some(h) if h.print == print => {
+                h.used = hung;
+                match &h.kept {
+                    Some(kept) => {
+                        let by = at - h.at;
+                        let fits =
+                            kept.fits(pointer.map(|p| p - by)) && !(kept.covers && by != egui::Vec2::ZERO);
+                        if fits { Do::Again(kept.clone()) } else { Do::Draw }
+                    }
+                    None if h.wait <= hung => {
+                        h.at = at;
+                        Do::Keep
+                    }
+                    None => Do::Draw,
+                }
+            }
+            _ => {
+                p.hanging.insert(id, Hanging { print, used: hung, wait: 0, at, kept: None });
+                Do::Draw
+            }
+        }
+    });
+    match what {
+        Do::Again(kept) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
+            let from = PIECES.with_borrow(|p| p.hanging.get(&id).map_or(at, |h| h.at));
+            again(painter, &kept, at - from, pointer, hit, boxes);
+        }
+        Do::Keep => {
+            // Drawn as if the screen went on, so it is whole when it moves.
+            let area = painter.clip_rect();
+            let mut wide = painter.clone();
+            wide.set_clip_rect(area.expand(WIDE));
+            let from = boxes.inputs.len();
+            let first = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+            let (_, kept) = record(&wide, pointer, hit, boxes, |hit, boxes| {
+                draw(&wide, hit, boxes);
+                None
+            });
+            for (_, _, shows) in &mut boxes.inputs[from..] {
+                *shows = cut(*shows, egui::Vec2::ZERO, area);
+            }
+            painter.ctx().graphics_mut(|g| {
+                let list = g.entry(painter.layer_id());
+                for i in first.0..list.next_idx().0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                        s.clip_rect = s.clip_rect.intersect(area)
+                    });
+                }
+            });
+            PIECES.with_borrow_mut(|p| {
+                let wait = p.hung + WAIT;
+                let Some(h) = p.hanging.get_mut(&id) else { return };
+                match kept {
+                    Some(kept) => h.kept = Some(Rc::new(kept)),
+                    None => h.wait = wait,
+                }
+            });
+        }
+        Do::Again(_) => {
+            PIECES.with_borrow_mut(|p| p.hanging.remove(&id));
+            draw(painter, hit, boxes);
+        }
+        Do::Draw => draw(painter, hit, boxes),
+    }
+}
+
+/// How far past the edges of the screen what hangs is drawn, in points.
+const WIDE: f32 = 100_000.0;
+
+/// `r` moved by `by`, as much of it as is in `area`.
+fn cut(r: Rect, by: egui::Vec2, area: Rect) -> Rect {
+    let r = r.translate(by).intersect(area);
+    if r.is_positive() { r } else { Rect::NOTHING }
+}
+
+/// Puts a kept piece on the screen again, `by` from where it was.
 fn again(
     painter: &egui::Painter,
     kept: &Kept,
+    by: egui::Vec2,
     pointer: Option<Pos2>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
 ) {
-    show(painter, &kept.meshes);
-    boxes.rects.extend_from_slice(&kept.rects);
-    boxes.inputs.extend_from_slice(&kept.inputs);
-    boxes.found.extend_from_slice(&kept.found);
+    let area = painter.clip_rect();
+    show(painter, &kept.meshes, by);
+    boxes.rects.extend(kept.rects.iter().map(|&(id, r)| (id, r.translate(by))));
+    boxes.inputs.extend(kept.inputs.iter().map(|&(id, class, r)| (id, class, cut(r, by, area))));
+    boxes.found.extend(kept.found.iter().map(|&(id, r)| (id, r.translate(by))));
     if kept.covers {
         crate::gui::cover();
     }
-    if let Some(at) = pointer {
+    if let Some(at) = pointer.map(|p| p - by) {
         for o in kept.notes.points.iter().filter(|o| o.shows.contains(at)) {
             boxes.under.push(o.id);
             *hit = Some((o.id, o.class));
@@ -327,7 +461,7 @@ impl Notes {
     }
 }
 
-fn show(painter: &egui::Painter, meshes: &[(Rect, Arc<egui::Mesh>)]) {
+fn show(painter: &egui::Painter, meshes: &[(Rect, Arc<egui::Mesh>)], by: egui::Vec2) {
     if meshes.is_empty() {
         return;
     }
@@ -335,7 +469,14 @@ fn show(painter: &egui::Painter, meshes: &[(Rect, Arc<egui::Mesh>)]) {
     painter.ctx().graphics_mut(|g| {
         let list = g.entry(painter.layer_id());
         for (clip, mesh) in meshes {
-            list.add(*clip, egui::Shape::Mesh(mesh.clone()));
+            if by == egui::Vec2::ZERO {
+                list.add(clip.intersect(painter.clip_rect()), egui::Shape::Mesh(mesh.clone()));
+                continue;
+            }
+            let clip = clip.translate(by).intersect(painter.clip_rect());
+            if clip.is_positive() {
+                list.add(clip, bevy_egui::PlacedMesh { mesh: mesh.clone(), at: by }.into_shape());
+            }
         }
     });
 }
@@ -349,6 +490,26 @@ fn keep(
     boxes: &mut TextBoxes,
     draw: impl FnOnce(&mut GuiHit, &mut TextBoxes) -> Option<Rect>,
 ) -> Option<Rect> {
+    let (reach, kept) = record(painter, pointer, hit, boxes, draw);
+    PIECES.with_borrow_mut(|p| {
+        let wait = p.pass + WAIT;
+        let Some(piece) = p.pieces.get_mut(&id) else { return };
+        match kept {
+            Some(kept) => piece.kept = Some(Rc::new(kept)),
+            None => piece.wait = wait,
+        }
+    });
+    reach
+}
+
+/// Runs `draw`, and gives back what it drew too, if that can be kept.
+fn record(
+    painter: &egui::Painter,
+    pointer: Option<Pos2>,
+    hit: &mut GuiHit,
+    boxes: &mut TextBoxes,
+    draw: impl FnOnce(&mut GuiHit, &mut TextBoxes) -> Option<Rect>,
+) -> (Option<Rect>, Option<Kept>) {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let covered = crate::gui::take_cover();
@@ -361,17 +522,10 @@ fn keep(
     if covers || covered {
         crate::gui::cover();
     }
-    let meshes = (!notes.moving && !pointer.is_some_and(|p| notes.on_button(p)))
+    let kept = (!notes.moving && !pointer.is_some_and(|p| notes.on_button(p)))
         .then(|| meshes_since(ctx, layer, first))
-        .flatten();
-    PIECES.with_borrow_mut(|p| {
-        let wait = p.pass + WAIT;
-        let Some(piece) = p.pieces.get_mut(&id) else { return };
-        let Some(meshes) = meshes else {
-            piece.wait = wait;
-            return;
-        };
-        piece.kept = Some(Rc::new(Kept {
+        .flatten()
+        .map(|meshes| Kept {
             meshes,
             rects: boxes.rects[from.0..].to_vec(),
             inputs: boxes.inputs[from.1..].to_vec(),
@@ -379,9 +533,8 @@ fn keep(
             notes: Rc::new(notes),
             covers,
             reach,
-        }));
-    });
-    reach
+        });
+    (reach, kept)
 }
 
 /// Makes the shapes drawn on `layer` since `first` into triangles, in their

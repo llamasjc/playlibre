@@ -116,11 +116,7 @@ pub fn settings() -> EguiContextSettings {
 
 /// The frame's UI as triangles, for [`hand_over`].
 #[derive(Resource, Default)]
-struct Triangles {
-    made: Vec<egui::ClippedPrimitive>,
-    /// How many corners and indices each batch had, to make room at once.
-    room: Vec<(usize, usize)>,
-}
+struct Triangles(Vec<bevy_egui::EguiPaintJob>);
 
 fn draw(
     mut screens: Query<(&mut EguiInput, &mut EguiFullOutput), With<PrimaryEguiContext>>,
@@ -142,85 +138,9 @@ fn draw(
     // Made into triangles right here: it's mostly putting ready ones together
     // by now, which takes less time than handing it to another thread does.
     let shapes = std::mem::take(&mut drawn.shapes);
-    let Triangles { made, room } = &mut *triangles;
-    *made = join(&ctx, shapes, drawn.pixels_per_point, room);
+    triangles.0 = bevy_egui::output::paint_jobs(&ctx, shapes, drawn.pixels_per_point);
     output.0 = Some(drawn);
     result
-}
-
-/// What `egui::Context::tessellate` does, but meshes among the shapes (the
-/// pieces kept by [`crate::gui_pieces`]) are copied as they are.
-fn join(
-    ctx: &egui::Context,
-    shapes: Vec<egui::epaint::ClippedShape>,
-    pixels_per_point: f32,
-    room: &mut Vec<(usize, usize)>,
-) -> Vec<egui::ClippedPrimitive> {
-    let mut out: Vec<egui::ClippedPrimitive> = Vec::with_capacity(room.len() + 4);
-    let mut loose = Vec::new();
-    for shape in shapes {
-        match shape.shape {
-            egui::Shape::Noop => {}
-            egui::Shape::Mesh(mesh) => {
-                loosen(ctx, &mut loose, pixels_per_point, &mut out, room);
-                add_mesh(&mut out, shape.clip_rect, &mesh, room);
-            }
-            _ => loose.push(shape),
-        }
-    }
-    loosen(ctx, &mut loose, pixels_per_point, &mut out, room);
-    room.clear();
-    room.extend(out.iter().map(|p| match &p.primitive {
-        egui::epaint::Primitive::Mesh(mesh) => (mesh.vertices.len(), mesh.indices.len()),
-        egui::epaint::Primitive::Callback(_) => (0, 0),
-    }));
-    out
-}
-
-/// Makes the shapes gathered in `loose` into triangles after those in `out`.
-fn loosen(
-    ctx: &egui::Context,
-    loose: &mut Vec<egui::epaint::ClippedShape>,
-    pixels_per_point: f32,
-    out: &mut Vec<egui::ClippedPrimitive>,
-    room: &[(usize, usize)],
-) {
-    if loose.is_empty() {
-        return;
-    }
-    for made in ctx.tessellate(std::mem::take(loose), pixels_per_point) {
-        match &made.primitive {
-            egui::epaint::Primitive::Mesh(mesh) => add_mesh(out, made.clip_rect, mesh, room),
-            egui::epaint::Primitive::Callback(_) => out.push(made),
-        }
-    }
-}
-
-/// Adds a mesh to the last batch, or as a new one when it is cut to another
-/// place or has another picture.
-fn add_mesh(
-    out: &mut Vec<egui::ClippedPrimitive>,
-    clip_rect: egui::Rect,
-    mesh: &egui::Mesh,
-    room: &[(usize, usize)],
-) {
-    if mesh.is_empty() || !clip_rect.is_positive() {
-        return;
-    }
-    if let Some(egui::ClippedPrimitive { clip_rect: last, primitive: egui::epaint::Primitive::Mesh(all) }) =
-        out.last_mut()
-        && *last == clip_rect
-        && all.texture_id == mesh.texture_id
-    {
-        all.append_ref(mesh);
-        return;
-    }
-    let (corners, indices) = room.get(out.len()).copied().unwrap_or_default();
-    let mut all = egui::Mesh::with_texture(mesh.texture_id);
-    all.vertices.reserve(corners.max(mesh.vertices.len()));
-    all.indices.reserve(indices.max(mesh.indices.len()));
-    all.append_ref(mesh);
-    out.push(egui::ClippedPrimitive { clip_rect, primitive: egui::epaint::Primitive::Mesh(all) });
 }
 
 /// Gives the triangles to the renderer in place of the ones the egui plugin
@@ -232,7 +152,8 @@ fn hand_over(
     mut again: MessageWriter<bevy::window::RequestRedraw>,
 ) {
     let Ok((mut context, mut output)) = screens.single_mut() else { return };
-    output.paint_jobs = std::mem::take(&mut triangles.made);
+    output.paint_jobs = std::sync::Arc::new(std::mem::take(&mut triangles.0));
+    output.moved.clear();
     if !output.paint_jobs.is_empty() && context.get_mut().has_requested_repaint() {
         again.write(bevy::window::RequestRedraw);
     }
@@ -286,14 +207,17 @@ fn do_asks(
     }
 }
 
-/// The UI's own pictures (its letters, mostly) that changed this frame.
+/// The UI's own pictures (its letters, mostly) made this frame.
 #[derive(Resource, Default)]
 struct NewTextures(Vec<(Entity, u64)>);
 
 fn note_textures(outputs: Query<(Entity, &EguiRenderOutput)>, mut new: ResMut<NewTextures>) {
     for (entity, output) in &outputs {
-        for id in output.textures_delta.set.keys() {
-            if let egui::TextureId::Managed(id) = id {
+        for (id, changes) in &output.textures_delta.set {
+            // Changed pieces of one are sent on their own.
+            if let egui::TextureId::Managed(id) = id
+                && changes.iter().any(|c| c.pos.is_none())
+            {
                 new.0.push((entity, *id));
             }
         }
@@ -301,7 +225,7 @@ fn note_textures(outputs: Query<(Entity, &EguiRenderOutput)>, mut new: ResMut<Ne
 }
 
 /// The frame's news of changed images went out before the UI was drawn, so
-/// the UI's own changed pictures are announced here. Otherwise a letter
+/// the UI's own new pictures are announced here. Otherwise a letter
 /// first shown this frame would be blank until the next one.
 fn announce_textures(
     mut new: ResMut<NewTextures>,
@@ -404,11 +328,11 @@ mod tests {
             .collect();
         let whole = merged(ctx.tessellate(shapes.clone(), 1.5));
         assert!(whole.len() > 5);
-        let mut room = Vec::new();
-        // The second time there is room ready from the first.
-        for _ in 0..2 {
-            let joined = merged(join(&ctx, shapes.clone(), 1.5, &mut room));
-            assert_eq!(joined, whole);
-        }
+        let joined = bevy_egui::output::paint_jobs(&ctx, shapes, 1.5).into_iter().map(|job| {
+            let bevy_egui::EguiPrimitive::Mesh(placed) = job.primitive else { panic!("not triangles") };
+            let primitive = egui::epaint::Primitive::Mesh((*placed.mesh).clone());
+            egui::ClippedPrimitive { clip_rect: job.clip_rect, primitive }
+        });
+        assert_eq!(merged(joined.collect()), whole);
     }
 }

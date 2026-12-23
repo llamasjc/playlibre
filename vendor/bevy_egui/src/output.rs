@@ -1,6 +1,6 @@
 use crate::{
-    EguiContext, EguiContextSettings, EguiFullOutput, EguiGlobalSettings, EguiOutput,
-    EguiRenderOutput, helpers, input::WindowToEguiContextMap,
+    EguiContext, EguiContextSettings, EguiFullOutput, EguiGlobalSettings, EguiOutput, EguiPaintJob,
+    EguiPrimitive, EguiRenderOutput, PlacedMesh, helpers, input::WindowToEguiContextMap,
 };
 use bevy_ecs::{
     entity::Entity,
@@ -9,6 +9,69 @@ use bevy_ecs::{
 };
 use bevy_platform::collections::HashMap;
 use bevy_window::{CursorIcon, RequestRedraw};
+use std::sync::Arc;
+
+/// What `egui::Context::tessellate` does, but meshes among the shapes are
+/// handed on as they are.
+pub fn paint_jobs(
+    ctx: &egui::Context,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+) -> Vec<EguiPaintJob> {
+    fn add(jobs: &mut Vec<EguiPaintJob>, clip_rect: egui::Rect, mesh: PlacedMesh) {
+        if !mesh.mesh.is_empty() && clip_rect.is_positive() {
+            jobs.push(EguiPaintJob {
+                clip_rect,
+                primitive: EguiPrimitive::Mesh(mesh),
+            });
+        }
+    }
+    let loosen = |loose: &mut Vec<_>, jobs: &mut Vec<EguiPaintJob>| {
+        if loose.is_empty() {
+            return;
+        }
+        for made in ctx.tessellate(std::mem::take(loose), pixels_per_point) {
+            match made.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => add(
+                    jobs,
+                    made.clip_rect,
+                    PlacedMesh {
+                        mesh: Arc::new(mesh),
+                        at: egui::Vec2::ZERO,
+                    },
+                ),
+                egui::epaint::Primitive::Callback(callback) => jobs.push(EguiPaintJob {
+                    clip_rect: made.clip_rect,
+                    primitive: EguiPrimitive::Callback(callback),
+                }),
+            }
+        }
+    };
+    let mut jobs = Vec::new();
+    let mut loose = Vec::new();
+    for shape in shapes {
+        let mesh = match &shape.shape {
+            egui::Shape::Noop => continue,
+            egui::Shape::Mesh(mesh) => Some(PlacedMesh {
+                mesh: mesh.clone(),
+                at: egui::Vec2::ZERO,
+            }),
+            egui::Shape::Callback(callback) => {
+                callback.callback.downcast_ref::<PlacedMesh>().cloned()
+            }
+            _ => None,
+        };
+        match mesh {
+            Some(mesh) => {
+                loosen(&mut loose, &mut jobs);
+                add(&mut jobs, shape.clip_rect, mesh);
+            }
+            None => loose.push(shape),
+        }
+    }
+    loosen(&mut loose, &mut jobs);
+    jobs
+}
 
 /// Reads Egui output.
 #[allow(clippy::too_many_arguments)]
@@ -48,9 +111,8 @@ pub fn process_output_system(
             pixels_per_point,
             viewport_output: _,
         } = full_output;
-        let paint_jobs = ctx.tessellate(shapes, pixels_per_point);
-
-        render_output.paint_jobs = paint_jobs;
+        render_output.paint_jobs = Arc::new(paint_jobs(ctx, shapes, pixels_per_point));
+        render_output.moved.clear();
         render_output.textures_delta = textures_delta;
         egui_output.platform_output = platform_output;
         egui_output.pixels_per_point = pixels_per_point;

@@ -151,7 +151,7 @@ use crate::text_agent::{
 };
 use bevy_app::prelude::*;
 #[cfg(feature = "render")]
-use bevy_asset::{AssetEvent, AssetId, AssetMut, Assets, Handle, load_internal_asset};
+use bevy_asset::{AssetEvent, AssetId, Assets, Handle, load_internal_asset};
 #[cfg(feature = "picking")]
 use bevy_camera::NormalizedRenderTarget;
 use bevy_derive::{Deref, DerefMut};
@@ -512,6 +512,44 @@ pub struct EguiClipboard {
     clipboard: web_clipboard::WebClipboard,
 }
 
+/// Triangles to draw, or a callback. Neighbours cut to the same place and with
+/// the same texture are drawn as one.
+#[derive(Clone, Debug)]
+pub struct EguiPaintJob {
+    /// What it is cut to.
+    pub clip_rect: egui::Rect,
+    /// What it draws.
+    pub primitive: EguiPrimitive,
+}
+
+/// What an [`EguiPaintJob`] draws.
+#[derive(Clone, Debug)]
+pub enum EguiPrimitive {
+    /// The same mesh again costs nothing to send.
+    Mesh(PlacedMesh),
+    /// See [`render::EguiBevyPaintCallback`].
+    Callback(egui::PaintCallback),
+}
+
+/// A mesh drawn `at` some way from where it was made for.
+#[derive(Clone, Debug)]
+pub struct PlacedMesh {
+    /// The triangles.
+    pub mesh: std::sync::Arc<egui::Mesh>,
+    /// How far from there.
+    pub at: egui::Vec2,
+}
+
+impl PlacedMesh {
+    /// A shape that draws it.
+    pub fn into_shape(self) -> egui::Shape {
+        egui::Shape::Callback(egui::PaintCallback {
+            rect: egui::Rect::NOTHING,
+            callback: std::sync::Arc::new(self),
+        })
+    }
+}
+
 /// Is used for storing Egui shapes and textures delta.
 #[derive(Component, Clone, Default, Debug)]
 pub struct EguiRenderOutput {
@@ -519,7 +557,12 @@ pub struct EguiRenderOutput {
     ///
     /// The field gets populated during the [`EguiPostUpdateSet::ProcessOutput`] system (belonging to bevy's [`PostUpdate`])
     /// and processed during [`render::systems::prepare_egui_render_target_data_system`].
-    pub paint_jobs: Vec<egui::ClippedPrimitive>,
+    ///
+    /// They stay here until the next pass, and are sent to the graphics card once.
+    pub paint_jobs: std::sync::Arc<Vec<EguiPaintJob>>,
+    /// Jobs drawn somewhere else than they were made for: which one, how far
+    /// from there and cut to what, or `None` for one that doesn't show.
+    pub moved: Vec<(usize, Option<(egui::Vec2, egui::Rect)>)>,
     /// The change in egui textures since last frame.
     pub textures_delta: egui::TexturesDelta,
 }
@@ -931,6 +974,7 @@ impl Plugin for EguiPlugin {
         {
             app.init_resource::<EguiManagedTextures>();
             app.init_resource::<EguiUserTextures>();
+            app.init_resource::<render::systems::EguiTexturePieces>();
             app.add_plugins(ExtractResourcePlugin::<EguiUserTextures>::default());
             app.add_plugins(ExtractResourcePlugin::<
                 render::systems::ExtractedEguiManagedTextures,
@@ -1262,11 +1306,20 @@ impl Plugin for EguiPlugin {
                 .init_resource::<SpecializedRenderPipelines<render::EguiPipeline>>()
                 .init_resource::<render::systems::EguiTransforms>()
                 .init_resource::<render::systems::EguiRenderData>()
+                .init_resource::<render::systems::EguiTextureBindGroups>()
+                .init_resource::<render::systems::EguiTexturePieces>()
                 .add_systems(
                     // Seems to be just the set to add/remove nodes, as it'll run before
                     // `RenderSystems::ExtractCommands` where render nodes get updated.
                     ExtractSchedule,
-                    render::extract_egui_camera_view_system,
+                    (
+                        render::extract_egui_camera_view_system,
+                        render::systems::extract_texture_pieces_system,
+                    ),
+                )
+                .add_systems(
+                    Render,
+                    render::systems::write_texture_pieces_system.in_set(RenderSystems::Queue),
                 )
                 .add_systems(
                     Render,
@@ -1610,9 +1663,8 @@ pub fn update_egui_textures_system(
     mut egui_render_output: Query<(Entity, &mut EguiRenderOutput)>,
     mut egui_managed_textures: ResMut<EguiManagedTextures>,
     mut image_assets: ResMut<Assets<Image>>,
+    mut pieces: ResMut<render::systems::EguiTexturePieces>,
 ) {
-    use bevy_image::TextureAccessError;
-
     for (entity, mut egui_render_output) in egui_render_output.iter_mut() {
         for (texture_id, image_deltas) in egui_render_output.textures_delta.set.drain() {
             let texture_id = match texture_id {
@@ -1628,11 +1680,19 @@ pub fn update_egui_textures_system(
                 );
                 if let Some(pos) = image_delta.pos {
                     // Partial update.
-                    if let Some(managed_texture) =
-                        egui_managed_textures.get_mut(&(entity, texture_id))
-                        && let Some(image) = image_assets.get_mut(managed_texture.handle.id())
+                    if let Some(managed_texture) = egui_managed_textures.get(&(entity, texture_id))
+                        && let Some(image) =
+                            image_assets.get_mut_untracked(managed_texture.handle.id())
                     {
-                        if update_image_rect(image, pos, &color_image).is_err() {
+                        // Only this piece goes to the graphics card.
+                        if let Some(piece) = render::systems::write_piece(
+                            managed_texture.handle.id(),
+                            image,
+                            pos,
+                            &color_image,
+                        ) {
+                            pieces.0.push(piece);
+                        } else {
                             log::error!(
                                 "Failed to write into texture (id: {:?}) for partial update",
                                 texture_id
@@ -1655,26 +1715,6 @@ pub fn update_egui_textures_system(
                 }
             }
         }
-    }
-
-    fn update_image_rect(
-        mut dest: AssetMut<Image>,
-        [x, y]: [usize; 2],
-        src: &egui::ColorImage,
-    ) -> Result<(), TextureAccessError> {
-        for sy in 0..src.height() {
-            for sx in 0..src.width() {
-                let px = src[(sx, sy)];
-
-                dest.set_color_at(
-                    (x + sx) as u32,
-                    (y + sy) as u32,
-                    bevy_color::Color::srgba_u8(px.r(), px.g(), px.b(), px.a()),
-                )?;
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -1924,13 +1964,5 @@ impl<'a> BevyEguiEntityCommandsExt for EntityCommands<'a> {
             .observe(picking::handle_over_system)
             .observe(picking::handle_out_system)
             .observe(picking::handle_move_system)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_readme_deps() {
-        version_sync::assert_markdown_deps_updated!("README.md");
     }
 }

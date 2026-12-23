@@ -851,7 +851,7 @@ pub fn editor_ui(
                         let key = names::enum_item_name(EnumValue::KeyCode(active.key));
                         let above = prompt_hits.iter().filter(|(p, _)| tree.parent(*p).ok().flatten() == Some(active.part));
                         let lift: f32 = above.map(|(_, r)| r.height() + 6.0).sum();
-                        let rect = crate::kept_gui::hanging(ui, Some(active.part), at, screen, || {
+                        let rect = crate::kept_gui::hanging(ui, Some(active.part), at, screen, screen, || {
                             gui::draw_prompt(
                                 ui,
                                 &tree,
