@@ -149,11 +149,7 @@ fn recent_average(times: impl Iterator<Item = (Instant, f64)>, newest: Instant) 
     (newest.saturating_duration_since(last?) <= GONE).then(|| sum / f64::from(count))
 }
 
-fn read_passes(
-    store: Option<Res<DiagnosticsStore>>,
-    quality: Option<ResMut<playlibre_engine::view::GraphicsQuality>>,
-    mut frames: Local<u32>,
-) {
+fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
     *frames += 1;
     if !(*frames).is_multiple_of(30) {
         return;
@@ -187,10 +183,6 @@ fn read_passes(
         }
     }
     passes.sort_by(|a, b| b.gpu.unwrap_or(b.cpu).total_cmp(&a.gpu.unwrap_or(a.cpu)));
-    if let Some(mut quality) = quality {
-        let timed = passes.iter().any(|p| p.gpu.is_some());
-        quality.card_time(timed.then(|| (gpu_total(&passes) / 1000.0) as f32));
-    }
     if let Ok(mut p) = PASSES.lock() {
         *p = passes;
     }

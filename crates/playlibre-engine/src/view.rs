@@ -1902,19 +1902,13 @@ pub struct GraphicsQuality {
     phone: bool,
     /// Drawing on the processor, without a graphics driver.
     software: bool,
-    /// At level 1, the share of the pixels still drawn once frames are
-    /// slow even there.
+    /// On a phone at level 1, the share of the pixels still drawn once
+    /// frames are slow even there.
     squeeze: f32,
     /// Seconds left before frames count again.
     settle: f32,
     /// A slow graphics card: see [`GraphicsQuality::weak_card`].
     weak: bool,
-    /// Seconds the graphics card works on a frame, where it can be timed.
-    card: Option<f32>,
-    /// Seconds from one frame to the next, the game step included.
-    whole: f32,
-    /// How long the card has had plenty of time to spare.
-    spare_for: f32,
 }
 
 impl Default for GraphicsQuality {
@@ -1952,9 +1946,6 @@ impl GraphicsQuality {
             squeeze: 1.0,
             settle: Self::SETTLE,
             weak: false,
-            card: None,
-            whole: 1.0 / 60.0,
-            spare_for: 0.0,
         }
     }
 
@@ -1968,52 +1959,23 @@ impl GraphicsQuality {
     const RETRY_MAX: f32 = 300.0;
     /// The level automatic starts at with a slow graphics card.
     const WEAK_START: u8 = 3;
-    /// The share of a frame's time the graphics card works from which it
-    /// is what frames wait for. Not every pass is timed (the menus and the
-    /// game's screens aren't), so well below all of it.
-    const CARD_BUSY: f32 = 0.6;
-    /// Below this share the card can take the next level's pixels, up to
-    /// twice as many, without becoming what frames wait for.
-    const CARD_SPARE: f32 = 0.3;
-
     /// Stops counting frames for `seconds`.
     pub fn hold(&mut self, seconds: f32) {
         self.settle = self.settle.max(seconds);
         self.slow_for = 0.0;
         self.fast_for = 0.0;
-        self.spare_for = 0.0;
         self.average = 1.0 / self.target;
     }
 
-    /// For a slow graphics card (see [`slow_card`]): automatic starts with
-    /// fewer pixels and without shadows instead of finding out from slow
-    /// frames, and climbs from there.
+    /// For a slow graphics card (see [`slow_card`]): automatic starts
+    /// without shadows instead of finding out from slow frames, and climbs
+    /// from there.
     pub fn weak_card(&mut self) {
         self.weak = true;
         if self.auto {
             self.level = self.level.min(Self::WEAK_START);
             self.look = self.look.map(|l| l.min(Self::WEAK_START));
         }
-    }
-
-    /// Tells automatic how long the graphics card works on a frame, in
-    /// seconds; `None` where it can't be timed. Phones' chips draw passes
-    /// overlapping, so theirs doesn't count.
-    pub fn card_time(&mut self, seconds: Option<f32>) {
-        self.card = seconds.filter(|s| s.is_finite() && *s > 0.0 && !self.phone);
-    }
-
-    /// Counts the time from one frame to the next, the game step included.
-    fn whole_frame(&mut self, dt: f32) {
-        let dt = dt.clamp(0.0, 1.0);
-        self.whole += (dt - self.whole) * dt.max(0.05);
-    }
-
-    /// Whether frames wait for the graphics card, as far as is known.
-    /// Only then does the 3D view lose pixels: with a slow processor that
-    /// would blur the picture and save nothing.
-    fn card_is_slow(&self) -> bool {
-        self.card.is_none_or(|card| card > self.whole * Self::CARD_BUSY)
     }
 
     /// For drawing without a graphics driver: automatic starts at the
@@ -2041,6 +2003,8 @@ impl GraphicsQuality {
 
     const PHONE_START: u8 = 3;
     const PHONE_TOP: u8 = 6;
+    /// The fewest pixels for each point a slow phone goes down to.
+    const SQUEEZE_FLOOR: f32 = 0.7;
 
     /// The highest level automatic climbs back to.
     fn top(&self) -> u8 {
@@ -2059,12 +2023,10 @@ impl GraphicsQuality {
         let average = self.average;
         let phone = self.phone;
         let software = self.software;
-        let (weak, card, whole) = (self.weak, self.card, self.whole);
+        let weak = self.weak;
         *self = Self::new(auto, level);
         self.phone = phone;
         self.software = software;
-        self.card = card;
-        self.whole = whole;
         if weak {
             self.weak_card();
         }
@@ -2106,40 +2068,15 @@ impl GraphicsQuality {
             self.retry = Self::RETRY;
             self.since_climb = None;
         }
+        if self.slow_for > 2.0 && !self.phone {
+            self.since_drop = 0.0;
+        }
         if self.since_drop > self.retry && self.ceiling < self.top() {
             self.ceiling += 1;
             self.since_drop = 0.0;
         }
-        if !self.card_is_slow() {
-            // The processor is the slow one. Shorter distances and fewer
-            // shadows and lights save it work too; fewer pixels don't.
-            if self.slow_for > 2.0
-                && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
-            {
-                self.look = Some(look.saturating_sub(self.step(goal)).max(Self::LOOK_FLOOR));
-                self.hold(Self::SETTLE);
-                return true;
-            }
-            let spare = self.card.is_some_and(|card| card < self.whole * Self::CARD_SPARE);
-            self.spare_for = if spare { self.spare_for + dt } else { 0.0 };
-            if self.spare_for > 5.0 && self.render_share() < 0.99 {
-                if self.level == 1 && self.squeeze < 1.0 {
-                    self.squeeze = (self.squeeze + 0.15).min(1.0);
-                    self.hold(Self::SETTLE);
-                    return false;
-                }
-                if self.level < self.ceiling {
-                    self.level += 1;
-                    self.since_climb = Some(0.0);
-                    self.hold(Self::SETTLE);
-                    return true;
-                }
-            }
-            if self.slow_for > 0.0 {
-                return false;
-            }
-        }
         if self.slow_for > 2.0
+            && self.phone
             && self.level <= Self::LOOK_AT
             && let Some(look) = self.look.filter(|&l| l > Self::LOOK_FLOOR)
         {
@@ -2147,29 +2084,35 @@ impl GraphicsQuality {
             self.hold(Self::SETTLE);
             return true;
         }
-        if self.slow_for > 3.0 && self.level == 1 && self.squeeze > self.squeeze_floor() {
-            self.squeeze = (self.squeeze - 0.15).max(self.squeeze_floor());
+        if self.slow_for > 3.0 && self.phone && self.level == 1 && self.squeeze > Self::SQUEEZE_FLOOR {
+            self.squeeze = (self.squeeze - 0.15).max(Self::SQUEEZE_FLOOR);
             self.slow_for = 0.0;
             self.fast_for = 0.0;
             return false;
         }
-        if self.fast_for > 12.0 && self.level == 1 && self.squeeze < 1.0 {
+        if self.fast_for > 12.0 && self.phone && self.level == 1 && self.squeeze < 1.0 {
             self.squeeze = (self.squeeze + 0.15).min(1.0);
             self.fast_for = 0.0;
             return false;
         }
-        if self.slow_for > 2.0 && self.level > 1 {
+        if self.slow_for > 2.0 && self.level > self.floor() {
             let step = self.step(goal);
             if self.since_climb.is_some_and(|t| t < 30.0) {
                 self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
             }
-            self.level = self.level.saturating_sub(step).max(1);
-            self.ceiling = self.level;
-            // The costliest effects go with the first drop, not one by one
-            // after everything else.
-            if self.level <= Self::LOOK_PLAIN {
-                self.look = self.look.map(|l| l.min(Self::LOOK_PLAIN));
+            if self.phone {
+                self.level = self.level.saturating_sub(step).max(1);
+                // The costliest effects go with the first drop, not one by
+                // one after everything else.
+                if self.level <= Self::LOOK_PLAIN {
+                    self.look = self.look.map(|l| l.min(Self::LOOK_PLAIN));
+                }
+            } else {
+                let drawn = self.level.min(self.look());
+                self.level = drawn.saturating_sub(step).clamp(Self::LOOK_FLOOR, Self::LOOK_PLAIN);
+                self.look = self.look.map(|l| l.min(self.level));
             }
+            self.ceiling = self.level;
             self.since_drop = 0.0;
             self.since_climb = None;
             self.hold(Self::SETTLE);
@@ -2177,8 +2120,7 @@ impl GraphicsQuality {
         }
         if self.fast_for > 8.0 && self.level < self.ceiling {
             self.level += 1;
-            // Fast even at every pixel: a slow card gets the look others
-            // start with after all.
+            // Fast after all: a slow card gets the look others start with.
             if self.weak && self.level == 6 {
                 self.look = self.look.map(|l| l.max(6));
             }
@@ -2189,6 +2131,11 @@ impl GraphicsQuality {
         false
     }
 
+    /// The lowest level automatic drops to.
+    fn floor(&self) -> u8 {
+        if self.phone { 1 } else { Self::LOOK_FLOOR }
+    }
+
     /// How many levels to drop at once, by how slow frames are.
     fn step(&self, goal: f32) -> u8 {
         match self.average / goal {
@@ -2196,14 +2143,6 @@ impl GraphicsQuality {
             r if r > 1.6 => 2,
             _ => 1,
         }
-    }
-
-    /// The least share of its usual pixels the 3D view squeezes down to
-    /// at level 1. A phone or tablet already draws fewer pixels than its
-    /// screen has (see [`GraphicsQuality::render_density`]), so it stops
-    /// sooner, at 0.7 of a pixel for each point.
-    fn squeeze_floor(&self) -> f32 {
-        if self.phone { 0.7 } else { 0.6 }
     }
 
     fn index(&self) -> usize {
@@ -2381,16 +2320,21 @@ impl GraphicsQuality {
     }
 
     pub fn render_share(&self) -> f32 {
-        if self.phone {
+        if self.phone || self.every_pixel() {
             return 1.0;
         }
-        match (self.auto, self.level) {
-            (_, 1) => 0.5 * self.squeeze,
-            (false, 2) => 0.65,
-            (false, 3) => 0.8,
-            (false, _) => 1.0,
-            (true, level) => (0.5 + 0.1 * f32::from(level)).min(1.0),
+        match self.level {
+            1 => 0.5,
+            2 => 0.65,
+            3 => 0.8,
+            _ => 1.0,
         }
+    }
+
+    /// Whether automatic draws every pixel: always, on a computer with a
+    /// graphics card.
+    fn every_pixel(&self) -> bool {
+        self.auto && !self.phone && !self.software
     }
 
     /// On a phone or tablet, how many pixels the 3D view draws for each
@@ -2400,7 +2344,7 @@ impl GraphicsQuality {
     /// level 1, when frames are still slow there, goes on down to 0.7.
     /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        (self.phone || WEB).then_some(match self.level {
+        (self.phone || WEB && !self.every_pixel()).then_some(match self.level {
             1 if self.phone => self.squeeze,
             1 | 2 => 1.0,
             3 | 4 => 1.25,
@@ -2460,7 +2404,6 @@ fn auto_quality(
     if busy {
         quality.hold(GraphicsQuality::SETTLE);
     } else {
-        quality.whole_frame(time.delta_secs());
         quality.frame((time.delta_secs() - step.0).max(0.0));
     }
     if !quality.auto || quality.look.is_none() {
@@ -5680,24 +5623,26 @@ mod tests {
     }
 
     #[test]
-    fn slow_frames_at_the_lowest_level_draw_fewer_pixels() {
-        let mut q = GraphicsQuality::new(true, 1);
-        let full = q.render_share();
-        for _ in 0..600 {
-            q.frame(0.2);
+    fn automatic_never_draws_fewer_pixels_on_a_computer() {
+        for start in 1..=GraphicsQuality::MAX {
+            let mut q = GraphicsQuality::new(true, start);
+            for dt in [0.2, 1.0 / 120.0, 0.05] {
+                for _ in 0..3000 {
+                    q.frame(dt);
+                    assert_eq!((q.render_share(), q.render_density()), (1.0, None));
+                }
+            }
         }
-        assert_eq!(q.level, 1);
-        assert!(q.render_share() < full * 0.7);
-        for _ in 0..3000 {
-            q.frame(1.0 / 120.0);
-        }
-        assert!(q.level > 1);
+        let mut weak = GraphicsQuality::default();
+        weak.weak_card();
+        assert_eq!(weak.render_share(), 1.0);
+        assert_eq!(GraphicsQuality::new(false, 1).render_share(), 0.5);
         let mut cpu = GraphicsQuality::default();
         cpu.software();
         for _ in 0..30_000 {
             cpu.frame(1.0 / 120.0);
         }
-        assert_eq!(cpu.level, 1);
+        assert_eq!((cpu.level, cpu.render_share()), (1, 0.5));
     }
 
     #[test]
@@ -5741,7 +5686,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_quality_drops_shadows_before_most_pixels() {
+    fn auto_quality_drops_shadows() {
         let mut q = GraphicsQuality::new(true, 6);
         q.look = Some(6);
         for _ in 0..(40 * 30) {
@@ -5751,7 +5696,7 @@ mod tests {
             }
         }
         assert!(!q.shadows());
-        assert!(q.render_share() >= 0.6, "{}", q.render_share());
+        assert_eq!(q.level, q.look());
     }
 
     #[test]
@@ -5777,35 +5722,26 @@ mod tests {
 
     /// Runs automatic for `seconds` on a made-up computer, two frames in
     /// flight: the processor takes `processor` seconds a frame, the graphics
-    /// card `card` at every pixel and the full look.
+    /// card `card` at the full look.
     fn run_on(q: &mut GraphicsQuality, seconds: f32, processor: f32, card: f32) {
         let mut at = 0.0;
         while at < seconds {
             let look = 0.3 + 0.07 * f32::from(q.look.unwrap_or(q.level));
-            let card = card * look * q.render_share().powi(2);
-            let dt = processor.max(card);
-            q.card_time(Some(card));
-            q.whole_frame(dt);
+            let dt = processor.max(card * look);
             q.frame(dt);
             at += dt;
         }
     }
 
     #[test]
-    fn a_slow_processor_keeps_the_pixels() {
-        // The report from a laptop: 372 ms a frame, 23 of them the card's.
-        let mut q = GraphicsQuality::new(true, 6);
-        q.set_target(COMPUTER_FPS);
-        q.look = Some(6);
-        run_on(&mut q, 60.0, 0.372, 0.023);
-        assert!(q.render_share() > 0.99, "{}", q.render_share());
-        assert_eq!(q.look, Some(3), "what costs the processor still goes");
-        // With a fast processor the same card is the slow one.
-        run_on(&mut q, 120.0, 0.004, 0.023);
-        assert!(q.render_share() < 0.85, "{}", q.render_share());
-        // And the pixels come back when the processor is slow again.
-        run_on(&mut q, 400.0, 0.060, 0.023);
-        assert!(q.render_share() > 0.85, "{}", q.render_share());
+    fn slow_computers_settle_on_the_plain_look() {
+        for (processor, card) in [(0.372, 0.023), (0.004, 0.023)] {
+            let mut q = GraphicsQuality::new(true, 6);
+            q.set_target(COMPUTER_FPS);
+            q.look = Some(6);
+            run_on(&mut q, 60.0, processor, card);
+            assert_eq!((q.level, q.look), (3, Some(3)));
+        }
     }
 
     #[test]
