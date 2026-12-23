@@ -317,8 +317,12 @@ impl UserData for LuaDateTime {
     }
 }
 
+fn clamp_millis(ms: i128) -> i64 {
+    ms.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// Days from 1970-01-01 to a date (the inverse of [`civil`]).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+fn days_from_civil(y: i128, m: i128, d: i128) -> i128 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -425,10 +429,11 @@ fn date_lib(lua: &Lua) -> mlua::Result<Table> {
         lib.set(
             name,
             lua.create_function(|_, parts: mlua::Variadic<Option<i64>>| {
-                let part = |i: usize, default: i64| parts.get(i).copied().flatten().unwrap_or(default);
+                let part =
+                    |i: usize, default: i64| i128::from(parts.get(i).copied().flatten().unwrap_or(default));
                 let days = days_from_civil(part(0, 1970), part(1, 1), part(2, 1));
                 let secs = days * 86_400 + part(3, 0) * 3600 + part(4, 0) * 60 + part(5, 0);
-                Ok(LuaDateTime(secs * 1000 + part(6, 0)))
+                Ok(LuaDateTime(clamp_millis(secs * 1000 + part(6, 0))))
             })?,
         )?;
     }
@@ -443,9 +448,11 @@ fn date_lib(lua: &Lua) -> mlua::Result<Table> {
             if digits.len() < 3 {
                 return Ok(None);
             }
-            let part = |i: usize| digits.get(i).copied().unwrap_or(0);
+            let part = |i: usize| i128::from(digits.get(i).copied().unwrap_or(0));
             let days = days_from_civil(part(0), part(1), part(2));
-            Ok(Some(LuaDateTime((days * 86_400 + part(3) * 3600 + part(4) * 60 + part(5)) * 1000)))
+            Ok(Some(LuaDateTime(clamp_millis(
+                (days * 86_400 + part(3) * 3600 + part(4) * 60 + part(5)) * 1000,
+            ))))
         })?,
     )?;
     lib.set_readonly(true);
