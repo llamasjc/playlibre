@@ -21,7 +21,6 @@ use bevy_ecs::{
     system::{Commands, Query, Res},
 };
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
-use bevy_math::Vec4;
 use bevy_platform::sync::Arc;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -32,7 +31,7 @@ use bevy_render::{
     texture::{FallbackImage, FallbackImageZero, GpuImage},
     view::{
         Msaa, RenderVisibilityRanges, ViewUniform, ViewUniformOffset, ViewUniforms,
-        VISIBILITY_RANGES_STORAGE_BUFFER_COUNT,
+        visibility_ranges_min_size, VISIBILITY_RANGES_STORAGE_BUFFER_COUNT,
     },
 };
 use core::fmt::Write;
@@ -350,7 +349,7 @@ fn layout_entries(
                 buffer_layout(
                     visibility_ranges_buffer_binding_type,
                     false,
-                    Some(Vec4::min_size()),
+                    Some(visibility_ranges_min_size(visibility_ranges_buffer_binding_type)),
                 )
                 .visibility(ShaderStages::VERTEX),
             ),

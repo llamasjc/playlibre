@@ -15,11 +15,12 @@ use bevy_log::warn_once;
 use bevy_math::{vec4, Vec4};
 use bevy_platform::collections::HashMap;
 use bevy_utils::prelude::default;
+use core::num::NonZero;
 use nonmax::NonMaxU16;
 use wgpu::{BufferBindingType, BufferUsages};
 
 use crate::{
-    render_resource::BufferVec,
+    render_resource::{BufferVec, ShaderType},
     renderer::{RenderDevice, RenderQueue},
     sync_world::{MainEntity, MainEntityHashMap},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
@@ -37,6 +38,16 @@ pub const VISIBILITY_RANGES_STORAGE_BUFFER_COUNT: u32 = 4;
 /// than 6 storage buffers are available and we're forced to use a uniform
 /// buffer instead (most notably, on WebGL 2).
 const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: usize = 64;
+
+/// The least size of the visibility ranges buffer when bound as `ty`.
+pub fn visibility_ranges_min_size(ty: BufferBindingType) -> NonZero<u64> {
+    match ty {
+        BufferBindingType::Uniform => {
+            Vec4::min_size().saturating_mul(NonZero::new(VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE as u64).unwrap())
+        }
+        BufferBindingType::Storage { .. } => Vec4::min_size(),
+    }
+}
 
 /// A plugin that enables [`RenderVisibilityRanges`]s, which allow entities to be
 /// hidden or shown based on distance to the camera.
