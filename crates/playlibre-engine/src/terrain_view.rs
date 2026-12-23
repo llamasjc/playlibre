@@ -270,12 +270,18 @@ fn terrain_uv(p: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
 /// neighbouring cells where ground meets air or water, joining the
 /// surface's points in the four boxes round them.
 pub(crate) fn smooth_faces(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Material, Faces> {
-    smooth_faces_at(voxels, chunk, 0)
+    smooth_faces_at(voxels, chunk, 0, false)
 }
 
 /// [`smooth_faces`] at a level of detail (see [`Field::new`]): `chunk`
-/// counts that level's chunks.
-fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashMap<Material, Faces> {
+/// counts that level's chunks. With `join`, flat ground gets fewer, bigger
+/// faces (see [`Sheet`]).
+fn smooth_faces_at(
+    voxels: &Voxels,
+    chunk: (i32, i32, i32),
+    level: u32,
+    join: bool,
+) -> HashMap<Material, Faces> {
     let mut out: HashMap<Material, Faces> = HashMap::new();
     let Some(field) = Field::new(voxels, chunk, level) else { return out };
     // Each box's surface point, worked out the first time a face needs it.
@@ -283,6 +289,8 @@ fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashM
     let mut known = vec![u32::MAX; (SPAN * SPAN * SPAN) as usize];
     // For each material drawn, where each box's point is in its faces.
     let mut shared: Vec<(Material, Vec<u32>)> = Vec::new();
+    let mut sheets: Vec<Sheet> = Vec::new();
+    let mut needed = vec![false; known.len()];
     for y in 0..CHUNK {
         for z in 0..CHUNK {
             for x in 0..CHUNK {
@@ -318,20 +326,26 @@ fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashM
                             shared.len() - 1
                         }
                     };
-                    let faces = out.entry(material).or_default();
-                    // A box's point is shared by every face of its material
-                    // round it (up to twelve), so it's put in once.
-                    let index: [u32; 4] = std::array::from_fn(|k| {
-                        let known = &mut shared[slot].1[at[k]];
-                        if *known == u32::MAX {
-                            *known = faces.positions.len() as u32;
-                            let (pos, normal) = quad[k];
-                            faces.positions.push(pos);
-                            faces.normals.push(normal);
-                            faces.uvs.push(terrain_uv(pos, normal));
+                    if join {
+                        if let Some(height) = flat_height(&quad, axis, outward, field.cell) {
+                            let c = [x, y, z];
+                            let key = (slot, axis, outward > 0.0, c[axis]);
+                            let sheet = match sheets.iter().rposition(|s| s.key == key) {
+                                Some(i) => &mut sheets[i],
+                                None => {
+                                    sheets.push(Sheet { key, heights: [None; SHEET] });
+                                    sheets.last_mut().unwrap()
+                                }
+                            };
+                            sheet.heights[(c[v] * CHUNK + c[u]) as usize] = Some(height);
+                            continue;
                         }
-                        *known
-                    });
+                        for i in at {
+                            needed[i] = true;
+                        }
+                    }
+                    let faces = out.entry(material).or_default();
+                    let index = at.map(|i| put_in(faces, &mut shared[slot].1[i], points[known[i] as usize]));
                     // Wind it to face out of the ground.
                     let p = |i: usize| bevy::math::Vec3::from_array(quad[i].0);
                     let facing = (p(1) - p(0)).cross(p(2) - p(0))[axis] * outward;
@@ -345,7 +359,170 @@ fn smooth_faces_at(voxels: &Voxels, chunk: (i32, i32, i32), level: u32) -> HashM
             }
         }
     }
+    let joined: Vec<(Sheet, Vec<Rect>)> = sheets
+        .into_iter()
+        .map(|mut sheet| {
+            let rects = sheet.rects();
+            for r in &rects {
+                for (a, b) in [(0, 0), (r.wide, 0), (0, r.tall), (r.wide, r.tall)] {
+                    needed[sheet.at(r.a + a, r.b + b)] = true;
+                }
+            }
+            (sheet, rects)
+        })
+        .collect();
+    for (sheet, rects) in joined {
+        let (material, index) = &mut shared[sheet.key.0];
+        let faces = out.entry(*material).or_default();
+        for r in rects {
+            for mut corners in
+                r.triangles(|a, b| a == 0 || b == 0 || a == CHUNK || b == CHUNK || needed[sheet.at(a, b)])
+            {
+                if !sheet.key.2 {
+                    corners.swap(1, 2);
+                }
+                for (a, b) in corners {
+                    let i = sheet.at(a, b);
+                    let at = put_in(faces, &mut index[i], points[known[i] as usize]);
+                    faces.indices.push(at);
+                }
+            }
+        }
+    }
     out
+}
+
+/// Where a point is in `faces`, put in the first time (a box's point is
+/// shared by every face of its material round it, up to twelve).
+fn put_in(faces: &mut Faces, index: &mut u32, (pos, normal): Point) -> u32 {
+    if *index == u32::MAX {
+        *index = faces.positions.len() as u32;
+        faces.positions.push(pos);
+        faces.normals.push(normal);
+        faces.uvs.push(terrain_uv(pos, normal));
+    }
+    *index
+}
+
+/// How high along `axis` a face is, if it is flat, faces straight along the
+/// axis and has its corners above the middles of its cells' edges.
+fn flat_height(quad: &[Point; 4], axis: usize, outward: f32, cell: f32) -> Option<f32> {
+    let height = quad[0].0[axis];
+    let on_grid = |v: f32| (v / cell - (v / cell).round()).abs() < 1e-4;
+    quad.iter()
+        .all(|(p, n)| {
+            n[axis] * outward > 0.99999
+                && (p[axis] - height).abs() < 1e-3
+                && on_grid(p[(axis + 1) % 3])
+                && on_grid(p[(axis + 2) % 3])
+        })
+        .then_some(height)
+}
+
+const SHEET: usize = (CHUNK * CHUNK) as usize;
+
+/// The flat faces of one slice of a chunk, facing one way in one material.
+/// They are joined into rectangles that keep every point along their sides
+/// another face has a corner at, and every point along the chunk's sides, so
+/// no gaps open between them.
+struct Sheet {
+    /// The material's place, the axis it faces along, whether it faces up
+    /// it, and the slice.
+    key: (usize, usize, bool, i32),
+    heights: [Option<f32>; SHEET],
+}
+
+struct Rect {
+    a: i32,
+    b: i32,
+    wide: i32,
+    tall: i32,
+}
+
+impl Sheet {
+    /// The box whose point is `a`, `b` corners along the sheet.
+    fn at(&self, a: i32, b: i32) -> usize {
+        let (_, axis, _, slice) = self.key;
+        (slice + PAD) as usize * STEPS[axis]
+            + (a + PAD - 1) as usize * STEPS[(axis + 1) % 3]
+            + (b + PAD - 1) as usize * STEPS[(axis + 2) % 3]
+    }
+
+    fn rects(&mut self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for b in 0..CHUNK {
+            for a in 0..CHUNK {
+                let Some(height) = self.heights[(b * CHUNK + a) as usize] else { continue };
+                let level = |a: i32, b: i32| {
+                    self.heights[(b * CHUNK + a) as usize].is_some_and(|h| (h - height).abs() < 1e-3)
+                };
+                let mut wide = 1;
+                while a + wide < CHUNK && level(a + wide, b) {
+                    wide += 1;
+                }
+                let mut tall = 1;
+                while b + tall < CHUNK && (a..a + wide).all(|a| level(a, b + tall)) {
+                    tall += 1;
+                }
+                for row in b..b + tall {
+                    self.heights[(row * CHUNK + a) as usize..(row * CHUNK + a + wide) as usize].fill(None);
+                }
+                out.push(Rect { a, b, wide, tall });
+            }
+        }
+        out
+    }
+}
+
+impl Rect {
+    /// Triangles that fill it, with a corner at each point along its sides
+    /// that `needed` asks for.
+    fn triangles(&self, needed: impl Fn(i32, i32) -> bool) -> Vec<[(i32, i32); 3]> {
+        let (a0, b0, a1, b1) = (self.a, self.b, self.a + self.wide, self.b + self.tall);
+        let keep = |p: &(i32, i32)| needed(p.0, p.1);
+        if self.wide > 1 && self.tall > 1 {
+            let ring: Vec<(i32, i32)> = (a0..a1)
+                .map(|a| (a, b0))
+                .chain((b0..b1).map(|b| (a1, b)))
+                .chain((a0 + 1..=a1).rev().map(|a| (a, b1)))
+                .chain((b0 + 1..=b1).rev().map(|b| (a0, b)))
+                .filter(keep)
+                .collect();
+            if ring.len() > 4 {
+                let middle = ((a0 + a1) / 2, (b0 + b1) / 2);
+                return (0..ring.len()).map(|i| [middle, ring[i], ring[(i + 1) % ring.len()]]).collect();
+            }
+            return vec![[ring[0], ring[1], ring[2]], [ring[0], ring[2], ring[3]]];
+        }
+        // One cell across: from side to side along it.
+        let (right, left): (Vec<_>, Vec<_>) = if self.tall == 1 {
+            (
+                (a0..=a1).map(|a| (a, b0)).filter(keep).collect(),
+                (a0..=a1).map(|a| (a, b1)).filter(keep).collect(),
+            )
+        } else {
+            (
+                (b0..=b1).map(|b| (a1, b)).filter(keep).collect(),
+                (b0..=b1).map(|b| (a0, b)).filter(keep).collect(),
+            )
+        };
+        let along = |p: (i32, i32)| p.0 + p.1;
+        let start = (along(right[0]), along(left[0]));
+        let (mut i, mut j) = (0, 0);
+        let mut out = Vec::with_capacity(right.len() + left.len());
+        while i + 1 < right.len() || j + 1 < left.len() {
+            let ahead = i + 1 < right.len()
+                && (j + 1 == left.len() || along(right[i + 1]) - start.0 <= along(left[j + 1]) - start.1);
+            if ahead {
+                out.push([right[i], right[i + 1], left[j]]);
+                i += 1;
+            } else {
+                out.push([right[i], left[j + 1], left[j]]);
+                j += 1;
+            }
+        }
+        out
+    }
 }
 
 /// The faces of one chunk that look out onto air, by material (cell by
@@ -604,7 +781,7 @@ fn on_group_side(chunk: (i32, i32, i32)) -> bool {
 
 /// Everything drawn for one chunk, by material: smooth ground and water.
 pub(crate) fn chunk_drawing(voxels: &Voxels, chunk: (i32, i32, i32)) -> HashMap<Material, Faces> {
-    let mut faces = smooth_faces(voxels, chunk);
+    let mut faces = smooth_faces_at(voxels, chunk, 0, true);
     if on_group_side(chunk) {
         for ground in faces.values_mut() {
             add_skirts(ground, group_of(chunk), CELL, skirt_depth(0));
@@ -635,7 +812,7 @@ fn group_drawing(
             rough.dedup();
             let mut out: HashMap<Material, Faces> = HashMap::new();
             for c in rough {
-                for (material, faces) in smooth_faces_at(voxels, c, level) {
+                for (material, faces) in smooth_faces_at(voxels, c, level, true) {
                     out.entry(material).or_default().add(faces);
                 }
             }
@@ -1881,6 +2058,70 @@ mod tests {
         assert!(far - near < 4.8, "{near}..{far}");
         for n in &rock.normals {
             assert!((bevy::math::Vec3::from_array(*n).length() - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn joined_flat_ground_has_no_gaps() {
+        let mut v = Voxels::new();
+        let mut cells = Vec::new();
+        for x in 0..60 {
+            for z in 0..60 {
+                for y in 0..14 {
+                    cells.push((
+                        (x, y, z),
+                        Some(if x / 7 % 3 == 1 { Material::Sand } else { Material::Grass }),
+                    ));
+                }
+            }
+        }
+        v.set_cells(cells);
+        v.fill_ball(Vec3::new(100.0, 56.0, 90.0), 14.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(30.0, 56.0, 150.0), 18.0, None);
+        v.fill_ball(Vec3::new(128.0, 50.0, 128.0), 9.0, None);
+        v.set_cells([((20, 14, 40), Some(Material::Snow)), ((44, 13, 12), None)]);
+        let mut chunks: HashSet<_> = v.chunks().collect();
+        for c in v.chunks() {
+            chunks.extend(NEIGHBOURS.iter().map(|d| (c.0 + d.0, c.1 + d.1, c.2 + d.2)));
+        }
+        for level in 0..=LEVELS {
+            let key = |p: [f32; 3]| p.map(|v| (v * 256.0).round() as i64);
+            let measure = |join: bool| {
+                let mut edges: HashMap<_, i32> = HashMap::new();
+                let mut area: HashMap<Material, bevy::math::Vec3> = HashMap::new();
+                let mut count = 0;
+                let mut all: Vec<_> = chunks
+                    .iter()
+                    .map(|c| {
+                        (c.0.div_euclid(1 << level), c.1.div_euclid(1 << level), c.2.div_euclid(1 << level))
+                    })
+                    .collect();
+                all.sort_unstable();
+                all.dedup();
+                for c in all {
+                    for (m, faces) in smooth_faces_at(&v, c, level, join) {
+                        for tri in faces.indices.chunks(3) {
+                            count += 1;
+                            let p = [0, 1, 2].map(|i| faces.positions[tri[i] as usize]);
+                            for i in 0..3 {
+                                *edges.entry((key(p[i]), key(p[(i + 1) % 3]))).or_default() += 1;
+                                *edges.entry((key(p[(i + 1) % 3]), key(p[i]))).or_default() -= 1;
+                            }
+                            let [a, b, c] = p.map(bevy::math::Vec3::from_array);
+                            let across = (b - a).cross(c - a);
+                            assert!(across.length() > 1e-3, "{p:?}");
+                            *area.entry(m).or_default() += across.abs();
+                        }
+                    }
+                }
+                assert!(edges.values().all(|n| *n == 0), "level {level}, joined {join}");
+                (count, area)
+            };
+            let ((many, was), (few, now)) = (measure(false), measure(true));
+            assert!(few < many && (level > 0 || few * 5 < many * 3), "level {level}: {few} of {many}");
+            for (m, a) in was {
+                assert!((now[&m] - a).abs().max_element() < a.max_element() * 1e-3, "{m:?}");
+            }
         }
     }
 
