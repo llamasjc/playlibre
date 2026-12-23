@@ -1843,7 +1843,7 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
     image
 }
 
-fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
+pub(crate) fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
     let wood = || {
         make_texture(|u, v| {
             let warp = fbm(u, v, 2, 3, 73) * 2.5;
@@ -3235,11 +3235,17 @@ pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre
 
 const NEON_GLOW: f32 = 3.0;
 
+pub(crate) fn alpha_of(appearance: &PartAppearance) -> f32 {
+    let most = match appearance.material {
+        Material::Glass => 0.45,
+        Material::ForceField => 0.5,
+        _ => 1.0,
+    };
+    (1.0 - appearance.transparency).clamp(0.0, most)
+}
+
 pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
-    let mut alpha = (1.0 - appearance.transparency).clamp(0.0, 1.0);
-    if appearance.material == Material::Glass {
-        alpha = alpha.min(0.45);
-    }
+    let alpha = alpha_of(appearance);
     let mut material = StandardMaterial {
         base_color: appearance.color.with_alpha(alpha),
         alpha_mode: if alpha < 1.0 { AlphaMode::Blend } else { AlphaMode::Opaque },
@@ -3360,7 +3366,7 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         Material::ForceField => {
             material.unlit = true;
             material.emissive = appearance.color.to_linear();
-            material.base_color = appearance.color.with_alpha(alpha.min(0.5));
+            material.base_color = appearance.color.with_alpha(alpha);
             material.alpha_mode = AlphaMode::Add;
         }
     }
@@ -3436,7 +3442,7 @@ impl SharedMaterials {
         let appearance = crate::tint::plain(appearance);
         self.0
             .entry(LookKey::of(&appearance))
-            .or_insert_with(|| materials.add(material_for(&appearance, textures)))
+            .or_insert_with(|| materials.add(crate::tint::material(&appearance, textures)))
             .clone()
     }
 
