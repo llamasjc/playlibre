@@ -1364,6 +1364,7 @@ impl Plugin for RenderPlugin {
         app.world_mut().resource_mut::<MainScheduleOrder>().insert_before(PostUpdate, DressParts);
         app.world_mut().register_disabling_component::<crate::clusters::InCluster>();
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
+            .insert_resource(bevy::light::PointLightShadowMap { size: 1 })
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
             .init_resource::<crate::devices::PadsInMenu>()

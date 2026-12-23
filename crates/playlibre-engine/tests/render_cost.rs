@@ -7,7 +7,7 @@
 //!
 //! `cargo test --release -p playlibre-engine --test render_cost -- --ignored --nocapture`
 //!
-//! `RC_FPS=1000` counts frames as that short, `RC_LIGHTS=200` adds lamps, `RC_WALK=1` moves the camera, `RC_MOVE=200` adds parts that move.
+//! `RC_FPS=1000` counts frames as that short, `RC_LIGHTS=200` adds lamps, `RC_WALK=1` moves the camera, `RC_TURN=1` turns it, `RC_MOVE=200` adds parts that move.
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
 //! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, `RC_PASSES=1` prints each render pass's time, and `RC_STAGES=1` prints the processor time of each drawing stage.
@@ -352,6 +352,9 @@ fn aim_off_screen(
     for (entity, mut transform) in &mut cameras {
         *transform = Transform::from_xyz(-60.0 + walk, 40.0, -60.0)
             .looking_at(Vec3::new(120.0 + walk, 0.0, 120.0), Vec3::Y);
+        if std::env::var_os("RC_TURN").is_some() {
+            transform.rotate_y((time.elapsed_secs() * 1.5).sin() * 0.8);
+        }
         if !*done {
             let (w, h) = std::env::var("RC_SIZE")
                 .ok()

@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use bevy::camera::visibility::NoCpuCulling;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::light::cascade::Cascade;
-use bevy::light::{CascadeShadowConfig, Cascades, DirectionalLight, NotShadowCaster, SimulationLightSystems};
+use bevy::light::{
+    CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, NotShadowCaster,
+    SimulationLightSystems,
+};
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::pbr::{LightEntity, MovingShadows, ViewLightEntities, ViewShadowBindings};
 use bevy::prelude::*;
@@ -20,12 +23,17 @@ const LONGEST: f32 = 0.01;
 const SPEED: f32 = 32.0;
 const HALF_BIAS: f32 = 3.0;
 const EDGE: f32 = 8.0;
-const DEEPER: f32 = 0.05;
+const DEEPER: f32 = 0.15;
+/// How much wider a still map is than the view needs.
+const ROOM: f32 = 1.125;
+const BIGGEST: usize = 4096;
 /// Seconds after which what stopped moving goes into the still maps.
 const STILL: f32 = 2.0;
 const LONGEST_STILL: f32 = 64.0;
 /// Seconds that a still map is kept once something in it changed, and at most.
 const CHANGED: f32 = 0.05;
+/// The same when things only wait to go into it.
+const WAITS: f32 = 0.25;
 const OLD: f32 = 1.0;
 const PAD: f32 = 4.0;
 
@@ -37,6 +45,7 @@ impl Plugin for ShadowHoldPlugin {
             .init_resource::<Held>()
             .init_resource::<Casters>()
             .init_resource::<Motion>()
+            .init_resource::<DirectionalLightShadowMap>()
             .add_systems(
                 PostUpdate,
                 (
@@ -58,6 +67,9 @@ impl Plugin for ShadowHoldPlugin {
         app.add_plugins(ExtractResourcePlugin::<Kept>::default());
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
         render.add_systems(Render, skip.in_set(RenderSystems::PrepareResources));
+        if bevy::pbr::MAX_CASCADES_PER_LIGHT > 1 {
+            render.add_systems(Render, widen.in_set(RenderSystems::PrepareAssets));
+        }
     }
 }
 
@@ -99,8 +111,14 @@ pub(crate) struct Casting {
     count: usize,
     /// The still map is drawn again in this frame.
     renewed: bool,
-    /// The still map lacks something, or has something that went away.
+    /// The still map has something that went away.
     stale: bool,
+    /// The still map lacks something.
+    waiting: bool,
+    /// Something in the still map has another mesh.
+    reshaped: bool,
+    /// Something in the still map moves now.
+    urgent: bool,
     /// Where what moves is, along the light's own axes.
     area: Option<(Vec2, Vec2)>,
     axes: (Vec3, Vec3),
@@ -113,6 +131,9 @@ impl Default for Casting {
             count: 0,
             renewed: true,
             stale: false,
+            waiting: false,
+            reshaped: false,
+            urgent: false,
             area: None,
             axes: (Vec3::X, Vec3::Y),
         }
@@ -131,8 +152,10 @@ impl Casting {
             self.drawn.fill(0);
             still.iter().for_each(|e| add(&mut self.drawn, *e));
             self.count = still.len();
+            self.reshaped = false;
         }
-        self.stale = waiting || still.len() != self.count;
+        self.stale = still.len() != self.count;
+        self.waiting = waiting;
         self.area = area;
         self.axes = axes;
     }
@@ -160,8 +183,6 @@ pub(crate) struct Casters {
     /// By entity index, also of what has stopped.
     movers: Vec<Option<Mover>>,
     bits: Vec<u64>,
-    /// Something left a still map or has to go into one now.
-    urgent: bool,
     pub lists: HashMap<(Entity, Entity), Vec<Casting>>,
 }
 
@@ -170,7 +191,7 @@ impl Casters {
         has(&self.bits, entity)
     }
 
-    fn moved(&mut self, entity: Entity, always: bool, away: bool) {
+    fn moved(&mut self, entity: Entity, always: bool) {
         let at = entity.index_u32() as usize;
         if self.movers.len() <= at {
             self.movers.resize_with(at + 1, || None);
@@ -189,7 +210,28 @@ impl Casters {
         }
         if !moves {
             add(&mut self.bits, entity);
-            self.urgent |= away && self.lists.values().flatten().any(|l| has(&l.drawn, entity));
+            for list in self.lists.values_mut().flatten() {
+                list.urgent |= has(&list.drawn, entity);
+            }
+        }
+    }
+
+    /// Something has another mesh. It only counts as moving when that
+    /// happens again soon.
+    fn reshaped(&mut self, entity: Entity) {
+        let at = entity.index_u32() as usize;
+        let last = self.clock;
+        let before = self.movers.get(at).and_then(|m| m.as_ref()).filter(|m| m.entity == entity);
+        if self.moves(entity) || before.is_some_and(|m| last - m.last < STILL) {
+            return self.moved(entity, false);
+        }
+        let rest = before.map_or(STILL, |m| m.rest);
+        if self.movers.len() <= at {
+            self.movers.resize_with(at + 1, || None);
+        }
+        self.movers[at] = Some(Mover { entity, last, rest, always: false });
+        for list in self.lists.values_mut().flatten() {
+            list.reshaped |= has(&list.drawn, entity);
         }
     }
 
@@ -208,7 +250,6 @@ impl Casters {
                     .is_none_or(|m| !m.always && self.clock - m.last > m.rest);
                 if rests {
                     *word &= !(1 << bit);
-                    self.urgent = true;
                 }
             }
         }
@@ -224,24 +265,80 @@ fn stir(
     mut casters: ResMut<Casters>,
     things: Query<Caster<'static>, Casts>,
     mut found: Local<Vec<Entity>>,
+    mut fresh: Local<Vec<Entity>>,
 ) {
     casters.clock += time.delta_secs();
     for (entities, places, meshes, skinned) in things.contiguous_iter().into_iter().flatten() {
         if skinned {
-            entities.iter().for_each(|e| casters.moved(*e, true, true));
+            entities.iter().for_each(|e| casters.moved(*e, true));
             continue;
         }
-        found.clear();
-        changed(entities, places.changed_ticks_slice(), &now, &mut found);
-        found.drain(..).for_each(|e| casters.moved(e, false, true));
-        changed(entities, meshes.changed_ticks_slice(), &now, &mut found);
-        found.drain(..).for_each(|e| casters.moved(e, false, false));
+        for (changes, news, shape) in [
+            (places.changed_ticks_slice(), places.added_ticks_slice(), false),
+            (meshes.changed_ticks_slice(), meshes.added_ticks_slice(), true),
+        ] {
+            found.clear();
+            changed(entities, changes, &now, &mut found);
+            if found.is_empty() {
+                continue;
+            }
+            // (What is new only waits beside the still maps.)
+            fresh.clear();
+            changed(entities, news, &now, &mut fresh);
+            let mut fresh = fresh.iter().peekable();
+            for e in &found {
+                if fresh.next_if_eq(&e).is_none() {
+                    if shape {
+                        casters.reshaped(*e);
+                    } else {
+                        casters.moved(*e, false);
+                    }
+                }
+            }
+        }
     }
     casters.sweep();
 }
 
 fn longest(texel: f32) -> f32 {
     (HALF_BIAS * texel / SPEED).min(LONGEST)
+}
+
+/// The size of the maps, with room for the view to move.
+fn map_size(size: usize) -> usize {
+    ((size as f32 * ROOM) as usize).min(BIGGEST.max(size))
+}
+
+/// (Bevy only takes powers of two in the main world.)
+fn widen(mut map: ResMut<DirectionalLightShadowMap>) {
+    if map.is_changed() {
+        map.size = map_size(map.size);
+    }
+}
+
+fn roomy(mut cascade: Cascade, size: usize) -> Cascade {
+    let x = cascade.clip_from_cascade.x_axis.x;
+    if !x.is_finite() || x <= 0.0 {
+        return cascade;
+    }
+    let texel = cascade.texel_size * (ROOM * size as f32 / map_size(size) as f32);
+    let center = cascade.clip_from_world.w_axis.xy() / -x;
+    let snapped = (center / texel).floor() * texel;
+    let shift = snapped - center;
+    let turn = &mut cascade.world_from_cascade;
+    turn.w_axis += turn.x_axis * shift.x + turn.y_axis * shift.y;
+    let share = 1.0 / ROOM;
+    let clip = &mut cascade.clip_from_world;
+    for column in [&mut clip.x_axis, &mut clip.y_axis, &mut clip.z_axis] {
+        column.x *= share;
+        column.y *= share;
+    }
+    clip.w_axis.x = -snapped.x * x * share;
+    clip.w_axis.y = -snapped.y * x * share;
+    cascade.clip_from_cascade.x_axis.x = x * share;
+    cascade.clip_from_cascade.y_axis.y = x * share;
+    cascade.texel_size = texel;
+    cascade
 }
 
 fn deepened(mut cascade: Cascade) -> Cascade {
@@ -283,7 +380,7 @@ type Sun = (
 );
 
 fn hold(
-    time: Res<Time<Real>>,
+    (time, map): (Res<Time<Real>>, Res<DirectionalLightShadowMap>),
     cameras: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<CameraRig>>,
     mut lights: Query<Sun>,
     mut held: ResMut<Held>,
@@ -291,12 +388,12 @@ fn hold(
     mut kept: ResMut<Kept>,
     motion: Res<Motion>,
 ) {
+    let size = map.size;
     kept.0.clear();
     let mut before = std::mem::take(&mut held.maps);
     let aged = std::mem::replace(&mut held.aged, motion.since());
     let step = if motion.since() > 0.0 { motion.since() - aged } else { (time.delta_secs() - aged).max(0.0) };
     held.step = step;
-    let urgent = std::mem::take(&mut casters.urgent);
     for (light, sun, config, mut cascades, split) in &mut lights {
         if !sun.shadow_maps_enabled {
             continue;
@@ -310,16 +407,28 @@ fn hold(
             for d in &mut old {
                 d.age += step;
             }
-            let lists = casters.lists.get_mut(&(light, view));
-            let stale = |i: usize| lists.as_ref().and_then(|l| l.get(i)).is_some_and(|l| l.stale);
+            if split {
+                wanted.iter_mut().for_each(|c| *c = roomy(std::mem::take(c), size));
+            }
+            let mut lists = casters.lists.get_mut(&(light, view));
+            let urgent: Vec<bool> =
+                lists.iter_mut().flat_map(|l| l.iter_mut()).map(|l| std::mem::take(&mut l.urgent)).collect();
+            let state = |i: usize| {
+                lists
+                    .as_ref()
+                    .and_then(|l| l.get(i))
+                    .map_or((false, false), |l| (l.stale || l.reshaped, l.waiting))
+            };
             let limit = |i: usize| {
                 let short = longest(wanted[i].texel_size);
                 if !split {
                     short
-                } else if stale(i) {
-                    CHANGED.max(short)
                 } else {
-                    OLD
+                    match state(i) {
+                        (true, _) => CHANGED.max(short),
+                        (_, true) => WAITS,
+                        _ => OLD,
+                    }
                 }
             };
             let same = old.len() == wanted.len();
@@ -333,7 +442,7 @@ fn hold(
                     let corners = projection
                         .get_frustum_corners(-near, -config.bounds[i])
                         .map(|c| world.transform_point3(c.into()));
-                    same && !(split && urgent)
+                    same && !(split && urgent.get(i) == Some(&true))
                         && old[i].age < 1.5 * limit(i)
                         && covers(&old[i].cascade, new, &corners)
                 })
@@ -494,8 +603,27 @@ mod tests {
             let (a, b) =
                 (plain.clip_from_world.transform_point3(p), deep.clip_from_world.transform_point3(p));
             assert!((a.xy() - b.xy()).length() < 1e-5);
-            assert!(b.z > 0.04 && b.z < 0.96, "{b}");
+            assert!(b.z > 0.1 && b.z < 0.9, "{b}");
         }
+    }
+
+    #[test]
+    fn a_roomy_map_is_wider_and_stays_on_its_texels() {
+        for (n, (size, texel)) in (0..80).map(|n| (n, [(2048, 0.125), (4096, 0.0703125)][n % 2])) {
+            let mut plain = cascade(Vec3::new(4.0 + n as f32 * 0.37, 30.0, -7.0), 0.125);
+            plain.texel_size = 256.0 / size as f32;
+            let roomy = roomy(plain.clone(), size);
+            let whole = roomy.clip_from_cascade * roomy.world_from_cascade.inverse();
+            assert!(whole.abs_diff_eq(roomy.clip_from_world, 1e-4));
+            assert_eq!(roomy.texel_size, texel);
+            let half = roomy.clip_from_world.w_axis.xy() * (map_size(size) / 2) as f32;
+            assert!((half - half.round()).abs().max_element() < 0.01, "{half}");
+            for corner in [Vec3::new(-126.0, -126.0, -1.0), Vec3::new(126.0, 126.0, -1.0)] {
+                let p = plain.world_from_cascade.transform_point3(corner);
+                assert!(roomy.clip_from_world.transform_point3(p).xy().abs().max_element() < 0.9);
+            }
+        }
+        assert_eq!([1024, 2048, 4096].map(map_size), [1152, 2304, 4096]);
     }
 
     #[test]
@@ -504,7 +632,7 @@ mod tests {
         let at = |x: f32, z: f32| kept.world_from_cascade.transform_point3(Vec3::new(x, 0.0, z));
         assert!(covers(&kept, &cascade(Vec3::X, 0.1), &[at(0.0, -5.0), at(101.0, -90.0)]));
         assert!(!covers(&kept, &cascade(Vec3::X, 0.1), &[at(102.2, -5.0)]));
-        assert!(!covers(&kept, &cascade(Vec3::X, 0.1), &[at(0.0, -120.0)]));
+        assert!(!covers(&kept, &cascade(Vec3::X, 0.1), &[at(0.0, -135.0)]));
         assert!(!covers(&kept, &cascade(Vec3::X, 0.2), &[at(0.0, -5.0)]));
     }
 
@@ -517,21 +645,53 @@ mod tests {
     fn what_stops_moving_goes_back_to_the_still_map() {
         let [a, b, _] = things();
         let mut casters = Casters::default();
-        casters.moved(a, false, true);
-        casters.moved(b, true, true);
-        assert!(casters.moves(a) && casters.moves(b) && !casters.urgent);
+        casters.moved(a, false);
+        casters.moved(b, true);
+        assert!(casters.moves(a) && casters.moves(b));
         casters.clock = STILL + 0.1;
         casters.sweep();
-        assert!(!casters.moves(a) && casters.moves(b) && casters.urgent);
-        casters.urgent = false;
+        assert!(!casters.moves(a) && casters.moves(b));
         let mut list = Casting::default();
         list.found(&[a], false, None, (Vec3::X, Vec3::Y));
-        casters.lists.insert((b, b), vec![list]);
-        casters.moved(a, false, true);
-        assert!(casters.moves(a) && casters.urgent);
+        casters.lists.insert((b, b), vec![list, Casting::default()]);
+        casters.moved(a, false);
+        assert!(casters.moves(a));
+        let lists = &casters.lists[&(b, b)];
+        assert!(lists[0].urgent && !lists[1].urgent, "only the maps it is in");
         casters.clock += STILL * 1.5;
         casters.sweep();
         assert!(casters.moves(a), "it has to rest for longer now");
+    }
+
+    #[test]
+    fn only_what_moves_after_it_came_is_a_mover() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().init_resource::<Casters>().add_systems(Update, stir);
+        app.update();
+        let [a, b] =
+            [(); 2].map(|()| app.world_mut().spawn((GlobalTransform::default(), Mesh3d::default())).id());
+        app.update();
+        let moves = |app: &App| [a, b].map(|e| app.world().resource::<Casters>().moves(e));
+        assert_eq!(moves(&app), [false; 2]);
+        *app.world_mut().get_mut::<GlobalTransform>(b).unwrap() = GlobalTransform::from_xyz(1.0, 0.0, 0.0);
+        app.update();
+        assert_eq!(moves(&app), [false, true]);
+    }
+
+    #[test]
+    fn a_new_mesh_is_drawn_soon_and_moves_only_when_it_keeps_changing() {
+        let [a, b, _] = things();
+        let mut casters = Casters::default();
+        let mut list = Casting::default();
+        list.found(&[a], false, None, (Vec3::X, Vec3::Y));
+        casters.lists.insert((b, b), vec![list]);
+        casters.reshaped(a);
+        assert!(!casters.moves(a) && casters.lists[&(b, b)][0].reshaped);
+        casters.clock += STILL * 2.0;
+        casters.reshaped(a);
+        assert!(!casters.moves(a));
+        casters.reshaped(a);
+        assert!(casters.moves(a) && casters.lists[&(b, b)][0].urgent);
     }
 
     #[test]
@@ -541,15 +701,15 @@ mod tests {
         let mut list = Casting::default();
         assert!(list.holds(a));
         list.found(&[a, b], false, None, axes);
-        assert!(list.holds(a) && list.holds(b) && !list.holds(c) && !list.stale);
+        assert!(list.holds(a) && list.holds(b) && !list.holds(c) && !list.stale && !list.waiting);
         list.found(&[a, b], true, None, axes);
-        assert!(list.stale);
+        assert!(!list.stale && list.waiting);
         list.found(&[a], false, None, axes);
         assert!(list.stale);
         list.renewed = true;
         assert!(list.holds(c));
         list.found(&[a, c], false, None, axes);
-        assert!(!list.holds(b) && !list.stale);
+        assert!(!list.holds(b) && !list.stale && !list.waiting);
     }
 
     #[test]
