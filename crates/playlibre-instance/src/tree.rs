@@ -2098,7 +2098,19 @@ impl InstanceTree {
         goal: Vec3,
         agent: crate::pathfind::Agent,
     ) -> Option<Vec<crate::pathfind::Waypoint>> {
-        self.nav.borrow_mut().find_path(self, start, goal, agent)
+        self.nav.borrow_mut().find_path(self, &|lo, hi| self.parts_near_box(lo, hi), start, goal, agent)
+    }
+
+    /// [`find_path`](Self::find_path) with an index of the workspace's parts
+    /// that is already up to date.
+    pub fn find_path_in(
+        &self,
+        index: &crate::geometry::PartIndex,
+        start: Vec3,
+        goal: Vec3,
+        agent: crate::pathfind::Agent,
+    ) -> Option<Vec<crate::pathfind::Waypoint>> {
+        self.nav.borrow_mut().find_path(self, &|lo, hi| index.near_box(lo, hi), start, goal, agent)
     }
 
     /// How many navmesh tiles are baked.

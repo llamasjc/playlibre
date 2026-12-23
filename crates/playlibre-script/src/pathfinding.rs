@@ -56,7 +56,12 @@ impl UserData for Path {
                 as_vector3(&start).ok_or_else(|| runtime_err("ComputeAsync expects a Vector3 start"))?;
             let finish =
                 as_vector3(&finish).ok_or_else(|| runtime_err("ComputeAsync expects a Vector3 finish"))?;
-            let found = host(lua).tree.borrow().find_path(start, finish, this.agent);
+            let found = {
+                let host = host(lua);
+                let tree = host.tree.borrow();
+                let index = crate::bindings::part_index(host, &tree);
+                tree.find_path_in(&index, start, finish, this.agent)
+            };
             match found {
                 Some(waypoints) => {
                     this.status = PathStatus::Success;
