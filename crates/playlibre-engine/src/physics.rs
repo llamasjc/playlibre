@@ -23,6 +23,7 @@ use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Vec3, floor_i32,
 };
 use playlibre_script::names;
+use smallvec::{SmallVec, smallvec};
 
 use crate::rigid;
 pub use crate::rigid::{JointKind, JointSpec};
@@ -243,10 +244,13 @@ impl Body {
 }
 
 /// A convex shape as points plus the directions a separating axis can come from.
+type Points = SmallVec<[GVec3; 2 * CYLINDER_SIDES]>;
+type Axes = SmallVec<[GVec3; CYLINDER_SIDES / 2 + 1]>;
+
 struct Hull {
-    points: Vec<GVec3>,
-    normals: Vec<GVec3>,
-    edges: Vec<GVec3>,
+    points: Points,
+    normals: Axes,
+    edges: Axes,
 }
 
 impl Body {
@@ -255,7 +259,7 @@ impl Body {
         match self.collider {
             Collider::Hull { rotation, half, wedge } => {
                 let corner = |x: f32, y: f32, z: f32| c + rotation * (half * GVec3::new(x, y, z));
-                let mut points = Vec::with_capacity(8);
+                let mut points = Points::new();
                 for x in [-1.0, 1.0] {
                     for z in [-1.0, 1.0] {
                         points.push(corner(x, -1.0, z));
@@ -265,7 +269,7 @@ impl Body {
                         }
                     }
                 }
-                let mut normals = vec![rotation.x_axis, rotation.y_axis, rotation.z_axis];
+                let mut normals: Axes = smallvec![rotation.x_axis, rotation.y_axis, rotation.z_axis];
                 let mut edges = normals.clone();
                 if wedge {
                     normals.push((rotation * GVec3::new(0.0, half.z, -half.y)).normalize_or_zero());
@@ -275,9 +279,9 @@ impl Body {
             }
             Collider::Cylinder { rotation, half } => {
                 let radius = half.y.min(half.z);
-                let mut points = Vec::with_capacity(2 * CYLINDER_SIDES);
-                let mut normals = vec![rotation.x_axis];
-                let mut edges = vec![rotation.x_axis];
+                let mut points = Points::new();
+                let mut normals: Axes = smallvec![rotation.x_axis];
+                let mut edges: Axes = smallvec![rotation.x_axis];
                 for k in 0..CYLINDER_SIDES {
                     let a = k as f32 * std::f32::consts::TAU / CYLINDER_SIDES as f32;
                     let (sin, cos) = a.sin_cos();
@@ -301,12 +305,16 @@ impl Body {
                             crate::collision_shapes::placed(found.get(piece), centre, rotation, size);
                         Hull { points, normals, edges }
                     }
-                    None => Hull { points: vec![c], normals: vec![GVec3::Y], edges: vec![GVec3::X] },
+                    None => Hull {
+                        points: smallvec![c],
+                        normals: smallvec![GVec3::Y],
+                        edges: smallvec![GVec3::X],
+                    },
                 }
             }
             _ => {
                 let h = g(self.half);
-                let mut points = Vec::with_capacity(8);
+                let mut points = Points::new();
                 for x in [-1.0, 1.0] {
                     for y in [-1.0, 1.0] {
                         for z in [-1.0, 1.0] {
@@ -316,8 +324,8 @@ impl Body {
                 }
                 Hull {
                     points,
-                    normals: vec![GVec3::X, GVec3::Y, GVec3::Z],
-                    edges: vec![GVec3::X, GVec3::Y, GVec3::Z],
+                    normals: smallvec![GVec3::X, GVec3::Y, GVec3::Z],
+                    edges: smallvec![GVec3::X, GVec3::Y, GVec3::Z],
                 }
             }
         }
@@ -365,7 +373,7 @@ fn penetration(mover: &Body, obstacle: &Body, margin: f32) -> Option<(GVec3, f32
     }
 
     let (a, b) = (mover.hull(), obstacle.hull());
-    let mut axes: Vec<GVec3> = a.normals.iter().chain(&b.normals).copied().collect();
+    let mut axes: SmallVec<[GVec3; 24]> = a.normals.iter().chain(&b.normals).copied().collect();
     for ea in &a.edges {
         for eb in &b.edges {
             let axis = ea.cross(*eb);
@@ -501,7 +509,8 @@ fn mesh_bodies(
     pieces
         .into_iter()
         .filter_map(|piece| {
-            let (points, ..) = crate::collision_shapes::placed(found.get(piece), centre, rotation, size);
+            let (points, ..): (Points, Axes, Axes) =
+                crate::collision_shapes::placed(found.get(piece), centre, rotation, size);
             let lo = points.iter().copied().reduce(GVec3::min)?;
             let hi = points.iter().copied().reduce(GVec3::max)?;
             let collider = Collider::Convex { shape, piece, centre, rotation, size };
@@ -609,6 +618,8 @@ pub struct Physics {
     /// Characters holding on to something they climb: gravity leaves them be.
     climbing: HashSet<InstanceId>,
     contacts: HashSet<(InstanceId, InstanceId)>,
+    spare_contacts: HashSet<(InstanceId, InstanceId)>,
+    ids: HashSet<InstanceId>,
     /// Parts moved by something else (a weld) that stand still in a step.
     carried: HashSet<InstanceId>,
     /// Eyes and hats the engine puts on a posed body's head each step (see
@@ -1831,11 +1842,14 @@ impl Physics {
         let mut gather = lap();
         self.groups.refresh(tree, bodies.iter().map(|b| b.id));
         let fallen_height = fallen_parts_height(tree);
-        let live: HashSet<InstanceId> = bodies.iter().map(|b| b.id).collect();
+        let mut live = std::mem::take(&mut self.ids);
+        live.clear();
+        live.extend(bodies.iter().map(|b| b.id));
         self.velocities.retain(|id, _| live.contains(id));
         self.spins.retain(|id, _| live.contains(id));
         self.climbing.retain(|id| live.contains(id));
         self.hips.retain(|id, _| live.contains(id));
+        self.ids = live;
         for body in bodies.iter().filter(|b| b.hip > 0.0) {
             self.hips.entry(body.id).or_insert(body.hip);
         }
@@ -1924,7 +1938,8 @@ impl Physics {
             self.recollect_bodies(tree, bodies, dt, gravity)
         };
         gather += lap();
-        let mut current = HashSet::new();
+        let mut current = std::mem::take(&mut self.spare_contacts);
+        current.clear();
         if self.heard.as_ref().is_none_or(|h| !h.is_empty()) {
             let near = self.broadphase(&bodies, dt, gravity, false, self.heard.as_ref());
             broadphase += lap();
@@ -1964,7 +1979,9 @@ impl Physics {
         result.touches = touches;
         // Pairs nothing looked at this step (a sleeping part on the floor)
         // still touch.
-        let looked: HashSet<InstanceId> = bodies.iter().filter(|b| !b.anchored).map(|b| b.id).collect();
+        let mut looked = std::mem::take(&mut self.ids);
+        looked.clear();
+        looked.extend(bodies.iter().filter(|b| !b.anchored).map(|b| b.id));
         for pair in &self.contacts {
             if !looked.contains(&pair.0)
                 && !looked.contains(&pair.1)
@@ -1980,7 +1997,8 @@ impl Physics {
         let mut untouches: Vec<_> = self.contacts.difference(&current).copied().collect();
         untouches.sort();
         result.untouches = untouches;
-        self.contacts = current;
+        self.ids = looked;
+        self.spare_contacts = std::mem::replace(&mut self.contacts, current);
         result
     }
 
