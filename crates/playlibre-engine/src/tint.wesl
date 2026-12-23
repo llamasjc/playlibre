@@ -17,6 +17,7 @@ import package::render::{
     forward_io::{VertexOutput, FragmentOutput},
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+    mesh_view_bindings::globals,
 };
 
 @if(VISIBILITY_RANGE_DITHER)
@@ -59,12 +60,22 @@ fn fragment(
 @if(FORWARD_DECAL)
     in.uv = forward_decal_info.uv;
 
+@if(VERTEX_UVS_A && !PREPASS_PIPELINE && !MESHLET_MESH_MATERIAL_PASS) {
+    let flow = package::render::mesh_functions::get_tag(in.instance_index);
+    if (flow >> 24u) == 2u {
+        let rate = f32(flow & 0xfffu) * 0.0001;
+        let phase = f32((flow >> 12u) & 0xfffu) * (5.0 / 4096.0);
+        let x = phase + rate * globals.time;
+        in.uv += vec2(0.8, 0.6) * (x - 5.0 * floor(x / 5.0));
+    }
+}
+
     // generate a PbrInput struct from the StandardMaterial bindings
     var pbr_input = pbr_input_from_standard_material(in, is_front);
 
 @if(!PREPASS_PIPELINE && !MESHLET_MESH_MATERIAL_PASS) {
     let tag = package::render::mesh_functions::get_tag(in.instance_index);
-    if (tag >> 24u) != 0u {
+    if (tag >> 24u) == 1u {
         let c = unpack4x8unorm(tag).rgb;
         let tint = select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
         pbr_input.material.base_color = vec4(pbr_input.material.base_color.rgb * tint, pbr_input.material.base_color.a);

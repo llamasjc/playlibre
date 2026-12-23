@@ -852,6 +852,9 @@ fn chunks_of_groups(voxels: &Voxels, groups: &HashSet<(i32, i32)>) -> (Vec<Group
     (out, near)
 }
 
+/// Each chunk's water.
+type ChunkWater = HashMap<(i32, i32, i32), Faces>;
+
 /// What's drawn for the terrain now.
 #[derive(Default)]
 pub(crate) struct TerrainDrawn {
@@ -866,14 +869,17 @@ pub(crate) struct TerrainDrawn {
     chunks: HashMap<(i32, i32, i32), (u64, Vec<Entity>)>,
     /// Each group's entities at the rougher levels of detail.
     groups: HashMap<(i32, i32), Vec<Entity>>,
+    /// Each group's water, by chunk, and the one mesh it's drawn with.
+    water: HashMap<(i32, i32), (ChunkWater, Option<Entity>)>,
     /// Groups whose rough levels are out of date after edits, with when
     /// they first and last were (in seconds of [`Time`]).
     stale: HashMap<(i32, i32), (f32, f32)>,
     /// The distances the levels of detail change at, as last applied.
     ranges: (f32, f32),
     materials: HashMap<Material, Handle<StandardMaterial>>,
-    /// How far water's ripples have drifted (in texture repeats, 0 to 5).
-    flowed: f32,
+    /// The tag water is drawn with (see [`water_tag`]), and the shader
+    /// time it was worked out at.
+    flow: (u32, f32),
     frame: u32,
     /// Redrawn chunks wait hidden until the graphics card has their meshes,
     /// then replace the old ones in one frame, so no hole shows between.
@@ -894,6 +900,29 @@ const SWAP_FRAMES: u32 = 30;
 const WATER_WAVE_SPEED: f32 = 10.0;
 /// Texture repeats a second the ripples drift, for each unit of WaterWaveSpeed.
 const WATER_FLOW: f32 = 0.004;
+/// A mesh tag's mark for water (see `tint.wesl`).
+const WATER: u32 = 2 << 24;
+
+/// Water drawn by the terrain.
+#[derive(Component)]
+pub(crate) struct TerrainWater;
+
+/// How far ripples drawn with `tag` have drifted at shader time `t`, in
+/// texture repeats (0 to 5).
+fn water_flowed(tag: u32, t: f32) -> f32 {
+    let rate = (tag & 0xfff) as f32 * WATER_FLOW / 40.0;
+    let phase = ((tag >> 12) & 0xfff) as f32 * 5.0 / 4096.0;
+    (phase + rate * t).rem_euclid(5.0)
+}
+
+/// The tag water flowing at `speed` is drawn with, its ripples `flowed`
+/// along at shader time `t`.
+fn water_tag(speed: f32, flowed: f32, t: f32) -> u32 {
+    let rate = (speed.clamp(0.0, 100.0) * 40.0).round() as u32;
+    let phase = (flowed - rate as f32 * WATER_FLOW / 40.0 * t).rem_euclid(5.0);
+    let phase = ((phase * 4096.0 / 5.0).round() as u32) % 4096;
+    WATER | phase << 12 | rate
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_terrain(
@@ -907,6 +936,7 @@ pub(crate) fn sync_terrain(
     ready: Res<crate::ready::MeshesReady>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut levels: Query<(&TerrainLevel, &mut bevy::camera::visibility::VisibilityRange)>,
+    mut water: Query<&mut bevy::mesh::MeshTag, With<TerrainWater>>,
 ) {
     let Some(textures) = textures else { return };
     let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
@@ -936,23 +966,22 @@ pub(crate) fn sync_terrain(
     }
     let tree = engine.tree.borrow();
     let terrain = tree.terrain();
-    // Water flows: its ripples drift along at the terrain's WaterWaveSpeed.
-    if let Some(handle) = drawn.materials.get(&Material::Water).cloned()
-        && let Some(t) = terrain
-    {
-        let extra = |name: &str| match tree.get_extra(t, name) {
-            Ok(Some(playlibre_instance::PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
-            _ => None,
-        };
-        let speed = extra("WaterWaveSpeed").unwrap_or(WATER_WAVE_SPEED).clamp(0.0, 100.0);
-        drawn.flowed = (drawn.flowed + time.delta_secs().min(0.1) * speed * WATER_FLOW).rem_euclid(5.0);
-        if speed > 0.0
-            && let Some(mut mat) = materials.get_mut(&handle)
-        {
-            // (After five repeats both ways are whole, so the wrap doesn't show.)
-            let along = Vec2::new(0.8, 0.6) * drawn.flowed;
-            mat.uv_transform = bevy::math::Affine2::from_translation(along);
+    let speed = match terrain.map(|t| tree.get_extra(t, "WaterWaveSpeed")) {
+        Some(Ok(Some(playlibre_instance::PropertyValue::Number(n)))) if n.is_finite() => n as f32,
+        _ => WATER_WAVE_SPEED,
+    };
+    let t = time.elapsed_secs_wrapped();
+    let (tag, at) = drawn.flow;
+    let want = (speed.clamp(0.0, 100.0) * 40.0).round() as u32;
+    if tag == 0 || tag & 0xfff != want || t < at {
+        let flowed = if tag == 0 { 0.0 } else { water_flowed(tag, at.max(t)) };
+        let tag = water_tag(speed, flowed, t);
+        drawn.flow = (tag, t);
+        for mut drawn_tag in &mut water {
+            drawn_tag.value = tag;
         }
+    } else {
+        drawn.flow.1 = t;
     }
     let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or(0, |v| v.version());
     let revision = terrain.and_then(|t| tree.revision(t).ok()).unwrap_or(0);
@@ -992,9 +1021,7 @@ pub(crate) fn sync_terrain(
         for (m, handle) in &drawn.materials {
             if let Some(mut mat) = materials.get_mut(handle) {
                 if *m == Material::Water {
-                    let uv = mat.uv_transform;
                     *mat = material_for(&look(*m), &textures);
-                    mat.uv_transform = uv;
                 } else {
                     let alpha = mat.base_color.alpha();
                     mat.base_color = colour(*m).with_alpha(alpha);
@@ -1100,7 +1127,8 @@ struct Job {
     groups: Vec<GroupChunks>,
 }
 
-type Meshed = ((i32, i32, i32), u64, Vec<(Material, Mesh)>);
+/// A chunk, its fingerprint, its ground's meshes and its water.
+type Meshed = ((i32, i32, i32), u64, Vec<(Material, Mesh)>, Option<Faces>);
 
 /// A group and its meshes at each rough level, by material.
 type GroupMeshed = ((i32, i32), Vec<(u32, Material, Mesh)>);
@@ -1111,10 +1139,9 @@ struct Done {
     groups: Vec<GroupMeshed>,
 }
 
-/// Where a chunk's mesh for `material` is drawn from: water from the
-/// world's middle, ground from its group's (see [`level_range`]).
-fn chunk_middle(chunk: (i32, i32, i32), material: Material) -> Vec3 {
-    if material == Material::Water { Vec3::ZERO } else { group_middle(group_of(chunk)) }
+/// Where a chunk's ground is drawn from: its group's middle (see [`level_range`]).
+fn chunk_middle(chunk: (i32, i32, i32)) -> Vec3 {
+    group_middle(group_of(chunk))
 }
 
 fn mesh_job(job: Job) -> Done {
@@ -1124,13 +1151,10 @@ fn mesh_job(job: Job) -> Done {
         .chunks
         .into_iter()
         .map(|(c, f)| {
-            let meshes = faces
-                .remove(&c)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(m, f)| (m, mesh_of(f, chunk_middle(c, m))))
-                .collect();
-            (c, f, meshes)
+            let mut faces = faces.remove(&c).unwrap_or_default();
+            let water = faces.remove(&Material::Water);
+            let meshes = faces.into_iter().map(|(m, f)| (m, mesh_of(f, chunk_middle(c)))).collect();
+            (c, f, meshes, water)
         })
         .collect();
     let groups = draw_groups(&job.voxels, &job.groups)
@@ -1321,12 +1345,17 @@ fn decode_done(bytes: &[u8], generation: u64) -> Option<Done> {
         let c = r.at()?;
         let f = r.u64()?;
         let mut meshes = Vec::new();
+        let mut water = None;
         for _ in 0..r.u32()? {
             let m = *TERRAIN_MATERIALS.get(usize::from(r.u8()?))?;
             let faces = read_faces(&mut r)?;
-            meshes.push((m, mesh_of(faces, chunk_middle(c, m))));
+            if m == Material::Water {
+                water = Some(faces);
+            } else {
+                meshes.push((m, mesh_of(faces, chunk_middle(c))));
+            }
         }
-        chunks.push((c, f, meshes));
+        chunks.push((c, f, meshes, water));
     }
     let n = r.u32()?;
     let mut groups = Vec::new();
@@ -1355,6 +1384,11 @@ fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate
             commands.entity(e).despawn();
         }
     }
+    for (_, (_, e)) in drawn.water.drain() {
+        if let Some(e) = e {
+            commands.entity(e).despawn();
+        }
+    }
     drawn.stale.clear();
     if let Some(swap) = drawn.swap.take() {
         for e in swap.old {
@@ -1366,6 +1400,14 @@ fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate
     }
     drawn.generation += 1;
     drawn.version = None;
+}
+
+/// What a mesh placed is drawn for.
+#[derive(Clone, Copy)]
+enum Whose {
+    Chunk((i32, i32, i32), u64),
+    Group((i32, i32)),
+    Water((i32, i32)),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1400,13 +1442,26 @@ fn place_chunks(
         }
     };
     let mut put = Vec::new();
-    for (chunk, fingerprint, chunk_meshes) in done.chunks {
+    let mut flooded = HashSet::new();
+    for (chunk, fingerprint, chunk_meshes, water) in done.chunks {
         if let Some((_, entities)) = drawn.chunks.remove(&chunk) {
             retire(&mut swap, entities);
         }
+        let group = group_of(chunk);
+        match water.filter(|_| fingerprint != 0) {
+            Some(water) => {
+                drawn.water.entry(group).or_default().0.insert(chunk, water);
+                flooded.insert(group);
+            }
+            None => {
+                if drawn.water.get_mut(&group).is_some_and(|w| w.0.remove(&chunk).is_some()) {
+                    flooded.insert(group);
+                }
+            }
+        }
         if fingerprint != 0 {
             put.push((
-                Ok((chunk, fingerprint)),
+                Whose::Chunk(chunk, fingerprint),
                 chunk_meshes.into_iter().map(|(m, mesh)| (None, m, mesh)).collect(),
             ));
         }
@@ -1416,9 +1471,43 @@ fn place_chunks(
             retire(&mut swap, entities);
         }
         put.push((
-            Err(group),
+            Whose::Group(group),
             group_meshes.into_iter().map(|(l, m, mesh)| (Some(l), m, mesh)).collect::<Vec<_>>(),
         ));
+    }
+    let mut flooded: Vec<_> = flooded.into_iter().collect();
+    flooded.sort_unstable();
+    for group in flooded {
+        let Some((faces, entity)) = drawn.water.get_mut(&group) else { continue };
+        if let Some(e) = entity.take() {
+            retire(&mut swap, vec![e]);
+        }
+        if faces.is_empty() {
+            drawn.water.remove(&group);
+            continue;
+        }
+        let mut chunks: Vec<_> = faces.keys().copied().collect();
+        chunks.sort_unstable();
+        let mut all = Faces::default();
+        for c in &chunks {
+            let f = &faces[c];
+            all.positions.extend_from_slice(&f.positions);
+            all.normals.extend_from_slice(&f.normals);
+            all.uvs.extend_from_slice(&f.uvs);
+        }
+        for facing in [-1.0, 0.0, 1.0] {
+            let mut base = 0;
+            for c in &chunks {
+                let f = &faces[c];
+                for quad in f.indices.chunks(6) {
+                    if f.normals[quad[0] as usize][1] == facing {
+                        all.indices.extend(quad.iter().map(|i| i + base));
+                    }
+                }
+                base += f.positions.len() as u32;
+            }
+        }
+        put.push((Whose::Water(group), vec![(None, Material::Water, mesh_of(all, Vec3::ZERO))]));
     }
     for (whose, list) in put {
         let mut entities = Vec::new();
@@ -1429,8 +1518,9 @@ fn place_chunks(
                 .or_insert_with(|| materials.add(ground_material(&look(material), textures)))
                 .clone();
             let middle = match whose {
-                Ok((chunk, _)) => chunk_middle(chunk, material),
-                Err(group) => group_middle(group),
+                Whose::Chunk(chunk, _) => chunk_middle(chunk),
+                Whose::Group(group) => group_middle(group),
+                Whose::Water(_) => Vec3::ZERO,
             };
             let mesh = meshes.add(mesh);
             let id = mesh.id();
@@ -1445,7 +1535,11 @@ fn place_chunks(
             if material == Material::Water {
                 // It is see-through: the sun lights what's under it, and
                 // drawing it into every shadow map cost as much again.
-                e.insert(bevy::light::NotShadowCaster);
+                e.insert((
+                    bevy::light::NotShadowCaster,
+                    TerrainWater,
+                    bevy::mesh::MeshTag::new(drawn.flow.0),
+                ));
             } else {
                 let level = level.unwrap_or(0);
                 e.insert((TerrainLevel(level), level_range(level, ranges)));
@@ -1459,10 +1553,15 @@ fn place_chunks(
             entities.push(e);
         }
         match whose {
-            Ok((chunk, fingerprint)) => {
+            Whose::Chunk(chunk, fingerprint) => {
                 drawn.chunks.insert(chunk, (fingerprint, entities));
             }
-            Err(group) => {
+            Whose::Water(group) => {
+                if let Some(water) = drawn.water.get_mut(&group) {
+                    water.1 = entities.first().copied();
+                }
+            }
+            Whose::Group(group) => {
                 if !entities.is_empty() {
                     drawn.groups.insert(group, entities);
                 }
@@ -1588,6 +1687,18 @@ mod tests {
             }
             before = after;
         }
+    }
+
+    #[test]
+    fn water_keeps_flowing_when_its_speed_changes() {
+        let slow = water_tag(10.0, 0.0, 0.0);
+        let at = water_flowed(slow, 30.0);
+        let fast = water_tag(25.0, at, 30.0);
+        assert!((water_flowed(fast, 30.0) - at).abs() < 0.002);
+        assert!(water_flowed(fast, 31.0) > water_flowed(slow, 31.0));
+        let before = water_flowed(fast, 3599.0);
+        let wrapped = water_tag(25.0, before, 0.0);
+        assert!((water_flowed(wrapped, 0.0) - before).abs() < 0.002);
     }
 
     #[test]
@@ -1849,7 +1960,7 @@ mod speed {
             let mut out: Vec<String> = d
                 .chunks
                 .iter()
-                .map(|(c, f, meshes)| {
+                .map(|(c, f, meshes, water)| {
                     let mut m: Vec<String> = meshes
                         .iter()
                         .map(|(m, mesh)| {
@@ -1861,7 +1972,7 @@ mod speed {
                         })
                         .collect();
                     m.sort();
-                    format!("{c:?} {f} {m:?}")
+                    format!("{c:?} {f} {m:?} {water:?}")
                 })
                 .collect();
             out.sort();
@@ -1955,7 +2066,7 @@ mod speed {
             let done = mesh_job(job);
             thread.push(began.elapsed().as_secs_f64() * 1000.0);
             chunks += done.chunks.len();
-            for (c, f, _) in done.chunks {
+            for (c, f, _, _) in done.chunks {
                 if f == 0 {
                     drawn.remove(&c);
                 } else {
