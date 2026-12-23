@@ -321,10 +321,84 @@ struct Slot {
     data: Option<InstanceData>,
 }
 
+/// A slot's generation, and its class with what it stands in for, unless the
+/// slot is empty or that isn't all there is to say (see
+/// [`InstanceTree::kind`]).
+#[derive(Debug, Clone, Copy)]
+struct Kind {
+    generation: u32,
+    class: Option<ClassKind>,
+    stands_in: StandIn,
+}
+
+impl Kind {
+    fn of(slot: &Slot) -> Self {
+        let known = slot.data.as_ref().filter(|d| d.class != ClassKind::Other).and_then(|d| {
+            let stands_in = match d.stands_in.then(|| d.rare().extras.get(STAND_IN)) {
+                None => StandIn::NONE,
+                Some(Some(PropertyValue::String(name))) => StandIn::called(name)?,
+                Some(_) => return None,
+            };
+            Some((d.class, stands_in))
+        });
+        let stands_in = known.map_or(StandIn::NONE, |(_, stands_in)| stands_in);
+        Self { generation: slot.generation, class: known.map(|(class, _)| class), stands_in }
+    }
+}
+
+/// The name of the class an instance stands in for (see [`STAND_IN`]), as a
+/// small number that is the same for the whole run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StandIn(u16);
+
+/// Their names, from number 1 on.
+static STAND_INS: std::sync::RwLock<Vec<&'static str>> = std::sync::RwLock::new(Vec::new());
+
+/// There are far fewer such classes: more than this only come from a file
+/// that makes names up, and those get no number.
+const MOST_STAND_INS: usize = 512;
+
+impl StandIn {
+    /// It stands in for nothing.
+    pub const NONE: Self = Self(0);
+
+    fn called(name: &str) -> Option<Self> {
+        let number = |names: &[&str]| names.iter().position(|known| *known == name);
+        let known = number(&STAND_INS.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let at = known.or_else(|| {
+            let mut names = STAND_INS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            number(&names).or_else(|| {
+                let room = names.len() < MOST_STAND_INS && name.len() <= 64;
+                room.then(|| {
+                    names.push(Box::leak(name.into()));
+                    names.len() - 1
+                })
+            })
+        });
+        at.map(|at| Self(at as u16 + 1))
+    }
+
+    /// The class's name, if it stands in for one.
+    pub fn name(self) -> Option<&'static str> {
+        let at = usize::from(self.0).checked_sub(1)?;
+        STAND_INS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(at).copied()
+    }
+
+    /// The number, for tables: 0 if it stands in for nothing.
+    #[inline]
+    pub fn number(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
 /// A world's instance tree.
 #[derive(Debug, Clone)]
 pub struct InstanceTree {
     slots: Vec<Slot>,
+    /// What [`kind`](Self::kind) says for each slot, packed
+    /// tight: scripts that look through a whole map ask it of every object,
+    /// and each slot's own data is mostly not in the processor's cache.
+    kinds: Vec<Kind>,
     free: Vec<u32>,
     root: InstanceId,
     workspace: InstanceId,
@@ -382,7 +456,13 @@ pub struct InstanceTree {
     /// children or their names change, and rebuilt when next asked.
     child_names: Cache<foldhash::HashMap<InstanceId, foldhash::HashMap<String, InstanceId>>>,
     nav: Cache<crate::pathfind::NavMeshes>,
+    /// What someone keeps the list of descendants of, each with a number
+    /// that changes when that list does (see [`Self::watch_descendants`]).
+    watched: Cache<foldhash::HashMap<InstanceId, u64>>,
 }
+
+/// How many of those there are at most, before they all start over.
+const MOST_WATCHED: usize = 256;
 
 /// A cache the tree fills in as it is read. Behind a lock, so that a tree
 /// can be read from several threads at once (scripts of different Actors
@@ -603,6 +683,7 @@ impl InstanceTree {
     pub fn new() -> Self {
         let mut tree = Self {
             slots: Vec::new(),
+            kinds: Vec::new(),
             free: Vec::new(),
             root: InstanceId { index: 0, generation: 0 },
             workspace: InstanceId { index: 0, generation: 0 },
@@ -631,6 +712,7 @@ impl InstanceTree {
             kind_counts: Vec::new(),
             child_names: Default::default(),
             nav: Default::default(),
+            watched: Default::default(),
         };
         tree.root = tree.alloc(InstanceData::new(ClassKind::DataModel, "Game".into()));
         tree.data_mut(tree.root).expect("root exists").parent_locked = true;
@@ -713,6 +795,7 @@ impl InstanceTree {
     pub fn trim(&mut self) {
         let len = self.slots.len();
         self.slots.shrink_to(len + len / 16 + 256);
+        self.kinds.shrink_to(len + len / 16 + 256);
         self.free.shrink_to_fit();
     }
 
@@ -726,10 +809,13 @@ impl InstanceTree {
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.data = Some(data);
+            self.kinds[index as usize] = Kind::of(slot);
             InstanceId { index, generation: slot.generation }
         } else {
             let index = u32::try_from(self.slots.len()).expect("fewer than 2^32 instances");
-            self.slots.push(Slot { generation: 0, data: Some(data) });
+            let slot = Slot { generation: 0, data: Some(data) };
+            self.kinds.push(Kind::of(&slot));
+            self.slots.push(slot);
             InstanceId { index, generation: 0 }
         };
         for tag in tags.into_iter().flatten() {
@@ -784,12 +870,47 @@ impl InstanceTree {
         Ok(self.data(id)?.class)
     }
 
+    /// A property's value where it is kept, or `None` if the instance has no
+    /// such property (its name is not one here).
+    #[inline]
+    pub fn value(&self, id: InstanceId, property: Property) -> Option<&PropertyValue> {
+        self.data(id).ok()?.prop(property)
+    }
+
     /// The class of an instance that is just that class: `None` for one of
     /// a class with no kind here, or that stands in for another class.
     #[inline]
     pub fn plain_class(&self, id: InstanceId) -> Option<ClassKind> {
-        let data = self.data(id).ok()?;
-        (data.class != ClassKind::Other && !data.stands_in).then_some(data.class)
+        self.kind(id).filter(|(_, stands_in)| *stands_in == StandIn::NONE).map(|(class, _)| class)
+    }
+
+    /// The class of an instance and what it stands in for: `None` for one of
+    /// a class with no kind here.
+    #[inline]
+    pub fn kind(&self, id: InstanceId) -> Option<(ClassKind, StandIn)> {
+        let kind = self.kinds.get(id.index as usize).filter(|kind| kind.generation == id.generation)?;
+        Some((kind.class?, kind.stands_in))
+    }
+
+    /// Where an instance's class is kept, for asking the processor for it
+    /// ahead of its use.
+    #[inline]
+    pub fn place_of_class(&self, id: InstanceId) -> *const u8 {
+        self.kinds.get(id.index as usize).map_or(std::ptr::null(), |kind| std::ptr::from_ref(kind).cast())
+    }
+
+    /// The same for the rest of what is known about it.
+    #[inline]
+    pub fn place_of(&self, id: InstanceId) -> std::ops::Range<*const u8> {
+        let i = id.index as usize;
+        let all = self.slots.get(i..i + 1).unwrap_or_default().as_ptr_range();
+        all.start.cast()..all.end.cast()
+    }
+
+    /// The same for its properties' values.
+    #[inline]
+    pub fn place_of_values(&self, id: InstanceId) -> *const u8 {
+        self.data(id).map_or(std::ptr::null(), |data| data.props.as_ptr().cast())
     }
 
     #[inline]
@@ -942,6 +1063,8 @@ impl InstanceTree {
         };
         let (from, to) = (place(old_parent), place(new_parent));
         self.data_mut(id)?.parent = new_parent;
+        self.note_under(old_parent);
+        self.note_under(new_parent);
         if from == Place::World || to == Place::World {
             self.structure += 1;
         }
@@ -987,6 +1110,9 @@ impl InstanceTree {
         for victim in doomed.into_iter().rev() {
             self.children_renamed(Some(victim));
             let children = std::mem::take(&mut self.data_mut(victim)?.children);
+            if !children.is_empty() {
+                self.note_under(Some(victim));
+            }
             for child in children {
                 let child_data = self.data_mut(child)?;
                 child_data.parent = None;
@@ -1060,6 +1186,7 @@ impl InstanceTree {
             }
             slot.data = None;
             slot.generation = slot.generation.wrapping_add(1);
+            self.kinds[id.index as usize] = Kind::of(slot);
             self.free.push(id.index);
             purged += 1;
         }
@@ -1286,10 +1413,10 @@ impl InstanceTree {
     /// prompt, by its script name; `None` forgets it. Enumeration items and
     /// brick colours are kept as their numbers.
     pub fn set_extra(&mut self, id: InstanceId, name: &str, value: Option<PropertyValue>) -> Result<()> {
-        let data = self.data_mut(id)?;
         if name == STAND_IN {
-            data.stands_in = value.is_some();
+            self.data_mut(id)?.stands_in = value.is_some();
         }
+        let data = self.data_mut(id)?;
         let changed = match value {
             Some(v) => data.rare_mut().extras.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
             None => data.rare.as_mut().is_some_and(|r| r.extras.remove(name).is_some()),
@@ -1301,6 +1428,8 @@ impl InstanceTree {
             self.note_touched(id);
             if name == STAND_IN {
                 self.classes.renamed(id, class as usize);
+                let at = id.index as usize;
+                self.kinds[at] = Kind::of(&self.slots[at]);
             }
         }
         Ok(())
@@ -1797,6 +1926,42 @@ impl InstanceTree {
     /// reparented or destroyed, or moves in or out of it.
     pub fn workspace_structure(&self) -> u64 {
         self.structure
+    }
+
+    /// A number that stays the same as long as `id` has the same
+    /// descendants in the same order, whatever happens elsewhere in the
+    /// game. Asking starts watching it; see [`Self::watched_descendants`].
+    pub fn watch_descendants(&self, id: InstanceId) -> u64 {
+        let mut watched = self.watched.borrow_mut();
+        if watched.len() >= MOST_WATCHED && !watched.contains_key(&id) {
+            watched.clear();
+        }
+        // (Never given out before, in this tree or another.)
+        *watched.entry(id).or_insert_with(next_revision)
+    }
+
+    /// That number, if someone is watching `id`'s descendants already.
+    pub fn watched_descendants(&self, id: InstanceId) -> Option<u64> {
+        self.watched.borrow_mut().get(&id).copied()
+    }
+
+    /// Something came or went right under `parent`.
+    fn note_under(&mut self, parent: Option<InstanceId>) {
+        let watched = self.watched.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watched.is_empty() {
+            return;
+        }
+        let mut at = parent;
+        while let Some(id) = at {
+            if let Some(stamp) = watched.get_mut(&id) {
+                *stamp = next_revision();
+            }
+            at = self
+                .slots
+                .get(id.index as usize)
+                .filter(|slot| slot.generation == id.generation)
+                .and_then(|slot| slot.data.as_ref()?.parent);
+        }
     }
 
     /// A number that changes whenever anything is reparented or destroyed.
