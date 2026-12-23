@@ -511,7 +511,7 @@ fn draw_handle_adornments(engine: NonSend<EngineState>, mut gizmos: Gizmos) {
 }
 
 #[derive(Component)]
-struct BeamLink(InstanceId);
+struct BeamLink(InstanceId, Option<(BeamShape, Vec3)>);
 
 /// How a beam's picture repeats along it (TextureMode, numbered as the
 /// public API docs number it).
@@ -736,17 +736,22 @@ fn sync_beams(
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<crate::effects::EffectPictures>,
     rigs: Query<&Transform, (With<CameraRig>, Without<BeamLink>)>,
-    drawn: Query<(Entity, &BeamLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut drawn: Query<(Entity, &mut BeamLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
+    mut wanted: Local<HashMap<InstanceId, BeamShape>>,
 ) {
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
     let seconds = time.elapsed_secs_f64();
     pictures.refresh();
     let tree = engine.tree.borrow();
-    let mut wanted: HashMap<InstanceId, (Mesh, StandardMaterial)> = HashMap::new();
-    for beam in beams(&tree) {
-        if beam.from.distance_squared(beam.to) < 1e-6 && !beam.curved() {
-            continue;
-        }
+    wanted.clear();
+    wanted.extend(
+        beams(&tree)
+            .into_iter()
+            .filter(|beam| beam.from.distance_squared(beam.to) >= 1e-6 || beam.curved())
+            .map(|beam| (beam.id, beam)),
+    );
+    drop(tree);
+    let mut look_of = |beam: &BeamShape| {
         let mut material = beam_material(beam.colour, beam.transparency, beam.glow);
         if let Some(picture) = beam.texture.as_deref().and_then(|t| pictures.get(t, &mut images)) {
             material.base_color_texture = Some(picture);
@@ -756,32 +761,36 @@ fn sync_beams(
                 0.0,
             ));
         }
-        wanted.insert(beam.id, (beam_mesh(&beam, eye), material));
-    }
-    drop(tree);
-    for (entity, link, mesh, material) in &drawn {
-        match wanted.remove(&link.0) {
-            Some((shape, look)) => {
-                if let Some(mut m) = meshes.get_mut(&mesh.0) {
-                    *m = shape;
-                }
-                if let Some(m) = materials.get(&material.0)
-                    && (m.base_color != look.base_color
-                        || m.emissive != look.emissive
-                        || m.base_color_texture != look.base_color_texture
-                        || m.uv_transform != look.uv_transform)
-                    && let Some(mut m) = materials.get_mut(&material.0)
-                {
-                    *m = look;
-                }
-            }
-            None => commands.entity(entity).despawn(),
+        material
+    };
+    for (entity, mut link, mesh, material) in &mut drawn {
+        let Some(beam) = wanted.remove(&link.0) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        let look = look_of(&beam);
+        if let Some(m) = materials.get(&material.0)
+            && (m.base_color != look.base_color
+                || m.emissive != look.emissive
+                || m.base_color_texture != look.base_color_texture
+                || m.uv_transform != look.uv_transform)
+            && let Some(mut m) = materials.get_mut(&material.0)
+        {
+            *m = look;
         }
+        if link.1.as_ref().is_some_and(|(shape, at)| *shape == beam && *at == eye) {
+            continue;
+        }
+        if let Some(mut m) = meshes.get_mut(&mesh.0) {
+            *m = beam_mesh(&beam, eye);
+        }
+        link.1 = Some((beam, eye));
     }
-    for (id, (shape, look)) in wanted {
+    for (id, beam) in wanted.drain() {
+        let look = look_of(&beam);
         commands.spawn((
-            BeamLink(id),
-            Mesh3d(meshes.add(shape)),
+            Mesh3d(meshes.add(beam_mesh(&beam, eye))),
+            BeamLink(id, Some((beam, eye))),
             MeshMaterial3d(materials.add(look)),
             Transform::IDENTITY,
             // Its corners move every frame, so where it is isn't worked out once.
@@ -1356,8 +1365,8 @@ fn trail_mesh(strip: &[(Vec3, Vec3, f32)], transparency: f32) -> Mesh {
 #[derive(Component)]
 struct TrailLink(InstanceId);
 
-/// A trail's corners, material and transparency this frame.
-type TrailFrame = (Vec<(Vec3, Vec3, f32)>, StandardMaterial, f32);
+/// A trail's corners, colour, glow and transparency this frame.
+type TrailFrame = (Vec<(Vec3, Vec3, f32)>, playlibre_instance::Color3, f32, f32);
 
 #[allow(clippy::too_many_arguments)]
 fn sync_trails(
@@ -1368,10 +1377,11 @@ fn sync_trails(
     mut materials: ResMut<Assets<StandardMaterial>>,
     drawn: Query<(Entity, &TrailLink, &Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
     mut histories: Local<HashMap<InstanceId, TrailHistory>>,
+    mut live: Local<HashMap<InstanceId, TrailFrame>>,
 ) {
     let now = time.elapsed_secs();
     let tree = engine.tree.borrow();
-    let mut live: HashMap<InstanceId, TrailFrame> = HashMap::new();
+    live.clear();
     for id in tree.descendants_of_class(tree.workspace(), ClassKind::Trail) {
         let point = |p| {
             tree.get_ref(id, p)
@@ -1391,21 +1401,22 @@ fn sync_trails(
         history.record(now, a, b, lifetime);
         let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
         let transparency = n(Property::Transparency, 0.0).clamp(0.0, 1.0);
-        let material = beam_material(colour, 0.0, n(Property::LightEmission, 0.0).clamp(0.0, 1.0));
-        live.insert(id, (history.strip(now, lifetime), material, transparency));
+        let glow = n(Property::LightEmission, 0.0).clamp(0.0, 1.0);
+        live.insert(id, (history.strip(now, lifetime), colour, glow, transparency));
     }
     histories.retain(|id, _| tree.class(*id) == Ok(ClassKind::Trail));
     for (entity, link, mesh, material) in &drawn {
         match live.remove(&link.0) {
-            Some((strip, wanted, transparency)) => {
+            Some((strip, colour, glow, transparency)) => {
                 let bare = strip.len() < 2;
                 if (!bare || meshes.get(&mesh.0).is_some_and(|m| m.indices().is_some_and(|i| !i.is_empty())))
                     && let Some(mut m) = meshes.get_mut(&mesh.0)
                 {
                     *m = trail_mesh(&strip, transparency);
                 }
-                if let Some(mut m) = materials.get_mut(&material.0)
-                    && m.base_color != wanted.base_color
+                let wanted = beam_material(colour, 0.0, glow);
+                if materials.get(&material.0).is_some_and(|m| m.base_color != wanted.base_color)
+                    && let Some(mut m) = materials.get_mut(&material.0)
                 {
                     *m = wanted;
                 }
@@ -1413,11 +1424,11 @@ fn sync_trails(
             None => commands.entity(entity).despawn(),
         }
     }
-    for (id, (strip, material, transparency)) in live {
+    for (id, (strip, colour, glow, transparency)) in live.drain() {
         commands.spawn((
             TrailLink(id),
             Mesh3d(meshes.add(trail_mesh(&strip, transparency))),
-            MeshMaterial3d(materials.add(material)),
+            MeshMaterial3d(materials.add(beam_material(colour, 0.0, glow))),
             Transform::IDENTITY,
             bevy::light::NotShadowCaster,
         ));

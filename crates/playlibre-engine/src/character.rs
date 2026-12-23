@@ -422,14 +422,14 @@ fn place_at(tree: &mut InstanceTree, id: InstanceId, cf: CFrame) {
 /// switched off, or holds something else.
 fn joint_place(
     tree: &mut InstanceTree,
-    holder: InstanceId,
+    joint: Option<InstanceId>,
     name: &str,
     part1: InstanceId,
     part0: CFrame,
     r: Rotation,
     settle: bool,
 ) -> Option<CFrame> {
-    let joint = tree.find_first_child(holder, name).ok().flatten()?;
+    let joint = joint?;
     if tree.class(joint) != Ok(ClassKind::Motor6D)
         || tree.get_ref(joint, Property::Part1) != Some(part1)
         || tree.get_bool(joint, Property::Enabled) == Some(false)
@@ -441,13 +441,13 @@ fn joint_place(
     // The turn in the joint's own axes (those it has at rest), so it stays
     // the same whatever a script does to C0.
     let rest = joint_rest(name).map_or(Rotation::IDENTITY, |(c0, _)| c0.rot);
-    let script =
-        match (tree.get_extra(joint, "TransformPosition"), tree.get_extra(joint, "TransformOrientation")) {
-            (Ok(Some(PropertyValue::Vec3(p))), Ok(Some(PropertyValue::Vec3(o)))) => {
-                Some(CFrame::new(p, Rotation::from_orientation(o)))
-            }
+    let script = match tree.get_extra(joint, "TransformPosition") {
+        Ok(Some(PropertyValue::Vec3(p))) => match tree.get_extra(joint, "TransformOrientation") {
+            Ok(Some(PropertyValue::Vec3(o))) => Some(CFrame::new(p, Rotation::from_orientation(o))),
             _ => None,
-        };
+        },
+        _ => None,
+    };
     // As on the reference platform, a script's Transform holds for the frame it was set in:
     // scripts that pose a joint set it every frame.
     if script.is_some() && !settle {
@@ -466,6 +466,36 @@ fn joint_place(
 /// Finds the head and limbs [`build_rig`] made in `model`, if they are all there.
 pub fn find_rig(tree: &InstanceTree, model: InstanceId) -> Option<(InstanceId, Limbs)> {
     use part_names::*;
+    let children = tree.children(model).ok()?;
+    if children.len() < 32 {
+        let mut found = [None; 8];
+        for &child in children {
+            let slot = match tree.name(child) {
+                Ok(HEAD) => 0,
+                Ok(TORSO) => 1,
+                Ok(LEFT_ARM) => 2,
+                Ok(RIGHT_ARM) => 3,
+                Ok(LEFT_LEG) => 4,
+                Ok(RIGHT_LEG) => 5,
+                Ok(LEFT_EYE) => 6,
+                Ok(RIGHT_EYE) => 7,
+                _ => continue,
+            };
+            found[slot].get_or_insert(child);
+        }
+        return Some((
+            found[0]?,
+            Limbs {
+                torso: found[1]?,
+                left_arm: found[2]?,
+                right_arm: found[3]?,
+                left_leg: found[4]?,
+                right_leg: found[5]?,
+                left_eye: found[6]?,
+                right_eye: found[7]?,
+            },
+        ));
+    }
     let find = |name: &str| tree.find_first_child(model, name).ok().flatten();
     Some((
         find(HEAD)?,
@@ -535,16 +565,26 @@ pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, lim
     // script took out leaves its part where it is.
     let root_cf = CFrame::new(at, turn);
     let settle = pose.settle;
-    let torso = joint_place(tree, root, joints::ROOT, limbs.torso, root_cf, Rotation::IDENTITY, settle);
+    let root_joint = tree.find_first_child(root, joints::ROOT).ok().flatten();
+    let torso = joint_place(tree, root_joint, joints::ROOT, limbs.torso, root_cf, Rotation::IDENTITY, settle);
     let torso_cf = torso.or_else(|| part_cframe(tree, limbs.torso));
     let mut head_cf = None;
     if let Some(torso_cf) = torso_cf {
-        let t = limbs.torso;
-        head_cf = joint_place(tree, t, joints::NECK, head, torso_cf, neck, settle);
-        joint_place(tree, t, joints::LEFT_SHOULDER, limbs.left_arm, torso_cf, left_arm, settle);
-        joint_place(tree, t, joints::RIGHT_SHOULDER, limbs.right_arm, torso_cf, right_arm, settle);
-        joint_place(tree, t, joints::LEFT_HIP, limbs.left_leg, torso_cf, left_leg, settle);
-        joint_place(tree, t, joints::RIGHT_HIP, limbs.right_leg, torso_cf, right_leg, settle);
+        let [neck_joint, left_shoulder, right_shoulder, left_hip, right_hip] =
+            torso_joints(tree, limbs.torso);
+        head_cf = joint_place(tree, neck_joint, joints::NECK, head, torso_cf, neck, settle);
+        joint_place(tree, left_shoulder, joints::LEFT_SHOULDER, limbs.left_arm, torso_cf, left_arm, settle);
+        joint_place(
+            tree,
+            right_shoulder,
+            joints::RIGHT_SHOULDER,
+            limbs.right_arm,
+            torso_cf,
+            right_arm,
+            settle,
+        );
+        joint_place(tree, left_hip, joints::LEFT_HIP, limbs.left_leg, torso_cf, left_leg, settle);
+        joint_place(tree, right_hip, joints::RIGHT_HIP, limbs.right_leg, torso_cf, right_leg, settle);
     }
     if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
         place_eyes(tree, head_cf, rig_scale(tree, head), limbs);
@@ -552,6 +592,28 @@ pub fn pose_rig(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, lim
     if let Ok(Some(model)) = tree.parent(root) {
         dress(tree, model, head, limbs);
     }
+}
+
+fn torso_joints(tree: &InstanceTree, torso: InstanceId) -> [Option<InstanceId>; 5] {
+    use joints::*;
+    let names = [NECK, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_HIP, RIGHT_HIP];
+    let children = tree.children(torso).unwrap_or(&[]);
+    if children.len() >= 32 {
+        return names.map(|name| tree.find_first_child(torso, name).ok().flatten());
+    }
+    let mut found = [None; 5];
+    for &child in children {
+        let slot = match tree.name(child) {
+            Ok(NECK) => 0,
+            Ok(LEFT_SHOULDER) => 1,
+            Ok(RIGHT_SHOULDER) => 2,
+            Ok(LEFT_HIP) => 3,
+            Ok(RIGHT_HIP) => 4,
+            _ => continue,
+        };
+        found[slot].get_or_insert(child);
+    }
+    found
 }
 
 fn place_eyes(tree: &mut InstanceTree, head_cf: CFrame, k: f32, limbs: &Limbs) {
