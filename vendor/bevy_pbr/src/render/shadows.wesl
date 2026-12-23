@@ -3,7 +3,7 @@ import package::render::{
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
-        sample_shadow_map, sample_shadow_map_pcss,
+        sample_shadow_map, sample_shadow_map_hardware, sample_shadow_map_pcss,
     }
 };
 
@@ -210,13 +210,7 @@ fn sample_directional_cascade(
         );
     }
 
-    let shadow = sample_shadow_map(
-        light_local.xy,
-        light_local.z,
-        array_index,
-        frag_coord_xy,
-        texel_size,
-    );
+    let shadow = sample_cascade_map(light_local.xy, light_local.z, array_index, frag_coord_xy, texel_size, cascade_index);
 
     // PlayLibre: what moves has a map of its own.
     if (shadow <= 0.0 || any(light_local.xy <= unpack2x16unorm((*cascade).moving.x))
@@ -224,13 +218,30 @@ fn sample_directional_cascade(
         return shadow;
     }
     // Something on its way from one map to the other is in both.
-    return min(shadow, sample_shadow_map(
+    return min(shadow, sample_cascade_map(
         light_local.xy,
         light_local.z,
         array_index + i32((*light).num_cascades),
         frag_coord_xy,
         texel_size,
+        cascade_index,
     ));
+}
+
+fn sample_cascade_map(
+    light_local: vec2<f32>,
+    depth: f32,
+    array_index: i32,
+    frag_coord_xy: vec2<f32>,
+    texel_size: f32,
+    cascade_index: u32,
+) -> f32 {
+@if(SHADOW_FILTER_METHOD_GAUSSIAN) {
+    if (cascade_index > 0u) {
+        return sample_shadow_map_hardware(light_local, depth, array_index);
+    }
+}
+    return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size);
 }
 
 fn fetch_directional_shadow(
