@@ -96,7 +96,7 @@ impl ColourBlindness {
 
 #[derive(Component, Clone, Copy, ShaderType, ExtractComponent)]
 #[extract_app(RenderApp)]
-struct ColourFilter {
+pub(crate) struct ColourFilter {
     r: Vec4,
     g: Vec4,
     b: Vec4,

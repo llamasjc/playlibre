@@ -1,8 +1,9 @@
 use crate::tonemapping::{
     bloom_in_tonemapping, TonemappingBloom, TonemappingBloomTexture, TonemappingLuts,
-    TonemappingPipeline, ViewTonemappingPipeline,
+    TonemappingPipeline, TonemappingToOutput, ViewTonemappingPipeline,
 };
 
+use bevy_camera::{ClearColor, ClearColorConfig};
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -37,7 +38,9 @@ pub fn tonemapping(
         &Tonemapping,
         Option<&TonemappingBloom>,
         Option<&TonemappingBloomTexture>,
+        Option<&TonemappingToOutput>,
     )>,
+    clear_color: Res<ClearColor>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
     gpu_images: Res<RenderAssets<GpuImage>>,
@@ -56,6 +59,7 @@ pub fn tonemapping(
         tonemapping,
         bloom,
         bloom_texture,
+        to_output,
     ) = view.into_inner();
 
     if !tonemapping.is_enabled() {
@@ -73,9 +77,32 @@ pub fn tonemapping(
     let view_uniforms_buffer = &view_uniforms.uniforms;
     let view_uniforms_id = view_uniforms_buffer.buffer().unwrap().id();
 
-    let post_process = target.post_process_write();
-    let source = post_process.source;
-    let destination = post_process.destination;
+    let output = to_output.and_then(|to| {
+        target.out_texture_color_attachment(
+            match to.0 {
+                ClearColorConfig::Default => Some(clear_color.0),
+                ClearColorConfig::Custom(color) => Some(color),
+                ClearColorConfig::None => None,
+            }
+            .map(Into::into),
+        )
+    });
+    let (source, attachment) = match output {
+        Some(output) => (target.main_texture_view(), output),
+        None => {
+            let post_process = target.post_process_write();
+            let attachment = RenderPassColorAttachment {
+                view: post_process.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
+                    store: StoreOp::Store,
+                },
+            };
+            (post_process.source, attachment)
+        }
+    };
 
     let cache = &mut *cache;
     let mut tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
@@ -154,15 +181,7 @@ pub fn tonemapping(
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
-                store: StoreOp::Store,
-            },
-        })],
+        color_attachments: &[Some(attachment)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -176,6 +195,12 @@ pub fn tonemapping(
     {
         let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
 
+        if to_output.is_some()
+            && let Some(viewport) = &camera.viewport
+        {
+            let (at, size) = (viewport.physical_position, viewport.physical_size);
+            render_pass.set_scissor_rect(at.x, at.y, size.x, size.y);
+        }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[view_uniform_offset.offset]);
         render_pass.draw(0..3, 0..1);

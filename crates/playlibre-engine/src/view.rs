@@ -2114,6 +2114,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
     commands.spawn((
         Camera3d::default(),
         bevy::core_pipeline::core_3d::OneMainPass,
+        bevy::render::camera::WindowFormat,
         rig,
         // Lighting's FogStart and FogEnd move this; by default it is too far away to see.
         bevy::pbr::DistanceFog {

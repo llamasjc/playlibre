@@ -56,7 +56,7 @@ pub(crate) struct Rayed;
 
 #[derive(Component, Clone, Copy, ShaderType, ExtractComponent, PartialEq)]
 #[extract_app(RenderApp)]
-struct SunRays {
+pub(crate) struct SunRays {
     sun: Vec4,
 }
 

@@ -790,6 +790,7 @@ pub struct ViewTarget {
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
+    ends_with_tonemapping: bool,
 }
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
@@ -1005,11 +1006,20 @@ impl ViewTarget {
         let Some(out) = &self.out_texture else {
             return false;
         };
-        let main = out.as_main(self.main_textures.a.texture.texture.clone(), clear_color);
+        let main = out.as_main(&self.main_textures.a, clear_color);
         self.main_textures.a = main.clone();
         self.main_textures.b = main;
         self.main_texture_format = out.view_format;
         true
+    }
+
+    /// Asks for tonemapping to write to the output, as the last thing drawn.
+    pub fn end_with_tonemapping(&mut self) {
+        self.ends_with_tonemapping = self.out_texture.is_some();
+    }
+
+    pub fn ends_with_tonemapping(&self) -> bool {
+        self.ends_with_tonemapping
     }
 
     /// The final texture this view will render to, as a color attachment.
@@ -1533,6 +1543,7 @@ pub fn prepare_view_targets(
             main_textures,
             main_texture_format,
             out_texture: out_attachment.cloned(),
+            ends_with_tonemapping: false,
         });
     }
 }

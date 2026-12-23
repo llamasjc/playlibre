@@ -474,6 +474,10 @@ pub struct ExtractedCamera {
 #[derive(Component, Default, Clone, Copy, Debug)]
 pub struct SmallHdr;
 
+/// Keeps the main textures in the window's own format, so that the camera can draw into it.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct WindowFormat;
+
 pub fn extract_cameras(
     mut commands: Commands,
     mut main_pass_formats: ResMut<CameraMainPassTextureFormats>,
@@ -498,6 +502,7 @@ pub fn extract_cameras(
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
                 Has<SmallHdr>,
+                Has<WindowFormat>,
             ),
         )>,
     >,
@@ -547,6 +552,7 @@ pub fn extract_cameras(
             projection,
             no_indirect_drawing,
             small_hdr,
+            window_format,
         ),
     ) in query.iter()
     {
@@ -620,7 +626,13 @@ pub fn extract_cameras(
                             &images,
                             &manual_texture_views,
                         )
-                        .map(|format| normalize_bgra8(target, format))
+                        .map(|format| {
+                            if window_format {
+                                format
+                            } else {
+                                normalize_bgra8(target, format)
+                            }
+                        })
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr
