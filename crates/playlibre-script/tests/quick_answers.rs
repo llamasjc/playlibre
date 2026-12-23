@@ -890,3 +890,57 @@ fn players_time_and_walking_are_answered_as_before() {
     );
     assert_eq!(out, ["1, 0, 0 0, 0, 0", "1, 0, 0 0, 0, 0", "0, 0, 0", "0 false", "true true false"]);
 }
+
+#[test]
+fn members_the_layer_keeps_are_only_announced_where_heard() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = workspace
+        for _, name in { "Quiet", "Heard" } do
+            local frame = Instance.new("Frame")
+            frame.Name = name
+            frame.Parent = gui
+            -- Asking for a member the layer answers doesn't count as listening.
+            print(frame.AbsoluteSize, frame.Interactable)
+        end
+        gui.Heard:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() print("size") end)
+        gui.Heard:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() print("position") end)
+        -- Kept by the layer, on a plain class and on one it makes itself.
+        local value = Instance.new("CFrameValue")
+        value:GetPropertyChangedSignal("Value"):Connect(function() print("value") end)
+        value.Value = CFrame.new(1, 2, 3)
+        local action = Instance.new("InputAction")
+        action:GetPropertyChangedSignal("Enabled"):Connect(function() print("action") end)
+        action.Enabled = false
+        "#,
+    );
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert_eq!(out[2..], ["value", "action"]);
+    let ids: Vec<_> = {
+        let tree = rt.tree().borrow();
+        let gui = tree.find_first_child(tree.workspace(), "ScreenGui").unwrap().unwrap();
+        ["Quiet", "Heard"].map(|name| tree.find_first_child(gui, name).unwrap().unwrap()).to_vec()
+    };
+    let place = |x: f32, w: f32| rt.set_gui_rects(ids.iter().map(|id| (*id, [x, 0.0, w, 10.0])).collect());
+    place(0.0, 10.0);
+    frame(&rt);
+    place(5.0, 10.0);
+    assert_eq!(frame(&rt), ["position"]);
+    place(5.0, 20.0);
+    assert_eq!(frame(&rt), ["size"]);
+}
+
+#[test]
+fn render_steps_run_again_after_all_were_unbound() {
+    let rt = runtime();
+    run(&rt, r#"game:GetService("RunService"):BindToRenderStep("a", 1, function() print("a") end)"#);
+    assert_eq!(frame(&rt), ["a"]);
+    run(&rt, r#"game:GetService("RunService"):UnbindFromRenderStep("a")"#);
+    assert!(frame(&rt).is_empty());
+    run(&rt, r#"game:GetService("RunService"):BindToRenderStep("b", 1, function() print("b") end)"#);
+    assert_eq!(frame(&rt), ["b"]);
+    assert_eq!(frame(&rt), ["b"]);
+}

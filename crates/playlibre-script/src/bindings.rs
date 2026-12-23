@@ -480,6 +480,11 @@ pub(crate) struct Host {
     /// How long each script has run, and how many times it was resumed.
     pub(crate) script_time: RefCell<ScriptTimes>,
     pub(crate) lenient_keys: RefCell<foldhash::HashSet<InstanceId>>,
+    pub(crate) every_step: std::cell::OnceCell<crate::lenient::EveryStep>,
+    /// Whether scripts bound anything to the render step.
+    pub(crate) render_steps: Cell<bool>,
+    /// Whether a script drew on a picture since they were last sent.
+    pub(crate) drawn: Cell<bool>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
@@ -1205,6 +1210,9 @@ pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserDa
 /// running script, or Debris or a tween will still touch it. The rest
 /// can be freed.
 pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
+    if ids.is_empty() {
+        return Default::default();
+    }
     let host = host(lua);
     let connections = host.connections.borrow();
     let running = host.running_scripts.borrow();
@@ -3126,6 +3134,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
         lenient_keys: RefCell::new(Default::default()),
+        every_step: std::cell::OnceCell::new(),
+        render_steps: Cell::new(false),
+        drawn: Cell::new(false),
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),

@@ -2005,6 +2005,9 @@ pub(crate) fn bound_character_actions(lua: &Lua) -> mlua::Result<(bool, bool)> {
         return Ok((false, false));
     };
     let (mut moves, mut jumps) = (false, false);
+    if bound.is_empty() {
+        return Ok((moves, jumps));
+    }
     let tostring: Function = lua.globals().get("tostring")?;
     for pair in bound.pairs::<Value, Table>() {
         let (_, entry) = pair?;
