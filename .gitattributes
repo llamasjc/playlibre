@@ -1,4 +1,4 @@
-# Shaders are edited as text when the app starts, so their line ends stay the
-# same on every system.
-*.wesl text eol=lf
-*.wgsl text eol=lf
+# The same line ends on every system. Shaders, scripts and lists are built
+# into the app from these files and read by it, and git on Windows would
+# otherwise hand the build different ones than Linux and Macs get.
+* text=auto eol=lf

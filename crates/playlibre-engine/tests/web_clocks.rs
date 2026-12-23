@@ -47,8 +47,11 @@ fn clocks_work_in_web_browsers() {
     for name in ["playlibre-engine", "playlibre-script", "playlibre-instance"] {
         scan(&crates.join(name).join("src"), &mut found);
     }
-    for name in ["bevy_ecs", "bevy_pbr", "bevy_render"] {
-        scan(&crates.join("../vendor").join(name).join("src"), &mut found);
+    for entry in std::fs::read_dir(crates.join("../vendor")).unwrap() {
+        let dir = entry.unwrap();
+        if dir.file_name().to_string_lossy().starts_with("bevy_") {
+            scan(&dir.path().join("src"), &mut found);
+        }
     }
     // The app's files the browser player is made of, without their tests.
     let web = crates.join("playlibre-web/src");
