@@ -559,3 +559,82 @@ fn a_class_made_as_another_answers_as_itself() {
     assert_eq!(out[9..18], once);
     assert_eq!(out[18..], ["AWedgePart nil", "true WedgePart"]);
 }
+
+#[test]
+fn small_lists_of_descendants_notice_changes_deep_inside() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local house = Instance.new("Model")
+        for i = 1, 20 do
+            local room = Instance.new("Folder")
+            room.Name = "R" .. i
+            Instance.new("Folder", room).Name = "Deep" .. i
+            room.Parent = house
+        end
+        house.Parent = workspace
+        for _ = 1, 3 do house:GetDescendants() end
+        print(#house:GetDescendants())
+        local deep = Instance.new("Folder", house.R3.Deep3)
+        print(#house:GetDescendants(), #house:GetDescendants())
+        house.R4.Deep4.Parent = house.R3
+        local list = house:GetDescendants()
+        print(#list, table.find(list, house.R3.Deep4) ~= nil)
+        deep:Destroy()
+        print(#house:GetDescendants(), #house:GetDescendants())
+        house.R3.Parent = workspace
+        print(#house:GetDescendants(), #house:GetDescendants())
+        house:Destroy()
+        print(#house:GetDescendants(), #house:GetDescendants())
+        "#,
+    );
+    assert_eq!(out, ["40", "41\t41", "41\ttrue", "40\t40", "37\t37", "0\t0"].map(|s| s.replace('\t', " ")));
+}
+
+#[test]
+fn random_numbers_keep_to_their_range_and_seed() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Random.new(7), Random.new(7)
+        for _ = 1, 500 do
+            local n = a:NextNumber()
+            assert(n == b:NextNumber(0, 1) and n >= 0 and n < 1)
+            local i = a:NextInteger(-3, 4)
+            assert(i == b.NextInteger(b, -3, 4) and i >= -3 and i <= 4 and i % 1 == 0)
+            local m = a:NextNumber(5, 6)
+            assert(m == b:NextNumber(5, 6) and m >= 5 and m < 6)
+        end
+        print(a:Clone():NextNumber() == b:NextNumber())
+        print((pcall(function() return a:NextInteger(2, 1) end)))
+        print((pcall(function() return a:Nope() end)))
+        print(typeof(a:NextUnitVector()))
+        "#,
+    );
+    assert_eq!(out, ["true", "false", "false", "Vector3"]);
+}
+
+#[test]
+fn tables_keyed_by_cells_hold_every_cell() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        for _, step in { 1, 4, 8, 64, 1024, 0.5 } do
+            local cells, count = {}, 0
+            for x = -60, 60 do
+                for z = -60, 60 do cells[(x * 1000003 + z) * step] = x * 1000 + z end
+            end
+            for x = -60, 60 do
+                for z = -60, 60 do assert(cells[(x * 1000003 + z) * step] == x * 1000 + z) end
+            end
+            for _ in cells do count += 1 end
+            assert(cells[61 * step] == nil)
+            print(count)
+        end
+        "#,
+    );
+    assert_eq!(out, ["14641"; 6]);
+}
