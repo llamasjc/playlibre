@@ -221,6 +221,7 @@ fn forward_log(mut engine: NonSendMut<EngineState>) {
 fn draw_emoji(mut contexts: bevy_egui::EguiContexts) {
     if let Ok(ctx) = contexts.ctx_mut() {
         emoji::paint(ctx);
+        gui_pieces::check_fonts(ctx);
     }
 }
 
