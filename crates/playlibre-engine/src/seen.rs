@@ -21,11 +21,13 @@ use bevy::camera::visibility::{
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::system::SystemChangeTick;
-use bevy::light::{NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
+use bevy::light::{Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
 use bevy::math::{Affine3A, Vec4};
+use bevy::pbr::MovingShadows;
 use bevy::prelude::*;
 
 use crate::moving::changed;
+use crate::shadow_hold::Casters;
 
 /// Parts looked at together: a run where all are hidden is passed over.
 const RUN: usize = 64;
@@ -565,6 +567,8 @@ type Sun = (
     &'static mut CascadesVisibleEntities,
     Option<&'static RenderLayers>,
     Entity,
+    Option<&'static Cascades>,
+    Has<MovingShadows>,
 );
 
 type Caster = (
@@ -785,12 +789,13 @@ fn look_from_the_sun(
     mut things: ParamSet<(Query<Caster, Casting>, Query<&mut ViewVisibility, Without<NoCpuCulling>>)>,
     ranges: Option<Res<VisibleEntityRanges>>,
     mut scratch: Local<Scratch>,
+    mut casters: Option<ResMut<Casters>>,
 ) {
     let seen = &mut *seen;
     let scratch = &mut *scratch;
     let mut casts = std::mem::take(&mut seen.casts);
     let everywhere = RenderLayers::default();
-    for (light, frusta, mut visible, mask, sun) in &mut suns {
+    for (light, frusta, mut visible, mask, sun, turns, split) in &mut suns {
         visible.entities.retain(|view, _| frusta.frusta.contains_key(view));
         if !light.shadow_maps_enabled || !seen.has(sun) {
             visible.entities.clear();
@@ -801,9 +806,26 @@ fn look_from_the_sun(
         for (view, cascades) in &frusta.frusta {
             let count = cascades.len();
             let lists = visible.entities.entry(*view).or_default();
-            if lists.len() != count {
+            // What moves is in lists of its own, after the others.
+            let mut casters = casters.as_deref_mut().filter(|_| split);
+            let pieces = if casters.is_some() { count * 2 } else { count };
+            let mut held = Vec::new();
+            if let Some(casters) = &mut casters {
+                held = casters.lists.remove(&(sun, *view)).unwrap_or_default();
+                held.resize_with(count, Default::default);
+            }
+            let mut waiting = vec![false; count];
+            let mut areas = vec![(Vec2::INFINITY, Vec2::NEG_INFINITY); count];
+            let axes = |n: usize| {
+                let turn = turns.and_then(|t| t.cascades.get(view)?.get(n));
+                turn.map_or((Vec3::X, Vec3::Y), |t| {
+                    (t.world_from_cascade.x_axis.truncate(), t.world_from_cascade.y_axis.truncate())
+                })
+            };
+            let axes: Vec<(Vec3, Vec3)> = (0..count).map(axes).collect();
+            if lists.len() != pieces {
                 lists.clear();
-                lists.resize(count, VisibleMeshEntities::default());
+                lists.resize(pieces, VisibleMeshEntities::default());
             }
             let mut lists: Vec<&mut Vec<Entity>> = lists.iter_mut().map(|list| &mut list.entities).collect();
             let cast = casts.entry((sun, *view)).or_default();
@@ -814,14 +836,14 @@ fn look_from_the_sun(
             scratch.planes.extend(
                 cascades.iter().map(|frustum| [0, 1, 2, 3, 5].map(|n| frustum.half_spaces[n].normal_d())),
             );
-            scratch.size(count);
+            scratch.size(pieces);
             let mut n = 0;
             for (entities, shown, states, layers, boxes, places, ranged, uncut) in
                 things.p0().contiguous_iter().into_iter().flatten()
             {
                 let balls = seen.balls.of(entities);
                 let table = balls.filter(|_| !uncut);
-                let runs = cast.runs(n, entities, count, &mut scratch.gone);
+                let runs = cast.runs(n, entities, pieces, &mut scratch.gone);
                 n += 1;
                 for (r, marks) in runs.iter_mut().enumerate() {
                     let from = r * RUN;
@@ -882,6 +904,31 @@ fn look_from_the_sun(
                     for (sure, unsure) in scratch.sure.iter_mut().zip(&scratch.unsure) {
                         *sure |= unsure;
                     }
+                    if let Some(casters) = &casters {
+                        let any = scratch.sure.iter().fold(0, |all, b| all | b);
+                        let moving =
+                            bits(any).filter(|at| casters.moves(run[*at])).fold(0, |all, at| all | 1 << at);
+                        for i in 0..count {
+                            let on = scratch.sure[i];
+                            let late = bits(on & !moving)
+                                .filter(|at| !held[i].holds(run[*at]))
+                                .fold(0, |all, at| all | 1 << at);
+                            waiting[i] |= late != 0;
+                            let apart = on & moving | late;
+                            scratch.sure[i] = on & !apart;
+                            scratch.sure.push(apart);
+                            let (low, high) = &mut areas[i];
+                            for at in bits(apart) {
+                                let fitted = boxes.zip(places).filter(|_| !uncut);
+                                let (center, radius) = fitted
+                                    .map_or((Vec3::ZERO, f32::INFINITY), |(b, p)| {
+                                        ball(&b[from + at], &p[from + at].affine())
+                                    });
+                                let at = Vec2::new(axes[i].0.dot(center), axes[i].1.dot(center));
+                                (*low, *high) = (low.min(at - radius), high.max(at + radius));
+                            }
+                        }
+                    }
                     let fresh =
                         marks.mark((run, same, stamp), &scratch.sure, &mut scratch.gone, &mut scratch.new);
                     for at in bits(fresh) {
@@ -892,6 +939,13 @@ fn look_from_the_sun(
                 }
             }
             cast.finish(n, &mut lists, (&mut scratch.gone, &mut scratch.new, &mut scratch.merged));
+            if let Some(casters) = casters {
+                for (n, held) in held.iter_mut().enumerate() {
+                    let (low, high) = areas[n];
+                    held.found(lists[n], waiting[n], (low.x <= high.x).then_some((low, high)), axes[n]);
+                }
+                casters.lists.insert((sun, *view), held);
+            }
             for list in lists {
                 list.iter().for_each(|entity| seen.add(*entity));
             }

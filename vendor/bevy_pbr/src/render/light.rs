@@ -32,7 +32,7 @@ use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     MaterialProperties,
 };
-use bevy_math::{ops, proj, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
+use bevy_math::{ops, proj, Mat4, UVec2, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
 use bevy_mesh::{Mesh3d, MeshVertexBufferLayoutRef};
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
@@ -107,6 +107,16 @@ pub struct ExtractedRectLight {
     pub transform: GlobalTransform,
 }
 
+/// PlayLibre: put on a directional light, this gives each cascade a second map.
+/// The light's visible entities then have a list for each cascade's first map,
+/// followed by a list for each second one.
+#[derive(Component, Clone, Debug, Default)]
+pub struct MovingShadows {
+    /// For each view, the part of each second map that has anything in it:
+    /// the corners in texture coordinates, both packed by `pack2x16unorm`.
+    pub areas: EntityHashMap<Vec<UVec2>>,
+}
+
 #[derive(Component, Debug)]
 #[require(DirectionalLightViewEntities)]
 pub struct ExtractedDirectionalLight {
@@ -124,11 +134,23 @@ pub struct ExtractedDirectionalLight {
     pub cascade_shadow_config: CascadeShadowConfig,
     pub cascades: EntityHashMap<Vec<Cascade>>,
     pub frusta: EntityHashMap<Vec<Frustum>>,
+    /// See [`MovingShadows`].
+    pub moving: Option<EntityHashMap<Vec<UVec2>>>,
     pub soft_shadow_size: Option<f32>,
     /// True if this light is using two-phase occlusion culling.
     pub occlusion_culling: bool,
     pub sun_disk_angular_size: f32,
     pub sun_disk_intensity: f32,
+}
+
+impl ExtractedDirectionalLight {
+    fn maps_per_cascade(&self) -> usize {
+        if self.moving.is_some() {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 // NOTE: These must match the bit flags in bevy_pbr/src/render/mesh_view_types.wesl!
@@ -152,6 +174,7 @@ pub struct GpuDirectionalCascade {
     clip_from_world: Mat4,
     texel_size: f32,
     far_bound: f32,
+    moving: UVec2,
 }
 
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
@@ -398,6 +421,7 @@ pub fn extract_lights(
                 Option<&VolumetricLight>,
                 Has<OcclusionCulling>,
                 Option<&SunDisk>,
+                Option<&MovingShadows>,
             ),
             (
                 Without<SpotLight>,
@@ -752,6 +776,7 @@ pub fn extract_lights(
         volumetric_light,
         occlusion_culling,
         sun_disk,
+        moving_shadows,
     ) in &directional_lights
     {
         if !view_visibility.get() {
@@ -806,7 +831,8 @@ pub fn extract_lights(
             for (main_auxiliary_entity, visible_mesh_entities_list) in
                 visible_entities.entities.iter()
             {
-                for subview_index in 0..(cascade_config.bounds.len() as u32) {
+                let maps = if moving_shadows.is_some() { 2 } else { 1 };
+                for subview_index in 0..(cascade_config.bounds.len() as u32 * maps) {
                     let retained_view_entity = RetainedViewEntity {
                         main_entity: MainEntity::from(main_entity),
                         auxiliary_entity: (*main_auxiliary_entity != Entity::PLACEHOLDER)
@@ -881,6 +907,13 @@ pub fn extract_lights(
             cascade_shadow_config: cascade_config.clone(),
             cascades: extracted_cascades,
             frusta: extracted_frusta,
+            moving: moving_shadows.map(|moving| {
+                moving
+                    .areas
+                    .iter()
+                    .filter_map(|(view, areas)| Some((**mapper.get(*view).ok()?, areas.clone())))
+                    .collect()
+            }),
             occlusion_culling,
             sun_disk_angular_size: sun_disk.unwrap_or_default().angular_size,
             sun_disk_intensity: sun_disk.unwrap_or_default().intensity,
@@ -1458,11 +1491,12 @@ pub fn prepare_lights(
         for light_entity in directional_light_entities.iter() {
             let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
             if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
-                num_directional_cascades_for_this_view += light
-                    .cascade_shadow_config
-                    .bounds
-                    .len()
-                    .min(MAX_CASCADES_PER_LIGHT);
+                num_directional_cascades_for_this_view += light.maps_per_cascade()
+                    * light
+                        .cascade_shadow_config
+                        .bounds
+                        .len()
+                        .min(MAX_CASCADES_PER_LIGHT);
             }
         }
 
@@ -1795,7 +1829,8 @@ pub fn prepare_lights(
                     .len()
                     .min(MAX_CASCADES_PER_LIGHT);
 
-                if num_directional_cascades_enabled_for_this_view + cascades
+                if num_directional_cascades_enabled_for_this_view
+                    + cascades * light.maps_per_cascade()
                     <= max_texture_array_layers
                 {
                     flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED;
@@ -1834,7 +1869,8 @@ pub fn prepare_lights(
                     .and_then(|index| index.try_into().ok())
                     .unwrap_or(u32::MAX),
             };
-            num_directional_cascades_enabled_for_this_view += num_cascades;
+            num_directional_cascades_enabled_for_this_view +=
+                num_cascades * light.maps_per_cascade();
         }
 
         let mut ambient_light_flags = AmbientLightFlags::NONE;
@@ -1929,30 +1965,41 @@ pub fn prepare_lights(
                 .iter()
                 .take(MAX_CASCADES_PER_LIGHT);
 
+            let areas = light.moving.as_ref().and_then(|moving| moving.get(&entity));
+            let num_cascades = gpu_light.num_cascades as usize;
+            // The second maps come after all the first ones.
             let iter = cascades
                 .zip(frusta)
-                .zip(&light.cascade_shadow_config.bounds);
+                .zip(&light.cascade_shadow_config.bounds)
+                .cycle()
+                .take(num_cascades * light.maps_per_cascade());
+            let maps = num_cascades * light.maps_per_cascade();
 
             let light_view_entities = light_view_entities.entry(entity).or_insert_with(|| {
-                (0..iter.len())
+                (0..maps)
                     .map(|_| commands.spawn_empty().id())
                     .collect()
             });
-            if light_view_entities.len() != iter.len() {
+            if light_view_entities.len() != maps {
                 let entities = mem::take(light_view_entities);
                 despawn_entities(&mut commands, entities);
-                light_view_entities.extend((0..iter.len()).map(|_| commands.spawn_empty().id()));
+                light_view_entities.extend((0..maps).map(|_| commands.spawn_empty().id()));
             }
 
             for (cascade_index, (((cascade, frustum), bound), view_light_entity)) in
                 iter.zip(light_view_entities.iter().copied()).enumerate()
             {
-                gpu_lights.directional_lights[light_index].cascades[cascade_index] =
-                    GpuDirectionalCascade {
-                        clip_from_world: cascade.clip_from_world,
-                        texel_size: cascade.texel_size,
-                        far_bound: *bound,
-                    };
+                if cascade_index < num_cascades {
+                    gpu_lights.directional_lights[light_index].cascades[cascade_index] =
+                        GpuDirectionalCascade {
+                            clip_from_world: cascade.clip_from_world,
+                            texel_size: cascade.texel_size,
+                            far_bound: *bound,
+                            moving: areas
+                                .and_then(|areas| areas.get(cascade_index).copied())
+                                .unwrap_or_default(),
+                        };
+                }
 
                 let depth_texture_view =
                     directional_light_depth_texture

@@ -7,7 +7,7 @@
 //!
 //! `cargo test --release -p playlibre-engine --test render_cost -- --ignored --nocapture`
 //!
-//! `RC_FPS=1000` counts frames as that short, `RC_LIGHTS=200` adds lamps, `RC_WALK=1` moves the camera.
+//! `RC_FPS=1000` counts frames as that short, `RC_LIGHTS=200` adds lamps, `RC_WALK=1` moves the camera, `RC_MOVE=200` adds parts that move.
 //! `RC_SHOT=view.png` also saves what the view drew, `RC_FRAMES=240` draws
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
 //! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, `RC_PASSES=1` prints each render pass's time, and `RC_STAGES=1` prints the processor time of each drawing stage.
@@ -21,7 +21,7 @@ use bevy::render::render_resource::TextureFormat;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin};
-use playlibre_instance::{ClassKind, InstanceTree, NormalId, Property, PropertyValue};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, NormalId, Property, PropertyValue};
 
 /// A PNG of `side` by `side` pixels, made from `pixel`.
 fn png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -189,7 +189,33 @@ fn map(dir: &std::path::Path) -> InstanceTree {
         tree.set_parent(light, Some(part)).unwrap();
         tree.set(light, Property::Range, PropertyValue::Number(24.0)).unwrap();
     }
+    let movers: usize = std::env::var("RC_MOVE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for m in 0..movers {
+        let part = tree.create(ClassKind::Part, "Mover").unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        tree.set(
+            part,
+            Property::Position,
+            v((m % 20) as f32 * 9.0 - 60.0, 5.0, (m / 20) as f32 * 9.0 - 40.0),
+        )
+        .unwrap();
+        tree.set(part, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    }
     tree
+}
+
+/// Moves the parts added by `RC_MOVE` up and down.
+fn sway(engine: NonSend<EngineState>, time: Res<Time>, mut parts: Local<Option<Vec<InstanceId>>>) {
+    let mut tree = engine.tree.borrow_mut();
+    let parts = parts.get_or_insert_with(|| {
+        let ws = tree.workspace();
+        tree.children(ws).unwrap().iter().copied().filter(|p| tree.name(*p).unwrap() == "Mover").collect()
+    });
+    for part in parts {
+        let Ok(PropertyValue::Vec3(mut at)) = tree.get(*part, Property::Position) else { continue };
+        at.y = 5.0 + (time.elapsed_secs() * 2.0 + at.x).sin() * 3.0;
+        tree.set(*part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+    }
 }
 
 /// The memory the process holds now, in MiB (the software renderer's
@@ -234,7 +260,7 @@ fn a_decorated_map_draws_cheaply() {
         )
     })
     .add_plugins((EnginePlugin, RenderPlugin))
-    .add_systems(Update, aim_off_screen);
+    .add_systems(Update, (aim_off_screen, sway));
     if std::env::var_os("RC_PASSES").is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }

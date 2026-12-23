@@ -1879,7 +1879,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         },
         Transform::from_xyz(-18.0, 16.0, 24.0).with_rotation(rig.rotation()),
     ));
-    commands.spawn((
+    let mut sun = commands.spawn((
         Sun,
         bevy::camera::visibility::RenderLayers::from_layers(&[0, SHADOW_LAYER]),
         DirectionalLight {
@@ -1900,6 +1900,9 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         .build(),
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    if !WEBGL {
+        sun.insert(bevy::pbr::MovingShadows::default());
+    }
     if !WEBGL {
         commands.spawn((
             SkyFill,
