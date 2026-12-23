@@ -27,6 +27,8 @@ struct DirectionalCascade {
     clip_from_world: mat4x4<f32>,
     texel_size: f32,
     far_bound: f32,
+    // The used part of the second map, see `MovingShadows`.
+    moving: vec2<u32>,
 }
 
 struct DirectionalLight {

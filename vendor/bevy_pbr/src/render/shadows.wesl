@@ -210,13 +210,27 @@ fn sample_directional_cascade(
         );
     }
 
-    return sample_shadow_map(
+    let shadow = sample_shadow_map(
         light_local.xy,
         light_local.z,
         array_index,
         frag_coord_xy,
         texel_size,
     );
+
+    // PlayLibre: what moves has a map of its own.
+    if (shadow <= 0.0 || any(light_local.xy <= unpack2x16unorm((*cascade).moving.x))
+            || any(light_local.xy >= unpack2x16unorm((*cascade).moving.y))) {
+        return shadow;
+    }
+    // Something on its way from one map to the other is in both.
+    return min(shadow, sample_shadow_map(
+        light_local.xy,
+        light_local.z,
+        array_index + i32((*light).num_cascades),
+        frag_coord_xy,
+        texel_size,
+    ));
 }
 
 fn fetch_directional_shadow(
