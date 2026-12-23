@@ -67,6 +67,7 @@ const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
+#[extract_component_filter(Changed<HighlightPiece>)]
 pub(crate) struct HighlightPiece {
     occluded: bool,
 }
@@ -97,6 +98,12 @@ struct Kept {
     /// Each highlight in its slot, whether it is hidden behind things, and
     /// its parts.
     slots: Vec<(InstanceId, bool, Vec<InstanceId>)>,
+    /// What each highlight is on, and everything in that.
+    targets: Vec<(InstanceId, bool, InstanceId)>,
+    members: HashSet<InstanceId>,
+    /// Where the log of instances put somewhere else was read up to.
+    arranged_epoch: u64,
+    arranged: usize,
     /// The highlights and their parts, and the parts' drawn entities.
     watched: HashSet<InstanceId>,
     drawn: EntityHashSet,
@@ -228,29 +235,62 @@ fn sync_highlights(
     }
 
     // Nothing the pieces were made from changed: keep them as they are.
-    // (The parts are looked for every time: a busy game moves something in
-    // the tree every frame.)
-    let slots: Vec<(InstanceId, bool, Vec<InstanceId>)> = wanted
-        .iter()
-        .map(|&(id, _, _, occluded, target)| {
+    let at = std::ptr::from_ref(&*tree) as usize;
+    let targets: Vec<(InstanceId, bool, InstanceId)> =
+        wanted.iter().map(|&(id, _, _, occluded, target)| (id, occluded, target)).collect();
+    // The parts are the same as long as nothing went in or out of what the
+    // highlights are on. (A busy game puts something somewhere every frame.)
+    let (arranged_epoch, arranged) = tree.arranged_since(kept.arranged);
+    let still_there = kept.valid
+        && kept.tree == at
+        && kept.arranged_epoch == arranged_epoch
+        && kept.targets == targets
+        && !arranged.iter().any(|&id| {
+            let mut next = (!targets.is_empty()).then_some(id);
+            while let Some(id) = next {
+                if kept.members.contains(&id) {
+                    return true;
+                }
+                next = tree.parent(id).ok().flatten();
+            }
+            false
+        });
+    let arranged = tree.arranged_len();
+    let slots: Vec<(InstanceId, bool, Vec<InstanceId>)> = if still_there {
+        std::mem::take(&mut kept.slots)
+    } else {
+        let parts_of = |&(id, occluded, target): &(InstanceId, bool, InstanceId)| {
             let mut parts =
                 if tree.class(target).is_ok_and(|c| c.is_physical()) { vec![target] } else { Vec::new() };
             parts.extend(tree.descendants_of_class(target, ClassKind::Part));
             (id, occluded, parts)
-        })
-        .collect();
-    let at = std::ptr::from_ref(&*tree) as usize;
+        };
+        targets.iter().map(parts_of).collect()
+    };
     let (epoch, touched) = tree.touched_since(kept.read);
     let read = tree.touched_len();
     let same = kept.valid
         && kept.tree == at
         && kept.epoch == epoch
-        && kept.slots == slots
+        && (still_there || kept.slots == slots)
         && !touched.iter().any(|id| kept.watched.contains(id))
         && !changes.of(PLACE | MESH | SHAPE | FILE | SURFACE).any(|e| kept.drawn.contains(&e))
         && !kept.undrawn.iter().any(|p| entities.as_ref().is_some_and(|e| e.0.contains_key(p)));
     kept.read = read;
+    if !still_there {
+        kept.members.clear();
+        for &(_, _, target) in &targets {
+            kept.members.insert(target);
+            let _ = tree.visit_descendants(target, |id| {
+                kept.members.insert(id);
+            });
+        }
+    }
+    kept.arranged = arranged;
+    kept.arranged_epoch = tree.arranged_epoch();
+    kept.targets = targets;
     if same {
+        kept.slots = slots;
         return;
     }
     let mut watched: HashSet<InstanceId> = HashSet::new();
@@ -330,7 +370,16 @@ fn sync_highlights(
         commands.entity(*entity).despawn();
         false
     });
-    *kept = Kept { tree: at, epoch, read, slots, watched, drawn: watched_drawn, undrawn, valid: true };
+    *kept = Kept {
+        tree: at,
+        epoch,
+        slots,
+        watched,
+        drawn: watched_drawn,
+        undrawn,
+        valid: true,
+        ..std::mem::take(&mut *kept)
+    };
 }
 
 fn extract(
@@ -889,6 +938,21 @@ mod tests {
             t.set(p, Property::Anchored, PropertyValue::Bool(true)).unwrap();
             t.set_parent(p, Some(model)).unwrap();
         }
+        run(&mut app, 3);
+        assert_eq!(pieces(&mut app).len(), 21);
+
+        // A part that leaves the model, and a model that comes in with one.
+        let inner = {
+            let mut t = tree.borrow_mut();
+            t.set_parent(parts[5], Some(ws)).unwrap();
+            let inner = t.create(ClassKind::Model, "Inner").unwrap();
+            t.set_parent(inner, Some(ws)).unwrap();
+            t.set_parent(parts[5], Some(inner)).unwrap();
+            inner
+        };
+        run(&mut app, 3);
+        assert_eq!(pieces(&mut app).len(), 20);
+        tree.borrow_mut().set_parent(inner, Some(model)).unwrap();
         run(&mut app, 3);
         assert_eq!(pieces(&mut app).len(), 21);
 

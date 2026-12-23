@@ -127,7 +127,7 @@ struct Settings {
     /// Particles move along with what they came from (LockedToPart).
     locked: bool,
     /// The picture each particle shows (Texture), if any.
-    picture: Option<String>,
+    picture: Option<std::sync::Arc<str>>,
     flipbook: Flipbook,
     /// Starting turn and turning speed in degrees (Rotation, RotSpeed).
     rotation: (f32, f32),
@@ -317,6 +317,25 @@ fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<((Vec3, Vec3, Qu
     Some(((pos, half, rot), rot * Vec3::Y))
 }
 
+/// The revisions of an emitter and of everything that says where it is, and
+/// the wind.
+type SettingsKey = ([u64; 4], [u32; 3]);
+
+/// What [`settings`] come out the same for. (A revision is never used twice,
+/// so another parent shows too.)
+fn settings_key(tree: &InstanceTree, id: InstanceId, wind: Vec3) -> SettingsKey {
+    let mut revisions = [0; 4];
+    let mut next = Some(id);
+    for revision in &mut revisions {
+        let Some(id) = next else { break };
+        *revision = tree.revision(id).unwrap_or(0);
+        // An emitter is on a part, or on an attachment on one.
+        let above = *revision != 0 && tree.class(id).is_ok_and(|c| !c.is_physical());
+        next = above.then(|| tree.parent(id).ok().flatten()).flatten();
+    }
+    (revisions, wind.to_array().map(f32::to_bits))
+}
+
 fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -> Option<Settings> {
     let parent = tree.parent(id).ok()??;
     let ((centre, half, rot), up) = origin_of(tree, parent)?;
@@ -361,7 +380,7 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind, wind: Vec3) -
                 locked,
                 picture: match tree.get_extra(id, "Texture") {
                     Ok(Some(playlibre_instance::PropertyValue::String(t))) if !t.trim().is_empty() => {
-                        Some(t.trim().to_owned())
+                        Some(t.trim().into())
                     }
                     _ => None,
                 },
@@ -489,6 +508,8 @@ struct Emitter {
     rng: u64,
     /// Where it emitted from last frame, for particles locked to it.
     last: Option<(Vec3, Quat)>,
+    /// What it does, and what that was read from (see [`settings_key`]).
+    settings: Option<(SettingsKey, Settings)>,
 }
 
 impl Emitter {
@@ -505,6 +526,7 @@ impl Emitter {
             carry: 0.0,
             rng: seed | 1,
             last: None,
+            settings: None,
         }
     }
 
@@ -673,7 +695,12 @@ fn update_particles(
                 }
                 continue;
             }
-            let Some(s) = settings(&tree, id, class, wind) else { continue };
+            // (Reading what it does takes far longer than most emitters'
+            // particles do, and it hardly ever changes.)
+            let key = settings_key(&tree, id, wind);
+            let kept = emitter.settings.take().filter(|(of, _)| *of == key).map(|(_, s)| s);
+            let Some(s) = kept.or_else(|| settings(&tree, id, class, wind)) else { continue };
+            let s = &emitter.settings.insert((key, s)).1.clone();
             let dt = dt * s.pace;
             let (centre, _, rot) = s.origin;
             let carried = match emitter.last.replace((centre, rot)) {
