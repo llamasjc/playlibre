@@ -170,6 +170,8 @@ impl Build {
         if cfg!(debug_assertions) {
             config.define("LUAU_ENABLE_ASSERT", None);
         } else {
+            // Luau checks itself all the time unless told that this is a release.
+            config.define("NDEBUG", None);
             // this flag allows compiler to lower sqrt() into a single CPU instruction
             config.flag_if_supported("-fno-math-errno");
         }

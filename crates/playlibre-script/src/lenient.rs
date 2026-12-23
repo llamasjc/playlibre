@@ -880,16 +880,51 @@ pub(crate) fn index(
         }
     }
     let kept = crate::bindings::host(lua).tree.borrow().get_extra(id, key).ok().flatten();
+    let other = (api_name != names::class_name(class)).then_some(api_name.as_str());
     if let Some(kept) = kept {
+        if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_)) {
+            note_plain(lua, &api_name, key, &groups(lua, class, other)?)?;
+        }
         return crate::reflection::extra_to_lua(lua, &api_name, key, kept).map(Some);
     }
-    let other = (api_name != names::class_name(class)).then_some(api_name.as_str());
-    if let Some(found) =
-        lookup(lua, instance_key(lua, id), Value::UserData(obj), key, groups(lua, class, other)?)?
-    {
+    let groups = groups(lua, class, other)?;
+    if let Some(found) = lookup(lua, instance_key(lua, id), Value::UserData(obj), key, groups.clone())? {
+        if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_)) {
+            note_plain(lua, &api_name, key, &groups)?;
+        }
         return Ok(Some(found));
     }
+    note_plain(lua, &api_name, key, &groups)?;
     crate::reflection::default_value(lua, &api_name, key)
+}
+
+/// Remembers what member `key` of `class` starts as, when it is a plain
+/// number or boolean the class database knows and the layer does nothing
+/// more with: then it reads as what is kept on the instance or else that,
+/// without asking the layer.
+fn note_plain(lua: &Lua, class: &str, key: &str, groups: &Table) -> mlua::Result<()> {
+    let fast = &crate::bindings::host(lua).fast;
+    if fast.knows_plain(class, key) {
+        return Ok(());
+    }
+    let plain = |value| match value {
+        Value::Boolean(b) => Some(PropertyValue::Bool(b)),
+        Value::Number(n) => Some(PropertyValue::Number(n)),
+        Value::Integer(n) => Some(PropertyValue::Number(n as f64)),
+        _ => None,
+    };
+    let mut start = crate::reflection::default_value(lua, class, key)?.and_then(plain);
+    if start.is_some() {
+        let (more, value): (bool, Value) =
+            layer(lua)?.get::<Function>("plain_start")?.call((groups.clone(), key))?;
+        if more {
+            start = None;
+        } else if !value.is_nil() {
+            start = plain(value);
+        }
+    }
+    fast.note_plain(class, key, start);
+    Ok(())
 }
 
 /// Sets `key` on an instance through the layer; false when neither it nor
@@ -925,6 +960,8 @@ pub(crate) fn new_index(
             return Ok(true);
         }
         let _ = host.tree.borrow_mut().set_extra(id, key, None);
+        // From here on some instance's value is with the layer.
+        host.fast.note_plain(&api_name, key, None);
     }
     store(lua, instance_key(lua, id), Value::UserData(obj), key, value, groups, in_database)
 }
