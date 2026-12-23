@@ -1122,6 +1122,8 @@ pub(crate) struct Hosting {
     /// Who a connection really is, for connections through an internet
     /// tunnel (see [`PlaySession::set_guest_lookup`]).
     who: Option<GuestLookup>,
+    /// See [`PlaySession::set_user_id_lookup`].
+    user_ids: Option<UserIdLookup>,
     /// Whether computers on the network may join by address while there is
     /// a tunnel (see [`PlaySession::allow_network_joins`]).
     network_joins: bool,
@@ -1154,6 +1156,24 @@ impl Drop for Hosting {
 /// the address it connects from), when something can vouch for it.
 pub type GuestLookup = Box<dyn Fn(SocketAddr) -> Option<String> + Send + Sync>;
 
+/// How many messages a player may send while their `UserId` is asked for.
+const MAX_BEFORE_IN: usize = 2000;
+
+/// The `UserId` of a proved player, as a [`UserIdLookup`] knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownUserId {
+    /// Still being asked for: the player waits a moment to come in.
+    Asking,
+    Is(i64),
+    /// The key belongs to nobody any more (their account moved to another
+    /// one), so the player gets a number as an unknown one does.
+    Nobody,
+}
+
+/// Says the `UserId` of the player with a proved id. Asked every step while
+/// they wait to come in, so it must not block.
+pub type UserIdLookup = Box<dyn Fn(&str) -> KnownUserId + Send + Sync>;
+
 pub type LogAccess = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Someone removed from a hosted game.
@@ -1177,6 +1197,8 @@ struct Peer {
     /// Where they connected from, and their player id when it was proved.
     from: Option<SocketAddr>,
     account: Option<String>,
+    /// Their hello and what came after it, while their `UserId` is asked for.
+    waiting: Vec<(Json, bool)>,
     queue: VecDeque<Out>,
     /// Events and answers kept back while the connection is behind.
     held: Vec<Out>,
@@ -1250,6 +1272,7 @@ impl Peer {
             files: Allowance::new(FILES_PER_SECOND, FILES_BURST, now),
             asks: Vec::new(),
             warned: false,
+            waiting: Vec::new(),
             stream: Replicator { split_motion: true, ..Replicator::default() },
             stream_requests: Vec::new(),
             reach: 0.0,
@@ -3815,6 +3838,7 @@ impl PlaySession {
             teleports: Vec::new(),
             banned: Vec::new(),
             who: None,
+            user_ids: None,
             network_joins: true,
             silence: SILENCE_LIMIT,
             log_access: None,
@@ -4167,6 +4191,14 @@ impl PlaySession {
         }
     }
 
+    /// While hosting: how to find the `UserId` of a player whose id is
+    /// proved. Without it, it comes from their key alone.
+    pub fn set_user_id_lookup(&mut self, lookup: UserIdLookup) {
+        if let Link::Host(host) = &mut self.link {
+            host.user_ids = Some(lookup);
+        }
+    }
+
     pub fn set_log_access(&mut self, access: LogAccess) {
         if let Link::Host(host) = &mut self.link {
             host.log_access = Some(access);
@@ -4401,12 +4433,29 @@ impl PlaySession {
         };
         let mut playing = host.peers.iter().filter(|p| p.player.is_some() && !p.conn.closed).count();
         for peer in &mut host.peers {
-            let mut arrived: Vec<(Json, bool)> =
-                peer.conn.receive().into_iter().map(|m| (m, false)).collect();
+            let mut arrived = std::mem::take(&mut peer.waiting);
+            arrived.extend(peer.conn.receive().into_iter().map(|m| (m, false)));
             arrived.extend(std::mem::take(&mut peer.fast_in).into_iter().map(|m| (m, true)));
             let mut moved = false;
-            for (message, by_datagram) in arrived {
+            let mut arrived = arrived.into_iter();
+            while let Some((message, by_datagram)) = arrived.next() {
                 let kind = message.get("t").and_then(Json::as_str).unwrap_or("");
+                let mut known = None;
+                if peer.player.is_none()
+                    && kind == "hello"
+                    && let Some(user_ids) = &host.user_ids
+                    && let Some(account) = peer.from.and_then(|from| host.who.as_ref()?(from))
+                {
+                    known = Some(user_ids(&account));
+                    if known == Some(KnownUserId::Asking) {
+                        peer.waiting.push((message, by_datagram));
+                        peer.waiting.extend(arrived);
+                        if peer.waiting.len() > MAX_BEFORE_IN {
+                            peer.conn.closed = true;
+                        }
+                        break;
+                    }
+                }
                 // Only moves and unreliable events come by datagram (and
                 // hellos, which only say the lane works).
                 if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire" | "pm")) {
@@ -4487,9 +4536,10 @@ impl PlaySession {
                         peer.asked = name.clone();
                         peer.conn.keeps_alive = message.get("ka").and_then(Json::as_bool) == Some(true);
                         // Players with a proved key keep their UserId from server to server.
-                        let user_id = match &peer.account {
-                            Some(account) => crate::session::user_id_for_key(account),
-                            None => self.next_user_id(),
+                        let user_id = match (known, &peer.account) {
+                            (Some(KnownUserId::Is(user_id)), _) => user_id,
+                            (None, Some(account)) => crate::session::user_id_for_key(account),
+                            _ => self.next_user_id(),
                         };
                         if let Some(join) = message.get("join").filter(|j| j.to_string().len() <= 80 * 1024) {
                             self.runtime.set_join_data(user_id, crate::session::join_data_of(join));

@@ -242,7 +242,7 @@ fn serve_once(
                 private_server_id: flags.get("--access-code").unwrap_or_default().to_owned(),
                 private_server_owner_id: flags
                     .get("--private-owner")
-                    .map_or(0, playlibre_engine::session::user_id_for_key),
+                    .map_or(0, |owner| hub_client(&hub).user_id_or_first(owner)),
                 ..who
             });
             (game, text, key, Some(id))
@@ -320,6 +320,14 @@ fn starters() -> Result<(), String> {
     Ok(())
 }
 
+/// The Hub this server uses, or the usual one.
+fn hub_client(hub: &HubUse) -> HubClient {
+    match hub {
+        HubUse::At(address) => HubClient::new(address),
+        HubUse::None => HubClient::new(&playlibre_hub::hub_address()),
+    }
+}
+
 /// A game's title and saved place by its id: a starter game, or a published
 /// one fetched from the Hub (its start place, or `place`), and which game
 /// and place it is for its scripts.
@@ -330,11 +338,7 @@ fn game_by_id(
     identity: &Identity,
 ) -> Result<(String, String, playlibre_script::GameIdentity, Option<i64>), String> {
     // From the Hub even when this server isn't listed on it.
-    let address = match hub {
-        HubUse::At(address) => address.clone(),
-        HubUse::None => playlibre_hub::hub_address(),
-    };
-    let client = HubClient::new(&address);
+    let client = hub_client(hub);
     if let Some(name) = id.strip_prefix("starter:") {
         if let Ok(text) = client.official_place(name) {
             return Ok((name.to_owned(), text, Default::default(), None));
@@ -346,10 +350,11 @@ fn game_by_id(
     let info = client.game(id)?;
     let places = client.places(id).unwrap_or_default();
     let start = places.iter().find(|p| p.start).map_or(0, |p| p.place_id);
+    let creator_id = info.author_id.as_deref().map_or(0, |author| client.user_id_or_first(author));
     let who = |place_id| playlibre_script::GameIdentity {
         game_id: info.number.map_or(0, |n| n as i64),
         place_id,
-        creator_id: info.author_id.as_deref().map_or(0, playlibre_engine::session::user_id_for_key),
+        creator_id,
         ..Default::default()
     };
     match place.filter(|p| *p != start) {
@@ -546,6 +551,9 @@ pub fn run(
     let tunnel = HostTunnel::start_on(&identity, Network::Internet, port, udp_port)?;
     // Players who come through it are known by their keys.
     session.set_guest_lookup(Box::new(tunnel.guest_lookup()));
+    if let HubUse::At(address) = &hub {
+        session.set_user_id_lookup(crate::hub_lookups::user_ids(HubClient::new(address)));
+    }
     // Players in web browsers come through the Hub, to a door of their own.
     let _web_door = match web_port {
         Some(web_port) => {

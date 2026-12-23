@@ -609,8 +609,8 @@ fn take_founder_hats(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Gives every account without a number the next ones, in the order they joined.
-/// A player's `UserId` in games, from their player id.
+/// The `UserId` in games a player id starts out with. An account keeps its
+/// own when it moves to another key, so ask [`HubClient::user_id`] for it.
 pub fn user_id_of(player_id: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in player_id.bytes() {
@@ -631,6 +631,7 @@ fn fill_user_ids(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Gives every account without a number the next ones, in the order they joined.
 fn number_accounts(db: &Connection) -> rusqlite::Result<()> {
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS accounts_number ON accounts(number)", [])?;
     let next: i64 = db.query_row("SELECT COALESCE(MAX(number), -1) + 1 FROM accounts", [], |r| r.get(0))?;
@@ -874,6 +875,10 @@ pub struct Profile {
     /// Whether they are one of the Hub's owners (its admins).
     #[serde(default)]
     pub admin: bool,
+    /// Their `UserId` in games, from Hubs that keep it when an account moves
+    /// to another key (see [`Profile::user_id`]).
+    #[serde(default)]
+    pub kept_user_id: Option<i64>,
     /// Whether they have a verified badge (whoever runs the Hub gives them out).
     #[serde(default)]
     pub verified: bool,
@@ -884,6 +889,13 @@ pub struct Profile {
     pub groups: Vec<GroupBadge>,
     #[serde(default)]
     pub badge: Option<GroupBadge>,
+}
+
+impl Profile {
+    /// Their `UserId` in games.
+    pub fn user_id(&self) -> i64 {
+        self.kept_user_id.unwrap_or_else(|| user_id_of(&self.player_id))
+    }
 }
 
 /// A player found by name.
@@ -1260,6 +1272,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     scan::create_tables(&db)?;
     library::create_tables(&db)?;
     recovery::finish_moves(&db).map_err(|e| format!("could not finish moving accounts: {e}"))?;
+    recovery::keep_user_ids(&db).map_err(|e| format!("could not settle players' ids: {e}"))?;
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
@@ -1396,6 +1409,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         .route("/official/{name}", get(assets::official_place))
         .route("/accounts", get(find_people).post(update_account))
         .route("/accounts/{id}", get(profile))
+        .route("/accounts/{id}/user-id", get(recovery::user_id))
         .route("/accounts/{id}/pictures/{file}", get(pictures::picture))
         .route("/avatar/{file}", get(pictures::preview))
         .route("/accounts/password", post(password::set_password))
@@ -2466,6 +2480,7 @@ async fn profile(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<J
         .unwrap_or(false);
     let (groups, badge) = groups::badges(&db, &player_id);
     Ok(Json(Profile {
+        kept_user_id: recovery::account_user_id(&db, &player_id).ok().flatten(),
         player_id,
         number: number as u64,
         name,
@@ -3508,6 +3523,33 @@ impl HubClient {
             }
             s => Err(format!("the Hub said {s}")),
         }
+    }
+
+    /// The `UserId` in games of the account with this player id; `None` when
+    /// the account has moved to another key, so this one is nobody's.
+    pub fn user_id(&self, player_id: &str) -> Result<Option<i64>, String> {
+        let mut result = self
+            .agent
+            .get(format!("{}/accounts/{player_id}/user-id", self.base))
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_secs(4)))
+            .build()
+            .call()
+            .map_err(|e| format!("could not reach the Hub: {e}"))?;
+        match result.status().as_u16() {
+            200 => result.body_mut().read_json().map(Some).map_err(|e| e.to_string()),
+            410 => Ok(None),
+            // No account (or a Hub from before accounts kept it).
+            404 => Ok(Some(user_id_of(player_id))),
+            s => Err(format!("the Hub said {s}")),
+        }
+    }
+
+    /// [`user_id`](Self::user_id), or the one the key starts out with when
+    /// the Hub can't say.
+    pub fn user_id_or_first(&self, player_id: &str) -> i64 {
+        self.user_id(player_id).ok().flatten().unwrap_or_else(|| user_id_of(player_id))
     }
 
     /// Shares something to wear in the catalog.

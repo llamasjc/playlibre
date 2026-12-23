@@ -265,7 +265,14 @@ fn everything_moves_to_the_new_key() {
     for (table, column, _) in owned {
         assert_eq!((holds(table, column, &old), holds(table, column, &new)), (0, 1), "{table}.{column}");
     }
-    // Games know players by a number made from their key: both numbers find them.
+    // Games keep what they save by the UserId, so it stays the one they had,
+    // and whoever still has the old key doesn't get it.
+    let first = playlibre_hub::user_id_of(&old);
+    assert_eq!(hub.user_id(&new), Ok(Some(first)));
+    assert_eq!(hub.user_id(&old), Ok(None));
+    assert_eq!(hub.user_id("nobody"), Ok(Some(playlibre_hub::user_id_of("nobody"))));
+    assert_eq!(hub.profile(&new).unwrap().unwrap().user_id(), first);
+    // A number an older Hub gave them after moving finds them too.
     for number in [old_number, playlibre_hub::user_id_of(&new).to_string()] {
         assert_eq!(hub.profile(&number).unwrap().unwrap().player_id, new);
     }
@@ -280,6 +287,27 @@ fn everything_moves_to_the_new_key() {
     for (table, column, _) in owned {
         assert_eq!((holds(table, column, &old), holds(table, column, &new)), (0, 1), "{table}.{column}");
     }
+    // Accounts an older Hub gave a new UserId keep the one with things saved
+    // in games: the newest, and an older one only when nothing newer has any.
+    let user_id = || -> i64 {
+        db.query_row("SELECT user_id FROM accounts WHERE name = 'eve'", [], |r| r.get(0)).unwrap()
+    };
+    let again = || {
+        db.execute("UPDATE moved SET numbered = 0", []).unwrap();
+        drop(playlibre_hub::open_db(Some(&path)).unwrap());
+        user_id()
+    };
+    let save = |number: i64| {
+        let sql =
+            "INSERT INTO game_data (game_id, store, key, value, size, seq) VALUES ('g', 's', ?1, '1', 1, 1)";
+        db.execute(sql, [format!("Player_{number}")]).unwrap();
+    };
+    let second = playlibre_hub::user_id_of(&new);
+    assert_eq!(again(), second);
+    save(first);
+    assert_eq!(again(), first);
+    save(second);
+    assert_eq!(again(), second);
     let _ = std::fs::remove_file(&path);
 }
 

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,7 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("could not set up the Hub database: {e}"))?;
     let _ = db.execute("ALTER TABLE moved ADD COLUMN whole INTEGER NOT NULL DEFAULT 0", []);
+    let _ = db.execute("ALTER TABLE moved ADD COLUMN numbered INTEGER NOT NULL DEFAULT 0", []);
     Ok(())
 }
 
@@ -357,18 +358,81 @@ pub(crate) fn finish_moves(db: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Accounts moved by a Hub that gave them a new `UserId` each time get one
+/// to keep, once: the one they play with now, unless only an older one has
+/// anything saved in games.
+pub(crate) fn keep_user_ids(db: &Connection) -> rusqlite::Result<()> {
+    let accounts: Vec<String> = db
+        .prepare("SELECT DISTINCT new_id FROM moved WHERE numbered = 0")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    for account in accounts {
+        let before: Vec<String> = tx
+            .prepare("SELECT old_id FROM moved WHERE new_id = ?1 ORDER BY at DESC, rowid DESC")?
+            .query_map(params![account], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let now = crate::user_id_of(&account);
+        let mut keep = now;
+        for user_id in std::iter::once(now).chain(before.iter().map(|id| crate::user_id_of(id))) {
+            let saved: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM game_data WHERE value IS NOT NULL AND instr(key, ?1) > 0)",
+                params![user_id.to_string()],
+                |r| r.get(0),
+            )?;
+            if saved {
+                keep = user_id;
+                break;
+            }
+        }
+        tx.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![account, keep])?;
+    }
+    tx.execute("UPDATE moved SET numbered = 1", [])?;
+    tx.commit()
+}
+
+/// The `UserId` an account keeps, whatever key it has moved to. A key it
+/// has moved away from is `GONE`: whoever still holds it isn't that player.
+pub(crate) async fn user_id(
+    State(db): State<Db>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<i64>, StatusCode> {
+    let db = db.lock().unwrap();
+    if was_moved(&db, &id) {
+        return Err(StatusCode::GONE);
+    }
+    account_user_id(&db, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub(crate) fn account_user_id(db: &Connection, player_id: &str) -> rusqlite::Result<Option<i64>> {
+    db.query_row("SELECT user_id FROM accounts WHERE player_id = ?1", params![player_id], |r| {
+        Ok(r.get::<_, Option<i64>>(0)?.unwrap_or_else(|| crate::user_id_of(player_id)))
+    })
+    .optional()
+}
+
 /// Who a number from [`crate::user_id_of`] is now, if it was made from a key
-/// their account has moved away from: games may have saved it.
+/// of an account that has moved: games may have saved it.
 pub(crate) fn moved_user(db: &Connection, user_id: i64) -> Option<String> {
     let mut statement = db.prepare("SELECT old_id, new_id FROM moved").ok()?;
-    let mut rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?;
-    rows.find_map(|row| row.ok().filter(|(old, _)| crate::user_id_of(old) == user_id).map(|(_, new)| new))
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?;
+    rows.filter_map(Result::ok)
+        .find(|(old, new)| [old, new].into_iter().any(|id| crate::user_id_of(id) == user_id))
+        .map(|(_, new)| new)
 }
 
 /// Moves everything of `old` to `new`, with `password` as its new password.
 fn move_account(db: &mut Connection, old: &str, password: &PasswordSet) -> Result<(), Failure> {
     let new = &password.player_id;
     let tx = db.transaction().map_err(internal)?;
+    // Games keep what they save by this number, so it stays the same.
+    let user_id = account_user_id(&tx, old).map_err(internal)?.unwrap_or_else(|| crate::user_id_of(old));
     for table in ["sessions", "resets", "passwords"] {
         tx.execute(&format!("DELETE FROM {table} WHERE player_id = ?1"), params![old]).map_err(internal)?;
     }
@@ -379,13 +443,12 @@ fn move_account(db: &mut Connection, old: &str, password: &PasswordSet) -> Resul
         )
         .map_err(internal)?;
     }
-    // The number games know players by comes from their key.
-    tx.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![new, crate::user_id_of(new)])
+    tx.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![new, user_id])
         .map_err(internal)?;
     crate::password::store_password(&tx, new, password).map_err(internal)?;
     tx.execute("UPDATE moved SET new_id = ?2 WHERE new_id = ?1", params![old, new]).map_err(internal)?;
     tx.execute(
-        "INSERT OR REPLACE INTO moved (old_id, new_id, at, whole) VALUES (?1, ?2, ?3, 1)",
+        "INSERT OR REPLACE INTO moved (old_id, new_id, at, whole, numbered) VALUES (?1, ?2, ?3, 1, 1)",
         params![old, new, now()],
     )
     .map_err(internal)?;

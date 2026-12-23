@@ -89,8 +89,9 @@ pub(crate) fn take_next_join_data() -> Option<playlibre_instance::serde_json::Va
     JOIN_DATA.with(|j| j.borrow_mut().take())
 }
 
-/// A player's `UserId` from their proved key: the same on every server, so
+/// The `UserId` a proved key starts out with: the same on every server, so
 /// saved data (kept by `UserId`) follows them from one server to the next.
+/// The Hub knows the `UserId` of an account that has moved to another key.
 /// Always above the ones counted out to players without a proved key.
 pub fn user_id_for_key(player_id: &str) -> i64 {
     // FNV-1a: stable across builds and computers.
