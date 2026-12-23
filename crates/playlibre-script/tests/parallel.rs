@@ -333,3 +333,51 @@ fn an_actor_made_while_playing_gets_what_it_is_sent_at_once() {
     play(&rt, 6);
     assert_eq!(printed(&rt), ["Worker1 got 1", "Worker2 got 2", "Worker3 got 3"]);
 }
+
+#[test]
+fn long_jobs_sent_together_are_spread_over_steps() {
+    let mut tree = InstanceTree::new();
+    let actor = add_actor(
+        &mut tree,
+        "Worker",
+        r#"
+        local actor = script:GetActor()
+        actor:BindToMessageParallel("job", function(n)
+            local started = os.clock()
+            while os.clock() - started < 0.006 do end
+            task.synchronize()
+            print("job", n)
+        end)
+        "#,
+    );
+    add_script(
+        &mut tree,
+        actor,
+        "Beat",
+        r#"
+        game:GetService("RunService").Heartbeat:ConnectParallel(function()
+            task.synchronize()
+            print("beat")
+        end)
+        "#,
+    );
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Boss",
+        r#"
+        task.wait()
+        for i = 1, 3 do workspace.Worker:SendMessage("job", i) end
+        "#,
+    );
+    let rt = start(tree);
+    let mut jobs = Vec::new();
+    for _ in 0..6 {
+        play(&rt, 1);
+        let lines = printed(&rt);
+        assert_eq!(lines.iter().filter(|l| *l == "beat").count(), 1, "{lines:?}");
+        jobs.extend(lines.into_iter().filter(|l| l != "beat").enumerate());
+    }
+    assert_eq!(jobs, [(0, "job 1".into()), (0, "job 2".into()), (0, "job 3".into())]);
+}
