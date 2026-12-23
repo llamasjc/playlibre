@@ -106,7 +106,8 @@ jobs:
             done ) &
           watcher=$!
           /usr/bin/time -v -o time.txt cargo rustc --locked --profile dist -p playlibre --lib --crate-type cdylib \
-            --target ${{ matrix.target }} -- -C link-arg=-Wl,-z,max-page-size=16384
+            --target ${{ matrix.target }} -- -C link-arg=-Wl,-z,max-page-size=16384 \
+            -C llvm-args=-enable-machine-outliner=never
           kill $watcher || true
           rss=$(awk -F': ' '/Maximum resident set size/ {print int($2 / 1024)}' time.txt)
           peak=$(cat peak-mb 2>/dev/null || echo 0)
