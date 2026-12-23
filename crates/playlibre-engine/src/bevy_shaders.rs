@@ -13,7 +13,7 @@ struct Patch {
     swaps: &'static [(&'static str, &'static str)],
 }
 
-const PATCHES: [Patch; 3] = [
+const PATCHES: [Patch; 4] = [
     Patch {
         mark: "fn sectional_color_grading(",
         swaps: &[
@@ -48,6 +48,18 @@ const PATCHES: [Patch; 3] = [
             ),
             ("    output_rgb = powsafe(output_rgb.rgb, 2.2);\n", ""),
         ],
+    },
+    Patch {
+        mark: "fn sample_input_3x3_tent(",
+        swaps: &[(
+            "    return vec4<f32>(sample_input_3x3_tent(uv), 1.0);\n",
+            "    let h = 0.5 * uniforms.scale / vec2<f32>(textureDimensions(input_texture));\n    \
+             var sum = textureSample(input_texture, s, uv + h).rgb;\n    \
+             sum += textureSample(input_texture, s, uv - h).rgb;\n    \
+             sum += textureSample(input_texture, s, uv + vec2<f32>(h.x, -h.y)).rgb;\n    \
+             sum += textureSample(input_texture, s, uv + vec2<f32>(-h.x, h.y)).rgb;\n    \
+             return vec4<f32>(sum * 0.25, 1.0);\n",
+        )],
     },
 ];
 
