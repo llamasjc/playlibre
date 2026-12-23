@@ -301,13 +301,21 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         }
 
         if let Some(buffer) = self.buffer.as_deref() {
-            let buffer_view =
-                queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(buffer.size())?)?;
+            let target = if queue.waits() {
+                Target::Later {
+                    queue: queue.clone(),
+                    buffer: buffer.clone(),
+                    bytes: vec![0; capacity as usize],
+                    end: 0,
+                }
+            } else {
+                Target::View(queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(buffer.size())?)?)
+            };
             Some(DynamicUniformBufferWriter {
                 buffer: encase::DynamicUniformBuffer::new_with_alignment(
                     QueueWriteBufferViewWrapper {
                         capacity: capacity as usize,
-                        buffer_view,
+                        target,
                     },
                     alignment.get(),
                 ),
@@ -372,10 +380,45 @@ impl<T: ShaderType + WriteInto> DynamicUniformBufferWriter<T> {
 /// A wrapper to work around the orphan rule so that [`wgpu::QueueWriteBufferView`] can implement
 /// [`BufferMut`].
 struct QueueWriteBufferViewWrapper {
-    buffer_view: wgpu::QueueWriteBufferView,
+    target: Target,
     // Must be kept separately and cannot be retrieved from buffer_view, as the read-only access will
     // invoke a panic.
     capacity: usize,
+}
+
+enum Target {
+    View(wgpu::QueueWriteBufferView),
+    Later {
+        queue: RenderQueue,
+        buffer: wgpu::Buffer,
+        bytes: Vec<u8>,
+        end: usize,
+    },
+}
+
+impl Target {
+    #[inline]
+    fn write(&mut self, offset: usize, val: &[u8]) {
+        let range = offset..offset + val.len();
+        match self {
+            Target::View(view) => view.slice(range).copy_from_slice(val),
+            Target::Later { bytes, end, .. } => {
+                *end = (*end).max(range.end);
+                bytes[range].copy_from_slice(val);
+            }
+        }
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if let Target::Later { queue, buffer, bytes, end } = self {
+            let end = end.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize).min(bytes.len());
+            if end > 0 {
+                queue.write_buffer(buffer, 0, &bytes[..end]);
+            }
+        }
+    }
 }
 
 impl BufferMut for QueueWriteBufferViewWrapper {
@@ -386,16 +429,12 @@ impl BufferMut for QueueWriteBufferViewWrapper {
 
     #[inline]
     fn write<const N: usize>(&mut self, offset: usize, val: &[u8; N]) {
-        self.buffer_view
-            .slice(offset..offset + val.len())
-            .copy_from_slice(val);
+        self.target.write(offset, val);
     }
 
     #[inline]
     fn write_slice(&mut self, offset: usize, val: &[u8]) {
-        self.buffer_view
-            .slice(offset..offset + val.len())
-            .copy_from_slice(val);
+        self.target.write(offset, val);
     }
 }
 

@@ -15,7 +15,7 @@ use std::{
     },
     time::Instant,
 };
-use wgpu::Queue;
+use wgpu::{Buffer, BufferAddress, Queue};
 
 /// Says that frames are to be finished and submitted on another thread.
 #[derive(Resource, Default)]
@@ -24,27 +24,86 @@ pub struct SubmitAside;
 /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
 ///
 /// Using it waits for the frame that is being submitted: what is written
-/// before a submit is seen by that frame.
+/// before a submit is seen by that frame. [`RenderQueue::write_buffer`]
+/// doesn't wait: it keeps the data until that frame is submitted.
 #[derive(Resource, Clone)]
 pub struct RenderQueue {
     queue: Queue,
     going: Going,
+    later: Arc<Later>,
+}
+
+#[derive(Default)]
+struct Later {
+    any: AtomicBool,
+    writes: Mutex<Writes>,
+}
+
+#[derive(Default)]
+struct Writes {
+    to: Vec<(Buffer, BufferAddress, usize, usize)>,
+    bytes: Vec<u8>,
 }
 
 impl RenderQueue {
     pub fn new(queue: Queue) -> Self {
-        Self { queue, going: Going::default() }
+        Self { queue, going: Going::default(), later: Arc::default() }
     }
 
     /// Waits until the last frame is submitted and shown.
     #[inline]
     pub fn finish_submitting(&self) {
         self.going.wait();
+        self.write_kept();
+    }
+
+    /// Whether using the queue now would wait for the frame being submitted.
+    #[inline]
+    pub fn waits(&self) -> bool {
+        self.going.0.busy.load(Ordering::Acquire)
+    }
+
+    /// Writes `data` to `buffer` at `offset`, as [`Queue::write_buffer`], but
+    /// keeps it until the frame being submitted is done instead of waiting.
+    pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
+        if !self.waits() && !self.later.any.load(Ordering::Acquire) {
+            self.queue.write_buffer(buffer, offset, data);
+            return;
+        }
+        let mut writes = self.later.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.waits() {
+            let at = writes.bytes.len();
+            writes.bytes.extend_from_slice(data);
+            writes.to.push((buffer.clone(), offset, at, data.len()));
+            self.later.any.store(true, Ordering::Release);
+            return;
+        }
+        self.write(&mut writes);
+        drop(writes);
+        self.queue.write_buffer(buffer, offset, data);
+    }
+
+    #[inline]
+    fn write_kept(&self) {
+        if self.later.any.load(Ordering::Acquire) {
+            let mut writes = self.later.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            self.write(&mut writes);
+        }
+    }
+
+    fn write(&self, writes: &mut Writes) {
+        let Writes { to, bytes } = writes;
+        for (buffer, offset, at, len) in to.drain(..) {
+            self.queue.write_buffer(&buffer, offset, &bytes[at..at + len]);
+        }
+        bytes.clear();
+        self.later.any.store(false, Ordering::Release);
     }
 
     /// Submits `commands` and then shows `pictures`, on the other thread.
     pub(super) fn submit_aside(&self, commands: Vec<PendingCommandBuffer>, pictures: Vec<SurfaceTexture>) {
         self.going.wait();
+        self.write_kept();
         let state = &self.going.0;
         let mut thread = state.thread.lock().unwrap_or_else(PoisonError::into_inner);
         let thread = thread.get_or_insert_with(start);
@@ -60,6 +119,7 @@ impl Deref for RenderQueue {
     #[inline]
     fn deref(&self) -> &Queue {
         self.going.wait();
+        self.write_kept();
         &self.queue
     }
 }
@@ -169,6 +229,26 @@ mod tests {
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             assert_eq!(shown.load(Ordering::Relaxed), frame);
         }
+    }
+
+    #[test]
+    fn writes_while_submitting_are_kept_for_the_next_frame() {
+        let (device, queue) = create_dummy_device();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        queue.going.0.busy.store(true, Ordering::Relaxed);
+        queue.write_buffer(&buffer, 0, &[1; 8]);
+        queue.write_buffer(&buffer, 8, &[2; 8]);
+        assert_eq!(queue.later.writes.lock().unwrap().to.len(), 2);
+        drop(Done(queue.going.clone()));
+        queue.write_buffer(&buffer, 0, &[3; 4]);
+        let writes = queue.later.writes.lock().unwrap();
+        assert!(writes.to.is_empty() && writes.bytes.is_empty());
+        assert!(!queue.later.any.load(Ordering::Relaxed));
     }
 
     #[test]

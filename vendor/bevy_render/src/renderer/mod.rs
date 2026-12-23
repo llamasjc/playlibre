@@ -203,6 +203,10 @@ wgpu_wrapper! {
 #[cfg(target_arch = "wasm32")]
 impl RenderQueue {
     pub fn finish_submitting(&self) {}
+
+    pub fn waits(&self) -> bool {
+        false
+    }
 }
 
 wgpu_wrapper! {
