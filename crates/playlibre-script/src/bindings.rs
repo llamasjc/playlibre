@@ -176,7 +176,7 @@ pub(crate) struct Connections {
 }
 
 /// How many signals' handlers are kept ready to run.
-const MOST_READY: usize = 64;
+const MOST_READY: usize = 1024;
 
 impl Connections {
     fn count(&mut self, signal: SignalKind, owner: Option<InstanceId>, by: isize) {

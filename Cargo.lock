@@ -7414,6 +7414,7 @@ dependencies = [
  "rapier3d",
  "rbx_mesh",
  "serde",
+ "smallvec",
  "snow",
  "symphonia",
  "texture2ddecoder",

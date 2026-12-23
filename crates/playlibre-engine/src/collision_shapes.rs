@@ -265,12 +265,12 @@ fn piece(points: &[GVec3]) -> Option<Piece> {
 
 /// A piece placed in the world: its points, face directions and edge
 /// directions for a part `size` big, turned by `rotation`, centred at `centre`.
-pub fn placed(
+pub fn placed<P: FromIterator<GVec3>, A: FromIterator<GVec3>>(
     piece: &Piece,
     centre: GVec3,
     rotation: Mat3,
     size: GVec3,
-) -> (Vec<GVec3>, Vec<GVec3>, Vec<GVec3>) {
+) -> (P, A, A) {
     let size = size.max(GVec3::splat(1e-3));
     let points = piece.points.iter().map(|p| centre + rotation * (*p * size)).collect();
     // Stretching bends face directions the other way.
