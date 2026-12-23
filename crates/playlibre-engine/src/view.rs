@@ -4903,18 +4903,18 @@ struct DecalLink((InstanceId, u8), DecalLook);
 
 const DECAL_FIRST: f32 = 1.0e5;
 
-type DecalMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, DecalDepth>;
+pub(crate) type DecalMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, DecalDepth>;
 
 #[derive(Asset, TypePath, bevy::render::render_resource::AsBindGroup, Debug, Clone)]
 #[bind_group_data(DecalDepthKey)]
 #[bindless]
-struct DecalDepth {
+pub(crate) struct DecalDepth {
     bias: i32,
 }
 
 #[repr(C)]
 #[derive(Eq, PartialEq, Hash, Copy, Clone)]
-struct DecalDepthKey {
+pub(crate) struct DecalDepthKey {
     bias: i32,
 }
 

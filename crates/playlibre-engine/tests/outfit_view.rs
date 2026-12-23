@@ -185,6 +185,11 @@ fn classic_clothes_draw_on_the_body() {
             app.update();
             std::thread::sleep(Duration::from_millis(10));
         }
+        if dressed {
+            let widths: Vec<u32> =
+                app.world().resource::<Assets<Image>>().iter().map(|(_, i)| i.width()).collect();
+            assert!(widths.contains(&585) && !widths.contains(&292), "clothes are drawn at half size");
+        }
         if let Some(path) = std::env::var_os("OUTFIT_SHOT") {
             let base = path.to_string_lossy().to_string();
             let path = std::path::PathBuf::from(format!("{base}{suffix}.png"));

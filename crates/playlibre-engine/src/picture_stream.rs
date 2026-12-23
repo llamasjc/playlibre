@@ -5,6 +5,8 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 
+use crate::view::DecalMaterial;
+
 pub const START_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 128 } else { 512 };
 pub const MIN_SIDE: u32 = 32;
 const LOADS: usize = 2;
@@ -25,6 +27,7 @@ struct Streamed {
     bytes: u64,
     want: u32,
     materials: Vec<AssetId<StandardMaterial>>,
+    decals: Vec<AssetId<DecalMaterial>>,
     loading: Option<Task<Option<(Image, u32)>>>,
 }
 
@@ -56,6 +59,7 @@ impl PictureStream {
                 bytes,
                 want: side,
                 materials: Vec::new(),
+                decals: Vec::new(),
                 loading: None,
             },
         );
@@ -114,16 +118,36 @@ pub fn fit(sides: &mut [(u32, u32, u64)], budget: u64) {
     }
 }
 
-type Users<'a> =
-    (&'a MeshMaterial3d<StandardMaterial>, &'a GlobalTransform, Option<&'a Aabb>, &'a InheritedVisibility);
+type Users<'a, M> = (&'a MeshMaterial3d<M>, &'a GlobalTransform, Option<&'a Aabb>, &'a InheritedVisibility);
 
-pub fn stream_pictures(
+fn pixels_wanted(
+    eyes: &[(Vec3, f32)],
+    material: &StandardMaterial,
+    at: &GlobalTransform,
+    aabb: Option<&Aabb>,
+) -> f32 {
+    let (scale, _, centre) = at.to_scale_rotation_translation();
+    let (centre, radius) = match aabb {
+        Some(b) => (at.transform_point(b.center.into()), (Vec3::from(b.half_extents) * scale).length()),
+        None => (centre, scale.length() * 0.5),
+    };
+    let uv = material.uv_transform.matrix2;
+    let tiles = uv.x_axis.length().min(uv.y_axis.length()).max(1e-3);
+    eyes.iter()
+        .map(|&(eye, per)| 2.0 * radius * per / (eye.distance(centre) - radius).max(0.1) / tiles)
+        .fold(0.0f32, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_pictures(
     time: Res<Time>,
     mut stream: ResMut<PictureStream>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut decals: ResMut<Assets<DecalMaterial>>,
     cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
-    users: Query<Users>,
+    users: Query<Users<StandardMaterial>>,
+    decal_users: Query<Users<DecalMaterial>>,
 ) {
     let stream = &mut *stream;
     stream.pictures.retain(|id, _| images.contains(*id));
@@ -137,6 +161,11 @@ pub fn stream_pictures(
         let _ = images.insert(*id, image);
         for material in &picture.materials {
             if let Some(m) = materials.get_mut(*material) {
+                m.into_inner();
+            }
+        }
+        for decal in &picture.decals {
+            if let Some(m) = decals.get_mut(*decal) {
                 m.into_inner();
             }
         }
@@ -159,6 +188,7 @@ pub fn stream_pictures(
     for picture in stream.pictures.values_mut() {
         picture.want = 0;
         picture.materials.clear();
+        picture.decals.clear();
     }
     for (material, at, aabb, visible) in &users {
         let Some(m) = materials.get(&material.0) else { continue };
@@ -167,21 +197,20 @@ pub fn stream_pictures(
         if !picture.materials.contains(&material.0.id()) {
             picture.materials.push(material.0.id());
         }
-        if !visible.get() {
-            continue;
+        if visible.get() {
+            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, m, at, aabb), picture.full));
         }
-        let (scale, _, centre) = at.to_scale_rotation_translation();
-        let (centre, radius) = match aabb {
-            Some(b) => (at.transform_point(b.center.into()), (Vec3::from(b.half_extents) * scale).length()),
-            None => (centre, scale.length() * 0.5),
-        };
-        let tiles =
-            m.uv_transform.matrix2.x_axis.length().min(m.uv_transform.matrix2.y_axis.length()).max(1e-3);
-        let pixels = eyes
-            .iter()
-            .map(|&(eye, per)| 2.0 * radius * per / (eye.distance(centre) - radius).max(0.1) / tiles)
-            .fold(0.0f32, f32::max);
-        picture.want = picture.want.max(level_for(pixels, picture.full));
+    }
+    for (material, at, aabb, visible) in &decal_users {
+        let Some(m) = decals.get(&material.0) else { continue };
+        let Some(texture) = &m.base.base_color_texture else { continue };
+        let Some(picture) = stream.pictures.get_mut(&texture.id()) else { continue };
+        if !picture.decals.contains(&material.0.id()) {
+            picture.decals.push(material.0.id());
+        }
+        if visible.get() {
+            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, &m.base, at, aabb), picture.full));
+        }
     }
 
     let ids: Vec<AssetId<Image>> = stream.pictures.keys().copied().collect();
@@ -228,6 +257,18 @@ mod tests {
         assert_eq!(level_for(512.0, 2048), 512);
         assert_eq!(level_for(1.0, 2048), MIN_SIDE);
         assert_eq!(level_for(1.0, 16), 16);
+    }
+
+    #[test]
+    fn a_cut_out_piece_counts_the_whole_picture() {
+        let shirt = StandardMaterial {
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::new(128.0 / 585.0, 128.0 / 559.0)),
+            ..default()
+        };
+        let torso = GlobalTransform::from(Transform::from_scale(Vec3::new(2.0, 2.0, 0.0)));
+        let eyes = [(Vec3::new(0.0, 0.0, 12.0), 771.0)];
+        let want = pixels_wanted(&eyes, &shirt, &torso, None);
+        assert_eq!(level_for(want, 585), 585);
     }
 
     #[test]
