@@ -1,5 +1,5 @@
 //! Drawing the 3D view with fewer pixels than the screen has, on phones,
-//! tablets and slow computers (see [`GraphicsQuality::render_density`]).
+//! tablets and at the lowest picked levels (see [`GraphicsQuality::render_density`]).
 //!
 //! The 3D camera then draws into a picture the shape of the window but
 //! smaller, which the UI lays under itself stretched to fill the 3D view.
