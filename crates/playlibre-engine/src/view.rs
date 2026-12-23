@@ -5085,12 +5085,11 @@ struct Lamps {
 
 impl Lamps {
     fn refresh(&mut self, tree: &InstanceTree) -> bool {
-        let lights: Vec<(InstanceId, ClassKind)> = LAMP_CLASSES
-            .iter()
-            .flat_map(|&class| {
+        let lights = || {
+            LAMP_CLASSES.iter().flat_map(|&class| {
                 tree.descendants_of_class(tree.workspace(), class).into_iter().map(move |id| (id, class))
             })
-            .collect();
+        };
         let at = std::ptr::from_ref(tree) as usize;
         let (touch_epoch, touched) = tree.touched_since(self.read.0);
         let (move_epoch, moved) = tree.moved_since(self.read.1);
@@ -5100,13 +5099,16 @@ impl Lamps {
         let same = self.tree == at
             && self.epochs == epochs
             && epochs == (touch_epoch, move_epoch)
-            && self.all.len() == lights.len()
-            && self.all.iter().zip(&lights).all(|(l, (id, _))| l.0 == *id && l.1 == parent(*id));
+            && self.all.iter().map(|l| (l.0, l.2)).eq(lights())
+            && !moved.iter().any(|id| {
+                let mut lamps = self.at.get(id).into_iter().flatten();
+                lamps.any(|i| self.all[*i].0 == *id && self.all[*i].1 != parent(*id))
+            });
         if !same {
             (self.tree, self.epochs) = (at, epochs);
             self.all.clear();
             self.at.clear();
-            for (i, &(id, class)) in lights.iter().enumerate() {
+            for (i, (id, class)) in lights().enumerate() {
                 let part = parent(id);
                 self.all.push((id, part, class, lamp(tree, id, part, class)));
                 self.at.entry(id).or_default().push(i);
