@@ -1837,7 +1837,7 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: crate::pictures::ANISOTROPY,
         ..default()
     });
     image
@@ -2508,9 +2508,9 @@ impl GraphicsQuality {
         if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
     }
 
-    /// Whether edges are smoothed (MSAA).
+    /// Whether edges are smoothed.
     pub fn smoothing(&self) -> bool {
-        self.look() >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
+        self.look() >= if self.phone { 8 } else { 2 } && !self.smoothing_dropped
     }
 
     fn look(&self) -> u8 {
@@ -2518,9 +2518,13 @@ impl GraphicsQuality {
     }
 
     /// Whether edges are smoothed with MSAA, which draws each pixel four
-    /// times; below level 8 they are smoothed after drawing (FXAA) instead.
+    /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
         self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion() && !self.temporal()
+    }
+
+    pub fn smaa(&self) -> bool {
+        self.smoothing() && !self.msaa() && !self.temporal() && !self.phone && !WEB && self.look() >= 6
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2714,8 +2718,9 @@ fn auto_quality(
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
     let temporal = quality.temporal();
+    let smaa = quality.smaa() || (oit && quality.msaa());
     let finish = crate::finish::Finish {
-        smooth: quality.smoothing() && !quality.msaa() && !temporal,
+        smooth: quality.smoothing() && !quality.msaa() && !temporal && !smaa,
         sharpness: match (quality.sharpen(), temporal) {
             (false, _) if quality.msaa() || !quality.smoothing() || WEBGL => 0,
             (false, _) => 25,
@@ -2767,7 +2772,7 @@ fn auto_quality(
                 entity.insert(msaa);
             }
         }
-        if oit && quality.msaa() {
+        if smaa {
             entity.insert(bevy::anti_alias::smaa::Smaa::default());
         } else {
             entity.remove::<bevy::anti_alias::smaa::Smaa>();
@@ -6376,7 +6381,10 @@ mod tests {
         assert!(mid.smoothing() && !mid.msaa());
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
-        assert!(!GraphicsQuality::new(false, 3).smoothing());
+        assert!(!GraphicsQuality::new(false, 1).smoothing());
+        assert!(GraphicsQuality::new(false, 2).smoothing() && !GraphicsQuality::new(false, 5).smaa());
+        assert!(mid.smaa() && !top.smaa());
+        assert!(!GraphicsQuality::new(false, 10).phone().smaa());
     }
 
     #[test]
@@ -6419,7 +6427,7 @@ mod tests {
     fn ambient_occlusion_is_for_computers_at_the_top_levels() {
         assert!(!GraphicsQuality::new(false, 8).ambient_occlusion());
         let top = GraphicsQuality::new(false, 9);
-        assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa());
+        assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa() && top.smaa());
         assert!(!GraphicsQuality::new(false, 10).phone().ambient_occlusion());
     }
 

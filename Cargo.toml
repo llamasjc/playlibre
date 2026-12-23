@@ -36,7 +36,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "std", "async_executor", "bevy_asset", "bevy_log", "bevy_window", "bevy_winit", "bevy_render",
     "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_color", "bevy_image", "bevy_mesh",
     "bevy_shader", "bevy_material", "bevy_post_process", "bevy_anti_alias", "bevy_gizmos", "bevy_gizmos_render",
-    "bevy_audio", "bevy_curve", "wav", "mp3", "jpeg", "png", "tonemapping_luts", "ktx2", "zstd_rust", "bevy_gilrs", "x11", "wayland",
+    "bevy_audio", "bevy_curve", "wav", "mp3", "jpeg", "png", "tonemapping_luts", "smaa_luts", "ktx2", "zstd_rust", "bevy_gilrs", "x11", "wayland",
 ] }
 rapier3d = "0.36"
 mimalloc = "0.1"
