@@ -152,6 +152,8 @@ mod touch;
 mod ui;
 #[cfg(feature = "app")]
 mod ui_pass;
+#[cfg(feature = "app")]
+mod ui_screen;
 mod union_shapes;
 #[cfg(feature = "app")]
 mod update;
@@ -879,6 +881,7 @@ fn open(args: Vec<String>) {
     #[cfg(target_os = "android")]
     perf_hint::add(&mut app);
     ui_pass::build(&mut app);
+    ui_screen::build(&mut app);
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);
@@ -1054,6 +1057,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
         PrimaryEguiContext,
         ui_pass::settings(),
         Camera2d,
+        ui_screen::graph(),
         Msaa::Off,
         RenderLayers::none(),
         Camera {

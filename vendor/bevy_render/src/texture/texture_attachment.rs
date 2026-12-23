@@ -1,5 +1,5 @@
 use super::CachedTexture;
-use crate::render_resource::{TextureFormat, TextureView};
+use crate::render_resource::{Texture, TextureFormat, TextureView};
 use alloc::sync::Arc;
 use bevy_color::LinearRgba;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -434,6 +434,23 @@ impl OutputColorAttachment {
                 },
                 store: StoreOp::Store,
             },
+        }
+    }
+
+    pub(crate) fn as_main(
+        &self,
+        texture: Texture,
+        clear_color: Option<LinearRgba>,
+    ) -> ColorAttachment {
+        ColorAttachment {
+            texture: CachedTexture {
+                texture,
+                default_view: self.view.clone(),
+            },
+            resolve_target: None,
+            previous_frame_texture: None,
+            clear_color: clear_color.map(Into::into),
+            is_first_call: self.is_first_call.clone(),
         }
     }
 

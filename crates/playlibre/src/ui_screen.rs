@@ -1,0 +1,259 @@
+use bevy::asset::{embedded_asset, load_embedded_asset};
+use bevy::camera::CameraOutputMode;
+use bevy::core_pipeline::FullscreenShader;
+use bevy::core_pipeline::upscaling::upscaling;
+use bevy::ecs::schedule::{ScheduleBuildSettings, ScheduleLabel};
+use bevy::prelude::*;
+use bevy::render::camera::{CameraRenderGraph, ExtractedCamera};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::binding_types::{sampler, texture_2d};
+use bevy::render::render_resource::{
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
+    ColorTargetState, ColorWrites, FragmentState, PipelineCache, RenderPassDescriptor,
+    RenderPipelineDescriptor, SamplerBindingType, ShaderStages, SpecializedRenderPipeline,
+    SpecializedRenderPipelines, TextureFormat, TextureSampleType, TextureViewId,
+};
+use bevy::render::renderer::{RenderContext, ViewQuery};
+use bevy::render::sync_world::MainEntity;
+use bevy::render::texture::GpuImage;
+use bevy::render::view::ViewTarget;
+use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
+use bevy::shader::Shader;
+use bevy_egui::render::systems::{EguiPipelines, prepare_egui_render_target_data_system};
+use bevy_egui::render::{EguiCameraView, EguiPipeline, EguiPipelineKey, egui_pass};
+use bevy_egui::{
+    EguiPaintJob, EguiPixelsPerPoint, EguiPrimitive, EguiRenderOutput, EguiUserTextures, PlacedMesh, egui,
+};
+
+use crate::render_scale::RenderScale;
+
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct UiScreen;
+pub fn graph() -> CameraRenderGraph {
+    CameraRenderGraph::new(UiScreen)
+}
+pub fn build(app: &mut App) {
+    embedded_asset!(app, "stretch.wesl");
+    app.add_plugins(ExtractResourcePlugin::<WorldPicture>::default());
+    let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+    let mut schedule = Schedule::new(UiScreen);
+    schedule.set_build_settings(ScheduleBuildSettings { auto_insert_apply_deferred: false, ..default() });
+    schedule.add_systems((stretch, egui_pass, upscaling).chain());
+    render_app
+        .init_gpu_resource::<SpecializedRenderPipelines<StretchPipeline>>()
+        .add_schedule(schedule)
+        .add_systems(RenderStartup, init_pipeline)
+        .add_systems(
+            Render,
+            (straight, lift)
+                .chain()
+                .in_set(RenderSystems::Prepare)
+                .before(prepare_egui_render_target_data_system)
+                .ambiguous_with_all(),
+        );
+}
+
+fn straight(
+    cache: Res<PipelineCache>,
+    default_clear: Res<ClearColor>,
+    pipeline: Res<EguiPipeline>,
+    mut specialized: ResMut<SpecializedRenderPipelines<EguiPipeline>>,
+    mut pipelines: ResMut<EguiPipelines>,
+    mut views: Query<(&MainEntity, &mut ViewTarget, &mut ExtractedCamera), With<EguiCameraView>>,
+) {
+    for (entity, mut target, mut camera) in &mut views {
+        let CameraOutputMode::Write { clear_color, .. } = camera.output_mode else { continue };
+        let Some(format) = target.out_texture_view_format().filter(|f| f.is_srgb()) else { continue };
+        let id = specialized.specialize(&cache, &pipeline, EguiPipelineKey { target_format: format });
+        if cache.get_render_pipeline(id).is_none() {
+            continue;
+        }
+        let clear = match clear_color {
+            ClearColorConfig::Default => Some(default_clear.0.into()),
+            ClearColorConfig::Custom(colour) => Some(colour.into()),
+            ClearColorConfig::None => None,
+        };
+        if target.draw_to_output(clear) {
+            pipelines.0.insert(*entity, id);
+            camera.output_mode = CameraOutputMode::Skip;
+        }
+    }
+}
+#[derive(Resource, Clone)]
+struct WorldPicture(Option<AssetId<Image>>);
+
+impl ExtractResource<RenderApp> for WorldPicture {
+    type Source = RenderScale;
+
+    fn extract_resource(scale: &RenderScale) -> Self {
+        Self(scale.image.as_ref().map(|image| image.id()))
+    }
+}
+
+#[derive(Resource)]
+struct StretchPipeline {
+    layout: BindGroupLayoutDescriptor,
+    fullscreen: FullscreenShader,
+    shader: Handle<Shader>,
+}
+
+fn init_pipeline(mut commands: Commands, fullscreen: Res<FullscreenShader>, assets: Res<AssetServer>) {
+    commands.insert_resource(StretchPipeline {
+        layout: BindGroupLayoutDescriptor::new(
+            "stretch",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::FRAGMENT,
+                (
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                    sampler(SamplerBindingType::Filtering),
+                ),
+            ),
+        ),
+        fullscreen: fullscreen.clone(),
+        shader: load_embedded_asset!(assets.as_ref(), "stretch.wesl"),
+    });
+}
+
+impl SpecializedRenderPipeline for StretchPipeline {
+    type Key = TextureFormat;
+
+    fn specialize(&self, format: TextureFormat) -> RenderPipelineDescriptor {
+        RenderPipelineDescriptor {
+            label: Some("stretch".into()),
+            layout: vec![self.layout.clone()],
+            vertex: self.fullscreen.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
+                ..default()
+            }),
+            ..default()
+        }
+    }
+}
+
+#[derive(Component)]
+struct Stretched {
+    pipeline: CachedRenderPipelineId,
+    picture: AssetId<Image>,
+    area: URect,
+}
+#[allow(clippy::too_many_arguments)]
+fn lift(
+    mut commands: Commands,
+    cache: Res<PipelineCache>,
+    pipeline: Res<StretchPipeline>,
+    mut specialized: ResMut<SpecializedRenderPipelines<StretchPipeline>>,
+    picture: Option<Res<WorldPicture>>,
+    textures: Res<EguiUserTextures>,
+    images: Res<RenderAssets<GpuImage>>,
+    views: Query<(Entity, &EguiCameraView, &ViewTarget, &ExtractedCamera)>,
+    mut outputs: Query<(&mut EguiRenderOutput, &EguiPixelsPerPoint)>,
+) {
+    let picture = picture.and_then(|p| p.0).filter(|&id| images.get(id).is_some());
+    for (entity, ui, target, camera) in &views {
+        commands.entity(entity).remove::<Stretched>();
+        let Some(picture) = picture else { continue };
+        let Some(texture) = textures.image_id(picture) else { continue };
+        let Some(screen) = camera.physical_target_size else { continue };
+        let Ok((mut output, scale)) = outputs.get_mut(ui.0) else { continue };
+        let Some(area) = output
+            .paint_jobs
+            .first()
+            .and_then(|job| whole_view(job, texture, scale.pixels_per_point, screen))
+        else {
+            continue;
+        };
+        let id = specialized.specialize(&cache, &pipeline, target.main_texture_format());
+        if cache.get_render_pipeline(id).is_none() {
+            continue;
+        }
+        output.moved.push((0, None));
+        commands.entity(entity).insert(Stretched { pipeline: id, picture, area });
+    }
+}
+fn whole_view(job: &EguiPaintJob, texture: egui::TextureId, scale: f32, screen: UVec2) -> Option<URect> {
+    let EguiPrimitive::Mesh(PlacedMesh { mesh, at: moved }) = &job.primitive else { return None };
+    if mesh.texture_id != texture || mesh.vertices.len() != 4 || mesh.indices.len() != 6 {
+        return None;
+    }
+    let size = screen.as_vec2();
+    let mut area = egui::Rect::NOTHING;
+    for corner in &mesh.vertices {
+        let at = (corner.pos + *moved) * scale;
+        let off = (at.x - corner.uv.x * size.x).abs().max((at.y - corner.uv.y * size.y).abs());
+        if off > 1.0 || corner.color != egui::Color32::WHITE {
+            return None;
+        }
+        area.extend_with(at);
+    }
+    let area = area.intersect(job.clip_rect * scale);
+    let at = |p: egui::Pos2| UVec2::new(p.x.round() as u32, p.y.round() as u32).min(screen);
+    let area = URect { min: at(area.min), max: at(area.max) };
+    (area.min.cmplt(area.max).all()).then_some(area)
+}
+
+fn stretch(
+    view: ViewQuery<(&ViewTarget, &Stretched)>,
+    pipeline: Res<StretchPipeline>,
+    cache: Res<PipelineCache>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut kept: Local<Option<(TextureViewId, BindGroup)>>,
+    mut ctx: RenderContext,
+) {
+    let (target, stretched) = view.into_inner();
+    let Some(render_pipeline) = cache.get_render_pipeline(stretched.pipeline) else { return };
+    let Some(image) = images.get(stretched.picture) else { return };
+    if kept.as_ref().is_none_or(|(id, _)| *id != image.texture_view.id()) {
+        let group = ctx.render_device().create_bind_group(
+            Some("stretch"),
+            &cache.get_bind_group_layout(&pipeline.layout),
+            &BindGroupEntries::sequential((&image.texture_view, &image.sampler)),
+        );
+        *kept = Some((image.texture_view.id(), group));
+    }
+    let Some((_, bind_group)) = &*kept else { return };
+    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+        label: Some("stretch"),
+        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let (at, size) = (stretched.area.min, stretched.area.size());
+    pass.set_scissor_rect(at.x, at.y, size.x, size.y);
+    pass.set_pipeline(render_pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(from: egui::Pos2, to: egui::Pos2, whole: egui::Vec2) -> EguiPaintJob {
+        let mut mesh = egui::Mesh::with_texture(egui::TextureId::User(3));
+        let uv = |p: egui::Pos2| egui::pos2(p.x / whole.x, p.y / whole.y);
+        let uv = egui::Rect::from_min_max(uv(from), uv(to));
+        mesh.add_rect_with_uv(egui::Rect::from_min_max(from, to), uv, egui::Color32::WHITE);
+        EguiPaintJob {
+            clip_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, whole),
+            primitive: EguiPrimitive::Mesh(PlacedMesh { mesh: mesh.into(), at: egui::Vec2::ZERO }),
+        }
+    }
+
+    #[test]
+    fn only_the_views_own_picture_is_stretched() {
+        let whole = egui::vec2(800.0, 450.0);
+        let screen = UVec2::new(1200, 675);
+        let texture = egui::TextureId::User(3);
+        let mine = job(egui::pos2(100.0, 20.0), egui::pos2(800.0, 450.0), whole);
+        let area = URect::new(150, 30, 1200, 675);
+        assert_eq!(whole_view(&mine, texture, 1.5, screen), Some(area));
+        assert_eq!(whole_view(&mine, egui::TextureId::User(4), 1.5, screen), None);
+        let small = job(egui::pos2(100.0, 20.0), egui::pos2(300.0, 90.0), egui::vec2(400.0, 100.0));
+        assert_eq!(whole_view(&small, texture, 1.5, screen), None);
+    }
+}

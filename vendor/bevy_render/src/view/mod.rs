@@ -1001,6 +1001,17 @@ impl ViewTarget {
         self.out_texture.as_ref().map(|t| &t.view)
     }
 
+    pub fn draw_to_output(&mut self, clear_color: Option<LinearRgba>) -> bool {
+        let Some(out) = &self.out_texture else {
+            return false;
+        };
+        let main = out.as_main(self.main_textures.a.texture.texture.clone(), clear_color);
+        self.main_textures.a = main.clone();
+        self.main_textures.b = main;
+        self.main_texture_format = out.view_format;
+        true
+    }
+
     /// The final texture this view will render to, as a color attachment.
     pub fn out_texture_color_attachment(
         &self,
