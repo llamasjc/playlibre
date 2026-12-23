@@ -85,15 +85,19 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
     })
 }
 
+/// The colour grading before a game's own. Tone mapping already draws a
+/// part in the sun close to its Color; extra contrast and saturation on top
+/// of it turned brown parts orange and dark ones black, so there is only a
+/// touch of colour here.
 pub fn base_grading() -> ColorGrading {
     let mut out = ColorGrading::default();
-    out.global.post_saturation = 1.15;
-    // Contrast pivots on mid grey in linear light, so any contrast in the
-    // shadows pushes everything darker than a quarter grey to pure black:
-    // night scenes and shaded sides lost all their colour. Only the
-    // midtones and highlights get the extra punch.
+    out.global.post_saturation = 1.06;
+    // Too little to see, but it keeps the contrast and tint steps in the
+    // shader from the start: a game that turns one on would otherwise wait
+    // for a new one to be made, and show wrong colours until then.
+    out.global.temperature = 1e-6;
     for section in [&mut out.midtones, &mut out.highlights] {
-        section.contrast = 1.1;
+        section.contrast = 1.0 + 1e-5;
     }
     out
 }
@@ -759,6 +763,100 @@ fn forget_strips(drawn: &mut HashMap<InstanceId, (u32, Batch)>, frame: u32, pain
 /// culling has to be told to keep them (see [`NoFrustumCulling`]).
 pub(crate) const SKY_DISTANCE: f32 = 60_000.0;
 
+/// The air of an Atmosphere, as the public API docs describe it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Air {
+    pub colour: playlibre_instance::Color3,
+    /// The colour away from the sun; it needs haze and glare to show.
+    pub decay: playlibre_instance::Color3,
+    /// How much is in the air (0 to 1), hiding what is far off.
+    pub density: f32,
+    /// 0 blends far things into the sky, 1 leaves them standing out from it.
+    pub offset: f32,
+    /// How hazy it is, above the horizon and into the distance (0 to 10).
+    pub haze: f32,
+    /// How much the air glows round the sun (0 to 10); it needs haze.
+    pub glare: f32,
+}
+
+impl Air {
+    pub fn of(tree: &InstanceTree, atmosphere: InstanceId) -> Self {
+        let n = |p, d: f64| tree.get_number(atmosphere, p).unwrap_or(d) as f32;
+        let grey = playlibre_instance::Color3::new(0.78, 0.78, 0.78);
+        let colour = tree.get_color(atmosphere, Property::Color).unwrap_or(grey);
+        let kept = |name: &str| match tree.get_extra(atmosphere, name) {
+            Ok(Some(PropertyValue::Number(n))) => n as f32,
+            _ => 0.0,
+        };
+        Self {
+            colour,
+            decay: match tree.get_extra(atmosphere, "Decay") {
+                Ok(Some(PropertyValue::Color3(c))) => c,
+                _ => playlibre_instance::Color3::from_rgb8(106, 112, 125),
+            },
+            density: n(Property::Density, 0.395).clamp(0.0, 1.0),
+            offset: kept("Offset").clamp(0.0, 1.0),
+            haze: n(Property::Haze, 0.0).clamp(0.0, 10.0),
+            glare: kept("Glare").clamp(0.0, 10.0),
+        }
+    }
+
+    /// The air of the tree's Lighting, if it holds an Atmosphere.
+    fn in_lighting(tree: &InstanceTree) -> Option<Self> {
+        let lighting = tree.service(ClassKind::Lighting)?;
+        let id = tree.find_first_child_of_class(lighting, ClassKind::Atmosphere).ok().flatten()?;
+        Some(Self::of(tree, id))
+    }
+
+    /// How fast it hides what is far off, per stud.
+    pub fn thickness(&self) -> f32 {
+        self.density * 0.004 + self.haze * 0.0015
+    }
+
+    /// How much of the sky at the horizon the haze covers.
+    fn cover(&self) -> f32 {
+        1.0 - (-0.35 * self.haze).exp()
+    }
+
+    /// How strongly the air glows round the sun, 0 to 1.
+    pub fn glow(&self) -> f32 {
+        self.glare / 10.0 * self.cover()
+    }
+
+    /// The air as it looks along `ahead`: the Decay colour takes over away
+    /// from the sun, as far as there is haze and glare.
+    pub fn towards(&self, ahead: Vec3, sun: Vec3) -> Self {
+        let away = 0.5 - 0.5 * ahead.dot(sun);
+        let k = away * (self.glare.min(1.0)) * self.cover();
+        let mix = |a: f32, b: f32| a + (b - a) * k;
+        let colour = playlibre_instance::Color3::new(
+            mix(self.colour.r, self.decay.r),
+            mix(self.colour.g, self.decay.g),
+            mix(self.colour.b, self.decay.b),
+        );
+        Self { colour, ..*self }
+    }
+
+    /// Its colour lit by the sky: grey-white by day, a dim moonlit grey at
+    /// night.
+    pub fn lit(&self, daylight: f32) -> playlibre_instance::Color3 {
+        let light = 0.3 + 0.7 * daylight;
+        let tone = |c: f32, moon: f32| c * light * (1.0 + (moon - 1.0) * (1.0 - daylight));
+        let moon = crate::view::MOONLIGHT;
+        playlibre_instance::Color3::new(
+            tone(self.colour.r, moon.x),
+            tone(self.colour.g, moon.y),
+            tone(self.colour.b, moon.z),
+        )
+    }
+
+    /// The colour of the sky at the horizon behind this air.
+    pub fn over(&self, horizon: Color, daylight: f32) -> Color {
+        let c = self.lit(daylight);
+        horizon.to_srgba().mix(&Srgba::rgb(c.r, c.g, c.b), self.cover()).into()
+    }
+}
+
 /// What the sky draws at the current time of day.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkyLook {
@@ -777,6 +875,8 @@ pub struct SkyLook {
     pub sun_dir: Vec3,
     /// How far into the day it is: 0 at night, 1 by day.
     pub daylight: f32,
+    /// The air, when the place has an Atmosphere.
+    pub air: Option<Air>,
     /// The game's own pictures of the sun and moon, drawn instead of the
     /// built-in ones (see [`crate::sky_pictures`]).
     pub sun_picture: Option<String>,
@@ -807,6 +907,7 @@ pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
         glow: colours.glow,
         sun_dir,
         daylight: colours.daylight,
+        air: Air::in_lighting(tree),
         sun_picture: sky
             .and_then(|s| crate::sky_pictures::body_picture(tree, s, crate::sky_pictures::Body::Sun)),
         moon_picture: sky
@@ -897,14 +998,23 @@ pub fn dome_colour(look: &DomeLook, dir: Vec3) -> LinearRgba {
         .normalize_or_zero()
         .dot(Vec2::new(look.sun.x, look.sun.z).normalize_or_zero());
     let glow = look.glow * ((towards + 1.0) / 2.0).powi(3);
-    let horizon = look.horizon.mix(&GLOW, glow * 0.8);
-    if dir.y >= 0.0 {
+    let mut horizon = look.horizon.mix(&GLOW, glow * 0.8);
+    let mut band = 5.0 + (glow * 6.0).floor();
+    let mut shine = 0.0;
+    if let Some(air) = look.air.filter(|a| a.haze > 0.0) {
+        let there = air.towards(dir, look.sun);
+        horizon = there.over(horizon.into(), look.daylight).to_linear();
+        // The more haze, the higher up the sky it reaches.
+        band /= 1.0 + air.haze * 0.2;
+        shine = air.glow() * look.daylight * dir.dot(look.sun).max(0.0).powf(crate::view::GLARE_WIDTH);
+    }
+    let sky = if dir.y >= 0.0 {
         // Thin glow, wider haze: the band is a few degrees deep.
-        let t = 1.0 - (1.0 - dir.y).powi(5 + (glow * 6.0) as i32);
-        horizon.mix(&look.zenith, t)
+        horizon.mix(&look.zenith, 1.0 - (1.0 - dir.y).powf(band))
     } else {
         horizon.mix(&(horizon * 0.55), (-dir.y * 3.0).min(1.0))
-    }
+    };
+    LinearRgba { alpha: 1.0, ..sky + LinearRgba::rgb(1.0, 0.9, 0.72) * shine }
 }
 
 /// What the dome is coloured from.
@@ -914,6 +1024,8 @@ pub struct DomeLook {
     pub horizon: LinearRgba,
     pub glow: f32,
     pub sun: Vec3,
+    pub daylight: f32,
+    pub air: Option<Air>,
 }
 
 impl DomeLook {
@@ -923,6 +1035,8 @@ impl DomeLook {
             horizon: look.horizon.to_linear(),
             glow: look.glow,
             sun: look.sun_dir,
+            daylight: look.daylight,
+            air: look.air,
         }
     }
 
@@ -934,7 +1048,10 @@ impl DomeLook {
         d(self.zenith, other.zenith) > 1.0 / 1024.0
             || d(self.horizon, other.horizon) > 1.0 / 1024.0
             || (self.glow - other.glow).abs() > 0.01
-            || (self.glow > 0.0 && self.sun.angle_between(other.sun) > 0.02)
+            || self.air != other.air
+            || (self.air.is_some() && (self.daylight - other.daylight).abs() > 1.0 / 256.0)
+            || ((self.glow > 0.0 || self.air.is_some_and(|a| a.glare > 0.0))
+                && self.sun.angle_between(other.sun) > 0.02)
     }
 }
 

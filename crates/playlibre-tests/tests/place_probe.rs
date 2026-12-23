@@ -3,6 +3,9 @@
 //!
 //! `PP_PLACE=<place file> cargo test --release -p playlibre-tests --test place_probe -- --ignored --nocapture`
 //!
+//! The place is a file, or `baseplate` for a bare one (to build a scene with
+//! `PP_LUA`).
+//!
 //! `PP_HOUR=0` starts the clock at that hour and stops it there (written into a
 //! script that sets `local START_TIME = ...`, and the `TimeFrozen` attribute on
 //! ReplicatedStorage), `PP_FRAMES=1600` sets how many frames to play,
@@ -39,7 +42,15 @@ fn a_place_is_pictured() {
         eprintln!("set PP_PLACE to a place file");
         return;
     };
-    let mut tree = playlibre_rbx::open(std::path::Path::new(&path)).expect("the place opens").0;
+    let path = std::path::Path::new(&path);
+    let mut tree = if path == std::path::Path::new("baseplate") {
+        playlibre_tests::baseplate()
+    } else if path.extension().is_some_and(|e| e == "lrx") {
+        let text = std::fs::read_to_string(path).expect("the place is read");
+        playlibre_instance::place::load(&text).expect("the place opens").0
+    } else {
+        playlibre_rbx::open(path).expect("the place opens").0
+    };
     let edits = std::env::var_os("PP_EDITS").map(|f| std::fs::read_to_string(f).expect("PP_EDITS is a file"));
     let edits: Vec<(String, String)> = edits
         .as_deref()
@@ -174,6 +185,20 @@ fn a_place_is_pictured() {
     }
     for _ in 0..10 {
         app.update();
+    }
+    // A shader that doesn't compile leaves what it draws out of the picture.
+    if let Some(cache) = app
+        .get_sub_app(bevy::render::RenderApp)
+        .and_then(|a| a.world().get_resource::<bevy::render::render_resource::PipelineCache>())
+    {
+        use bevy::render::render_resource::CachedPipelineState;
+        let failed = cache.pipelines().filter_map(|p| match &p.state {
+            CachedPipelineState::Err(e) => Some(e.to_string()),
+            _ => None,
+        });
+        for e in failed.collect::<std::collections::BTreeSet<_>>() {
+            eprintln!("SHADER ERROR {e}");
+        }
     }
     let mut sorted: Vec<f64> = times.iter().skip(30).map(|t| t.0).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());

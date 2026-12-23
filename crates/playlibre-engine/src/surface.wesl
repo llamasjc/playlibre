@@ -327,7 +327,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let d = far * (*fog).be.x;
             clear = exp(-d * d);
         }
-        colour = mix(colour, (*fog).base_color.rgb, (*fog).base_color.a * (1.0 - clear));
+        var air = (*fog).base_color.rgb;
+        // The air glows round the sun when the place's Atmosphere has Glare.
+        let glare = (*fog).directional_light_color;
+        if glare.a > 0.0 {
+            for (var i = 0u; i < view_bindings::lights.n_directional_lights; i = i + 1u) {
+                let sun = &view_bindings::lights.directional_lights[i];
+                let towards = max(dot(-to_eye / far, (*sun).direction_to_light), 0.0);
+                air += glare.rgb * (*sun).color.rgb
+                    * (glare.a * view.exposure * pow(towards, (*fog).directional_light_exponent));
+            }
+        }
+        colour = mix(colour, air, (*fog).base_color.a * (1.0 - clear));
     }
 }
 

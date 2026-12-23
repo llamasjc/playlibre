@@ -2494,7 +2494,7 @@ add(props, "Sky", {
 	SkyboxBk = "", SkyboxDn = "", SkyboxFt = "", SkyboxLf = "", SkyboxRt = "", SkyboxUp = "",
 	SunTextureId = "", MoonTextureId = "", SkyboxOrientation = Vector3.zero,
 })
--- (Atmosphere's Density, Haze and Color are real; these aren't drawn yet.)
+-- (Atmosphere's Density, Haze and Color are real; these are kept as extras.)
 add(props, "Atmosphere", { Offset = 0, Decay = Color3.fromRGB(106, 112, 125), Glare = 0 })
 add(props, "PostEffect", { Enabled = true })
 add(props, "BlurEffect", { Size = 24 })

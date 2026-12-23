@@ -331,7 +331,7 @@ fn sectional_color_grading(
         levels.x = 1.0;
     } else if (level < midtone_range.x + LEVEL_MARGIN) {
         levels.y = ((level - midtone_range.x) * LEVEL_MARGIN_DIV) + 0.5;
-        levels.z = 1.0 - levels.y;
+        levels.x = 1.0 - levels.y;
     } else if (level < midtone_range.y - LEVEL_MARGIN) {
         levels.y = 1.0;
     } else if (level < midtone_range.y + LEVEL_MARGIN) {
@@ -351,7 +351,9 @@ fn sectional_color_grading(
     // Adjust saturation and contrast.
     let luma = tonemapping_luminance(color);
     color = luma + saturation * (color - luma);
-    color = 0.5 + (color - 0.5) * contrast;
+    // Around mid grey, which is 0.18 in linear light: around 0.5, a little
+    // more contrast turned everything in the shade black.
+    color = 0.18 + (color - 0.18) * contrast;
 
     // The [ASC CDL] formula for color correction. Given *i*, an input color, we
     // have:

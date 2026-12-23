@@ -15,6 +15,7 @@ use playlibre_instance::{
 };
 use playlibre_script::{MouseLock, SharedTree};
 
+use crate::view_effects::Air;
 use crate::{CharacterInput, LogEntry, PlaySession};
 
 /// The world being shown, plus the play session when one is running.
@@ -2136,6 +2137,8 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
             ..default()
         }
         .build(),
+        // Its size carries ShadowSoftness to the shader (see shadows.wesl).
+        bevy::light::SunDisk { angular_size: 0.0, intensity: 0.0 },
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     if !WEBGL {
@@ -2478,6 +2481,11 @@ impl GraphicsQuality {
         } else {
             bevy::light::ShadowFilteringMethod::Gaussian
         }
+    }
+
+    /// Whether shadow edges can be spread as wide as ShadowSoftness asks.
+    pub fn soft_edges(&self) -> bool {
+        !self.phone && self.look() >= 7
     }
 
     /// How far the sun's shadows reach, in studs. A phone or tablet draws
@@ -2836,7 +2844,7 @@ const NIGHT_HORIZON: Vec3 = Vec3::new(0.1, 0.15, 0.28);
 /// Moonlight: a cool white. Only a hint of blue: games colour their own
 /// nights (Ambient, colour corrections), and a strong blue here on top of
 /// theirs turned every colour navy or grey.
-const MOONLIGHT: Vec3 = Vec3::new(0.9, 0.94, 1.0);
+pub(crate) const MOONLIGHT: Vec3 = Vec3::new(0.9, 0.94, 1.0);
 /// How bright the full moon lights the world, against the sun's 10,000:
 /// enough to see everything by, still clearly night.
 const MOON_LUX: f32 = 1600.0;
@@ -2911,19 +2919,22 @@ fn sky_reflection(
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_lighting(
     engine: NonSend<EngineState>,
-    mut sun: Query<(&mut DirectionalLight, &mut Transform), (With<Sun>, Without<SkyFill>)>,
+    mut sun: Query<
+        (&mut DirectionalLight, &mut Transform, &mut bevy::light::SunDisk),
+        (With<Sun>, Without<SkyFill>),
+    >,
     mut fill: Query<&mut DirectionalLight, (With<SkyFill>, Without<Sun>)>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
     mut cameras: Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
-    lenses: Query<&Projection, With<CameraRig>>,
+    lenses: Query<(&Projection, &Transform), (With<CameraRig>, Without<Sun>)>,
     mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     mut reflected: Local<Reflection>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
-    let (shadows, shift_top, shift_bottom, specular) = {
+    let (shadows, shift_top, shift_bottom, specular, sky_share, softness) = {
         let tree = engine.tree.borrow();
         let lighting = tree.service(ClassKind::Lighting);
         let extra = |name: &str| lighting.and_then(|l| tree.get_extra(l, name).ok().flatten());
@@ -2931,14 +2942,17 @@ fn update_lighting(
             Some(playlibre_instance::PropertyValue::Color3(c)) => Vec3::new(c.r, c.g, c.b),
             _ => Vec3::ZERO,
         };
+        let number = |name: &str| match extra(name) {
+            Some(playlibre_instance::PropertyValue::Number(n)) => Some(n as f32),
+            _ => None,
+        };
         (
             !matches!(extra("GlobalShadows"), Some(playlibre_instance::PropertyValue::Bool(false))),
             shift("ColorShift_Top"),
             shift("ColorShift_Bottom"),
-            match extra("EnvironmentSpecularScale") {
-                Some(playlibre_instance::PropertyValue::Number(n)) => n.clamp(0.0, 1.0) as f32,
-                _ => 1.0,
-            },
+            number("EnvironmentSpecularScale").unwrap_or(1.0).clamp(0.0, 1.0),
+            number("EnvironmentDiffuseScale").unwrap_or(0.0).clamp(0.0, 1.0),
+            number("ShadowSoftness").unwrap_or(USUAL_SOFTNESS),
         )
     };
     let (clock, brightness, tint, exposure, fog, haze, streaming) = {
@@ -2969,23 +2983,24 @@ fn update_lighting(
                 read(Property::FogStart).unwrap_or(0.0),
                 read(Property::FogEnd).unwrap_or(100_000.0),
             ),
-            atmosphere.map(|a| atmosphere_fog(&tree, a)),
+            atmosphere.map(|a| Air::of(&tree, a)),
             f32::INFINITY,
         )
     };
     let edge = lenses
         .iter()
-        .filter_map(|p| match p {
+        .filter_map(|(p, _)| match p {
             Projection::Perspective(p) => Some(p.far),
             _ => None,
         })
         .fold(streaming, f32::min);
     let look = sky_at(clock, brightness);
-    let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
+    let (dir, sun_colour) = (look.light_dir, look.light_colour);
+    let sky = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight));
     // Exposure brightens (or darkens) everything, a stop at a time.
     let exposure = 2f32.powf(exposure) * SCENE_LIGHT;
     let illuminance = look.illuminance * exposure;
-    let tint = night_ambient(tint.0, tint.1, look.daylight);
+    let tint = with_sky(night_ambient(tint.0, tint.1, look.daylight), &look, sky_share);
     // The ambient colour lights every face the same, as in the reference
     // platform: a game that keeps Ambient bright has bright nights. 0.5 grey
     // is the normal amount; coloured ambient tints the shadows.
@@ -3020,25 +3035,25 @@ fn update_lighting(
     let fog_end = fog_end.max(fog_start + 0.01);
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
-    let horizon = look.horizon.to_srgba();
+    let horizon = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight)).to_srgba();
+    let glare = haze.map_or(0.0, |air| air.glow()) * look.daylight;
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dim moonlit
         // grey at night (a bright haze at night washes the world out, a
         // black one hides everything far off).
-        Some((colour, density)) => {
-            let lit = 0.3 + 0.7 * look.daylight;
-            let night = 1.0 - look.daylight;
-            let tone = |c: f32, m: f32| c * lit * (1.0 + (m - 1.0) * night);
+        Some(air) => {
+            // Looking away from the sun, the air takes on the Decay colour.
+            let ahead = lenses.iter().next().map_or(Vec3::NEG_Z, |(_, eye)| *eye.forward());
+            let colour = air.towards(ahead, sun_direction(clock)).lit(look.daylight);
+            // The farther Offset is up, the less of the sky far things take
+            // on, so they stand out against it.
+            let own = 0.5 + 0.5 * air.offset;
             let colour = playlibre_instance::Color3::new(
-                tone(colour.r, MOONLIGHT.x),
-                tone(colour.g, MOONLIGHT.y),
-                tone(colour.b, MOONLIGHT.z),
+                horizon.red + (colour.r - horizon.red) * own,
+                horizon.green + (colour.g - horizon.green) * own,
+                horizon.blue + (colour.b - horizon.blue) * own,
             );
-            let colour = playlibre_instance::Color3::new(
-                (colour.r + horizon.red) * 0.5,
-                (colour.g + horizon.green) * 0.5,
-                (colour.b + horizon.blue) * 0.5,
-            );
+            let density = air.thickness();
             let falloff = if edge.is_finite() && density * edge < EDGE_HAZE {
                 bevy::pbr::FogFalloff::ExponentialSquared { density: EDGE_HAZE.sqrt() / edge }
             } else {
@@ -3077,9 +3092,18 @@ fn update_lighting(
         if f.color != fog_colour {
             f.color = fog_colour;
         }
+        let glare = Color::srgb(1.0, 0.95, 0.85).with_alpha(glare * 0.3);
+        if f.directional_light_color != glare {
+            f.directional_light_color = glare;
+            f.directional_light_exponent = GLARE_WIDTH;
+        }
     }
     let shadows = shadows && quality.as_ref().is_none_or(|q| q.shadows());
-    for (mut light, mut transform) in &mut sun {
+    let edge = if quality.as_ref().is_some_and(|q| q.soft_edges()) { shadow_edge(softness) } else { 0.0 };
+    for (mut light, mut transform, mut disk) in &mut sun {
+        if disk.angular_size != edge {
+            disk.angular_size = edge;
+        }
         if light.shadow_maps_enabled != shadows {
             light.shadow_maps_enabled = shadows;
         }
@@ -3224,6 +3248,42 @@ pub fn night_ambient(
     }
 }
 
+/// The ambient light with the sky's own added: EnvironmentDiffuseScale
+/// (`share`, 0 to 1) says how much, and it follows the sky's colour through
+/// the day.
+pub fn with_sky(
+    ambient: playlibre_instance::Color3,
+    look: &DayLight,
+    share: f32,
+) -> playlibre_instance::Color3 {
+    if share <= 0.0 {
+        return ambient;
+    }
+    let rgb = |c: Color| c.to_srgba().to_vec3();
+    let sky = (rgb(look.zenith) + rgb(look.horizon)) / 2.0;
+    // Half of what reaches a surface has bounced off the ground first, which
+    // takes the blue out of it.
+    let grey = Vec3::splat(sky.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
+    let add = sky.lerp(grey, 0.5) * SKY_AMBIENT * share;
+    playlibre_instance::Color3::new(ambient.r + add.x, ambient.g + add.y, ambient.b + add.z)
+}
+
+/// The most ambient light the sky adds, where 0.5 is a place's usual ambient.
+const SKY_AMBIENT: f32 = 0.4;
+
+/// ShadowSoftness when a place doesn't say.
+const USUAL_SOFTNESS: f32 = 0.2;
+
+/// How far a shadow's edge is spread, in studs, for a ShadowSoftness. Up to
+/// the usual 0.2 it is 0, for the usual filter; near 0 it is below 0, for a
+/// sharp edge.
+pub fn shadow_edge(softness: f32) -> f32 {
+    if softness <= 0.05 { -1.0 } else { (softness.min(1.0) - USUAL_SOFTNESS).max(0.0) * 1.25 }
+}
+
+/// How narrow the glare round the sun is.
+pub(crate) const GLARE_WIDTH: f32 = 8.0;
+
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
 
@@ -3236,17 +3296,6 @@ const SKY_FILL: f32 = if WEBGL { 0.0 } else { 0.35 };
 
 /// How much of the outdoor ambient is left at midnight.
 const NIGHT_OUTDOOR: f32 = 0.55;
-
-/// An atmosphere's haze: its colour and how fast it thickens (per stud).
-pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre_instance::Color3, f32) {
-    let n = |p, d: f64| tree.get_number(atmosphere, p).unwrap_or(d) as f32;
-    let density = n(Property::Density, 0.395).clamp(0.0, 1.0) * 0.004
-        + n(Property::Haze, 0.0).clamp(0.0, 10.0) * 0.0015;
-    let colour = tree
-        .get_color(atmosphere, Property::Color)
-        .unwrap_or(playlibre_instance::Color3::new(0.78, 0.78, 0.78));
-    (colour, density)
-}
 
 const NEON_GLOW: f32 = 3.0;
 
