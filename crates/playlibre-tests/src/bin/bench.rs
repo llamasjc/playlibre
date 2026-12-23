@@ -160,6 +160,11 @@ const WORKLOADS: &[Workload] = &[
         run: Run::One(part_adds_joined),
     },
     Workload {
+        name: "part_adds_streamed",
+        about: "a streaming host with 2 players in a 12,000 part map, 5 parts added and removed a step",
+        run: Run::One(part_adds_streamed),
+    },
+    Workload {
         name: "fast_frames",
         about: "frames at 500 FPS: 1,000 loose parts alone, then a host and a player with 8 players walking",
         run: Run::Parts(fast_frames),
@@ -760,8 +765,38 @@ fn part_adds() -> Duration {
     took
 }
 
+const FEW_ADDS: &str = r#"
+local made = {}
+game:GetService("RunService").Heartbeat:Connect(function()
+    for i = 1, 5 do
+        if made[i] then made[i]:Destroy() end
+        local part = Instance.new("Part")
+        part.Anchored = true
+        part.Position = Vector3.new(i * 9, 40, 0)
+        part.Parent = workspace
+        made[i] = part
+    end
+end)
+"#;
+
+fn part_adds_streamed() -> Duration {
+    let mut tree = rich_tree(1000);
+    let ws = tree.workspace();
+    tree.set(ws, Property::StreamingEnabled, PropertyValue::Bool(true)).unwrap();
+    let script = tree.create(ClassKind::Script, "Adds").unwrap();
+    tree.set(script, Property::Source, PropertyValue::String(FEW_ADDS.into())).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    tree.set_parent(script, Some(sss)).unwrap();
+    joined_steps(tree)
+}
+
 fn part_adds_joined() -> Duration {
-    let shared = Rc::new(RefCell::new(part_adds_tree()));
+    joined_steps(part_adds_tree())
+}
+
+/// 120 steps of a host of `tree` with 2 players.
+fn joined_steps(tree: InstanceTree) -> Duration {
+    let shared = Rc::new(RefCell::new(tree));
     let mut host = PlaySession::host(shared, 0, None, false).unwrap();
     let port = host.host_address().unwrap().port();
     let mut guests: Vec<PlaySession> = (0..2)

@@ -1754,6 +1754,10 @@ fn write_new(
     w.finish()
 }
 
+fn depth(tree: &InstanceTree, id: InstanceId) -> usize {
+    std::iter::successors(tree.parent(id).ok().flatten(), |id| tree.parent(*id).ok().flatten()).count()
+}
+
 fn is_shared_service(tree: &InstanceTree, id: InstanceId) -> bool {
     SHARED.iter().any(|c| tree.service(*c) == Some(id))
 }
@@ -1981,6 +1985,9 @@ pub(crate) struct Replicator {
     /// for later; between full looks only what changed is looked at.
     wanted: Option<HashMap<InstanceId, u64>>,
     waiting: bool,
+    /// The characters and models that always went, as of the last step.
+    always: HashSet<InstanceId>,
+    persistent: HashSet<InstanceId>,
     pass: u64,
     /// Where the last full look was from, and its step.
     looked_from: Vec<Vec3>,
@@ -2470,12 +2477,13 @@ impl Replicator {
     pub(crate) fn delta_streamed(&mut self, tree: &InstanceTree, focus: &Focus) -> Vec<Op> {
         self.tick += 1;
         let (epoch, touched) = tree.touched_since(self.touched.1);
-        let full = self.wanted.is_none()
-            || self.waiting
-            || epoch != self.touched.0
-            || tree.game_structure() != self.structure
-            || self.due_look(focus);
-        let mut ops = if full {
+        let (arranged_epoch, arranged) = tree.arranged_since(self.moved.1);
+        let followed = self.wanted.is_some()
+            && epoch == self.touched.0
+            && arranged_epoch == self.moved.0
+            && focus.always == self.always
+            && focus.persistent == self.persistent;
+        let mut ops = if !followed {
             // A full look finds again what's still held back; without this,
             // a game whose structure changes every step (anything made or
             // destroyed) only ever added to it.
@@ -2487,22 +2495,34 @@ impl Replicator {
             self.looked_at = self.tick;
             let ops = self.delta_within(tree, Some(&wanted));
             self.wanted = Some(wanted);
+            self.always.clone_from(&focus.always);
+            self.persistent.clone_from(&focus.persistent);
             ops
         } else {
+            let mut ops = Vec::new();
+            // Parts that weren't near enough may have come near.
+            let come = touched
+                .iter()
+                .filter(|id| !self.sent.contains_key(*id) && focus.chunks.role(**id) == Some(Role::Part));
+            let news: Vec<InstanceId> = arranged.iter().chain(come).copied().collect();
+            let gone = self.came_near_and_went(tree, &news, focus, &mut ops);
             let mut ids: Vec<InstanceId> = touched.to_vec();
             ids.extend(self.later.drain());
             ids.extend(self.held.drain());
             let mut done = HashSet::new();
-            let mut ops = Vec::new();
             for id in ids {
                 if done.insert(id) {
                     self.changed(tree, id, &mut ops);
                 }
             }
+            ops.extend(gone);
+            if self.waiting || self.due_look(focus) {
+                self.look(tree, focus, &mut ops);
+            }
             ops
         };
         self.touched = (tree.touched_epoch(), tree.touched_len());
-        self.structure = tree.game_structure();
+        self.moved = (tree.arranged_epoch(), tree.arranged_len());
         self.looked = false;
         if let Some(terrain) = tree.terrain().filter(|t| self.sent.contains_key(t))
             && let Some(op) = self.terrain_chunks(tree, terrain, focus)
@@ -2510,6 +2530,142 @@ impl Replicator {
             ops.push(op);
         }
         ops
+    }
+
+    /// [`came_and_went`](Self::came_and_went) for a streamed player: what
+    /// came goes only when `focus` wants it.
+    fn came_near_and_went(
+        &mut self,
+        tree: &InstanceTree,
+        moved: &[InstanceId],
+        focus: &Focus,
+        ops: &mut Vec<Op>,
+    ) -> Vec<Op> {
+        let mut wanted = self.wanted.take().unwrap_or_default();
+        let mut here = Vec::new();
+        let mut gone = Vec::new();
+        let mut waiting = Vec::new();
+        let mut done = HashSet::new();
+        let mut stack = Vec::new();
+        for &id in moved {
+            let known = self.sent.get(&id);
+            if known.is_some_and(|old| tree.parent(id).is_ok_and(|p| p == old.parent)) {
+                continue;
+            }
+            if !shared_with_guests(tree, id) {
+                if known.is_some() {
+                    gone.push(id);
+                }
+                continue;
+            }
+            // What it is in may have become something that goes too.
+            let (mut top, mut at) = (id, tree.parent(id).ok().flatten());
+            while let Some(above) = at {
+                if focus.chunks.role(above) == Some(Role::Plain) && !self.sent.contains_key(&above) {
+                    top = above;
+                }
+                at = tree.parent(above).ok().flatten();
+            }
+            stack.push(top);
+            while let Some(id) = stack.pop() {
+                let whole = match focus.chunks.role(id) {
+                    None => {
+                        if done.insert(id) {
+                            here.push((depth(tree, id), id, true));
+                            wanted.remove(&id);
+                            let _ = tree.visit_descendants(id, |d| _ = wanted.remove(&d));
+                        }
+                        continue;
+                    }
+                    Some(Role::Plain) => {
+                        if done.insert(id) && !tree.class(id).is_ok_and(unshared) {
+                            wanted.insert(id, 1);
+                            here.push((depth(tree, id), id, false));
+                            stack.extend(tree.children(id).unwrap_or_default());
+                        }
+                        continue;
+                    }
+                    Some(Role::Inside) => focus.chunks.whole_of(tree, id),
+                    Some(_) => Some(id),
+                };
+                let Some(whole) = whole.filter(|id| done.insert(*id)) else { continue };
+                match focus.turn(tree, whole, &self.sent) {
+                    Turn::Now(every) => {
+                        Focus::all(tree, whole, every, &mut wanted);
+                        here.push((depth(tree, whole), whole, true));
+                    }
+                    Turn::Waits(distance) => waiting.push((distance, whole)),
+                    Turn::Never => gone.push(whole),
+                }
+            }
+        }
+        let budget = focus.budget;
+        self.waiting |= focus.add_waiting(tree, waiting, budget, &mut wanted, |id| {
+            here.push((depth(tree, id), id, true));
+        });
+        // From the top down, as in `came_and_went`.
+        here.sort_by_key(|(depth, ..)| *depth);
+        for (_, id, deep) in here {
+            let cells = focus.chunks.role(id).is_none();
+            self.bring(tree, id, cells, deep, ops);
+        }
+        let mut out = Vec::new();
+        for id in gone {
+            for id in std::iter::once(id).chain(tree.descendants(id).unwrap_or_default()) {
+                wanted.remove(&id);
+                if self.forget(tree, id) {
+                    out.push(Op::delete(id));
+                }
+            }
+        }
+        self.wanted = Some(wanted);
+        out
+    }
+
+    /// Adds the operations that make `id` (and what is in it, when `deep`)
+    /// what it is now.
+    fn bring(&mut self, tree: &InstanceTree, id: InstanceId, cells: bool, deep: bool, ops: &mut Vec<Op>) {
+        let Ok(class) = tree.class(id) else { return };
+        if unshared(class) || tree.is_destroyed(id).unwrap_or(true) {
+            return;
+        }
+        let (revision, parent) = (tree.revision(id).unwrap_or(0), tree.parent(id).ok().flatten());
+        if self.sent.get(&id).is_none_or(|old| old.revision != revision || old.parent != parent) {
+            ops.extend(self.update(tree, class, id, false, cells));
+        }
+        if deep {
+            for child in tree.children(id).unwrap_or_default() {
+                self.bring(tree, *child, cells, true, ops);
+            }
+        }
+    }
+
+    /// Looks again at what is near enough: adds what came near and takes out
+    /// what is too far now. What was sent is up to date already.
+    fn look(&mut self, tree: &InstanceTree, focus: &Focus, ops: &mut Vec<Op>) {
+        let old = self.wanted.take().unwrap_or_default();
+        let (wanted, waiting) = focus.wanted(tree, &self.sent, old.len());
+        self.waiting = waiting;
+        self.looked_from.clone_from(&focus.points);
+        self.looked_at = self.tick;
+        let mut new: Vec<(usize, InstanceId)> = wanted
+            .keys()
+            .filter(|id| !self.sent.contains_key(*id))
+            .map(|id| (depth(tree, *id), *id))
+            .collect();
+        new.sort_unstable_by_key(|(depth, id)| (*depth, id.to_bits()));
+        for (_, id) in new {
+            // Nothing in a camera goes.
+            if tree.parent(id).ok().flatten().is_some_and(|p| self.sent.contains_key(&p)) {
+                self.bring(tree, id, false, false, ops);
+            }
+        }
+        for id in old.keys().filter(|id| !wanted.contains_key(*id)) {
+            if self.forget(tree, *id) {
+                ops.push(Op::delete(*id));
+            }
+        }
+        self.wanted = Some(wanted);
     }
 
     fn due_look(&self, focus: &Focus) -> bool {
@@ -2921,6 +3077,14 @@ pub(crate) struct Focus<'a> {
     pub(crate) chunks: &'a Chunks,
 }
 
+enum Turn {
+    /// Now, and its changes this many steps apart.
+    Now(u64),
+    /// It isn't there yet: in its turn, as near as this.
+    Waits(f32),
+    Never,
+}
+
 impl Focus<'_> {
     /// The workspace's descendants to send, each with how many steps apart
     /// its changes go: every step near, less often further out. Models,
@@ -2951,30 +3115,11 @@ impl Focus<'_> {
         if !self.keep.is_finite() {
             parts.extend(sent.keys().copied().filter(|id| chunks.role(*id) == Some(Role::Part)));
         }
-        for part in parts {
-            if tree.is_destroyed(part).unwrap_or(true) {
-                continue;
-            }
-            let d = self.distance(tree, part);
-            if d <= self.reach(part, sent) {
-                self.whole(tree, part, d, sent, &mut wanted, &mut waiting);
-            }
-        }
-        for &id in &chunks.whole {
-            let Ok(class) = tree.class(id) else { continue };
-            if class == ClassKind::Terrain {
-                Self::all(tree, id, 1, &mut wanted);
-            } else if class == ClassKind::Model
-                && !self.always.contains(&id)
-                && tree.get_enum(id, Property::ModelStreamingMode)
-                    == Some(playlibre_instance::EnumValue::ModelStreamingMode(ModelStreamingMode::Atomic))
-            {
-                let (_, near) = self.nearest_part(tree, id, sent);
-                if near.is_finite() {
-                    self.whole(tree, id, near, sent, &mut wanted, &mut waiting);
-                }
-            } else {
-                Self::all(tree, id, self.every(self.nearest_part(tree, id, sent).0), &mut wanted);
+        for id in parts.into_iter().chain(chunks.whole.iter().copied()) {
+            match self.turn(tree, id, sent) {
+                Turn::Now(every) => Self::all(tree, id, every, &mut wanted),
+                Turn::Waits(distance) => waiting.push((distance, id)),
+                Turn::Never => {}
             }
         }
         for &id in &self.persistent {
@@ -2982,18 +3127,72 @@ impl Focus<'_> {
                 Self::all(tree, id, self.every(self.nearest_part(tree, id, sent).0), &mut wanted);
             }
         }
-        waiting
-            .sort_by(|a: &(f32, InstanceId), b| a.0.total_cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
-        let mut left = self.budget;
+        let more = self.add_waiting(tree, waiting, self.budget, &mut wanted, |_| {});
+        (wanted, more)
+    }
+
+    /// Adds as many of `waiting` as `budget` allows, nearest first, and
+    /// says whether some are left.
+    fn add_waiting(
+        &self,
+        tree: &InstanceTree,
+        mut waiting: Vec<(f32, InstanceId)>,
+        budget: usize,
+        wanted: &mut HashMap<InstanceId, u64>,
+        mut added: impl FnMut(InstanceId),
+    ) -> bool {
+        waiting.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
+        let mut left = budget;
         for (distance, id) in waiting {
             if left == 0 {
-                return (wanted, true);
+                return true;
             }
             let before = wanted.len();
-            Self::all(tree, id, self.every(distance), &mut wanted);
+            Self::all(tree, id, self.every(distance), wanted);
             left = left.saturating_sub(wanted.len() - before);
+            added(id);
         }
-        (wanted, false)
+        false
+    }
+
+    /// Whether something that goes whole goes now, in its turn or not at all.
+    fn turn(&self, tree: &InstanceTree, id: InstanceId, sent: &HashMap<InstanceId, Sent>) -> Turn {
+        let Ok(class) = tree.class(id) else { return Turn::Never };
+        if tree.is_destroyed(id).unwrap_or(true) {
+            return Turn::Never;
+        }
+        let near = if self.chunks.role(id) == Some(Role::Part) {
+            Some(self.distance(tree, id)).filter(|d| *d <= self.reach(id, sent))
+        } else if class == ClassKind::Terrain {
+            return Turn::Now(1);
+        } else {
+            let (nearest, near) = self.nearest_part(tree, id, sent);
+            if class != ClassKind::Model
+                || self.always.contains(&id)
+                || tree.get_enum(id, Property::ModelStreamingMode)
+                    != Some(playlibre_instance::EnumValue::ModelStreamingMode(ModelStreamingMode::Atomic))
+            {
+                return Turn::Now(self.every(nearest));
+            }
+            Some(near).filter(|d| d.is_finite())
+        };
+        if let Some(model) = self.persistent_over(tree, id) {
+            return Turn::Now(self.every(self.nearest_part(tree, model, sent).0));
+        }
+        match near {
+            Some(d) if sent.contains_key(&id) => Turn::Now(self.every(d)),
+            Some(d) => Turn::Waits(d),
+            None => Turn::Never,
+        }
+    }
+
+    /// The model given to this player with everything in it that `id` is in.
+    fn persistent_over(&self, tree: &InstanceTree, id: InstanceId) -> Option<InstanceId> {
+        if self.persistent.is_empty() {
+            return None;
+        }
+        std::iter::successors(tree.parent(id).ok().flatten(), |id| tree.parent(*id).ok().flatten())
+            .find(|id| self.persistent.contains(id) && self.chunks.per_player(tree, *id))
     }
 
     /// How many steps apart changes go to something this far away.
@@ -3053,24 +3252,6 @@ impl Focus<'_> {
             nearest = (nearest.0.min(d).min(inner.0), nearest.1.min(ok).min(inner.1));
         }
         nearest
-    }
-
-    /// Sends `id` with everything in it: now, when it's been sent before,
-    /// or else in turn, nearest first.
-    fn whole(
-        &self,
-        tree: &InstanceTree,
-        id: InstanceId,
-        distance: f32,
-        sent: &HashMap<InstanceId, Sent>,
-        wanted: &mut HashMap<InstanceId, u64>,
-        waiting: &mut Vec<(f32, InstanceId)>,
-    ) {
-        if sent.contains_key(&id) {
-            Self::all(tree, id, self.every(distance), wanted);
-        } else {
-            waiting.push((distance, id));
-        }
     }
 }
 
@@ -6394,6 +6575,93 @@ mod tests {
                     assert_eq!((&had.props, &had.attributes), (&now.props, &now.attributes));
                     let parent = mirror[&id.to_bits()];
                     assert!(parent == 0 || Some(parent) == now.parent.map(InstanceId::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_streamed_player_is_sent_the_same_as_when_everything_is_looked_at_again() {
+        const FAR: f32 = 100.0;
+        for seed in 1..=60 {
+            let mut random = dice(seed * 104_729);
+            let mut tree = InstanceTree::new();
+            let ws = tree.workspace();
+            let mut made = Vec::new();
+            let mut replicator = Replicator::default();
+            let mut mirror: HashMap<u64, u64> =
+                SHARED.iter().map(|c| (tree.service(*c).unwrap().to_bits(), 0)).collect();
+            let mut chunks = Chunks::default();
+            let mut point = Vec3::ZERO;
+            let mut always = HashSet::new();
+            let mut persistent = HashSet::new();
+            for step in 0..80 {
+                for _ in 0..=random(8) {
+                    stir(&mut tree, &mut made, &mut random);
+                    let class = [ClassKind::Part, ClassKind::Model, ClassKind::Folder, ClassKind::Camera]
+                        [[0, 0, 0, 1, 1, 2, 3][random(7)]];
+                    if let Ok(id) = tree.create(class, format!("Near{}", random(1000))) {
+                        let at = Vec3::new(random(1000) as f32, 0.0, 0.0);
+                        let _ = tree.set(id, Property::Position, PropertyValue::Vec3(at));
+                        let home = made.get(random(made.len() * 2 + 1)).copied().unwrap_or(ws);
+                        let _ = tree.set_parent(id, Some(home));
+                        made.push(id);
+                    }
+                    let id = made[random(made.len())];
+                    if random(2) == 0 {
+                        let at = Vec3::new(random(1000) as f32, 0.0, 0.0);
+                        let _ = tree.set(id, Property::Position, PropertyValue::Vec3(at));
+                    } else if tree.class(id) == Ok(ClassKind::Model) {
+                        let mode = [
+                            ModelStreamingMode::Default,
+                            ModelStreamingMode::Atomic,
+                            ModelStreamingMode::Persistent,
+                            ModelStreamingMode::PersistentPerPlayer,
+                        ][random(4)];
+                        let mode = playlibre_instance::EnumValue::ModelStreamingMode(mode);
+                        let _ = tree.set(id, Property::ModelStreamingMode, PropertyValue::Enum(mode));
+                        match random(12) {
+                            0 => always = [id].into_iter().collect(),
+                            1 => persistent = [id].into_iter().collect(),
+                            _ => {}
+                        }
+                    }
+                }
+                if random(6) == 0 {
+                    point.x = random(1000) as f32;
+                }
+                chunks.refresh(&tree, &always);
+                let look = |replicator: &mut Replicator| {
+                    let focus = Focus {
+                        points: vec![point],
+                        radius: FAR,
+                        near: 1.0e6,
+                        keep: FAR,
+                        always: always.clone(),
+                        persistent: persistent.clone(),
+                        budget: usize::MAX,
+                        chunks: &chunks,
+                    };
+                    replicator.delta_streamed(&tree, &focus)
+                };
+                let news = look(&mut replicator);
+                follow(&news, &mut mirror);
+                if step % 3 == 0 {
+                    replicator.waiting = true;
+                    let news = look(&mut replicator);
+                    follow(&news, &mut mirror);
+                    let mut fresh = Replicator::default();
+                    look(&mut fresh);
+                    let ids = |r: &Replicator| r.sent.keys().copied().collect::<HashSet<_>>();
+                    assert_eq!(ids(&replicator), ids(&fresh), "seed {seed}, step {step}");
+                }
+                assert_eq!(mirror.len(), replicator.sent.len());
+                for (id, had) in &replicator.sent {
+                    let now = had.revision == tree.revision(*id).unwrap();
+                    assert!(now || replicator.later.contains(id), "seed {seed}, step {step}");
+                    assert_eq!(had.parent, tree.parent(*id).unwrap());
+                    let parent = mirror[&id.to_bits()];
+                    assert!(parent == 0 || Some(parent) == had.parent.map(InstanceId::to_bits));
                 }
             }
         }

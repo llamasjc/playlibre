@@ -44,6 +44,12 @@ impl Chunks {
         self.roles.get(&id).copied()
     }
 
+    /// The part or model that `id` goes with.
+    pub(crate) fn whole_of(&self, tree: &InstanceTree, id: InstanceId) -> Option<InstanceId> {
+        std::iter::successors(Some(id), |id| tree.parent(*id).ok().flatten())
+            .find(|id| matches!(self.role(*id), Some(Role::Part | Role::Whole)))
+    }
+
     pub(crate) fn per_player(&self, tree: &InstanceTree, id: InstanceId) -> bool {
         self.role(id) == Some(Role::Plain)
             && tree.class(id) == Ok(ClassKind::Model)
