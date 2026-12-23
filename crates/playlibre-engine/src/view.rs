@@ -70,7 +70,8 @@ pub struct PartAppearance {
     pub color: Color,
     pub transparency: f32,
     pub material: Material,
-    /// How many times surface textures repeat across the part.
+    /// How many times surface textures repeat across the part, or 0 for
+    /// once every [`TEXTURE_STUDS`] on each side.
     pub texture_repeat: f32,
     /// How mirror-like it is, from 0 to 1.
     pub reflectance: f32,
@@ -1200,7 +1201,11 @@ fn sync_parts(
                 mesh_texture = PartMeshTexture(look.texture);
             }
         }
-        let texture_repeat = (size.x.max(size.y).max(size.z) / 8.0).max(0.25);
+        let flat = matches!(shape, PartShape::Block | PartShape::Wedge)
+            && mesh_file.0.is_empty()
+            && mesh_texture.0.is_empty();
+        let texture_repeat =
+            if flat { 0.0 } else { (size.x.max(size.y).max(size.z) / TEXTURE_STUDS).max(0.25) };
         let reflectance = tree.get_number(id, Property::Reflectance).unwrap_or(0.0) as f32;
         let shadow = tree.get_bool(id, Property::CastShadow) != Some(false);
         let appearance =
@@ -1509,6 +1514,17 @@ pub(crate) struct MaterialTextures {
     sand: Handle<Image>,
     rock: Handle<Image>,
     snow: Handle<Image>,
+    planks: Handle<Image>,
+    concrete: Handle<Image>,
+    pavement: Handle<Image>,
+    slate: Handle<Image>,
+    granite: Handle<Image>,
+    marble: Handle<Image>,
+    cobble: Handle<Image>,
+    pebble: Handle<Image>,
+    plate: Handle<Image>,
+    rust: Handle<Image>,
+    fabric: Handle<Image>,
     /// Ripples, scrolled along on terrain water so it is seen to flow.
     pub(crate) water: Handle<Image>,
     ground: [Handle<Image>; 4],
@@ -1537,6 +1553,32 @@ impl MaterialTextures {
     }
 }
 
+/// A unit block, its texture upright on every side.
+fn block_mesh() -> Mesh {
+    use bevy::mesh::VertexAttributeValues;
+    let mut mesh = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
+    let uvs = match (mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.attribute(Mesh::ATTRIBUTE_NORMAL)) {
+        (Some(VertexAttributeValues::Float32x3(p)), Some(VertexAttributeValues::Float32x3(n))) => {
+            p.iter().zip(n).map(|(p, n)| flat_uv(Vec3::from(*p), Vec3::from(*n))).collect::<Vec<_>>()
+        }
+        _ => return mesh,
+    };
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh
+}
+
+/// Where in its texture a corner of a unit shape is.
+fn flat_uv(p: Vec3, normal: Vec3) -> [f32; 2] {
+    let uv = if normal.x.abs() > 0.5 {
+        Vec2::new(-p.z * normal.x.signum(), -p.y)
+    } else if normal.y.abs() > 0.9 {
+        Vec2::new(p.x, p.z)
+    } else {
+        Vec2::new(p.x, -p.y)
+    };
+    (uv + Vec2::splat(0.5)).to_array()
+}
+
 /// A unit ramp: full height at +Z, sloping down to -Z.
 fn wedge_mesh() -> Mesh {
     use bevy::asset::RenderAssetUsages;
@@ -1560,15 +1602,7 @@ fn wedge_mesh() -> Mesh {
         for c in &corners {
             positions.push(c.to_array());
             normals.push(normal.to_array());
-            // Project onto the face's two other axes for texture coordinates.
-            let uv = if normal.x.abs() > 0.5 {
-                Vec2::new(c.z, c.y)
-            } else if normal.y.abs() > 0.9 {
-                Vec2::new(c.x, c.z)
-            } else {
-                Vec2::new(c.x, c.y)
-            };
-            uvs.push((uv + Vec2::splat(0.5)).to_array());
+            uvs.push(flat_uv(*c, normal));
         }
         for k in 1..corners.len() as u32 - 1 {
             let (a, b, c) = (corners[0], corners[k as usize], corners[k as usize + 1]);
@@ -1621,7 +1655,59 @@ fn fbm(u: f32, v: f32, cells: u32, octaves: u32, seed: u32) -> f32 {
     sum / total
 }
 
-/// Pixels across a surface texture (one covers 8 studs: 32 a stud).
+/// Noise drawn out along the texture, `along` cells that way by `across`.
+fn streaks(u: f32, v: f32, along: u32, across: u32, seed: u32) -> f32 {
+    let at = |n: u32, seed: u32| {
+        let (x, y) = (u * (along * n) as f32, v * (across * n) as f32);
+        let (fx, fy) = (x.floor(), y.floor());
+        let (tx, ty) = (x - fx, y - fy);
+        let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+        let cell =
+            |dx: u32, dy: u32| noise((fx as u32 + dx) % (along * n), (fy as u32 + dy) % (across * n), seed);
+        let top = cell(0, 0) + (cell(1, 0) - cell(0, 0)) * sx;
+        let bottom = cell(0, 1) + (cell(1, 1) - cell(0, 1)) * sx;
+        top + (bottom - top) * sy
+    };
+    at(1, seed) * 0.6 + at(2, seed + 1) * 0.4
+}
+
+/// Rounded stones, about `cells` across, with dark gaps between.
+fn stones(u: f32, v: f32, cells: u32, seed: u32) -> f32 {
+    let (x, y) = (u * cells as f32, v * cells as f32);
+    let (cx, cy) = (x as i64, y as i64);
+    let (mut near, mut next, mut tone) = (f32::MAX, f32::MAX, 0.0);
+    for iy in cy - 1..=cy + 1 {
+        for ix in cx - 1..=cx + 1 {
+            let (wx, wy) = (ix.rem_euclid(cells as i64) as u32, iy.rem_euclid(cells as i64) as u32);
+            let px = ix as f32 + 0.2 + noise(wx, wy, seed) * 0.6;
+            let py = iy as f32 + 0.2 + noise(wx, wy, seed + 1) * 0.6;
+            let d = (px - x).hypot(py - y);
+            if d < near {
+                (near, next, tone) = (d, near, noise(wx, wy, seed + 2));
+            } else {
+                next = next.min(d);
+            }
+        }
+    }
+    let gap = smoothstep(0.04, 0.22, next - near);
+    0.42 + gap * (0.36 + tone * 0.16) + (0.5 - near).max(0.0) * 0.12
+}
+
+/// Studs a surface texture covers.
+pub(crate) const TEXTURE_STUDS: f32 = 8.0;
+
+/// How wide and high the side of a block or wedge facing `normal` is, the
+/// way its texture lies. `surface.wesl` does the same.
+pub(crate) fn face_size(size: Vec3, normal: Vec3) -> Vec2 {
+    let facing = normal.abs();
+    if facing.x > 0.9 {
+        return Vec2::new(size.z, size.y);
+    }
+    let along = |on: f32, length: f32| if on > 0.01 { length } else { 0.0 };
+    Vec2::new(size.x, along(facing.z, size.y).hypot(along(facing.y, size.z)))
+}
+
+/// Pixels across a surface texture (32 a stud).
 const TEXTURE_SIZE: u32 = 256;
 
 /// Coarse pixels across a terrain texture, which covers 8 studs.
@@ -1723,72 +1809,173 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
 }
 
 fn material_textures(images: &mut Assets<Image>) -> MaterialTextures {
+    let wood = || {
+        make_texture(|u, v| {
+            let warp = fbm(u, v, 2, 3, 73) * 2.5;
+            let grain = ((v * 12.0 + warp) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let fine = streaks(u, v, 4, 64, 79);
+            0.7 + grain * 0.12 + fine * 0.18
+        })
+    };
     // Planks a quarter of the texture wide, grain running along them.
-    let wood = make_texture(|u, v| {
-        let plank = (v * 4.0).floor();
-        let across = v * 4.0 - plank;
-        let warp = fbm(u, v, 2, 3, 7) * 3.0;
-        let grain = ((across * 18.0 + warp + plank * 1.7) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-        let fine = fbm(u * 1.0, v * 8.0, 4, 4, 9);
-        let tone = 0.74 + noise(plank as u32, 0, 13) * 0.12;
-        let seam = if !(0.025..=0.975).contains(&across) { -0.22 } else { 0.0 };
-        // Each plank ends somewhere along its length.
-        let end = ((u + noise(plank as u32, 1, 17)) * 2.0).fract();
-        let butt = if end < 0.006 { -0.18 } else { 0.0 };
-        tone + grain * 0.1 + fine * 0.1 + seam + butt
-    });
+    let planks = || {
+        make_texture(|u, v| {
+            let plank = (v * 4.0).floor();
+            let across = v * 4.0 - plank;
+            let warp = fbm(u, v, 2, 3, 7) * 3.0;
+            let grain = ((across * 18.0 + warp + plank * 1.7) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let fine = fbm(u * 1.0, v * 8.0, 4, 4, 9);
+            let tone = 0.74 + noise(plank as u32, 0, 13) * 0.12;
+            let seam = if !(0.025..=0.975).contains(&across) { -0.22 } else { 0.0 };
+            // Each plank ends somewhere along its length.
+            let end = ((u + noise(plank as u32, 1, 17)) * 2.0).fract();
+            let butt = if end < 0.006 { -0.18 } else { 0.0 };
+            tone + grain * 0.1 + fine * 0.1 + seam + butt
+        })
+    };
     // Bricks 1/4 wide and 1/8 high, every other row moved half a brick.
-    let brick = make_texture(|u, v| {
-        let row = (v * 8.0).floor();
-        let shift = if (row as u32).is_multiple_of(2) { 0.0 } else { 0.125 };
-        let col = ((u + shift) * 4.0).floor();
-        let (bx, by) = (((u + shift) * 4.0).fract(), (v * 8.0).fract());
-        let edge = bx.min(1.0 - bx * 1.0).min(by * 0.5).min((1.0 - by) * 0.5);
-        let rough = fbm(u, v, 16, 3, 5);
-        if edge < 0.025 {
-            0.9 + rough * 0.08
-        } else {
-            let tone = 0.62 + noise(col as u32 & 3, row as u32, 11) * 0.2;
-            let worn = (edge * 30.0).min(1.0);
-            tone * (0.9 + 0.1 * worn) + (rough - 0.5) * 0.14
-        }
-    });
-    let grass = make_texture(|u, v| {
-        let patches = fbm(u, v, 4, 3, 17);
-        let blades = fbm(u, v, 64, 2, 19);
-        0.62 + patches * 0.22 + blades * 0.18
-    });
-    let sand = make_texture(|u, v| {
-        let ripples = ((v * 10.0 + fbm(u, v, 3, 3, 21) * 2.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-        let grains = noise((u * 256.0) as u32, (v * 256.0) as u32, 23);
-        0.8 + ripples * 0.06 + fbm(u, v, 8, 3, 25) * 0.08 + grains * 0.06
-    });
-    let rock = make_texture(|u, v| {
-        let blotch = fbm(u, v, 3, 5, 29);
-        // Thin dark cracks where a noise field crosses its middle.
-        let ridge = (fbm(u, v, 4, 3, 31) - 0.5).abs();
-        let crack = if ridge < 0.015 { -0.2 * (1.0 - ridge / 0.015) } else { 0.0 };
-        0.6 + blotch * 0.32 + crack
-    });
-    let snow = make_texture(|u, v| 0.9 + fbm(u, v, 6, 4, 37) * 0.1);
+    let brick = || {
+        make_texture(|u, v| {
+            let row = (v * 8.0).floor();
+            let shift = if (row as u32).is_multiple_of(2) { 0.0 } else { 0.125 };
+            let col = ((u + shift) * 4.0).floor();
+            let (bx, by) = (((u + shift) * 4.0).fract(), (v * 8.0).fract());
+            let edge = bx.min(1.0 - bx * 1.0).min(by * 0.5).min((1.0 - by) * 0.5);
+            let rough = fbm(u, v, 16, 3, 5);
+            if edge < 0.025 {
+                0.9 + rough * 0.08
+            } else {
+                let tone = 0.62 + noise(col as u32 & 3, row as u32, 11) * 0.2;
+                let worn = (edge * 30.0).min(1.0);
+                tone * (0.9 + 0.1 * worn) + (rough - 0.5) * 0.14
+            }
+        })
+    };
+    let grass = || {
+        make_texture(|u, v| {
+            let patches = fbm(u, v, 4, 3, 17);
+            let blades = fbm(u, v, 64, 2, 19);
+            0.62 + patches * 0.22 + blades * 0.18
+        })
+    };
+    let sand = || {
+        make_texture(|u, v| {
+            let ripples = ((v * 10.0 + fbm(u, v, 3, 3, 21) * 2.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let grains = noise((u * 256.0) as u32, (v * 256.0) as u32, 23);
+            0.8 + ripples * 0.06 + fbm(u, v, 8, 3, 25) * 0.08 + grains * 0.06
+        })
+    };
+    let rock = || {
+        make_texture(|u, v| {
+            let blotch = fbm(u, v, 3, 5, 29);
+            // Thin dark cracks where a noise field crosses its middle.
+            let ridge = (fbm(u, v, 4, 3, 31) - 0.5).abs();
+            let crack = if ridge < 0.015 { -0.2 * (1.0 - ridge / 0.015) } else { 0.0 };
+            0.6 + blotch * 0.32 + crack
+        })
+    };
+    let concrete = || make_texture(|u, v| 0.76 + fbm(u, v, 3, 4, 83) * 0.14 + fbm(u, v, 64, 2, 89) * 0.12);
+    let pavement = || {
+        make_texture(|u, v| {
+            let (x, y) = ((u * 2.0).fract(), (v * 2.0).fract());
+            let edge = x.min(1.0 - x).min(y).min(1.0 - y);
+            let tone = noise((u * 2.0) as u32, (v * 2.0) as u32, 97) * 0.06;
+            let joint = if edge < 0.012 { -0.28 } else { 0.0 };
+            0.78 + tone + fbm(u, v, 32, 3, 101) * 0.14 + joint
+        })
+    };
+    let slate = || {
+        make_texture(|u, v| {
+            let h = streaks(u, v, 2, 12, 103) * 0.7 + fbm(u, v, 4, 5, 107) * 0.3;
+            let step = (h * 5.0).fract();
+            0.62 + streaks(u, v, 6, 48, 109) * 0.16 + step * 0.16 - if step < 0.08 { 0.1 } else { 0.0 }
+        })
+    };
+    let granite = || {
+        make_texture(|u, v| {
+            let speck = fbm(u, v, 48, 2, 109);
+            let dark = if speck < 0.36 { -0.22 } else { 0.0 };
+            let light = if speck > 0.64 { 0.12 } else { 0.0 };
+            0.8 + dark + light + fbm(u, v, 96, 1, 113) * 0.08
+        })
+    };
+    let marble = || {
+        make_texture(|u, v| {
+            let vein = |cells: u32, seed: u32| 1.0 - (fbm(u, v, cells, 4, seed) - 0.5).abs() * 14.0;
+            0.92 + fbm(u, v, 3, 3, 127) * 0.08 - vein(2, 131).max(0.0) * 0.2 - vein(4, 137).max(0.0) * 0.1
+        })
+    };
+    let cobble = || make_texture(|u, v| stones(u, v, 8, 139));
+    let pebble = || make_texture(|u, v| stones(u, v, 20, 149));
+    let plate = || {
+        make_texture(|u, v| {
+            let (x, y) = (u * 12.0, v * 12.0);
+            let (dx, dy) = (x.fract() - 0.5, y.fract() - 0.5);
+            let turned = (x as u32 + y as u32).is_multiple_of(2);
+            let (along, across) = if turned { (dx + dy, dx - dy) } else { (dx - dy, dx + dy) };
+            let inside = 1.0 - (along / 0.62).powi(2) - (across / 0.2).powi(2);
+            let raised = if inside > 0.0 { 0.1 - dy * 0.35 } else { 0.0 };
+            0.8 + raised + fbm(u, v, 32, 2, 151) * 0.05
+        })
+    };
+    let rust = || {
+        make_texture(|u, v| {
+            let patch = smoothstep(0.42, 0.6, fbm(u, v, 4, 5, 157));
+            0.92 - patch * (0.14 + fbm(u, v, 48, 2, 163) * 0.24)
+        })
+    };
+    let fabric = || {
+        make_texture(|u, v| {
+            let (x, y) = (u * 48.0, v * 48.0);
+            let over = (x as u32 + y as u32).is_multiple_of(2);
+            let t = if over { y.fract() } else { x.fract() };
+            0.72 + (1.0 - (t * 2.0 - 1.0).powi(2)) * 0.2 + fbm(u, v, 24, 2, 167) * 0.08
+        })
+    };
+    let snow = || make_texture(|u, v| 0.9 + fbm(u, v, 6, 4, 37) * 0.1);
     // Crossing ripples (whole numbers of waves across, so it tiles), light
     // where they crest.
-    let water = make_texture(|u, v| {
-        use std::f32::consts::TAU;
-        let wave = |a: f32, b: f32, phase: f32| ((a * u + b * v) * TAU + phase).sin();
-        let warp = fbm(u, v, 3, 3, 41) * 1.5;
-        let h = wave(3.0, 1.0, warp) + wave(-2.0, 4.0, 1.3 + warp) * 0.7 + wave(5.0, -3.0, 2.1) * 0.4;
-        let crest = (h / 2.1 * 0.5 + 0.5).clamp(0.0, 1.0);
-        0.8 + crest * crest * 0.2
-    });
+    let water = || {
+        make_texture(|u, v| {
+            use std::f32::consts::TAU;
+            let wave = |a: f32, b: f32, phase: f32| ((a * u + b * v) * TAU + phase).sin();
+            let warp = fbm(u, v, 3, 3, 41) * 1.5;
+            let h = wave(3.0, 1.0, warp) + wave(-2.0, 4.0, 1.3 + warp) * 0.7 + wave(5.0, -3.0, 2.1) * 0.4;
+            let crest = (h / 2.1 * 0.5 + 0.5).clamp(0.0, 1.0);
+            0.8 + crest * crest * 0.2
+        })
+    };
+    let makers: [&(dyn Fn() -> Image + Sync); 18] = [
+        &wood, &planks, &brick, &grass, &sand, &rock, &concrete, &pavement, &slate, &granite, &marble,
+        &cobble, &pebble, &plate, &rust, &fabric, &snow, &water,
+    ];
+    let mut made = bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
+        .scope(|pool| {
+            for make in makers {
+                pool.spawn(async move { make() });
+            }
+        })
+        .into_iter();
+    let mut next = || images.add(made.next().unwrap());
     MaterialTextures {
-        wood: images.add(wood),
-        brick: images.add(brick),
-        grass: images.add(grass),
-        sand: images.add(sand),
-        rock: images.add(rock),
-        snow: images.add(snow),
-        water: images.add(water),
+        wood: next(),
+        planks: next(),
+        brick: next(),
+        grass: next(),
+        sand: next(),
+        rock: next(),
+        concrete: next(),
+        pavement: next(),
+        slate: next(),
+        granite: next(),
+        marble: next(),
+        cobble: next(),
+        pebble: next(),
+        plate: next(),
+        rust: next(),
+        fabric: next(),
+        snow: next(),
+        water: next(),
         ground: ground_textures().map(|i| images.add(i)),
     }
 }
@@ -1854,7 +2041,7 @@ impl CameraRig {
 fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>) {
     // Parts are unit meshes scaled by their Size.
     commands.insert_resource(PartMeshes {
-        block: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        block: meshes.add(block_mesh()),
         ball: meshes.add(Sphere::new(0.5).mesh().uv(24, 14)),
         cylinder: meshes.add(cylinder_mesh(24)),
         wedge: meshes.add(wedge_mesh()),
@@ -2488,11 +2675,12 @@ fn auto_quality(
     let finish = crate::finish::Finish {
         smooth: quality.smoothing() && !quality.msaa() && !temporal,
         sharpness: match (quality.sharpen(), temporal) {
-            (false, _) => 0,
+            (false, _) if quality.msaa() || !quality.smoothing() || WEBGL => 0,
+            (false, _) => 25,
             (true, true) => 60,
             (true, false) => 40,
         },
-        denoise: !temporal,
+        denoise: quality.sharpen() && !temporal,
     };
     for (entity, mut projection, mut samples, mut camera) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
@@ -3017,7 +3205,11 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         base_color: appearance.color.with_alpha(alpha),
         alpha_mode: if alpha < 1.0 { AlphaMode::Blend } else { AlphaMode::Opaque },
         perceptual_roughness: 0.85,
-        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(appearance.texture_repeat)),
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(if appearance.texture_repeat > 0.0 {
+            appearance.texture_repeat
+        } else {
+            -1.0 / TEXTURE_STUDS
+        })),
         ..default()
     };
     match appearance.material {
@@ -3064,7 +3256,6 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             material.reflectance = 0.7;
         }
         Material::Air => {}
-        // Stony: the rock surface, rough.
         Material::Slate
         | Material::Granite
         | Material::Basalt
@@ -3072,17 +3263,24 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         | Material::Cobblestone
         | Material::Pebble
         | Material::CrackedLava => {
-            material.base_color_texture = Some(textures.rock.clone());
+            let picture = match appearance.material {
+                Material::Slate | Material::Basalt => &textures.slate,
+                Material::Granite => &textures.granite,
+                Material::Cobblestone => &textures.cobble,
+                Material::Pebble => &textures.pebble,
+                Material::Limestone => &textures.concrete,
+                _ => &textures.rock,
+            };
+            material.base_color_texture = Some(picture.clone());
             material.perceptual_roughness = 0.9;
             if appearance.material == Material::CrackedLava {
                 material.emissive = appearance.color.to_linear() * 0.6;
             }
         }
         Material::Marble => {
-            material.base_color_texture = Some(textures.rock.clone());
+            material.base_color_texture = Some(textures.marble.clone());
             material.perceptual_roughness = 0.25;
         }
-        // Grainy: the sand surface.
         Material::Concrete
         | Material::Asphalt
         | Material::Pavement
@@ -3091,14 +3289,20 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         | Material::Ground
         | Material::Mud
         | Material::Fabric => {
-            material.base_color_texture = Some(textures.sand.clone());
+            let picture = match appearance.material {
+                Material::Concrete | Material::Asphalt => &textures.concrete,
+                Material::Pavement => &textures.pavement,
+                Material::Fabric => &textures.fabric,
+                _ => &textures.sand,
+            };
+            material.base_color_texture = Some(picture.clone());
             material.perceptual_roughness = 1.0;
         }
         Material::LeafyGrass => {
             material.base_color_texture = Some(textures.grass.clone());
             material.perceptual_roughness = 1.0;
         }
-        Material::WoodPlanks => material.base_color_texture = Some(textures.wood.clone()),
+        Material::WoodPlanks => material.base_color_texture = Some(textures.planks.clone()),
         Material::Ice | Material::Glacier => {
             material.perceptual_roughness = 0.1;
             material.reflectance = 0.8;
@@ -3108,7 +3312,9 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             material.perceptual_roughness = 0.2;
         }
         Material::DiamondPlate | Material::CorrodedMetal => {
-            material.base_color_texture = Some(textures.rock.clone());
+            let plate = appearance.material == Material::DiamondPlate;
+            material.base_color_texture =
+                Some(if plate { textures.plate.clone() } else { textures.rust.clone() });
             material.metallic = 0.6;
             material.perceptual_roughness = 0.5;
         }
@@ -5809,6 +6015,34 @@ mod tests {
         // outside the world is followed at all.
         assert!(subject_followed(&tree, humanoid, Some(humanoid)).is_none());
         assert!(subject_followed(&tree, stored, None).is_none());
+    }
+
+    #[test]
+    fn textures_lie_the_same_way_on_every_side() {
+        use bevy::mesh::VertexAttributeValues;
+        let size = Vec3::new(40.0, 12.0, 2.0);
+        for mesh in [block_mesh(), wedge_mesh()] {
+            let Some(VertexAttributeValues::Float32x3(places)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
+                panic!()
+            };
+            let list: Vec<usize> = mesh.indices().unwrap().iter().collect();
+            for t in list.as_chunks::<3>().0 {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    let studs = ((Vec3::from(places[a]) - Vec3::from(places[b])) * size).length();
+                    let drawn =
+                        (Vec2::from(uvs[a]) - Vec2::from(uvs[b])) * face_size(size, Vec3::from(normals[a]));
+                    assert!((studs - drawn.length()).abs() < 1e-3, "{studs} {drawn}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -34,6 +34,16 @@ import package::render::pbr_functions::visibility_range_dither;
 @if(TONEMAP_IN_SHADER)
 import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
+fn face_size(instance: u32, normal: vec3<f32>) -> vec2<f32> {
+    let rows = mesh[instance].world_from_local;
+    let size = sqrt(rows[0].xyz * rows[0].xyz + rows[1].xyz * rows[1].xyz + rows[2].xyz * rows[2].xyz);
+    let facing = abs(normal.x * rows[0].xyz + normal.y * rows[1].xyz + normal.z * rows[2].xyz) / size;
+    if facing.x > 0.9 {
+        return size.zy;
+    }
+    return vec2(size.x, length(size.yz * step(vec2(0.01), facing.zy)));
+}
+
 fn pow5(x: f32) -> f32 {
     let x2 = x * x;
     return x2 * x2 * x;
@@ -73,12 +83,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @if(VERTEX_UVS)
     let uv_transform = (*m).uv_transform;
 @if(VERTEX_UVS_A)
-    let uv = (uv_transform * vec3(in.uv + drift(tag), 1.0)).xy;
+    var uv = (uv_transform * vec3(in.uv + drift(tag), 1.0)).xy;
 @elif(VERTEX_UVS)
-    let uv = (uv_transform * vec3(in.uv_b, 1.0)).xy;
+    var uv = (uv_transform * vec3(in.uv_b, 1.0)).xy;
 
 @if(VERTEX_UVS) {
     if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+        if uv_transform[0].x < 0.0 {
+            uv *= -face_size(in.instance_index, in.world_normal);
+        }
 @if(BINDLESS)
         base *= textureSampleBias(
             bindless_textures_2d[material_indices[slot].base_color_texture],
