@@ -16,7 +16,7 @@ pub struct Loading {
     began: Option<f64>,
     came: Option<f64>,
     came_frames: u32,
-    /// The join's progress, and when it last went up.
+    /// The join's progress, and when it last changed.
     moved: Option<(f32, f64)>,
     done: Option<f64>,
     /// What the loading screen waited on, once it is done, for the Output.
@@ -67,6 +67,7 @@ impl Loading {
         if self.done.is_none() && trouble {
             // The time without news doesn't count against the host.
             self.came = None;
+            self.came_frames = 0;
             let was = self.moved.map_or(progress.unwrap_or(0.0), |(p, _)| p);
             self.moved = Some((progress.map_or(was, |p| p.max(was)), now));
             return;
@@ -75,7 +76,8 @@ impl Loading {
             if let Some(p) = progress {
                 self.came = None;
                 self.came_frames = 0;
-                if self.moved.is_none_or(|(was, _)| p > was) {
+                // (Lower when a dropped join starts over.)
+                if self.moved.is_none_or(|(was, _)| p != was) {
                     self.moved = Some((p, now));
                 }
             } else if self.came.is_none() {
@@ -446,10 +448,12 @@ mod tests {
         assert!(loading.covering(), "the screen went while the connection was down");
         // Back, and the world comes again from the start.
         for i in 200..260 {
-            frame(&mut loading, f64::from(i) * 0.5, Some((i - 200) as f32 / 60.0));
+            frame(&mut loading, f64::from(i) * 0.5, Some((i - 200) as f32 / 200.0));
         }
         assert!(loading.covering());
-        frame(&mut loading, 131.0, None);
+        for i in 0..=DRAWN_FRAMES {
+            frame(&mut loading, 131.0 + f64::from(i) * 0.1, None);
+        }
         assert!(!loading.covering(), "the screen stayed after the world arrived");
     }
 
