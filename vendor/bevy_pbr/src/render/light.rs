@@ -72,6 +72,7 @@ use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
 use core::{any::TypeId, hash::Hash, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
+use smallvec::SmallVec;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 use tracing::{error, warn};
@@ -882,11 +883,18 @@ pub fn extract_lights(
                 .subviews
                 .retain(|cascade_entity, _| all_cascades_seen.contains(cascade_entity));
 
-            let mut entity_commands = commands.entity(render_entity);
-            entity_commands.insert((
-                existing_extracted_shadow_map_visible_entities,
-                existing_shadow_map_visible_entities,
-            ));
+            // Put them back in place if the light has them already.
+            if let Ok((_, mut extracted, mut visible)) =
+                existing_render_shadow_map_visible_entities.get_mut(render_entity)
+            {
+                *extracted = existing_extracted_shadow_map_visible_entities;
+                *visible = existing_shadow_map_visible_entities;
+            } else {
+                commands.entity(render_entity).insert((
+                    existing_extracted_shadow_map_visible_entities,
+                    existing_shadow_map_visible_entities,
+                ));
+            }
         }
 
         let extracted_directional_light = ExtractedDirectionalLight {
@@ -3006,47 +3014,53 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
 
+    // Make sure to build indirect parameters here, as the normal
+    // `*_prepass_build_indirect_parameters` functions only run for root views,
+    // and these shadow views aren't root views. All of them go into one compute
+    // pass before the first shadow map is drawn.
+    if let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
+        (&preprocess_pipelines, &build_indirect_parameters_metadata)
+    {
+        let indirect_views: SmallVec<[RetainedViewEntity; 4]> = view_light_query
+            .iter_many(&view_lights.lights)
+            .flatten()
+            .filter(
+                |(_, _, occlusion_culling, has_bind_groups, has_skip, has_no_indirect)| {
+                    // Nothing is drawn late without occlusion culling.
+                    (!IS_LATE || *occlusion_culling)
+                        && *has_bind_groups
+                        && !has_skip
+                        && !has_no_indirect
+                },
+            )
+            .map(|(_, extracted_light_view, ..)| extracted_light_view.retained_view_entity)
+            .collect();
+        run_build_indirect_parameters(
+            &mut ctx,
+            &indirect_views,
+            build_indirect_params_bind_groups.as_deref(),
+            &pipeline_cache,
+            indirect_parameters_buffers.as_deref(),
+            build_indirect_parameters_metadata,
+            if IS_LATE {
+                &preprocess_pipelines.late_phase
+            } else {
+                &preprocess_pipelines.early_phase
+            },
+            if IS_LATE {
+                "late_view_shadow_indirect_parameters_building"
+            } else {
+                "early_view_shadow_indirect_parameters_building"
+            },
+        );
+    }
+
     for view_light_entity in view_lights.lights.iter().copied() {
-        let Ok((
-            view_light,
-            extracted_light_view,
-            occlusion_culling,
-            has_preprocess_bind_groups,
-            has_skip_gpu_preprocess,
-            has_no_indirect_drawing,
-        )) = view_light_query.get(view_light_entity)
+        let Ok((view_light, extracted_light_view, occlusion_culling, ..)) =
+            view_light_query.get(view_light_entity)
         else {
             continue;
         };
-
-        // Make sure to build indirect parameters here, as the normal
-        // `*_prepass_build_indirect_parameters` functions only run for root
-        // views, and this shadow view isn't a root view.
-        if has_preprocess_bind_groups
-            && !has_skip_gpu_preprocess
-            && !has_no_indirect_drawing
-            && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
-                (&preprocess_pipelines, &build_indirect_parameters_metadata)
-        {
-            run_build_indirect_parameters(
-                &mut ctx,
-                extracted_light_view.retained_view_entity,
-                build_indirect_params_bind_groups.as_deref(),
-                &pipeline_cache,
-                indirect_parameters_buffers.as_deref(),
-                build_indirect_parameters_metadata,
-                if IS_LATE {
-                    &preprocess_pipelines.late_phase
-                } else {
-                    &preprocess_pipelines.early_phase
-                },
-                if IS_LATE {
-                    "late_view_shadow_indirect_parameters_building"
-                } else {
-                    "early_view_shadow_indirect_parameters_building"
-                },
-            );
-        }
 
         // Draw the shadow map.
         view_shadow_pass::<IS_LATE>(
