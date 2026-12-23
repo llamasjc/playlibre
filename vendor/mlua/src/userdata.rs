@@ -1262,7 +1262,14 @@ where
 /// The caller makes sure it is a `T` (by its metatable).
 #[doc(hidden)]
 pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index: std::os::raw::c_int) -> Option<*const T> {
-    let ud = crate::ffi::lua_touserdata(state, index) as *const UserDataStorage<T>;
+    userdata_in(crate::ffi::lua_touserdata(state, index))
+}
+
+/// [`userdata_ptr`] for the contents of a userdata.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn userdata_in<T: 'static>(contents: *const std::os::raw::c_void) -> Option<*const T> {
+    let ud = contents as *const UserDataStorage<T>;
     if ud.is_null() {
         return None;
     }
@@ -1270,6 +1277,22 @@ pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index:
         UserDataStorage::Owned(v) => Some(v.as_ptr()),
         _ => None,
     }
+}
+
+/// Writes what a new userdata with `value` in it contains to `place`, and
+/// says how large that is and what drops it.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn write_owned_userdata<T: 'static>(
+    place: *mut std::os::raw::c_void,
+    room: usize,
+    value: T,
+) -> (usize, crate::ffi::lua_Destructor) {
+    const { assert!(std::mem::align_of::<UserDataStorage<T>>() <= 8) };
+    let size = std::mem::size_of::<UserDataStorage<T>>();
+    assert!(size <= room);
+    std::ptr::write(place as *mut UserDataStorage<T>, UserDataStorage::new(value));
+    (size, collect_userdata::<UserDataStorage<T>>)
 }
 
 #[doc(hidden)]

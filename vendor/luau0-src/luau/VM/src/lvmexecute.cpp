@@ -595,6 +595,19 @@ reentry:
                         // fall through to slow path
                     }
 
+                    // PlayLibre: the host may know at once (see lua_setquickaccess)
+                    if (ttisuserdata(rb) && L->global->quickget)
+                    {
+                        bool quick;
+                        VM_PROTECT(quick = luaV_quickget(L, rb, tsvalue(kv), LUAU_INSN_A(insn)));
+                        if (quick)
+                            VM_NEXT();
+
+                        // (the stack may have moved)
+                        ra = VM_REG(LUAU_INSN_A(insn));
+                        rb = VM_REG(LUAU_INSN_B(insn));
+                    }
+
                     // fast-path: user data with C __index TM
                     const TValue* fn = 0;
                     if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
@@ -630,6 +643,17 @@ reentry:
                             const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
                             setnvalue(ra, v[ic]);
                             VM_NEXT();
+                        }
+
+                        // PlayLibre: the host may know at once (see lua_setquickaccess)
+                        if (L->global->quickget)
+                        {
+                            bool quick;
+                            VM_PROTECT(quick = luaV_quickget(L, rb, tsvalue(kv), LUAU_INSN_A(insn)));
+                            if (quick)
+                                VM_NEXT();
+                            ra = VM_REG(LUAU_INSN_A(insn));
+                            rb = VM_REG(LUAU_INSN_B(insn));
                         }
 
                         fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
@@ -733,6 +757,18 @@ reentry:
                 }
                 else
                 {
+                    // PlayLibre: the host may know at once (see lua_setquickaccess)
+                    if (ttisuserdata(rb) && L->global->quickset)
+                    {
+                        bool quick;
+                        VM_PROTECT(quick = luaV_quickset(L, rb, tsvalue(kv), ra));
+                        if (quick)
+                            VM_NEXT();
+
+                        ra = VM_REG(LUAU_INSN_A(insn));
+                        rb = VM_REG(LUAU_INSN_B(insn));
+                    }
+
                     // fast-path: user data with C __newindex TM
                     const TValue* fn = 0;
                     if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && ttisfunction(fn) && clvalue(fn)->isC)

@@ -279,6 +279,14 @@ typedef struct global_State
 #ifdef LUAI_GCMETRICS
     GCMetrics gcmetrics;
 #endif
+
+    // PlayLibre: see lua_setquickaccess
+    void* quickhost;
+    lua_QuickGet quickget;
+    lua_QuickSet quickset;
+    lua_QuickEqual quickequal;
+    struct LuaTable* quickkinds[LUA_QUICKKINDS];
+    struct LuaTable* quicklists[2];
 } global_State;
 // clang-format on
 

@@ -2190,6 +2190,25 @@ lua_Alloc lua_getallocf(lua_State* L, void** ud)
     return f;
 }
 
+void lua_setquickaccess(lua_State* L, void* host, lua_QuickGet get, lua_QuickSet set, lua_QuickEqual equal)
+{
+    api_checknelems(L, LUA_QUICKKINDS + 2);
+    global_State* g = L->global;
+    StkId base = L->top - (LUA_QUICKKINDS + 2);
+
+    for (int i = 0; i < LUA_QUICKKINDS; ++i)
+        g->quickkinds[i] = ttistable(base + i) ? hvalue(base + i) : NULL;
+
+    for (int i = 0; i < 2; ++i)
+        g->quicklists[i] = ttistable(base + LUA_QUICKKINDS + i) ? hvalue(base + LUA_QUICKKINDS + i) : NULL;
+
+    g->quickhost = host;
+    g->quickget = get;
+    g->quickset = set;
+    g->quickequal = equal;
+    L->top = base;
+}
+
 void lua_registeruserdatadirectfieldget(lua_State* L, int tag, const char* field, lua_UserdataDirectFieldGet fn)
 {
     api_check(L, unsigned(tag) < LUA_UTAG_LIMIT);

@@ -984,6 +984,8 @@ return {
 		if m then return m end
 		error(tostring(key) .. " is not a valid member of Vector3", 2)
 	end,
+	-- `v:Dot(w)` finds the method here at once (see vendor/luau0-src).
+	__namecall = methods,
 	__type = "Vector3",
 }
 "##;

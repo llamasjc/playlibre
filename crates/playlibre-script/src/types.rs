@@ -721,5 +721,5 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(names::globals::UDIM, udim)?;
-    Ok(())
+    crate::cframe_fast::install_makers(lua)
 }

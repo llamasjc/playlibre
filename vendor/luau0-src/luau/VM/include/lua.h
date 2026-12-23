@@ -446,6 +446,59 @@ LUA_API int lua_registeruserdatadirectaccess(
 );
 
 /*
+** PlayLibre: quick access to the fields of a few kinds of userdata, told apart by metatable.
+** `object.name` and `object.name = value` in scripts ask the host here before __index and __newindex are called,
+** without a call frame. The host may refuse (false), and then those are called as usual.
+** The host must not call into Luau from here, nor raise errors.
+*/
+#define LUA_QUICKKINDS 7
+#define LUA_QUICKSIZE 32
+// (what `get` is told for a vector, whose contents are its numbers)
+#define LUA_QUICKVECTOR LUA_QUICKKINDS
+
+enum lua_QuickAnswer
+{
+    LUA_QUICK_NONE = 0,
+    LUA_QUICK_NIL,
+    LUA_QUICK_BOOLEAN, // b
+    LUA_QUICK_NUMBER,  // n
+    LUA_QUICK_VECTOR,  // v
+    LUA_QUICK_STRING,  // s
+    LUA_QUICK_OBJECT,  // n: a key of the table `lists[kind]`
+    LUA_QUICK_NEW,     // a new userdata of `kind` with `data` as its contents, which `dtor` drops
+};
+
+typedef struct lua_QuickValue
+{
+    union
+    {
+        int b;
+        double n;
+        float v[3];
+        struct
+        {
+            const char* data;
+            size_t len;
+        } s;
+        // (in lua_QuickSet only) what is in a userdata of `kind`
+        const void* ud;
+        char data[LUA_QUICKSIZE];
+    };
+    lua_Destructor dtor;
+    size_t size;
+    int kind; // -1: none of the kinds
+} lua_QuickValue;
+
+typedef int (*lua_QuickGet)(void* host, int kind, const void* ud, int atom, const char* key, size_t len, lua_QuickValue* out);
+// two userdata of the same kind
+typedef int (*lua_QuickEqual)(int kind, const void* a, const void* b);
+typedef int (*lua_QuickSet)(void* host, int kind, const void* ud, int atom, const char* key, size_t len, int type, const lua_QuickValue* value);
+
+// The metatables of the kinds and the tables of objects are on the stack: LUA_QUICKKINDS metatables (or nil), then two tables.
+// All of them must be kept alive by the host. Pops them.
+LUA_API void lua_setquickaccess(lua_State* L, void* host, lua_QuickGet get, lua_QuickSet set, lua_QuickEqual equal);
+
+/*
 ** Direct field API
 **
 ** lua_registeruserdatadirectfieldget registers a per-field, per-userdata-type

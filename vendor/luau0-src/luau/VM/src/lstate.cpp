@@ -363,6 +363,17 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
 
         g->memcatbytes[0] = sizeof(LG);
 
+        g->quickhost = NULL;
+        g->quickget = NULL;
+        g->quickset = NULL;
+        g->quickequal = NULL;
+
+        for (i = 0; i < LUA_QUICKKINDS; i++)
+            g->quickkinds[i] = NULL;
+
+        for (i = 0; i < 2; i++)
+            g->quicklists[i] = NULL;
+
         g->cb = lua_Callbacks();
 
         g->ecb = lua_ExecutionCallbacks();
