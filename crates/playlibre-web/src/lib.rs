@@ -51,6 +51,8 @@ mod strict;
 mod theme;
 #[path = "../../playlibre/src/touch.rs"]
 mod touch;
+#[path = "../../playlibre/src/ui_screen.rs"]
+mod ui_screen;
 #[path = "../../playlibre/src/video_frame.rs"]
 mod video_frame;
 #[path = "../../playlibre/src/viewport_frame.rs"]
@@ -136,8 +138,9 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .add_systems(Startup, setup_ui_camera)
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji).chain())
         .add_systems(Update, game_menu::apply_access)
-        .add_systems(Last, forward_log)
-        .run();
+        .add_systems(Last, forward_log);
+    ui_screen::build(&mut app);
+    app.run();
     Ok(())
 }
 
@@ -230,6 +233,7 @@ fn setup_ui_camera(mut commands: Commands, mut settings: ResMut<EguiGlobalSettin
     commands.spawn((
         PrimaryEguiContext,
         Camera2d,
+        ui_screen::graph(),
         Msaa::Off,
         RenderLayers::none(),
         Camera {
