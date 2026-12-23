@@ -742,6 +742,9 @@ pub fn editor_ui(
     let mut gui_hit: gui::GuiHit = None;
     let mut prompt_hits: Vec<(InstanceId, egui::Rect)> = Vec::new();
     let mut hotbar_hit: Vec<(usize, egui::Rect)> = Vec::new();
+    let (chat_on, list_on) = engine.session.as_ref().map_or((true, true), |s| {
+        (s.runtime().core_gui_enabled("Chat"), s.runtime().core_gui_enabled("PlayerList"))
+    });
     let gui_root = if playing {
         engine.session.as_ref().and_then(|s| s.shown().player_gui())
     } else {
@@ -838,7 +841,7 @@ pub fn editor_ui(
                     let eye = playlibre_instance::Vec3::new(eye.x, eye.y, eye.z);
                     let own = session.character().map(|c| c.model);
                     let timed = std::time::Instant::now();
-                    let labels = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own);
+                    let labels = gui::labels(ui, &tree, eye, session.local_player(), own);
                     gui::overhead_labels(ui, (cam, gt), &labels);
                     ui_part(UiPart::Labels, timed);
                 }
@@ -868,7 +871,7 @@ pub fn editor_ui(
             if let Some(session) = engine.session.as_ref() {
                 hotbar_hit = gui::hotbar(ui, &tree_rc.borrow(), &session.hotbar());
             }
-            if let Some(name) = chat_and_voice(ui, editor, engine.session.as_mut(), &tree_rc.borrow()) {
+            if let Some(name) = chat_and_voice(ui, editor, engine.session.as_mut(), &tree_rc.borrow(), chat_on) {
                 let evidence = editor.text_chat.evidence(&game_name(editor), &name);
                 editor.platform.report_player(&name, evidence);
             }
@@ -935,7 +938,6 @@ pub fn editor_ui(
                 ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(170));
                 ui.painter().galley(rect.min + egui::vec2(5.0, 5.0), galley, Color32::WHITE);
             }
-            let list_on = engine.session.as_ref().is_none_or(|s| s.runtime().core_gui_enabled("PlayerList"));
             if playing && list_on && editor.players_shown {
                 let game = game_name(editor);
                 let me = engine.session.as_ref().and_then(PlaySession::local_player);
@@ -979,7 +981,15 @@ pub fn editor_ui(
         crate::game_menu::captions(&ctx, central, captions);
     }
     if editor.player_mode {
-        game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_mut());
+        game_menu(
+            &ctx,
+            editor,
+            engine.session.as_ref(),
+            central,
+            &mut actions,
+            quality.as_mut(),
+            (chat_on, list_on),
+        );
         if let Some(session) = engine.session.as_mut().filter(|_| !editor.paused) {
             replay_bar(&ctx, session, central, &mut actions);
             if session.in_killcam() {
@@ -1940,8 +1950,8 @@ fn chat_and_voice(
     editor: &mut Editor,
     session: Option<&mut PlaySession>,
     tree: &InstanceTree,
+    chat_on: bool,
 ) -> Option<String> {
-    let chat_on = session.as_deref().is_none_or(|s| s.runtime().core_gui_enabled("Chat"));
     let button = chat_on && !editor.player_mode && editor.text_chat.available(session.as_deref());
     let voice = editor.voice.shown();
     let view = ui.max_rect();
@@ -1974,12 +1984,11 @@ fn top_bar(
     editor: &mut Editor,
     session: Option<&PlaySession>,
     view: egui::Rect,
-    list_on: bool,
+    (chat_on, list_on): (bool, bool),
 ) {
     let touch = editor.touch.seen;
     let size = top_bar_size(view, touch);
-    let chat =
-        editor.text_chat.available(session) && session.is_none_or(|s| s.runtime().core_gui_enabled("Chat"));
+    let chat = chat_on && editor.text_chat.available(session);
     let players = touch && list_on;
     let count = 1.0 + f32::from(u8::from(chat)) + f32::from(u8::from(players));
     let bar = egui::Rect::from_min_size(
@@ -2027,13 +2036,13 @@ fn game_menu(
     view: egui::Rect,
     actions: &mut Vec<Action>,
     quality: Option<&mut playlibre_engine::view::GraphicsQuality>,
+    (chat_on, list_on): (bool, bool),
 ) {
     let phone = theme::is_phone(view);
     let touch = editor.touch.seen;
-    let list_on = session.is_none_or(|s| s.runtime().core_gui_enabled("PlayerList"));
     if !editor.paused {
         editor.confirm = None;
-        top_bar(ctx, editor, session, view, list_on);
+        top_bar(ctx, editor, session, view, (chat_on, list_on));
         return;
     }
     let can_reset = session.is_some_and(PlaySession::can_reset);
