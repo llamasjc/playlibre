@@ -1,4 +1,6 @@
-use crate::changes::{bits, newer, note_changed_assets, places_of, RUN};
+use crate::changes::{
+    bits, newer, note_changed_assets, places_of, ChangedMeshes, LastRead, Users, RUN,
+};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::{Asset, AssetEvent, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
@@ -450,6 +452,7 @@ where
             .add_systems(
                 PostUpdate,
                 check_entities_needing_specialization::<M>
+                    .in_set(MaterialChangeSystems)
                     .ambiguous_with_all()
                     .after(AssetEventSystems)
                     .after(mark_3d_meshes_as_changed_if_their_assets_changed)
@@ -724,16 +727,50 @@ pub const fn tonemapping_pipeline_key(tonemapping: Tonemapping) -> MeshPipelineK
 fn extract_mesh_materials<M: Material>(
     mut material_instances: ResMut<RenderMaterialInstances>,
     meshes_query: Extract<Query<(Entity, Ref<ViewVisibility>, Ref<MeshMaterial3d<M>>)>>,
+    found: Extract<Option<Res<ChangedMeshes>>>,
+    changed: Extract<Res<EntitiesNeedingSpecialization<M>>>,
+    mut last_read: Local<LastRead>,
 ) {
     let last_change_tick = material_instances.current_change_tick;
+
+    // PlayLibre: what changed was looked for already.
+    if found.as_ref().is_some_and(|found| {
+        let follows = found.follows(&mut last_read);
+        if follows {
+            for &entity in found.seen.iter().chain(&changed.changed) {
+                let Ok((_, visibility, material)) = meshes_query.get(entity) else {
+                    continue;
+                };
+                if visibility.get() {
+                    material_instances.instances.insert(
+                        entity.into(),
+                        RenderMaterialInstance {
+                            asset_id: material.id().untyped(),
+                            last_change_tick,
+                        },
+                    );
+                } else {
+                    material_instances
+                        .instances
+                        .remove(&MainEntity::from(entity));
+                }
+            }
+        }
+        follows
+    }) {
+        return;
+    }
 
     for (entities, visibilities, materials) in meshes_query.contiguous_iter().into_iter().flatten()
     {
         for start in (0..entities.len()).step_by(RUN) {
             // PlayLibre: what stays hidden has no entry, whatever its material.
             let shown = newer(&visibilities, start);
-            let changed =
-                shown | newer(&materials, start) & places_of(&visibilities, start, |v| v.get());
+            let visible = places_of(&visibilities, start, |v| v.get());
+            let mut changed = shown;
+            if visible != 0 {
+                changed |= visible & newer(&materials, start);
+            }
             for at in bits(changed) {
                 let entity = MainEntity::from(entities[start + at]);
                 if visibilities[start + at].get() {
@@ -884,6 +921,10 @@ pub struct SpecializedMaterialViewPipelineCache {
     map: MainEntityHashMap<CachedRenderPipelineId>,
 }
 
+/// PlayLibre: all the [`check_entities_needing_specialization`] systems.
+#[derive(SystemSet, Clone, PartialEq, Eq, Debug, Hash)]
+pub(crate) struct MaterialChangeSystems;
+
 /// Finds 3D entities that have changed in such a way as to potentially require
 /// specialization and adds them to the [`EntitiesNeedingSpecialization`] list.
 ///
@@ -899,11 +940,16 @@ pub fn check_entities_needing_specialization<M>(
         Query<(Entity, Ref<Mesh3d>, Ref<MeshMaterial3d<M>>)>,
         Query<(Entity, Ref<MeshMaterial3d<M>>), Without<Mesh3d>>,
         Query<&mut Mesh3d>,
+        Query<&MeshMaterial3d<M>>,
     )>,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
     mut material_events: MessageReader<AssetEvent<M>>,
     mut changed_meshes: Local<HashSet<AssetId<Mesh>>>,
-    mut changed_materials: Local<HashSet<AssetId<M>>>,
+    (mut changed_materials, mut gone_materials): (
+        Local<HashSet<AssetId<M>>>,
+        Local<Vec<AssetId<M>>>,
+    ),
+    mut material_users: Local<Users<M>>,
     mut entities_with_changed_materials: Local<Vec<Entity>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
@@ -916,14 +962,13 @@ pub fn check_entities_needing_specialization<M>(
     entities_needing_specialization.removed.clear();
 
     // Gather all entities that need their specializations regenerated.
-    note_changed_assets(&mut mesh_events, &mut changed_meshes);
-    note_changed_assets(&mut material_events, &mut changed_materials);
+    note_changed_assets(&mut mesh_events, &mut changed_meshes, |_| {});
+    note_changed_assets(&mut material_events, &mut changed_materials, |id| {
+        gone_materials.push(id);
+    });
     for (entities, meshes, materials) in meshes.p0().contiguous_iter().into_iter().flatten() {
         for start in (0..entities.len()).step_by(RUN) {
             let mut changed = newer(&materials, start);
-            if !changed_materials.is_empty() {
-                changed |= places_of(&materials, start, |m| changed_materials.contains(&m.id()));
-            }
             entities_with_changed_materials.extend(bits(changed).map(|at| entities[start + at]));
             changed |= newer(&meshes, start);
             if !changed_meshes.is_empty() {
@@ -936,14 +981,36 @@ pub fn check_entities_needing_specialization<M>(
     }
     for (entities, materials) in meshes.p1().contiguous_iter().into_iter().flatten() {
         for start in (0..entities.len()).step_by(RUN) {
-            let mut changed = newer(&materials, start);
-            if !changed_materials.is_empty() {
-                changed |= places_of(&materials, start, |m| changed_materials.contains(&m.id()));
-            }
+            let changed = newer(&materials, start);
+            entities_with_changed_materials.extend(bits(changed).map(|at| entities[start + at]));
             entities_needing_specialization
                 .changed
                 .extend(bits(changed).map(|at| entities[start + at]));
         }
+    }
+    // PlayLibre: the ones that use a material that changed are known, as each
+    // is noted when it gets another material.
+    let used = meshes.p3();
+    let still = |entity, id| used.get(entity).is_ok_and(|material| material.id() == id);
+    for entity in &entities_with_changed_materials {
+        if let Ok(material) = used.get(*entity) {
+            material_users.add(*entity, material.id(), still);
+        }
+    }
+    for id in &changed_materials {
+        let users = material_users.of(*id, still);
+        entities_with_changed_materials.extend_from_slice(users);
+        entities_needing_specialization
+            .changed
+            .extend_from_slice(users);
+    }
+    for id in gone_materials.drain(..) {
+        material_users.forget(id, still);
+    }
+    if !changed_materials.is_empty() {
+        // (Some are there twice now.)
+        entities_needing_specialization.changed.sort_unstable();
+        entities_needing_specialization.changed.dedup();
     }
     let mut all_meshes = meshes.p2();
     for entity in entities_with_changed_materials.drain(..) {

@@ -3,7 +3,8 @@
 #   ticks of many at a time.
 # - src/material.rs: `check_entities_needing_specialization` uses that, and also
 #   does the work of `mark_meshes_as_changed_if_their_materials_changed`.
-#   `extract_mesh_materials` uses it too.
+#   `extract_mesh_materials` uses it too. Who uses a material that changes again
+#   and again is remembered.
 # - src/render/mesh.rs: `extract_meshes_for_gpu_building` uses it, and passes
 #   over whatever was hidden and still is.
 #   `collect_meshes_for_gpu_building` works on one thread.
