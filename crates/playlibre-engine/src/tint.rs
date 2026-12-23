@@ -8,6 +8,7 @@ use crate::part_changes::{self, PartChanges};
 use crate::view::{PartAppearance, SharedMaterials};
 
 const TINTED: u32 = 1 << 24;
+const DRESSED: u32 = 3 << 24;
 
 pub(crate) fn tinted(look: &PartAppearance) -> bool {
     look.transparency <= 0.0
@@ -22,9 +23,13 @@ pub(crate) fn plain(look: &PartAppearance) -> PartAppearance {
     if tinted(look) { PartAppearance { color: Color::WHITE, ..*look } } else { *look }
 }
 
-fn tag(look: &PartAppearance) -> MeshTag {
+pub(crate) fn tag(look: &PartAppearance) -> MeshTag {
     let [r, g, b, _] = look.color.to_srgba().to_u8_array();
     MeshTag::new(TINTED | u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+}
+
+pub(crate) fn dressed_tag(look: &PartAppearance) -> MeshTag {
+    MeshTag::new(tag(look).value & 0xff_ffff | DRESSED)
 }
 
 type TintedPart =
