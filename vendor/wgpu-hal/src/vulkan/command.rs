@@ -250,8 +250,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             let (src_stage, src_access) = conv::map_texture_usage_to_barrier(bar.usage.from);
             let src_layout = conv::derive_image_layout(bar.usage.from, bar.texture.format);
             src_stages |= src_stage;
-            let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to);
+            let (mut dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to);
             let dst_layout = conv::derive_image_layout(bar.usage.to, bar.texture.format);
+            if cfg!(target_os = "android") {
+                dst_stage = conv::readers_of_drawn(bar.usage.from, bar.usage.to, dst_stage);
+            }
             dst_stages |= dst_stage;
 
             vk_barriers.push(

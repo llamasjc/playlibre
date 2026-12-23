@@ -355,6 +355,19 @@ pub fn map_texture_usage_to_barrier(
     }
 }
 
+pub fn readers_of_drawn(
+    from: wgt::TextureUses,
+    to: wgt::TextureUses,
+    stages: vk::PipelineStageFlags,
+) -> vk::PipelineStageFlags {
+    let drawn = wgt::TextureUses::COLOR_TARGET | wgt::TextureUses::DEPTH_STENCIL_WRITE;
+    if drawn.contains(from) && !from.is_empty() && to == wgt::TextureUses::RESOURCE {
+        stages & !vk::PipelineStageFlags::VERTEX_SHADER
+    } else {
+        stages
+    }
+}
+
 pub fn map_vk_image_usage(usage: vk::ImageUsageFlags) -> wgt::TextureUses {
     let mut bits = wgt::TextureUses::empty();
     if usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
