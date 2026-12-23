@@ -7336,7 +7336,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playlibre"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -7368,7 +7368,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-analyze"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "cc",
  "mlua",
@@ -7377,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-avatar"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "flate2",
  "playlibre-instance",
@@ -7385,7 +7385,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-bus"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "serde",
  "serde_json",
@@ -7393,7 +7393,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-engine"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bevy",
  "binrw",
@@ -7422,7 +7422,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-hub"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "argon2",
  "axum",
@@ -7455,7 +7455,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-instance"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "compact_str",
  "foldhash 0.2.0",
@@ -7468,7 +7468,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-net"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -7481,7 +7481,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-proto"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bevy",
  "playlibre-engine",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-rbx"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "foldhash 0.2.0",
  "itoa",
@@ -7510,7 +7510,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-script"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "blake2",
  "blake3",
@@ -7540,7 +7540,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-tests"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bevy",
  "mimalloc",
@@ -7553,7 +7553,7 @@ dependencies = [
 
 [[package]]
 name = "playlibre-web"
-version = "0.1.77"
+version = "0.1.78"
 dependencies = [
  "bevy",
  "bevy_ecs",
