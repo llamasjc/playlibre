@@ -14,7 +14,9 @@ use bevy_asset::embedded_asset;
 use bevy_color::{Gray, LinearRgba};
 use bevy_core_pipeline::{
     schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems},
-    tonemapping::tonemapping,
+    tonemapping::{
+        bloom_in_tonemapping, tonemapping, Tonemapping, TonemappingBloom, TonemappingBloomTexture,
+    },
 };
 use bevy_ecs::prelude::*;
 use bevy_math::{ops, UVec2};
@@ -39,6 +41,7 @@ use upsampling_pipeline::{
 };
 
 const BLOOM_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rg11b10Ufloat;
+const BLOOM_GLOW_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 #[derive(Default)]
 pub struct BloomPlugin;
@@ -95,6 +98,8 @@ pub fn bloom(
         &Bloom,
         &UpsamplingPipelineIds,
         &BloomDownsamplingPipelineIds,
+        Option<&TonemappingBloom>,
+        Option<&Tonemapping>,
     )>,
     downsampling_pipeline_res: Res<BloomDownsamplingPipeline>,
     pipeline_cache: Res<PipelineCache>,
@@ -110,7 +115,10 @@ pub fn bloom(
         bloom_settings,
         upsampling_pipeline_ids,
         downsampling_pipeline_ids,
+        tonemapping_bloom,
+        tonemapping,
     ) = view.into_inner();
+    let final_pass = !bloom_in_tonemapping(tonemapping_bloom, tonemapping);
 
     if bloom_settings.intensity == 0.0 || !camera.hdr {
         return;
@@ -122,12 +130,14 @@ pub fn bloom(
         Some(downsampling_pipeline),
         Some(upsampling_pipeline),
         Some(upsampling_final_pipeline),
+        Some(upsampling_glow_pipeline),
     ) = (
         uniforms.binding(),
         pipeline_cache.get_render_pipeline(downsampling_pipeline_ids.first),
         pipeline_cache.get_render_pipeline(downsampling_pipeline_ids.main),
         pipeline_cache.get_render_pipeline(upsampling_pipeline_ids.id_main),
         pipeline_cache.get_render_pipeline(upsampling_pipeline_ids.id_final),
+        pipeline_cache.get_render_pipeline(upsampling_pipeline_ids.id_glow),
     )
     else {
         return;
@@ -239,8 +249,7 @@ pub fn bloom(
         upsampling_pass.draw(0..3, 0..1);
     }
 
-    // Final upsample pass
-    {
+    if final_pass {
         let mut upsampling_final_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_final_pass"),
             color_attachments: &[Some(view_texture_unsampled)],
@@ -268,6 +277,31 @@ pub fn bloom(
         let blend = compute_blend_factor(bloom_settings, 0.0, (bloom_texture.mip_count - 1) as f32);
         upsampling_final_pass.set_blend_constant(LinearRgba::gray(blend).into());
         upsampling_final_pass.draw(0..3, 0..1);
+    } else {
+        let mut upsampling_glow_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("bloom_upsampling_glow_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &bloom_texture.glow.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        upsampling_glow_pass.set_pipeline(upsampling_glow_pipeline);
+        upsampling_glow_pass.set_bind_group(
+            0,
+            &bind_groups.upsampling_bind_groups[(bloom_texture.mip_count - 1) as usize],
+            &[uniform_index.index()],
+        );
+        upsampling_glow_pass.set_blend_constant(LinearRgba::WHITE.into());
+        upsampling_glow_pass.draw(0..3, 0..1);
     }
 
     command_encoder.pop_debug_group();
@@ -286,6 +320,7 @@ pub struct BloomTexture {
     // WebGL does not support binding specific mip levels for sampling, fallback to separate textures instead
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     texture: Vec<CachedTexture>,
+    glow: CachedTexture,
     mip_count: u32,
 }
 
@@ -345,6 +380,16 @@ fn prepare_bloom_textures(
                 view_formats: &[],
             };
 
+            let glow = texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some("bloom_glow_texture"),
+                    mip_level_count: 1,
+                    format: BLOOM_GLOW_FORMAT,
+                    ..texture_descriptor.clone()
+                },
+            );
+
             #[cfg(any(
                 not(feature = "webgl"),
                 not(target_arch = "wasm32"),
@@ -371,7 +416,8 @@ fn prepare_bloom_textures(
 
             commands
                 .entity(entity)
-                .insert(BloomTexture { texture, mip_count });
+                .insert(TonemappingBloomTexture(glow.default_view.clone()))
+                .insert(BloomTexture { texture, glow, mip_count });
         }
     }
 }

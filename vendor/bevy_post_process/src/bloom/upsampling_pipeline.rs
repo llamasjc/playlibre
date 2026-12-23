@@ -23,6 +23,7 @@ use bevy_utils::default;
 pub struct UpsamplingPipelineIds {
     pub id_main: CachedRenderPipelineId,
     pub id_final: CachedRenderPipelineId,
+    pub id_glow: CachedRenderPipelineId,
 }
 
 #[derive(Resource)]
@@ -155,9 +156,19 @@ pub fn prepare_upsampling_pipeline(
             },
         );
 
+        let pipeline_glow_id = pipelines.specialize(
+            &pipeline_cache,
+            &pipeline,
+            BloomUpsamplingPipelineKeys {
+                composite_mode: bloom.composite_mode,
+                target_format: super::BLOOM_GLOW_FORMAT,
+            },
+        );
+
         commands.entity(entity).insert(UpsamplingPipelineIds {
             id_main: pipeline_id,
             id_final: pipeline_final_id,
+            id_glow: pipeline_glow_id,
         });
     }
 }
