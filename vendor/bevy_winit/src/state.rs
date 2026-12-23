@@ -1,5 +1,6 @@
 use approx::relative_eq;
 use bevy_app::{App, AppExit, PluginsState};
+use core::time::Duration;
 use bevy_ecs::{
     change_detection::{DetectChanges, Res},
     entity::Entity,
@@ -96,9 +97,23 @@ pub(crate) struct WinitAppRunnerState {
             ),
         >,
     >,
+    // PlayLibre: kept between frames, as making them takes longer than using them.
+    focused_windows_state: Option<FocusedWindows>,
+    create_monitor_state: Option<SystemState<CreateMonitorParams<'static, 'static>>>,
+    pub(crate) cursor_state: Option<crate::cursor::CursorState>,
+    /// PlayLibre: when the monitors were last looked for.
+    monitors_looked_for: Option<Instant>,
     /// time at which next tick is scheduled to run when `update_mode` is [`UpdateMode::Reactive`]
     scheduled_tick_start: Option<Instant>,
 }
+
+type FocusedWindows = SystemState<(
+    Res<'static, WinitSettings>,
+    Query<'static, 'static, (Entity, &'static Window)>,
+)>;
+
+/// How often monitors are looked for. (Asking the system for them takes a while on some.)
+const LOOK_FOR_MONITORS: Duration = Duration::from_secs(1);
 
 impl WinitAppRunnerState {
     fn new(mut app: App) -> Self {
@@ -124,6 +139,10 @@ impl WinitAppRunnerState {
             raw_winit_events: Vec::new(),
             pending_modifiers: Vec::new(),
             windows_system_state,
+            focused_windows_state: None,
+            create_monitor_state: None,
+            cursor_state: None,
+            monitors_looked_for: None,
             scheduled_tick_start: None,
         }
     }
@@ -475,12 +494,22 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut create_monitor = SystemState::<CreateMonitorParams>::from_world(self.world_mut());
-        create_monitors(
-            event_loop,
-            create_monitor.get_mut(self.world_mut()).unwrap(),
-        );
-        create_monitor.apply(self.world_mut());
+        if self
+            .monitors_looked_for
+            .is_none_or(|at| at.elapsed() >= LOOK_FOR_MONITORS)
+        {
+            self.monitors_looked_for = Some(Instant::now());
+            let mut create_monitor = match self.create_monitor_state.take() {
+                Some(state) => state,
+                None => SystemState::from_world(self.world_mut()),
+            };
+            create_monitors(
+                event_loop,
+                create_monitor.get_mut(self.world_mut()).unwrap(),
+            );
+            create_monitor.apply(self.world_mut());
+            self.create_monitor_state = Some(create_monitor);
+        }
 
         // TODO: This is a workaround for https://github.com/bevyengine/bevy/issues/17488
         //       while preserving the iOS fix in https://github.com/bevyengine/bevy/pull/11245
@@ -533,8 +562,10 @@ impl WinitAppRunnerState {
         let mut redraw_message_cursor = MessageCursor::<RequestRedraw>::default();
         let mut close_message_cursor = MessageCursor::<WindowCloseRequested>::default();
 
-        let mut focused_windows_state: SystemState<(Res<WinitSettings>, Query<(Entity, &Window)>)> =
-            SystemState::new(self.world_mut());
+        let mut focused_windows_state = match self.focused_windows_state.take() {
+            Some(state) => state,
+            None => FocusedWindows::new(self.world_mut()),
+        };
 
         let (config, windows) = focused_windows_state.get(self.world()).unwrap();
         let focused = windows.iter().any(|(_, window)| window.focused);
@@ -673,6 +704,7 @@ impl WinitAppRunnerState {
             let focused = windows.iter().any(|(_, window)| window.focused);
             update_mode = config.update_mode(focused);
         }
+        self.focused_windows_state = Some(focused_windows_state);
 
         // The update mode could have been changed, so we need to redraw and force an update
         if update_mode != self.update_mode {

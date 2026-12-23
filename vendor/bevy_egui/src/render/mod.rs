@@ -12,7 +12,7 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     entity_disabling::Disabled,
-    query::Has,
+    query::{Has, QueryState},
     resource::Resource,
     system::{Commands, Local, ResMut},
     world::{FromWorld, World},
@@ -73,22 +73,26 @@ pub struct EguiCameraView(pub Entity);
 #[derive(Component, Debug)]
 pub struct EguiViewTarget(pub Entity);
 
+type EguiViewQuery = (
+    Entity,
+    RenderEntity,
+    &'static Camera,
+    &'static EguiOutput,
+    &'static mut EguiRenderOutput,
+    Has<Hdr>,
+    Has<Disabled>,
+);
+
 /// Extracts all Egui contexts associated with a camera into the render world.
 pub fn extract_egui_camera_view_system(
     mut commands: Commands,
     mut world: ResMut<MainWorld>,
     mut live_entities: Local<HashSet<RetainedViewEntity>>,
+    mut kept: Local<Option<QueryState<EguiViewQuery>>>,
 ) {
     live_entities.clear();
-    let mut q = world.query::<(
-        Entity,
-        RenderEntity,
-        &Camera,
-        &EguiOutput,
-        &mut EguiRenderOutput,
-        Has<Hdr>,
-        Has<Disabled>,
-    )>();
+    // PlayLibre: kept between frames, as making it takes longer than the rest.
+    let q = kept.get_or_insert_with(|| world.query());
 
     for (
         main_entity,

@@ -186,7 +186,7 @@ use bevy::render::render_resource::BlendState;
 #[cfg(feature = "app")]
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, PrimaryEguiContext};
 #[cfg(feature = "app")]
-use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin};
+use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin, Upkeep};
 #[cfg(feature = "app")]
 use playlibre_instance::{InstanceId, InstanceTree};
 
@@ -812,22 +812,15 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
+    .add_systems(Update, toggle_fullscreen)
     .add_systems(
-        Update,
-        (
-            update_title,
-            toggle_fullscreen,
-            fit_window,
-            match_window,
-            remember_window,
-            game_menu::apply_access,
-            apply_vsync,
-        ),
+        Upkeep,
+        (update_title, fit_window, match_window, remember_window, game_menu::apply_access, apply_vsync),
     )
     .add_systems(Last, stop_on_exit);
     playlibre_engine::aside::set_setup(gui::share_text_context);
     kept_gui::add(&mut app);
-    app.add_systems(Last, pace_menus);
+    app.add_systems(Upkeep, pace_menus);
     #[cfg(target_os = "android")]
     power::start();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -841,14 +834,11 @@ fn open(args: Vec<String>) {
         })
         .add_systems(Update, follow_lifecycle);
     }
+    // (Only on phones does this wait, which it has to do in every frame.)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(Last, cap_frame_rate);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    app.add_systems(
-        PreUpdate,
-        follow_screen_reader
-            .after(bevy_egui::EguiPreUpdateSet::InitContexts)
-            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
-    );
+    app.add_systems(Upkeep, (cap_frame_rate, follow_screen_reader));
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(
         PreUpdate,
@@ -1147,7 +1137,7 @@ fn fit_window(
 fn match_window(
     _main_thread: bevy::ecs::system::NonSendMarker,
     time: Res<Time<Real>>,
-    mut asked: Local<f32>,
+    mut asked: Local<f64>,
     mut off: Local<u32>,
     mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
@@ -1164,11 +1154,11 @@ fn match_window(
         });
     }
     // On X11 the frame waits for the window server's answer, so not every frame.
-    *asked += time.delta_secs();
-    if *asked < 0.1 {
+    let now = time.elapsed_secs_f64();
+    if now - *asked < 0.1 {
         return;
     }
-    *asked = 0.0;
+    *asked = now;
     let Some(size) =
         bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
     else {

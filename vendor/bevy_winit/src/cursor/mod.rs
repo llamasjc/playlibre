@@ -57,27 +57,32 @@ pub enum CursorSource {
 #[derive(Component, Debug)]
 pub struct PendingCursor(pub Option<CursorSource>);
 
+type PendingCursors = Query<'static, 'static, (Entity, &'static mut PendingCursor)>;
+/// PlayLibre: kept between frames (see [`WinitAppRunnerState`]).
+#[cfg(feature = "custom_cursor")]
+pub(crate) type CursorState = SystemState<(ResMut<'static, WinitCustomCursorCache>, PendingCursors)>;
+#[cfg(not(feature = "custom_cursor"))]
+pub(crate) type CursorState = SystemState<(PendingCursors,)>;
+
 impl WinitAppRunnerState {
     pub(crate) fn update_cursors(
         &mut self,
         #[cfg(feature = "custom_cursor")] event_loop: &ActiveEventLoop,
     ) {
-        #[cfg(feature = "custom_cursor")]
-        let mut windows_state: SystemState<(
-            ResMut<WinitCustomCursorCache>,
-            Query<(Entity, &mut PendingCursor), Changed<PendingCursor>>,
-        )> = SystemState::new(self.world_mut());
+        let mut windows_state = match self.cursor_state.take() {
+            Some(state) => state,
+            None => CursorState::new(self.world_mut()),
+        };
         #[cfg(feature = "custom_cursor")]
         let (mut cursor_cache, mut windows) = windows_state.get_mut(self.world_mut()).unwrap();
-        #[cfg(not(feature = "custom_cursor"))]
-        let mut windows_state: SystemState<(
-            Query<(Entity, &mut PendingCursor), Changed<PendingCursor>>,
-        )> = SystemState::new(self.world_mut());
         #[cfg(not(feature = "custom_cursor"))]
         let (mut windows,) = windows_state.get_mut(self.world_mut()).unwrap();
 
         WINIT_WINDOWS.with_borrow(|winit_windows| {
             for (entity, mut pending_cursor) in windows.iter_mut() {
+                if pending_cursor.0.is_none() {
+                    continue;
+                }
                 let Some(winit_window) = winit_windows.get_window(entity) else {
                     continue;
                 };
@@ -105,6 +110,7 @@ impl WinitAppRunnerState {
                 winit_window.set_cursor(final_cursor);
             }
         });
+        self.cursor_state = Some(windows_state);
     }
 }
 

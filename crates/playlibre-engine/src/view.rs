@@ -595,11 +595,26 @@ impl Plugin for EnginePlugin {
             .init_resource::<crate::between::Motion>()
             .init_resource::<crate::between::Stepped>()
             .configure_sets(Update, (EngineSet::Input, EngineSet::Simulate, EngineSet::Sync).chain())
+            .init_resource::<crate::beat::Beat>()
+            .add_systems(PreUpdate, crate::beat::count_frame)
+            .init_schedule(Upkeep)
+            .add_systems(First, run_upkeep.after(bevy::time::TimeSystems))
             .add_systems(Update, step_session.in_set(EngineSet::Simulate))
             .add_systems(
                 Update,
                 (sync_parts, blend_moving, crate::between::start_glides).chain().in_set(EngineSet::Sync),
             );
+    }
+}
+
+/// What has to be looked after now and then but not in every frame: it runs 60 times a second at
+/// most, at the start of a frame.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Upkeep;
+
+fn run_upkeep(world: &mut World) {
+    if world.resource::<crate::beat::Beat>().due() {
+        world.run_schedule(Upkeep);
     }
 }
 
@@ -4147,7 +4162,8 @@ fn forward_keys(
     for (name, pressed) in std::mem::take(&mut screen.presses) {
         session.press_touch_button(&name, pressed);
     }
-    screen.buttons = session.touch_buttons();
+    // (Only drawn for fingers.)
+    screen.buttons = if phone || touch.touched { session.touch_buttons() } else { Vec::new() };
     if let Some(strength) = session.take_vibration() {
         *vibrating = strength > 0.0;
         screen.vibration = Some(strength);
@@ -4173,13 +4189,14 @@ fn forward_keys(
     }
     session.touch_tick(now);
     // (Asked in Luau, which takes longer than the rest of this together.)
-    if asked_again(&mut asked.1, now) {
+    let ask = asked_again(&mut asked.1, now);
+    if ask {
         screen.controls_hidden = !session.touch_controls_shown();
     }
     screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
-    gui_navigation(session, &capture, &keys, pads(), &mut stick_was);
+    gui_navigation(session, &capture, &keys, pads(), &mut stick_was, ask);
     let pad = crate::devices::read_pads(pads());
     for (key, down) in crate::devices::pad_buttons(pads()) {
         if down {
@@ -4274,9 +4291,16 @@ fn gui_navigation<'a>(
     keys: &ButtonInput<KeyCode>,
     gamepads: impl IntoIterator<Item = &'a Gamepad>,
     stick_was: &mut Option<crate::devices::NavDirection>,
+    ask: bool,
 ) {
     let nav = crate::devices::read_nav(gamepads);
     let keyboard = !capture.keyboard;
+    let pushed = nav.step.is_some() || nav.stick.is_some() || nav.press || nav.back || nav.toggle;
+    if !ask && !pushed && keys.get_just_pressed().next().is_none() {
+        // Nothing to move with: what is selected only matters to the arrow keys.
+        *stick_was = None;
+        return;
+    }
     if session.gui_selected().is_some() {
         // The stick moves once each time it's pushed a new way.
         let mut way = nav.step.or(nav.stick.filter(|w| *stick_was != Some(*w)));

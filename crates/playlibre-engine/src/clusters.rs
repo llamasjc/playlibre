@@ -320,14 +320,22 @@ pub(crate) fn cluster_parts(
         }
     }
     let hidden = std::mem::take(&mut state.hidden);
+    let mut parked = Vec::new();
     for (part, at) in hidden {
         if frame < at {
             state.hidden.push((part, at));
         } else if state.member_of.contains_key(&part)
             && parts.get(part).is_ok_and(|item| *item.5 == Visibility::Hidden)
         {
-            commands.entity(part).try_insert(InCluster);
+            parked.push(part);
         }
+    }
+    if !parked.is_empty() {
+        // In one go, which is much quicker than one at a time.
+        commands.queue(move |world: &mut World| {
+            parked.retain(|part| world.get_entity(*part).is_ok());
+            world.insert_batch(parked.into_iter().map(|part| (part, InCluster)));
+        });
     }
     let retired = std::mem::take(&mut state.retired);
     for (old, at) in retired {

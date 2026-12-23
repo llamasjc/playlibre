@@ -118,6 +118,8 @@ pub struct Motion {
     since: f32,
 }
 
+type WindowQuery = QueryState<&'static Window, With<PrimaryWindow>>;
+
 #[derive(Resource)]
 struct Pace {
     /// When the last game frame began, and the last frame of any kind.
@@ -138,6 +140,7 @@ struct Pace {
     stepped_to: Instant,
     away: Option<Away>,
     window: Option<UVec2>,
+    windows: Option<WindowQuery>,
     motion: MessageCursor<MouseMotion>,
 }
 
@@ -178,6 +181,7 @@ pub(crate) fn build(app: &mut App) {
             stepped_to: Instant::now(),
             away: None,
             window: None,
+            windows: None,
             motion: MessageCursor::default(),
         })
         .init_schedule(Frame)
@@ -331,7 +335,7 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
     pace.step_cost += (took.min(0.1) - pace.step_cost) * 0.1;
-    pace.window = window_size(world);
+    pace.window = window_size(world, &mut pace.windows);
     if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
         pace.motion.clear(messages);
     }
@@ -358,8 +362,8 @@ pub fn settle(world: &mut World) {
     }
 }
 
-fn window_size(world: &mut World) -> Option<UVec2> {
-    world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().map(|w| w.physical_size())
+fn window_size(world: &mut World, windows: &mut Option<WindowQuery>) -> Option<UVec2> {
+    windows.get_or_insert_with(|| world.query_filtered()).iter(world).next().map(|w| w.physical_size())
 }
 
 /// Whether frames may be drawn between game frames now.
@@ -395,7 +399,7 @@ fn room(world: &World, pace: &Pace, since: f32) -> bool {
 }
 
 /// Whether something happened that the game should hear of at once.
-fn asked(world: &mut World, pace: &Pace) -> bool {
+fn asked(world: &mut World, pace: &mut Pace) -> bool {
     fn any<M: Message>(world: &World) -> bool {
         world.get_resource::<Messages<M>>().is_some_and(|m| m.iter_current_update_messages().next().is_some())
     }
@@ -403,7 +407,7 @@ fn asked(world: &mut World, pace: &Pace) -> bool {
         || any::<MouseButtonInput>(world)
         || any::<MouseWheel>(world)
         || any::<TouchInput>(world)
-        || window_size(world) != pace.window
+        || window_size(world, &mut pace.windows) != pace.window
 }
 
 /// Moves everything on to `since` seconds after the last game frame.

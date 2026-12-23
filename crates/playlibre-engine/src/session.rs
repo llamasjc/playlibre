@@ -387,6 +387,8 @@ pub struct PlaySession {
     pub(crate) log: Vec<LogEntry>,
     pub(crate) shared_log: Vec<LogEntry>,
     pub(crate) server_log: Vec<LogEntry>,
+    /// Whether a finger was ever on the screen.
+    fingers: bool,
     pub(crate) sees_server_log: bool,
     /// Explosions that have already gone off.
     pub(crate) exploded: std::collections::HashSet<InstanceId>,
@@ -483,6 +485,7 @@ impl PlaySession {
             log: Vec::new(),
             shared_log: Vec::new(),
             server_log: Vec::new(),
+            fingers: false,
             sees_server_log: false,
             exploded: Default::default(),
             died: Default::default(),
@@ -1745,6 +1748,7 @@ impl PlaySession {
 
     /// Passes a finger on the screen to scripts (see [`playlibre_script::Runtime::touch`]).
     pub fn touch(&mut self, touch: crate::devices::ScreenTouch, time: f64) {
+        self.fingers = true;
         let errors = self.runtime.touch(touch.id, touch.phase, touch.x, touch.y, touch.processed, time);
         self.collect(errors);
     }
@@ -1757,6 +1761,9 @@ impl PlaySession {
 
     /// Lets scripts' long presses see time pass.
     pub fn touch_tick(&mut self, time: f64) {
+        if !self.fingers {
+            return;
+        }
         let errors = self.runtime.touch_tick(time);
         self.collect(errors);
     }
