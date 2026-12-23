@@ -226,11 +226,16 @@ pub fn reload_fonts(ctx: &egui::Context) {
 }
 
 pub fn install(ctx: &egui::Context) -> bool {
+    // (True once the fonts are there too.)
     let id = egui::Id::new(INSTALLED);
-    if ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-        return ctx.fonts(|f| f.families().contains(&FontFamily::Name(LIGHT.into())));
+    if let Some(ready) = ctx.data(|d| d.get_temp::<bool>(id)) {
+        let now = ready || ctx.fonts(|f| f.families().contains(&FontFamily::Name(LIGHT.into())));
+        if now != ready {
+            ctx.data_mut(|d| d.insert_temp(id, now));
+        }
+        return now;
     }
-    ctx.data_mut(|d| d.insert_temp(id, true));
+    ctx.data_mut(|d| d.insert_temp(id, false));
     ctx.set_fonts(fonts());
     ctx.all_styles_mut(style);
     if crate::MOBILE {

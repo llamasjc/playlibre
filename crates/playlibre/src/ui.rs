@@ -722,6 +722,9 @@ pub fn editor_ui(
     let mut boxes = gui::TextBoxes {
         typing: editor.typing,
         navigated: engine.session.as_ref().and_then(|s| s.gui_selected()),
+        // (Hundreds in most games, so they don't grow step by step.)
+        rects: Vec::with_capacity(512),
+        inputs: Vec::with_capacity(128),
         ..Default::default()
     };
     // Pictures are looked for beside the game, then in the games folder;
@@ -866,13 +869,13 @@ pub fn editor_ui(
                 }
             }
             if let Some(session) = engine.session.as_mut() {
-                let adapter = editor.graphics_adapter.clone();
-                let level = quality.as_ref().map_or_else(String::new, |q| {
-                    let auto = if q.auto { " (auto)" } else { "" };
-                    let share = q.render_share() * 100.0;
-                    format!("{}{auto}, 3D view at {share:.0}% of the window's width", q.level)
-                });
+                let adapter = &editor.graphics_adapter;
                 let about = || {
+                    let level = quality.as_ref().map_or_else(String::new, |q| {
+                        let auto = if q.auto { " (auto)" } else { "" };
+                        let share = q.render_share() * 100.0;
+                        format!("{}{auto}, 3D view at {share:.0}% of the window's width", q.level)
+                    });
                     let tree = tree_rc.borrow();
                     let all = tree.descendants(tree.root()).map(|d| d.len()).unwrap_or(0);
                     let parts = tree.descendants_of_class(tree.workspace(), ClassKind::Part).len();
