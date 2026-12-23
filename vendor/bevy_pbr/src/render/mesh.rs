@@ -1469,6 +1469,39 @@ impl RenderMeshInstanceGpuQueue {
     }
 }
 
+/// Where a mesh's data is in the buffers it shares with other meshes.
+#[derive(Clone, Copy)]
+struct MeshPlace {
+    first_vertex_index: u32,
+    first_index_index: u32,
+    index_count: u32,
+    metadata_index: u32,
+}
+
+impl MeshPlace {
+    fn find(mesh_allocator: &MeshAllocator, mesh: &AssetId<Mesh>) -> Self {
+        let vertices = mesh_allocator
+            .mesh_vertex_slice(mesh)
+            .map_or(0..0, |slice| slice.range);
+        let indices = mesh_allocator
+            .mesh_index_slice(mesh)
+            .map(|slice| slice.range);
+        let metadata_index = mesh_allocator
+            .mesh_metadata_slice(mesh)
+            .map_or(0, |slice| slice.range.start);
+        let counted = indices.clone().unwrap_or(vertices.clone());
+        Self {
+            first_vertex_index: vertices.start,
+            first_index_index: indices.map_or(0, |range| range.start),
+            index_count: counted.end - counted.start,
+            metadata_index,
+        }
+    }
+}
+
+/// The meshes met so far while preparing instances: many share a few.
+type MeshPlaces = HashMap<AssetId<Mesh>, MeshPlace>;
+
 impl RenderMeshInstanceGpuBuilder {
     /// Prepares the data needed to update the mesh instance.
     ///
@@ -1477,6 +1510,7 @@ impl RenderMeshInstanceGpuBuilder {
         mut self,
         entity: MainEntity,
         mesh_allocator: &MeshAllocator,
+        mesh_places: &mut MeshPlaces,
         mesh_material_ids: &RenderMaterialInstances,
         render_material_bindings: &RenderMaterialBindings,
         render_lightmaps: &RenderLightmaps,
@@ -1498,23 +1532,10 @@ impl RenderMeshInstanceGpuBuilder {
         };
         self.shared.material_bindings_index = mesh_material_binding_id;
 
-        let (first_vertex_index, vertex_count) =
-            match mesh_allocator.mesh_vertex_slice(&self.shared.asset_id.into()) {
-                Some(mesh_vertex_slice) => (
-                    mesh_vertex_slice.range.start,
-                    mesh_vertex_slice.range.end - mesh_vertex_slice.range.start,
-                ),
-                None => (0, 0),
-            };
-        let (mesh_is_indexed, first_index_index, index_count) =
-            match mesh_allocator.mesh_index_slice(&self.shared.asset_id.into()) {
-                Some(mesh_index_slice) => (
-                    true,
-                    mesh_index_slice.range.start,
-                    mesh_index_slice.range.end - mesh_index_slice.range.start,
-                ),
-                None => (false, 0, 0),
-            };
+        let mesh = self.shared.asset_id.into();
+        let place = *mesh_places
+            .entry(mesh)
+            .or_insert_with(|| MeshPlace::find(mesh_allocator, &mesh));
         let current_skin_index = match skin_uniforms.skin_byte_offset(entity) {
             Some(skin_index) => skin_index.index(),
             None => u32::MAX,
@@ -1535,11 +1556,6 @@ impl RenderMeshInstanceGpuBuilder {
             None => u32::MAX,
         };
 
-        let metadata_index = mesh_allocator
-            .mesh_metadata_slice(&self.shared.asset_id.into())
-            .map(|mesh_metadata_slice| mesh_metadata_slice.range.start)
-            .unwrap_or(0);
-
         // Create the mesh input uniform.
         let material_slot = u32::from(self.shared.material_bindings_index.slot);
         debug_assert!(
@@ -1554,18 +1570,14 @@ impl RenderMeshInstanceGpuBuilder {
             flags: self.mesh_flags.bits(),
             previous_input_index: u32::MAX,
             timestamp: timestamp.0,
-            first_vertex_index,
-            first_index_index,
-            index_count: if mesh_is_indexed {
-                index_count
-            } else {
-                vertex_count
-            },
+            first_vertex_index: place.first_vertex_index,
+            first_index_index: place.first_index_index,
+            index_count: place.index_count,
             current_skin_index,
             material_and_lightmap_bind_group_slot,
             tag: self.shared.tag,
             morph_descriptor_index,
-            metadata_index,
+            metadata_index: place.metadata_index,
             ..Default::default()
         };
 
@@ -2587,12 +2599,14 @@ pub fn collect_meshes_for_gpu_building(
                         scope.spawn_on_scope(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let mut mesh_places = MeshPlaces::default();
                             changed
                                 .drain(..)
                                 .for_each(|(entity, mesh_instance_builder)| {
                                     match mesh_instance_builder.prepare(
                                         entity,
                                         mesh_allocator,
+                                        &mut mesh_places,
                                         mesh_material_ids,
                                         render_material_bindings,
                                         render_lightmaps,
@@ -2626,6 +2640,7 @@ pub fn collect_meshes_for_gpu_building(
                         scope.spawn_on_scope(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            let mut mesh_places = MeshPlaces::default();
                             for (entity, mesh_instance_builder, mesh_culling_builder) in
                                 changed_cpu_culling
                                     .drain(..)
@@ -2634,6 +2649,7 @@ pub fn collect_meshes_for_gpu_building(
                                 let Some(mut prepared) = mesh_instance_builder.prepare(
                                     entity,
                                     mesh_allocator,
+                                    &mut mesh_places,
                                     mesh_material_ids,
                                     render_material_bindings,
                                     render_lightmaps,
