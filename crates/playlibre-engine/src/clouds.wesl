@@ -1,5 +1,5 @@
 import bevy_pbr::render::forward_io::VertexOutput;
-import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::mesh_view_bindings::{globals, view};
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
 struct CloudLook {
@@ -21,7 +21,7 @@ const BASE_SCALE: f32 = 9000.0;
 const DETAIL_SCALE: f32 = 1700.0;
 
 fn wind() -> vec3<f32> {
-    return vec3<f32>(9.0, 0.0, 4.0) * look.shape.z;
+    return vec3<f32>(9.0, 0.0, 4.0) * (look.shape.z + globals.time);
 }
 
 fn sky_light(h: f32) -> vec3<f32> {
