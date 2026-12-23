@@ -151,4 +151,31 @@ mod tests {
         assert_eq!(share(Some(2.0), 1.0), 1.0);
         assert_eq!(share(Some(0.5), 4.0), 0.2);
     }
+
+    /// Taking over the size a tiling window manager gave the window comes with
+    /// no message. The 3D view and the menus share one picture, so a camera
+    /// left at the old size made the drawing fail and the app close.
+    #[test]
+    fn cameras_follow_the_window_without_a_resize_message() {
+        let mut app = App::new();
+        app.add_message::<bevy::window::WindowResized>()
+            .add_message::<bevy::window::WindowCreated>()
+            .add_message::<bevy::window::WindowScaleFactorChanged>()
+            .add_message::<AssetEvent<Image>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<bevy::render::texture::ManualTextureViews>()
+            .add_systems(Update, bevy::render::camera::camera_system);
+        let mut window = Window::default();
+        window.resolution.set_physical_resolution(1916, 1040);
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        app.update();
+        let size = |app: &App| app.world().get::<Camera>(camera).unwrap().physical_target_size();
+        assert_eq!(size(&app), Some(UVec2::new(1916, 1040)));
+
+        let mut resized = app.world_mut().get_mut::<Window>(window).unwrap();
+        resized.resolution.set_physical_resolution(1766, 950);
+        app.update();
+        assert_eq!(size(&app), Some(UVec2::new(1766, 950)));
+    }
 }

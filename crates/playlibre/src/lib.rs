@@ -1121,11 +1121,15 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
     }
 }
 
+/// Makes a window that is too big for the screen smaller. The window itself is
+/// asked, and `Window` keeps the size it really has until the answer comes: a
+/// tiling window manager (i3, sway) keeps its own size and never answers.
 #[cfg(feature = "app")]
 fn fit_window(
+    _main_thread: bevy::ecs::system::NonSendMarker,
     mut done: Local<bool>,
     monitors: Query<(&bevy::window::Monitor, Has<bevy::window::PrimaryMonitor>)>,
-    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
     if *done || MOBILE {
         return;
@@ -1133,13 +1137,25 @@ fn fit_window(
     let Some((monitor, _)) = monitors.iter().max_by_key(|(_, primary)| *primary) else { return };
     *done = true;
     let room = (monitor.physical_width as f32 * 0.92, monitor.physical_height as f32 * 0.88);
-    for mut window in &mut windows {
-        let (w, h) = (window.resolution.physical_width() as f32, window.resolution.physical_height() as f32);
+    for (entity, mut window) in &mut windows {
+        let (w, h) = (window.physical_width() as f32, window.physical_height() as f32);
         if w <= room.0 && h <= room.1 {
             continue;
         }
-        window.resolution.set_physical_resolution(w.min(room.0) as u32, h.min(room.1) as u32);
-        window.position = bevy::window::WindowPosition::Centered(bevy::window::MonitorSelection::Current);
+        bevy::winit::WINIT_WINDOWS.with_borrow(|all| {
+            let Some(real) = all.get_window(entity) else { return };
+            let mut size = real.inner_size();
+            (size.width, size.height) = (w.min(room.0) as u32, h.min(room.1) as u32);
+            if let Some(now) = real.request_inner_size(size) {
+                window.resolution.set_physical_resolution(now.width, now.height);
+            }
+            if let Some(screen) = real.current_monitor() {
+                let (mut at, whole) = (screen.position(), screen.size());
+                at.x += (whole.width as i32 - size.width as i32) / 2;
+                at.y += (whole.height as i32 - size.height as i32) / 2;
+                real.set_outer_position(at);
+            }
+        });
     }
 }
 
