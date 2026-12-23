@@ -431,6 +431,11 @@ fn look_from_cameras(
             continue;
         }
         let mask = mask.unwrap_or(&everywhere);
+        // (The camera the interface is drawn over sees no layer at all.)
+        if *mask == RenderLayers::none() {
+            visible.clear_all();
+            continue;
+        }
         let plain = mask.intersects(&everywhere);
         // (Nearly everything is a mesh, so that list is kept at hand.)
         let mut meshes = std::mem::take(visible.get_mut(mesh));
@@ -1069,12 +1074,13 @@ mod tests {
             assert_eq!(made[0], made[1]);
             made[0]
         };
-        let views = [0, 1].map(|n| {
+        // (The third camera is like the interface's, which sees no layer.)
+        let views = [0, 1, 2].map(|n| {
             same(apps.each_mut().map(|app| {
                 let camera = Camera { is_active: n == 0, ..default() };
-                app.world_mut()
-                    .spawn((camera, Transform::default(), VisibleEntities::default(), Frustum::default()))
-                    .id()
+                let layers = if n == 2 { RenderLayers::none() } else { RenderLayers::default() };
+                let looks = (VisibleEntities::default(), Frustum::default());
+                app.world_mut().spawn((camera, Transform::default(), layers, looks)).id()
             }))
         });
         let sun = same(apps.each_mut().map(|app| {
@@ -1162,7 +1168,8 @@ mod tests {
                 app.update();
             }
             let [ours, bevys] = [0, 1].map(|w| apps[w].world());
-            for &e in all.iter().chain(&views).chain([&sun]) {
+            // (By Bevy the third camera sees itself, which nothing asks about.)
+            for &e in all.iter().chain(&views[..2]).chain([&sun]) {
                 let state = |w: &World| {
                     (w.get::<InheritedVisibility>(e).copied(), w.get::<ViewVisibility>(e).map(|v| v.get()))
                 };
@@ -1178,7 +1185,11 @@ mod tests {
                 assert_eq!(lists(ours), lists(bevys), "camera at step {step}");
             }
             assert_eq!(sorted_shadows(ours, sun), sorted_shadows(bevys, sun), "sun at step {step}");
-            let changed = [ours, bevys].map(|w| w.resource::<News>().0.clone());
+            let changed = [ours, bevys].map(|w| {
+                let mut news = w.resource::<News>().0.clone();
+                news.retain(|e| *e != views[2]);
+                news
+            });
             assert_eq!(changed[0], changed[1], "news at step {step}");
             news += changed[0].len();
         }
