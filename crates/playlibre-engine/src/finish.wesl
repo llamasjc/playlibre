@@ -135,7 +135,7 @@ fn smoothed(
 
     // If the side is not reached, we continue to explore in this direction.
     uv1 = select(uv1 - offset, uv1, reached1); // * QUALITY(1); // (quality 1 is 1.0)
-    uv2 = select(uv2 - offset, uv2, reached2); // * QUALITY(1); // (quality 1 is 1.0)
+    uv2 = select(uv2 + offset, uv2, reached2); // * QUALITY(1); // (quality 1 is 1.0)
 
     // If both sides have not been reached, continue to explore.
     if (!reachedBoth) {
@@ -256,7 +256,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var colour = centre.rgb;
     @if(SMOOTH)
     colour = smoothed(colour, down, left, right, up, at, pixel);
-    @if(SHARPEN)
+    @if(SHARPEN && SMOOTH && !DENOISE)
+    if all(colour == centre.rgb) {
+        colour = sharpened(colour, down, left, right, up);
+    }
+    @if(SHARPEN && !(SMOOTH && !DENOISE))
     colour = sharpened(colour, down, left, right, up);
     return vec4<f32>(colour, centre.a);
 }
