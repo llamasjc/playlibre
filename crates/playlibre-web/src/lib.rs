@@ -131,7 +131,13 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
         .add_systems(Startup, setup_ui_camera)
-        .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji).chain())
+        .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
+        // Before the frame's news of changed images goes out, or letters
+        // first shown in a frame would be blank until the next one.
+        .configure_sets(
+            PostUpdate,
+            bevy_egui::EguiPostUpdateSet::PostProcessOutput.before(bevy::asset::AssetEventSystems),
+        )
         .add_systems(Update, game_menu::apply_access)
         .add_systems(Last, forward_log)
         .run();
@@ -218,6 +224,12 @@ fn forward_log(mut engine: NonSendMut<EngineState>) {
 fn draw_emoji(mut contexts: bevy_egui::EguiContexts) {
     if let Ok(ctx) = contexts.ctx_mut() {
         emoji::paint(ctx);
+    }
+}
+
+fn check_fonts(mut contexts: bevy_egui::EguiContexts) {
+    if let Ok(ctx) = contexts.ctx_mut() {
+        gui_pieces::check_fonts(ctx);
     }
 }
 
