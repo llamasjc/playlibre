@@ -295,3 +295,41 @@ fn the_camera_and_terrain_found_in_parallel() {
     play(&rt, 2);
     assert_eq!(printed(&rt), ["true true"]);
 }
+
+#[test]
+fn an_actor_made_while_playing_gets_what_it_is_sent_at_once() {
+    let mut tree = InstanceTree::new();
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Boss",
+        r#"
+        local RunService = game:GetService("RunService")
+        local work = Instance.new("Script")
+        work.Name = "Work"
+        work.Source = [[
+            local actor = script:GetActor()
+            actor:BindToMessage("load", function(n) print(actor.Name, "got", n) end)
+            actor:SetAttribute("Ready", true)
+        ]]
+        RunService.Heartbeat:Wait()
+        for i = 1, 3 do
+            local actor = Instance.new("Actor")
+            actor.Name = "Worker" .. i
+            work:Clone().Parent = actor
+            actor.Parent = workspace
+            local asked
+            asked = RunService.Heartbeat:Connect(function()
+                if actor:GetAttribute("Ready") then
+                    asked:Disconnect()
+                    actor:SendMessage("load", i)
+                end
+            end)
+        end
+        "#,
+    );
+    let rt = start(tree);
+    play(&rt, 6);
+    assert_eq!(printed(&rt), ["Worker1 got 1", "Worker2 got 2", "Worker3 got 3"]);
+}
