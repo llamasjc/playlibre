@@ -19,7 +19,7 @@ import bevy_render::{
 };
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
-@group(0) @binding(1) var normals: texture_2d<f32>;
+@group(0) @binding(1) var full_depth: texture_depth_2d;
 @group(0) @binding(2) var hilbert_index_lut: texture_2d<u32>;
 @if(USE_R16FLOAT)
 @group(0) @binding(3) var ambient_occlusion: texture_storage_2d<r16float, write>;
@@ -50,17 +50,6 @@ fn load_noise(pixel_coordinates: vec2<i32>) -> vec2<f32> {
     return fract(0.5 + f32(index) * vec2<f32>(0.75487766624669276005, 0.5698402909980532659114));
 }
 
-fn load_normal_view_space(pixel_coordinates: vec2<i32>) -> vec3<f32> {
-    let at = pixel_coordinates + vec2<i32>(view.viewport.xy);
-    let world_normal = textureLoad(normals, at, 0).xyz * 2.0 - 1.0;
-    let view_from_world = mat3x3<f32>(
-        view.view_from_world[0].xyz,
-        view.view_from_world[1].xyz,
-        view.view_from_world[2].xyz,
-    );
-    return view_from_world * world_normal;
-}
-
 /// Where a depth at `uv` is, seen from the camera. The camera's lens is a
 /// perspective one with no far end, so most of the matrix is zeros.
 fn reconstruct_view_space_position(depth: f32, uv: vec2<f32>) -> vec3<f32> {
@@ -72,6 +61,44 @@ fn reconstruct_view_space_position(depth: f32, uv: vec2<f32>) -> vec3<f32> {
 fn load_and_reconstruct_view_space_position(uv: vec2<f32>, sample_mip_level: f32) -> vec3<f32> {
     let depth = textureSampleLevel(preprocessed_depth, linear_clamp_sampler, uv, sample_mip_level).r;
     return reconstruct_view_space_position(depth, uv);
+}
+
+fn load_full_depth(pixel_coordinates: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(full_depth));
+    let at = clamp(pixel_coordinates + vec2<i32>(view.viewport.xy), vec2(0i), size - 1i);
+    return textureLoad(full_depth, at, 0);
+}
+
+fn reconstruct_neighbour(pixel_coordinates: vec2<i32>, depth: f32) -> vec3<f32> {
+    return reconstruct_view_space_position(depth, (vec2<f32>(pixel_coordinates) + 0.5) / view.viewport.zw);
+}
+
+fn normal_from_depth(pixel_coordinates: vec2<i32>) -> vec3<f32> {
+    let centre = load_full_depth(pixel_coordinates);
+    let pixel_position = reconstruct_neighbour(pixel_coordinates, centre);
+    let left = load_full_depth(pixel_coordinates - vec2(1i, 0i));
+    let right = load_full_depth(pixel_coordinates + vec2(1i, 0i));
+    let up = load_full_depth(pixel_coordinates - vec2(0i, 1i));
+    let down = load_full_depth(pixel_coordinates + vec2(0i, 1i));
+    let gap = vec4<f32>(left, right, up, down) - centre;
+    let far = select(abs(gap), vec4(1e9), vec4<f32>(left, right, up, down) <= vec4(0.0));
+    var across: vec3<f32>;
+    if far.x < far.y {
+        across = pixel_position - reconstruct_neighbour(pixel_coordinates - vec2(1i, 0i), left);
+    } else {
+        across = reconstruct_neighbour(pixel_coordinates + vec2(1i, 0i), right) - pixel_position;
+    }
+    var down_the_screen: vec3<f32>;
+    if far.z < far.w {
+        down_the_screen = pixel_position - reconstruct_neighbour(pixel_coordinates - vec2(0i, 1i), up);
+    } else {
+        down_the_screen = reconstruct_neighbour(pixel_coordinates + vec2(0i, 1i), down) - pixel_position;
+    }
+    if min(far.x, far.y) >= 1e9 || min(far.z, far.w) >= 1e9 {
+        return normalize(-pixel_position);
+    }
+    let n = normalize(cross(down_the_screen, across));
+    return select(n, -n, dot(n, pixel_position) > 0.0);
 }
 
 fn cover(delta: vec3<f32>, view_vec: vec3<f32>, side: f32, n: f32, bitmask: u32) -> u32 {
@@ -114,7 +141,7 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let pixel_normal = load_normal_view_space(pixel_coordinates);
+    let pixel_normal = normal_from_depth(pixel_coordinates);
     let view_vec = normalize(-pixel_position);
     let noise = load_noise(pixel_coordinates);
 
