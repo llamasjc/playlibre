@@ -40,6 +40,8 @@ mod finish;
 mod grass;
 #[cfg(feature = "view")]
 mod highlights;
+#[cfg(feature = "view")]
+mod hills;
 pub mod hinge;
 mod kept_joints;
 pub mod labels;
