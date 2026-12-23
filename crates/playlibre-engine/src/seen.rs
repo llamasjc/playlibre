@@ -26,6 +26,7 @@ use bevy::math::{Affine3A, Vec4};
 use bevy::pbr::MovingShadows;
 use bevy::prelude::*;
 
+use crate::highlights::HighlightPiece;
 use crate::moving::changed;
 use crate::shadow_hold::Casters;
 
@@ -422,9 +423,9 @@ fn look_from_cameras(
     seen.bits.fill(0);
     seen.new.clear();
     let everywhere = RenderLayers::default();
-    let mesh = TypeId::of::<Mesh3d>();
+    let kept = [TypeId::of::<Mesh3d>(), TypeId::of::<HighlightPiece>()];
     let scratch = &mut *scratch;
-    scratch.size(1);
+    scratch.size(kept.len());
     let mut casts = std::mem::take(&mut seen.views);
     for (view, mut visible, frustum, mask, camera, all) in &mut views {
         if !camera.is_active {
@@ -432,11 +433,13 @@ fn look_from_cameras(
         }
         let mask = mask.unwrap_or(&everywhere);
         let plain = mask.intersects(&everywhere);
-        // (Nearly everything is a mesh, so that list is kept at hand.)
-        let mut meshes = std::mem::take(visible.get_mut(mesh));
         visible.clear_all();
         let cast = casts.entry(view).or_default();
-        cast.check(&mut [&mut meshes]);
+        // (Nearly everything is in one of these. Others take things out of
+        // the lists of the view, so what was in them is kept here.)
+        let mut lists = std::mem::take(&mut cast.lists);
+        lists.resize_with(kept.len(), Vec::new);
+        cast.check(&mut lists.iter_mut().collect::<Vec<_>>());
         // (The far side isn't looked at, and neither does Bevy.)
         let planes: [Vec4; 5] = std::array::from_fn(|n| frustum.half_spaces[n].normal_d());
         let mut n = 0;
@@ -445,7 +448,7 @@ fn look_from_cameras(
         {
             let found = balls.of(entities);
             let table = found.filter(|_| !uncut && !all);
-            let runs = cast.runs(n, entities, 1, &mut scratch.gone);
+            let runs = cast.runs(n, entities, kept.len(), &mut scratch.gone);
             n += 1;
             for (r, marks) in runs.iter_mut().enumerate() {
                 let from = r * RUN;
@@ -456,7 +459,7 @@ fn look_from_cameras(
                 }
                 let stamp = found.map(|t| t.stamps[r]);
                 let same = marks.same(run, stamp);
-                let plain_meshes = if same { marks.plain } else { 0 };
+                let only = if same { marks.only } else { [0; 2] };
                 let (sure, unsure) = match table.filter(|_| on != 0).and_then(|t| t.runs.get(r)) {
                     Some(balls) => {
                         let found = balls.test(&planes);
@@ -465,7 +468,7 @@ fn look_from_cameras(
                     None if uncut || all => (on, 0),
                     None => (0, on),
                 };
-                let mut shown_meshes = 0;
+                let mut now = [0; 2];
                 for at in bits(sure | unsure) {
                     let entity = run[at];
                     if (layers.is_some() || ranged || !plain)
@@ -500,30 +503,37 @@ fn look_from_cameras(
                     if !states[from + at].get() {
                         seen.new.push(entity);
                     }
-                    if plain_meshes >> at & 1 == 1 {
-                        shown_meshes |= 1 << at;
+                    if (only[0] | only[1]) >> at & 1 == 1 {
+                        now[0] |= only[0] & 1 << at;
+                        now[1] |= only[1] & 1 << at;
                         continue;
                     }
                     for class in classes.iter().flat_map(|c| c[from + at].iter()) {
-                        if *class == mesh {
-                            shown_meshes |= 1 << at;
-                        } else {
-                            visible.push(entity, *class);
+                        match kept.iter().position(|k| k == class) {
+                            Some(k) => now[k] |= 1 << at,
+                            None => visible.push(entity, *class),
                         }
                     }
                 }
-                marks.mark((run, same, stamp), &[shown_meshes], &mut scratch.gone, &mut scratch.new);
+                marks.mark((run, same, stamp), &now, &mut scratch.gone, &mut scratch.new);
                 if !same {
-                    marks.plain =
-                        classes.map_or(0, |c| bits_of(&c[from..from + run.len()], |c| c.0[..] == [mesh]));
+                    marks.only = kept.map(|k| {
+                        classes.map_or(0, |c| bits_of(&c[from..from + run.len()], |c| c.0[..] == [k]))
+                    });
                 }
             }
         }
-        cast.finish(n, &mut [&mut meshes], (&mut scratch.gone, &mut scratch.new, &mut scratch.merged));
+        let into = (&mut scratch.gone[..], &mut scratch.new[..], &mut scratch.merged);
+        cast.finish(n, &mut lists.iter_mut().collect::<Vec<_>>(), into);
         for list in visible.entities.values_mut() {
             list.sort_unstable();
         }
-        *visible.get_mut(mesh) = meshes;
+        for (class, list) in kept.into_iter().zip(&lists) {
+            if !list.is_empty() {
+                visible.get_mut(class).clone_from(list);
+            }
+        }
+        cast.lists = lists;
     }
     casts.retain(|_, cast| std::mem::take(&mut cast.looked));
     seen.views = casts;
@@ -594,6 +604,8 @@ struct Cast {
     runs: Vec<Vec<Marks>>,
     /// How long the lists were left.
     lengths: Vec<usize>,
+    /// A camera's lists of meshes and of highlights.
+    lists: Vec<Vec<Entity>>,
     looked: bool,
 }
 
@@ -604,8 +616,8 @@ struct Marks {
     len: usize,
     entities: [Entity; RUN],
     pieces: Vec<u64>,
-    /// The places of what is drawn only as a mesh, for a camera.
-    plain: u64,
+    /// The places of what is only in one of a camera's lists.
+    only: [u64; 2],
     /// The stamp of the run then.
     stamp: u32,
 }
@@ -668,7 +680,7 @@ impl Cast {
 
 impl Marks {
     fn new(pieces: usize) -> Self {
-        Self { len: 0, entities: [Entity::PLACEHOLDER; RUN], pieces: vec![0; pieces], plain: 0, stamp: 0 }
+        Self { len: 0, entities: [Entity::PLACEHOLDER; RUN], pieces: vec![0; pieces], only: [0; 2], stamp: 0 }
     }
 
     fn forget(&self, gone: &mut [Vec<Entity>]) {
@@ -1107,6 +1119,14 @@ mod tests {
                                 2 => e.insert(RenderLayers::layer(2)),
                                 3 => e.insert(VisibilityRange::abrupt(5.0, 30.0)),
                                 4 => e.remove::<Mesh3d>(),
+                                6 | 7 => {
+                                    let mut class = VisibilityClass::default();
+                                    class.push(TypeId::of::<HighlightPiece>());
+                                    if how == 7 {
+                                        class.push(TypeId::of::<Mesh3d>());
+                                    }
+                                    e.insert(class)
+                                }
                                 _ => &mut e,
                             };
                             if how != 5 {
@@ -1159,6 +1179,8 @@ mod tests {
                 }
                 let look = if step % 70 > 60 { Visibility::Hidden } else { Visibility::Visible };
                 world.entity_mut(sun).insert((cascades, look));
+                // As culling does.
+                world.get_mut::<VisibleEntities>(views[0]).unwrap().get_mut(TypeId::of::<Mesh3d>()).pop();
                 app.update();
             }
             let [ours, bevys] = [0, 1].map(|w| apps[w].world());
