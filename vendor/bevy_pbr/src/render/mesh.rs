@@ -4776,11 +4776,12 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         let Some(gpu_mesh) = meshes.get(mesh_asset_id) else {
             return RenderCommandResult::Skip;
         };
-        let Some(vertex_buffer_slice) = mesh_allocator.mesh_vertex_slice(&mesh_asset_id) else {
+        let Some(slices) = mesh_allocator.mesh_draw_slices(&mesh_asset_id) else {
             return RenderCommandResult::Skip;
         };
+        let (vertex_buffer, vertex_range) = slices.vertex;
 
-        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
 
         let batch_range = item.batch_range();
 
@@ -4792,19 +4793,17 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 index_format,
                 count,
             } => {
-                let Some(index_buffer_slice) = mesh_allocator.mesh_index_slice(&mesh_asset_id)
-                else {
+                let Some((index_buffer, index_range)) = slices.index else {
                     return RenderCommandResult::Skip;
                 };
 
-                pass.set_index_buffer(index_buffer_slice.buffer.slice(..), *index_format);
+                pass.set_index_buffer(index_buffer.slice(..), *index_format);
 
                 match item.extra_index() {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
                         pass.draw_indexed(
-                            index_buffer_slice.range.start
-                                ..(index_buffer_slice.range.start + *count),
-                            vertex_buffer_slice.range.start as i32,
+                            index_range.start..(index_range.start + *count),
+                            vertex_range.start as i32,
                             batch_range.clone(),
                         );
                     }
@@ -4874,7 +4873,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
             RenderMeshBufferInfo::NonIndexed => match item.extra_index() {
                 PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
-                    pass.draw(vertex_buffer_slice.range, batch_range.clone());
+                    pass.draw(vertex_range, batch_range.clone());
                 }
                 PhaseItemExtraIndex::IndirectParametersIndex {
                     range: indirect_parameters_range,

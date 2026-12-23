@@ -12,7 +12,9 @@ use bevy_ecs::{
 };
 use bevy_log::warn;
 use bevy_mesh::Indices;
+use bevy_platform::collections::HashMap;
 use bevy_shape::{Aabb2d, BoundingVolume};
+use core::ops::Range;
 use glam::Vec4;
 use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
 
@@ -22,6 +24,7 @@ use bevy_mesh::morph::MorphAttributes;
 use crate::{
     mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
     render_asset::{prepare_assets, ExtractedAssets},
+    render_resource::Buffer,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
         Slab, SlabAllocationBufferSlice, SlabAllocator, SlabAllocatorSettings, SlabId, SlabItem,
@@ -48,6 +51,8 @@ pub struct MeshAllocator {
     /// Holds all buffers and offset allocators.
     #[deref]
     slab_allocator: SlabAllocator<MeshSlabItem>,
+
+    places: HashMap<AssetId<Mesh>, MeshPlace>,
 
     /// Whether we can pack multiple vertex arrays into a single slab on this
     /// platform.
@@ -99,6 +104,18 @@ pub type MeshSlabId = SlabId<MeshSlabItem>;
 /// The slab buffer and location within that slab in which each mesh is
 /// allocated.
 pub type MeshBufferSlice<'a> = SlabAllocationBufferSlice<'a, MeshSlabItem>;
+
+/// Where a mesh's vertex and index data are.
+struct MeshPlace {
+    vertex: (MeshSlabId, Range<u32>),
+    index: Option<(MeshSlabId, Range<u32>)>,
+}
+
+/// The buffers and ranges in elements that a mesh is drawn from.
+pub struct MeshDrawSlices<'a> {
+    pub vertex: (&'a Buffer, Range<u32>),
+    pub index: Option<(&'a Buffer, Range<u32>)>,
+}
 
 /// The [`SlabItem`] implementation that describes the information needed to
 /// allocate and free meshes.
@@ -239,6 +256,7 @@ impl FromWorld for MeshAllocator {
 
         Self {
             slab_allocator,
+            places: HashMap::default(),
             general_vertex_slabs_supported,
         }
     }
@@ -271,6 +289,29 @@ pub fn allocate_and_free_meshes(
 }
 
 impl MeshAllocator {
+    /// Returns the buffers and ranges of both the vertex and the index data,
+    /// with fewer lookups than asking for one after the other.
+    pub fn mesh_draw_slices(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshDrawSlices<'_>> {
+        let place = self.places.get(mesh_id)?;
+        let (slab, range) = &place.vertex;
+        let vertex = (self.buffer_for_slab(*slab)?, range.clone());
+        let index = match &place.index {
+            Some((slab, range)) => Some((self.buffer_for_slab(*slab)?, range.clone())),
+            None => None,
+        };
+        Some(MeshDrawSlices { vertex, index })
+    }
+
+    fn note_place(&mut self, mesh_id: &AssetId<Mesh>) {
+        let vertex = self.mesh_id_to_vertex_slab(mesh_id).copied();
+        let vertex = vertex.zip(self.mesh_vertex_slice(mesh_id).map(|s| s.range));
+        let index = self.mesh_id_to_index_slab(mesh_id).copied();
+        let index = index.zip(self.mesh_index_slice(mesh_id).map(|s| s.range));
+        if let Some(vertex) = vertex {
+            self.places.insert(*mesh_id, MeshPlace { vertex, index });
+        }
+    }
+
     /// Returns the buffer and range within that buffer of the metadata for
     /// the mesh with the given ID.
     ///
@@ -508,6 +549,7 @@ impl MeshAllocator {
             self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
             #[cfg(feature = "morph")]
             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
+            self.note_place(mesh_id);
         }
     }
 
@@ -644,6 +686,7 @@ impl MeshAllocator {
             .chain(extracted_meshes.added.iter());
 
         for mesh_id in meshes_to_free {
+            self.places.remove(mesh_id);
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Metadata));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
@@ -791,6 +834,7 @@ mod tests {
     fn mesh_allocator(general_vertex_slabs_supported: bool) -> MeshAllocator {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
+            places: HashMap::default(),
             general_vertex_slabs_supported,
         }
     }
