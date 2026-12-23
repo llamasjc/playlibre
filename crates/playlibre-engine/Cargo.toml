@@ -16,7 +16,7 @@ view = [
     "bevy/bevy_camera", "bevy/bevy_color", "bevy/bevy_image", "bevy/bevy_mesh", "bevy/bevy_shader",
     "bevy/bevy_material", "bevy/bevy_post_process", "bevy/bevy_anti_alias", "bevy/bevy_gizmos",
     "bevy/bevy_gizmos_render", "bevy/bevy_audio", "bevy/bevy_curve", "bevy/wav", "bevy/mp3", "bevy/jpeg", "bevy/png",
-    "bevy/tonemapping_luts", "bevy/ktx2", "bevy/zstd_rust", "bevy/bevy_gilrs", "bevy/x11", "bevy/wayland"
+    "bevy/tonemapping_luts", "bevy/smaa_luts", "bevy/ktx2", "bevy/zstd_rust", "bevy/bevy_gilrs", "bevy/x11", "bevy/wayland"
 ]
 
 [dependencies]

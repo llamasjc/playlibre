@@ -52,9 +52,14 @@ pub fn look_picture(ui: &egui::Ui, rect: egui::Rect, look: &playlibre_engine::ch
     } else {
         (playlibre_avatar::Shot::Body, (192, 272))
     };
-    let texture = crate::hub_home::avatar_texture(ui.ctx(), look, shot, (w, h));
     let scale = (rect.width() / w as f32).min(rect.height() / h as f32);
     let shown = egui::Rect::from_center_size(rect.center(), egui::vec2(w as f32, h as f32) * scale);
+    let texture = crate::hub_home::avatar_texture(
+        ui.ctx(),
+        look,
+        shot,
+        crate::hub_home::pixels(ui.ctx(), shown.size()),
+    );
     ui.painter().image(
         texture.id(),
         shown,

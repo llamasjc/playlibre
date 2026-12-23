@@ -168,12 +168,17 @@ pub(crate) fn avatar_texture(
     texture
 }
 
+pub(crate) fn pixels(ctx: &egui::Context, points: egui::Vec2) -> (u32, u32) {
+    let p = (points * ctx.pixels_per_point()).ceil();
+    (p.x.clamp(16.0, 2048.0) as u32, p.y.clamp(16.0, 2048.0) as u32)
+}
+
 /// A round portrait of someone's avatar: their head and shoulders.
 pub fn paint_avatar(painter: &egui::Painter, centre: egui::Pos2, r: f32, look: &Json, name: &str) {
     let look = playlibre_avatar::look_of(look, name);
     theme::radial(painter, centre, r, Color32::from_rgb(236, 248, 255), Color32::from_rgb(160, 208, 244));
-    let size = if r > 24.0 { 192 } else { 96 };
-    let texture = avatar_texture(painter.ctx(), &look, playlibre_avatar::Shot::Head, (size, size));
+    let size = pixels(painter.ctx(), egui::Vec2::splat(r * 2.0));
+    let texture = avatar_texture(painter.ctx(), &look, playlibre_avatar::Shot::Head, size);
     let mut mesh = egui::Mesh::with_texture(texture.id());
     mesh.colored_vertex(centre, Color32::WHITE);
     mesh.vertices[0].uv = egui::pos2(0.5, 0.5);

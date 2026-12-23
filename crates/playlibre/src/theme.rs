@@ -78,6 +78,18 @@ pub fn light(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(LIGHT.into()))
 }
 
+fn sharp() -> egui::FontTweak {
+    egui::FontTweak {
+        subpixel_binning: Some(false),
+        hinting_target: egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting {
+            light: false,
+            symmetric_rendering: false,
+            preserve_linear_metrics: false,
+        }),
+        ..Default::default()
+    }
+}
+
 fn fonts() -> FontDefinitions {
     fonts_for(crate::i18n::current())
 }
@@ -86,7 +98,9 @@ fn fonts() -> FontDefinitions {
 fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, bytes: &'static [u8]| {
-        fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(FontData::from_static(bytes)));
+        fonts
+            .font_data
+            .insert(name.to_owned(), std::sync::Arc::new(FontData::from_static(bytes).tweak(sharp())));
     };
     add("selawik", include_bytes!("../assets/fonts/Selawik-Regular.ttf"));
     add("selawik-semibold", include_bytes!("../assets/fonts/Selawik-Semibold.ttf"));
@@ -184,7 +198,7 @@ fn chinese_font() -> Option<std::sync::Arc<FontData>> {
         CHINESE_FONTS
             .iter()
             .find_map(|path| std::fs::read(path).ok())
-            .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes)))
+            .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes).tweak(sharp())))
     });
     FOUND.clone()
 }
@@ -205,7 +219,7 @@ fn symbol_font() -> Option<std::sync::Arc<FontData>> {
         SYMBOL_FONTS
             .iter()
             .find_map(|path| std::fs::read(path).ok())
-            .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes)))
+            .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes).tweak(sharp())))
     });
     FOUND.clone()
 }
@@ -215,7 +229,7 @@ static LATE_SC: std::sync::OnceLock<std::sync::Arc<FontData>> = std::sync::OnceL
 
 #[cfg(target_arch = "wasm32")]
 pub fn add_chinese(bytes: Vec<u8>) {
-    let _ = LATE_SC.set(std::sync::Arc::new(FontData::from_owned(bytes)));
+    let _ = LATE_SC.set(std::sync::Arc::new(FontData::from_owned(bytes).tweak(sharp())));
 }
 
 const INSTALLED: &str = "playlibre theme installed";

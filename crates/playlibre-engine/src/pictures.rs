@@ -813,6 +813,8 @@ pub fn full_side(width: u32, height: u32) -> u32 {
     side
 }
 
+pub const ANISOTROPY: u16 = if cfg!(any(target_os = "android", target_os = "ios")) { 4 } else { 16 };
+
 #[cfg(feature = "view")]
 pub fn sharp_sampler(repeat: bool) -> ImageSampler {
     let mode = if repeat {
@@ -823,7 +825,7 @@ pub fn sharp_sampler(repeat: bool) -> ImageSampler {
     ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
         address_mode_u: mode,
         address_mode_v: mode,
-        anisotropy_clamp: 8,
+        anisotropy_clamp: ANISOTROPY,
         ..bevy::image::ImageSamplerDescriptor::linear()
     })
 }
