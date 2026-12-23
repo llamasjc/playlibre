@@ -6,11 +6,12 @@ use std::ops::Range;
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::Viewport;
+use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::VisibilityClass;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, KeepDepth, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
-use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::core_pipeline::tonemapping::{TonemappingToOutput, tonemapping};
 use bevy::ecs::entity::{EntityHash, EntityHashSet};
 use bevy::ecs::system::SystemParamItem;
 use bevy::ecs::system::lifetimeless::SRes;
@@ -38,18 +39,19 @@ use bevy::render::render_phase::{
     PhaseItemExtraIndex, SetItemPipeline, SortedPhaseItem, SortedRenderPhasePlugin, ViewSortedRenderPhases,
     sort_phase_system,
 };
-use bevy::render::render_resource::binding_types::{texture_2d, uniform_buffer};
+use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, FragmentState, LoadOp,
-    MultisampleState, Operations, PipelineCache, PrimitiveState, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline,
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor,
+    BlendOperation, BlendState, CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction,
+    DepthStencilState, Extent3d, FilterMode, FragmentState, LoadOp, MultisampleState, Operations,
+    PipelineCache, PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline,
     SpecializedMeshPipelineError, SpecializedMeshPipelines, SpecializedRenderPipeline,
     SpecializedRenderPipelines, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
     TextureSampleType, TextureUsages, UniformBuffer, VertexState,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
-use bevy::render::sync_world::MainEntity;
+use bevy::render::sync_world::{MainEntity, RenderEntity};
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{
     ExtractedView, Msaa, RenderVisibleEntities, RetainedViewEntity, ViewDepthStencilTexture, ViewTarget,
@@ -390,25 +392,91 @@ fn sync_highlights(
     };
 }
 
+/// The world box round every piece, kept until one of them changes.
+#[derive(Default)]
+struct Around {
+    pieces: u64,
+    of: Option<(Vec3, Vec3)>,
+}
+
+/// The pixels the highlights can reach; none when they are out of view.
+#[derive(Component)]
+struct Area(Option<URect>);
+
+type Moving = (With<HighlightPiece>, Or<(Changed<GlobalTransform>, Changed<Aabb>)>);
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn extract(
     mut commands: Commands,
     looks: Extract<Res<HighlightLooks>>,
-    cameras: Extract<Query<(Entity, &Camera), With<Camera3d>>>,
+    cameras: Extract<Query<(Entity, RenderEntity, &Camera, &GlobalTransform), With<Camera3d>>>,
+    boxes: Extract<Query<(&GlobalTransform, Option<&Aabb>), With<HighlightPiece>>>,
+    moved: Extract<Query<(), Moving>>,
+    mut around: Local<Around>,
     mut phases: ResMut<ViewSortedRenderPhases<MaskItem>>,
     mut live: Local<HashSet<RetainedViewEntity>>,
 ) {
     commands.insert_resource(looks.clone());
     live.clear();
+    let moved = !moved.is_empty();
     if looks.shown {
-        for (entity, camera) in &cameras {
+        if moved || around.of.is_none() || around.pieces != looks.pieces {
+            *around = Around { pieces: looks.pieces, of: box_round(boxes.iter()) };
+        }
+        for (entity, drawn, camera, at) in &cameras {
             if camera.is_active {
                 let view = RetainedViewEntity::new(entity.into(), None, 0);
                 phases.prepare_for_new_frame(view);
                 live.insert(view);
+                let Some(whole) = camera.physical_viewport_rect() else { continue };
+                let area = around.of.map_or(Some(whole), |around| {
+                    let reach = camera.physical_target_size().map_or(0, |s| reach(s.y)) + 2;
+                    area(camera.clip_from_view() * at.affine().inverse(), around, whole, reach)
+                });
+                commands.entity(drawn).insert(Area(area));
             }
         }
     }
     phases.retain(|view, _| live.contains(view));
+}
+
+/// `None` when some piece has no box yet.
+fn box_round<'a>(
+    pieces: impl Iterator<Item = (&'a GlobalTransform, Option<&'a Aabb>)>,
+) -> Option<(Vec3, Vec3)> {
+    let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+    for (at, aabb) in pieces {
+        let aabb = aabb?;
+        let at = at.affine();
+        let middle = at.transform_point3a(aabb.center);
+        let half = at.matrix3.abs() * aabb.half_extents;
+        lo = lo.min((middle - half).into());
+        hi = hi.max((middle + half).into());
+    }
+    (lo.cmple(hi).all()).then_some((lo, hi))
+}
+
+/// How far an outline goes out from its part, as in highlight.wesl.
+fn reach(height: u32) -> u32 {
+    (height as f32 / 400.0).max(1.0).ceil() as u32
+}
+
+fn area(clip_from_world: Mat4, (lo, hi): (Vec3, Vec3), whole: URect, reach: u32) -> Option<URect> {
+    let (mut min, mut max) = (Vec2::MAX, Vec2::MIN);
+    for i in 0..8 {
+        let corner = Vec3::select(BVec3::new(i & 1 > 0, i & 2 > 0, i & 4 > 0), hi, lo);
+        let clip = clip_from_world * corner.extend(1.0);
+        if clip.w <= 1e-3 {
+            return Some(whole);
+        }
+        let at = Vec2::new(clip.x, -clip.y) / clip.w * 0.5 + 0.5;
+        min = min.min(at);
+        max = max.max(at);
+    }
+    let (from, size) = (whole.min.as_vec2(), whole.size().as_vec2());
+    let min = (from + min * size - reach as f32).floor().clamp(from, whole.max.as_vec2());
+    let max = (from + max * size + reach as f32).ceil().clamp(from, whole.max.as_vec2());
+    min.cmplt(max).all().then(|| URect { min: min.as_uvec2(), max: max.as_uvec2() })
 }
 
 #[derive(Resource)]
@@ -420,6 +488,7 @@ struct MaskPipeline {
 #[derive(Resource)]
 struct PaintPipeline {
     layout: BindGroupLayoutDescriptor,
+    sampler: Sampler,
     fullscreen: FullscreenShader,
     shader: Handle<Shader>,
 }
@@ -435,6 +504,7 @@ struct PaintLooks {
 
 fn init_pipelines(
     mut commands: Commands,
+    device: Res<RenderDevice>,
     mesh_pipeline: Res<MeshPipeline>,
     fullscreen: Res<FullscreenShader>,
     assets: Res<AssetServer>,
@@ -449,13 +519,18 @@ fn init_pipelines(
             ShaderStages::FRAGMENT,
             (
                 texture_2d(TextureSampleType::Float { filterable: true }),
-                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
                 uniform_buffer::<PaintLooks>(false),
             ),
         ),
     );
     commands.insert_resource(PaintPipeline {
         layout,
+        sampler: device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        }),
         fullscreen: fullscreen.clone(),
         shader: load_embedded_asset!(assets.as_ref(), "highlight.wesl"),
     });
@@ -527,7 +602,22 @@ impl SpecializedRenderPipeline for PaintPipeline {
             vertex: self.fullscreen.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
-                targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
+                targets: vec![Some(ColorTargetState {
+                    format,
+                    blend: Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent {
+                            src_factor: BlendFactor::Zero,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: ColorWrites::ALL,
+                })],
                 ..default()
             }),
             ..default()
@@ -796,9 +886,12 @@ struct Mask {
 }
 
 #[derive(Component)]
-struct PaintPipelineId(CachedRenderPipelineId);
+struct PaintPipelineId {
+    main: CachedRenderPipelineId,
+    output: CachedRenderPipelineId,
+}
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare_masks(
     mut commands: Commands,
     mut textures: ResMut<TextureCache>,
@@ -809,20 +902,20 @@ fn prepare_masks(
     cache: Res<PipelineCache>,
     mut paints: ResMut<SpecializedRenderPipelines<PaintPipeline>>,
     paint: Option<Res<PaintPipeline>>,
-    views: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa, Has<Mask>)>,
+    views: Query<(Entity, &ExtractedCamera, &ExtractedView, &ViewTarget, &Msaa, Has<Mask>)>,
 ) {
     let Some(paint) = paint else { return };
     if !looks.shown {
         for (entity, .., masked) in &views {
             if masked {
-                commands.entity(entity).remove::<(Mask, PaintPipelineId, KeepDepth)>();
+                commands.entity(entity).remove::<(Mask, Area, PaintPipelineId, KeepDepth)>();
             }
         }
         return;
     }
     uniform.0.set(PaintLooks { fill: looks.fill, line: looks.line });
     uniform.0.write_buffer(&device, &queue);
-    for (entity, camera, view, msaa, _) in &views {
+    for (entity, camera, view, target, msaa, _) in &views {
         let Some(size) = camera.physical_target_size else { continue };
         let mut texture = |label: &'static str, samples: u32| {
             // WebGL 2 can't make one with samples that shaders could read;
@@ -844,19 +937,28 @@ fn prepare_masks(
         };
         let samples = (msaa.samples() > 1).then(|| texture("highlight mask samples", msaa.samples()));
         let resolved = texture("highlight mask", 1);
-        let id = paints.specialize(&cache, &paint, view.target_format);
-        commands.entity(entity).insert((Mask { samples, resolved }, PaintPipelineId(id), KeepDepth));
+        let mut pipeline = |format| paints.specialize(&cache, &paint, format);
+        let main = pipeline(view.target_format);
+        let output = target.out_texture_view_format().map_or(main, pipeline);
+        commands.entity(entity).insert((
+            Mask { samples, resolved },
+            PaintPipelineId { main, output },
+            KeepDepth,
+        ));
     }
 }
 
 fn draw_mask(
     world: &World,
-    view: ViewQuery<(&ExtractedCamera, &ExtractedView, &ViewDepthStencilTexture, &Mask)>,
+    view: ViewQuery<(&ExtractedCamera, &ExtractedView, &ViewDepthStencilTexture, &Mask, &Area)>,
     phases: Res<ViewSortedRenderPhases<MaskItem>>,
     mut ctx: RenderContext,
 ) {
     let entity = view.entity();
-    let (camera, extracted, depth, mask) = view.into_inner();
+    let (camera, extracted, depth, mask, area) = view.into_inner();
+    if area.0.is_none() {
+        return;
+    }
     let Some(phase) = phases.get(&extracted.retained_view_entity) else { return };
     let (target, resolve_target) = match &mask.samples {
         Some(samples) => (&samples.default_view, Some(&*mask.resolved.default_view)),
@@ -886,34 +988,33 @@ fn draw_mask(
 }
 
 fn paint(
-    view: ViewQuery<(&ViewTarget, &Mask, &PaintPipelineId)>,
+    view: ViewQuery<(&ViewTarget, &Mask, &Area, &PaintPipelineId, Has<TonemappingToOutput>)>,
     pipeline: Res<PaintPipeline>,
     cache: Res<PipelineCache>,
     uniform: Res<PaintUniform>,
     mut ctx: RenderContext,
 ) {
-    let (target, mask, id) = view.into_inner();
-    let Some(render_pipeline) = cache.get_render_pipeline(id.0) else { return };
+    let (target, mask, area, id, on_output) = view.into_inner();
+    let Some(area) = area.0 else { return };
+    let id = if on_output { id.output } else { id.main };
+    let Some(render_pipeline) = cache.get_render_pipeline(id) else { return };
     let Some(binding) = uniform.0.binding() else { return };
-    let post = target.post_process_write();
+    let output = on_output.then(|| target.out_texture_color_attachment(None)).flatten();
+    let attachment = output.unwrap_or_else(|| target.get_unsampled_color_attachment());
     let bind_group = ctx.render_device().create_bind_group(
         Some("highlight"),
         &cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::sequential((post.source, &mask.resolved.default_view, binding)),
+        &BindGroupEntries::sequential((&mask.resolved.default_view, &pipeline.sampler, binding)),
     );
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("highlight"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: post.destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations::default(),
-        })],
+        color_attachments: &[Some(attachment)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    pass.set_scissor_rect(area.min.x, area.min.y, area.width(), area.height());
     pass.set_pipeline(render_pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
     pass.draw(0..3, 0..1);
@@ -923,12 +1024,13 @@ fn paint(
 mod tests {
     use std::time::Duration;
 
+    use bevy::camera::CameraProjection;
     use bevy::prelude::*;
     use bevy::time::TimeUpdateStrategy;
     use bevy::window::ExitCondition;
     use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3 as V3};
 
-    use super::HighlightPiece;
+    use super::{HighlightPiece, area, box_round};
     use crate::view::{EnginePlugin, EngineState, RenderPlugin};
 
     fn pieces(app: &mut App) -> Vec<Vec3> {
@@ -942,6 +1044,35 @@ mod tests {
         for _ in 0..frames {
             app.update();
         }
+    }
+
+    #[test]
+    fn the_area_holds_every_piece() {
+        let whole = URect::new(100, 50, 1100, 850);
+        let eye = GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 10.0));
+        let clip = PerspectiveProjection { fov: 1.0, aspect_ratio: 1.25, near: 0.1, ..default() }
+            .get_clip_from_view()
+            * eye.affine().inverse();
+        let aabb = bevy::camera::primitives::Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5));
+        let part = |x: f32, z: f32| {
+            GlobalTransform::from(Transform::from_xyz(x, 1.0, z).with_rotation(Quat::from_rotation_y(0.7)))
+        };
+        let round = |parts: &[GlobalTransform]| box_round(parts.iter().map(|p| (p, Some(&aabb)))).unwrap();
+        let parts = [part(-2.0, 0.0), part(1.0, -3.0)];
+        let found = area(clip, round(&parts), whole, 5).unwrap();
+        for p in &parts {
+            for i in 0..8 {
+                let sign = |bit: i32| if i & bit > 0 { 0.5 } else { -0.5 };
+                let at = clip * p.transform_point(Vec3::new(sign(1), sign(2), sign(4))).extend(1.0);
+                let ndc = Vec2::new(at.x, -at.y) / at.w;
+                let pixel = whole.min.as_vec2() + (ndc * 0.5 + 0.5) * whole.size().as_vec2();
+                assert!(found.as_rect().inflate(-4.0).contains(pixel), "{pixel} in {found:?}");
+            }
+        }
+        assert!(found.width() < whole.width() && found.height() < whole.height());
+        assert_eq!(area(clip, round(&[part(90.0, 0.0)]), whole, 5), None);
+        assert_eq!(area(clip, round(&[part(0.0, 10.0)]), whole, 5), Some(whole));
+        assert!(box_round([(&parts[0], None)].into_iter()).is_none());
     }
 
     /// Frames where nothing changed keep the pieces; a moved part, a new
