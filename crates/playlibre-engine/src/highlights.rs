@@ -782,7 +782,6 @@ struct Queued {
     pieces: u64,
     key: MeshPipelineKey,
     missing: bool,
-    items: Vec<(Entity, MainEntity, CachedRenderPipelineId, bool)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -811,17 +810,12 @@ fn queue_pieces(
         && changed_meshes.removed.is_empty();
     for (view, visible) in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue };
-        let Some(&view_key) = view_keys.get(&view.retained_view_entity) else { continue };
-        let Some(visible) = visible.get::<HighlightPiece>() else { continue };
-        let mut add = |&(entity, main_entity, pipeline, indexed): &(Entity, MainEntity, _, _)| {
-            phase.add_transient(MaskItem {
-                entity: (entity, main_entity),
-                pipeline,
-                draw_function: draw,
-                batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::None,
-                indexed,
-            });
+        let (Some(&view_key), Some(visible)) =
+            (view_keys.get(&view.retained_view_entity), visible.get::<HighlightPiece>())
+        else {
+            phase.clear();
+            queued.remove(&view.retained_view_entity);
+            continue;
         };
         if let Some(q) = queued.get(&view.retained_view_entity)
             && q.pieces == looks.pieces
@@ -831,7 +825,6 @@ fn queue_pieces(
             && visible.added_entities.is_empty()
             && visible.removed_entities.is_empty()
         {
-            q.items.iter().for_each(&mut add);
             continue;
         }
         let mut items = Vec::new();
@@ -870,12 +863,18 @@ fn queue_pieces(
             items.push(((piece.slot, mesh_id, entity), (entity, *main_entity, id, indexed)));
         }
         items.sort_unstable_by_key(|(order, _)| *order);
-        let items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
-        items.iter().for_each(&mut add);
-        queued.insert(
-            view.retained_view_entity,
-            Queued { pieces: looks.pieces, key: view_key, missing, items },
-        );
+        phase.clear();
+        for (_, (entity, main_entity, pipeline, indexed)) in items {
+            phase.add_retained(MaskItem {
+                entity: (entity, main_entity),
+                pipeline,
+                draw_function: draw,
+                batch_range: 0..1,
+                extra_index: PhaseItemExtraIndex::None,
+                indexed,
+            });
+        }
+        queued.insert(view.retained_view_entity, Queued { pieces: looks.pieces, key: view_key, missing });
     }
 }
 
