@@ -466,7 +466,7 @@ pub(crate) struct Host {
     /// Instances to destroy, and when.
     pub(crate) debris: RefCell<Vec<(InstanceId, f64)>>,
     /// Attribute and tag names that signals refer to by number.
-    interned: RefCell<Vec<String>>,
+    interned: RefCell<foldhash::HashMap<String, u32>>,
     /// Where the player's mouse points, set by the host each frame.
     pub(crate) mouse: SharedCell<Option<crate::MouseRay>>,
     /// Where the mouse last was over the view, in GUI pixels.
@@ -539,16 +539,17 @@ pub(crate) fn part_index<'a>(
 pub(crate) fn intern(lua: &Lua, name: &str) -> u32 {
     let host = host(lua);
     let mut names = host.interned.borrow_mut();
-    if let Some(i) = names.iter().position(|n| n == name) {
-        return i as u32;
+    if let Some(&i) = names.get(name) {
+        return i;
     }
-    names.push(name.to_owned());
-    (names.len() - 1) as u32
+    let i = names.len() as u32;
+    names.insert(name.to_owned(), i);
+    i
 }
 
 /// The number for `name`, if anything has asked for one (so something may be listening).
 fn interned(lua: &Lua, name: &str) -> Option<u32> {
-    host(lua).interned.borrow().iter().position(|n| n == name).map(|i| i as u32)
+    host(lua).interned.borrow().get(name).copied()
 }
 
 /// Whether `id` is a character: a model with a humanoid in it.
@@ -3143,7 +3144,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         tag_sets_heard: Cell::new(false),
         styles: Default::default(),
         debris: RefCell::new(Vec::new()),
-        interned: RefCell::new(Vec::new()),
+        interned: RefCell::default(),
         mouse: shares.mouse,
         mouse_at: shares.mouse_at,
         mouse_delta: shares.mouse_delta,
