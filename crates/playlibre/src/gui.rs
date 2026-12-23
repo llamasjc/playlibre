@@ -2669,7 +2669,8 @@ fn board_blocked(
             |p: InstanceId| p == part || model.is_some_and(|m| tree.is_descendant_of(p, m).unwrap_or(false));
         let eye = Vec3::new(eye.x, eye.y, eye.z);
         let solid = |p: InstanceId| tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01;
-        playlibre_instance::geometry::raycast(tree, eye, (at - eye) * 0.98, |p| !own(p) && solid(p)).is_some()
+        // (`solid` first: `own` may walk up the tree.)
+        playlibre_instance::geometry::blocked(tree, eye, (at - eye) * 0.98, |p| solid(p) && !own(p))
     })
 }
 
@@ -2958,8 +2959,7 @@ pub fn surfaces(
             let from = Vec3::new(eye.x, eye.y, eye.z);
             let toward = Vec3::new(centre.x, centre.y, centre.z) - from;
             if blocked_kept(now, board, || {
-                playlibre_instance::geometry::raycast(tree, from, toward * 0.98, |p| Some(p) != part)
-                    .is_some()
+                playlibre_instance::geometry::blocked(tree, from, toward * 0.98, |p| Some(p) != part)
             }) {
                 continue;
             }

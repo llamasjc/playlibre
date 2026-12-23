@@ -2,11 +2,11 @@
 //!
 //! The egui plugin draws its UI from inside a system that holds the whole
 //! world, so every other thread stands still meanwhile. Here the UI is an
-//! ordinary system instead: it runs on the main thread while the other
-//! threads work out which parts the camera and the lights can see. For
-//! that it may only read what those read, so what it wants changed (the
-//! 3D view's place on the screen, the editing camera, the graphics level)
-//! goes into [`UiAsks`] and is done by systems of its own.
+//! ordinary system instead: it runs on the main thread while another one
+//! works out which parts the camera and the lights can see (see
+//! [`Beside`]). For that it may only read what those read, so what it wants
+//! changed (the 3D view's place on the screen, the editing camera, the
+//! graphics level) goes into [`UiAsks`] and is done by systems of its own.
 
 use bevy::app::MainScheduleOrder;
 use bevy::asset::AssetEvent;
@@ -19,6 +19,7 @@ use bevy_egui::{
     EguiContext, EguiContextSettings, EguiContexts, EguiFullOutput, EguiGlobalSettings, EguiInput,
     EguiManagedTextures, EguiPostUpdateSet, EguiRenderOutput, PrimaryEguiContext, egui,
 };
+use playlibre_engine::seen::Beside;
 use playlibre_engine::view::{CameraRig, EngineState, GraphicsQuality, InputCapture};
 
 use crate::Editor;
@@ -79,17 +80,8 @@ pub fn build(app: &mut App) {
     app.init_resource::<UiAsks>()
         .init_resource::<NewTextures>()
         .init_resource::<Triangles>()
-        // Not as soon as the cameras are placed: then the whole takes 0.3 ms
-        // longer. Fitting the bounds adds components, that needs the world to
-        // itself, and so every visibility check would wait for the UI.
-        .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.after(VisibilitySystems::CalculateBounds))
-        .add_systems(
-            PostUpdate,
-            (
-                place_view.after(crate::render_scale::apply).before(CameraUpdateSystems),
-                draw.in_set(EguiPostUpdateSet::EndPass),
-            ),
-        )
+        .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.before(VisibilitySystems::CheckVisibility))
+        .add_systems(PostUpdate, place_view.after(crate::render_scale::apply).before(CameraUpdateSystems))
         .add_systems(
             UiOutput,
             (
@@ -105,6 +97,14 @@ pub fn build(app: &mut App) {
             )
                 .chain(),
         );
+    if playlibre_engine::seen::add_beside(app) {
+        app.add_systems(Beside, draw);
+    } else {
+        app.add_systems(
+            PostUpdate,
+            draw.in_set(EguiPostUpdateSet::EndPass).after(VisibilitySystems::CalculateBounds),
+        );
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     app.add_systems(UiOutput, bevy_egui::update_accessibility_system.after(announce_textures));
 }
@@ -116,7 +116,7 @@ pub fn settings() -> EguiContextSettings {
 
 /// The frame's UI as triangles, for [`hand_over`].
 #[derive(Resource, Default)]
-struct Triangles(Vec<bevy_egui::EguiPaintJob>);
+struct Triangles(Vec<bevy_egui::EguiPaintJob>, bevy_egui::output::KeptShapes);
 
 fn draw(
     mut screens: Query<(&mut EguiInput, &mut EguiFullOutput), With<PrimaryEguiContext>>,
@@ -138,7 +138,7 @@ fn draw(
     // Made into triangles right here: it's mostly putting ready ones together
     // by now, which takes less time than handing it to another thread does.
     let shapes = std::mem::take(&mut drawn.shapes);
-    triangles.0 = bevy_egui::output::paint_jobs(&ctx, shapes, drawn.pixels_per_point);
+    triangles.0 = triangles.1.paint_jobs(&ctx, shapes, drawn.pixels_per_point);
     output.0 = Some(drawn);
     result
 }
@@ -328,11 +328,54 @@ mod tests {
             .collect();
         let whole = merged(ctx.tessellate(shapes.clone(), 1.5));
         assert!(whole.len() > 5);
-        let joined = bevy_egui::output::paint_jobs(&ctx, shapes, 1.5).into_iter().map(|job| {
-            let bevy_egui::EguiPrimitive::Mesh(placed) = job.primitive else { panic!("not triangles") };
-            let primitive = egui::epaint::Primitive::Mesh((*placed.mesh).clone());
-            egui::ClippedPrimitive { clip_rect: job.clip_rect, primitive }
-        });
-        assert_eq!(merged(joined.collect()), whole);
+        let plain = |jobs: Vec<bevy_egui::EguiPaintJob>| {
+            let joined = jobs.into_iter().map(|job| {
+                let bevy_egui::EguiPrimitive::Mesh(placed) = job.primitive else { panic!("not triangles") };
+                let primitive = egui::epaint::Primitive::Mesh((*placed.mesh).clone());
+                egui::ClippedPrimitive { clip_rect: job.clip_rect, primitive }
+            });
+            merged(joined.collect())
+        };
+        assert_eq!(plain(bevy_egui::output::paint_jobs(&ctx, shapes.clone(), 1.5)), whole);
+
+        // The same the next frame, and right again when one shape changed.
+        let mut kept = bevy_egui::output::KeptShapes::default();
+        for _ in 0..2 {
+            assert_eq!(plain(kept.paint_jobs(&ctx, shapes.clone(), 1.5)), whole);
+        }
+        let mut other = shapes;
+        other[20].shape = Shape::rect_filled(at(3), 2.0, Color32::RED);
+        other.remove(7);
+        for scale in [1.5, 2.0] {
+            let whole = merged(ctx.tessellate(other.clone(), scale));
+            assert_eq!(plain(kept.paint_jobs(&ctx, other.clone(), scale)), whole);
+        }
+    }
+
+    /// Text that stays the same is not made into triangles again, and text
+    /// that changed is.
+    #[test]
+    fn text_is_made_into_triangles_once() {
+        let ctx = egui::Context::default();
+        let mut kept = bevy_egui::output::KeptShapes::default();
+        let mut frame = |text: &str| {
+            let drawn = ctx.run_ui(egui::RawInput::default(), |_| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let font = egui::FontId::proportional(20.0);
+                painter.text(
+                    egui::pos2(40.0, 40.0),
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    font,
+                    egui::Color32::WHITE,
+                );
+            });
+            let mut jobs = kept.paint_jobs(&ctx, drawn.shapes, drawn.pixels_per_point);
+            let bevy_egui::EguiPrimitive::Mesh(placed) = jobs.pop().unwrap().primitive else { panic!() };
+            placed.mesh
+        };
+        let (_, first) = (frame("Coins: 5"), frame("Coins: 5"));
+        assert!(std::sync::Arc::ptr_eq(&first, &frame("Coins: 5")));
+        assert_ne!(*first, *frame("Coins: 6"));
     }
 }

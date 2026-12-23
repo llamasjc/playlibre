@@ -25,8 +25,12 @@ use bevy::camera::visibility::{
 };
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
+use bevy::ecs::schedule::{MultiThreadedExecutor, ScheduleLabel};
 use bevy::ecs::system::SystemChangeTick;
-use bevy::light::{Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
+use bevy::light::{
+    Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility,
+    update_directional_light_frusta,
+};
 use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::pbr::MovingShadows;
 use bevy::platform::collections::HashMap;
@@ -282,6 +286,7 @@ impl Balls {
     }
 
     /// Brings the balls of the table that is number `n` up to date.
+    #[allow(clippy::too_many_arguments)]
     fn refresh(
         &mut self,
         n: usize,
@@ -453,8 +458,15 @@ pub(crate) fn build(app: &mut App) {
     let _ = app.remove_systems_in_set(PostUpdate, MarkNewlyHiddenEntitiesInvisible, RemoveSystemsOnly);
     app.init_resource::<Seen>().add_systems(
         PostUpdate,
+        (inherit.in_set(VisibilityPropagate), hide_the_rest.in_set(MarkNewlyHiddenEntitiesInvisible)),
+    );
+    if app.get_schedule(Beside).is_some() {
+        look_beside(app);
+        return;
+    }
+    app.add_systems(
+        PostUpdate,
         (
-            inherit.in_set(VisibilityPropagate),
             look_from_cameras
                 .in_set(CheckVisibility)
                 .after(check_visibility_ranges)
@@ -466,8 +478,52 @@ pub(crate) fn build(app: &mut App) {
                 .after(SimulationLightSystems::UpdateLightFrusta)
                 .after(CheckVisibility)
                 .before(MarkNewlyHiddenEntitiesInvisible),
-            hide_the_rest.in_set(MarkNewlyHiddenEntitiesInvisible),
         ),
+    );
+}
+
+/// Finding what is in view, on another thread, beside whatever else is in
+/// here for the main thread: the screen's UI.
+///
+/// [`PostUpdate`] runs on one thread, as handing its many small systems to
+/// others costs more than they take. Looking and the UI are its two long
+/// jobs and need nothing from each other, so these alone go side by side.
+/// Once it has been added, looking moves into it from `PostUpdate`, and it
+/// runs from there when it is time to look.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Beside;
+
+/// Adds [`Beside`]. False on devices without a processor core to spare.
+pub fn add_beside(app: &mut App) -> bool {
+    if !crate::aside::spare_core() {
+        return false;
+    }
+    let mut beside = Schedule::new(Beside);
+    beside.set_executor(MultiThreadedExecutor::new());
+    app.add_schedule(beside);
+    true
+}
+
+fn look_beside(app: &mut App) {
+    let _ = app.remove_systems_in_set(PostUpdate, crate::occlusion::cull, RemoveSystemsOnly);
+    app.add_systems(
+        Beside,
+        (
+            look_from_cameras,
+            crate::occlusion::cull,
+            // (Also in PostUpdate, but only after this.)
+            update_directional_light_frusta,
+            look_from_the_sun,
+        )
+            .chain(),
+    )
+    .add_systems(
+        PostUpdate,
+        (|world: &mut World| world.run_schedule(Beside))
+            .in_set(VisibilitySystems::CheckVisibility)
+            .after(check_visibility_ranges)
+            .after(SimulationLightSystems::UpdateDirectionalLightCascades)
+            .after(crate::shadow_hold::hold),
     );
 }
 
@@ -542,7 +598,7 @@ type Placed = (
 );
 
 /// Finds the things in view of each camera.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn look_from_cameras(
     now: SystemChangeTick,
     mut seen: ResMut<Seen>,
@@ -582,6 +638,13 @@ pub(crate) fn look_from_cameras(
             continue;
         }
         let mask = mask.unwrap_or(&everywhere);
+        // (The camera the interface is drawn over sees no layer at all.)
+        if *mask == RenderLayers::none() {
+            if visible.entities.values().any(|list| !list.is_empty()) {
+                visible.clear_all();
+            }
+            continue;
+        }
         let plain = mask.intersects(&everywhere);
         let view = seen.views.entry(camera_id).or_default();
         view.cast.looked = true;
@@ -1395,12 +1458,13 @@ mod tests {
             assert_eq!(made[0], made[1]);
             made[0]
         };
-        let views = [0, 1].map(|n| {
+        // (The third camera is like the interface's, which sees no layer.)
+        let views = [0, 1, 2].map(|n| {
             same(apps.each_mut().map(|app| {
                 let camera = Camera { is_active: n == 0, ..default() };
-                app.world_mut()
-                    .spawn((camera, Transform::default(), VisibleEntities::default(), Frustum::default()))
-                    .id()
+                let layers = if n == 2 { RenderLayers::none() } else { RenderLayers::default() };
+                let looks = (VisibleEntities::default(), Frustum::default());
+                app.world_mut().spawn((camera, Transform::default(), layers, looks)).id()
             }))
         });
         let sun = same(apps.each_mut().map(|app| {
@@ -1488,7 +1552,8 @@ mod tests {
                 app.update();
             }
             let [ours, bevys] = [0, 1].map(|w| apps[w].world());
-            for &e in all.iter().chain(&views).chain([&sun]) {
+            // (By Bevy the third camera sees itself, which nothing asks about.)
+            for &e in all.iter().chain(&views[..2]).chain([&sun]) {
                 let state = |w: &World| {
                     (w.get::<InheritedVisibility>(e).copied(), w.get::<ViewVisibility>(e).map(|v| v.get()))
                 };
@@ -1504,7 +1569,11 @@ mod tests {
                 assert_eq!(lists(ours), lists(bevys), "camera at step {step}");
             }
             assert_eq!(sorted_shadows(ours, sun), sorted_shadows(bevys, sun), "sun at step {step}");
-            let changed = [ours, bevys].map(|w| w.resource::<News>().0.clone());
+            let changed = [ours, bevys].map(|w| {
+                let mut news = w.resource::<News>().0.clone();
+                news.retain(|e| *e != views[2]);
+                news
+            });
             assert_eq!(changed[0], changed[1], "news at step {step}");
             news += changed[0].len();
         }
