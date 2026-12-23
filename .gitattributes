@@ -1,0 +1,4 @@
+# Shaders are edited as text when the app starts, so their line ends stay the
+# same on every system.
+*.wesl text eol=lf
+*.wgsl text eol=lf

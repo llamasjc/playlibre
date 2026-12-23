@@ -22,8 +22,33 @@ const SUN_LIGHT_FACING: &str = "        var light_contrib = vec3(0.0);
             light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
         }";
 
-const PATCHES: [(&str, &str, &str); 3] =
-    [(MARK, END, FADED), (SUN, SUN, SUN_FACING), (SUN_LIGHT, SUN_LIGHT, SUN_LIGHT_FACING)];
+/// Changes to one of Bevy's shader files, found by a line of it. Its changes
+/// lean on each other, so they are made together or not at all.
+struct Patch {
+    mark: &'static str,
+    changes: &'static [(&'static str, &'static str)],
+}
+
+const PATCHES: [Patch; 2] = [
+    Patch { mark: MARK, changes: &[(END, FADED)] },
+    Patch { mark: SUN_LIGHT, changes: &[(SUN, SUN_FACING), (SUN_LIGHT, SUN_LIGHT_FACING)] },
+];
+
+impl Patch {
+    /// The shader with the changes, or nothing when a place to change is
+    /// missing. Git on Windows gives files other line ends, which count as
+    /// the same here.
+    fn apply(&self, text: &str) -> Option<String> {
+        let mut text = text.replace("\r\n", "\n");
+        for (from, to) in self.changes {
+            if !text.contains(from) {
+                return None;
+            }
+            text = text.replace(from, to);
+        }
+        Some(text)
+    }
+}
 
 pub(crate) struct ShadowFadePlugin;
 
@@ -40,22 +65,48 @@ fn fade(mut shaders: ResMut<Assets<Shader>>, mut done: Local<[bool; PATCHES.len(
     if done.iter().all(|d| *d) {
         return;
     }
-    for (n, (mark, from, to)) in PATCHES.into_iter().enumerate() {
-        if done[n] {
-            continue;
-        }
+    for (patch, done) in PATCHES.iter().zip(done.iter_mut()).filter(|(_, done)| !**done) {
         let found: Vec<AssetId<Shader>> = shaders
             .iter()
-            .filter(|(_, s)| matches!(&s.source, Source::Wesl(t) | Source::Wgsl(t) if t.contains(mark)))
+            .filter(|(_, s)| matches!(&s.source, Source::Wesl(t) | Source::Wgsl(t) if t.contains(patch.mark)))
             .map(|(id, _)| id)
             .collect();
         for id in found {
-            done[n] = true;
+            *done = true;
             let Some(mut shader) = shaders.get_mut(id) else { continue };
             let (Source::Wesl(text) | Source::Wgsl(text)) = &mut shader.source else { continue };
-            if text.contains(from) {
-                *text = text.replace(from, to).into();
+            match patch.apply(text) {
+                Some(new) => *text = new.into(),
+                None => warn!("a shader is not as expected and is left as it was"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHADERS: [&str; 2] = [
+        include_str!("../../../vendor/bevy_pbr/src/render/shadows.wesl"),
+        include_str!("../../../vendor/bevy_pbr/src/render/pbr_functions.wesl"),
+    ];
+
+    #[test]
+    fn shaders_are_changed_whatever_their_line_ends() {
+        for (patch, shader) in PATCHES.iter().zip(SHADERS) {
+            let unix = shader.replace("\r\n", "\n");
+            assert!(unix.contains(patch.mark));
+            let changed = patch.apply(&unix).unwrap();
+            for (_, to) in patch.changes {
+                assert!(changed.contains(to));
+            }
+            assert_eq!(patch.apply(&unix.replace('\n', "\r\n")), Some(changed));
+        }
+    }
+
+    #[test]
+    fn half_a_change_is_never_made() {
+        assert_eq!(PATCHES[1].apply(SUN_LIGHT), None);
     }
 }
