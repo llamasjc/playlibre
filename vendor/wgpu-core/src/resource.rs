@@ -1247,22 +1247,76 @@ pub struct StagingBuffer {
     raw: Box<dyn hal::DynBuffer>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
+    capacity: wgt::BufferAddress,
     is_coherent: bool,
     ptr: NonNull<u8>,
+}
+
+/// Staging buffers no submission uses any more, by the power of two they hold.
+#[derive(Debug, Default)]
+pub(crate) struct SpareStagingBuffers {
+    sizes: [Vec<Box<dyn hal::DynBuffer>>; Self::SIZES],
+    total: wgt::BufferAddress,
+}
+
+impl SpareStagingBuffers {
+    const SMALLEST: wgt::BufferAddress = 1 << 8;
+    const SIZES: usize = 13;
+    const MOST: wgt::BufferAddress = 8 << 20;
+
+    fn size_of(size: wgt::BufferAddress) -> Option<(usize, wgt::BufferAddress)> {
+        let capacity = size.max(Self::SMALLEST).checked_next_power_of_two()?;
+        let i = (capacity / Self::SMALLEST).trailing_zeros() as usize;
+        (i < Self::SIZES).then_some((i, capacity))
+    }
+
+    fn take(&mut self, size: wgt::BufferAddress) -> Option<Box<dyn hal::DynBuffer>> {
+        let (i, capacity) = Self::size_of(size)?;
+        let raw = self.sizes[i].pop()?;
+        self.total -= capacity;
+        Some(raw)
+    }
+
+    fn put(
+        &mut self,
+        raw: Box<dyn hal::DynBuffer>,
+        capacity: wgt::BufferAddress,
+    ) -> Result<(), Box<dyn hal::DynBuffer>> {
+        match Self::size_of(capacity) {
+            Some((i, size)) if size == capacity && self.total + capacity <= Self::MOST => {
+                self.sizes[i].push(raw);
+                self.total += capacity;
+                Ok(())
+            }
+            _ => Err(raw),
+        }
+    }
+
+    pub(crate) fn dispose(self, device: &dyn hal::DynDevice) {
+        for raw in self.sizes.into_iter().flatten() {
+            unsafe { device.destroy_buffer(raw) };
+        }
+    }
 }
 
 impl StagingBuffer {
     pub(crate) fn new(device: &Arc<Device>, size: wgt::BufferSize) -> Result<Self, DeviceError> {
         profiling::scope!("StagingBuffer::new");
-        let stage_desc = hal::BufferDescriptor {
-            label: hal_label(Some("(wgpu internal) Staging"), device.instance_flags),
-            size: size.get(),
-            usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
-            memory_flags: hal::MemoryFlags::TRANSIENT,
+        let capacity = SpareStagingBuffers::size_of(size.get()).map_or(size.get(), |(_, c)| c);
+        let spare = device.spare_staging_buffers.lock().take(size.get());
+        let raw = match spare {
+            Some(raw) => raw,
+            None => {
+                let stage_desc = hal::BufferDescriptor {
+                    label: hal_label(Some("(wgpu internal) Staging"), device.instance_flags),
+                    size: capacity,
+                    usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
+                    memory_flags: hal::MemoryFlags::TRANSIENT,
+                };
+                unsafe { device.raw().create_buffer(&stage_desc) }
+                    .map_err(|e| device.handle_hal_error(e))?
+            }
         };
-
-        let raw = unsafe { device.raw().create_buffer(&stage_desc) }
-            .map_err(|e| device.handle_hal_error(e))?;
         let mapping = unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) }
             .map_err(|e| device.handle_hal_error(e))?;
 
@@ -1270,11 +1324,16 @@ impl StagingBuffer {
             raw,
             device: device.clone(),
             size,
+            capacity,
             is_coherent: mapping.is_coherent,
             ptr: mapping.ptr,
         };
 
         Ok(staging_buffer)
+    }
+
+    pub(crate) fn raw(&self) -> &dyn hal::DynBuffer {
+        self.raw.as_ref()
     }
 
     /// SAFETY: You must not call any functions of `self`
@@ -1340,13 +1399,18 @@ impl StagingBuffer {
         unsafe { device.unmap_buffer(self.raw.as_ref()) };
 
         let StagingBuffer {
-            raw, device, size, ..
+            raw,
+            device,
+            size,
+            capacity,
+            ..
         } = self;
 
         FlushedStagingBuffer {
             raw: ManuallyDrop::new(raw),
             device,
             size,
+            capacity,
         }
     }
 }
@@ -1359,6 +1423,7 @@ pub struct FlushedStagingBuffer {
     raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
+    capacity: wgt::BufferAddress,
 }
 
 impl FlushedStagingBuffer {
@@ -1369,10 +1434,17 @@ impl FlushedStagingBuffer {
 
 impl Drop for FlushedStagingBuffer {
     fn drop(&mut self) {
-        resource_log!("Destroy raw StagingBuffer");
         // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
         let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
-        unsafe { self.device.raw().destroy_buffer(raw) };
+        let kept = self
+            .device
+            .spare_staging_buffers
+            .lock()
+            .put(raw, self.capacity);
+        if let Err(raw) = kept {
+            resource_log!("Destroy raw StagingBuffer");
+            unsafe { self.device.raw().destroy_buffer(raw) };
+        }
     }
 }
 

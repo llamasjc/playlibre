@@ -1,6 +1,5 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    iter,
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
@@ -355,6 +354,21 @@ pub(crate) struct EncoderInFlight {
     pub(crate) pending_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
 }
 
+/// A mapped staging buffer that many small writes share.
+#[derive(Debug)]
+struct SmallWrites {
+    staging_buffer: StagingBuffer,
+    used: wgt::BufferAddress,
+    /// The commands already make it ready to copy from.
+    readable: bool,
+}
+
+impl SmallWrites {
+    const ROOM: wgt::BufferAddress = 64 << 10;
+    const LARGEST: wgt::BufferAddress = 16 << 10;
+    const ALIGNMENT: wgt::BufferAddress = 16;
+}
+
 /// A private command encoder for writes made directly on the device
 /// or queue.
 ///
@@ -381,6 +395,8 @@ pub(crate) struct EncoderInFlight {
 /// All uses of [`StagingBuffer`]s end up here.
 #[derive(Debug)]
 pub(crate) struct PendingWrites {
+    small_writes: Option<SmallWrites>,
+
     // The command encoder needs to be destroyed before any other resource in pending writes.
     pub command_encoder: Box<dyn hal::DynCommandEncoder>,
 
@@ -406,12 +422,41 @@ impl PendingWrites {
         Self {
             command_encoder,
             is_recording: false,
+            small_writes: None,
             temp_resources: Vec::new(),
             dst_buffers: FastHashMap::default(),
             dst_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
         }
+    }
+
+    /// A staging buffer with room for `size` more bytes.
+    fn take_small_writes(
+        &mut self,
+        device: &Arc<Device>,
+        size: wgt::BufferAddress,
+    ) -> Result<SmallWrites, DeviceError> {
+        if let Some(writes) = self.small_writes.take() {
+            if writes.used + size <= SmallWrites::ROOM {
+                return Ok(writes);
+            }
+            self.finish_small_writes(writes);
+        }
+        let room = wgt::BufferSize::new(SmallWrites::ROOM).unwrap();
+        Ok(SmallWrites {
+            staging_buffer: StagingBuffer::new(device, room)?,
+            used: 0,
+            readable: false,
+        })
+    }
+
+    fn finish_small_writes(&mut self, writes: SmallWrites) {
+        let mut staging_buffer = writes.staging_buffer;
+        if let Some(used) = wgt::BufferSize::new(writes.used) {
+            staging_buffer.size = used;
+        }
+        self.consume(staging_buffer.flush());
     }
 
     pub fn insert_buffer(&mut self, buffer: &Arc<Buffer>) {
@@ -453,6 +498,9 @@ impl PendingWrites {
         queue: &Queue,
     ) -> Result<Option<EncoderInFlight>, DeviceError> {
         if self.is_recording {
+            if let Some(writes) = self.small_writes.take() {
+                self.finish_small_writes(writes);
+            }
             let pending_buffers = mem::take(&mut self.dst_buffers);
             let pending_textures = mem::take(&mut self.dst_textures);
             let pending_blas_s = mem::take(&mut self.copied_blas_s);
@@ -510,6 +558,9 @@ impl PendingWrites {
 
 impl Drop for PendingWrites {
     fn drop(&mut self) {
+        if let Some(writes) = self.small_writes.take() {
+            self.finish_small_writes(writes);
+        }
         unsafe {
             if self.is_recording {
                 self.command_encoder.discard_encoding();
@@ -656,6 +707,10 @@ impl Queue {
             return Ok(());
         };
 
+        if data_size.get() <= SmallWrites::LARGEST {
+            return self.write_small(buffer, buffer_offset, data, data_size);
+        }
+
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
@@ -673,7 +728,10 @@ impl Queue {
         let result = self.write_staging_buffer_impl(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            staging_buffer.raw(),
+            0,
+            staging_buffer.size,
+            &mut false,
             buffer,
             buffer_offset,
         );
@@ -684,6 +742,40 @@ impl Queue {
 
         drop(pending_writes);
 
+        result
+    }
+
+    fn write_small(
+        &self,
+        buffer: Arc<Buffer>,
+        buffer_offset: wgt::BufferAddress,
+        data: &[u8],
+        size: wgt::BufferSize,
+    ) -> Result<(), QueueWriteError> {
+        let snatch_guard = self.device.snatchable_lock.read();
+        let mut pending_writes = self.pending_writes.lock();
+        let mut writes = pending_writes.take_small_writes(&self.device, size.get())?;
+
+        let src_offset = writes.used;
+        // SAFETY: `take_small_writes` left room for all of `data`.
+        unsafe {
+            writes
+                .staging_buffer
+                .write_with_offset(data, 0, src_offset as isize, data.len())
+        };
+        writes.used = (src_offset + size.get()).next_multiple_of(SmallWrites::ALIGNMENT);
+
+        let result = self.write_staging_buffer_impl(
+            &snatch_guard,
+            &mut pending_writes,
+            writes.staging_buffer.raw(),
+            src_offset,
+            size,
+            &mut writes.readable,
+            buffer,
+            buffer_offset,
+        );
+        pending_writes.small_writes = Some(writes);
         result
     }
 
@@ -726,7 +818,10 @@ impl Queue {
         let result = self.write_staging_buffer_impl(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            staging_buffer.raw(),
+            0,
+            staging_buffer.size,
+            &mut false,
             buffer,
             buffer_offset,
         );
@@ -793,11 +888,15 @@ impl Queue {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_staging_buffer_impl(
         &self,
         snatch_guard: &SnatchGuard,
         pending_writes: &mut PendingWrites,
-        staging_buffer: &FlushedStagingBuffer,
+        staging_buffer: &dyn hal::DynBuffer,
+        src_offset: u64,
+        size: wgt::BufferSize,
+        readable: &mut bool,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
@@ -814,26 +913,30 @@ impl Queue {
 
         self.same_device_as(buffer.as_ref())?;
 
-        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
+        self.validate_write_buffer_impl(&buffer, buffer_offset, size.into())?;
 
         let region = hal::BufferCopy {
-            src_offset: 0,
+            src_offset,
             dst_offset: buffer_offset,
-            size: staging_buffer.size,
+            size,
         };
-        let barriers = iter::once(hal::BufferBarrier {
-            buffer: staging_buffer.raw(),
+        let ready = (!mem::replace(readable, true)).then_some(hal::BufferBarrier {
+            buffer: staging_buffer,
             usage: hal::StateTransition {
                 from: wgt::BufferUses::MAP_WRITE,
                 to: wgt::BufferUses::COPY_SRC,
             },
-        })
-        .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
-        .collect::<Vec<_>>();
+        });
+        let barriers = ready
+            .into_iter()
+            .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
+            .collect::<SmallVec<[_; 2]>>();
         let encoder = pending_writes.activate();
         unsafe {
-            encoder.transition_buffers(&barriers);
-            encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
+            if !barriers.is_empty() {
+                encoder.transition_buffers(&barriers);
+            }
+            encoder.copy_buffer_to_buffer(staging_buffer, dst_raw, &[region]);
         }
 
         pending_writes.insert_buffer(&buffer);
@@ -844,7 +947,7 @@ impl Queue {
             buffer
                 .initialization_status
                 .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+                .drain(buffer_offset..(buffer_offset + size.get()));
         }
 
         Ok(())
@@ -1274,7 +1377,7 @@ impl Queue {
                 source,
                 dst_raw_webgl,
                 premultiplied_alpha,
-                iter::once(regions),
+                core::iter::once(regions),
             );
         }
 

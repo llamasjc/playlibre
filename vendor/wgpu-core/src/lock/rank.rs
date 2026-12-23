@@ -115,6 +115,7 @@ define_lock_ranks! {
         DEVICE_USAGE_SCOPES,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
         BUFFER_MAP_STATE,
@@ -136,6 +137,7 @@ define_lock_ranks! {
         QUERY_SET_INITIALIZED_SLOTS,
         // Uncomment this to see an interesting cycle.
         // COMMAND_BUFFER_DATA,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
         BUFFER_POOL,
@@ -144,6 +146,7 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
         BUFFER_MAP_STATE,
@@ -152,6 +155,7 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by {
         DEVICE_TRACKERS,
@@ -167,10 +171,12 @@ define_lock_ranks! {
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank BUFFER_MAP_STATE "Buffer::map_state" followed by {
         DEVICE_TRACE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        DEVICE_SPARE_STAGING_BUFFERS,
     }
     rank COMMAND_ALLOCATOR_FREE_ENCODERS "CommandAllocator::free_encoders" followed by {
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
@@ -201,6 +207,7 @@ define_lock_ranks! {
     rank BUFFER_INITIALIZATION_STATUS "Buffer::initialization_status" followed by { }
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
+    rank DEVICE_SPARE_STAGING_BUFFERS "Device::spare_staging_buffers" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }
