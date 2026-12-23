@@ -1036,6 +1036,96 @@ fn halve_plain(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     (out, w, h)
 }
 
+#[cfg(feature = "view")]
+pub(crate) enum Got<T = bevy::asset::Handle<Image>> {
+    Ready(T),
+    Missing,
+    Loading,
+}
+
+#[cfg(feature = "view")]
+type Load = bevy::tasks::Task<Option<(Image, u32)>>;
+
+#[cfg(feature = "view")]
+pub(crate) struct Loads<K> {
+    pub(crate) loaded: std::collections::HashMap<K, Option<bevy::asset::Handle<Image>>>,
+    loading: std::collections::HashMap<K, (Load, bool)>,
+}
+
+#[cfg(feature = "view")]
+impl<K> Default for Loads<K> {
+    fn default() -> Self {
+        Self { loaded: Default::default(), loading: Default::default() }
+    }
+}
+
+#[cfg(feature = "view")]
+impl<K: Clone + Eq + std::hash::Hash> Loads<K> {
+    pub(crate) fn forget(&mut self, forget: Forget) {
+        match forget {
+            Forget::All => {
+                self.loaded.clear();
+                self.loading.clear();
+            }
+            Forget::Missing => {
+                self.loaded.retain(|_, p| p.is_some());
+                for (_, again) in self.loading.values_mut() {
+                    *again = true;
+                }
+            }
+            Forget::Nothing => {}
+        }
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        images: &mut bevy::asset::Assets<Image>,
+        mut added: impl FnMut(&K, &bevy::asset::Handle<Image>, &Image, u32),
+    ) -> bool {
+        if self.loading.is_empty() {
+            return false;
+        }
+        let loaded = &mut self.loaded;
+        let mut arrived = false;
+        self.loading.retain(|key, (task, again)| {
+            if !task.is_finished() {
+                return true;
+            }
+            arrived = true;
+            match bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten() {
+                Some((image, full)) => {
+                    let handle = images.add(image);
+                    if let Some(image) = images.get(&handle) {
+                        added(key, &handle, image, full);
+                    }
+                    loaded.insert(key.clone(), Some(handle));
+                }
+                None if *again => {}
+                None => {
+                    loaded.insert(key.clone(), None);
+                }
+            }
+            false
+        });
+        arrived
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        key: &K,
+        load: impl FnOnce() -> Option<(Image, u32)> + Send + 'static,
+    ) -> Got {
+        if let Some(found) = self.loaded.get(key) {
+            return found.clone().map_or(Got::Missing, Got::Ready);
+        }
+        if !self.loading.contains_key(key) {
+            let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+            self.loading.insert(key.clone(), (pool.spawn(async move { load() }), false));
+        }
+        Got::Loading
+    }
+}
+
 /// A PNG's size and pixels (RGBA, 8 bits each, row by row).
 #[cfg(feature = "view")]
 pub fn decode_png(bytes: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
