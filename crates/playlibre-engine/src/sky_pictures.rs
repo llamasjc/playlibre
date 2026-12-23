@@ -8,8 +8,6 @@
 //! `SunTextureContent` and so on; both names are read. A name left at the
 //! reference platform's built-in sky keeps PlayLibre's own sky.
 
-use std::collections::HashMap;
-
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
@@ -104,32 +102,38 @@ pub fn body_picture(tree: &InstanceTree, sky: InstanceId, body: Body) -> Option<
 #[derive(Resource, Default)]
 pub(crate) struct SkyPictures {
     seen: crate::pictures::Seen,
-    loaded: HashMap<String, Option<Handle<Image>>>,
+    loads: crate::pictures::Loads<String>,
     /// Changes whenever pictures were let go of, so what is drawn looks again.
     version: u64,
 }
 
 impl SkyPictures {
-    fn refresh(&mut self) {
-        match self.seen.check() {
-            crate::pictures::Forget::Nothing => return,
-            crate::pictures::Forget::Missing => self.loaded.retain(|_, p| p.is_some()),
-            crate::pictures::Forget::All => self.loaded.clear(),
+    fn refresh(&mut self, images: &mut Assets<Image>) {
+        self.loads.poll(images, |_, _, _, _| {});
+        let forget = self.seen.check();
+        if forget != crate::pictures::Forget::Nothing {
+            self.loads.forget(forget);
+            self.version += 1;
         }
-        self.version += 1;
     }
 
-    fn get(&mut self, name: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
-        self.loaded
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                let bytes = crate::pictures::bytes_for(name)?;
+    fn ready<'a>(&mut self, names: impl IntoIterator<Item = &'a Option<String>>) -> bool {
+        let mut ready = true;
+        for name in names.into_iter().flatten() {
+            let owned = name.clone();
+            let got = self.loads.get(name, move || {
+                let bytes = crate::pictures::bytes_for(&owned)?;
                 // Clamped at the edges, so the sides of a skybox meet
                 // without a seam.
-                let image = crate::pictures::decode_for_view(&bytes, ImageSampler::linear())?;
-                Some(images.add(image))
-            })
-            .clone()
+                Some((crate::pictures::decode_for_view(&bytes, ImageSampler::linear())?, 0))
+            });
+            ready &= !matches!(got, crate::pictures::Got::Loading);
+        }
+        ready
+    }
+
+    fn get(&self, name: &str) -> Option<Handle<Image>> {
+        self.loads.loaded.get(name).cloned().flatten()
     }
 }
 
@@ -186,14 +190,15 @@ pub(crate) fn sync_skybox(
         let tree = engine.tree.borrow();
         (skybox(&tree), skybox_turn(&tree))
     };
-    pictures.refresh();
-    if wanted != shown.faces || pictures.version != shown.version {
+    pictures.refresh(&mut images);
+    if (wanted != shown.faces || pictures.version != shown.version) && pictures.ready(wanted.iter().flatten())
+    {
         for (entity, _) in &faces {
             commands.entity(entity).despawn();
         }
         for (face, name) in FACES.iter().zip(wanted.iter().flatten()) {
             let Some(name) = name else { continue };
-            let Some(picture) = pictures.get(name, &mut images) else { continue };
+            let Some(picture) = pictures.get(name) else { continue };
             commands.spawn((
                 SkyFace,
                 Mesh3d(meshes.add(face_mesh(face))),
@@ -246,14 +251,14 @@ pub(crate) fn sync_body_pictures(
     let Some(part_meshes) = part_meshes else { return };
     let Some(look) = sky_look(&engine.tree.borrow()) else { return };
     let wanted = [look.sun_picture.clone(), look.moon_picture.clone()];
-    pictures.refresh();
-    if wanted != shown.names || pictures.version != shown.version {
+    pictures.refresh(&mut images);
+    if (wanted != shown.names || pictures.version != shown.version) && pictures.ready(&wanted) {
         for (entity, ..) in &drawn {
             commands.entity(entity).despawn();
         }
         for (body, name) in [Body::Sun, Body::Moon].into_iter().zip(&wanted) {
             let Some(name) = name else { continue };
-            let Some(picture) = pictures.get(name, &mut images) else { continue };
+            let Some(picture) = pictures.get(name) else { continue };
             commands.spawn((
                 BodyPicture(body),
                 Mesh3d(part_meshes.quad.clone()),

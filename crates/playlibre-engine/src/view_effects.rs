@@ -741,7 +741,7 @@ fn sync_beams(
 ) {
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
     let seconds = time.elapsed_secs_f64();
-    pictures.refresh();
+    pictures.refresh(Some(&mut images));
     let tree = engine.tree.borrow();
     wanted.clear();
     wanted.extend(
@@ -753,7 +753,12 @@ fn sync_beams(
     drop(tree);
     let mut look_of = |beam: &BeamShape| {
         let mut material = beam_material(beam.colour, beam.transparency, beam.glow);
-        if let Some(picture) = beam.texture.as_deref().and_then(|t| pictures.get(t, &mut images)) {
+        let picture = match beam.texture.as_deref().map(|t| pictures.get(t)) {
+            Some(crate::pictures::Got::Loading) => return None,
+            Some(crate::pictures::Got::Ready(p)) => Some(p),
+            _ => None,
+        };
+        if let Some(picture) = picture {
             material.base_color_texture = Some(picture);
             // Positive speeds run the picture from Attachment0 towards Attachment1.
             material.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
@@ -761,14 +766,14 @@ fn sync_beams(
                 0.0,
             ));
         }
-        material
+        Some(material)
     };
     for (entity, mut link, mesh, material) in &mut drawn {
         let Some(beam) = wanted.remove(&link.0) else {
             commands.entity(entity).despawn();
             continue;
         };
-        let look = look_of(&beam);
+        let Some(look) = look_of(&beam) else { continue };
         if let Some(m) = materials.get(&material.0)
             && (m.base_color != look.base_color
                 || m.emissive != look.emissive
@@ -787,7 +792,7 @@ fn sync_beams(
         link.1 = Some((beam, eye));
     }
     for (id, beam) in wanted.drain() {
-        let look = look_of(&beam);
+        let Some(look) = look_of(&beam) else { continue };
         commands.spawn((
             Mesh3d(meshes.add(beam_mesh(&beam, eye))),
             BeamLink(id, Some((beam, eye))),

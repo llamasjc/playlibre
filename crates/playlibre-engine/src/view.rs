@@ -4961,7 +4961,8 @@ struct DecalLook {
 #[derive(Default)]
 struct DecalPictures {
     seen: crate::pictures::Seen,
-    loaded: HashMap<(String, bool), Option<Handle<Image>>>,
+    loads: crate::pictures::Loads<(String, bool)>,
+    waiting: FastSet<InstanceId>,
     materials: HashMap<DecalKey, Handle<DecalMaterial>>,
 }
 
@@ -5105,14 +5106,25 @@ fn sync_decals(
     let (epoch, _) = tree.touched_since(sync.read);
     let fade = (own.fade.to_bits(), own.model);
     let forget = pictures.seen.check();
+    let arrived = {
+        let stream = &mut *stream;
+        pictures.loads.poll(&mut images, |(name, _), handle, image, full| {
+            stream.add(handle.id(), name, image.sampler.clone(), image, full);
+        })
+    };
     let full = sync.tree != tree_ptr
         || sync.epoch != epoch
         || tree.touched_len() < sync.read
         || sync.arranged_again(&tree)
         || sync.fade != fade
         || forget != crate::pictures::Forget::Nothing;
-    let touched: FastSet<InstanceId> =
+    let mut touched: FastSet<InstanceId> =
         if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
+    if full {
+        pictures.waiting.clear();
+    } else if arrived {
+        touched.extend(pictures.waiting.drain());
+    }
     sync.read = tree.touched_len();
     sync.arranged = tree.arranged_len();
     sync.structure = tree.workspace_structure();
@@ -5248,31 +5260,29 @@ fn sync_decals(
     }
     drop(tree);
 
-    match forget {
-        crate::pictures::Forget::All => {
-            pictures.loaded.clear();
-            pictures.materials.clear();
-        }
-        crate::pictures::Forget::Missing => pictures.loaded.retain(|_, p| p.is_some()),
-        crate::pictures::Forget::Nothing => {}
+    if forget == crate::pictures::Forget::All {
+        pictures.materials.clear();
     }
+    pictures.loads.forget(forget);
     let pictures = &mut *pictures;
-    let mut material_for = |look: &DecalLook| -> Option<Handle<DecalMaterial>> {
+    let mut waiting = Vec::new();
+    let mut material_for = |look: &DecalLook| -> crate::pictures::Got<Handle<DecalMaterial>> {
+        use crate::pictures::Got;
         let key = (look.picture.clone(), look.tiles.is_some());
         let picture = if look.picture.starts_with(playlibre_script::drawn::PREFIX) {
-            editable.get(&look.picture, &mut images)?
+            match editable.get(&look.picture, &mut images) {
+                Some(p) => p,
+                None => return Got::Missing,
+            }
         } else {
-            pictures
-                .loaded
-                .entry(key)
-                .or_insert_with(|| {
-                    let sampler = crate::pictures::sharp_sampler(look.tiles.is_some());
-                    let (image, full) = crate::picture_stream::load_start(&look.picture, sampler.clone())?;
-                    let handle = images.add(image);
-                    stream.add(handle.id(), &look.picture, sampler, images.get(&handle)?, full);
-                    Some(handle)
-                })
-                .clone()?
+            let (name, repeat) = key.clone();
+            match pictures.loads.get(&key, move || {
+                crate::picture_stream::load_start(&name, crate::pictures::sharp_sampler(repeat))
+            }) {
+                Got::Ready(p) => p,
+                Got::Missing => return Got::Missing,
+                Got::Loading => return Got::Loading,
+            }
         };
         let handle = pictures.materials.entry(DecalKey::of(&picture, look)).or_insert_with(|| {
             let t = look.tint;
@@ -5299,7 +5309,7 @@ fn sync_decals(
             // Drawn over the part's own side rather than fighting it.
             materials.add(DecalMaterial { base, extension: DecalDepth { bias: look.bias as i32 } })
         });
-        Some(handle.clone())
+        Got::Ready(handle.clone())
     };
     for (entity, mut link, mut transform, mut handle) in &mut drawn {
         let Some(now) = wanted.remove(&link.0) else {
@@ -5313,13 +5323,14 @@ fn sync_decals(
                 transform.set_if_neq(t);
                 if link.1 != look {
                     match material_for(&look) {
-                        Some(material) => {
+                        crate::pictures::Got::Ready(material) => {
                             if handle.0 != material {
                                 handle.0 = material;
                             }
                             link.1 = look;
                         }
-                        None => commands.entity(entity).despawn(),
+                        crate::pictures::Got::Missing => commands.entity(entity).despawn(),
+                        crate::pictures::Got::Loading => waiting.push(link.0.0),
                     }
                 }
             }
@@ -5329,7 +5340,14 @@ fn sync_decals(
     let mut spawned = Vec::new();
     for (id, now) in wanted {
         let Some((transform, look)) = now else { continue };
-        let Some(material) = material_for(&look) else { continue };
+        let material = match material_for(&look) {
+            crate::pictures::Got::Ready(material) => material,
+            crate::pictures::Got::Missing => continue,
+            crate::pictures::Got::Loading => {
+                waiting.push(id.0);
+                continue;
+            }
+        };
         spawned.push(material.id());
         commands.spawn((
             DecalLink(id, look),
@@ -5339,6 +5357,7 @@ fn sync_decals(
             bevy::light::NotShadowCaster,
         ));
     }
+    pictures.waiting.extend(waiting);
     // Looks no decal shows any more (one that faded out bit by bit made a
     // look for every step) are let go once there are many of them.
     let count = drawn.iter().len() + spawned.len();

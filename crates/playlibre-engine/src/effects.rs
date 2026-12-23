@@ -52,37 +52,34 @@ fn setup_effect_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>)
 #[derive(Default)]
 pub(crate) struct EffectPictures {
     seen: crate::pictures::Seen,
-    loaded: HashMap<String, Option<Handle<Image>>>,
+    loads: crate::pictures::Loads<String>,
 }
 
 impl EffectPictures {
-    /// Forgets what new files may change; call once a frame before [`get`](Self::get).
-    pub(crate) fn refresh(&mut self) {
-        match self.seen.check() {
-            crate::pictures::Forget::All => self.loaded.clear(),
-            crate::pictures::Forget::Missing => self.loaded.retain(|_, p| p.is_some()),
-            crate::pictures::Forget::Nothing => {}
+    pub(crate) fn refresh(&mut self, images: Option<&mut Assets<Image>>) {
+        self.loads.forget(self.seen.check());
+        if let Some(images) = images {
+            self.loads.poll(images, |_, _, _, _| {});
         }
     }
 
-    pub(crate) fn get(&mut self, name: &str, images: &mut Assets<Image>) -> Option<Handle<Image>> {
+    pub(crate) fn get(&mut self, name: &str) -> crate::pictures::Got {
         use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
         let name = name.trim();
         if name.is_empty() {
-            return None;
+            return crate::pictures::Got::Missing;
         }
-        self.loaded
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    ..ImageSamplerDescriptor::linear()
-                });
-                let bytes = crate::pictures::bytes_for(name)?;
-                Some(images.add(crate::pictures::decode_for_view(&bytes, sampler)?))
-            })
-            .clone()
+        let key = name.to_owned();
+        let owned = key.clone();
+        self.loads.get(&key, move || {
+            let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                ..ImageSamplerDescriptor::linear()
+            });
+            let bytes = crate::pictures::bytes_for(&owned)?;
+            Some((crate::pictures::decode_for_view(&bytes, sampler)?, 0))
+        })
     }
 }
 
@@ -670,7 +667,7 @@ fn update_particles(
 ) {
     let Some(meshes) = meshes else { return };
     stages.prune();
-    pictures.refresh();
+    pictures.refresh(images.as_deref_mut());
     let dt = time.delta_secs().min(0.1);
     let bursts: HashMap<InstanceId, u32> = engine.emits.drain(..).fold(HashMap::new(), |mut m, (id, n)| {
         *m.entry(id).or_default() += n;
@@ -715,17 +712,24 @@ fn update_particles(
                 emitter.carry -= whole;
                 count += whole as usize;
             }
-            let count = count.min(MAX_PARTICLES.saturating_sub(emitter.particles.len()));
+            let mut count = count.min(MAX_PARTICLES.saturating_sub(emitter.particles.len()));
+            let (picture, loading) = match (s.picture.as_deref(), images.is_some()) {
+                (Some(p), true) => match pictures.get(p) {
+                    crate::pictures::Got::Ready(p) => (Some(p), false),
+                    crate::pictures::Got::Missing => (None, false),
+                    crate::pictures::Got::Loading => (None, true),
+                },
+                _ => (None, false),
+            };
+            if loading {
+                count = 0;
+            }
             if emitter.particles.is_empty() && count == 0 {
                 continue;
             }
             // A picture that loads draws each particle as a card showing it.
-            let picture = match (s.picture.as_deref(), images.as_deref_mut()) {
-                (Some(p), Some(images)) => pictures.get(p, images),
-                _ => None,
-            };
             let card = picture.as_ref().map(|p| (p.id(), s.flipbook));
-            if emitter.look != Some(s.look) || emitter.card != card {
+            if !loading && (emitter.look != Some(s.look) || emitter.card != card) {
                 let mesh_of = |look: Look, card: bool| (look.cube, card);
                 if emitter
                     .look

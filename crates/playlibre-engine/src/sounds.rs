@@ -626,6 +626,7 @@ struct Playing {
     /// Loaded sounds by name (`None` when the file couldn't be found).
     loaded: HashMap<String, Option<Handle<AudioSource>>>,
     lengths: HashMap<String, Option<f64>>,
+    measuring: HashMap<String, bevy::tasks::Task<Option<f64>>>,
     seen: crate::pictures::Seen,
 }
 
@@ -755,10 +756,25 @@ fn play_sounds(
         return;
     }
     match playing.seen.check() {
-        crate::pictures::Forget::All => playing.loaded.clear(),
-        crate::pictures::Forget::Missing => playing.loaded.retain(|_, s| s.is_some()),
+        crate::pictures::Forget::All => {
+            playing.loaded.clear();
+            playing.lengths.clear();
+            playing.measuring.clear();
+        }
+        crate::pictures::Forget::Missing => {
+            playing.loaded.retain(|_, s| s.is_some());
+            playing.lengths.retain(|_, l| l.is_some());
+        }
         crate::pictures::Forget::Nothing => {}
     }
+    let lengths = &mut playing.lengths;
+    playing.measuring.retain(|name, task| {
+        if !task.is_finished() {
+            return true;
+        }
+        lengths.insert(name.clone(), bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten());
+        false
+    });
     // Play and Stop start a sound over.
     for id in session.take_sound_restarts() {
         if let Some(voice) = playing.voices.remove(&id) {
@@ -806,8 +822,15 @@ fn play_sounds(
             {
                 continue;
             }
-            let length = *playing.lengths.entry(sound.name.clone()).or_insert_with(|| length_of(&sound.name));
-            if let Some(length) = length {
+            let Some(length) = playing.lengths.get(&sound.name) else {
+                if !playing.measuring.contains_key(&sound.name) {
+                    let name = sound.name.clone();
+                    let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+                    playing.measuring.insert(sound.name.clone(), pool.spawn(async move { length_of(&name) }));
+                }
+                continue;
+            };
+            if let Some(length) = *length {
                 let _ = tree.set_extra(*id, "TimeLength", Some(PropertyValue::Number(length)));
             }
         }
