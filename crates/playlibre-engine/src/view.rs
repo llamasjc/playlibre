@@ -1375,7 +1375,6 @@ impl Plugin for RenderPlugin {
         crate::bevy_shaders::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
-        crate::corner_shading::build(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -2618,7 +2617,10 @@ pub fn slow_card(name: &str, integrated: bool) -> bool {
 
 fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
     bevy::pbr::ScreenSpaceAmbientOcclusion {
-        quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::High,
+        quality_level: bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::Custom {
+            slice_count: 2,
+            samples_per_slice_side: 2,
+        },
         radius: 0.5,
         ..default()
     }
@@ -6313,6 +6315,28 @@ mod tests {
         let mut auto = GraphicsQuality::new(true, 8);
         auto.set_upscaled(true);
         assert!(!auto.temporal() && auto.sharpen());
+    }
+
+    #[test]
+    fn the_short_way_back_from_a_depth_matches_the_whole_matrix() {
+        use bevy::camera::CameraProjection;
+
+        let mut lens =
+            PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, ..default() }.get_clip_from_view();
+        // Smoothing over time shifts the lens by part of a pixel.
+        lens.z_axis.x += 0.0007;
+        lens.z_axis.y -= 0.0004;
+        let back = lens.inverse();
+        for at in [Vec3::new(3.0, -2.0, -8.0), Vec3::new(-90.0, 40.0, -350.0), Vec3::new(0.0, 0.1, -0.5)] {
+            let clip = lens * at.extend(1.0);
+            let (xy, depth) = (Vec2::new(clip.x, clip.y) / clip.w, clip.z / clip.w);
+            let whole = back * Vec4::new(xy.x, xy.y, depth, 1.0);
+            let whole = whole.truncate() / whole.w;
+            let across = xy * Vec2::new(back.x_axis.x, back.y_axis.y) + back.w_axis.truncate().truncate();
+            let short = across.extend(back.w_axis.z) / (depth * back.z_axis.w);
+            assert!(short.distance(whole) < 0.001 * at.length(), "{short} {whole}");
+            assert!(short.distance(at) < 0.002 * at.length(), "{short} {at}");
+        }
     }
 
     #[test]

@@ -248,7 +248,7 @@ fn ssao(
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(8), 1);
+        ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(16), 1);
     }
 
     {
@@ -385,7 +385,6 @@ impl FromWorld for SsaoPipelines {
                     texture_2d(TextureSampleType::Float { filterable: false }),
                     texture_2d(TextureSampleType::Uint),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
-                    texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::WriteOnly),
                     uniform_buffer::<GlobalsUniform>(false),
                     uniform_buffer::<SsaoSettingsUniform>(false),
                 ),
@@ -398,7 +397,7 @@ impl FromWorld for SsaoPipelines {
                 ShaderStages::COMPUTE,
                 (
                     texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_2d(TextureSampleType::Uint),
+                    texture_2d(TextureSampleType::Float { filterable: false }),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                 ),
             ),
@@ -526,7 +525,6 @@ pub struct ScreenSpaceAmbientOcclusionResources {
     preprocessed_depth_texture: CachedTexture,
     ssao_noisy_texture: CachedTexture, // Pre-spatially denoised texture
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
-    depth_differences_texture: CachedTexture,
     settings_buffer: Buffer,
 }
 
@@ -585,20 +583,6 @@ fn prepare_ssao_textures(
             },
         );
 
-        let depth_differences_texture = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("ssao_depth_differences_texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R32Uint,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-        );
-
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
             .write(&SsaoSettingsUniform {
@@ -619,7 +603,6 @@ fn prepare_ssao_textures(
                 preprocessed_depth_texture,
                 ssao_noisy_texture,
                 screen_space_ambient_occlusion_texture: ssao_texture,
-                depth_differences_texture,
                 settings_buffer,
             });
     }
@@ -731,7 +714,6 @@ fn prepare_ssao_bind_groups(
                 prepass_textures.normal_view().unwrap(),
                 &pipelines.hilbert_index_lut,
                 &ssao_resources.ssao_noisy_texture.default_view,
-                &ssao_resources.depth_differences_texture.default_view,
                 globals_uniforms.clone(),
                 ssao_resources.settings_buffer.as_entire_binding(),
             )),
@@ -742,7 +724,7 @@ fn prepare_ssao_bind_groups(
             &pipeline_cache.get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
             &BindGroupEntries::sequential((
                 &ssao_resources.ssao_noisy_texture.default_view,
-                &ssao_resources.depth_differences_texture.default_view,
+                &ssao_resources.preprocessed_depth_texture.default_view,
                 &ssao_resources
                     .screen_space_ambient_occlusion_texture
                     .default_view,
