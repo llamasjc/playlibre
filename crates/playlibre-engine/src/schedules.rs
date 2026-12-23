@@ -8,9 +8,12 @@
 
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
-use bevy::app::{FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, TransformGizmoRenderStep};
+use bevy::app::{
+    FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, RunFixedMainLoop, TransformGizmoRenderStep,
+};
 use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::schedule::Core3d;
+use bevy::ecs::component::ComponentId;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::schedule::{Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor, Wanted};
 use bevy::gizmos::frustum::FrustumGizmoSystems;
@@ -30,7 +33,10 @@ const UNUSED: &[&str] = &[
     "bevy_pbr::atmosphere::",
     "bevy_pbr::contact_shadows::",
     "bevy_pbr::decal::clustered::extract_",
+    "bevy_pbr::decal::forward::",
     "bevy_pbr::deferred::",
+    "bevy_pbr::light_probe::generate::",
+    "bevy_pbr::light_probe::gather_light_probes<bevy_light::probe::IrradianceVolume>",
     "bevy_pbr::lightmap::",
     "bevy_pbr::medium::",
     "bevy_pbr::ssr::",
@@ -101,9 +107,36 @@ fn look_what_is_used(mut used: ResMut<InUse>, cameras: Extract<Query<Options, Wi
 /// thread, which only the threaded executor can arrange.
 const THREADED: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
+const MAIN_UNUSED: &[&str] = &[
+    "bevy_gizmos::aabb::",
+    "bevy_gizmos::frustum::",
+    "bevy_gizmos::skinned_mesh_bounds::",
+    "bevy_light::gizmos::",
+    "bevy_pbr::decal::forward::",
+    "bevy_pbr::deferred::",
+];
+
+fn choose_main(path: &'static str) -> Wanted {
+    let fixed_gizmos = path.starts_with("bevy_gizmos::") && path.ends_with("bevy_time::fixed::Fixed>");
+    if fixed_gizmos || MAIN_UNUSED.iter().any(|part| path.contains(part)) {
+        Wanted::No
+    } else if path == "bevy_light::check_point_light_mesh_visibility" {
+        Wanted::While(any_lamps)
+    } else {
+        Wanted::Yes
+    }
+}
+
+fn any_lamps(world: &World) -> bool {
+    let has = |id: Option<ComponentId>| {
+        id.is_some_and(|id| world.archetypes().iter().any(|a| !a.is_empty() && a.contains(id)))
+    };
+    has(world.component_id::<PointLight>()) || has(world.component_id::<SpotLight>())
+}
+
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
     app.edit_schedule(label, |schedule: &mut Schedule| {
-        schedule.set_executor(SingleThreadedExecutor::new());
+        schedule.set_executor(SingleThreadedExecutor::choosing(choose_main));
     });
 }
 
@@ -138,6 +171,7 @@ pub(crate) fn build(app: &mut App) {
     on_one_thread(main, PreUpdate);
     on_one_thread(main, SpawnScene);
     on_one_thread(main, Last);
+    on_one_thread(main, RunFixedMainLoop);
     on_one_thread(main, FixedFirst);
     on_one_thread(main, FixedPreUpdate);
     on_one_thread(main, FixedUpdate);
@@ -179,7 +213,7 @@ mod tests {
     use bevy::window::ExitCondition;
     use playlibre_instance::InstanceTree;
 
-    use super::{NEEDED, SOMETIMES, UNUSED};
+    use super::{MAIN_UNUSED, NEEDED, SOMETIMES, UNUSED};
     use crate::view::{EnginePlugin, EngineState, RenderPlugin};
 
     #[test]
@@ -206,7 +240,10 @@ mod tests {
             paths.extend(schedule.unwrap().graph().systems.iter().map(|(_, system, _)| system.path()));
         }
         let sometimes = SOMETIMES.iter().map(|(part, _)| part);
-        let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).collect::<Vec<_>>();
+        for schedule in app.world().resource::<Schedules>().iter().map(|(_, s)| s) {
+            paths.extend(schedule.graph().systems.iter().map(|(_, system, _)| system.path()));
+        }
+        let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).chain(MAIN_UNUSED).collect::<Vec<_>>();
         gone.retain(|part| !paths.iter().any(|path| path.contains(**part)));
         assert!(gone.is_empty(), "no systems of {gone:?}");
     }
