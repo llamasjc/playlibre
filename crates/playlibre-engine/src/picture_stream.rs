@@ -5,7 +5,8 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 
-use crate::view::DecalMaterial;
+use crate::clothes::Shape;
+use crate::view::{DecalMaterial, PartMeshes};
 
 pub const START_SIDE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 128 } else { 512 };
 pub const MIN_SIDE: u32 = 32;
@@ -123,6 +124,7 @@ type Users<'a, M> = (&'a MeshMaterial3d<M>, &'a GlobalTransform, Option<&'a Aabb
 fn pixels_wanted(
     eyes: &[(Vec3, f32)],
     material: &StandardMaterial,
+    cut: f32,
     at: &GlobalTransform,
     aabb: Option<&Aabb>,
 ) -> f32 {
@@ -132,7 +134,7 @@ fn pixels_wanted(
         None => (centre, scale.length() * 0.5),
     };
     let uv = material.uv_transform.matrix2;
-    let tiles = uv.x_axis.length().min(uv.y_axis.length()).max(1e-3);
+    let tiles = uv.x_axis.length().min(uv.y_axis.length()).max(1e-3) * cut;
     eyes.iter()
         .map(|&(eye, per)| 2.0 * radius * per / (eye.distance(centre) - radius).max(0.1) / tiles)
         .fold(0.0f32, f32::max)
@@ -147,7 +149,8 @@ pub(crate) fn stream_pictures(
     mut decals: ResMut<Assets<DecalMaterial>>,
     cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
     users: Query<Users<StandardMaterial>>,
-    decal_users: Query<Users<DecalMaterial>>,
+    decal_users: Query<(Users<DecalMaterial>, &Mesh3d)>,
+    meshes: Option<Res<PartMeshes>>,
 ) {
     let stream = &mut *stream;
     stream.pictures.retain(|id, _| images.contains(*id));
@@ -198,10 +201,11 @@ pub(crate) fn stream_pictures(
             picture.materials.push(material.0.id());
         }
         if visible.get() {
-            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, m, at, aabb), picture.full));
+            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, m, 1.0, at, aabb), picture.full));
         }
     }
-    for (material, at, aabb, visible) in &decal_users {
+    let cuts = Shape::ALL.map(Shape::smallest_cut);
+    for ((material, at, aabb, visible), mesh) in &decal_users {
         let Some(m) = decals.get(&material.0) else { continue };
         let Some(texture) = &m.base.base_color_texture else { continue };
         let Some(picture) = stream.pictures.get_mut(&texture.id()) else { continue };
@@ -209,7 +213,10 @@ pub(crate) fn stream_pictures(
             picture.decals.push(material.0.id());
         }
         if visible.get() {
-            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, &m.base, at, aabb), picture.full));
+            let shape = meshes.as_ref().and_then(|m| m.clothes.iter().position(|c| *c == mesh.0));
+            let cut = shape.map_or(1.0, |i| cuts[i]);
+            let pixels = pixels_wanted(&eyes, &m.base, cut, at, aabb);
+            picture.want = picture.want.max(level_for(pixels, picture.full));
         }
     }
 
@@ -261,13 +268,9 @@ mod tests {
 
     #[test]
     fn a_cut_out_piece_counts_the_whole_picture() {
-        let shirt = StandardMaterial {
-            uv_transform: bevy::math::Affine2::from_scale(Vec2::new(128.0 / 585.0, 128.0 / 559.0)),
-            ..default()
-        };
-        let torso = GlobalTransform::from(Transform::from_scale(Vec3::new(2.0, 2.0, 0.0)));
+        let torso = GlobalTransform::from(Transform::from_scale(Vec3::new(2.0, 2.0, 1.0)));
         let eyes = [(Vec3::new(0.0, 0.0, 12.0), 771.0)];
-        let want = pixels_wanted(&eyes, &shirt, &torso, None);
+        let want = pixels_wanted(&eyes, &default(), Shape::Torso.smallest_cut(), &torso, None);
         assert_eq!(level_for(want, 585), 585);
     }
 
