@@ -184,17 +184,15 @@ pub(crate) fn sits_on_head(tree: &InstanceTree, part: InstanceId) -> bool {
 /// Colours the head and limbs from the model's body colours, and puts
 /// its accessories' parts on the head, turned the way it is.
 fn dress(
-    tree: &mut InstanceTree,
+    tree: &InstanceTree,
     hats: &mut Vec<HatRead>,
     model: InstanceId,
     head: InstanceId,
     limbs: &Limbs,
+    out: &mut Plan,
 ) {
-    let child_at = |tree: &InstanceTree, of, i| tree.children(of).ok().and_then(|c| c.get(i).copied());
     let mut hat = 0;
-    let mut n = 0;
-    while let Some(child) = child_at(tree, model, n) {
-        n += 1;
+    for &child in tree.children(model).unwrap_or(&[]) {
         match tree.class(child) {
             Ok(ClassKind::BodyColors) => {
                 for (property, part) in [
@@ -206,20 +204,17 @@ fn dress(
                     (Property::RightLegColor, limbs.right_leg),
                 ] {
                     if let Some(color) = tree.get_color(child, property)
-                        && tree.get_color(part, Property::Color) != Some(color)
+                        && out.color(tree, part) != Some(color)
                     {
-                        let _ = tree.set(part, Property::Color, PropertyValue::Color3(color));
+                        out.0.push(Write::Color(part, color));
                     }
                 }
             }
             Ok(ClassKind::Accessory) => {
-                let Some(at) = tree.get_vec3(head, Property::Position) else { continue };
+                let Some((at, facing)) = out.pose(tree, head) else { continue };
                 let k = rig_scale(tree, head);
-                let facing = tree.get_vec3(head, Property::Orientation).unwrap_or_default();
                 let turn = Rotation::from_orientation(facing);
-                let mut i = 0;
-                while let Some(part) = child_at(tree, child, i) {
-                    i += 1;
+                for &part in tree.children(child).unwrap_or(&[]) {
                     let still = tree.still_revision(part).unwrap_or(0);
                     if hats.get(hat).is_none_or(|h| (h.part, h.still) != (part, still)) {
                         hats.truncate(hat);
@@ -231,7 +226,7 @@ fn dress(
                     let pos = at + turn.apply(offset * k);
                     let level = tilt == Rotation::IDENTITY;
                     let orientation = if level { facing } else { (turn * tilt).to_orientation() };
-                    let _ = tree.set_pose(part, pos, orientation);
+                    out.0.push(Write::Pose(part, pos, orientation));
                 }
             }
             _ => {}
@@ -439,8 +434,61 @@ fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
     ))
 }
 
-fn place_at(tree: &mut InstanceTree, id: InstanceId, cf: CFrame) {
-    let _ = tree.set_pose(id, cf.pos, cf.rot.to_orientation());
+fn place_at(out: &mut Plan, id: InstanceId, cf: CFrame) {
+    out.0.push(Write::Pose(id, cf.pos, cf.rot.to_orientation()));
+}
+
+#[derive(Debug)]
+enum Write {
+    Pose(InstanceId, Vec3, Vec3),
+    Unset(InstanceId),
+    Color(InstanceId, Color3),
+}
+
+#[derive(Debug, Default)]
+pub struct Plan(Vec<Write>, bool);
+
+impl Plan {
+    fn pose(&self, tree: &InstanceTree, id: InstanceId) -> Option<(Vec3, Vec3)> {
+        let pos = tree.get_vec3(id, Property::Position)?;
+        for write in self.0.iter().rev() {
+            if let Write::Pose(at, pos, orientation) = write
+                && *at == id
+            {
+                return Some((*pos, *orientation));
+            }
+        }
+        Some((pos, tree.get_vec3(id, Property::Orientation).unwrap_or_default()))
+    }
+
+    fn color(&self, tree: &InstanceTree, id: InstanceId) -> Option<Color3> {
+        for write in self.0.iter().rev() {
+            if let Write::Color(at, color) = write
+                && *at == id
+            {
+                return Some(*color);
+            }
+        }
+        tree.get_color(id, Property::Color)
+    }
+
+    pub fn apply(self, tree: &mut InstanceTree) -> bool {
+        for write in self.0 {
+            match write {
+                Write::Pose(id, pos, orientation) => {
+                    let _ = tree.set_pose(id, pos, orientation);
+                }
+                Write::Unset(joint) => {
+                    let _ = tree.set_extra(joint, "TransformPosition", None);
+                    let _ = tree.set_extra(joint, "TransformOrientation", None);
+                }
+                Write::Color(id, color) => {
+                    let _ = tree.set(id, Property::Color, PropertyValue::Color3(color));
+                }
+            }
+        }
+        self.1
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -550,7 +598,8 @@ fn rest_turns() -> &'static [Rotation; 6] {
 }
 
 fn joint_place(
-    tree: &mut InstanceTree,
+    tree: &InstanceTree,
+    out: &mut Plan,
     body: &mut Body,
     hold: Hold,
     part0: CFrame,
@@ -571,13 +620,12 @@ fn joint_place(
     if read.scripted {
         body.scripted = true;
         if !settle {
-            let _ = tree.set_extra(joint, "TransformPosition", None);
-            let _ = tree.set_extra(joint, "TransformOrientation", None);
+            out.0.push(Write::Unset(joint));
         }
     }
     let r = if read.scripted { Rotation::IDENTITY } else { r };
     let cf = part0 * read.before * CFrame::new(Vec3::ZERO, r) * read.after;
-    place_at(tree, hold.part1, cf);
+    place_at(out, hold.part1, cf);
     Some(cf)
 }
 
@@ -657,8 +705,31 @@ pub fn pose_body(
     limbs: &Limbs,
     pose: Pose,
 ) {
-    let Some(at) = tree.get_vec3(root, Property::Position) else { return };
     let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
+    if let Some(plan) = plan_body(tree, body, root, yaw, head, limbs, pose) {
+        apply_body(tree, body, root, limbs, plan);
+    }
+}
+
+pub fn apply_body(tree: &mut InstanceTree, body: &mut Body, root: InstanceId, limbs: &Limbs, plan: Plan) {
+    if plan.apply(tree)
+        && let Some(model) = tree.parent(root).ok().flatten()
+    {
+        body.seen = Some(body_state(tree, model, root, limbs));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_body(
+    tree: &InstanceTree,
+    body: &mut Body,
+    root: InstanceId,
+    yaw: f32,
+    head: InstanceId,
+    limbs: &Limbs,
+    pose: Pose,
+) -> Option<Plan> {
+    let at = tree.get_vec3(root, Property::Position)?;
     if body.root != Some(root) {
         *body = Body { root: Some(root), ..Body::default() };
     }
@@ -669,8 +740,9 @@ pub fn pose_body(
         && let Some(model) = model
         && body.seen.is_some_and(|seen| seen == body_state(tree, model, root, limbs))
     {
-        return;
+        return None;
     }
+    let mut out = Plan::default();
     body.last = Some(now);
     body.seen = None;
     body.scripted = false;
@@ -711,28 +783,42 @@ pub fn pose_body(
     let settle = pose.settle;
     let hold = |slot, joint, part1| Hold { slot, joint, part1 };
     let root_joint = tree.find_first_child(root, joints::ROOT).ok().flatten();
-    let torso =
-        joint_place(tree, body, hold(0, root_joint, limbs.torso), root_cf, Rotation::IDENTITY, settle);
+    let torso = joint_place(
+        tree,
+        &mut out,
+        body,
+        hold(0, root_joint, limbs.torso),
+        root_cf,
+        Rotation::IDENTITY,
+        settle,
+    );
     let torso_cf = torso.or_else(|| part_cframe(tree, limbs.torso));
     let mut head_cf = None;
     if let Some(torso_cf) = torso_cf {
         let [neck_joint, left_shoulder, right_shoulder, left_hip, right_hip] =
             torso_joints(tree, limbs.torso);
-        head_cf = joint_place(tree, body, hold(1, neck_joint, head), torso_cf, neck, settle);
-        joint_place(tree, body, hold(2, left_shoulder, limbs.left_arm), torso_cf, left_arm, settle);
-        joint_place(tree, body, hold(3, right_shoulder, limbs.right_arm), torso_cf, right_arm, settle);
-        joint_place(tree, body, hold(4, left_hip, limbs.left_leg), torso_cf, left_leg, settle);
-        joint_place(tree, body, hold(5, right_hip, limbs.right_leg), torso_cf, right_leg, settle);
+        head_cf = joint_place(tree, &mut out, body, hold(1, neck_joint, head), torso_cf, neck, settle);
+        joint_place(tree, &mut out, body, hold(2, left_shoulder, limbs.left_arm), torso_cf, left_arm, settle);
+        joint_place(
+            tree,
+            &mut out,
+            body,
+            hold(3, right_shoulder, limbs.right_arm),
+            torso_cf,
+            right_arm,
+            settle,
+        );
+        joint_place(tree, &mut out, body, hold(4, left_hip, limbs.left_leg), torso_cf, left_leg, settle);
+        joint_place(tree, &mut out, body, hold(5, right_hip, limbs.right_leg), torso_cf, right_leg, settle);
     }
     if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
-        place_eyes(tree, head, head_cf, limbs);
+        place_eyes(tree, &mut out, head, head_cf, limbs);
     }
     if let Some(model) = model {
-        dress(tree, &mut body.hats, model, head, limbs);
-        if again && !body.scripted {
-            body.seen = Some(body_state(tree, model, root, limbs));
-        }
+        dress(tree, &mut body.hats, model, head, limbs, &mut out);
+        out.1 = again && !body.scripted;
     }
+    Some(out)
 }
 
 fn torso_joints(tree: &InstanceTree, torso: InstanceId) -> [Option<InstanceId>; 5] {
@@ -757,13 +843,13 @@ fn torso_joints(tree: &InstanceTree, torso: InstanceId) -> [Option<InstanceId>; 
     found
 }
 
-fn place_eyes(tree: &mut InstanceTree, head: InstanceId, head_cf: CFrame, limbs: &Limbs) {
+fn place_eyes(tree: &InstanceTree, out: &mut Plan, head: InstanceId, head_cf: CFrame, limbs: &Limbs) {
     let k = rig_scale(tree, head);
-    let turn = tree.get_vec3(head, Property::Orientation).unwrap_or_default();
+    let turn = out.pose(tree, head).map_or_else(|| head_cf.rot.to_orientation(), |p| p.1);
     let flip = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
     for (eye, at) in [(limbs.left_eye, flip(EYE_AT)), (limbs.right_eye, EYE_AT)] {
         let pos = head_cf.pos + head_cf.rot.apply((at - HEAD_AT) * k);
-        let _ = tree.set_pose(eye, pos, turn);
+        out.0.push(Write::Pose(eye, pos, turn));
     }
 }
 
@@ -780,8 +866,10 @@ fn rig_scale(tree: &InstanceTree, head: InstanceId) -> f32 {
 pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<InstanceId> {
     let Some((head, limbs)) = find_rig(tree, model) else { return Vec::new() };
     let Some(head_cf) = part_cframe(tree, head) else { return Vec::new() };
-    place_eyes(tree, head, head_cf, &limbs);
-    dress(tree, &mut Vec::new(), model, head, &limbs);
+    let mut plan = Plan::default();
+    place_eyes(tree, &mut plan, head, head_cf, &limbs);
+    dress(tree, &mut Vec::new(), model, head, &limbs, &mut plan);
+    plan.apply(tree);
     let mut on_head = vec![limbs.left_eye, limbs.right_eye];
     for accessory in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {
         if tree.class(accessory) != Ok(ClassKind::Accessory) {

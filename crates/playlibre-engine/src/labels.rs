@@ -3,6 +3,8 @@
 //! `HealthDisplayDistance`, `HealthDisplayType`, `NameOcclusion` and
 //! `DisplayName`, with the viewing player's own display distances.
 
+use bevy::tasks::{ComputeTaskPool, ParallelSlice};
+use playlibre_instance::geometry::raycast_close;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
 /// The usual display distance, in studs.
@@ -95,6 +97,7 @@ pub fn labels(
     }
     let (viewer_names, viewer_health) = viewer_distances(tree, viewer);
     let mut out = Vec::new();
+    let mut checks = Vec::new();
     for h in humanoids {
         let Some(model) = tree.parent(h).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model))
         else {
@@ -158,16 +161,47 @@ pub fn labels(
         let hides =
             occlusion != NO_OCCLUSION && (occlusion != ENEMY_OCCLUSION || enemies(tree, viewer, player));
         if hides {
+            checks.push((out.len(), pos, model));
+        }
+        out.push(Label { humanoid: h, head, at, name: name.filter(|n| !n.is_empty()), health });
+    }
+    if checks.is_empty() {
+        return out;
+    }
+    let mut gone = vec![false; out.len()];
+    for (check, hidden) in checks.iter().zip(hidden(tree, eye, own, &checks)) {
+        gone[check.0] = hidden;
+    }
+    let mut gone = gone.into_iter();
+    out.retain(|_| !gone.next().unwrap_or(false));
+    out
+}
+
+const SHARED_CHECKS: usize = 16;
+
+fn hidden(
+    tree: &InstanceTree,
+    eye: Vec3,
+    own: Option<InstanceId>,
+    checks: &[(usize, Vec3, InstanceId)],
+) -> Vec<bool> {
+    tree.with_part_index(|index| {
+        let blocked = |&(_, pos, model): &(usize, Vec3, InstanceId)| {
             let solid = |p: InstanceId| {
                 !tree.is_descendant_of(p, model).unwrap_or(false)
                     && own.is_none_or(|o| !tree.is_descendant_of(p, o).unwrap_or(false))
                     && tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01
             };
-            if playlibre_instance::geometry::raycast(tree, eye, (pos - eye) * 0.98, solid).is_some() {
-                continue;
+            raycast_close(tree, index, eye, (pos - eye) * 0.98, solid).is_some()
+        };
+        match ComputeTaskPool::try_get() {
+            Some(pool) if checks.len() >= SHARED_CHECKS && pool.thread_num() > 1 => {
+                let size = checks.len().div_ceil(pool.thread_num() * 4).max(2);
+                checks
+                    .par_chunk_map(pool, size, |_, part| part.iter().map(blocked).collect::<Vec<_>>())
+                    .concat()
             }
+            _ => checks.iter().map(blocked).collect(),
         }
-        out.push(Label { humanoid: h, head, at, name: name.filter(|n| !n.is_empty()), health });
-    }
-    out
+    })
 }
