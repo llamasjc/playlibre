@@ -28,6 +28,11 @@ pub fn frame_time(saving: bool, millihertz: u32, scrolling: bool) -> Option<Dura
     }
 }
 
+pub fn frame_nanos(saving: bool, millihertz: u32) -> i64 {
+    let screen = 1_000_000_000_000 / i64::from(millihertz.max(1));
+    frame_time(saving, millihertz, false).map_or(screen, |t| screen.max(t.as_nanos() as i64))
+}
+
 #[cfg(target_os = "android")]
 pub fn start() {
     let _ = std::thread::Builder::new().name("power".into()).spawn(watch);
@@ -117,6 +122,13 @@ mod tests {
     fn saving_halves_the_frame_rate() {
         assert_eq!(frame_time(true, 60_000, false), Some(Duration::from_micros(33_000)));
         assert_eq!(frame_time(true, 120_000, true), Some(Duration::from_micros(33_000)));
+    }
+
+    #[test]
+    fn the_processor_is_asked_for_the_paced_rate() {
+        assert_eq!(frame_nanos(false, 60_000), 16_666_666);
+        assert_eq!(frame_nanos(false, 120_000), 15_166_000);
+        assert_eq!(frame_nanos(true, 120_000), 33_000_000);
     }
 
     #[test]

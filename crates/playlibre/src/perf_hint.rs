@@ -66,7 +66,7 @@ pub(crate) fn add(app: &mut App) {
     let Some(api) = Api::load() else { return };
     app.insert_non_send(Hint { api: Some(api), ..default() })
         .add_systems(First, start)
-        .add_systems(Last, report);
+        .add_systems(Last, report.before(crate::cap_frame_rate));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(Render, note_render_thread);
     }
@@ -93,7 +93,7 @@ fn report(mut hint: NonSendMut<Hint>, monitors: Query<&bevy::window::Monitor>) {
         .next()
         .and_then(|m| m.refresh_rate_millihertz)
         .filter(|&mhz| mhz > 0)
-        .map_or(16_666_667, |mhz| 1_000_000_000_000 / mhz as i64);
+        .map_or(16_666_667, |mhz| crate::power::frame_nanos(crate::power::saving(), mhz));
     hint.frames = hint.frames.wrapping_add(1);
     if (hint.session.is_none() && hint.tids.is_empty()) || hint.frames.is_multiple_of(120) {
         // SAFETY: no arguments.
