@@ -2094,6 +2094,12 @@ impl InstanceTree {
         index.along_ray(origin, dir, reach)
     }
 
+    pub fn with_part_index<R>(&self, f: impl FnOnce(&crate::geometry::PartIndex) -> R) -> R {
+        let mut index = self.part_index.borrow_mut();
+        index.refresh(self);
+        f(&index)
+    }
+
     /// [`PartIndex::visit_ray`] over the workspace's parts.
     pub fn visit_ray(&self, origin: Vec3, dir: Vec3, reach: f32, visit: impl FnMut(InstanceId, f32) -> bool) {
         let mut index = self.part_index.borrow_mut();

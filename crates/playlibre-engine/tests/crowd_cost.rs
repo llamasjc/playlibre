@@ -5,8 +5,9 @@
 //!
 //! `cargo test --release -p playlibre-engine --features bevy/multi_threaded --test crowd_cost -- --ignored --nocapture`
 //!
-//! `CROWD=100` sets how many, `CROWD_FRAMES=600` how many frames, and
-//! `CROWD_DRAW=0` steps the game alone.
+//! `CROWD=100` sets how many, `CROWD_FRAMES=600` how many frames,
+//! `CROWD_RATE=500` how many frames a second, and `CROWD_DRAW=0` steps the
+//! game alone.
 
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,6 @@ use playlibre_engine::character::{Hat, Look};
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
-
-const DT: f32 = 1.0 / 60.0;
 
 const CROWD: &str = r#"
     local Players = game:GetService("Players")
@@ -112,12 +111,13 @@ fn a_crowd_of_characters_is_cheap() {
     let count = env("CROWD", 100usize);
     let frames = env("CROWD_FRAMES", 600usize);
     let draw = env("CROWD_DRAW", 1u8) == 1;
+    let dt = 1.0 / env("CROWD_RATE", 60.0f32);
     let state = EngineState::new(world(count));
     let mut session = PlaySession::start(state.tree.clone(), true).unwrap();
     session.set_local_look(Look { hat: Hat::Crown, ..Look::for_player(0) });
     session.load_characters_now();
     for _ in 0..20 {
-        session.step(DT, CharacterInput::default());
+        session.step(1.0 / 60.0, CharacterInput::default());
     }
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert!(log.iter().any(|l| l == "ready"), "{log:?}");
@@ -147,7 +147,7 @@ fn a_crowd_of_characters_is_cheap() {
                     ..default()
                 }),
         )
-        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(dt as f64)))
         .insert_non_send(EngineState { session: Some(session), ..state })
         .insert_resource(GraphicsQuality::new(false, env("CROWD_LEVEL", 6)))
         .add_plugins((EnginePlugin, RenderPlugin))
@@ -174,11 +174,12 @@ fn a_crowd_of_characters_is_cheap() {
         let mut engine = app.world_mut().non_send_mut::<EngineState>();
         report(count, &times, labels_time, labels_count, Some(sync), engine.session.as_mut().unwrap());
     } else {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         session.take_frame_times();
         session.physics_mut().take_timing();
         for _ in 0..frames {
             let t = Instant::now();
-            session.step(DT, CharacterInput::default());
+            session.step(dt, CharacterInput::default());
             label(&session);
             times.push(t.elapsed());
         }

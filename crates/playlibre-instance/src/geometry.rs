@@ -31,10 +31,49 @@ pub fn raycast(
         return None;
     }
     let dir = direction / reach;
+    let best = tree.with_part_index(|index| nearest_part(tree, index, origin, dir, reach, &keep));
+    with_terrain(tree, origin, dir, reach, &keep, best)
+}
+
+pub fn raycast_close(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    origin: Vec3,
+    direction: Vec3,
+    keep: impl Fn(InstanceId) -> bool,
+) -> Option<RayHit> {
+    let reach = direction.length();
+    if reach <= 0.0 {
+        return None;
+    }
+    let dir = direction / reach;
+    let best = nearest_part(tree, index, origin, dir, reach, &keep);
+    with_terrain(tree, origin, dir, reach, &keep, best)
+}
+
+fn nearest_part(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+    keep: &impl Fn(InstanceId) -> bool,
+) -> Option<RayHit> {
     let mut best: Option<RayHit> = None;
-    tree.visit_ray(origin, dir, reach, |part, entered| {
-        nearest_hit(tree, part, entered, origin, dir, reach, &keep, &mut best)
+    index.visit_ray_close(origin, dir, reach, |part, entered| {
+        nearest_hit(tree, part, entered, origin, dir, reach, keep, &mut best)
     });
+    best
+}
+
+fn with_terrain(
+    tree: &InstanceTree,
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+    keep: &impl Fn(InstanceId) -> bool,
+    mut best: Option<RayHit>,
+) -> Option<RayHit> {
     if let Some(terrain) = tree.terrain().filter(|t| keep(*t))
         && let Ok(voxels) = tree.voxels(terrain)
         && let Some((t, normal, _)) = voxels.raycast(origin, dir, best.map_or(reach, |b| b.distance))

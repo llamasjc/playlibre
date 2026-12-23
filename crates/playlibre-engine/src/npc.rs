@@ -5,6 +5,7 @@
 
 // A fast fixed hash: these maps are read thousands of times a step.
 use bevy::platform::collections::{HashMap, HashSet};
+use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
 use playlibre_script::names;
@@ -74,6 +75,35 @@ impl Made {
             }
         });
         Self { state, model, rig, others }
+    }
+}
+
+struct Move<'a> {
+    pose: &'a Pose,
+    new_pos: Vec3,
+    new_yaw: f32,
+    yaw: (Option<Vec3>, f32),
+    rig: Option<(InstanceId, Limbs, crate::character::Pose)>,
+    body: Body,
+}
+
+const SHARED_RIGS: usize = 16;
+
+fn plan_rigs(tree: &InstanceTree, mut moves: &mut [Move]) -> Vec<Option<crate::character::Plan>> {
+    let plan = |m: &mut Move| {
+        let (head, limbs, pose) = m.rig.as_ref()?;
+        crate::character::plan_body(tree, &mut m.body, m.pose.root, m.yaw.1, *head, limbs, *pose)
+    };
+    match ComputeTaskPool::try_get() {
+        Some(pool) if moves.len() >= SHARED_RIGS && pool.thread_num() > 1 => {
+            let size = moves.len().div_ceil(pool.thread_num() * 4).max(2);
+            moves
+                .par_chunk_map_mut(pool, size, |_, part| part.iter_mut().map(plan).collect::<Vec<_>>())
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+        _ => moves.iter_mut().map(plan).collect(),
     }
 }
 
@@ -191,6 +221,7 @@ impl Npcs {
         dt: f32,
         anim: &AnimationPose<'_>,
     ) -> (Vec<(InstanceId, bool)>, Vec<InstanceId>) {
+        let mut moves = Vec::with_capacity(poses.len());
         for pose in poses {
             let Some(new_pos) = tree.get_vec3(pose.root, Property::Position) else { continue };
             let new_yaw = if (pose.dir.x != 0.0 || pose.dir.z != 0.0)
@@ -200,15 +231,12 @@ impl Npcs {
             } else {
                 pose.yaw
             };
-            let turn = Rotation::about_y((new_yaw - pose.yaw).to_radians());
-            if new_yaw != pose.yaw {
+            let yaw = if new_yaw != pose.yaw {
                 let o = tree.get_vec3(pose.root, Property::Orientation).unwrap_or_default();
-                let _ = tree.set(
-                    pose.root,
-                    Property::Orientation,
-                    PropertyValue::Vec3(Vec3::new(o.x, new_yaw, o.z)),
-                );
-            }
+                (Some(Vec3::new(o.x, new_yaw, o.z)), new_yaw)
+            } else {
+                (None, tree.get_vec3(pose.root, Property::Orientation).unwrap_or_default().y)
+            };
             // A model with a body walks properly: limbs swing as it goes.
             let walker = self.bodies.entry(pose.humanoid).or_default();
             let state = Made::state(tree, pose.model);
@@ -216,20 +244,31 @@ impl Npcs {
                 Some(made) if made.state == state && made.model == pose.model => made,
                 made => made.insert(Made::find(tree, pose.model, pose.root, state)),
             };
-            if let Some((head, limbs)) = made.rig {
+            let rig = made.rig.map(|(head, limbs)| {
                 let moved = Vec3::new(new_pos.x - pose.pos.x, 0.0, new_pos.z - pose.pos.z).length();
                 walker.stride = crate::character::stride_after(walker.stride, moved, dt);
                 let swing = crate::character::swing_for(walker.stride);
                 let walk = crate::character::walk_pose(swing, false);
-                crate::character::pose_body(
-                    tree,
-                    &mut walker.body,
-                    pose.root,
-                    head,
-                    &limbs,
-                    crate::character::Pose { swing, anim: anim(pose.humanoid, walk), ..Default::default() },
-                );
+                let body =
+                    crate::character::Pose { swing, anim: anim(pose.humanoid, walk), ..Default::default() };
+                (head, limbs, body)
+            });
+            let body = std::mem::take(&mut walker.body);
+            moves.push(Move { pose, new_pos, new_yaw, yaw, rig, body });
+        }
+        let plans = plan_rigs(tree, &mut moves);
+        for (m, plan) in moves.into_iter().zip(plans) {
+            let (pose, new_pos, new_yaw) = (m.pose, m.new_pos, m.new_yaw);
+            let turn = Rotation::about_y((new_yaw - pose.yaw).to_radians());
+            if let Some(o) = m.yaw.0 {
+                let _ = tree.set(pose.root, Property::Orientation, PropertyValue::Vec3(o));
             }
+            let Some(walker) = self.bodies.get_mut(&pose.humanoid) else { continue };
+            walker.body = m.body;
+            if let (Some(plan), Some((_, limbs, _))) = (plan, m.rig) {
+                crate::character::apply_body(tree, &mut walker.body, pose.root, &limbs, plan);
+            }
+            let Some(made) = &walker.made else { continue };
             let still = new_pos == pose.pos && new_yaw == pose.yaw;
             for &part in &made.others {
                 let Some(p) = tree.get_vec3(part, Property::Position) else { continue };
