@@ -1,0 +1,72 @@
+# PlayLibre's copy of rbx_mesh 0.8.2 (MIT OR Apache-2.0), changed so a
+# broken mesh or union file can't close the app: counts no longer reserve
+# memory up front, and the CSGPHS v8 hull decoder checks its bounds and
+# loops. Tests are left out. Everything else is as published.
+
+[package]
+edition = "2024"
+rust-version = "1.94"
+name = "rbx_mesh"
+version = "0.8.2"
+authors = ["Rhys Lloyd <krakow20@gmail.com>"]
+build = false
+exclude = [
+    "meshes",
+    "src/test/snapshots",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Rust parser for Roblox mesh files."
+readme = "README.md"
+keywords = [
+    "roblox",
+    "mesh",
+    "parser",
+    "decoder",
+    "union",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/krakow10/rbx_mesh"
+
+[features]
+csgphs-v8-ruzstd = [
+    "union-physics",
+    "dep:ruzstd",
+]
+csgphs-v8-zstd = [
+    "union-physics",
+    "dep:zstd",
+]
+default = [
+    "mesh",
+    "union-graphics",
+    "union-physics",
+    "mesh-v1",
+    "csgphs-v8-zstd",
+]
+mesh = []
+mesh-v1 = ["mesh"]
+union-graphics = []
+union-physics = []
+
+[lib]
+name = "rbx_mesh"
+path = "src/lib.rs"
+
+[dependencies.binrw]
+version = "0.15.0"
+
+[dependencies.ruzstd]
+version = "0.8.2"
+features = ["std"]
+optional = true
+default-features = false
+
+[dependencies.zstd]
+version = "0.13.3"
+optional = true
+default-features = false
+
