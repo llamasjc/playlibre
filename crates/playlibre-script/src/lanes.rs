@@ -235,7 +235,8 @@ fn errors_of(lua: &Lua, extra: impl IntoIterator<Item = ScriptError>) -> Vec<Scr
     errors
 }
 
-/// Hands the mail to every VM.
+/// Hands the mail to every VM, those made since the step began too: a new
+/// Actor may be sent something in the step its scripts start in.
 fn deliver_mail(vms: &[Lua]) -> Vec<ScriptError> {
     let mut errors = Vec::new();
     for _ in 0..8 {
@@ -243,6 +244,7 @@ fn deliver_mail(vms: &[Lua]) -> Vec<ScriptError> {
         if mail.is_empty() {
             break;
         }
+        let vms = all_vms(&vms[0]);
         for m in mail {
             for (i, lua) in vms.iter().enumerate() {
                 let result = match &m {
