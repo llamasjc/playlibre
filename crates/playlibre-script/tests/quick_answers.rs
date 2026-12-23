@@ -309,3 +309,253 @@ fn a_script_in_two_places_is_listed_once_with_all_its_time() {
     assert_eq!(busy.len(), 1, "{times:?}");
     assert!(busy[0].2 >= 10, "{times:?}");
 }
+
+#[test]
+fn the_newer_frame_events_come_in_order_with_the_frame_time() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local RunService = game:GetService("RunService")
+        for _, name in { "PreRender", "PostSimulation", "Heartbeat", "PreSimulation", "Stepped", "PreAnimation" } do
+            RunService[name]:Connect(function(a, b)
+                print(name, math.round((b or a) * 60), b ~= nil)
+            end)
+        end
+        RunService.PreSimulation:Once(function(dt) print("once", dt < 0.1) end)
+        task.spawn(function() print("waited", RunService.PreRender:Wait() < 0.1) end)
+        "#,
+    );
+    let expected = ["PreAnimation 1 false", "Stepped 1 true", "PreSimulation 1 false", "once true"];
+    let out = frame(&rt);
+    assert_eq!(out[..4], expected, "{out:?}");
+    assert_eq!(out[4..7], ["PostSimulation 1 false", "Heartbeat 1 false", "PreRender 1 false"], "{out:?}");
+    let later: Vec<String> = (0..2).flat_map(|_| frame(&rt)).collect();
+    assert!(!later.contains(&"once true".to_owned()), "{later:?}");
+    assert!(later.contains(&"waited true".to_owned()), "{later:?}");
+}
+
+#[test]
+fn members_only_the_class_database_knows_read_and_write_as_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local function look(o) return o.Glare, o.Haze end
+        local a, b = Instance.new("Atmosphere"), Instance.new("Atmosphere")
+        for i = 1, 3 do print(look(a)) end
+        a.Glare = 2.5
+        print(a.Glare, b.Glare)
+        a.Glare = 2.5
+        a.Glare = 0
+        print(a.Glare, b.Glare)
+        local heard = 0
+        b:GetPropertyChangedSignal("Glare"):Connect(function() heard += 1 end)
+        b.Glare = 1
+        b.Glare = 1
+        print(b.Glare, heard)
+        print(pcall(function() return a.Nothing end))
+        "#,
+    );
+    assert_eq!(out[..3], ["0 0", "0 0", "0 0"]);
+    assert_eq!(out[3..6], ["2.5 0", "0 0", "1 1"]);
+    assert!(out[6].starts_with("false "), "{out:?}");
+}
+
+#[test]
+fn a_layer_method_is_kept_for_each_object() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Instance.new("Humanoid"), Instance.new("Humanoid")
+        for i = 1, 3 do print(a:GetState().Name, b.GetState(a).Name, a.GetState == a.GetState) end
+        a:Destroy()
+        "#,
+    );
+    assert_eq!(out, ["Running Running true"; 3]);
+    frame(&rt);
+}
+
+#[test]
+fn the_same_parent_again_changes_nothing() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Instance.new("Folder"), Instance.new("Folder")
+        print(a.Parent)
+        a.Parent = nil
+        a.Parent = workspace
+        b.Parent = workspace
+        a.Parent = workspace
+        print(a.Parent, workspace:GetChildren()[#workspace:GetChildren()] == b)
+        a.Parent = nil
+        a.Parent = nil
+        print(a.Parent)
+        a:Destroy()
+        print(pcall(function() a.Parent = workspace end))
+        "#,
+    );
+    assert_eq!(out[..3], ["nil", "Workspace true", "nil"]);
+    assert!(out[3].starts_with("false "), "{out:?}");
+}
+
+#[test]
+fn attributes_set_again_and_again_keep_their_events_and_checks() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part:GetAttributeChangedSignal("Speed"):Connect(function() print("heard", part:GetAttribute("Speed")) end)
+        part.Parent = workspace
+        for _, v in { 1, 1, "fast", "fast", true, Vector3.new(1, 2, 3) } do
+            part:SetAttribute("Speed", v)
+            print(part:GetAttribute("Speed"))
+        end
+        part:SetAttribute("Speed", nil)
+        print(part:GetAttribute("Speed"))
+        print(pcall(part.SetAttribute, part, "not a name", 1))
+        print(pcall(part.SetAttribute, part, "RBXthing", 1))
+        "#,
+    );
+    assert_eq!(out[..7], ["1", "1", "fast", "fast", "true", "1, 2, 3", "nil"]);
+    assert!(out[7].starts_with("false ") && out[8].starts_with("false "), "{out:?}");
+}
+
+#[test]
+fn a_property_reads_the_same_the_second_time() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        local block = Instance.new("SpawnLocation")
+        local other = Instance.new("SpringConstraint")
+        local folder = Instance.new("Folder")
+        folder.Name, part.Name = "Transparency", "Position"
+        folder.Parent = part
+        part.Parent = workspace
+        local function look(o)
+            return `{o.Name} {o.ClassName} {o.Parent} {o:IsA("BasePart")} {o:IsA("Constraint")} {o:IsA("Folder")}`
+        end
+        for i = 1, 3 do
+            part.Transparency = i / 4
+            part.Position = Vector3.new(i, 0, 0)
+            part.Anchored = i == 2
+            print(part.Transparency, part.Position, part.Anchored, part.Material.Name, part.CFrame.X)
+        end
+        for _, o in { part, block, other, folder, part, block, other, folder } do
+            print(look(o))
+        end
+        -- A child called like a property that its parent does not have.
+        folder.Name = "Text"
+        print(typeof(part.Text), pcall(function() return folder.Transparency end))
+        part.Parent = nil
+        print(part.Parent, folder.Parent)
+        part:Destroy()
+        print(part.Name, part.Parent, folder.Parent, part.Transparency)
+        "#,
+    );
+    assert_eq!(out[0], "0.25 1, 0, 0 false Plastic 1");
+    assert_eq!(out[1], "0.5 2, 0, 0 true Plastic 2");
+    assert_eq!(out[2], "0.75 3, 0, 0 false Plastic 3");
+    let looks = [
+        "Position Part Workspace true false false",
+        "SpawnLocation SpawnLocation nil true false false",
+        "SpringConstraint SpringConstraint nil false true false",
+        "Transparency Folder Position false false true",
+    ];
+    assert_eq!(out[3..7], looks);
+    assert_eq!(out[7..11], looks);
+    assert!(out[11].starts_with("Instance false "), "{out:?}");
+    assert_eq!(out[12..], ["nil Position", "Position nil nil 0.75"]);
+}
+
+#[test]
+fn many_lists_of_descendants_stay_right() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        -- More of them than are remembered at a time.
+        local houses = {}
+        for i = 1, 300 do
+            local house = Instance.new("Model")
+            house.Name = "House" .. i
+            for j = 1, 50 do
+                local p = Instance.new("Folder")
+                p.Name = `{i} {j}`
+                p.Parent = house
+            end
+            house.Parent = workspace
+            houses[i] = house
+        end
+        local function check(from, to)
+            local n = 0
+            for i = from, to do
+                local first = true
+                for _, d in houses[i]:GetDescendants() do
+                    assert(d.Parent == houses[i])
+                    if first then assert(d.Name == i .. " 1") first = false end
+                    n += 1
+                end
+            end
+            return n
+        end
+        print(check(1, 300), check(1, 300), check(1, 100), check(1, 100), check(1, 100))
+        for i = 1, 100, 10 do houses[i]:FindFirstChild(i .. " 50"):Destroy() end
+        print(check(1, 100), check(1, 100), check(1, 300))
+        "#,
+    );
+    assert_eq!(out, ["15000 15000 5000 5000 5000", "4990 4990 14990"]);
+}
+
+#[test]
+fn a_class_made_as_another_answers_as_itself() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local model = Instance.new("Model")
+        for _, class in { "WedgePart", "CornerWedgePart", "Part", "ViewportFrame" } do
+            local o = Instance.new(class)
+            o.Name = "A" .. class
+            o.Parent = model
+        end
+        for i = 1, 2 do
+            for _, o in model:GetChildren() do
+                local is = {}
+                for _, name in { "Instance", "Part", "WedgePart", "CornerWedgePart", "BasePart", "PVInstance",
+                    "GuiObject", "Frame", "ViewportFrame", "Nothing", o.ClassName } do
+                    table.insert(is, if o:IsA(name) then "1" else "0")
+                end
+                print(o.ClassName, table.concat(is))
+            end
+            for _, name in { "WedgePart", "Part", "Frame", "ViewportFrame", "BasePart" } do
+                local a, b = model:FindFirstChildOfClass(name), model:FindFirstChildWhichIsA(name)
+                print(name, a and a.Name, b and b.Name)
+            end
+        end
+        local folder = Instance.new("Folder")
+        folder.Parent = model.AWedgePart
+        print(folder:FindFirstAncestorOfClass("WedgePart"), folder:FindFirstAncestorOfClass("Part"))
+        print(model.AWedgePart:Clone():IsA("WedgePart"), model.AWedgePart:Clone().ClassName)
+        "#,
+    );
+    let once = [
+        "WedgePart 10101100001",
+        "CornerWedgePart 10011100001",
+        "Part 11001100001",
+        "ViewportFrame 10000010101",
+        "WedgePart AWedgePart AWedgePart",
+        "Part APart APart",
+        "Frame nil nil",
+        "ViewportFrame AViewportFrame AViewportFrame",
+        "BasePart nil AWedgePart",
+    ];
+    assert_eq!(out[..9], once);
+    assert_eq!(out[9..18], once);
+    assert_eq!(out[18..], ["AWedgePart nil", "true WedgePart"]);
+}
