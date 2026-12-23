@@ -21,7 +21,7 @@ use bevy_ecs::{
     system::{Commands, Query, Res},
 };
 use bevy_light::{EnvironmentMapLight, IrradianceVolume};
-use bevy_platform::sync::Arc;
+use bevy_platform::{collections::HashMap, sync::Arc};
 use bevy_render::{
     camera::ExtractedCamera,
     globals::{GlobalsBuffer, GlobalsUniform},
@@ -698,6 +698,7 @@ pub fn prepare_mesh_view_bind_groups(
     mut entries_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
+    mut layouts: bevy_ecs::system::Local<HashMap<MeshPipelineViewLayoutKey, [BindGroupLayout; 3]>>,
 ) {
     if let (
         Some(view_binding),
@@ -1015,22 +1016,31 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            let layout = mesh_pipeline.get_view_layout(layout_key);
+            let [main_layout, binding_array_layout, empty_layout] =
+                layouts.entry(layout_key).or_insert_with(|| {
+                    let layout = mesh_pipeline.get_view_layout(layout_key);
+                    [
+                        layout.main_layout,
+                        layout.binding_array_layout,
+                        layout.empty_layout,
+                    ]
+                    .map(|layout| pipeline_cache.get_bind_group_layout(&layout))
+                });
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,
                 main: render_device.create_bind_group(
                     "mesh_view_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&layout.main_layout),
+                    main_layout,
                     &entries,
                 ),
                 binding_array: render_device.create_bind_group(
                     "mesh_view_bind_group_binding_array",
-                    &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
+                    binding_array_layout,
                     &entries_binding_array,
                 ),
                 empty: render_device.create_bind_group(
                     "mesh_view_bind_group_empty",
-                    &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
+                    empty_layout,
                     &[],
                 ),
             },));

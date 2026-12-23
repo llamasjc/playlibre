@@ -129,6 +129,8 @@ pub struct Motion {
     since: f32,
 }
 
+type Windows = QueryState<&'static Window, With<PrimaryWindow>>;
+
 #[derive(Resource)]
 struct Pace {
     /// When the last game frame began, and the last frame of any kind.
@@ -149,6 +151,7 @@ struct Pace {
     stepped_to: Instant,
     away: Option<Away>,
     window: Option<UVec2>,
+    windows: Windows,
     motion: MessageCursor<MouseMotion>,
     keys: MessageCursor<KeyboardInput>,
 }
@@ -174,6 +177,7 @@ pub struct Shown {
 pub(crate) struct BetweenTime(pub Option<f32>);
 
 pub(crate) fn build(app: &mut App) {
+    let windows = app.world_mut().query_filtered();
     app.init_resource::<Motion>()
         .init_resource::<BetweenTime>()
         .insert_resource(Pace {
@@ -190,6 +194,7 @@ pub(crate) fn build(app: &mut App) {
             stepped_to: Instant::now(),
             away: None,
             window: None,
+            windows,
             motion: MessageCursor::default(),
             keys: MessageCursor::default(),
         })
@@ -348,7 +353,7 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
     pace.step_cost += (took.min(0.1) - pace.step_cost) * 0.1;
-    pace.window = window_size(world);
+    pace.window = window_size(world, &mut pace.windows);
     if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
         pace.motion.clear(messages);
     }
@@ -378,16 +383,16 @@ pub fn settle(world: &mut World) {
     }
 }
 
-fn window_size(world: &mut World) -> Option<UVec2> {
-    world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().map(|w| w.physical_size())
+fn window_size(world: &World, windows: &mut Windows) -> Option<UVec2> {
+    windows.iter(world).next().map(|w| w.physical_size())
 }
 
 /// Whether frames may be drawn between game frames now.
-fn allowed(world: &mut World, pace: &Pace) -> bool {
+fn allowed(world: &World, pace: &mut Pace) -> bool {
     world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
 }
 
-fn visible(world: &mut World, pace: &Pace) -> bool {
+fn visible(world: &World, pace: &mut Pace) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic))
         || crate::view::FPS_CAP.load(Relaxed) > 0
@@ -403,7 +408,7 @@ fn visible(world: &mut World, pace: &Pace) -> bool {
     // Waiting for the screen already spaces the frames out, unless the game
     // can't keep up with it.
     pace.step_cost > SLOW_SCREEN
-        || world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).all(|w| {
+        || pace.windows.iter(world).all(|w| {
             matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
         })
 }
@@ -445,7 +450,7 @@ fn input_now(world: &mut World, cursor: &MessageCursor<KeyboardInput>) -> Option
 }
 
 /// Whether something happened that the game should hear of at once.
-fn asked(world: &mut World, pace: &Pace) -> bool {
+fn asked(world: &World, pace: &mut Pace) -> bool {
     fn any<M: Message>(world: &World) -> bool {
         world.get_resource::<Messages<M>>().is_some_and(|m| m.iter_current_update_messages().next().is_some())
     }
@@ -454,7 +459,7 @@ fn asked(world: &mut World, pace: &Pace) -> bool {
         || any::<MouseButtonInput>(world)
         || any::<MouseWheel>(world)
         || any::<TouchInput>(world)
-        || window_size(world) != pace.window
+        || window_size(world, &mut pace.windows) != pace.window
 }
 
 /// Moves everything on to `since` seconds after the last game frame.

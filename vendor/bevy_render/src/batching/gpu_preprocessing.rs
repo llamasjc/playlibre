@@ -2623,21 +2623,18 @@ pub fn collect_buffers_for_phase<PI, GFBD>(
     // Insert the `PhaseIndirectParametersBuffers` into the global table.
     // Replace the contents of the per-phase resource with the old indirect
     // parameters buffers in order to reuse allocations.
-    let untyped_phase_indirect_parameters_buffers = mem::replace(
+    let old_untyped_phase_indirect_parameters_buffers = indirect_parameters_buffers
+        .entry(TypeId::of::<PI>())
+        .or_insert_with(|| {
+            UntypedPhaseIndirectParametersBuffers::new(
+                indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
+            )
+        });
+    mem::swap(
         &mut phase_indirect_parameters_buffers.buffers,
-        UntypedPhaseIndirectParametersBuffers::new(
-            indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
-        ),
+        old_untyped_phase_indirect_parameters_buffers,
     );
-    if let Some(mut old_untyped_phase_indirect_parameters_buffers) = indirect_parameters_buffers
-        .insert(
-            TypeId::of::<PI>(),
-            untyped_phase_indirect_parameters_buffers,
-        )
-    {
-        old_untyped_phase_indirect_parameters_buffers.clear();
-        phase_indirect_parameters_buffers.buffers = old_untyped_phase_indirect_parameters_buffers;
-    }
+    phase_indirect_parameters_buffers.buffers.clear();
 }
 
 /// A system, part of the render world, that gathers up the batch ranges from

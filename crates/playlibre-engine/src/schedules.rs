@@ -46,6 +46,9 @@ const UNUSED: &[&str] = &[
     "bevy_post_process::motion_blur::",
 ];
 
+/// Finds what lamps cast shadows of, and none here do.
+const LAMP_SHADOWS: &str = "bevy_light::check_point_light_mesh_visibility";
+
 /// Of those, the ones that others count on.
 const NEEDED: &[&str] = &["::extract_transmissive_camera_phases"];
 
@@ -145,7 +148,12 @@ fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
 /// stays on the main thread anyway.
 pub(crate) fn build_update(app: &mut App) {
     on_one_thread(app.main_mut(), Update);
-    on_one_thread(app.main_mut(), PostUpdate);
+    app.edit_schedule(PostUpdate, |schedule| {
+        schedule.set_executor(SingleThreadedExecutor::choosing(|path| match path {
+            LAMP_SHADOWS => Wanted::No,
+            _ => Wanted::Yes,
+        }));
+    });
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.init_resource::<InUse>().add_systems(ExtractSchedule, look_what_is_used);
         render.edit_schedule(ExtractSchedule, |schedule| {
@@ -215,7 +223,7 @@ mod tests {
     use bevy::window::ExitCondition;
     use playlibre_instance::InstanceTree;
 
-    use super::{MAIN_UNUSED, NEEDED, SOMETIMES, UNUSED};
+    use super::{LAMP_SHADOWS, MAIN_UNUSED, NEEDED, SOMETIMES, UNUSED};
     use crate::view::{EnginePlugin, EngineState, RenderPlugin};
 
     #[test]
@@ -248,5 +256,9 @@ mod tests {
         let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).chain(MAIN_UNUSED).collect::<Vec<_>>();
         gone.retain(|part| !paths.iter().any(|path| path.contains(**part)));
         assert!(gone.is_empty(), "no systems of {gone:?}");
+        app.world_mut().schedule_scope(PostUpdate, |world, schedule| {
+            schedule.initialize(world).unwrap();
+            assert!(schedule.systems().unwrap().any(|(_, system)| system.path() == LAMP_SHADOWS));
+        });
     }
 }
