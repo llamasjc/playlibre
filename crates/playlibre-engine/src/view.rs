@@ -2023,6 +2023,7 @@ impl GraphicsQuality {
     /// from there.
     pub fn weak_card(&mut self) {
         self.weak = true;
+        self.applied = None;
         if self.auto {
             self.level = self.level.min(Self::WEAK_START);
             self.look = self.look.map(|l| l.min(Self::WEAK_START));
@@ -2326,6 +2327,10 @@ impl GraphicsQuality {
         self.look() >= if self.phone { 8 } else { 4 }
     }
 
+    pub fn small_colours(&self) -> bool {
+        self.weak && self.look() <= Self::LOOK_PLAIN
+    }
+
     /// Whether clouds are drawn.
     pub fn clouds(&self) -> bool {
         !self.software
@@ -2492,6 +2497,11 @@ fn auto_quality(
         }
         let mut entity = commands.entity(entity);
         entity.insert((quality.shadow_filter(), finish));
+        if quality.small_colours() {
+            entity.insert(bevy::render::camera::SmallHdr);
+        } else {
+            entity.remove::<bevy::render::camera::SmallHdr>();
+        }
         if quality.ambient_occlusion() {
             entity.insert(ambient_occlusion());
         } else {
@@ -5969,6 +5979,7 @@ mod tests {
         q.look = Some(6);
         q.weak_card();
         assert_eq!((q.level, q.look), (3, Some(3)));
+        assert!(q.small_colours() && !GraphicsQuality::new(false, 6).small_colours());
         // Easy games still get to the usual start.
         run_on(&mut q, 200.0, 0.0016, 0.0016);
         assert!(q.level >= 6 && q.shadows(), "{}", q.level);

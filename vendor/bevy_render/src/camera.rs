@@ -5,7 +5,8 @@ use crate::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     extract_resource::{extract_resource, ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
-    render_resource::TextureView,
+    render_resource::{TextureView, WgpuFeatures},
+    renderer::RenderDevice,
     sync_component::SyncComponent,
     sync_world::{MainEntity, MainEntityHashSet, RenderEntity, SyncToRenderWorld},
     texture::{GpuImage, ManualTextureViews},
@@ -470,6 +471,9 @@ pub struct ExtractedCamera {
     pub hdr: bool,
 }
 
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct SmallHdr;
+
 pub fn extract_cameras(
     mut commands: Commands,
     mut main_pass_formats: ResMut<CameraMainPassTextureFormats>,
@@ -493,9 +497,11 @@ pub fn extract_cameras(
                 Option<&RenderLayers>,
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
+                Has<SmallHdr>,
             ),
         )>,
     >,
+    render_device: Res<RenderDevice>,
     primary_window: Extract<Query<Entity, With<PrimaryWindow>>>,
     manual_texture_views: Res<ManualTextureViews>,
     images: Res<RenderAssets<GpuImage>>,
@@ -540,6 +546,7 @@ pub fn extract_cameras(
             render_layers,
             projection,
             no_indirect_drawing,
+            small_hdr,
         ),
     ) in query.iter()
     {
@@ -616,7 +623,14 @@ pub fn extract_cameras(
                         .map(|format| normalize_bgra8(target, format))
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
-            let target_format = if hdr {
+            let target_format = if hdr
+                && small_hdr
+                && render_device
+                    .features()
+                    .contains(WgpuFeatures::RG11B10UFLOAT_RENDERABLE)
+            {
+                TextureFormat::Rg11b10Ufloat
+            } else if hdr {
                 TextureFormat::Rgba16Float
             } else if compositing_space.is_some_and(|s| *s == CompositingSpace::Srgb) {
                 TextureFormat::Rgba8Unorm
