@@ -125,19 +125,22 @@ fn sample_shadow_map_castano_thirteen(light_local: vec2<f32>, depth: f32, array_
     let v1 = (3.0 + t) / vw1;
     let v2 = t / vw2 + 2.0;
 
-    var sum = 0.0;
+    let corner0 = sample_shadow_map_hardware(base_uv + vec2(u0, v0) * inv_shadow_map_size, depth, array_index);
+    let corner1 = sample_shadow_map_hardware(base_uv + vec2(u2, v0) * inv_shadow_map_size, depth, array_index);
+    let corner2 = sample_shadow_map_hardware(base_uv + vec2(u0, v2) * inv_shadow_map_size, depth, array_index);
+    let corner3 = sample_shadow_map_hardware(base_uv + vec2(u2, v2) * inv_shadow_map_size, depth, array_index);
+    let middle = sample_shadow_map_hardware(base_uv + vec2(u1, v1) * inv_shadow_map_size, depth, array_index);
+    let lit = corner0 + corner1 + corner2 + corner3 + middle;
+    if lit <= 0.0 || lit >= 5.0 {
+        return saturate(lit);
+    }
 
-    sum += uw0 * vw0 * sample_shadow_map_hardware(base_uv + (vec2(u0, v0) * inv_shadow_map_size), depth, array_index);
-    sum += uw1 * vw0 * sample_shadow_map_hardware(base_uv + (vec2(u1, v0) * inv_shadow_map_size), depth, array_index);
-    sum += uw2 * vw0 * sample_shadow_map_hardware(base_uv + (vec2(u2, v0) * inv_shadow_map_size), depth, array_index);
-
-    sum += uw0 * vw1 * sample_shadow_map_hardware(base_uv + (vec2(u0, v1) * inv_shadow_map_size), depth, array_index);
-    sum += uw1 * vw1 * sample_shadow_map_hardware(base_uv + (vec2(u1, v1) * inv_shadow_map_size), depth, array_index);
-    sum += uw2 * vw1 * sample_shadow_map_hardware(base_uv + (vec2(u2, v1) * inv_shadow_map_size), depth, array_index);
-
-    sum += uw0 * vw2 * sample_shadow_map_hardware(base_uv + (vec2(u0, v2) * inv_shadow_map_size), depth, array_index);
-    sum += uw1 * vw2 * sample_shadow_map_hardware(base_uv + (vec2(u1, v2) * inv_shadow_map_size), depth, array_index);
-    sum += uw2 * vw2 * sample_shadow_map_hardware(base_uv + (vec2(u2, v2) * inv_shadow_map_size), depth, array_index);
+    var sum = uw0 * vw0 * corner0 + uw2 * vw0 * corner1 + uw0 * vw2 * corner2 + uw2 * vw2 * corner3
+        + uw1 * vw1 * middle;
+    sum += uw1 * vw0 * sample_shadow_map_hardware(base_uv + vec2(u1, v0) * inv_shadow_map_size, depth, array_index);
+    sum += uw0 * vw1 * sample_shadow_map_hardware(base_uv + vec2(u0, v1) * inv_shadow_map_size, depth, array_index);
+    sum += uw2 * vw1 * sample_shadow_map_hardware(base_uv + vec2(u2, v1) * inv_shadow_map_size, depth, array_index);
+    sum += uw1 * vw2 * sample_shadow_map_hardware(base_uv + vec2(u1, v2) * inv_shadow_map_size, depth, array_index);
 
     return sum * (1.0 / 144.0);
 }
