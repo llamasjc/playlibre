@@ -161,12 +161,7 @@ fn aim_off_screen(
 #[derive(Resource, Default, Clone)]
 struct Shot(std::sync::Arc<std::sync::Mutex<Option<Image>>>);
 
-#[test]
-#[ignore = "draws with the machine's graphics; run by hand"]
-fn effects_reach_the_screen() {
-    let dir = std::env::temp_dir().join(format!("playlibre-effect-view-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let tree = world(&dir);
+fn view(tree: InstanceTree) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -181,11 +176,10 @@ fn effects_reach_the_screen() {
     .add_systems(Update, aim_off_screen);
     app.finish();
     app.cleanup();
-    // A software renderer takes a while to have everything on screen.
-    for _ in 0..300 {
-        app.update();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    app
+}
+
+fn picture(app: &mut App) -> Image {
     let shot = Shot::default();
     let target = app.world().resource::<Target>().0.clone();
     let keep = shot.clone();
@@ -196,7 +190,23 @@ fn effects_reach_the_screen() {
         app.update();
         std::thread::sleep(Duration::from_millis(5));
     }
-    let image = shot.0.lock().unwrap().take().expect("a picture of the view");
+    let image = shot.0.lock().unwrap().take();
+    image.expect("a picture of the view")
+}
+
+#[test]
+#[ignore = "draws with the machine's graphics; run by hand"]
+fn effects_reach_the_screen() {
+    let dir = std::env::temp_dir().join(format!("playlibre-effect-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tree = world(&dir);
+    let mut app = view(tree);
+    // A software renderer takes a while to have everything on screen.
+    for _ in 0..300 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let image = picture(&mut app);
     if let Some(path) = std::env::var_os("EV_SHOT") {
         image.clone().try_into_dynamic().unwrap().to_rgba8().save(path).unwrap();
     }
@@ -210,5 +220,48 @@ fn effects_reach_the_screen() {
     let blue = count(|p| p[2] > 80 && p[0] < 40 && p[1] < 60);
     assert!(beam > 200, "the beam's stripes: {beam} orange pixels");
     assert!(blue > 100, "the emitter's blue frames: {blue} blue pixels");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "draws with the machine's graphics; run by hand"]
+fn highlights_follow_their_parts() {
+    use playlibre_instance::{EnumValue, PartShape, Property, PropertyValue, Vec3 as At};
+    let dir = std::env::temp_dir().join(format!("playlibre-highlight-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = view(world(&dir));
+    for _ in 0..300 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tree = app.world().non_send::<EngineState>().tree.clone();
+    let seen = {
+        let tree = tree.borrow();
+        tree.find_first_child(tree.workspace(), "Seen").unwrap().unwrap()
+    };
+    let mut red = |property: Option<(Property, PropertyValue)>| {
+        if let Some((property, value)) = property {
+            tree.borrow_mut().set(seen, property, value).unwrap();
+        }
+        for _ in 0..10 {
+            app.update();
+        }
+        let pixels = picture(&mut app).try_into_dynamic().unwrap().to_rgba8();
+        pixels.pixels().filter(|p| p.0[0] > 180 && p.0[1] < 60 && p.0[2] < 60).count()
+    };
+    let at = |x, y, z| Some((Property::Position, PropertyValue::Vec3(At::new(x, y, z))));
+    let shape = |shape| Some((Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape))));
+    let block = red(None);
+    assert!(block > 400, "{block}");
+    assert_eq!(red(at(-5.0, 500.0, 8.0)), 0);
+    assert_eq!(red(at(-5.0, 4.0, 8.0)), block);
+    let ball = red(shape(PartShape::Ball));
+    assert!(ball > 200 && ball < block, "{ball} of {block}");
+    assert_eq!(red(shape(PartShape::Block)), block);
+    let on = tree.borrow().find_first_child(seen, "Highlight").unwrap().unwrap();
+    tree.borrow_mut().set(on, Property::Enabled, PropertyValue::Bool(false)).unwrap();
+    assert_eq!(red(None), 0);
+    tree.borrow_mut().set(on, Property::Enabled, PropertyValue::Bool(true)).unwrap();
+    assert_eq!(red(None), block);
     let _ = std::fs::remove_dir_all(&dir);
 }
