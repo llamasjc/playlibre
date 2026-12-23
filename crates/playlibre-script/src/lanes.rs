@@ -228,6 +228,11 @@ pub(crate) fn all_vms(main: &Lua) -> Vec<Lua> {
     vms_here(main)
 }
 
+/// How many VMs there are, with the lanes that are away.
+pub(crate) fn count(main: &Lua) -> usize {
+    1 + host(main).lanes.pool.borrow().len()
+}
+
 /// [`all_vms`] without the lanes that are away.
 pub(crate) fn vms_here(main: &Lua) -> Vec<Lua> {
     let pool = host(main).lanes.pool.borrow();

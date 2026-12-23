@@ -1475,10 +1475,7 @@ pub(crate) fn refresh_action_labels(lua: &Lua) -> Vec<crate::ScriptError> {
     let labels: Vec<InstanceId> = {
         let host = crate::bindings::host(lua);
         let tree = host.tree.borrow();
-        tree.descendants_of_class(tree.root(), ClassKind::TextLabel)
-            .into_iter()
-            .filter(|id| stand_in_class(&tree, *id).as_deref() == Some("InputActionLabel"))
-            .collect()
+        tree.stand_ins(ClassKind::TextLabel, "InputActionLabel")
     };
     if labels.is_empty() {
         return Vec::new();

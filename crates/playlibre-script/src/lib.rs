@@ -59,7 +59,7 @@ mod vector;
 pub mod web;
 mod world;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use mlua::Lua;
@@ -392,13 +392,21 @@ pub struct ScriptRuntime {
     precompiled: RefCell<Option<precompile::Precompiled>>,
     /// Engine snippets asked every frame, compiled once (see [`Self::snippet`]).
     snippets: RefCell<std::collections::HashMap<&'static str, mlua::Function>>,
+    /// The devices every VM knows of, and how many VMs that was.
+    devices: Cell<Option<(Devices, usize)>>,
 }
 
 impl ScriptRuntime {
     /// Creates a runtime bound to `tree`.
     pub fn new(tree: SharedTree) -> mlua::Result<Self> {
         let lua = new_vm(bindings::Shares::new(tree.clone()))?;
-        Ok(Self { lua, tree, precompiled: RefCell::new(None), snippets: RefCell::default() })
+        Ok(Self {
+            lua,
+            tree,
+            precompiled: RefCell::new(None),
+            snippets: RefCell::default(),
+            devices: Cell::new(None),
+        })
     }
 
     /// `source` compiled as a function of the main VM, once: the UI and the
@@ -1167,6 +1175,10 @@ impl ScriptRuntime {
 
     /// Tells scripts what the player plays with (touch, a controller).
     pub fn set_devices(&self, devices: Devices) -> Vec<ScriptError> {
+        let now = Some((devices, lanes::count(&self.lua)));
+        if self.devices.replace(now) == now {
+            return Vec::new();
+        }
         self.each(|lua| {
             world::set_devices(lua, devices);
             Vec::new()
