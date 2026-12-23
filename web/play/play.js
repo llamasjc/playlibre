@@ -86,6 +86,7 @@ function browserCanPlay() {
 
 async function webgpu() {
   try {
+    if (sessionStorage.getItem('playlibre.webgl')) return false;
     return !!(await navigator.gpu?.requestAdapter());
   } catch {
     return false;
@@ -321,6 +322,7 @@ async function main() {
       web.join(url);
     } catch (e) {
       waiting = false;
+      if (panicked) return;
       started.catch(() => {
         player = loadPlayer();
         started = start(player, me, name, title);
