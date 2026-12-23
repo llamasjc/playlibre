@@ -6,7 +6,7 @@ use std::ops::Range;
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::Viewport;
 use bevy::core_pipeline::FullscreenShader;
-use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_transparent_pass_3d};
+use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, KeepDepth, main_transparent_pass_3d};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::ecs::entity::{EntityHash, EntityHashSet};
@@ -753,7 +753,7 @@ fn prepare_masks(
     if !looks.shown {
         for (entity, .., masked) in &views {
             if masked {
-                commands.entity(entity).remove::<(Mask, PaintPipelineId)>();
+                commands.entity(entity).remove::<(Mask, PaintPipelineId, KeepDepth)>();
             }
         }
         return;
@@ -780,7 +780,7 @@ fn prepare_masks(
         let samples = (msaa.samples() > 1).then(|| texture("highlight mask samples", msaa.samples()));
         let resolved = texture("highlight mask", 1);
         let id = paints.specialize(&cache, &paint, view.target_format);
-        commands.entity(entity).insert((Mask { samples, resolved }, PaintPipelineId(id)));
+        commands.entity(entity).insert((Mask { samples, resolved }, PaintPipelineId(id), KeepDepth));
     }
 }
 
