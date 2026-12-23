@@ -13,6 +13,7 @@ use bevy_render::{
     view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture, ViewUniformOffset},
 };
 
+use crate::core_3d::NoDepthCopy;
 use crate::prepass::background_motion_vectors::{
     BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
 };
@@ -38,7 +39,7 @@ type PrepassViewQueryData = (
         Option<&'static PreviousViewUniformOffset>,
         Option<&'static MainPassResolutionOverride>,
     ),
-    (Has<OcclusionCulling>, Has<NoIndirectDrawing>),
+    (Has<OcclusionCulling>, Has<NoIndirectDrawing>, Has<NoDepthCopy>),
 );
 
 pub fn early_prepass(
@@ -59,7 +60,7 @@ pub fn early_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (_, _),
+        (_, _, no_depth_copy),
     ) = view.into_inner();
 
     run_prepass_system(
@@ -75,6 +76,7 @@ pub fn early_prepass(
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
         resolution_override,
+        no_depth_copy,
         &opaque_prepass_phases,
         &alpha_mask_prepass_phases,
         &pipeline_cache,
@@ -101,7 +103,7 @@ pub fn late_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (occlusion_culling, no_indirect_drawing),
+        (occlusion_culling, no_indirect_drawing, no_depth_copy),
     ) = view.into_inner();
 
     if !occlusion_culling || no_indirect_drawing {
@@ -121,6 +123,7 @@ pub fn late_prepass(
         background_motion_vectors_bind_group,
         view_prev_uniform_offset,
         resolution_override,
+        no_depth_copy,
         &opaque_prepass_phases,
         &alpha_mask_prepass_phases,
         &pipeline_cache,
@@ -147,6 +150,7 @@ fn run_prepass_system(
     background_motion_vectors_bind_group: Option<&BackgroundMotionVectorsBindGroup>,
     view_prev_uniform_offset: Option<&PreviousViewUniformOffset>,
     resolution_override: Option<&MainPassResolutionOverride>,
+    no_depth_copy: bool,
     opaque_prepass_phases: &ViewBinnedRenderPhases<Opaque3dPrepass>,
     alpha_mask_prepass_phases: &ViewBinnedRenderPhases<AlphaMask3dPrepass>,
     pipeline_cache: &PipelineCache,
@@ -243,6 +247,7 @@ fn run_prepass_system(
     drop(render_pass);
 
     if deferred_prepass.is_none()
+        && !no_depth_copy
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
     {
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710

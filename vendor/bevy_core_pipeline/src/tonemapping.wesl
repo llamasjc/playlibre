@@ -363,10 +363,13 @@ fn sectional_color_grading(
     // exponent.
     //
     // [ASC CDL]: https://en.wikipedia.org/wiki/ASC_CDL#Combined_Function
-    color = powsafe(color * gain + lift, 1.0 / gamma);
+    color = color * gain + lift;
+    if gamma != 1.0 {
+        color = powsafe(color, 1.0 / gamma);
+    }
 
     // Account for exposure.
-    color = color * powsafe(vec3(2.0), (*color_grading).exposure);
+    color = color * exp2((*color_grading).exposure);
     return max(color, vec3(0.0));
 }
 

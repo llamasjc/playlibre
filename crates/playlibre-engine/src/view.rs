@@ -2737,6 +2737,11 @@ fn auto_quality(
         } else {
             entity.remove::<(bevy::pbr::ScreenSpaceAmbientOcclusion, bevy::core_pipeline::prepass::NormalPrepass)>();
         }
+        if quality.ambient_occlusion() && !temporal && !oit {
+            entity.insert(bevy::core_pipeline::core_3d::NoDepthCopy);
+        } else {
+            entity.remove::<bevy::core_pipeline::core_3d::NoDepthCopy>();
+        }
         if temporal {
             entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
         } else {

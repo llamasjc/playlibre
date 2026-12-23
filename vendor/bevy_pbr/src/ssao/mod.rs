@@ -31,7 +31,7 @@ use bevy_render::{
     sync_component::SyncComponentPlugin,
     sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
-    view::{Msaa, ViewUniform, ViewUniformOffset, ViewUniforms},
+    view::{Msaa, ViewDepthStencilTexture, ViewUniform, ViewUniformOffset, ViewUniforms},
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
@@ -264,8 +264,8 @@ fn ssao(
             &[view_uniform_offset.offset],
         );
         spatial_denoise_pass.dispatch_workgroups(
-            camera_size.x.div_ceil(8),
-            camera_size.y.div_ceil(8),
+            camera_size.x.div_ceil(16),
+            camera_size.y.div_ceil(16),
             1,
         );
     }
@@ -656,6 +656,7 @@ fn prepare_ssao_bind_groups(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
         &ViewPrepassTextures,
+        &ViewDepthStencilTexture,
     )>,
 ) {
     let (Some(view_uniforms), Some(globals_uniforms)) = (
@@ -665,10 +666,7 @@ fn prepare_ssao_bind_groups(
         return;
     };
 
-    for (entity, ssao_resources, prepass_textures) in &views {
-        let Some(depth_view) = prepass_textures.depth_only_view() else {
-            continue;
-        };
+    for (entity, ssao_resources, prepass_textures, view_depth) in &views {
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.common_bind_group_layout),
@@ -697,7 +695,7 @@ fn prepare_ssao_bind_groups(
             "ssao_preprocess_depth_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.preprocess_depth_bind_group_layout),
             &BindGroupEntries::sequential((
-                depth_view,
+                &view_depth.attachment.texture.default_view,
                 &create_depth_view(0),
                 &create_depth_view(1),
                 &create_depth_view(2),
