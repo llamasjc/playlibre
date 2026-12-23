@@ -89,6 +89,21 @@ static LuaNode* hashpointer(const LuaTable* t, const void* p)
 
 static LuaNode* hashnum(const LuaTable* t, double n)
 {
+    // playlibre: eight whole numbers in a row get neighbouring nodes
+    if (n > -9007199254740992.0 && n < 9007199254740992.0)
+    {
+        long long k = (long long)n;
+        if (double(k) == n)
+        {
+            uint64_t x = uint64_t(k) >> 3;
+            x ^= x >> 32;
+            x *= 0x9E3779B97F4A7C15ull;
+            uint32_t h = uint32_t(x >> 32);
+            h ^= h >> 15;
+            return hashpow2(t, h + uint32_t(k & 7));
+        }
+    }
+
     static_assert(sizeof(double) == sizeof(unsigned int) * 2, "expected a 8-byte double");
     unsigned int i[2];
     memcpy(i, &n, sizeof(i));
