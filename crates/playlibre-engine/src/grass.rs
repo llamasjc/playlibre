@@ -309,7 +309,7 @@ fn sway_leaves(
     time: Res<Time>,
     changes: Res<crate::part_changes::PartChanges>,
     mut leaves: ResMut<Leaves>,
-    looks: Query<&PartAppearance>,
+    looks: Query<&PartAppearance, crate::clusters::Seen>,
     mut parts: Query<(&PartLink, &PartAppearance, &mut Transform), crate::clusters::Seen>,
 ) {
     let leaves = &mut *leaves;
