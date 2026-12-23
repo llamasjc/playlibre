@@ -16,13 +16,16 @@ const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
 type Failure = (StatusCode, String);
 
-const PERSON_COLUMNS: &[&str] = &[
+/// The columns that hold players' ids, in every table.
+pub(crate) const PERSON_COLUMNS: &[&str] = &[
     "player_id",
     "author_id",
     "creator_id",
     "owner_id",
     "leader_id",
     "host_id",
+    "account_id",
+    "granted_by",
     "from_id",
     "to_id",
     "buyer_id",
@@ -145,10 +148,12 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
     for game in ids(db, "SELECT game_id FROM games WHERE author_id = ?1", player_id) {
         let _ = crate::take_down(db, "game", &game);
     }
-    for group in
-        ids(db, "SELECT group_id FROM group_members WHERE player_id = ?1 AND role = 'owner'", player_id)
-    {
-        let _ = crate::groups::delete_group(db, &group);
+    for group in ids(
+        db,
+        "SELECT CAST(group_id AS TEXT) FROM group_members WHERE player_id = ?1 AND role = 2",
+        player_id,
+    ) {
+        let _ = crate::groups::owner_left(db, &group, player_id);
     }
     for item in ids(
         db,
@@ -203,7 +208,7 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         let _ = db.execute(&format!("DELETE FROM {table} WHERE player_id = ?1"), params![player_id]);
     }
     let others = [
-        "DELETE FROM follows WHERE kind = 'player' AND target = ?1",
+        "DELETE FROM follows WHERE kind = 'creator' AND target = ?1",
         "DELETE FROM blocks WHERE blocked_id = ?1 OR player_id = ?1",
         "DELETE FROM friends WHERE from_id = ?1 OR to_id = ?1",
         "DELETE FROM messages WHERE from_id = ?1 OR to_id = ?1",
@@ -211,7 +216,13 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         "DELETE FROM party_invites WHERE from_id = ?1",
         "DELETE FROM serials WHERE owner_id = ?1",
         "DELETE FROM private_servers WHERE owner_id = ?1",
-        "DELETE FROM servers WHERE host_id = ?1",
+        "DELETE FROM resale WHERE seller_id = ?1",
+        "DELETE FROM servers WHERE host_id = ?1 OR account_id = ?1",
+        "DELETE FROM host_grants WHERE host_id = ?1",
+        "DELETE FROM host_keys WHERE host_id = ?1",
+        "DELETE FROM host_play WHERE host_id = ?1 OR player_id = ?1",
+        "DELETE FROM host_rank WHERE host_id = ?1",
+        "DELETE FROM host_terms WHERE host_id = ?1",
         "DELETE FROM reports WHERE reporter_id = ?1",
         "DELETE FROM moved WHERE old_id = ?1 OR new_id = ?1",
         "UPDATE market SET creator_id = '' WHERE creator_id = ?1",
@@ -313,6 +324,13 @@ mod tests {
             [],
         )
         .unwrap();
+        for sql in [
+            "INSERT INTO follows (player_id, kind, target, time) VALUES ('bob', 'creator', 'ann', 0)",
+            "INSERT INTO resale (item_id, serial, seller_id, price, time) VALUES ('hat', 1, 'ann', 5, 0)",
+            "INSERT INTO host_keys (server_key, host_id, time) VALUES ('key', 'ann', 0)",
+        ] {
+            db.execute(sql, []).unwrap();
+        }
         let data = export(&db, "ann").unwrap();
         assert_eq!(data["accounts"][0]["name"], "Ann");
         assert_eq!(data["library"][0]["name"], "Logo");
@@ -323,7 +341,9 @@ mod tests {
         let left = export(&db, "ann").unwrap();
         assert!(left.get("accounts").is_none());
         assert!(left.get("emails").is_none());
-        assert!(left.get("friends").is_none());
+        assert!(left.get("friends").is_none() && left.get("resale").is_none());
+        assert!(left.get("host_keys").is_none());
+        assert_eq!(crate::follows::followers(&db, crate::FollowKind::Creator, "ann"), 0);
         assert!(left.get("ledger").is_some());
         assert!(left.get("library").is_none());
         let kept = crate::library::library_item(&db, 1).expect("games keep the file");

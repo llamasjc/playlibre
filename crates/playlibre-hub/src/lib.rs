@@ -1259,6 +1259,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     tax::create_tables(&db)?;
     scan::create_tables(&db)?;
     library::create_tables(&db)?;
+    recovery::finish_moves(&db).map_err(|e| format!("could not finish moving accounts: {e}"))?;
     // Hubs from before game numbers: number every game there is.
     number_games(&db).map_err(|e| format!("could not number the Hub's games: {e}"))?;
     seal::install(&db, path)?;
@@ -1825,8 +1826,12 @@ async fn publish(
             let Some((secret, version, made_by)) = owner else {
                 return Err((StatusCode::NOT_FOUND, "there is no published game with that id".into()));
             };
+            if made_by.as_deref().is_some_and(|by| owner::is_banned(&db, by)) {
+                return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
+            }
             let author_id = if secret == seal::pepper(&db, &game.secret) {
-                author_id
+                // An unsigned update leaves the game with whoever made it.
+                author_id.or(made_by)
             } else if claims && made_by.is_some() && made_by == author_id {
                 db.execute(
                     "UPDATE games SET secret = pepper(?2) WHERE game_id = ?1",
@@ -2386,6 +2391,7 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
         return Err(format!("there is no {kind} {target}"));
     }
     if kind == "game" {
+        copies::forget(db, target);
         manage::forget(db, target);
     }
     Ok(())
@@ -2420,8 +2426,12 @@ async fn profile(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<J
     let now = now();
     // An account number (names always have a letter), a user id, a player id or a name.
     let number: Option<i64> = id.parse().ok();
-    if number.is_some_and(|n| n >= 1_000_000_000) {
+    let mut id = id;
+    if let Some(n) = number.filter(|n| *n >= 1_000_000_000) {
         let _ = fill_user_ids(&db);
+        if let Some(now) = recovery::moved_user(&db, n) {
+            id = now;
+        }
     }
     let found: Option<(String, i64, String, String, String, i64)> = db
         .query_row(
@@ -2440,8 +2450,9 @@ async fn profile(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<J
     };
     let mut statement = db
         .prepare(&format!(
-            "SELECT {GAME_COLUMNS} FROM {GAMES} WHERE g.author_id = ?1 AND g.private = 0
-             ORDER BY g.plays DESC, g.updated DESC"
+            "SELECT {GAME_COLUMNS} FROM {GAMES} WHERE g.author_id = ?1 AND g.private = 0 AND NOT {hidden}
+             ORDER BY g.plays DESC, g.updated DESC",
+            hidden = hidden_sql("game", "g.game_id")
         ))
         .expect("the profile query is valid");
     let games = statement
@@ -2594,6 +2605,10 @@ async fn heartbeat(
     if beat.code.trim().is_empty() {
         return bad("a heartbeat needs a join code");
     }
+    // One spelling per server, so its secret is checked under the id it is kept by.
+    if beat.server_id != clip(&beat.server_id) {
+        return bad("that server_id is too long or has stray spaces");
+    }
     let db = db.lock().unwrap();
     let now = now();
     let owner: Option<String> = db
@@ -2632,7 +2647,7 @@ async fn heartbeat(
     // the game's current version.
     let checked = community::check_beat(
         &db,
-        beat.server_id.trim(),
+        &beat.server_id,
         host_id.as_deref(),
         beat.game_id.as_deref(),
         beat.game_version,
@@ -2663,7 +2678,7 @@ async fn heartbeat(
          ON CONFLICT(server_id) DO UPDATE SET name = ?3, game = ?4, code = ?5, players = ?6,
              max_players = ?7, kind = ?8, last_seen = ?9, game_id = ?10, host_id = ?11",
         params![
-            clip(&beat.server_id),
+            beat.server_id,
             beat.secret,
             name,
             game,
@@ -2681,7 +2696,7 @@ async fn heartbeat(
         "UPDATE servers SET account_id = ?2, outdated = ?3, unreachable = ?4, score = ?5, ranked = ?6
          WHERE server_id = ?1",
         params![
-            clip(&beat.server_id),
+            beat.server_id,
             account_id,
             checked.outdated,
             checked.unreachable,
@@ -2690,10 +2705,10 @@ async fn heartbeat(
         ],
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !fleet::is_fleet(&db, beat.server_id.trim()) {
+    if !fleet::is_fleet(&db, &beat.server_id) {
         community::log_server(
             &db,
-            &clip(&beat.server_id),
+            &beat.server_id,
             account_id.as_deref(),
             beat.game_id.as_deref().map(str::trim).filter(|g| !g.is_empty()),
             &name,

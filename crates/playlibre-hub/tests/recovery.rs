@@ -199,3 +199,105 @@ fn security_changes_are_mailed() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(outbox.lock().unwrap().last().unwrap().1, "closed");
 }
+
+#[test]
+fn everything_moves_to_the_new_key() {
+    let path = std::env::temp_dir().join(format!("playlibre-moves-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let outbox: Outbox = Arc::default();
+    let options = HubOptions { mail: Mail::Outbox(outbox.clone()), ..Default::default() };
+    let running = start_with("127.0.0.1:0".parse().unwrap(), Some(&path), options).unwrap();
+    let hub = HubClient::new(&running.url());
+    let eve = [71u8; 32];
+    let old = player_id_of(&eve);
+    account(&hub, &outbox, &eve, "eve", "correct horse battery");
+    let old_number = playlibre_hub::user_id_of(&old).to_string();
+    assert_eq!(hub.profile(&old_number).unwrap().unwrap().name, "eve");
+
+    let owned = [
+        (
+            "serials",
+            "owner_id",
+            "INSERT INTO serials (item_id, serial, owner_id, time) VALUES ('hat', 1, ?1, 0)",
+        ),
+        (
+            "resale",
+            "seller_id",
+            "INSERT INTO resale (item_id, serial, seller_id, price, time) VALUES ('hat', 1, ?1, 5, 0)",
+        ),
+        (
+            "private_servers",
+            "owner_id",
+            "INSERT INTO private_servers (code, game_id, owner_id, name, created) VALUES ('abc', 'g', ?1, 'Mine', 0)",
+        ),
+        (
+            "purchases",
+            "seller_id",
+            "INSERT INTO purchases (buyer_id, seller_id, item_id, kind, amount, time) VALUES ('fan', ?1, 'pass-1', 'pass', 5, 0)",
+        ),
+        (
+            "purchases",
+            "buyer_id",
+            "INSERT INTO purchases (buyer_id, seller_id, item_id, kind, amount, time) VALUES (?1, 'shop', 'hat', 'item', 5, 0)",
+        ),
+        (
+            "follows",
+            "target",
+            "INSERT INTO follows (player_id, kind, target, time) VALUES ('fan', 'creator', ?1, 0)",
+        ),
+        ("blocks", "blocked_id", "INSERT INTO blocks (player_id, blocked_id, time) VALUES ('fan', ?1, 0)"),
+        (
+            "host_grants",
+            "host_id",
+            "INSERT INTO host_grants (game_id, host_id, granted_by, time) VALUES ('g', ?1, 'x', 0)",
+        ),
+    ];
+    let db = playlibre_hub::open_db(Some(&path)).unwrap();
+    for (_, _, sql) in owned {
+        db.execute(sql, [&old]).unwrap();
+    }
+    let (new, _) = hub.sign_out_everywhere(&eve, "eve", "correct horse battery", None, None).unwrap();
+    let new = player_id_of(&new);
+    let holds = |table: &str, column: &str, id: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1");
+        db.query_row(&sql, [id], |r| r.get(0)).unwrap()
+    };
+    for (table, column, _) in owned {
+        assert_eq!((holds(table, column, &old), holds(table, column, &new)), (0, 1), "{table}.{column}");
+    }
+    // Games know players by a number made from their key: both numbers find them.
+    for number in [old_number, playlibre_hub::user_id_of(&new).to_string()] {
+        assert_eq!(hub.profile(&number).unwrap().unwrap().player_id, new);
+    }
+
+    // What an older Hub left behind catches up when the Hub next starts.
+    for (table, column, _) in owned {
+        db.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"), [&old, &new]).unwrap();
+    }
+    db.execute("UPDATE moved SET whole = 0", []).unwrap();
+    drop(running);
+    drop(playlibre_hub::open_db(Some(&path)).unwrap());
+    for (table, column, _) in owned {
+        assert_eq!((holds(table, column, &old), holds(table, column, &new)), (0, 1), "{table}.{column}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_reset_code_allows_few_guesses_at_the_second_step() {
+    let (_running, hub, outbox) = hub();
+    let gus = [72u8; 32];
+    account(&hub, &outbox, &gus, "gus", "correct horse battery");
+    let (_, codes) = two_step_on(&hub, &gus);
+    hub.ask_reset("gus").unwrap();
+    let (_, code) = outbox.lock().unwrap().pop().unwrap();
+    let reset = |second: Option<&str>| hub.finish_reset("gus", &code, second, "a brand new phrase", None);
+    // Being asked for the second code uses up nothing.
+    for _ in 0..8 {
+        assert_eq!(reset(None).unwrap_err(), NEEDS_CODE);
+    }
+    let guesses =
+        (0..12).take_while(|_| !reset(Some("aaaaa-bbbbb")).unwrap_err().contains("run out")).count();
+    assert!((1..12).contains(&guesses), "{guesses}");
+    assert!(reset(Some(&codes[0])).is_err());
+}

@@ -326,3 +326,94 @@ fn group_games_are_shared_and_funds_pay_members() {
     drop(running);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_group_outlives_its_owners_account_and_sells_products() {
+    use playlibre_hub::{BuyProduct, PassAction, ProductChange, buy_product_message, product_message};
+    let path = std::env::temp_dir().join(format!("playlibre-group-owner-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let running = start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let hub = HubClient::new(&running.url());
+    let (alice, bo, cy, fan) = (Player::new(21), Player::new(22), Player::new(23), Player::new(24));
+    for (who, name) in [(&alice, "Alicia"), (&bo, "Bobo"), (&cy, "Cyrus"), (&fan, "Fanny")] {
+        who.claim(&hub, name);
+    }
+    let make = |who: &Player, name: &str, tag: &str| {
+        who.change(&hub, GroupAction::Create, "", |c| {
+            c.name = name.into();
+            c.tag = tag.into();
+        })
+        .unwrap()
+    };
+    let id = make(&alice, "Studio", "STU");
+    let alone = make(&alice, "Just me", "SOLO");
+    bo.change(&hub, GroupAction::Join, &id, |_| {}).unwrap();
+    cy.change(&hub, GroupAction::Join, &id, |_| {}).unwrap();
+    alice
+        .change(&hub, GroupAction::Role, &id, |c| {
+            c.other_id = cy.id.clone();
+            c.role = Some(GroupRole::Admin);
+        })
+        .unwrap();
+
+    let secret = new_secret();
+    let game = hub
+        .publish(&Publish {
+            game_id: None,
+            secret: secret.clone(),
+            title: "Obby".into(),
+            author: String::new(),
+            description: String::new(),
+            place: "{}".into(),
+            author_id: Some(bo.id.clone()),
+            author_signature: Some(sign(&bo.key, &publish_message(&secret))),
+            host_place: None,
+        })
+        .unwrap()
+        .game_id;
+    alice
+        .change(&hub, GroupAction::Permissions, &id, |c| {
+            c.other_id = bo.id.clone();
+            c.text = "games".into();
+        })
+        .unwrap();
+    bo.change(&hub, GroupAction::AddGame, &id, |c| c.other_id = game.clone()).unwrap();
+
+    // Whoever may change the group's games sells things in them, for the group.
+    let sell = |who: &Player| {
+        let mut c = ProductChange {
+            player_id: who.id.clone(),
+            action: PassAction::Add,
+            product_id: 0,
+            name: "Coins".into(),
+            about: String::new(),
+            price: 10,
+            time: who.tick(),
+            signature: String::new(),
+        };
+        c.signature = sign(&who.key, &product_message(&game, &c));
+        hub.change_product(&game, &c)
+    };
+    assert!(sell(&fan).is_err());
+    let coins = sell(&cy).unwrap()[0].product_id;
+    let db = playlibre_hub::open_db(Some(&path)).unwrap();
+    playlibre_hub::top_up(&db, &fan.id, 25, "pay_fan").unwrap();
+    let time = fan.tick();
+    let signature = sign(&fan.key, &buy_product_message(&fan.id, coins, 10, time));
+    hub.buy_product(&BuyProduct { player_id: fan.id.clone(), product_id: coins, price: 10, time, signature })
+        .unwrap();
+    let seller: String =
+        db.query_row("SELECT seller_id FROM purchases WHERE kind = 'product'", [], |r| r.get(0)).unwrap();
+    assert_eq!(seller, group_wallet(&id));
+
+    // Its owner leaves PlayLibre: the admin has it now.
+    hub.close_account(&alice.key).unwrap();
+    let page = cy.view(&hub, &id);
+    assert_eq!(page.members.iter().filter(|m| m.role == GroupRole::Owner).count(), 1);
+    assert!(page.members.iter().any(|m| m.player_id == cy.id && m.role == GroupRole::Owner));
+    let left: i64 =
+        db.query_row("SELECT COUNT(*) FROM groups WHERE group_id = ?1", [&alone], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    drop(running);
+    let _ = std::fs::remove_file(&path);
+}

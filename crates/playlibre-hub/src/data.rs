@@ -165,7 +165,8 @@ pub fn trade(
             r.get(0)
         })
         .map_err(internal)?;
-    if used + size as i64 > MAX_GAME_DATA {
+    // A full game may still remove keys.
+    if changes.iter().any(|c| c.value.is_some()) && used + size as i64 > MAX_GAME_DATA {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "this game has saved as much data as it can".into()));
     }
     let mut seq: i64 = db
@@ -451,4 +452,23 @@ pub(crate) async fn edit_data(
     }
     trade(&db, &game_id, i64::MAX, &[DataChange { store: e.store, key: e.key, value }])?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_game_can_still_remove_keys() {
+        let db = crate::open_db(None).unwrap();
+        db.execute(
+            "INSERT INTO game_data (game_id, store, key, value, size, seq) VALUES ('g', 's', 'k', '1', ?1, 1)",
+            params![MAX_GAME_DATA],
+        )
+        .unwrap();
+        let change = |value| [DataChange { store: "s".into(), key: "k".into(), value }];
+        assert!(trade(&db, "g", 1, &change(Some(serde_json::json!(2)))).is_err());
+        trade(&db, "g", 1, &change(None)).unwrap();
+        trade(&db, "g", 2, &change(Some(serde_json::json!(2)))).unwrap();
+    }
 }

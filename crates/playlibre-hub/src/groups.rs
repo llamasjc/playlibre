@@ -606,6 +606,37 @@ pub(crate) fn delete_group(db: &Connection, group_id: &str) -> rusqlite::Result<
     db.execute("DELETE FROM groups WHERE group_id = ?1", params![group_id])
 }
 
+/// The group's owner closed their account: the group and its funds go to
+/// whoever ranks highest in it, longest there first. A group with nobody
+/// else in it closes.
+pub(crate) fn owner_left(db: &Connection, group_id: &str, owner_id: &str) -> rusqlite::Result<()> {
+    let next: Option<String> = db
+        .query_row(
+            &format!(
+                "SELECT player_id FROM group_members m WHERE group_id = ?1 AND player_id <> ?2 AND NOT {}
+                 ORDER BY role DESC, joined, rowid LIMIT 1",
+                crate::owner::banned_sql("m.player_id")
+            ),
+            params![group_id, owner_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(next) = next else { return delete_group(db, group_id).map(|_| ()) };
+    db.execute(
+        "UPDATE group_members SET role = ?3 WHERE group_id = ?1 AND player_id = ?2",
+        params![group_id, next, GroupRole::Owner.rank()],
+    )?;
+    crate::follows::notify(
+        db,
+        &next,
+        "group",
+        group_id,
+        "You now own a group: its owner closed their account",
+        &format!("/group/{group_id}"),
+    );
+    Ok(())
+}
+
 fn check_names(
     db: &Connection,
     c: &GroupChange,

@@ -384,19 +384,18 @@ pub(crate) async fn remove_comment(
     Json(remove): Json<RemoveComment>,
 ) -> Result<StatusCode, Failed> {
     let db = db.lock().unwrap();
-    let found: Option<(String, Option<String>)> = db
+    let found: Option<(String, String)> = db
         .query_row(
-            "SELECT c.player_id, g.author_id FROM game_comments c LEFT JOIN games g ON g.game_id = c.game_id
-             WHERE c.comment_id = ?1",
+            "SELECT player_id, game_id FROM game_comments WHERE comment_id = ?1",
             params![comment_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(internal)?;
-    let Some((writer, author)) = found else {
+    let Some((writer, game_id)) = found else {
         return Err((StatusCode::NOT_FOUND, "there is no comment with that id".into()));
     };
-    if remove.player_id != writer && author.as_deref() != Some(remove.player_id.as_str()) {
+    if remove.player_id != writer && !crate::community::makes(&db, &game_id, &remove.player_id) {
         return Err((StatusCode::FORBIDDEN, "only its writer or the game's author can take it down".into()));
     }
     let message = remove_comment_message(&remove.player_id, comment_id, remove.time);

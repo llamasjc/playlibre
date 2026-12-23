@@ -231,8 +231,9 @@ fn creators_pick_hosts_and_hosts_follow_the_rules() {
     assert_eq!(gone.0, 410);
     assert!(gone.1.contains("creator"), "{}", gone.1);
 
-    // Let back, then a moderator shuts it down and bans hosting.
+    // Let back (and at once), then a moderator shuts it down and bans hosting.
     maker.manage(&hub, &game_id, grant(true, false)).unwrap();
+    hub.beat(&beat(&server, &secret, &game_id, Some(2))).unwrap();
     let moderate = |action, kind: &str, target: &str, who: &str| {
         let mut c = ModChange {
             moderator_id: boss.id.clone(),
