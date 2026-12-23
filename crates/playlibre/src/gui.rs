@@ -966,9 +966,9 @@ struct Memo {
     /// The parent each printed child had when its parent was printed, so
     /// that a child moving away reprints the parent it left.
     parents: foldhash::HashMap<InstanceId, InstanceId>,
-    /// Which tree the prints are of (its address), and how far into its
+    /// Which tree the prints are of (its epoch), and how far into its
     /// touched and moved logs they had read.
-    synced: Option<(usize, usize, usize)>,
+    synced: Option<(u64, usize, usize)>,
     sizes: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
@@ -1062,9 +1062,9 @@ fn print_one(
 /// every pass a full reprint in games that make and remove parts all the
 /// time.)
 fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
-    let at = (tree as *const InstanceTree as usize, tree.touched_len(), tree.arranged_len());
+    let at = (tree.touched_epoch(), tree.touched_len(), tree.arranged_len());
     let fresh = match m.synced {
-        Some((addr, read, moved_read)) if addr == at.0 && read <= at.1 && moved_read <= at.2 => {
+        Some((epoch, read, moved_read)) if epoch == at.0 && read <= at.1 && moved_read <= at.2 => {
             let (epoch, touched) = tree.touched_since(read);
             let (moved_epoch, moved) = tree.arranged_since(moved_read);
             if epoch != tree.touched_epoch()
@@ -1397,7 +1397,7 @@ pub fn draw(
     crate::gui_pieces::begin(ui.ctx(), {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut h = foldhash::fast::FixedState::with_seed(0x51).build_hasher();
-        (tree as *const InstanceTree as usize, FONTS.get(), painter.layer_id()).hash(&mut h);
+        (tree.touched_epoch(), FONTS.get(), painter.layer_id()).hash(&mut h);
         (boxes.typing, boxes.navigated, selected).hash(&mut h);
         [ui.ctx().pixels_per_point(), px].map(f32::to_bits).hash(&mut h);
         [area.min.x, area.min.y, area.max.x, area.max.y].map(f32::to_bits).hash(&mut h);
@@ -3117,6 +3117,50 @@ pub fn hotbar(ui: &egui::Ui, tree: &InstanceTree, tools: &[(InstanceId, bool)]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next game's screens are drawn anew, though its objects have the
+    /// numbers the last one's had and more happened in it already.
+    #[test]
+    fn nothing_of_the_last_game_stays_on_screen() {
+        let game = |say: &str, more: usize| {
+            let mut t = InstanceTree::new();
+            let screen = t.create(ClassKind::ScreenGui, "Screen").unwrap();
+            t.set_parent(screen, Some(t.workspace())).unwrap();
+            let label = t.create(ClassKind::TextLabel, "Label").unwrap();
+            let size = PropertyValue::UDim2(UDim2::new(0.5, 0.0, 0.5, 0.0));
+            t.set(label, Property::GuiSize, size).unwrap();
+            t.set(label, Property::Text, PropertyValue::String(say.into())).unwrap();
+            t.set_parent(label, Some(screen)).unwrap();
+            for _ in 0..more {
+                let part = t.create(ClassKind::Part, "Part").unwrap();
+                t.set_parent(part, Some(t.workspace())).unwrap();
+            }
+            t
+        };
+        let ctx = egui::Context::default();
+        let run = |tree: &InstanceTree| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                draw(ui, tree, tree.workspace(), ui.max_rect(), None, &mut TextBoxes::default());
+                crate::gui_pieces::check_fonts(ui.ctx());
+            });
+            crate::gui_pieces::merged(ctx.tessellate(out.shapes, out.pixels_per_point))
+        };
+        let mut tree = game("The game before", 0);
+        for _ in 0..5 {
+            run(&tree);
+        }
+        tree = game("Another", 50);
+        let shown = run(&tree);
+        MEMO.with_borrow_mut(|m| *m = Memo::default());
+        crate::gui_pieces::forget();
+        let fresh = run(&tree);
+        let corners = |made: &[(Rect, egui::Mesh)]| made.iter().map(|m| m.1.vertices.len()).sum::<usize>();
+        assert_eq!(corners(&shown), corners(&fresh));
+    }
 
     #[test]
     fn typewriter_text_and_text_cut_short() {
