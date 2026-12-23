@@ -50,6 +50,13 @@ pub trait System: Send + Sync + 'static {
 
     /// Returns the system's name.
     fn name(&self) -> DebugName;
+
+    /// The path of the function the system was made from, in every build
+    /// (unlike [`name`](Self::name)). Empty for other kinds of systems.
+    fn path(&self) -> &'static str {
+        ""
+    }
+
     /// Returns the [`TypeId`] of the underlying system type.
     #[inline]
     fn system_type(&self) -> TypeId {
