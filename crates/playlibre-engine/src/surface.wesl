@@ -257,7 +257,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var diffuse_occlusion = vec3(1.0);
         var specular_occlusion = 1.0;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION) {
-        let ssao = textureLoad(
+        let ssao = 1.0 - textureLoad(
             screen_space_ambient_occlusion_texture, vec2<i32>(in.position.xy - view.viewport.xy), 0i
         ).r;
         diffuse_occlusion = min(diffuse_occlusion, ssao_multibounce(ssao, base.rgb));

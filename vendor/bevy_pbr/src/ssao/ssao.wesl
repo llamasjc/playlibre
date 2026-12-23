@@ -11,6 +11,7 @@
 //! https://github.com/cdrinmatane/SSRT3
 
 import bevy_render::maths::fast_acos;
+import package::ssao::utils::{FADE_END, TILES_ACROSS, tile_start};
 
 import bevy_render::{
     view::View,
@@ -31,14 +32,16 @@ struct SsaoSettings {
     thickness: f32,
 }
 @group(0) @binding(5) var<uniform> settings: SsaoSettings;
+@group(0) @binding(6) var input_depth: texture_depth_2d;
+@group(0) @binding(7) var<storage, read> tiles: array<u32>;
 @group(1) @binding(0) var point_clamp_sampler: sampler;
 @group(1) @binding(1) var linear_clamp_sampler: sampler;
 @group(1) @binding(2) var<uniform> view: View;
 
 const FADE_START: f32 = 3.0;
-const FADE_END: f32 = 1.5;
 const CLOSEST: f32 = 1.3;
 const SECTORS: f32 = 6.0;
+const SLACK: f32 = 0.2;
 
 fn load_noise(pixel_coordinates: vec2<i32>) -> vec2<f32> {
     var index = textureLoad(hilbert_index_lut, pixel_coordinates % 64, 0).r;
@@ -112,21 +115,31 @@ fn cover(delta: vec3<f32>, view_vec: vec3<f32>, side: f32, n: f32, bitmask: u32)
     let ends = saturate(n - side * horizon * (1.0 / PI));
     let low = min(ends.x, ends.y);
     let high = max(ends.x, ends.y);
-    return insertBits(bitmask, 0xFFFFFFFFu, u32(low * SECTORS), u32(ceil((high - low) * SECTORS)));
+    return insertBits(bitmask, 0xFFFFFFFFu, u32(low * SECTORS), u32(ceil((high - low) * SECTORS - SLACK)));
+}
+
+fn depth_at(at: vec2<f32>) -> f32 {
+    return textureLoad(input_depth, vec2<i32>(at + view.viewport.xy), 0);
 }
 
 @compute
-@workgroup_size(8, 8, 1)
-fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let traced = vec2<u32>(global_id.x, global_id.y * 2u + (global_id.x & 1u));
+@workgroup_size(16, 8, 1)
+fn ssao(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let tile = tiles[group.y * TILES_ACROSS + group.x];
+    if tile == 0u {
+        return;
+    }
+    let traced = tile_start(tile) + vec2<u32>(local_id.x, local_id.y * 2u + (local_id.x & 1u));
     let pixel_coordinates = vec2<i32>(traced);
     if any(vec2<f32>(traced) >= view.viewport.zw) {
         return;
     }
 
-    var pixel_depth = textureLoad(preprocessed_depth, pixel_coordinates, 0).r;
+    var pixel_depth = depth_at(vec2<f32>(traced));
     if pixel_depth <= 0.0 {
-        textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(1.0, 0.0, 0.0, 0.0));
         return;
     }
     pixel_depth += 0.00001; // Avoid depth precision issues
@@ -137,7 +150,6 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let reach = sample_scale * view.viewport.z;
     let shown = saturate((reach - FADE_END) / (FADE_START - FADE_END));
     if shown <= 0.0 {
-        textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(1.0, 0.0, 0.0, 0.0));
         return;
     }
 
@@ -167,7 +179,7 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
             var s = (f32(step) + jitter) / f32(steps);
             s = max(s * s, CLOSEST / pixels); // https://github.com/GameTechDev/XeGTAO#sample-distribution
             let sample = s * sample_mul;
-            let mip = clamp(log2(s * pixels) - 3.3, 0.0, 5.0); // https://github.com/GameTechDev/XeGTAO#memory-bandwidth-bottleneck
+            let mip = clamp(log2(s * pixels) - 4.3, 0.0, 3.0); // https://github.com/GameTechDev/XeGTAO#memory-bandwidth-bottleneck
             let before = load_and_reconstruct_view_space_position(uv + sample, mip) - pixel_position;
             let after = load_and_reconstruct_view_space_position(uv - sample, mip) - pixel_position;
             bitmask = cover(before, view_vec, -1.0, n, bitmask);
@@ -176,6 +188,6 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
         occluded += countOneBits(bitmask);
     }
 
-    let visibility = max(1.0 - f32(occluded) / (f32(slices) * SECTORS), 0.03);
-    textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(mix(1.0, visibility, shown), 0.0, 0.0, 0.0));
+    let share = min(f32(occluded) / (f32(slices) * SECTORS), 0.97);
+    textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(share * shown, 0.0, 0.0, 0.0));
 }
