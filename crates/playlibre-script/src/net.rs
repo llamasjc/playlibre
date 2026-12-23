@@ -340,11 +340,13 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
         Json::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
         Json::String(s) => Value::String(lua.create_string(s)?),
         Json::Array(items) => {
-            let table = lua.create_table()?;
-            for (i, item) in items.iter().enumerate() {
-                table.raw_set(i + 1, decode(lua, item)?)?;
+            if items.iter().all(Json::is_number) {
+                let numbers = items.iter().map(|n| n.as_f64().unwrap_or(0.0));
+                return Ok(Value::Table(lua.create_sequence_from(numbers)?));
             }
-            Value::Table(table)
+            let values: Vec<Value> =
+                items.iter().map(|item| decode(lua, item)).collect::<mlua::Result<_>>()?;
+            Value::Table(lua.create_sequence_from(values)?)
         }
         Json::Object(map) => {
             if let Some(bits) = tagged(map, "$i").and_then(Json::as_u64) {
@@ -419,7 +421,7 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
                     None => Value::Nil,
                 });
             }
-            let table = lua.create_table()?;
+            let table = lua.create_table_with_capacity(0, map.len())?;
             for (k, v) in map {
                 table.raw_set(k.as_str(), decode(lua, v)?)?;
             }
