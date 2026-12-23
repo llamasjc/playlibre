@@ -39,7 +39,7 @@ const PATCHES: [Patch; 4] = [
         )],
     },
     Patch {
-        mark: "let hdr_color = textureSample(hdr_texture, hdr_sampler, in.uv);",
+        mark: "hdr_color = textureSample(hdr_texture, hdr_sampler, in.uv);",
         swaps: &[
             ("    output_rgb = powsafe(output_rgb.rgb, 1.0 / 2.2);\n", ""),
             (

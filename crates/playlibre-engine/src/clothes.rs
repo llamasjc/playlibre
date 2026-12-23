@@ -155,6 +155,10 @@ impl Shape {
             Shape::Chest => vec![(NormalId::Front, [0.0, 0.0, 1.0, 1.0])],
         }
     }
+
+    pub fn smallest_cut(self) -> f32 {
+        self.pieces().iter().map(|(_, [_, _, w, h])| w.abs().min(h.abs())).fold(1.0, f32::min)
+    }
 }
 
 #[cfg(test)]
