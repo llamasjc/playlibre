@@ -60,6 +60,23 @@ fn drift(tag: u32) -> vec2<f32> {
     return vec2(0.8, 0.6) * (x - 5.0 * floor(x / 5.0));
 }
 
+fn ripple(p: vec2<f32>, t: f32, fine: f32) -> vec2<f32> {
+    var slope = vec2(0.0);
+    let waves = array(
+        vec4(0.8, 0.6, 0.7, 1.1),
+        vec4(-0.45, 0.89, 1.3, 1.6),
+        vec4(0.96, -0.28, 2.3, 2.2),
+        vec4(-0.7, -0.71, 3.7, 2.9),
+    );
+    let q = p + 2.0 * sin(p.yx * vec2(0.13, 0.17) + t * 0.2);
+    for (var i = 0u; i < 4u; i++) {
+        let w = waves[i];
+        let a = select(0.08, 0.08 * fine, i >= 2u);
+        slope += w.xy * (a * cos(dot(w.xy, q) * w.z + t * w.w));
+    }
+    return slope;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
@@ -215,6 +232,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             metallic *= mr.b;
         }
 }
+
+        if (tag >> 24u) == 2u && N.y > 0.5 {
+            let fine = 1.0 / (1.0 + far * 0.03);
+            let speed = f32(tag & 0xfffu) / 400.0;
+            let slope = ripple(in.world_position.xz, globals.time * speed, fine) / (1.0 + far * 0.008);
+            N = normalize(N - vec3(slope.x, 0.0, slope.y));
+            rough = mix(0.2, rough, fine);
+            let edge = 1.0 - max(dot(N, V), 0.0);
+            let edge2 = edge * edge;
+            base.a = mix(base.a, 1.0, edge2 * edge2 * edge * 0.85);
+        }
 
         let roughness = lighting::perceptualRoughnessToRoughness(rough);
         let a2 = roughness * roughness;

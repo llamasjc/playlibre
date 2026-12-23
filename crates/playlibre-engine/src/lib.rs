@@ -85,6 +85,8 @@ mod shadow_hold;
 #[cfg(feature = "view")]
 pub mod skins;
 #[cfg(feature = "view")]
+mod sky;
+#[cfg(feature = "view")]
 pub mod sky_pictures;
 mod smooth;
 mod snap;
