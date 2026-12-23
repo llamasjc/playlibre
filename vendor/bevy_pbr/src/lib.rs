@@ -58,6 +58,7 @@ mod volumetric_fog;
 use bevy_color::{Color, LinearRgba};
 
 pub use atmosphere::*;
+pub use changes::ChangedMeshes;
 use bevy_light::{
     AmbientLight, DirectionalLight, PointLight, RectLight, ShadowFilteringMethod, SpotLight,
 };

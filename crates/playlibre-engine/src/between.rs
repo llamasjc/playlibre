@@ -187,6 +187,7 @@ pub(crate) fn build(app: &mut App) {
                 (bevy::pbr::update_previous_view_data, crate::moving::keep_previous)
                     .run_if(any_with_component::<bevy::core_pipeline::prepass::MotionVectorPrepass>),
                 crate::moving::place,
+                crate::moving::note_moved,
                 bevy::light::cascade::build_directional_light_cascades,
             )
                 .chain(),

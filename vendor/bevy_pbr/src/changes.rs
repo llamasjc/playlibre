@@ -180,6 +180,15 @@ pub struct ChangedMeshes {
 pub struct LastRead(Option<u32>);
 
 impl ChangedMeshes {
+    /// For a frame that only moved things.
+    pub fn only_moved(&mut self, moved: impl IntoIterator<Item = Entity>) {
+        self.changed.clear();
+        self.changed.extend(moved);
+        self.changed_frame = self.changed_frame.wrapping_add(1);
+        self.seen.clear();
+        self.seen_frame = self.seen_frame.wrapping_add(1);
+    }
+
     /// Whether the lists have everything that changed since `last`, which
     /// notes this frame. If not (it was the first frame, or one was left out),
     /// the caller has to look at every mesh.

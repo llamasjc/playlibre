@@ -24,7 +24,11 @@ const RUN: usize = 64;
 
 /// What moved since [`keep_previous`] last ran.
 #[derive(Resource, Default)]
-pub(crate) struct Moved(Vec<Entity>);
+pub(crate) struct Moved {
+    list: Vec<Entity>,
+    noted: usize,
+    kept: Vec<Entity>,
+}
 
 /// Takes the place of Bevy's own systems. (Their first run, at startup, is
 /// left as it is.)
@@ -107,10 +111,10 @@ pub(crate) fn place(
         let Ok((transform, mut global, children)) = tops.get_mut(entity) else { continue };
         let fresh = GlobalTransform::from(*transform);
         global.set_if_neq(fresh);
-        moved.0.push(entity);
+        moved.list.push(entity);
         below.extend(children.into_iter().flatten().map(|child| (*child, fresh)));
     }
-    moved.0.extend_from_slice(&found[roots..]);
+    moved.list.extend_from_slice(&found[roots..]);
     place_below(below, &mut nodes, &mut moved);
     // (Whichever order these come in, one placed before something above it
     // is placed again from there.)
@@ -133,7 +137,7 @@ fn place_below(below: &mut Vec<(Entity, GlobalTransform)>, nodes: &mut Query<Nod
         let Ok((transform, mut global, _, children)) = nodes.get_mut(entity) else { continue };
         let fresh = above.mul_transform(*transform);
         if global.set_if_neq(fresh) {
-            moved.0.push(entity);
+            moved.list.push(entity);
             below.extend(children.into_iter().flatten().map(|child| (*child, fresh)));
         }
     }
@@ -153,11 +157,25 @@ pub(crate) fn keep_previous(
     for (entity, global) in &new {
         commands.entity(entity).try_insert(PreviousGlobalTransform(global.affine()));
     }
-    for entity in moved.0.drain(..) {
+    let moved = &mut *moved;
+    std::mem::swap(&mut moved.list, &mut moved.kept);
+    moved.list.clear();
+    moved.noted = 0;
+    for &entity in &moved.kept {
         if let Ok((global, mut previous)) = meshes.get_mut(entity) {
             previous.set_if_neq(PreviousGlobalTransform(global.affine()));
         }
     }
+}
+
+/// For frames between.
+pub(crate) fn note_moved(mut moved: ResMut<Moved>, found: Option<ResMut<bevy::pbr::ChangedMeshes>>) {
+    let moved = &mut *moved;
+    if let Some(mut found) = found {
+        found.only_moved(moved.kept.iter().chain(&moved.list[moved.noted..]).copied());
+    }
+    moved.noted = moved.list.len();
+    moved.kept.clear();
 }
 
 type Boxed = (With<Aabb>, Without<NoFrustumCulling>, Without<NoAutoAabb>);
