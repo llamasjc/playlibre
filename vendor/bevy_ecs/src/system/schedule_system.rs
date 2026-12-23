@@ -55,6 +55,10 @@ where
         self.system.name()
     }
 
+    fn path(&self) -> &'static str {
+        self.system.path()
+    }
+
     #[inline]
     fn flags(&self) -> SystemStateFlags {
         self.system.flags()
@@ -140,6 +144,10 @@ where
 
     fn name(&self) -> DebugName {
         self.system.name()
+    }
+
+    fn path(&self) -> &'static str {
+        self.system.path()
     }
 
     #[inline]

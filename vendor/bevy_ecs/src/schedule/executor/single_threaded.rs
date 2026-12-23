@@ -1,6 +1,7 @@
 #[cfg(feature = "std")]
 use core::panic::AssertUnwindSafe;
 
+use alloc::vec::Vec;
 use fixedbitset::FixedBitSet;
 
 #[cfg(feature = "trace")]
@@ -24,6 +25,18 @@ use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
 
+/// Whether a [`SingleThreadedExecutor`] runs a system.
+#[derive(Clone, Copy)]
+pub enum Wanted {
+    /// Always.
+    Yes,
+    /// Never. It is still in the schedule, so the order of the others stays
+    /// the same.
+    No,
+    /// Only while this says so.
+    While(fn(&World) -> bool),
+}
+
 /// Runs the schedule using a single thread.
 ///
 /// Useful if you're dealing with a single-threaded environment, saving your threads for
@@ -38,6 +51,10 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
+    /// Tells by its [`path`](crate::system::System::path) whether a system runs.
+    choose: Option<fn(&'static str) -> Wanted>,
+    /// The systems that may run, in order.
+    wanted: Vec<(usize, Option<fn(&World) -> bool>)>,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -48,6 +65,14 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.evaluated_sets = FixedBitSet::with_capacity(set_count);
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
+        self.wanted.clear();
+        for (index, system) in schedule.systems.iter().enumerate() {
+            match self.choose.map_or(Wanted::Yes, |choose| choose(system.system.path())) {
+                Wanted::Yes => self.wanted.push((index, None)),
+                Wanted::No => {}
+                Wanted::While(when) => self.wanted.push((index, Some(when))),
+            }
+        }
     }
 
     fn run(
@@ -71,7 +96,11 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
-        for system_index in 0..schedule.systems.len() {
+        for at in 0..self.wanted.len() {
+            let (system_index, when) = self.wanted[at];
+            if when.is_some_and(|when| !when(world)) {
+                continue;
+            }
             let system = &mut schedule.systems[system_index].system;
 
             #[cfg(feature = "trace")]
@@ -159,7 +188,9 @@ impl SystemExecutor for SingleThreadedExecutor {
                 (f)(system);
             }
 
-            self.unapplied_systems.insert(system_index);
+            if system.has_deferred() {
+                self.unapplied_systems.insert(system_index);
+            }
         }
 
         if self.apply_final_deferred {
@@ -184,7 +215,17 @@ impl SingleThreadedExecutor {
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
+            choose: None,
+            wanted: Vec::new(),
         }
+    }
+
+    /// Runs only the systems that `choose` wants, asked by their
+    /// [`path`](crate::system::System::path).
+    pub const fn choosing(choose: fn(&'static str) -> Wanted) -> Self {
+        let mut executor = Self::new();
+        executor.choose = Some(choose);
+        executor
     }
 
     fn apply_deferred(

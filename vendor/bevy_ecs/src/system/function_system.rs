@@ -653,6 +653,10 @@ where
         self.system_meta.name.clone()
     }
 
+    fn path(&self) -> &'static str {
+        core::any::type_name::<F>()
+    }
+
     #[inline]
     fn flags(&self) -> SystemStateFlags {
         self.system_meta.flags
