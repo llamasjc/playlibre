@@ -58,6 +58,11 @@ usage:
       --net <weather>          joined over a bad network: stormy, awful or
                                <ms>/<jitter ms>/<loss %>
       --seconds <n>            how long to play (default 60)
+      --players <n>            that many pretend players join, play at random
+                               and lose their connections; checks that they
+                               all see the host's world
+      --steady                 with --players: nobody drops out or leaves
+      --seed <n>               with --players: another run of the dice
   playlibre bench <game>        play a game in a window and measure the frame
                                rate at each graphics level, saved as bench.txt
                                in the logs folder

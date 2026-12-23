@@ -37,6 +37,7 @@ mod browse_feel;
 mod buy_credits;
 #[cfg(feature = "app")]
 mod command;
+mod crowd_test;
 #[cfg(feature = "app")]
 mod debugging;
 #[cfg(feature = "app")]
