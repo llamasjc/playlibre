@@ -365,7 +365,7 @@ pub(crate) fn cluster_parts(
             continue;
         }
         if !meshes.get(&mesh.0).is_some_and(|m| m.count_vertices() <= MAX_VERTICES)
-            || part_meshes.as_ref().is_some_and(|m| mesh.0 == m.ball_far || mesh.0 == m.cylinder_far)
+            || part_meshes.as_ref().is_some_and(|m| m.is_rough(&mesh.0))
         {
             continue;
         }
