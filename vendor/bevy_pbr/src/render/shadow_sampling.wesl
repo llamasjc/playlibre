@@ -252,6 +252,27 @@ fn search_for_blockers_in_shadow_map(
     return sum.x / sum.y;
 }
 
+// PlayLibre: a 3x3 tent from four hardware taps, used in place of the
+// temporal filter.
+fn sample_shadow_map_tent(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
+    let size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let texel = 1.0 / size;
+    let uv = light_local * size;
+    var base = floor(uv + 0.5);
+    let s = uv.x + 0.5 - base.x;
+    let t = uv.y + 0.5 - base.y;
+    base = (base - 0.5) * texel;
+    let uw = vec2(3.0 - 2.0 * s, 1.0 + 2.0 * s);
+    let vw = vec2(3.0 - 2.0 * t, 1.0 + 2.0 * t);
+    let u = vec2((2.0 - s) / uw.x - 1.0, s / uw.y + 1.0);
+    let v = vec2((2.0 - t) / vw.x - 1.0, t / vw.y + 1.0);
+    var sum = uw.x * vw.x * sample_shadow_map_hardware(base + vec2(u.x, v.x) * texel, depth, array_index);
+    sum += uw.y * vw.x * sample_shadow_map_hardware(base + vec2(u.y, v.x) * texel, depth, array_index);
+    sum += uw.x * vw.y * sample_shadow_map_hardware(base + vec2(u.x, v.y) * texel, depth, array_index);
+    sum += uw.y * vw.y * sample_shadow_map_hardware(base + vec2(u.y, v.y) * texel, depth, array_index);
+    return sum * (1.0 / 16.0);
+}
+
 fn sample_shadow_map(
     light_local: vec2<f32>,
     depth: f32,
@@ -262,8 +283,7 @@ fn sample_shadow_map(
     @if(SHADOW_FILTER_METHOD_GAUSSIAN)
     return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)
-    return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true);
+    return sample_shadow_map_tent(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_HARDWARE_2X2)
     return sample_shadow_map_hardware(light_local, depth, array_index);
     @else
