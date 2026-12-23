@@ -692,6 +692,9 @@ impl Default for InstanceTree {
     }
 }
 
+/// Position and Orientation.
+type PosAndTurn = (Vec3, Vec3);
+
 impl InstanceTree {
     /// Creates a tree with a root and every service ([`ClassKind::SERVICES`]).
     /// None of them can be reparented or destroyed.
@@ -1647,6 +1650,18 @@ impl InstanceTree {
             (PropertyValue::Vec3(p), PropertyValue::Vec3(o)) => Some((*p, *o)),
             _ => None,
         }
+    }
+
+    /// [`revision`](Self::revision), [`still_revision`](Self::still_revision)
+    /// and [`pose`](Self::pose) with one look at the instance.
+    #[inline]
+    pub fn moved_to(&self, id: InstanceId) -> Option<(u64, u64, Option<PosAndTurn>)> {
+        let data = self.data(id).ok()?;
+        let pose = match (data.prop(Property::Position), data.prop(Property::Orientation)) {
+            (Some(PropertyValue::Vec3(p)), Some(PropertyValue::Vec3(o))) => Some((*p, *o)),
+            _ => None,
+        };
+        Some((data.revision, data.still, pose))
     }
 
     /// Sets Position and Orientation together, as two [`set`](Self::set)s would.

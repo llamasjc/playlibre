@@ -554,6 +554,18 @@ struct Shown {
     at: u32,
     /// The last frame it changed in.
     changed: Option<u64>,
+    /// The orientation it was last turned to, and the same as a rotation.
+    /// (Most of what moves every frame doesn't turn.)
+    turn: (playlibre_instance::Vec3, Quat),
+}
+
+impl Shown {
+    fn rotation(&mut self, orientation: playlibre_instance::Vec3) -> Quat {
+        if self.turn.0 != orientation {
+            self.turn = (orientation, crate::physics::orientation_quat(orientation));
+        }
+        self.turn.1
+    }
 }
 
 /// Hash maps with a fast hash, for ones looked up thousands of times a frame.
@@ -817,16 +829,18 @@ fn put_at(
     entity: Entity,
     mut transform: Mut<Transform>,
     pos: playlibre_instance::Vec3,
-    orientation: playlibre_instance::Vec3,
+    rotation: Quat,
     motion: &mut crate::between::Motion,
 ) {
-    let rotation = crate::physics::orientation_quat(orientation);
     let fresh = Transform { translation: to_bevy(pos), rotation, scale: transform.scale };
     if *transform != fresh {
         motion.note_move(entity, *transform);
         *transform = fresh;
     }
 }
+
+type PartsWhole<'w, 's> = Query<'w, 's, PartPieces, crate::clusters::Parts>;
+type PartsPlaced<'w, 's> = Query<'w, 's, &'static mut Transform, crate::clusters::Parts>;
 
 /// Mirrors workspace parts onto entities, reading only the ones that
 /// changed, came or went, as the tree's logs tell.
@@ -835,7 +849,7 @@ fn sync_parts(
     engine: NonSend<EngineState>,
     mut entities: ResMut<PartEntities>,
     mut commands: Commands,
-    mut parts: Query<PartPieces, crate::clusters::Parts>,
+    mut parts: ParamSet<(PartsWhole, PartsPlaced)>,
     cameras: Query<ViewCamera, MainCamera>,
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
@@ -936,22 +950,22 @@ fn sync_parts(
     if !anew {
         let (_, touched) = tree.touched_since(sync.read);
         let PartEntities(spawned, seen) = &mut *entities;
+        let mut moving = parts.p1();
         for id in touched {
             if let Some(shown) = seen.get_mut(id) {
-                let revision = tree.revision(*id).unwrap_or(0);
+                let (revision, still, pose) = tree.moved_to(*id).unwrap_or_default();
                 if shown.revision == revision {
                     continue;
                 }
                 shown.changed = Some(sync.frames);
                 // Only moved, as nearly all that change do: done here.
-                if shown.still.is_some()
-                    && shown.still == tree.still_revision(*id).ok()
-                    && let Some((pos, orientation)) = tree.pose(*id)
-                    && let Ok((t, ..)) = parts.get_mut(shown.entity)
+                if shown.still == Some(still)
+                    && let Some((pos, orientation)) = pose
+                    && let Ok(t) = moving.get_mut(shown.entity)
                     && sync.spots.moved(*id, &mut shown.at, to_bevy(pos))
                 {
                     shown.revision = revision;
-                    put_at(shown.entity, t, pos, orientation, &mut motion);
+                    put_at(shown.entity, t, pos, shown.rotation(orientation), &mut motion);
                 } else if once.insert(*id) {
                     work.push(*id);
                 }
@@ -1119,6 +1133,7 @@ fn sync_parts(
     sync.arranged_read = tree.arranged_len();
     VIEW_FILLING.store(sync.pending, std::sync::atomic::Ordering::Relaxed);
 
+    let mut parts = parts.p0();
     for id in work.drain(..) {
         let revision = tree.revision(id).unwrap_or(0);
         let still = tree.still_revision(id).ok();
@@ -1138,7 +1153,7 @@ fn sync_parts(
             if shown.revision != revision {
                 shown.revision = revision;
                 let (pos, orientation) = tree.pose(id).unwrap_or_default();
-                put_at(shown.entity, t, pos, orientation, &mut motion);
+                put_at(shown.entity, t, pos, shown.rotation(orientation), &mut motion);
             }
             continue;
         }
@@ -1178,7 +1193,8 @@ fn sync_parts(
         let look = if drawn == size { mesh_look(&tree, id) } else { None };
         // (A mesh object in it can change or leave without the part changing.)
         let still = still.filter(|_| drawn == size && look.is_none());
-        let shown = |entity: Entity, changed| Shown { revision, still, entity, at: 0, changed };
+        let turn = (orientation, crate::physics::orientation_quat(orientation));
+        let shown = |entity: Entity, changed| Shown { revision, still, entity, at: 0, changed, turn };
         if let Some(look) = look {
             let stretched = to_bevy(size).max(Vec3::splat(0.01)) * look.scale;
             let mut scale = stretched;
