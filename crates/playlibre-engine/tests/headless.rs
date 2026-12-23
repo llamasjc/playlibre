@@ -104,6 +104,53 @@ fn particle_emitters_send_out_particles_and_bursts() {
 }
 
 #[test]
+fn far_emitters_start_when_they_or_the_camera_come_near() {
+    let mut app = app_with(
+        r#"
+        local function far(name, x)
+            local p = Instance.new("Part", workspace)
+            p.Name = name
+            p.Anchored = true
+            p.Position = Vector3.new(x, 5, 0)
+            return p
+        end
+        local pooled = far("Pooled", 5000)
+        Instance.new("ParticleEmitter", Instance.new("Attachment", pooled)).Rate = 600
+        Instance.new("ParticleEmitter", far("Still", -5000)).Rate = 600
+        task.wait(0.5)
+        pooled.Position = Vector3.new(0, 5, 0)
+        task.wait(0.5)
+        pooled:Destroy()
+        "#,
+    );
+    app.add_plugins(bevy::asset::AssetPlugin::default());
+    app.init_asset::<Mesh>().init_asset::<StandardMaterial>();
+    app.add_plugins(playlibre_engine::effects::EffectsPlugin);
+    let rig = playlibre_engine::view::CameraRig::default();
+    let camera = app.world_mut().spawn((rig, GlobalTransform::default())).id();
+    let count = |app: &App| playlibre_engine::effects::particle_count(app.world());
+    for _ in 0..25 {
+        app.update();
+    }
+    assert_eq!(count(&app), 0);
+    let mut frames = 25;
+    while count(&app) == 0 && frames < 60 {
+        app.update();
+        frames += 1;
+    }
+    assert!(frames <= 33, "the moved one started after {frames} frames");
+    for _ in 0..60 {
+        app.update();
+    }
+    assert_eq!(count(&app), 0);
+    *app.world_mut().get_mut::<GlobalTransform>(camera).unwrap() =
+        GlobalTransform::from_xyz(-5000.0, 5.0, 0.0);
+    app.update();
+    app.update();
+    assert!(count(&app) > 0);
+}
+
+#[test]
 fn a_part_moved_into_view_shows_at_once() {
     let mut app = app_with(
         r#"

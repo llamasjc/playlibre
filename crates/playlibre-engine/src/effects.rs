@@ -664,6 +664,37 @@ fn between(rng: &mut u64, (lo, hi): (f32, f32)) -> f32 {
 struct Emitters {
     all: bevy::platform::collections::HashMap<InstanceId, Emitter>,
     frame: u32,
+    /// The emitters of each class, with when to look at each again.
+    lists: [(Vec<InstanceId>, Vec<Wait>); EMITTERS.len()],
+    eye: Vec3,
+    /// How far the camera has gone.
+    gone: f32,
+}
+
+const EMITTERS: [ClassKind; 4] =
+    [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles];
+
+/// An emitter out of reach with nothing in the air is left alone until the
+/// camera could have come near it, what it is on changes, or this many
+/// frames (more for some, so they aren't all looked at in one).
+const FAR_FRAMES: u32 = 16;
+
+#[derive(Clone, Copy, Default)]
+struct Wait {
+    frame: u32,
+    gone: f32,
+    /// What it is on, and the part that is on if it is an attachment, with
+    /// their revisions.
+    on: [Option<(InstanceId, u64)>; 2],
+}
+
+impl Wait {
+    fn on(tree: &InstanceTree, id: InstanceId) -> [Option<(InstanceId, u64)>; 2] {
+        let above = |id| tree.parent(id).ok().flatten().map(|p| (p, tree.revision(p).unwrap_or(0)));
+        let on = above(id);
+        let attached = on.filter(|(p, _)| tree.class(*p) == Ok(ClassKind::Attachment));
+        [on, attached.and_then(|(p, _)| above(p))]
+    }
 }
 
 fn linear(c: Vec3) -> LinearRgba {
@@ -782,8 +813,28 @@ fn update_particles(
     let emitters = &mut *emitters;
     emitters.frame = emitters.frame.wrapping_add(1);
     let now = emitters.frame;
-    for class in [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles] {
-        for id in tree.descendants_of_class(tree.workspace(), class) {
+    if let Some(eye) = eye {
+        emitters.gone += eye.distance(emitters.eye);
+        emitters.eye = eye;
+    }
+    let gone = emitters.gone;
+    let mut rearranged = false;
+    for (class, (ids, waits)) in EMITTERS.into_iter().zip(&mut emitters.lists) {
+        let found = tree.descendants_of_class(tree.workspace(), class);
+        if *ids != found {
+            *ids = found;
+            waits.clear();
+            waits.resize(ids.len(), Wait::default());
+            rearranged = true;
+        }
+        for (at, (&id, wait)) in ids.iter().zip(waits).enumerate() {
+            if gone < wait.gone
+                && now < wait.frame
+                && !bursts.contains_key(&id)
+                && wait.on == Wait::on(&tree, id)
+            {
+                continue;
+            }
             let emitter = emitters.all.entry(id).or_insert_with(|| Emitter::new(id));
             emitter.seen = now;
             let enabled = tree.get_bool(id, Property::Enabled) == Some(true);
@@ -817,7 +868,8 @@ fn update_particles(
                 Some((was, _)) if raw_dt > 0.0 => (centre - was) / raw_dt,
                 _ => Vec3::ZERO,
             };
-            let near = eye.is_none_or(|e| e.distance_squared(centre) < reach * reach);
+            let far = eye.map_or(0.0, |e| e.distance(centre) - reach);
+            let near = eye.is_none() || far < 0.0;
             let mut count = if near { burst as usize } else { 0 };
             if enabled && near {
                 *carry += s.rate.max(0.0) * share * dt;
@@ -835,6 +887,14 @@ fn update_particles(
                 _ => None,
             };
             if particles.is_empty() && count == 0 {
+                if !near {
+                    *last = None;
+                    *wait = Wait {
+                        frame: now + FAR_FRAMES + at as u32 % FAR_FRAMES,
+                        gone: gone + far,
+                        on: Wait::on(&tree, id),
+                    };
+                }
                 continue;
             }
             let book = if own.is_some() { s.flipbook } else { Flipbook::NONE };
@@ -928,6 +988,9 @@ fn update_particles(
                 }
             });
         }
+    }
+    if !rearranged {
+        return;
     }
     // Emitters that are gone take their particles with them.
     emitters.all.retain(|_, emitter| {
