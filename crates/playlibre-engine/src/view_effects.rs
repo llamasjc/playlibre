@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
-use bevy::post_process::dof::{DepthOfField, DepthOfFieldMode};
+use bevy::post_process::dof::{BlurZones, DepthOfField, DepthOfFieldMode};
 use bevy::prelude::*;
 use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
@@ -193,15 +193,18 @@ fn kept_effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
         .collect()
 }
 
+/// How many pixels wide full blur is, in a view 1080 pixels high.
 const FULL_BLUR: f32 = 32.0;
-const VIEW_HEIGHT: f32 = 1080.0;
-const SENSOR_HEIGHT: f32 = 0.01866;
-const FOCAL_LENGTH: f32 = 0.5 * SENSOR_HEIGHT / 0.7;
 
+/// What is blurred: things nearer than `near_end` and farther than
+/// `far_start` studs, and how many pixels wide the blur gets there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlurLook {
-    pub focus: f32,
-    pub f_stops: f32,
+    pub near_end: f32,
+    pub near: f32,
+    pub far_start: f32,
+    pub far: f32,
+    /// The widest blur, in pixels.
     pub widest: f32,
 }
 
@@ -211,32 +214,41 @@ pub fn blur_look(tree: &InstanceTree) -> Option<BlurLook> {
         .map(|id| kept_number(tree, *id, "Size", 24.0).clamp(0.0, 56.0))
         .fold(0.0, f32::max);
     if blur >= 0.5 {
-        return Some(BlurLook { focus: 0.0, f_stops: 0.01, widest: blur });
+        // Everything, as wide in every view.
+        return Some(BlurLook {
+            near_end: 0.0,
+            near: 0.0,
+            far_start: 0.0,
+            far: f32::MAX.sqrt(),
+            widest: blur,
+        });
     }
     let id = *kept_effects(tree, ClassKind::DepthOfFieldEffect).first()?;
     let focus = kept_number(tree, id, "FocusDistance", 0.05).clamp(0.0, 200.0);
+    // Nothing is blurred this far to both sides of the focus.
     let radius = kept_number(tree, id, "InFocusRadius", 10.0).clamp(0.0, 50.0);
-    let far = kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
-    let near = kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0);
-    let widest = FULL_BLUR * far.max(near);
-    if widest < 0.5 {
-        return None;
-    }
-    let focus = (focus + radius * 0.5).max(1.0);
-    let far_blur = (FULL_BLUR * far).max(0.25);
-    let f_stops =
-        VIEW_HEIGHT * FOCAL_LENGTH * FOCAL_LENGTH / (SENSOR_HEIGHT * far_blur * (focus - FOCAL_LENGTH));
-    Some(BlurLook { focus, f_stops: f_stops.max(0.01), widest })
+    let far = FULL_BLUR * kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
+    let near_end = (focus - radius).max(0.0);
+    let near = if near_end > 0.0 {
+        FULL_BLUR * kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let widest = far.max(near);
+    (widest >= 0.5).then_some(BlurLook { near_end, near, far_start: focus + radius, far, widest })
 }
 
 fn depth_of_field(look: BlurLook) -> DepthOfField {
     DepthOfField {
         mode: DepthOfFieldMode::Gaussian,
-        focal_distance: look.focus,
-        sensor_height: SENSOR_HEIGHT,
-        aperture_f_stops: look.f_stops,
         max_circle_of_confusion_diameter: look.widest,
-        max_depth: f32::INFINITY,
+        zones: Some(BlurZones {
+            near_end: look.near_end,
+            near_diameter: look.near,
+            far_start: look.far_start,
+            far_diameter: look.far,
+        }),
+        ..default()
     }
 }
 

@@ -22,6 +22,11 @@
 ///
 /// Returns the resulting color of the fragment.
 fn gaussian_blur(color_texture: texture_2d<f32>, color_texture_sampler: sampler, frag_coord: vec4<f32>, coc: f32, frag_offset: vec2<f32>) -> vec4<f32> {
+    // In focus: the weights of all other texels would come out as nothing.
+    if coc < 0.5 {
+        return vec4(textureLoad(color_texture, vec2<i32>(frag_coord.xy), 0).rgb, 1.0);
+    }
+
     // Usually σ (the standard deviation) is half the radius, and the radius is
     // half the CoC. So we multiply by 0.25.
     let sigma = coc * 0.25;

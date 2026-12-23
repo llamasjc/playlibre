@@ -56,12 +56,15 @@ struct DepthOfFieldParams {
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
+    /// 1 to blur by `zones` in place of the lens.
+    zoned: u32,
     /// Padding.
     pad_a: u32,
     /// Padding.
     pad_b: u32,
-    /// Padding.
-    pad_c: u32,
+
+    /// Where the near blur ends, how wide it gets, where the far blur starts and how wide it gets.
+    zones: vec4<f32>,
 }
 
 /// The first bokeh pass outputs to two render targets. We declare them here.
@@ -123,6 +126,15 @@ fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
     let frag_coord = vec2<i32>(floor(in_frag_coord.xy));
     let raw_depth = textureLoad(depth_texture, frag_coord, 0);
     let depth = min(-depth_ndc_to_view_z(raw_depth), dof_params.max_depth);
+
+    if dof_params.zoned != 0u {
+        // (The sky is endlessly far, so nothing here may multiply by the depth.)
+        let zones = dof_params.zones;
+        let near = zones.y * saturate(zones.x / max(depth, EPSILON) - 1.0);
+        let far = zones.w * saturate(1.0 - zones.z / max(depth, EPSILON));
+        let height = f32(textureDimensions(color_texture_a).y);
+        return min(max(near, far) * height / 1080.0, max_coc_diameter);
+    }
 
     // Calculate the circle of confusion.
     //

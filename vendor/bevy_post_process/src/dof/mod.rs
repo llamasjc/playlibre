@@ -27,7 +27,7 @@ use bevy_ecs::{
     schedule::IntoScheduleConfigs as _,
     system::{Commands, Query, Res, ResMut},
 };
-use bevy_math::ops;
+use bevy_math::{ops, Vec4};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -114,6 +114,24 @@ pub struct DepthOfField {
     /// this value can be used to essentially adjust how "far away" the skybox
     /// or background are.
     pub max_depth: f32,
+
+    /// Blurs by distance alone in place of the lens above.
+    pub zones: Option<BlurZones>,
+}
+
+/// Two parts of the view that are blurred, with a sharp one between them.
+/// The diameters are for a view 1080 pixels high.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Reflect)]
+#[reflect(Default, Clone, PartialEq)]
+pub struct BlurZones {
+    /// Everything nearer than this is blurred.
+    pub near_end: f32,
+    /// How wide the blur gets right at the camera.
+    pub near_diameter: f32,
+    /// Everything farther than this is blurred.
+    pub far_start: f32,
+    /// How wide the blur gets far away.
+    pub far_diameter: f32,
 }
 
 /// Controls the appearance of the effect.
@@ -162,12 +180,13 @@ pub struct DepthOfFieldUniform {
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
+    /// 1 to blur by `zones` (near end, near diameter, far start, far diameter).
+    zoned: u32,
     /// Padding.
     pad_a: u32,
     /// Padding.
     pad_b: u32,
-    /// Padding.
-    pad_c: u32,
+    zones: Vec4,
 }
 
 /// A key that uniquely identifies depth of field pipelines.
@@ -315,6 +334,7 @@ impl Default for DepthOfField {
             sensor_height: physical_camera_default.sensor_height,
             max_circle_of_confusion_diameter: 64.0,
             max_depth: f32::INFINITY,
+            zones: None,
             mode: DepthOfFieldMode::default(),
         }
     }
@@ -698,9 +718,12 @@ fn extract_depth_of_field_settings(
                     / (depth_of_field.sensor_height * depth_of_field.aperture_f_stops),
                 max_circle_of_confusion_diameter: depth_of_field.max_circle_of_confusion_diameter,
                 max_depth: depth_of_field.max_depth,
+                zoned: u32::from(depth_of_field.zones.is_some()),
                 pad_a: 0,
                 pad_b: 0,
-                pad_c: 0,
+                zones: depth_of_field.zones.map_or(Vec4::ZERO, |z| {
+                    Vec4::new(z.near_end, z.near_diameter, z.far_start, z.far_diameter)
+                }),
             },
         ));
     }
