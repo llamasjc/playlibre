@@ -38,10 +38,14 @@ const SLOW_STEP: f32 = 0.002;
 const QUICK_STEP: f32 = 0.0012;
 /// How much longer than the usual time between game frames glides last.
 const SPARE: f32 = 1.2;
-const WORTH: f32 = 0.2;
-/// Seconds in which what a frame between took is mostly forgotten while
-/// none are drawn.
-const LOOK_AGAIN: f32 = 10.0;
+/// How much less time a frame has to take the other way to change to it.
+const WORTH: f32 = 0.05;
+/// Seconds between tries of the other way, at first and after many that
+/// changed nothing, and how long one lasts.
+const LOOK_AGAIN: (f32, f32) = (0.5, 8.0);
+const TRY: f32 = 0.1;
+/// Game frames left out of a try, as things settle.
+const SETTLE: u32 = 3;
 const SLOW_SCREEN: f32 = 0.012;
 /// How long to wait for a step when nothing moves before looking for input
 /// and drawing again.
@@ -72,6 +76,75 @@ impl Rider {
         let (shown, turn) = self.blend.at(a);
         let turn = if self.turns { turn } else { Quat::IDENTITY };
         (to_bevy(shown) + turn * self.offset, turn * self.rotation)
+    }
+}
+
+/// Whether drawing frames between makes for more frames than drawing only
+/// game frames: found by trying the other way now and then.
+struct Choice {
+    on: bool,
+    trying: bool,
+    /// Seconds since a try began or ended, and game frames.
+    since: f32,
+    games: u32,
+    /// Time and frames in the try.
+    took: f32,
+    frames: f32,
+    /// Mean time of a frame out of tries.
+    usual: f32,
+    /// Seconds to the next try.
+    wait: f32,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            on: false,
+            trying: false,
+            since: 0.0,
+            games: 0,
+            took: 0.0,
+            frames: 0.0,
+            usual: 0.0,
+            wait: LOOK_AGAIN.0,
+        }
+    }
+}
+
+impl Choice {
+    /// A game frame and the frames between after it took `took` seconds.
+    fn note(&mut self, took: f32, frames: u32) {
+        self.since += took;
+        self.games += 1;
+        if self.trying {
+            if self.games > SETTLE {
+                self.took += took;
+                self.frames += frames as f32;
+            }
+            if self.since > TRY && self.frames > 0.0 {
+                self.trying = false;
+                let (usual, tried) = (self.usual, self.took / self.frames);
+                if tried < usual * (1.0 - WORTH) {
+                    self.usual = tried;
+                    self.wait = LOOK_AGAIN.0;
+                } else {
+                    self.on = !self.on;
+                    self.wait = (self.wait * 2.0).min(LOOK_AGAIN.1);
+                }
+                (self.since, self.games) = (0.0, 0);
+            }
+            return;
+        }
+        if self.games > SETTLE {
+            let each = took / frames as f32;
+            let share = (took / TRY).min(1.0).max(1.0 / (self.games - SETTLE) as f32);
+            self.usual += (each - self.usual) * share;
+        }
+        if self.since > self.wait && self.games > SETTLE * 2 {
+            self.on = !self.on;
+            self.trying = true;
+            (self.since, self.games, self.took, self.frames) = (0.0, 0, 0.0, 0.0);
+        }
     }
 }
 
@@ -143,6 +216,7 @@ struct Pace {
     /// What a game frame keeps the main thread busy for, not waiting for the
     /// one before to be drawn.
     busy: f32,
+    choice: Choice,
     /// How long the last frame waited for the step.
     waited: f32,
     drawn: u32,
@@ -188,6 +262,7 @@ pub(crate) fn build(app: &mut App) {
             game_cost: 0.0,
             between_cost: 0.0,
             busy: 0.0,
+            choice: Choice::default(),
             waited: 0.0,
             drawn: 0,
             period: 0.0,
@@ -331,16 +406,13 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let limit = if was_aside { QUICK_STEP } else { SLOW_STEP };
     let aside = allowed_now && pace.step_cost > limit && crate::aside::possible();
     {
-        // Only worth it where the main thread takes clearly longer over a
-        // game frame than a frame between takes to be drawn.
+        if allowed_now && !aside && !was_aside && since < 0.1 {
+            pace.choice.note(since, drawn + 1);
+        }
         let extra = (pace.busy - pace.between_cost).max(0.0);
         let gap = if aside { TICK } else { gap(extra) };
         let mut motion = world.resource_mut::<Motion>();
-        motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && extra > pace.busy * WORTH));
-        if !motion.on {
-            // Looked at again now and then.
-            pace.between_cost *= (-since_game / LOOK_AGAIN).exp();
-        }
+        motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && pace.choice.on));
         motion.gone = if motion.length > 0.0 { (since / motion.length).min(1.0) } else { 1.0 };
         motion.aside = aside;
         motion.riders.clear();
@@ -763,6 +835,27 @@ mod tests {
         assert_eq!(moved(&mut world, part, 40.0), 40.0);
         world.resource_mut::<Motion>().on = false;
         assert_eq!(moved(&mut world, part, 41.0), 41.0);
+    }
+
+    fn played(choice: &mut Choice, seconds: f32, game: f32, between: f32) -> f32 {
+        let (mut t, mut on) = (0.0, 0.0);
+        while t < seconds {
+            let drawn = if choice.on { ((TICK / 4.0 - game) / between) as u32 } else { 0 };
+            let took = game + drawn as f32 * between;
+            on += if choice.on { took } else { 0.0 };
+            t += took;
+            choice.note(took, drawn + 1);
+        }
+        on / t
+    }
+
+    #[test]
+    fn frames_between_are_drawn_where_they_make_for_more_frames() {
+        let mut choice = Choice::default();
+        assert!(played(&mut choice, 30.0, 0.001, 0.0005) > 0.95);
+        played(&mut choice, 10.0, 0.0005, 0.0007);
+        assert!(played(&mut choice, 30.0, 0.0005, 0.0007) < 0.05);
+        assert!(played(&mut choice, 30.0, 0.0005, 0.00049) < 0.05);
     }
 
     #[test]
