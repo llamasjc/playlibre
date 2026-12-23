@@ -10,6 +10,8 @@ use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::input::touch::TouchInput;
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::pipelined_rendering::DrawOnMainThread;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PresentMode, PrimaryWindow};
 use web_time::{Duration, Instant};
@@ -276,11 +278,19 @@ fn draw_between(world: &mut World, pace: &mut Pace) {
     if let Some(time) = world.get_resource::<bevy::time::TimeReceiver>() {
         let _ = time.0.try_recv();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        world.get_resource_or_init::<DrawOnMainThread>().0 = true;
+    }
     world.run_schedule(Between);
 }
 
 fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     pace.was_between = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(mut here) = world.get_resource_mut::<DrawOnMainThread>() {
+        here.0 = false;
+    }
     let drawn = std::mem::take(&mut pace.drawn);
     world.resource_mut::<BetweenTime>().0 = (drawn > 0).then_some(pace.between_cost);
     pace.game = now;

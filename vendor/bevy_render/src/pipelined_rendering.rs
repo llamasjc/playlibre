@@ -10,6 +10,7 @@ use bevy_ecs::{
     schedule::MainThreadExecutor,
     world::{Mut, World},
 };
+use bevy_platform::cell::SyncCell;
 use bevy_tasks::ComputeTaskPool;
 
 use crate::RenderApp;
@@ -21,12 +22,17 @@ use crate::RenderApp;
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, AppLabel, Default)]
 pub struct RenderExtractApp;
 
+/// Whether the next frame is drawn on the main thread.
+#[derive(Resource, Default)]
+pub struct DrawOnMainThread(pub bool);
+
 /// Channels used by the main app to send and receive the render app.
 #[derive(Resource)]
 pub struct RenderAppChannels {
     app_to_render_sender: Sender<SubApp>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
+    kept: SyncCell<Option<SubApp>>,
     /// Pumped during shutdown so the render app's main-thread tasks can finish.
     main_thread_executor: MainThreadExecutor,
 }
@@ -45,6 +51,7 @@ impl RenderAppChannels {
             app_to_render_sender,
             render_to_app_receiver,
             render_app_in_render_thread: false,
+            kept: SyncCell::new(None),
             main_thread_executor,
         }
     }
@@ -224,7 +231,8 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             // while we wait for the render world to be received.
             // (PlayLibre: it has mostly been sent back by now. Waiting like this
             // wakes another thread up even then.)
-            let render_app = render_channels.try_recv().or_else(|| {
+            let kept = render_channels.kept.get().take();
+            let render_app = kept.or_else(|| render_channels.try_recv()).or_else(|| {
                 ComputeTaskPool::get()
                     .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
                         s.spawn(async { render_channels.recv().await });
@@ -235,7 +243,12 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             if let Some(mut render_app) = render_app {
                 render_app.extract(world);
 
-                render_channels.send_blocking(render_app);
+                if world.get_resource::<DrawOnMainThread>().is_some_and(|here| here.0) {
+                    render_app.update();
+                    *render_channels.kept.get() = Some(render_app);
+                } else {
+                    render_channels.send_blocking(render_app);
+                }
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());
