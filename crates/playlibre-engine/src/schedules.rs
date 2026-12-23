@@ -6,8 +6,10 @@
 //! kept those threads from the few big systems that do share their work out.
 //! Such systems still use every thread from here.
 
-use bevy::app::{FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate};
+use bevy::app::{FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, TransformGizmoRenderStep};
+use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::schedule::{Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor};
+use bevy::gizmos::frustum::FrustumGizmoSystems;
 use bevy::prelude::*;
 use bevy::render::renderer::RecordInOrder;
 use bevy::render::{ExtractSchedule, RenderApp};
@@ -30,6 +32,13 @@ pub(crate) fn build_update(app: &mut App) {
 }
 
 pub(crate) fn build(app: &mut App) {
+    // The handles to drag things by and the outlines of a camera's view are
+    // never shown: PlayLibre draws its own. They came after everything else in
+    // PostUpdate, one after the other.
+    for set in [TransformGizmoRenderStep.intern(), FrustumGizmoSystems.intern()] {
+        // (An error means that they aren't there.)
+        let _ = app.remove_systems_in_set(PostUpdate, set, RemoveSystemsOnly);
+    }
     let main = app.main_mut();
     on_one_thread(main, First);
     on_one_thread(main, PreUpdate);
