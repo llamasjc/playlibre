@@ -676,7 +676,11 @@ impl PrepassPipeline {
                 ..default()
             },
             depth_stencil: Some(DepthStencilState {
-                format: CORE_3D_DEPTH_FORMAT,
+                format: if mesh_key.contains(MeshPipelineKey::SHORT_SHADOW_MAP) {
+                    crate::SHORT_SHADOW_MAP_FORMAT
+                } else {
+                    CORE_3D_DEPTH_FORMAT
+                },
                 depth_write_enabled: Some(true),
                 depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState {

@@ -71,6 +71,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let eye = view.world_position;
     let dir = normalize(in.world_position.xyz - eye);
     let c = flat_layer(eye, dir);
+    if c.a <= 0.0 {
+        discard;
+    }
     var colour = c.rgb;
 @if(TONEMAP_IN_SHADER) {
     colour = tone_mapping(vec4<f32>(colour, 1.0), view.color_grading).rgb;
