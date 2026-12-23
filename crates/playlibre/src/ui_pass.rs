@@ -2,11 +2,11 @@
 //!
 //! The egui plugin draws its UI from inside a system that holds the whole
 //! world, so every other thread stands still meanwhile. Here the UI is an
-//! ordinary system instead: it runs on the main thread while the other
-//! threads work out which parts the camera and the lights can see. For
-//! that it may only read what those read, so what it wants changed (the
-//! 3D view's place on the screen, the editing camera, the graphics level)
-//! goes into [`UiAsks`] and is done by systems of its own.
+//! ordinary system instead: it runs on the main thread while another one
+//! works out which parts the camera and the lights can see (see
+//! [`Beside`]). For that it may only read what those read, so what it wants
+//! changed (the 3D view's place on the screen, the editing camera, the
+//! graphics level) goes into [`UiAsks`] and is done by systems of its own.
 
 use bevy::app::MainScheduleOrder;
 use bevy::asset::AssetEvent;
@@ -19,6 +19,7 @@ use bevy_egui::{
     EguiContext, EguiContextSettings, EguiContexts, EguiFullOutput, EguiGlobalSettings, EguiInput,
     EguiManagedTextures, EguiPostUpdateSet, EguiRenderOutput, PrimaryEguiContext, egui,
 };
+use playlibre_engine::seen::Beside;
 use playlibre_engine::view::{CameraRig, EngineState, GraphicsQuality, InputCapture};
 
 use crate::Editor;
@@ -79,17 +80,8 @@ pub fn build(app: &mut App) {
     app.init_resource::<UiAsks>()
         .init_resource::<NewTextures>()
         .init_resource::<Triangles>()
-        // Not as soon as the cameras are placed: then the whole takes 0.3 ms
-        // longer. Fitting the bounds adds components, that needs the world to
-        // itself, and so every visibility check would wait for the UI.
-        .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.after(VisibilitySystems::CalculateBounds))
-        .add_systems(
-            PostUpdate,
-            (
-                place_view.after(crate::render_scale::apply).before(CameraUpdateSystems),
-                draw.in_set(EguiPostUpdateSet::EndPass),
-            ),
-        )
+        .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.before(VisibilitySystems::CheckVisibility))
+        .add_systems(PostUpdate, place_view.after(crate::render_scale::apply).before(CameraUpdateSystems))
         .add_systems(
             UiOutput,
             (
@@ -105,6 +97,14 @@ pub fn build(app: &mut App) {
             )
                 .chain(),
         );
+    if playlibre_engine::seen::add_beside(app) {
+        app.add_systems(Beside, draw);
+    } else {
+        app.add_systems(
+            PostUpdate,
+            draw.in_set(EguiPostUpdateSet::EndPass).after(VisibilitySystems::CalculateBounds),
+        );
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     app.add_systems(UiOutput, bevy_egui::update_accessibility_system.after(announce_textures));
 }

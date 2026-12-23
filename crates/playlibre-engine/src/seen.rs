@@ -20,8 +20,12 @@ use bevy::camera::visibility::{
 };
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
+use bevy::ecs::schedule::{MultiThreadedExecutor, ScheduleLabel};
 use bevy::ecs::system::SystemChangeTick;
-use bevy::light::{Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility};
+use bevy::light::{
+    Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility,
+    update_directional_light_frusta,
+};
 use bevy::math::{Affine3A, Vec4};
 use bevy::pbr::MovingShadows;
 use bevy::prelude::*;
@@ -312,8 +316,15 @@ pub(crate) fn build(app: &mut App) {
     let _ = app.remove_systems_in_set(PostUpdate, MarkNewlyHiddenEntitiesInvisible, RemoveSystemsOnly);
     app.init_resource::<Seen>().add_systems(
         PostUpdate,
+        (inherit.in_set(VisibilityPropagate), hide_the_rest.in_set(MarkNewlyHiddenEntitiesInvisible)),
+    );
+    if app.get_schedule(Beside).is_some() {
+        look_beside(app);
+        return;
+    }
+    app.add_systems(
+        PostUpdate,
         (
-            inherit.in_set(VisibilityPropagate),
             look_from_cameras
                 .in_set(CheckVisibility)
                 .after(check_visibility_ranges)
@@ -325,8 +336,52 @@ pub(crate) fn build(app: &mut App) {
                 .after(SimulationLightSystems::UpdateLightFrusta)
                 .after(CheckVisibility)
                 .before(MarkNewlyHiddenEntitiesInvisible),
-            hide_the_rest.in_set(MarkNewlyHiddenEntitiesInvisible),
         ),
+    );
+}
+
+/// Finding what is in view, on another thread, beside whatever else is in
+/// here for the main thread: the screen's UI.
+///
+/// [`PostUpdate`] runs on one thread, as handing its many small systems to
+/// others costs more than they take. Looking and the UI are its two long
+/// jobs and need nothing from each other, so these alone go side by side.
+/// Once it has been added, looking moves into it from `PostUpdate`, and it
+/// runs from there when it is time to look.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Beside;
+
+/// Adds [`Beside`]. False on devices without a processor core to spare.
+pub fn add_beside(app: &mut App) -> bool {
+    if !crate::aside::spare_core() {
+        return false;
+    }
+    let mut beside = Schedule::new(Beside);
+    beside.set_executor(MultiThreadedExecutor::new());
+    app.add_schedule(beside);
+    true
+}
+
+fn look_beside(app: &mut App) {
+    let _ = app.remove_systems_in_set(PostUpdate, crate::occlusion::cull, RemoveSystemsOnly);
+    app.add_systems(
+        Beside,
+        (
+            look_from_cameras,
+            crate::occlusion::cull,
+            // (Also in PostUpdate, but only after this.)
+            update_directional_light_frusta,
+            look_from_the_sun,
+        )
+            .chain(),
+    )
+    .add_systems(
+        PostUpdate,
+        (|world: &mut World| world.run_schedule(Beside))
+            .in_set(VisibilitySystems::CheckVisibility)
+            .after(check_visibility_ranges)
+            .after(SimulationLightSystems::UpdateDirectionalLightCascades)
+            .after(crate::shadow_hold::hold),
     );
 }
 

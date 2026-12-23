@@ -63,7 +63,7 @@ impl Plugin for ShadowHoldPlugin {
 
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
-struct Kept(Vec<(Entity, Entity, u32)>);
+pub(crate) struct Kept(Vec<(Entity, Entity, u32)>);
 
 struct Drawn {
     cascade: Cascade,
@@ -77,7 +77,7 @@ struct Drawn {
 type Holds = HashMap<(Entity, Entity), Vec<Drawn>>;
 
 #[derive(Resource, Default)]
-struct Held {
+pub(crate) struct Held {
     maps: Holds,
     /// Seconds since the game frame that the maps have aged by.
     aged: f32,
@@ -282,7 +282,7 @@ type Sun = (
     Has<MovingShadows>,
 );
 
-fn hold(
+pub(crate) fn hold(
     time: Res<Time<Real>>,
     cameras: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<CameraRig>>,
     mut lights: Query<Sun>,
