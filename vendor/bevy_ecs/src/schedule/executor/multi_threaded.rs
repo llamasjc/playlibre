@@ -60,6 +60,20 @@ impl<'env, 'sys> Environment<'env, 'sys> {
     }
 }
 
+bevy_tasks::cfg::multi_threaded! {
+    if {
+        /// Whether this is the thread `executor` runs its tasks on.
+        fn on_its_thread(executor: &ThreadExecutor) -> bool {
+            executor.ticker().is_some()
+        }
+    } else {
+        /// Without threads, as in browsers, every task runs on the calling one.
+        fn on_its_thread(_: &ThreadExecutor) -> bool {
+            true
+        }
+    }
+}
+
 /// A system that took no longer than this is run by the thread that found it
 /// ready, in nanoseconds: waking another thread up for it costs more.
 const LIGHT: u32 = 50_000;
@@ -320,7 +334,7 @@ impl SystemExecutor for MultiThreadedExecutor {
 
         let here = Here {
             scope: true,
-            external: thread_executor.is_none_or(|executor| executor.ticker().is_some()),
+            external: thread_executor.is_none_or(on_its_thread),
         };
 
         let environment = &Environment::new(self, schedule, world);
