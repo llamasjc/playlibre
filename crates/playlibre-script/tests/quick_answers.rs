@@ -309,3 +309,117 @@ fn a_script_in_two_places_is_listed_once_with_all_its_time() {
     assert_eq!(busy.len(), 1, "{times:?}");
     assert!(busy[0].2 >= 10, "{times:?}");
 }
+
+#[test]
+fn the_newer_frame_events_come_in_order_with_the_frame_time() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local RunService = game:GetService("RunService")
+        for _, name in { "PreRender", "PostSimulation", "Heartbeat", "PreSimulation", "Stepped", "PreAnimation" } do
+            RunService[name]:Connect(function(a, b)
+                print(name, math.round((b or a) * 60), b ~= nil)
+            end)
+        end
+        RunService.PreSimulation:Once(function(dt) print("once", dt < 0.1) end)
+        task.spawn(function() print("waited", RunService.PreRender:Wait() < 0.1) end)
+        "#,
+    );
+    let expected = ["PreAnimation 1 false", "Stepped 1 true", "PreSimulation 1 false", "once true"];
+    let out = frame(&rt);
+    assert_eq!(out[..4], expected, "{out:?}");
+    assert_eq!(out[4..7], ["PostSimulation 1 false", "Heartbeat 1 false", "PreRender 1 false"], "{out:?}");
+    let later: Vec<String> = (0..2).flat_map(|_| frame(&rt)).collect();
+    assert!(!later.contains(&"once true".to_owned()), "{later:?}");
+    assert!(later.contains(&"waited true".to_owned()), "{later:?}");
+}
+
+#[test]
+fn members_only_the_class_database_knows_read_and_write_as_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local function look(o) return o.Glare, o.Haze end
+        local a, b = Instance.new("Atmosphere"), Instance.new("Atmosphere")
+        for i = 1, 3 do print(look(a)) end
+        a.Glare = 2.5
+        print(a.Glare, b.Glare)
+        a.Glare = 2.5
+        a.Glare = 0
+        print(a.Glare, b.Glare)
+        local heard = 0
+        b:GetPropertyChangedSignal("Glare"):Connect(function() heard += 1 end)
+        b.Glare = 1
+        b.Glare = 1
+        print(b.Glare, heard)
+        print(pcall(function() return a.Nothing end))
+        "#,
+    );
+    assert_eq!(out[..3], ["0 0", "0 0", "0 0"]);
+    assert_eq!(out[3..6], ["2.5 0", "0 0", "1 1"]);
+    assert!(out[6].starts_with("false "), "{out:?}");
+}
+
+#[test]
+fn a_layer_method_is_kept_for_each_object() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Instance.new("Humanoid"), Instance.new("Humanoid")
+        for i = 1, 3 do print(a:GetState().Name, b.GetState(a).Name, a.GetState == a.GetState) end
+        a:Destroy()
+        "#,
+    );
+    assert_eq!(out, ["Running Running true"; 3]);
+    frame(&rt);
+}
+
+#[test]
+fn the_same_parent_again_changes_nothing() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Instance.new("Folder"), Instance.new("Folder")
+        print(a.Parent)
+        a.Parent = nil
+        a.Parent = workspace
+        b.Parent = workspace
+        a.Parent = workspace
+        print(a.Parent, workspace:GetChildren()[#workspace:GetChildren()] == b)
+        a.Parent = nil
+        a.Parent = nil
+        print(a.Parent)
+        a:Destroy()
+        print(pcall(function() a.Parent = workspace end))
+        "#,
+    );
+    assert_eq!(out[..3], ["nil", "Workspace true", "nil"]);
+    assert!(out[3].starts_with("false "), "{out:?}");
+}
+
+#[test]
+fn attributes_set_again_and_again_keep_their_events_and_checks() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part:GetAttributeChangedSignal("Speed"):Connect(function() print("heard", part:GetAttribute("Speed")) end)
+        part.Parent = workspace
+        for _, v in { 1, 1, "fast", "fast", true, Vector3.new(1, 2, 3) } do
+            part:SetAttribute("Speed", v)
+            print(part:GetAttribute("Speed"))
+        end
+        part:SetAttribute("Speed", nil)
+        print(part:GetAttribute("Speed"))
+        print(pcall(part.SetAttribute, part, "not a name", 1))
+        print(pcall(part.SetAttribute, part, "RBXthing", 1))
+        "#,
+    );
+    assert_eq!(out[..7], ["1", "1", "fast", "fast", "true", "1, 2, 3", "nil"]);
+    assert!(out[7].starts_with("false ") && out[8].starts_with("false "), "{out:?}");
+}
