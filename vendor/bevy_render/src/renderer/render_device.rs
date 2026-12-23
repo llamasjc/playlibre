@@ -27,6 +27,8 @@ enum KeptResource {
     Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
     Sampler(wgpu::Sampler),
     TextureView(wgpu::TextureView),
+    Samplers(Vec<wgpu::Sampler>),
+    TextureViews(Vec<wgpu::TextureView>),
 }
 
 struct KeptBindGroup {
@@ -56,6 +58,12 @@ impl KeptBindGroup {
                         }
                         (KeptResource::Sampler(sampler), BindingResource::Sampler(s)) => sampler == *s,
                         (KeptResource::TextureView(view), BindingResource::TextureView(v)) => view == *v,
+                        (KeptResource::Samplers(kept), BindingResource::SamplerArray(all)) => {
+                            kept.len() == all.len() && kept.iter().zip(*all).all(|(a, b)| a == *b)
+                        }
+                        (KeptResource::TextureViews(kept), BindingResource::TextureViewArray(all)) => {
+                            kept.len() == all.len() && kept.iter().zip(*all).all(|(a, b)| a == *b)
+                        }
                         _ => false,
                     }
             })
@@ -71,6 +79,8 @@ fn hash_bind_group(layout: &BindGroupLayout, entries: &[BindGroupEntry]) -> Opti
             BindingResource::Buffer(b) => (b.buffer, b.offset, b.size).hash(&mut hasher),
             BindingResource::Sampler(sampler) => sampler.hash(&mut hasher),
             BindingResource::TextureView(view) => view.hash(&mut hasher),
+            BindingResource::SamplerArray(all) => all.iter().for_each(|s| s.hash(&mut hasher)),
+            BindingResource::TextureViewArray(all) => all.iter().for_each(|v| v.hash(&mut hasher)),
             _ => return None,
         }
     }
@@ -87,6 +97,12 @@ fn keep_resources(entries: &[BindGroupEntry]) -> Option<Vec<(u32, KeptResource)>
                 }
                 BindingResource::Sampler(sampler) => KeptResource::Sampler((*sampler).clone()),
                 BindingResource::TextureView(view) => KeptResource::TextureView((*view).clone()),
+                BindingResource::SamplerArray(all) => {
+                    KeptResource::Samplers(all.iter().map(|s| (*s).clone()).collect())
+                }
+                BindingResource::TextureViewArray(all) => {
+                    KeptResource::TextureViews(all.iter().map(|v| (*v).clone()).collect())
+                }
                 _ => return None,
             };
             Some((entry.binding, resource))
