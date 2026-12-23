@@ -638,3 +638,36 @@ fn tables_keyed_by_cells_hold_every_cell() {
     );
     assert_eq!(out, ["14641"; 6]);
 }
+
+#[test]
+fn numbers_join_text_as_they_print() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local all = { 0, -0, 1, -1, 9, 10, -10, 99999, 100000, 999999999, 1e9, -1e9, 2147483648, 1e15, 1e21, 1e22,
+            0.1, -0.5, 1.5, 123456.789, 1e-7, 5e-324, 1/0, -1/0, 0/0, 2^53 }
+        for _, n in all do
+            local s = tostring(n)
+            assert(n .. "" == s and "" .. n == s and n .. "," .. n == s .. "," .. s, s)
+            assert(#s < 40 and (n ~= n or tonumber(s) == n), s)
+        end
+        print(-0 .. "", 10 .. 20, -7 .. "|" .. 0.25, 999999999 .. "", -120 .. "")
+        local long = string.rep("x", 460)
+        for i = 1, 60 do
+            local pad = string.rep("y", i)
+            local s = long .. pad .. 12345.5 .. "z"
+            assert(#s == 460 + i + 7 + 1 and string.sub(s, -8) == "12345.5z")
+        end
+        print(pcall(function() return "a" .. 1 .. {} end))
+        local joined = setmetatable({}, { __concat = function(a, b) return type(a) .. type(b) end })
+        print(1 .. joined, "a" .. 1 .. joined, joined .. 1 .. 2)
+        "#,
+    );
+    assert_eq!(out[0], "-0 1020 -7|0.25 999999999 -120");
+    assert!(
+        out[1].starts_with("false") && out[1].contains("attempt to concatenate number with table"),
+        "{out:?}"
+    );
+    assert_eq!(out[2], "numbertable anumbertable tablestring");
+}
