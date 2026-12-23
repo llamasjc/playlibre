@@ -48,6 +48,7 @@
 //! [Hillis-Steele scan]: https://en.wikipedia.org/wiki/Prefix_sum#Algorithm_1:_Shorter_span,_more_parallel
 
 use alloc::sync::Arc;
+use core::hash::BuildHasher as _;
 use std::sync::Mutex;
 
 use bevy_app::{App, Plugin};
@@ -62,7 +63,7 @@ use bevy_ecs::{
     query::With,
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_light::{
@@ -73,15 +74,16 @@ use bevy_material::descriptor::{
     BindGroupLayoutDescriptor, CachedComputePipelineId, CachedRenderPipelineId,
     ComputePipelineDescriptor, FragmentState, RenderPipelineDescriptor, VertexState,
 };
-use bevy_math::{vec2, Vec2};
+use bevy_math::{vec2, UVec3, UVec4, Vec2};
 use bevy_mesh::{VertexBufferLayout, VertexFormat};
+use bevy_platform::hash::FixedHasher;
 use bevy_render::{
     diagnostic::RecordDiagnostics as _,
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_resource::{
         binding_types,
         encase::internal::{CreateFrom as _, Reader},
-        BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer, BufferBindingType,
+        BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer, BufferBindingType, BufferId,
         BufferDescriptor, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
         CommandEncoder, ComputePassDescriptor, ComputePipeline, Extent3d, IndexFormat, LoadOp,
         MapMode, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
@@ -108,7 +110,7 @@ use crate::{
     },
     decal::clustered::{DecalsBuffer, RenderClusteredDecal, RenderClusteredDecals},
     gpu_clustering_is_enabled, ExtractedClusterConfig, GlobalClusterableObjectMeta,
-    GpuClusteredLight, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
+    GpuClusteredLight, GpuClusteredLights, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
     RenderViewLightProbes, ViewClusterBindings, ViewLightProbesUniformOffset,
     ViewLightsUniformOffset,
 };
@@ -800,6 +802,54 @@ pub struct ViewGpuClusteringPipelineIds {
     clustering_populate_pipeline_id: CachedRenderPipelineId,
 }
 
+/// PlayLibre: what the clusters of a view were made from. While it stays the same
+/// they do too.
+#[derive(Clone, Copy, PartialEq)]
+struct ClusteredFrom {
+    /// `None` when no light reaches anywhere, wherever the view is.
+    view: Option<([f32; 16], [f32; 16], UVec4)>,
+    lights: u64,
+    count: usize,
+    near: f32,
+    far: f32,
+    dimensions: UVec3,
+    buffer: BufferId,
+}
+
+/// The statistics that come back may still change the size of the buffers.
+const SAME_BEFORE_SKIPPING: u32 = 4;
+
+fn clustered_from(
+    lights: &GpuClusteredLights,
+    buffers: &ViewGpuClusteringBuffers,
+    config: &ExtractedClusterConfig,
+    view: &ExtractedView,
+    buffer: BufferId,
+) -> Option<ClusteredFrom> {
+    let metadata = buffers.cluster_metadata_buffer.get();
+    if metadata.reflection_probe_count + metadata.irradiance_volume_count + metadata.decal_count > 0
+    {
+        return None;
+    }
+    let lights = lights.data.values();
+    let reach = lights.iter().any(|light| light.range > 0.0);
+    Some(ClusteredFrom {
+        view: reach.then(|| {
+            (
+                view.world_from_view.to_matrix().to_cols_array(),
+                view.clip_from_view.to_cols_array(),
+                view.viewport,
+            )
+        }),
+        lights: FixedHasher.hash_one(bytemuck::cast_slice::<_, u8>(lights)),
+        count: lights.len(),
+        near: config.near,
+        far: config.far,
+        dimensions: config.dimensions,
+        buffer,
+    })
+}
+
 /// The render command building system that performs GPU clustering on each
 /// view.
 fn cluster_on_gpu(
@@ -814,8 +864,11 @@ fn cluster_on_gpu(
         Option<&ViewLightsUniformOffset>,
         Option<&ViewUniformOffset>,
         Option<&ExtractedClusterConfig>,
+        &ExtractedView,
     )>,
     pipeline_cache: Res<PipelineCache>,
+    global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
+    mut last: Local<MainEntityHashMap<(ClusteredFrom, u32)>>,
     clustering_mesh_buffers: Res<GpuClusteringMeshBuffers>,
     render_view_clustering_readback_data: Res<RenderViewClusteringReadbackData>,
     mut render_context: RenderContext,
@@ -831,6 +884,7 @@ fn cluster_on_gpu(
         Some(view_lights_uniform_offset),
         Some(view_uniform_offset),
         Some(extracted_cluster_config),
+        extracted_view,
     ) = view_query.into_inner()
     else {
         trace!("Failed to match view query; not clustering");
@@ -869,6 +923,30 @@ fn cluster_on_gpu(
         trace!("One or more clustering pipelines not found; not clustering");
         return;
     };
+
+    let from = view_cluster_bindings.storage_id().and_then(|buffer| {
+        clustered_from(
+            &global_clusterable_object_meta.gpu_clustered_lights,
+            view_gpu_clustering_buffers,
+            extracted_cluster_config,
+            extracted_view,
+            buffer,
+        )
+    });
+    match (from, last.get_mut(view_main_entity)) {
+        (Some(from), Some((before, times))) if *before == from => {
+            if *times >= SAME_BEFORE_SKIPPING {
+                return;
+            }
+            *times += 1;
+        }
+        (Some(from), _) => {
+            last.insert(*view_main_entity, (from, 1));
+        }
+        (None, _) => {
+            last.remove(view_main_entity);
+        }
+    }
 
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
