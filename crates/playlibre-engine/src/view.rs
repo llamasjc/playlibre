@@ -591,6 +591,13 @@ impl Plugin for EnginePlugin {
     }
 }
 
+/// The parts of each character's body, for the tree and structure in `made`.
+#[derive(Default)]
+struct Bodies {
+    made: Option<(usize, u64)>,
+    parts: FastMap<InstanceId, Vec<InstanceId>>,
+}
+
 /// Physics runs in fixed ticks, so a frame often falls between two of them:
 /// what the last tick moved is drawn that much of the way from where it was
 /// to where it is, and motion looks smooth at any frame rate. (Parts welded
@@ -604,16 +611,27 @@ fn blend_moving(
     mut now: Local<FastSet<InstanceId>>,
     mut members: Local<FastMap<InstanceId, Vec<InstanceId>>>,
     mut group: Local<Vec<InstanceId>>,
+    mut bodies: Local<Bodies>,
     mut motion: ResMut<crate::between::Motion>,
 ) {
     let _timed = TimedSync::copying();
     let tree = engine.tree.borrow();
     now.clear();
-    let pose = |id: InstanceId| {
+    // (A body's parts are often turned the same way.)
+    let mut last = (playlibre_instance::Vec3::ZERO, Quat::IDENTITY);
+    let mut pose = |id: InstanceId| {
         let pos = tree.get_vec3(id, Property::Position)?;
         let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
-        Some((to_bevy(pos), crate::physics::orientation_quat(orientation)))
+        if orientation != last.0 {
+            last = (orientation, crate::physics::orientation_quat(orientation));
+        }
+        Some((to_bevy(pos), last.1))
     };
+    let made = Some((std::ptr::from_ref(&*tree) as usize, tree.workspace_structure()));
+    if bodies.made != made {
+        bodies.made = made;
+        bodies.parts.clear();
+    }
     if let Some(physics) = engine.session.as_ref().filter(|_| !motion.aside).map(|s| s.shown().physics()) {
         let a = physics.blend_amount();
         motion.behind = a * crate::physics::TICK;
@@ -638,9 +656,11 @@ fn blend_moving(
             if tree.name(id) == Ok(playlibre_script::names::character::ROOT_PART)
                 && let Some(model) = tree.parent(id).ok().flatten()
             {
-                group.extend(
-                    tree.descendants_of_class(model, ClassKind::Part).into_iter().filter(|p| *p != id),
-                );
+                let body = bodies
+                    .parts
+                    .entry(model)
+                    .or_insert_with(|| tree.descendants_of_class(model, ClassKind::Part));
+                group.extend(body.iter().copied().filter(|p| *p != id));
             }
             for &part in group.iter() {
                 if !now.insert(part) {

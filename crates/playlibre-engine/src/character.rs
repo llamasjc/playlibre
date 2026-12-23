@@ -215,9 +215,8 @@ fn dress(
             Ok(ClassKind::Accessory) => {
                 let Some(at) = tree.get_vec3(head, Property::Position) else { continue };
                 let k = rig_scale(tree, head);
-                let turn = Rotation::from_orientation(
-                    tree.get_vec3(head, Property::Orientation).unwrap_or_default(),
-                );
+                let facing = tree.get_vec3(head, Property::Orientation).unwrap_or_default();
+                let turn = Rotation::from_orientation(facing);
                 let mut i = 0;
                 while let Some(part) = child_at(tree, child, i) {
                     i += 1;
@@ -230,7 +229,8 @@ fn dress(
                     hat += 1;
                     let Some((offset, tilt)) = on else { continue };
                     let pos = at + turn.apply(offset * k);
-                    let orientation = (turn * tilt).to_orientation();
+                    let level = tilt == Rotation::IDENTITY;
+                    let orientation = if level { facing } else { (turn * tilt).to_orientation() };
                     let _ = tree.set_pose(part, pos, orientation);
                 }
             }
@@ -725,7 +725,7 @@ pub fn pose_body(
         joint_place(tree, body, hold(5, right_hip, limbs.right_leg), torso_cf, right_leg, settle);
     }
     if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
-        place_eyes(tree, head_cf, rig_scale(tree, head), limbs);
+        place_eyes(tree, head, head_cf, limbs);
     }
     if let Some(model) = model {
         dress(tree, &mut body.hats, model, head, limbs);
@@ -757,10 +757,14 @@ fn torso_joints(tree: &InstanceTree, torso: InstanceId) -> [Option<InstanceId>; 
     found
 }
 
-fn place_eyes(tree: &mut InstanceTree, head_cf: CFrame, k: f32, limbs: &Limbs) {
+fn place_eyes(tree: &mut InstanceTree, head: InstanceId, head_cf: CFrame, limbs: &Limbs) {
+    let k = rig_scale(tree, head);
+    let turn = tree.get_vec3(head, Property::Orientation).unwrap_or_default();
     let flip = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
-    place_at(tree, limbs.left_eye, head_cf * CFrame::new((flip(EYE_AT) - HEAD_AT) * k, Rotation::IDENTITY));
-    place_at(tree, limbs.right_eye, head_cf * CFrame::new((EYE_AT - HEAD_AT) * k, Rotation::IDENTITY));
+    for (eye, at) in [(limbs.left_eye, flip(EYE_AT)), (limbs.right_eye, EYE_AT)] {
+        let pos = head_cf.pos + head_cf.rot.apply((at - HEAD_AT) * k);
+        let _ = tree.set_pose(eye, pos, turn);
+    }
 }
 
 /// How much bigger than usual a body is, by its head: a script can scale a
@@ -776,7 +780,7 @@ fn rig_scale(tree: &InstanceTree, head: InstanceId) -> f32 {
 pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<InstanceId> {
     let Some((head, limbs)) = find_rig(tree, model) else { return Vec::new() };
     let Some(head_cf) = part_cframe(tree, head) else { return Vec::new() };
-    place_eyes(tree, head_cf, rig_scale(tree, head), &limbs);
+    place_eyes(tree, head, head_cf, &limbs);
     dress(tree, &mut Vec::new(), model, head, &limbs);
     let mut on_head = vec![limbs.left_eye, limbs.right_eye];
     for accessory in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {
