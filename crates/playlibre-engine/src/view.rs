@@ -592,7 +592,7 @@ impl Plugin for EnginePlugin {
 fn blend_moving(
     engine: NonSend<EngineState>,
     entities: Res<PartEntities>,
-    mut parts: Query<&mut Transform, With<PartLink>>,
+    mut parts: Query<&mut Transform, crate::clusters::Parts>,
     mut blended: Local<FastSet<InstanceId>>,
     mut now: Local<FastSet<InstanceId>>,
     mut members: Local<FastMap<InstanceId, Vec<InstanceId>>>,
@@ -782,7 +782,7 @@ fn sync_parts(
     engine: NonSend<EngineState>,
     mut entities: ResMut<PartEntities>,
     mut commands: Commands,
-    mut parts: Query<PartPieces, With<PartLink>>,
+    mut parts: Query<PartPieces, crate::clusters::Parts>,
     cameras: Query<ViewCamera, MainCamera>,
     mut sync: Local<PartSync>,
     quality: Option<Res<GraphicsQuality>>,
@@ -1267,6 +1267,7 @@ impl Plugin for RenderPlugin {
         dressing.set_executor(SingleThreadedExecutor::new());
         app.add_schedule(dressing);
         app.world_mut().resource_mut::<MainScheduleOrder>().insert_before(PostUpdate, DressParts);
+        app.world_mut().register_disabling_component::<crate::clusters::InCluster>();
         app.add_systems(Startup, (setup_scene, crate::pictures::note_gpu_formats))
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
@@ -3215,7 +3216,7 @@ fn update_materials(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
     changes: Res<PartChanges>,
-    mut parts: Query<ChangedLook>,
+    mut parts: Query<ChangedLook, crate::clusters::Seen>,
 ) {
     let _timed = TimedSync::dressing();
     for entity in changes.of(part_changes::LOOK) {
@@ -3246,7 +3247,7 @@ fn update_materials(
 fn update_meshes(
     meshes: Res<PartMeshes>,
     changes: Res<PartChanges>,
-    mut parts: Query<(&PartGeometry, &mut Mesh3d)>,
+    mut parts: Query<(&PartGeometry, &mut Mesh3d), crate::clusters::Seen>,
 ) {
     let _timed = TimedSync::dressing();
     for entity in changes.of(part_changes::SHAPE) {
@@ -3265,7 +3266,7 @@ fn use_mesh_files(
     mut files: ResMut<crate::mesh_files::MeshFiles>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut changes: ResMut<PartChanges>,
-    mut parts: Query<(Entity, &PartMeshFile, &PartGeometry, &mut Mesh3d)>,
+    mut parts: Query<(Entity, &PartMeshFile, &PartGeometry, &mut Mesh3d), crate::clusters::Seen>,
     mut seen: Local<crate::pictures::Seen>,
     mut waiting: Local<std::collections::HashSet<Entity>>,
 ) {
@@ -3326,7 +3327,7 @@ fn model_detail(
     quality: Option<Res<GraphicsQuality>>,
     cameras: Query<&GlobalTransform, MainCamera>,
     mut changes: ResMut<PartChanges>,
-    mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), With<PartLink>>,
+    mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), crate::clusters::Parts>,
     mut frame: Local<u32>,
 ) {
     let _timed = TimedSync::dressing();
@@ -3384,7 +3385,7 @@ fn shadow_twins(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut plain: Local<Option<Handle<StandardMaterial>>>,
     mut changes: ResMut<PartChanges>,
-    parts: Query<TwinPart, With<PartLink>>,
+    parts: Query<TwinPart, crate::clusters::Parts>,
     mut twins: Query<&mut Mesh3d, (With<ChildOf>, Without<PartLink>)>,
     mut frame: Local<u32>,
 ) {
@@ -3456,7 +3457,10 @@ type DetailedShape = (
 fn shape_detail(
     part_meshes: Res<PartMeshes>,
     cameras: Query<&GlobalTransform, MainCamera>,
-    mut parts: Query<DetailedShape, (With<PartLink>, Without<crate::surfaces::SurfaceShown>)>,
+    mut parts: Query<
+        DetailedShape,
+        (With<PartLink>, Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen),
+    >,
     mut frame: Local<u32>,
 ) {
     let _timed = TimedSync::dressing();
@@ -3566,7 +3570,7 @@ fn use_mesh_textures(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shared: ResMut<SharedMaterials>,
     mut changes: ResMut<PartChanges>,
-    mut parts: Query<TexturedPart, Without<crate::surfaces::SurfaceShown>>,
+    mut parts: Query<TexturedPart, (Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen)>,
 ) {
     let _timed = TimedSync::dressing();
     // Other folders: the same names may be other pictures now, so waiting
@@ -4484,7 +4488,7 @@ fn hide_self_in_first_person(
     entities: Res<PartEntities>,
     rigs: Query<&CameraRig>,
     mut faded: Local<std::collections::HashMap<Entity, (f32, f32)>>,
-    mut parts: Query<&mut PartAppearance, With<PartLink>>,
+    mut parts: Query<&mut PartAppearance, crate::clusters::Parts>,
     mut clusters: ResMut<crate::clusters::Clusters>,
     mut changes: ResMut<PartChanges>,
     mut own: ResMut<SelfFade>,

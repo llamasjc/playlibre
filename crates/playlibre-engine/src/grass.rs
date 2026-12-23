@@ -309,14 +309,12 @@ fn sway_leaves(
     time: Res<Time>,
     changes: Res<crate::part_changes::PartChanges>,
     mut leaves: ResMut<Leaves>,
-    mut parts: Query<(&PartLink, &PartAppearance, &mut Transform)>,
+    looks: Query<&PartAppearance>,
+    mut parts: Query<(&PartLink, &PartAppearance, &mut Transform), crate::clusters::Seen>,
 ) {
     let leaves = &mut *leaves;
     for e in changes.of(crate::part_changes::LOOK) {
-        if parts
-            .get(e)
-            .is_ok_and(|(_, look, _)| matches!(look.material, Material::LeafyGrass | Material::Grass))
-        {
+        if looks.get(e).is_ok_and(|look| matches!(look.material, Material::LeafyGrass | Material::Grass)) {
             leaves.grassy.insert(e);
         } else {
             leaves.grassy.remove(&e);
@@ -338,7 +336,7 @@ fn sway_leaves(
     if leaves.frame % 30 == 1 {
         let mut now = HashMap::new();
         let grassy = &mut leaves.grassy;
-        grassy.retain(|e| parts.contains(*e));
+        grassy.retain(|e| looks.contains(*e));
         for (e, (link, look, t)) in grassy.iter().filter_map(|e| Some((*e, parts.get(*e).ok()?))) {
             if !leafy(&tree, link.0, look) {
                 continue;

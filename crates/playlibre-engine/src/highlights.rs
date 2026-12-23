@@ -170,7 +170,7 @@ fn sync_highlights(
     engine: NonSend<EngineState>,
     part_meshes: Option<Res<PartMeshes>>,
     entities: Option<Res<PartEntities>>,
-    drawn: Query<PartView, With<PartLink>>,
+    drawn: Query<PartView, crate::clusters::Parts>,
     mut copies: Query<(&mut Mesh3d, &mut Transform, &mut MeshTag, &mut HighlightPiece), Without<PartLink>>,
     changes: Res<PartChanges>,
     mut pieces: ResMut<Pieces>,

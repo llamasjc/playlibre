@@ -64,6 +64,7 @@ const RETIRE_FRAMES: u32 = 3;
 /// drawing both made them flicker as the two fought. It takes over after
 /// this many frames however things stand.
 const SWAP_FRAMES: u32 = 30;
+const PARK_FRAMES: u32 = 3;
 
 static COUNTS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
@@ -92,6 +93,12 @@ fn surface(look: &PartAppearance) -> Option<Surface> {
     let round = |x: f32| (x.clamp(0.0, 1.0) * 100.0).round() as u16;
     (!own).then(|| (look.material, round(look.reflectance), look.shadow, round(look.transparency)))
 }
+
+#[derive(Component)]
+pub struct InCluster;
+
+pub(crate) type Seen = bevy::ecs::query::Allow<InCluster>;
+pub(crate) type Parts = (With<PartLink>, Seen);
 
 /// A merged mesh standing in for its member parts.
 #[derive(Component)]
@@ -128,6 +135,7 @@ pub(crate) struct Clusters {
     swaps: Vec<Swap>,
     /// Clusters hidden and waiting to be despawned, with the frame they go.
     retired: Vec<(Entity, u32)>,
+    hidden: Vec<(Entity, u32)>,
     /// The parts not in a cluster: few of them, once a map has settled.
     loose: EntityHashSet,
     /// The ones being looked over for clusters, and how far it got.
@@ -180,6 +188,7 @@ type PartView<'a> = (
     &'a PartMeshTexture,
     &'a mut Visibility,
     Has<PartAnchored>,
+    Has<InCluster>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -192,7 +201,7 @@ pub(crate) fn cluster_parts(
     part_meshes: Option<Res<crate::view::PartMeshes>>,
     surfaced: Query<(), With<crate::surfaces::SurfaceShown>>,
     mut removed: RemovedComponents<PartLink>,
-    mut parts: Query<PartView, With<PartLink>>,
+    mut parts: Query<PartView, Parts>,
     changes: Res<PartChanges>,
     clusters: Query<&Cluster>,
     mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
@@ -211,7 +220,7 @@ pub(crate) fn cluster_parts(
         }
     }
     for entity in changes.of(CHANGES) {
-        let Ok((.., anchored)) = parts.get(entity) else { continue };
+        let Ok((.., anchored, _)) = parts.get(entity) else { continue };
         let member = state.member_of.get(&entity);
         let calm = state.calm.entry(entity).or_default();
         calm.anchored = anchored;
@@ -300,11 +309,24 @@ pub(crate) fn cluster_parts(
                     && let Ok(mut item) = parts.get_mut(*member)
                 {
                     *item.5 = Visibility::Hidden;
+                    if !item.7 {
+                        state.hidden.push((*member, frame + PARK_FRAMES));
+                    }
                 }
             }
         }
         if let Some(old) = swap.old {
             retire(&mut commands, state, old);
+        }
+    }
+    let hidden = std::mem::take(&mut state.hidden);
+    for (part, at) in hidden {
+        if frame < at {
+            state.hidden.push((part, at));
+        } else if state.member_of.contains_key(&part)
+            && parts.get(part).is_ok_and(|item| *item.5 == Visibility::Hidden)
+        {
+            commands.entity(part).try_insert(InCluster);
         }
     }
     let retired = std::mem::take(&mut state.retired);
@@ -329,7 +351,7 @@ pub(crate) fn cluster_parts(
         if state.member_of.contains_key(&entity) || !calm(state, entity, frame) {
             continue;
         }
-        let Ok((transform, mesh, look, file, texture, visibility, anchored)) = parts.get(entity) else {
+        let Ok((transform, mesh, look, file, texture, visibility, anchored, _)) = parts.get(entity) else {
             continue;
         };
         let surface =
@@ -371,7 +393,7 @@ pub(crate) fn cluster_parts(
             !state.member_of.contains_key(m)
                 && calm(state, *m, frame)
                 && !surfaced.contains(*m)
-                && parts.get(*m).is_ok_and(|(place, _, look, file, texture, shown, anchored)| {
+                && parts.get(*m).is_ok_and(|(place, _, look, file, texture, shown, anchored, _)| {
                     surface(look) == Some(key.3)
                         && file.0.is_empty()
                         && texture.0.is_empty()
@@ -487,7 +509,7 @@ fn calm(state: &Clusters, entity: Entity, frame: u32) -> bool {
 fn dissolve(
     commands: &mut Commands,
     state: &mut Clusters,
-    parts: &mut Query<PartView, With<PartLink>>,
+    parts: &mut Query<PartView, Parts>,
     clusters: &Query<&Cluster>,
     ready: &crate::ready::MeshesReady,
     cluster: Entity,
@@ -513,16 +535,40 @@ fn dissolve(
             state.member_of.remove(member);
             state.loose.insert(*member);
         }
-        if let Ok(mut item) = parts.get_mut(*member)
-            && *item.5 == Visibility::Hidden
-        {
-            *item.5 = visibility_for(item.2);
+        if let Ok(mut item) = parts.get_mut(*member) {
+            if *item.5 == Visibility::Hidden {
+                *item.5 = visibility_for(item.2);
+            }
+            if item.7 {
+                commands.entity(*member).queue_silenced(unpark);
+            }
         }
     }
     if state.frame.wrapping_sub(found.formed) >= SETTLED_FRAMES {
         state.ready.push((found.key, found.members.clone()));
     }
     retire(commands, state, cluster);
+}
+
+fn unpark(mut part: EntityWorldMut) {
+    part.remove::<InCluster>();
+    if let Some(place) = part.get::<Transform>().copied()
+        && let Some(mut global) = part.get_mut::<GlobalTransform>()
+    {
+        global.set_if_neq(place.into());
+    }
+    if let Some(mut v) = part.get_mut::<Visibility>() {
+        v.set_changed();
+    }
+    let mesh = part.get::<Mesh3d>().map(|m| m.id());
+    let aabb = mesh.and_then(|id| {
+        part.world().resource::<Assets<Mesh>>().get(id).and_then(bevy::camera::primitives::MeshAabb::get_aabb)
+    });
+    if let Some(aabb) = aabb
+        && let Some(mut old) = part.get_mut::<Aabb>()
+    {
+        old.set_if_neq(aabb);
+    }
 }
 
 fn retire(commands: &mut Commands, state: &mut Clusters, cluster: Entity) {

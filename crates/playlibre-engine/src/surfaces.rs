@@ -311,7 +311,7 @@ pub(crate) fn use_surfaces(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut changes: ResMut<PartChanges>,
-    mut parts: Query<SurfacedPart>,
+    mut parts: Query<SurfacedPart, crate::clusters::Seen>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
     let cache = &mut *cache;

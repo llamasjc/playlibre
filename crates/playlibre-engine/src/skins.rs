@@ -249,6 +249,7 @@ type PartQuery<'w, 's> = Query<
         &'static Transform,
         &'static mut Visibility,
     ),
+    crate::clusters::Seen,
 >;
 
 type JointQuery<'w, 's> = Query<
@@ -275,7 +276,10 @@ pub(crate) fn draw_skins(
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut parts: PartQuery,
     changes: Res<crate::part_changes::PartChanges>,
-    part_materials: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::mesh::MeshTag>), With<PartLink>>,
+    part_materials: Query<
+        (&MeshMaterial3d<StandardMaterial>, Option<&bevy::mesh::MeshTag>),
+        crate::clusters::Parts,
+    >,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
 ) {

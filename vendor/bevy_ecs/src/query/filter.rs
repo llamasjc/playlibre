@@ -1336,6 +1336,8 @@ impl<T: Component> ArchetypeFilter for With<T> {}
 
 impl<T: Component> ArchetypeFilter for Without<T> {}
 
+impl<T: Component> ArchetypeFilter for Allow<T> {}
+
 macro_rules! impl_archetype_filter_tuple {
     ($(#[$meta:meta])* $($filter: ident),*) => {
         $(#[$meta])*
