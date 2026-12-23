@@ -2701,3 +2701,57 @@ fn scripts_hear_when_a_gui_object_was_drawn_elsewhere() {
     assert!(draw(&[(a, away), (b, at), (a, at)]).is_empty());
     assert_eq!(draw(&[(b, at), (a, wide)]), vec!["A AbsoluteSize"]);
 }
+
+#[test]
+fn values_kept_by_name_tell_when_they_change() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local place = Instance.new("CFrameValue", workspace)
+        place.Name = "Place"
+        place.Changed:Connect(function(v) print("place", typeof(v), v.X) end)
+        place:GetPropertyChangedSignal("Value"):Connect(function() print("signal", place.Value.X) end)
+        place.Value = CFrame.new() -- what it starts as
+        place.Value = CFrame.new(1, 0, 0)
+        place.Value = CFrame.new(1, 0, 0)
+        print("set")
+        local colour = Instance.new("BrickColorValue", workspace)
+        colour.Changed:Connect(function(v) print("colour", v.Name) end)
+        colour.Value = BrickColor.new("Bright red")
+        colour.Value = BrickColor.new("Bright red")
+        colour.Value = BrickColor.new("Bright blue")
+    "#,
+    );
+    let out: Vec<String> = printed(&rt).into_iter().filter(|l| !l.starts_with("signal 0")).collect();
+    let heard: Vec<&str> = out.iter().map(String::as_str).filter(|l| !l.starts_with("signal")).collect();
+    assert_eq!(heard, ["place CFrame 1", "set", "colour Bright red", "colour Bright blue"]);
+    assert!(out.iter().any(|l| l == "signal 1"), "{out:?}");
+    // What was heard right away isn't heard again.
+    let changes = rt.tree().borrow_mut().drain_changes();
+    assert!(rt.fire_changes(&changes).is_empty());
+    assert!(printed(&rt).is_empty());
+
+    // The server's change reaches a player's scripts too.
+    {
+        let mut tree = rt.tree().borrow_mut();
+        let place = tree.find_first_child(tree.workspace(), "Place").unwrap().unwrap();
+        let value = tree.get_extra(place, "Value").unwrap().unwrap();
+        tree.set_extra(place, "Value", None).unwrap();
+        tree.drain_changes();
+        tree.set_extra(place, "Value", Some(value)).unwrap();
+    }
+    let changes = rt.tree().borrow_mut().drain_changes();
+    assert!(rt.fire_changes(&changes).is_empty());
+    assert_eq!(printed(&rt), ["place CFrame 1", "signal 1"]);
+
+    run(
+        &rt,
+        r#"
+        local goal = { Value = CFrame.new(5, 0, 0) }
+        game:GetService("TweenService"):Create(workspace.Place, TweenInfo.new(0.1), goal):Play()
+    "#,
+    );
+    rt.step(0.2);
+    assert!(printed(&rt).contains(&"place CFrame 5".to_owned()));
+}

@@ -1912,7 +1912,13 @@ impl UserData for LuaInstance {
                 return Ok(());
             }
             let Some(property) = names::property_from_name(class, key) else {
-                if crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value)? {
+                let set =
+                    |value| crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value);
+                let known = match key {
+                    "Value" if is_value_object(class) => set_kept_value(lua, id, || set(value))?,
+                    _ => set(value)?,
+                };
+                if known {
                     return Ok(());
                 }
                 return Err(not_a_member(lua, id, key));
@@ -2324,6 +2330,30 @@ fn set_heard_now(
         Ok(std::iter::once(object.get::<Value>("Value")?).collect())
     });
     Ok(())
+}
+
+/// The same for a value object whose Value is kept by name (a CFrameValue's):
+/// `set` sets it, and says whether it could.
+fn set_kept_value(lua: &Lua, id: InstanceId, set: impl FnOnce() -> mlua::Result<bool>) -> mlua::Result<bool> {
+    let kept = || host(lua).tree.borrow().get_extra(id, "Value").ok().flatten();
+    let shown = || push_instance(lua, id)?.get::<Value>("Value");
+    let heard = host(lua).connections.borrow().is_watched(&id);
+    let was = kept();
+    let before = if heard { Some(shown()?) } else { None };
+    if !set()? {
+        return Ok(false);
+    }
+    if kept() != was {
+        // (The tree's note of it is heard already.)
+        *host(lua).values_heard.borrow_mut().entry(id).or_default() += 1;
+    }
+    if let Some(before) = before {
+        let now = shown()?;
+        if !now.equals(&before)? {
+            fire(lua, SignalKind::Changed(id), || Ok(std::iter::once(now.clone()).collect()));
+        }
+    }
+    Ok(true)
 }
 
 fn create_tween(lua: &Lua, target: Value, info: Value, goals: Table) -> mlua::Result<LuaTween> {
@@ -4176,7 +4206,12 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
         (!conns.watched.is_empty(), conns.tags > 0, conns.tools > 0)
     };
     let sets_heard = host(lua).tag_sets_heard.get();
-    if !any_watched && !tags_heard && !tools_heard && !sets_heard {
+    if !any_watched
+        && !tags_heard
+        && !tools_heard
+        && !sets_heard
+        && !changes.iter().any(|c| matches!(c, Change::ValueChanged(_)))
+    {
         return Vec::new();
     }
     // CollectionService.TagAdded fires when the first instance in the game
@@ -4356,6 +4391,22 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                                 .collect())
                         });
                     }
+                }
+            }
+            Change::ValueChanged(id) => {
+                // Set by a script here, it was heard right then. Otherwise
+                // the server or another Actor's script set it.
+                if heard.get_mut(id).filter(|n| **n > 0).map(|n| *n -= 1).is_some() {
+                    continue;
+                }
+                if watched(id) {
+                    fire(lua, SignalKind::Changed(*id), || {
+                        let object = push_instance(lua, *id)?;
+                        Ok(std::iter::once(object.get::<Value>("Value")?).collect())
+                    });
+                }
+                if crate::lenient::has_kept(lua, *id) {
+                    let _ = crate::lenient::fire_changed(lua, *id, "Value");
                 }
             }
             Change::AttributeChanged { id, name } if watched(id) => {
