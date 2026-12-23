@@ -2045,7 +2045,7 @@ impl InstanceTree {
     pub fn visit_ray(&self, origin: Vec3, dir: Vec3, reach: f32, visit: impl FnMut(InstanceId, f32) -> bool) {
         let mut index = self.part_index.borrow_mut();
         index.refresh(self);
-        index.visit_ray(origin, dir, reach, visit);
+        index.visit_ray_close(origin, dir, reach, visit);
     }
 
     /// The parts of the workspace that might be in the box from `lo` to `hi`.

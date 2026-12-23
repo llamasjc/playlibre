@@ -625,6 +625,16 @@ fn misses_ball(to: Vec3, reach_sq: f32, dir: Vec3) -> bool {
     (far_sq > reach_sq + slack && along < 0.0) || far_sq - along * along > reach_sq * 1.001 + slack
 }
 
+/// Whether a ray from `origin` along `dir` passes by the ball round a part
+/// (with more room than [`ray_part`] gives).
+#[inline(always)]
+fn passes(spot: &Spot, origin: Vec3, dir: Vec3) -> bool {
+    let to = spot.middle - origin;
+    let around = spot.reach * 1.001 + 0.02 + to.length() * 2e-4;
+    let side = to.cross(dir);
+    side.dot(side) > around * around || to.dot(dir) < -around
+}
+
 /// Whether a ball (its middle and the square of its radius) reaches the box
 /// from `lo` to `hi`, give or take rounding. One that isn't anywhere
 /// (NaN) counts as reaching it.
@@ -664,6 +674,8 @@ struct Spot {
     id: InstanceId,
     /// Half its diagonal, which stays what it is while it only moves.
     reach: f32,
+    /// Where it is.
+    middle: Vec3,
     /// None for a huge part.
     cells: Option<CellRange>,
 }
@@ -686,13 +698,19 @@ impl Placed {
         self.pages.get(page)?.as_ref()?.spots[at].as_ref().filter(|s| s.id == id)
     }
 
-    fn insert(&mut self, id: InstanceId, reach: f32, cells: Option<CellRange>) {
+    #[inline(always)]
+    fn get_mut(&mut self, id: InstanceId) -> Option<&mut Spot> {
+        let (page, at) = Self::split(id);
+        self.pages.get_mut(page)?.as_mut()?.spots[at].as_mut().filter(|s| s.id == id)
+    }
+
+    fn insert(&mut self, id: InstanceId, reach: f32, middle: Vec3, cells: Option<CellRange>) {
         let (page, at) = Self::split(id);
         if self.pages.len() <= page {
             self.pages.resize(page + 1, None);
         }
         let page = self.pages[page].get_or_insert_with(|| Box::new(Page { used: 0, spots: [None; PAGE] }));
-        if page.spots[at].replace(Spot { id, reach, cells }).is_none() {
+        if page.spots[at].replace(Spot { id, reach, middle, cells }).is_none() {
             page.used += 1;
             self.len += 1;
         }
@@ -914,12 +932,13 @@ impl PartIndex {
         // The rest only went somewhere else: what isn't in the index isn't a
         // part of the workspace, and most of what is stays in its cells.
         for &id in moved {
-            let Some(spot) = self.placed.get(id) else { continue };
+            let Some(spot) = self.placed.get_mut(id) else { continue };
             if let Some(old) = spot.cells
                 && let Some(PropertyValue::Vec3(pos)) = tree.peek(id, Property::Position)
                 && (stays_in(old, *pos, spot.reach)
                     || cells_round(*pos, spot.reach).is_some_and(|new| still_fits(old, new)))
             {
+                spot.middle = *pos;
                 continue;
             }
             self.update(tree, id);
@@ -942,7 +961,7 @@ impl PartIndex {
                 && cells_round(pos, reach).is_some_and(|new| still_fits(old, new))
                 && self.loose.contains(&id) == loose
             {
-                self.placed.insert(id, reach, Some(old));
+                self.placed.insert(id, reach, pos, Some(old));
                 return;
             }
             self.remove(id);
@@ -990,7 +1009,7 @@ impl PartIndex {
             Some(range) => self.cells.push_range(range, part),
             None => self.huge.insert(part, pos, r),
         }
-        self.placed.insert(part, r, cells);
+        self.placed.insert(part, r, pos, cells);
     }
 
     /// How many parts the index holds.
@@ -1151,11 +1170,28 @@ impl PartIndex {
     /// it was found in starts, nearest cells first. Stops once `visit`
     /// returns false. A part is in every cell it overlaps, so once a hit is
     /// nearer than where a cell starts, nothing further on can be nearer.
-    pub fn visit_ray(
+    pub fn visit_ray(&self, origin: Vec3, dir: Vec3, reach: f32, visit: impl FnMut(InstanceId, f32) -> bool) {
+        self.visit_ray_with(origin, dir, reach, false, visit);
+    }
+
+    /// [`visit_ray`](Self::visit_ray) leaving out the parts whose ball the
+    /// ray passes by, for an index that is up to date.
+    pub fn visit_ray_close(
         &self,
         origin: Vec3,
         dir: Vec3,
         reach: f32,
+        visit: impl FnMut(InstanceId, f32) -> bool,
+    ) {
+        self.visit_ray_with(origin, dir, reach, true, visit);
+    }
+
+    fn visit_ray_with(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        reach: f32,
+        close: bool,
         mut visit: impl FnMut(InstanceId, f32) -> bool,
     ) {
         for (middle, reach_sq, part) in &self.huge.balls {
@@ -1163,7 +1199,26 @@ impl PartIndex {
                 return;
             }
         }
-        let mut seen = foldhash::HashSet::default();
+        thread_local! {
+            static SEEN: std::cell::Cell<foldhash::HashSet<InstanceId>> = Default::default();
+        }
+        let mut seen = SEEN.take();
+        seen.clear();
+        self.walk_ray(origin, dir, reach, close, &mut seen, visit);
+        if seen.capacity() <= 1 << 14 {
+            SEEN.set(seen);
+        }
+    }
+
+    fn walk_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        reach: f32,
+        close: bool,
+        seen: &mut foldhash::HashSet<InstanceId>,
+        mut visit: impl FnMut(InstanceId, f32) -> bool,
+    ) {
         let reach = reach.min(1.0e6);
         // Walk the cells the ray passes through, in order (a voxel walk).
         let mut cell = index_cell(origin);
@@ -1200,6 +1255,9 @@ impl PartIndex {
         for _ in 0..max_cells {
             if let Some(list) = self.cells.get(&cell) {
                 for part in list {
+                    if close && self.placed.get(*part).is_some_and(|s| passes(s, origin, dir)) {
+                        continue;
+                    }
                     if seen.insert(*part) && !visit(*part, entered) {
                         return;
                     }
