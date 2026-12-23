@@ -38,6 +38,7 @@ mod items;
 #[cfg(not(target_arch = "wasm32"))]
 mod kept;
 mod keyframes;
+mod known;
 mod lanes;
 mod lenient;
 pub mod names;
@@ -360,6 +361,8 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 /// with the main VM's.
 pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
     let lua = Lua::new();
+    // First of all: a string asked for before then would stay without.
+    known::install(&lua)?;
     // As the reference platform runs live games: optimised, with inlining, and turned
     // into machine code where the computer allows it.
     // Like the reference platform: these globals are instances whose members change, so
