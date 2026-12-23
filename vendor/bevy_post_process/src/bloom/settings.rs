@@ -7,6 +7,7 @@ use bevy_ecs::{
 };
 use bevy_math::{AspectRatio, URect, UVec4, Vec2, Vec4};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
+use bevy_core_pipeline::tonemapping::{TonemappingBloom, TonemappingBloomTexture};
 use bevy_render::{extract_component::ExtractComponent, sync_component::SyncComponent, RenderApp};
 
 /// Applies a bloom effect to an HDR-enabled 2d or 3d camera.
@@ -221,13 +222,13 @@ pub enum BloomCompositeMode {
 }
 
 impl SyncComponent<RenderApp> for Bloom {
-    type Target = (Self, BloomUniforms);
+    type Target = (Self, BloomUniforms, TonemappingBloom, TonemappingBloomTexture);
 }
 
 impl ExtractComponent<RenderApp> for Bloom {
     type QueryData = (&'static Self, &'static Camera);
     type QueryFilter = With<Hdr>;
-    type Out = (Self, BloomUniforms);
+    type Out = (Self, BloomUniforms, TonemappingBloom);
 
     fn extract_component((bloom, camera): QueryItem<'_, '_, Self::QueryData>) -> Option<Self::Out> {
         match (
@@ -259,7 +260,13 @@ impl ExtractComponent<RenderApp> for Bloom {
                     scale: bloom.scale,
                 };
 
-                Some((bloom.clone(), uniform))
+                let max_mip = (bloom.max_mip_dimension.ilog2().max(2) - 2) as f32;
+                let tonemapping = TonemappingBloom {
+                    blend: super::compute_blend_factor(bloom, 0.0, max_mip),
+                    energy_conserving: bloom.composite_mode == BloomCompositeMode::EnergyConserving,
+                };
+
+                Some((bloom.clone(), uniform, tonemapping))
             }
             _ => None,
         }

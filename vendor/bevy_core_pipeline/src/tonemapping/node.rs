@@ -1,4 +1,7 @@
-use crate::tonemapping::{TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline};
+use crate::tonemapping::{
+    bloom_in_tonemapping, TonemappingBloom, TonemappingBloomTexture, TonemappingLuts,
+    TonemappingPipeline, ViewTonemappingPipeline,
+};
 
 use bevy_ecs::prelude::*;
 use bevy_render::{
@@ -6,11 +9,12 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_asset::RenderAssets,
     render_resource::{
-        BindGroup, BindGroupEntries, BufferId, LoadOp, Operations, PipelineCache,
-        RenderPassColorAttachment, RenderPassDescriptor, StoreOp, TextureViewId,
+        BindGroup, BindGroupEntries, Buffer, BufferId, BufferInitDescriptor, BufferUsages, LoadOp,
+        Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, StoreOp,
+        TextureViewId,
     },
     renderer::{RenderContext, ViewQuery},
-    texture::{FallbackImage, GpuImage},
+    texture::{FallbackImage, FallbackImageZero, GpuImage},
     view::{ViewTarget, ViewUniformOffset, ViewUniforms},
 };
 
@@ -21,6 +25,7 @@ use super::{get_lut_bindings, Tonemapping};
 pub struct TonemappingBindGroupCache {
     cached: Option<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
     last_tonemapping: Option<Tonemapping>,
+    bloom: Option<(TonemappingBloom, TextureViewId, Buffer)>,
 }
 
 pub fn tonemapping(
@@ -30,18 +35,28 @@ pub fn tonemapping(
         &ViewTarget,
         &ViewTonemappingPipeline,
         &Tonemapping,
+        Option<&TonemappingBloom>,
+        Option<&TonemappingBloomTexture>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     fallback_image: Res<FallbackImage>,
+    fallback_zero: Res<FallbackImageZero>,
     view_uniforms: Res<ViewUniforms>,
     tonemapping_luts: Res<TonemappingLuts>,
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping) =
-        view.into_inner();
+    let (
+        camera,
+        view_uniform_offset,
+        target,
+        view_tonemapping_pipeline,
+        tonemapping,
+        bloom,
+        bloom_texture,
+    ) = view.into_inner();
 
     if !tonemapping.is_enabled() {
         return;
@@ -62,9 +77,28 @@ pub fn tonemapping(
     let source = post_process.source;
     let destination = post_process.destination;
 
-    let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
+    let cache = &mut *cache;
+    let mut tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
     if tonemapping_changed {
         cache.last_tonemapping = Some(*tonemapping);
+    }
+
+    let bloom = bloom.filter(|_| bloom_in_tonemapping(bloom, Some(tonemapping)));
+    let bloom_view = bloom.map(|_| {
+        bloom_texture.map_or(&fallback_zero.texture_view, |t| &t.0)
+    });
+    let bloom_key = bloom.zip(bloom_view).map(|(b, v)| (*b, v.id()));
+    if cache.bloom.as_ref().map(|(b, v, _)| (*b, *v)) != bloom_key {
+        tonemapping_changed = true;
+        cache.bloom = bloom.zip(bloom_view).map(|(b, v)| {
+            let values = [b.blend, 0.0, 0.0, 0.0];
+            let buffer = ctx.render_device().create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("tonemapping_bloom"),
+                contents: &values.map(f32::to_le_bytes).concat(),
+                usage: BufferUsages::UNIFORM,
+            });
+            (*b, v.id(), buffer)
+        });
     }
 
     let bind_group = match &mut cache.cached {
@@ -80,17 +114,33 @@ pub fn tonemapping(
             let lut_bindings =
                 get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
 
-            let bind_group = ctx.render_device().create_bind_group(
-                None,
-                &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
-                &BindGroupEntries::sequential((
-                    view_uniforms_buffer,
-                    source,
-                    &tonemapping_pipeline.sampler,
-                    lut_bindings.0,
-                    lut_bindings.1,
-                )),
-            );
+            let bind_group = match (bloom_view, &cache.bloom) {
+                (Some(bloom_view), Some((_, _, buffer))) => ctx.render_device().create_bind_group(
+                    None,
+                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.bloom_bind_group),
+                    &BindGroupEntries::sequential((
+                        view_uniforms_buffer,
+                        source,
+                        &tonemapping_pipeline.sampler,
+                        lut_bindings.0,
+                        lut_bindings.1,
+                        bloom_view,
+                        &tonemapping_pipeline.bloom_sampler,
+                        buffer.as_entire_binding(),
+                    )),
+                ),
+                _ => ctx.render_device().create_bind_group(
+                    None,
+                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+                    &BindGroupEntries::sequential((
+                        view_uniforms_buffer,
+                        source,
+                        &tonemapping_pipeline.sampler,
+                        lut_bindings.0,
+                        lut_bindings.1,
+                    )),
+                ),
+            };
 
             let (_, _, _, bind_group) = cached.insert((
                 view_uniforms_id,
