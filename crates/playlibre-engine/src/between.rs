@@ -39,6 +39,9 @@ const WORTH: f32 = 0.2;
 /// none are drawn.
 const LOOK_AGAIN: f32 = 10.0;
 const SLOW_SCREEN: f32 = 0.012;
+/// How long to wait for a step when nothing moves before looking for input
+/// and drawing again.
+const STILL: Duration = Duration::from_millis(4);
 
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 struct Frame;
@@ -124,6 +127,8 @@ struct Pace {
     /// What a game frame keeps the main thread busy for, not waiting for the
     /// one before to be drawn.
     busy: f32,
+    /// How long the last frame waited for the step.
+    waited: f32,
     drawn: u32,
     period: f32,
     step_cost: f32,
@@ -164,6 +169,7 @@ pub(crate) fn build(app: &mut App) {
             game_cost: 0.0,
             between_cost: 0.0,
             busy: 0.0,
+            waited: 0.0,
             drawn: 0,
             period: 0.0,
             step_cost: 0.0,
@@ -222,8 +228,9 @@ fn frame(world: &mut World) {
     world.resource_scope(|world, mut pace: Mut<Pace>| {
         if let Some(last) = pace.frame.replace(now) {
             let took = (now - last).as_secs_f32();
+            let own = (took - std::mem::take(&mut pace.waited)).clamp(0.0, 0.1);
             let cost = if pace.was_between { &mut pace.between_cost } else { &mut pace.game_cost };
-            *cost += (took.min(0.1) - *cost) * 0.1;
+            *cost += (own - *cost) * 0.1;
             let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
             shown.frames += 1;
             shown.worst = shown.worst.max(took);
@@ -233,10 +240,15 @@ fn frame(world: &mut World) {
         let pace = &mut *pace;
         if let Some(mut away) = pace.away.take() {
             let back = away.take(Some(Duration::ZERO)).or_else(|| {
-                if visible(world, pace) && advance(world, &pace.motion, since) {
+                if !visible(world, pace) {
+                    return away.take(None);
+                }
+                if advance(world, &pace.motion, since) {
                     return None;
                 }
-                away.take(None)
+                let back = away.take(Some(STILL));
+                pace.waited = now.elapsed().as_secs_f32();
+                back
             });
             let Some((engine, took)) = back else {
                 pace.away = Some(away);
