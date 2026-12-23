@@ -2850,10 +2850,12 @@ fn auto_assign_team(tree: &mut InstanceTree, player: InstanceId) {
 
 /// Convenience for tests and tools: a session over a fresh copy of `tree`,
 /// with the character there from the start (see
-/// [`PlaySession::load_characters_now`]).
+/// [`PlaySession::load_characters_now`]) and scripts that never put off work
+/// because the computer is busy, so it plays the same each time.
 pub fn start_on(tree: InstanceTree, with_character: bool) -> Result<PlaySession, String> {
     let mut session = PlaySession::start(std::rc::Rc::new(std::cell::RefCell::new(tree)), with_character)?;
     session.load_characters_now();
+    session.runtime().set_steady(true);
     Ok(session)
 }
 
