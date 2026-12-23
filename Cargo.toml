@@ -97,6 +97,7 @@ bevy_core_pipeline = { path = "vendor/bevy_core_pipeline" }
 bevy_post_process = { path = "vendor/bevy_post_process" }
 mlua = { path = "vendor/mlua" }
 luau0-src = { path = "vendor/luau0-src" }
+rapier3d = { path = "vendor/rapier3d" }
 rbx_binary = { path = "vendor/rbx_binary" }
 bevy_ecs = { path = "vendor/bevy_ecs" }
 rbx_types = { path = "vendor/rbx_types" }
