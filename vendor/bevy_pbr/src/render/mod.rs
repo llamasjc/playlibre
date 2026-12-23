@@ -18,3 +18,5 @@ pub use skin::{extract_skins, prepare_skins, skins_use_uniform_buffers, SkinUnif
 
 pub const CORE_3D_SHADOW_MAP_FORMAT: wgpu_types::TextureFormat =
     wgpu_types::TextureFormat::Depth32Float;
+pub const SHORT_SHADOW_MAP_FORMAT: wgpu_types::TextureFormat =
+    wgpu_types::TextureFormat::Depth16Unorm;

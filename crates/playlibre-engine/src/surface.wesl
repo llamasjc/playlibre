@@ -114,6 +114,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     base = pbr_functions::alpha_discard(flags, (*m).alpha_cutoff, base);
 
+@if(BLEND_ALPHA || BLEND_PREMULTIPLIED_ALPHA) {
+    let blend = flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if base.a <= 0.0
+        && (blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND
+            || blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD) {
+        discard;
+    }
+}
+
     let to_eye = view.world_position.xyz - in.world_position.xyz;
     let far = length(to_eye);
     var colour = base.rgb;
