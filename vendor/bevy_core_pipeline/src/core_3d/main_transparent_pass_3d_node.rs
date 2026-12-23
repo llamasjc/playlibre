@@ -1,5 +1,5 @@
 use crate::{
-    core_3d::Transparent3d,
+    core_3d::{OneMainPass, Transparent3d},
     oit::{resolve::OitResolvePipelineId, OrderIndependentTransparencySettings},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -26,6 +26,7 @@ pub fn main_transparent_pass_3d(
         Option<&MainPassResolutionOverride>,
         Has<OrderIndependentTransparencySettings>,
         Option<&OitResolvePipelineId>,
+        Has<OneMainPass>,
     )>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
     mut ctx: RenderContext,
@@ -40,6 +41,7 @@ pub fn main_transparent_pass_3d(
         resolution_override,
         has_oit,
         oit_resolve_pipeline_id,
+        one_pass,
     ) = view.into_inner();
 
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
@@ -47,7 +49,8 @@ pub fn main_transparent_pass_3d(
         return;
     };
 
-    if !transparent_phase.items.is_empty() {
+    let drawn = one_pass && !has_oit;
+    if !drawn && !transparent_phase.items.is_empty() {
         #[cfg(feature = "trace")]
         let _main_transparent_pass_3d_span = info_span!("main_transparent_pass_3d").entered();
 

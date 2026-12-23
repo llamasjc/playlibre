@@ -1,5 +1,7 @@
 use crate::{
-    core_3d::Opaque3d,
+    core_3d::{KeepDepth, OneMainPass, Opaque3d, Transparent3d},
+    oit::OrderIndependentTransparencySettings,
+    prepass::DepthPrepass,
     skybox::{SkyboxBindGroup, SkyboxPipelineId},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -10,8 +12,8 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
-    render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
+    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
+    render_resource::{PipelineCache, RenderPassDescriptor, StoreOp, TextureUsages},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
 };
@@ -29,9 +31,13 @@ pub fn main_opaque_pass_3d(
         Option<&SkyboxBindGroup>,
         &ViewUniformOffset,
         Option<&MainPassResolutionOverride>,
+        Has<OneMainPass>,
+        Has<OrderIndependentTransparencySettings>,
+        (Has<KeepDepth>, Has<DepthPrepass>),
     )>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
+    transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
@@ -46,6 +52,9 @@ pub fn main_opaque_pass_3d(
         skybox_bind_group,
         view_uniform_offset,
         resolution_override,
+        one_pass,
+        has_oit,
+        (keep_depth, prepass),
     ) = view.into_inner();
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (
@@ -61,8 +70,21 @@ pub fn main_opaque_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let together = one_pass && !has_oit;
+    let mut color = target.get_color_attachment();
+    if together && color.resolve_target.is_some() {
+        color.ops.store = StoreOp::Discard;
+    }
+    let color_attachments = [Some(color)];
+    let depth_used_later = !together
+        || keep_depth
+        || prepass
+        || depth.texture().usage() != TextureUsages::RENDER_ATTACHMENT;
+    let depth_stencil_attachment = Some(depth.get_attachment(if depth_used_later {
+        StoreOp::Store
+    } else {
+        StoreOp::Discard
+    }));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("main_opaque_pass_3d"),
@@ -107,6 +129,15 @@ pub fn main_opaque_pass_3d(
             &[view_uniform_offset.offset, skybox_bind_group.1],
         );
         render_pass.draw(0..3, 0..1);
+    }
+
+    if together
+        && let Some(transparent_phase) =
+            transparent_phases.get(&extracted_view.retained_view_entity)
+        && !transparent_phase.items.is_empty()
+        && let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity)
+    {
+        error!("Error encountered while rendering the transparent phase {err:?}");
     }
 
     pass_span.end(&mut render_pass);
