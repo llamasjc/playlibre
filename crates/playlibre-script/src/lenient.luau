@@ -5931,7 +5931,7 @@ function L.copy_character(model)
 		return nil
 	end
 	for _, d in ipairs(copy:GetDescendants()) do
-		if d:IsA("LuaSourceContainer") then
+		if d:IsA("LuaSourceContainer") or d:IsA("ForceField") then
 			d:Destroy()
 		end
 	end
