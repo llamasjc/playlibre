@@ -698,7 +698,7 @@ unsafe fn push_with(state: *mut ffi::lua_State, value: Read, types: c_int) -> bo
             }
             Read::Enum(item) => {
                 ffi::lua_rawgeti(state, types, ENUMS);
-                let found = ffi::lua_rawgeti(state, -1, crate::bindings::enum_key(item));
+                let found = ffi::lua_rawgeti(state, -1, crate::bindings::enum_key(item) as ffi::lua_Integer);
                 ffi::lua_remove(state, -2);
                 if found != ffi::LUA_TUSERDATA {
                     ffi::lua_pop(state, 1);
