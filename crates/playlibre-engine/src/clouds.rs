@@ -243,7 +243,7 @@ fn noise_image() -> Image {
 }
 
 /// A ball seen from inside.
-fn ball_mesh() -> Mesh {
+pub(crate) fn ball_mesh() -> Mesh {
     let mut mesh = Sphere::new(1.0).mesh().uv(32, 18);
     if let Some(Indices::U32(i)) = mesh.indices_mut() {
         for t in i.as_chunks_mut::<3>().0 {
@@ -306,7 +306,7 @@ fn sync_clouds(
             0.0,
         ),
         tint: linear(cover.colour).truncate().extend(0.0),
-        layer: Vec4::new(BOTTOM, TOP, 0.0, 0.0),
+        layer: Vec4::new(BOTTOM, TOP, crate::sky::haze(sky.daylight), crate::sky::HAZE_TIGHTNESS),
     };
     if let Ok((mut transform, mut visibility, handle)) = balls.single_mut() {
         if transform.translation != eye {

@@ -203,7 +203,7 @@ pub(crate) fn sync_skybox(
                 SkyFace,
                 Mesh3d(meshes.add(face_mesh(face))),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    depth_bias: crate::view_effects::DOME_BIAS * 0.5,
+                    depth_bias: crate::sky::DOME_BIAS * 0.5,
                     ..sky_material(picture, AlphaMode::Blend)
                 })),
                 Transform::from_scale(Vec3::splat(SKYBOX_DISTANCE)),

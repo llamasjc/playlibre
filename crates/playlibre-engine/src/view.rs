@@ -3016,6 +3016,7 @@ fn update_lighting(
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
     let horizon = look.horizon.to_srgba();
+    let misty = haze.is_some() || fog_end < edge;
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dim moonlit
         // grey at night (a bright haze at night washes the world out, a
@@ -3050,7 +3051,14 @@ fn update_lighting(
         ),
     };
     let fog_colour = Color::srgb(fog_colour.r, fog_colour.g, fog_colour.b);
+    let lit = illuminance * bevy::camera::Exposure::default().exposure();
+    let glow = if misty && lit > 0.001 { crate::sky::haze(look.daylight) / lit } else { 0.0 };
+    let glow = Color::WHITE.with_alpha(glow);
     for mut f in &mut fogs {
+        if f.directional_light_color != glow {
+            f.directional_light_color = glow;
+            f.directional_light_exponent = crate::sky::HAZE_TIGHTNESS;
+        }
         let changed = match (&f.falloff, &falloff) {
             (
                 bevy::pbr::FogFalloff::Linear { start, end },

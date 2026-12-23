@@ -32,6 +32,7 @@ pub(crate) fn build(app: &mut App) {
         )
             .after(EngineSet::Sync),
     );
+    crate::sky::build(app);
     crate::clouds::build(app);
     crate::colour_filter::build(app);
     crate::sun_rays::build(app);
@@ -777,6 +778,9 @@ pub struct SkyLook {
     pub sun_dir: Vec3,
     /// How far into the day it is: 0 at night, 1 by day.
     pub daylight: f32,
+    /// Where the main light shines from, and its colour.
+    pub light_dir: Vec3,
+    pub light_colour: Color,
     /// The game's own pictures of the sun and moon, drawn instead of the
     /// built-in ones (see [`crate::sky_pictures`]).
     pub sun_picture: Option<String>,
@@ -807,6 +811,8 @@ pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
         glow: colours.glow,
         sun_dir,
         daylight: colours.daylight,
+        light_dir: colours.light_dir,
+        light_colour: colours.light_colour,
         sun_picture: sky
             .and_then(|s| crate::sky_pictures::body_picture(tree, s, crate::sky_pictures::Body::Sun)),
         moon_picture: sky
@@ -882,113 +888,6 @@ fn star_mesh(count: u32) -> Mesh {
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
-        .with_inserted_indices(Indices::U32(indices))
-}
-
-/// The sunrise and sunset glow on the horizon.
-const GLOW: LinearRgba = LinearRgba { red: 1.0, green: 0.33, blue: 0.1, alpha: 1.0 };
-
-/// The sky's colour looking along `dir`: the horizon colour in a band
-/// round the edge, thinning into the zenith colour overhead, and a little
-/// darker below the horizon. At sunrise and sunset the band glows orange
-/// on the sun's side.
-pub fn dome_colour(look: &DomeLook, dir: Vec3) -> LinearRgba {
-    let towards = Vec2::new(dir.x, dir.z)
-        .normalize_or_zero()
-        .dot(Vec2::new(look.sun.x, look.sun.z).normalize_or_zero());
-    let glow = look.glow * ((towards + 1.0) / 2.0).powi(3);
-    let horizon = look.horizon.mix(&GLOW, glow * 0.8);
-    if dir.y >= 0.0 {
-        // Thin glow, wider haze: the band is a few degrees deep.
-        let t = 1.0 - (1.0 - dir.y).powi(5 + (glow * 6.0) as i32);
-        horizon.mix(&look.zenith, t)
-    } else {
-        horizon.mix(&(horizon * 0.55), (-dir.y * 3.0).min(1.0))
-    }
-}
-
-/// What the dome is coloured from.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DomeLook {
-    pub zenith: LinearRgba,
-    pub horizon: LinearRgba,
-    pub glow: f32,
-    pub sun: Vec3,
-}
-
-impl DomeLook {
-    fn of(look: &SkyLook) -> Self {
-        Self {
-            zenith: look.zenith.to_linear(),
-            horizon: look.horizon.to_linear(),
-            glow: look.glow,
-            sun: look.sun_dir,
-        }
-    }
-
-    /// Whether the dome needs repainting to look like `other`.
-    fn moved(&self, other: &Self) -> bool {
-        let d = |a: LinearRgba, b: LinearRgba| {
-            (a.red - b.red).abs().max((a.green - b.green).abs()).max((a.blue - b.blue).abs())
-        };
-        d(self.zenith, other.zenith) > 1.0 / 1024.0
-            || d(self.horizon, other.horizon) > 1.0 / 1024.0
-            || (self.glow - other.glow).abs() > 0.01
-            || (self.glow > 0.0 && self.sun.angle_between(other.sun) > 0.02)
-    }
-}
-
-/// How far the sky dome is: past every corner of a skybox (see
-/// [`crate::sky_pictures`]), so a game's skybox is drawn over it.
-const DOME_DISTANCE: f32 = SKY_DISTANCE * 2.0;
-pub(crate) const DOME_BIAS: f32 = -SKY_DISTANCE * 4.0;
-
-/// How many rings and slices the sky dome has.
-const DOME_RINGS: u32 = 24;
-const DOME_SLICES: u32 = 32;
-
-/// The ring heights of the dome: crowded near the horizon, where its
-/// colour changes fastest.
-fn dome_heights() -> Vec<f32> {
-    (0..=DOME_RINGS)
-        .map(|r| {
-            let t = r as f32 / DOME_RINGS as f32 * 2.0 - 1.0;
-            t * t.abs()
-        })
-        .collect()
-}
-
-fn dome_directions() -> Vec<Vec3> {
-    let mut out = Vec::new();
-    for y in dome_heights() {
-        let r = (1.0 - y * y).max(0.0).sqrt();
-        for s in 0..=DOME_SLICES {
-            let a = s as f32 / DOME_SLICES as f32 * std::f32::consts::TAU;
-            out.push(Vec3::new(r * a.cos(), y, r * a.sin()));
-        }
-    }
-    out
-}
-
-fn dome_colours(look: &DomeLook) -> Vec<[f32; 4]> {
-    dome_directions().into_iter().map(|d| dome_colour(look, d).with_alpha(1.0).to_f32_array()).collect()
-}
-
-fn dome_mesh(look: &DomeLook) -> Mesh {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::{Indices, PrimitiveTopology};
-    let positions: Vec<[f32; 3]> = dome_directions().into_iter().map(|d| d.to_array()).collect();
-    let mut indices = Vec::new();
-    let row = DOME_SLICES + 1;
-    for r in 0..DOME_RINGS {
-        for s in 0..DOME_SLICES {
-            let (a, b) = (r * row + s, (r + 1) * row + s);
-            indices.extend([a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, dome_colours(look))
         .with_inserted_indices(Indices::U32(indices))
 }
 
@@ -1076,7 +975,6 @@ fn picture_material(colour: Color, picture: Handle<Image>) -> StandardMaterial {
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum SkyPiece {
-    Dome,
     Sun,
     SunGlow,
     Moon,
@@ -1092,7 +990,6 @@ impl SkyPiece {
 struct SkyState {
     stars: Option<(u32, Handle<Mesh>)>,
     brightness: f32,
-    dome: Option<(Handle<Mesh>, DomeLook)>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1120,7 +1017,6 @@ fn sync_sky(
             commands.entity(entity).despawn();
         }
         state.stars = None;
-        state.dome = None;
         return;
     };
     let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
@@ -1147,47 +1043,9 @@ fn sync_sky(
         state.stars = Some((star_count, mesh));
         state.brightness = -1.0;
     }
-    // The sky itself: a dome round the camera, behind the stars.
-    let dome = DomeLook::of(&look);
-    match &state.dome {
-        None => {
-            let mesh = meshes.add(dome_mesh(&dome));
-            commands.spawn((
-                SkyPiece::Dome,
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    unlit: true,
-                    fog_enabled: false,
-                    cull_mode: None,
-                    alpha_mode: AlphaMode::Blend,
-                    depth_bias: DOME_BIAS,
-                    ..default()
-                })),
-                Transform::from_translation(eye).with_scale(Vec3::splat(DOME_DISTANCE)),
-                bevy::light::NotShadowCaster,
-                bevy::light::NotShadowReceiver,
-                NoFrustumCulling,
-            ));
-            state.dome = Some((mesh, dome));
-        }
-        Some((mesh, shown)) => {
-            if shown.moved(&dome) {
-                if let Some(mut m) = meshes.get_mut(mesh) {
-                    m.insert_attribute(Mesh::ATTRIBUTE_COLOR, dome_colours(&dome));
-                }
-                let mesh = mesh.clone();
-                state.dome = Some((mesh, dome));
-            }
-        }
-    }
     let mut have = [false; 4];
     for (_, piece, mut transform, mut visibility, handle) in &mut pieces {
         let (body, slot, scale) = match piece {
-            SkyPiece::Dome => {
-                transform.translation = eye;
-                continue;
-            }
             // A game's own picture of the sun or moon replaces both the
             // built-in one and its glow.
             SkyPiece::Sun => (look.sun.filter(|_| look.sun_picture.is_none()), 0, 1.0),
