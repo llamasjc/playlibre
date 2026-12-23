@@ -707,6 +707,11 @@ jobs:
       - name: Build
         run: |
           bash packaging/web/build-player.sh web-player
+      - name: Start it in Chrome
+        # A player that builds can still stop at its first frame.
+        run: node packaging/web/check-player.mjs web-player
+      - name: Pack
+        run: |
           tar czf playlibre-web-player.tar.gz -C web-player .
           mkdir player && mv playlibre-web-player.tar.gz player/
       - uses: actions/upload-artifact@v4

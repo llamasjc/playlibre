@@ -21,7 +21,15 @@ window.playlibreCrash = (text, version) => {
   panicked = true;
   sendCrash(HUB, text, version);
 };
-window.addEventListener('error', (e) => panicked || sendCrash(HUB, e.error?.stack || e.message));
+window.addEventListener('error', (e) => {
+  if (panicked) return;
+  sendCrash(HUB, e.error?.stack || e.message);
+  // The player can also stop without a word of its own, by running out of memory for one.
+  if (e.error instanceof WebAssembly.RuntimeError) {
+    panicked = true;
+    stopped(String(e.error.message || e.error));
+  }
+});
 window.addEventListener('unhandledrejection', (e) => panicked || sendCrash(HUB, e.reason?.stack || e.reason));
 
 const sounds = [];
@@ -54,6 +62,8 @@ function savedSession() {
 }
 
 function say(text, error) {
+  // Once the player has stopped, only the reason for it stays up.
+  if (panicked && !error) return;
   $('note').textContent = text;
   $('note').className = error ? 'error' : 'soft';
 }
@@ -84,9 +94,57 @@ function browserCanPlay() {
   return typeof WebAssembly === 'object' && ('gpu' in navigator || !!canvas.getContext('webgl2')) && 'WebSocket' in window;
 }
 
-async function webgpu() {
+// Kept while the tab is open: whether the player stopped at the start with
+// WebGPU here, so it draws with WebGL 2 instead, and whether Play had been
+// pressed by then.
+const WEBGL = 'playlibre.webgl';
+const PRESSED = 'playlibre.pressed';
+const STARTING_MS = 20000;
+let withGpu = false;
+let pressed = false;
+let joinedAt = Infinity;
+
+function kept(name) {
   try {
-    return !!(await navigator.gpu?.requestAdapter());
+    return sessionStorage.getItem(name) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function keep(name, on) {
+  try {
+    if (on) sessionStorage.setItem(name, '1');
+    else sessionStorage.removeItem(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Starts the page again with WebGL 2, if the player stopped while starting with WebGPU. */
+function startAgainWithWebgl() {
+  if (!withGpu || performance.now() - joinedAt > STARTING_MS || kept(WEBGL) || !keep(WEBGL, true)) return false;
+  keep(PRESSED, pressed);
+  location.reload();
+  return true;
+}
+
+/** Shows why the player stopped, with a way to start it again. */
+function stopped(why) {
+  if (startAgainWithWebgl()) return;
+  $('start').hidden = false;
+  $('bar').hidden = true;
+  $('go').hidden = true;
+  $('again').hidden = false;
+  say(`The game stopped working. ${why}`, true);
+}
+
+async function webgpu() {
+  if (kept(WEBGL)) return false;
+  try {
+    // A browser whose graphics are stuck may never answer.
+    return !!(await Promise.race([navigator.gpu?.requestAdapter(), sleep(4000)]));
   } catch {
     return false;
   }
@@ -203,6 +261,7 @@ async function init(gpu) {
       const [web, wasm, url] = await fetchPlayer('playlibre_web_webgpu');
       await web.default({ module_or_path: wasm });
       startWorker(url, wasm);
+      withGpu = true;
       return web;
     } catch {
       /* WebGL 2 below */
@@ -249,9 +308,8 @@ window.playlibreReport = (json) => {
 };
 
 window.playlibreCrashed = (json) => {
-  $('start').hidden = false;
-  $('go').hidden = true;
-  say(JSON.parse(json).crash, true);
+  if (startAgainWithWebgl()) return;
+  stopped(JSON.parse(json).crash);
   const send = $('send');
   send.hidden = false;
   send.onclick = async () => {
@@ -265,6 +323,8 @@ window.playlibreCrashed = (json) => {
     }
   };
 };
+
+$('again').addEventListener('click', () => location.reload());
 
 $('game').addEventListener('mousedown', (e) => {
   if (e.button === 1) e.preventDefault();
@@ -307,6 +367,7 @@ async function main() {
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
     $('go').disabled = true;
+    pressed = true;
     for (const sound of sounds) sound.resume().catch(() => {});
     try {
       say('Finding a server…');
@@ -319,8 +380,10 @@ async function main() {
       say('Starting…');
       $('game').focus();
       web.join(url);
+      joinedAt = performance.now();
     } catch (e) {
       waiting = false;
+      if (panicked) return;
       started.catch(() => {
         player = loadPlayer();
         started = start(player, me, name, title);
@@ -334,6 +397,10 @@ async function main() {
         : why, true);
     }
   });
+  if (kept(PRESSED)) {
+    keep(PRESSED, false);
+    $('go').click();
+  }
 }
 
 main();
