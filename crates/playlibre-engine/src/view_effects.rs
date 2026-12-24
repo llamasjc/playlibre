@@ -260,12 +260,19 @@ fn sync_screen_effects(
     engine: NonSend<EngineState>,
     mut commands: Commands,
     cameras: Query<
-        (Entity, Option<&Bloom>, Option<&ColorGrading>, Option<&Tonemapping>, Option<&DepthOfField>),
-        With<CameraRig>,
+        (
+            Entity,
+            Option<&Bloom>,
+            Option<&ColorGrading>,
+            Option<&Tonemapping>,
+            Option<&DepthOfField>,
+            Has<CameraRig>,
+        ),
+        Or<(With<CameraRig>, With<crate::rehearse::Understudy>)>,
     >,
     mut shown: Local<Option<BloomLook>>,
     mut blurred: Local<Option<BlurLook>>,
-    quality: Option<Res<crate::view::GraphicsQuality>>,
+    (quality, coming): (Option<Res<crate::view::GraphicsQuality>>, Option<Res<crate::rehearse::Rehearsing>>),
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
     shared: Option<Res<crate::view::SharedMaterials>>,
     mut neon: Local<(u32, bool)>,
@@ -275,15 +282,20 @@ fn sync_screen_effects(
         neon.1 = shared.as_ref().is_none_or(|s| s.glows());
     }
     neon.0 = neon.0.wrapping_add(1);
-    let wanted = match bloom_look(&tree) {
-        Some(look) if quality.as_ref().is_none_or(|q| q.bloom()) => Some(look),
-        _ => (neon.1 && quality.as_ref().is_none_or(|q| q.neon_bloom())).then_some(NEON_BLOOM),
-    }
-    .filter(|_| glow_works(device.as_deref()));
+    let glow = |quality: Option<&crate::view::GraphicsQuality>| {
+        match bloom_look(&tree) {
+            Some(look) if quality.is_none_or(|q| q.bloom()) => Some(look),
+            _ => (neon.1 && quality.is_none_or(|q| q.neon_bloom())).then_some(NEON_BLOOM),
+        }
+        .filter(|_| glow_works(device.as_deref()))
+    };
+    let now = glow(quality.as_deref());
+    let next = coming.as_ref().and_then(|c| c.0.as_ref()).map(|(quality, _)| glow(Some(quality)));
     let grade = grading(&tree);
     let tone = tonemapping(&tree);
     let blur = blur_look(&tree).filter(|_| !cfg!(target_arch = "wasm32"));
-    for (entity, bloom, current, current_tone, dof) in &cameras {
+    for (entity, bloom, current, current_tone, dof, rig) in &cameras {
+        let wanted = if rig { now } else { next.unwrap_or(now) };
         if blur != *blurred || blur.is_some() != dof.is_some() {
             match blur {
                 Some(look) => {
@@ -297,7 +309,7 @@ fn sync_screen_effects(
         if current_tone != Some(&tone) {
             commands.entity(entity).insert(tone);
         }
-        if wanted != *shown || (wanted.is_some() != bloom.is_some()) {
+        if (rig && wanted != *shown) || (wanted.is_some() != bloom.is_some()) {
             match wanted {
                 Some(look) => {
                     commands.entity(entity).insert(Bloom {
@@ -322,7 +334,7 @@ fn sync_screen_effects(
             commands.entity(entity).insert(grade.clone());
         }
     }
-    *shown = wanted;
+    *shown = now;
     *blurred = blur;
 }
 

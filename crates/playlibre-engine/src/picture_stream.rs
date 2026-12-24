@@ -146,7 +146,7 @@ pub(crate) fn stream_pictures(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut decals: ResMut<Assets<DecalMaterial>>,
-    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection), crate::view::MainCamera>,
     users: Query<Users<StandardMaterial>>,
     decal_users: Query<(Users<DecalMaterial>, &Mesh3d)>,
     meshes: Option<Res<PartMeshes>>,

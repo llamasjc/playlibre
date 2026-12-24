@@ -77,6 +77,8 @@ pub mod pictures;
 pub mod pipelines;
 #[cfg(feature = "view")]
 mod ready;
+#[cfg(feature = "view")]
+mod rehearse;
 mod rep;
 pub mod replay;
 mod rewind;
