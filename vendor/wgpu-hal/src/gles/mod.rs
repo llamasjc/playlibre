@@ -745,9 +745,57 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 struct PipelineInner {
     program: glow::Program,
     sampler_map: SamplerBindMap,
+    linked: Linked,
+    clip_distance_count: u32,
+}
+
+#[derive(Debug, Default)]
+struct Uniforms {
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
-    clip_distance_count: u32,
+}
+
+#[cfg(not(webgl))]
+#[derive(Debug)]
+struct Linked(Uniforms);
+
+#[cfg(not(webgl))]
+impl PipelineInner {
+    fn uniforms(&self) -> &Uniforms {
+        &self.linked.0
+    }
+}
+
+#[cfg(webgl)]
+struct Linked {
+    uniforms: core::cell::OnceCell<Uniforms>,
+    linking: core::cell::RefCell<Option<(alloc::sync::Weak<AdapterShared>, device::Linking)>>,
+}
+
+#[cfg(webgl)]
+impl core::fmt::Debug for Linked {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.uniforms.fmt(f)
+    }
+}
+
+#[cfg(webgl)]
+impl PipelineInner {
+    fn uniforms(&self) -> &Uniforms {
+        self.linked.uniforms.get_or_init(|| {
+            let linking = self.linked.linking.take();
+            let Some((shared, linking)) = linking.and_then(|(s, l)| Some((s.upgrade()?, l))) else {
+                return Uniforms::default();
+            };
+            match unsafe { linking.finish(shared.context.lock(), self.program) } {
+                Ok(uniforms) => uniforms,
+                Err(error) => {
+                    log::error!("{error}");
+                    Uniforms::default()
+                }
+            }
+        })
+    }
 }
 
 #[cfg(send_sync)]

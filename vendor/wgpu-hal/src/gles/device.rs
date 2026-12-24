@@ -272,6 +272,11 @@ impl super::Device {
 
         log::debug!("\tCompiled shader {raw:?}");
 
+        #[cfg(webgl)]
+        if naga_stage != naga::ShaderStage::Compute {
+            return Ok(raw);
+        }
+
         let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
         let msg = unsafe { gl.get_shader_info_log(raw) };
         if compiled_ok {
@@ -432,6 +437,7 @@ impl super::Device {
             })
             .or_insert_with(|| unsafe {
                 Self::create_program(
+                    &self.shared,
                     gl,
                     shaders,
                     layout,
@@ -459,6 +465,7 @@ impl super::Device {
     }
 
     unsafe fn create_program<'a>(
+        #[cfg_attr(not(webgl), allow(unused))] shared: &Arc<super::AdapterShared>,
         gl: &glow::Context,
         shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
         layout: &super::PipelineLayout,
@@ -526,14 +533,71 @@ impl super::Device {
         }
         unsafe { gl.link_program(program) };
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
+        let linking = Linking {
+            shaders: shaders_to_delete,
+            has_stages,
+            name_binding_map,
+            immediates_items,
+            private_caps,
+        };
+        #[cfg(not(webgl))]
+        let linked = super::Linked(unsafe { linking.finish(gl, program) }?);
+        #[cfg(webgl)]
+        let linked = super::Linked {
+            uniforms: Default::default(),
+            linking: Some((Arc::downgrade(shared), linking)).into(),
+        };
+
+        Ok(Arc::new(super::PipelineInner {
+            program,
+            sampler_map,
+            linked,
+            clip_distance_count,
+        }))
+    }
+}
+
+pub(super) struct Linking {
+    shaders: ArrayVec<glow::Shader, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    has_stages: wgt::ShaderStages,
+    name_binding_map: NameBindingMap,
+    immediates_items:
+        ArrayVec<Vec<naga::back::glsl::ImmediateItem>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    private_caps: PrivateCapabilities,
+}
+
+impl Linking {
+    pub(super) unsafe fn finish(
+        self,
+        gl: &glow::Context,
+        program: glow::Program,
+    ) -> Result<super::Uniforms, crate::PipelineError> {
+        let Self {
+            shaders,
+            has_stages,
+            name_binding_map,
+            immediates_items,
+            private_caps,
+        } = self;
 
         log::debug!("\tLinked program {program:?}");
 
         let linked_ok = unsafe { gl.get_program_link_status(program) };
+        #[cfg(webgl)]
+        let msg = if linked_ok {
+            String::new()
+        } else {
+            let mut msg = unsafe { gl.get_program_info_log(program) };
+            for &shader in &shaders {
+                msg += &unsafe { gl.get_shader_info_log(shader) };
+            }
+            msg
+        };
+        #[cfg(not(webgl))]
         let msg = unsafe { gl.get_program_info_log(program) };
+        for shader in shaders {
+            unsafe { gl.delete_shader(shader) };
+        }
         if !linked_ok {
             return Err(crate::PipelineError::Linkage(has_stages, msg));
         }
@@ -599,13 +663,10 @@ impl super::Device {
             None
         };
 
-        Ok(Arc::new(super::PipelineInner {
-            program,
-            sampler_map,
+        Ok(super::Uniforms {
             first_instance_location,
             immediates_descs: uniforms,
-            clip_distance_count,
-        }))
+        })
     }
 }
 
