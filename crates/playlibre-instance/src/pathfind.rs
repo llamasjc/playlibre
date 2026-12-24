@@ -110,7 +110,8 @@ impl World {
             let (x1, z1) = bucket_of(high.x, high.z);
             // A part over more than a few thousand patches (a map-sized
             // floor) is checked everywhere instead.
-            let patches = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(z1) - i64::from(z0) + 1);
+            let patches =
+                (i64::from(x1) - i64::from(x0) + 1).saturating_mul(i64::from(z1) - i64::from(z0) + 1);
             if patches > 4096 {
                 huge.push(index);
                 continue;
@@ -774,6 +775,13 @@ mod tests {
         assert_eq!(way.len(), 2, "{way:?}");
         assert_eq!(way[1].position, Vec3::new(20.0, 0.0, 0.0));
         assert!(way.iter().all(|w| !w.jump));
+    }
+
+    #[test]
+    fn a_part_of_any_size_can_be_walked_past() {
+        let mut tree = floor();
+        block(&mut tree, [0.0, -5.0, 0.0], [1.0e30, 1.0, 1.0e30]);
+        assert!(path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).is_some());
     }
 
     #[test]

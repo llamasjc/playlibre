@@ -240,9 +240,16 @@ pub fn fits_one_edit(min: (i32, i32, i32), max: (i32, i32, i32)) -> bool {
 /// The furthest a ray walks through terrain, as for parts.
 const MOST_RAY_REACH: f32 = 1.0e6;
 
-/// The cell a point is in.
+/// Terrain ends this many cells out: a billion studs from the middle of the
+/// world, far enough from where whole numbers run out that a few cells or
+/// a chunk can be added to any cell's place.
+const EDGE: i32 = 1 << 28;
+
+/// The cell a point is in; for a point past the end of the world, the cell
+/// at the end of it, where terrain can't be.
 pub fn cell_at(p: Vec3) -> (i32, i32, i32) {
-    ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32, (p.z / CELL).floor() as i32)
+    let cell = |v: f32| ((v / CELL).floor() as i32).clamp(-EDGE, EDGE);
+    (cell(p.x), cell(p.y), cell(p.z))
 }
 
 /// The middle of a cell, in world studs.
@@ -467,6 +474,9 @@ impl Voxels {
         fill_empty: bool,
         change: impl Fn((i32, i32, i32), u8) -> Option<u8>,
     ) -> usize {
+        // (Wholly past the end, no cells are left between the two.)
+        let max = (max.0.min(EDGE - 1), max.1.min(EDGE - 1), max.2.min(EDGE - 1));
+        let min = (min.0.max(1 - EDGE), min.1.max(1 - EDGE), min.2.max(1 - EDGE));
         if !fits_one_edit(min, max) {
             return 0;
         }
@@ -674,6 +684,33 @@ impl Voxels {
         self.chunks.keys().copied()
     }
 
+    /// The chunks there are from `lo` to `hi` (inclusive), in any order. Quick
+    /// for a box of any size: it looks up each place in a small one, and
+    /// goes through the chunks for a big one.
+    pub fn chunks_between(&self, lo: Key, hi: Key) -> Vec<Key> {
+        let places = [(lo.0, hi.0), (lo.1, hi.1), (lo.2, hi.2)]
+            .into_iter()
+            .fold(1u64, |n, (lo, hi)| n.saturating_mul((i64::from(hi) - i64::from(lo) + 1).max(0) as u64));
+        if places > self.chunks.len() as u64 {
+            let within = |v: i32, lo: i32, hi: i32| (lo..=hi).contains(&v);
+            return self
+                .chunks()
+                .filter(|c| within(c.0, lo.0, hi.0) && within(c.1, lo.1, hi.1) && within(c.2, lo.2, hi.2))
+                .collect();
+        }
+        let mut out = Vec::new();
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    if self.chunks.contains_key(&(x, y, z)) {
+                        out.push((x, y, z));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn raw_chunks(&self) -> impl Iterator<Item = ((i32, i32, i32), &[u8])> + '_ {
         self.chunks.iter().map(|(k, c)| (*k, &c.cells[..]))
     }
@@ -781,23 +818,33 @@ impl Voxels {
     /// boxes: runs of cells along X merged into one.
     pub fn boxes_in(&self, min: Vec3, max: Vec3) -> Vec<(Vec3, Vec3)> {
         let (lo, hi) = (cell_at(min), cell_at(max));
+        let chunk = |c: Key| (c.0.div_euclid(CHUNK), c.1.div_euclid(CHUNK), c.2.div_euclid(CHUNK));
+        // Only where there are chunks: a part may be a million studs long.
+        // Chunks side by side along X are looked through as one.
+        let mut chunks = self.chunks_between(chunk(lo), chunk(hi));
+        chunks.sort_unstable_by_key(|c| (c.1, c.2, c.0));
         let mut out = Vec::new();
         let mut near = Near::new(self);
-        for y in lo.1..=hi.1 {
-            for z in lo.2..=hi.2 {
-                let mut run: Option<i32> = None;
-                for x in lo.0..=hi.0 + 1 {
-                    let solid = x <= hi.0 && near.is_solid(x, y, z);
-                    match (solid, run) {
-                        (true, None) => run = Some(x),
-                        (false, Some(start)) => {
-                            out.push((
-                                Vec3::new(start as f32, y as f32, z as f32) * CELL,
-                                Vec3::new(x as f32, y as f32 + 1.0, z as f32 + 1.0) * CELL,
-                            ));
-                            run = None;
+        for row in chunks.chunk_by(|a, b| (a.0 + 1, a.1, a.2) == *b) {
+            let (first, last) = (row[0], row[row.len() - 1]);
+            let end = |hi: i32, chunk: i32| hi.min(chunk * CHUNK + CHUNK - 1);
+            let (x0, x1) = (lo.0.max(first.0 * CHUNK), end(hi.0, last.0));
+            for y in lo.1.max(first.1 * CHUNK)..=end(hi.1, first.1) {
+                for z in lo.2.max(first.2 * CHUNK)..=end(hi.2, first.2) {
+                    let mut run: Option<i32> = None;
+                    for x in x0..=x1 + 1 {
+                        let solid = x <= x1 && near.is_solid(x, y, z);
+                        match (solid, run) {
+                            (true, None) => run = Some(x),
+                            (false, Some(start)) => {
+                                out.push((
+                                    Vec3::new(start as f32, y as f32, z as f32) * CELL,
+                                    Vec3::new(x as f32, y as f32 + 1.0, z as f32 + 1.0) * CELL,
+                                ));
+                                run = None;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -1051,6 +1098,75 @@ mod tests {
         let mark = v.mark();
         v.clear();
         assert_eq!(since(&v, mark), None);
+    }
+
+    #[test]
+    fn far_off_and_enormous_places_are_harmless() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(8.0, 8.0, 8.0), 12.0, Some(Material::Rock));
+        let before = v.chunks().count();
+        for at in [1.0e10, -1.0e10, 1.0e30, f32::INFINITY, f32::NEG_INFINITY] {
+            v.fill_ball(Vec3::new(at, 0.0, 0.0), 12.0, Some(Material::Rock));
+            v.fill_ball(Vec3::new(at, at, at), 12.0, Some(Material::Grass));
+            v.get(cell_at(Vec3::new(at, at, at)).0, 0, 0);
+        }
+        assert_eq!(v.chunks().count(), before);
+        let far = Vec3::new(1.0e12, 1.0e12, 1.0e12);
+        let near = v.boxes_in(Vec3::new(-100.0, -100.0, -100.0), Vec3::new(100.0, 100.0, 100.0));
+        assert!(!near.is_empty());
+        assert_eq!(v.boxes_in(-far, far), near);
+        assert_eq!(v.boxes_in(far, far), vec![]);
+    }
+
+    #[test]
+    fn boxes_cover_just_the_solid_cells_asked_about() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(3.0, 5.0, -2.0), 70.0, Some(Material::Rock));
+        v.fill_ball(Vec3::new(30.0, 5.0, -2.0), 20.0, None);
+        let (lo, hi) = (Vec3::new(-90.0, -30.0, -75.0), Vec3::new(61.0, 80.0, 33.0));
+        let mut cells = std::collections::HashSet::new();
+        for (a, b) in v.boxes_in(lo, hi) {
+            let (a, b) = (cell_at(a), cell_at(b - Vec3::ONE));
+            for x in a.0..=b.0 {
+                assert!(cells.insert((x, a.1, a.2)), "a cell is in two boxes");
+            }
+        }
+        let (lo, hi) = (cell_at(lo), cell_at(hi));
+        let mut count = 0;
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    let solid = v.get(x, y, z).is_some();
+                    assert_eq!(cells.contains(&(x, y, z)), solid, "{x} {y} {z}");
+                    count += usize::from(solid);
+                }
+            }
+        }
+        assert_eq!(cells.len(), count);
+    }
+
+    #[test]
+    fn chunks_between_finds_the_same_in_small_and_big_boxes() {
+        let mut v = Voxels::new();
+        v.fill_ball(Vec3::new(8.0, 8.0, 8.0), 200.0, Some(Material::Rock));
+        let all: std::collections::HashSet<_> = v.chunks().collect();
+        for (lo, hi) in
+            [((0, 0, 0), (1, 1, 1)), ((-1, -9, 0), (4, 2, 0)), ((i32::MIN, 0, -5), (i32::MAX, 1, 5))]
+        {
+            let mut found = v.chunks_between(lo, hi);
+            found.sort_unstable();
+            let mut want: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|c| {
+                    (lo.0..=hi.0).contains(&c.0)
+                        && (lo.1..=hi.1).contains(&c.1)
+                        && (lo.2..=hi.2).contains(&c.2)
+                })
+                .collect();
+            want.sort_unstable();
+            assert_eq!(found, want);
+        }
     }
 
     #[test]
