@@ -268,7 +268,7 @@ fn dom_depth(dom: &WeakDom) -> usize {
 /// as whatever the file says it is, and the file read again.
 fn read_binary(body: &[u8], notes: &mut Vec<String>) -> Result<WeakDom, ImportError> {
     let bundled = rbx_reflection_database::get_bundled();
-    let first = match rbx_binary::from_reader(body) {
+    let first = match rbx_binary::Deserializer::new().skip_properties(unused).deserialize(body) {
         Ok(dom) => return Ok(dom),
         Err(e) => e.to_string(),
     };
@@ -283,7 +283,11 @@ fn read_binary(body: &[u8], notes: &mut Vec<String>) -> Result<WeakDom, ImportEr
         notes.push(format!(
             "{class}.{property} was saved in a newer form than PlayLibre knows, so it was read as the file has it."
         ));
-        match rbx_binary::Deserializer::new().reflection_database(db).deserialize(body) {
+        match rbx_binary::Deserializer::new()
+            .reflection_database(db)
+            .skip_properties(unused)
+            .deserialize(body)
+        {
             Ok(dom) => return Ok(dom),
             Err(e) => error = e.to_string(),
         }
@@ -1425,6 +1429,34 @@ fn ignored(name: &str) -> bool {
         || name.ends_with("ParamB")
 }
 
+/// Saved properties nothing here reads, left out as a binary file is read.
+fn unused(name: &str) -> bool {
+    matches!(
+        name,
+        "SourceAssetId"
+            | "UniqueId"
+            | "HistoryId"
+            | "Capabilities"
+            | "ScriptGuid"
+            | "LinkedSource"
+            | "PivotOffset"
+            | "ModelMeshCFrame"
+            | "ModelMeshData"
+            | "ModelMeshSize"
+            | "NeedsPivotMigration"
+            | "LevelOfDetail"
+            | "RootPriority"
+            | "formFactorRaw"
+            | "RenderFidelity"
+            | "CollisionFidelity"
+            | "UsePartColor"
+            | "PhysicsGrid"
+    ) || ["Top", "Bottom", "Left", "Right", "Front", "Back"].iter().any(|face| {
+        name.strip_prefix(face)
+            .is_some_and(|rest| matches!(rest, "Surface" | "SurfaceInput" | "ParamA" | "ParamB"))
+    })
+}
+
 /// Newer names for properties PlayLibre knows by their older names, beyond
 /// the ones the readers move (see `migrations`).
 fn renamed(name: &str) -> &str {
@@ -1603,5 +1635,39 @@ fn attribute_value(db: &rbx_reflection::ReflectionDatabase<'_>, raw: &Variant) -
         Variant::UDim2(u) => Some(PropertyValue::UDim2(udim2(u))),
         Variant::UDim(u) => Some(PropertyValue::UDim(UDim::new(u.scale, u.offset as f32))),
         other => rich_value(db, other).map(PropertyValue::String),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_reflection::{PropertyKind, PropertySerialization};
+
+    #[test]
+    fn left_out_properties_are_ones_nothing_reads() {
+        let db = rbx_reflection_database::get_bundled();
+        for class in db.classes.values() {
+            for (name, p) in &class.properties {
+                let saved_as = match &p.kind {
+                    PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(s) } => *s,
+                    _ => *name,
+                };
+                if !unused(saved_as) {
+                    continue;
+                }
+                assert!(
+                    !matches!(
+                        &p.kind,
+                        PropertyKind::Canonical { serialization: PropertySerialization::Migrate(_) }
+                    ),
+                    "{}.{name} moves to a newer property",
+                    class.name
+                );
+                assert!(ignored(name), "{}.{name}", class.name);
+                for &kind in ClassKind::ALL {
+                    assert!(names::property_from_name(kind, name).is_none(), "{kind:?}.{name}");
+                }
+            }
+        }
     }
 }
