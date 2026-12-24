@@ -119,6 +119,41 @@ pub fn effects_on(tree: &InstanceTree, sound: InstanceId) -> Vec<Effect> {
     found.into_iter().map(|(_, e)| e).collect()
 }
 
+pub fn ambient(name: &str) -> Vec<Effect> {
+    let (decay, density, diffusion, wet) = match name {
+        "GenericReverb" => (1.5, 1.0, 1.0, -8.0),
+        "PaddedCell" => (0.17, 1.0, 1.0, -12.0),
+        "Room" => (0.4, 1.0, 1.0, -10.0),
+        "Bathroom" => (1.5, 1.0, 1.0, -3.0),
+        "LivingRoom" => (0.5, 1.0, 1.0, -12.0),
+        "StoneRoom" => (2.3, 1.0, 1.0, -5.0),
+        "Auditorium" => (4.3, 1.0, 1.0, -8.0),
+        "ConcertHall" => (3.9, 1.0, 1.0, -7.0),
+        "Cave" => (2.9, 1.0, 1.0, -4.0),
+        "Arena" => (7.2, 1.0, 1.0, -8.0),
+        "Hangar" => (10.0, 1.0, 1.0, -6.0),
+        "CarpettedHallway" | "CarpetedHallway" => (0.3, 1.0, 1.0, -14.0),
+        "Hallway" => (1.5, 1.0, 1.0, -6.0),
+        "StoneCorridor" => (2.7, 1.0, 1.0, -6.0),
+        "Alley" => (1.5, 1.0, 0.3, -8.0),
+        "Forest" => (1.5, 0.8, 0.8, -14.0),
+        "City" => (1.5, 0.5, 0.5, -14.0),
+        "Mountains" => (1.5, 0.3, 0.3, -16.0),
+        "Quarry" => (1.5, 1.0, 1.0, -8.0),
+        "Plain" => (1.5, 0.2, 0.2, -18.0),
+        "ParkingLot" => (1.7, 1.0, 1.0, -10.0),
+        "SewerPipe" => (2.8, 0.8, 0.8, -4.0),
+        "UnderWater" => (1.5, 1.0, 1.0, -6.0),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if name == "UnderWater" {
+        out.push(Effect::Filter { kind: "Lowpass12dB".to_owned(), frequency: 600.0, gain: 0.0, q: 0.7 });
+    }
+    out.push(Effect::Reverb { decay, density, diffusion, dry: 0.0, wet });
+    out
+}
+
 fn gain(db: f32) -> f32 {
     if db <= -80.0 { 0.0 } else { 10f32.powf(db / 20.0) }
 }

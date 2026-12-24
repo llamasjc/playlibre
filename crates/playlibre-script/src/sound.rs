@@ -146,6 +146,24 @@ pub(crate) fn sound_ended(lua: &Lua, id: InstanceId) -> Vec<crate::ScriptError> 
     take_errors(lua)
 }
 
+pub(crate) fn sound_looped(lua: &Lua, id: InstanceId, sound_id: &str, loops: u32) -> Vec<crate::ScriptError> {
+    let fired = lua.create_string(sound_id).and_then(|s| {
+        crate::lenient::fire_event(
+            lua,
+            id,
+            "DidLoop",
+            MultiValue::from_iter([Value::String(s), Value::Integer(loops.into())]),
+        )
+    });
+    if let Err(err) = fired {
+        host(lua)
+            .errors
+            .borrow_mut()
+            .push(crate::ScriptError { script: "Sound".to_owned(), message: err.to_string() });
+    }
+    take_errors(lua)
+}
+
 fn marked(tree: &InstanceTree, id: InstanceId) -> bool {
     matches!(tree.get_extra(id, sound::PLAYED_ON_REMOVE), Ok(Some(PropertyValue::Bool(true))))
 }

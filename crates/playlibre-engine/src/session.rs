@@ -1732,6 +1732,11 @@ impl PlaySession {
         self.collect(errors);
     }
 
+    pub fn sound_looped(&mut self, sound: InstanceId, sound_id: &str, loops: u32) {
+        let errors = self.runtime.sound_looped(sound, sound_id, loops);
+        self.collect(errors);
+    }
+
     /// Explosions being drawn right now.
     pub fn blasts(&self) -> &[Blast] {
         &self.blasts
