@@ -1067,3 +1067,85 @@ fn quick_reads_follow_every_change() {
     assert_eq!(out[7], "188894");
     assert!(out[8].starts_with("false"), "{out:?}");
 }
+
+#[test]
+fn services_and_equality_answer_as_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local players = game:GetService("Players")
+        print(players == game:GetService("Players"), players.Name)
+        print(game:GetService("RunService") == game:GetService("RunService"))
+        print((pcall(function() return game:GetService("Nope") end)))
+        print((pcall(function() return workspace:GetService("Players") end)))
+        print((pcall(game.GetService, workspace, "Players")))
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        print(a == a, a == b, a ~= b, a == nil, a == Vector3.zero)
+        "#,
+    );
+    assert_eq!(out, ["true Players", "true", "false", "false", "false", "true false true false false"]);
+}
+
+#[test]
+fn values_and_health_set_quickly_say_what_the_long_way_says() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        _G.int = Instance.new("IntValue")
+        _G.int.Value = 2.6
+        _G.str = Instance.new("StringValue")
+        _G.str.Value = 5
+        local model = Instance.new("Model")
+        _G.h = Instance.new("Humanoid")
+        _G.h.Parent = model
+        _G.h.Health = 500
+        _G.heard = {}
+        _G.watched = Instance.new("NumberValue")
+        _G.watched.Changed:Connect(function(v) table.insert(_G.heard, v) end)
+        "#,
+    );
+    let out = run(
+        &rt,
+        r#"
+        print(_G.int.Value, _G.str.Value, _G.h.Health)
+        _G.h.Health = -5
+        print(_G.h.Health)
+        _G.watched.Value = 3
+        _G.watched.Value = 3
+        _G.watched.Value = 4
+        print(table.concat(_G.heard, ","))
+        print((pcall(function() _G.int.Value = {} end)))
+        "#,
+    );
+    assert_eq!(out, ["3 5 100", "0", "3,4", "false"]);
+    frame(&rt);
+    let out = run(&rt, "print(table.concat(_G.heard, ','))");
+    assert_eq!(out, ["3,4"]);
+}
+
+#[test]
+fn colours_and_sizes_made_quickly_are_the_same() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        print(Color3.new(1, 0.5) == Color3.new(1, 0.5, 0), Color3.fromRGB(255, 0, 51))
+        print(UDim2.new(1, 2, 3, 4), UDim2.fromScale(0.5), UDim2.fromOffset(nil, 7))
+        print(UDim.new(1, 2), Vector2.new(3), Vector2.new())
+        print(Color3.new("1", 0, 0) == Color3.new(1, 0, 0))
+        print((pcall(Color3.new, {})))
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "true 1, 0, 0.2",
+            "{1, 2}, {3, 4} {0.5, 0}, {0, 0} {0, 0}, {0, 7}",
+            "1, 2 3, 0 0, 0",
+            "true",
+            "false"
+        ]
+    );
+}

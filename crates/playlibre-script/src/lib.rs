@@ -57,6 +57,7 @@ mod starts;
 mod styles;
 mod terrain;
 mod types;
+mod values_fast;
 mod vector;
 pub mod web;
 mod world;

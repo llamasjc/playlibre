@@ -493,6 +493,13 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 ffi::lua_pushcclosurek(state, f, name.as_ptr(), 3, None);
                 ffi::lua_rawsetfield(state, 4, name.as_ptr());
             }
+            if ffi::lua_rawgetfield(state, 4, c"GetService".as_ptr()) == ffi::LUA_TFUNCTION {
+                ffi::lua_createtable(state, 0, 32);
+                ffi::lua_pushcclosurek(state, get_service, c"GetService".as_ptr(), 2, None);
+                ffi::lua_rawsetfield(state, 4, c"GetService".as_ptr());
+            } else {
+                ffi::lua_pop(state, 1);
+            }
             {
                 let props: foldhash::HashSet<&str> =
                     Property::ALL.iter().map(|p| names::property_name(*p)).collect();
@@ -936,6 +943,36 @@ unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
         ffi::lua_pushvalue(state, ffi::lua_upvalueindex(1));
         ffi::lua_insert(state, 1);
         ffi::lua_call(state, 2, 1);
+        1
+    }
+}
+
+/// Services never change, so each is looked up once. The game is kept at 1.
+unsafe extern "C-unwind" fn get_service(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        const KEPT: c_int = ffi::lua_upvalueindex(2);
+        if ffi::lua_gettop(state) != 2 || ffi::lua_type(state, 2) != ffi::LUA_TSTRING {
+            return original(state);
+        }
+        ffi::lua_rawgeti(state, KEPT, 1);
+        let game = ffi::lua_rawequal(state, 1, -1) != 0;
+        ffi::lua_pop(state, 1);
+        if game {
+            ffi::lua_pushvalue(state, 2);
+            if ffi::lua_rawget(state, KEPT) != ffi::LUA_TNIL {
+                return 1;
+            }
+            ffi::lua_pop(state, 1);
+        }
+        ffi::lua_pushvalue(state, ORIGINAL);
+        ffi::lua_pushvalue(state, 1);
+        ffi::lua_pushvalue(state, 2);
+        ffi::lua_call(state, 2, 1);
+        ffi::lua_pushvalue(state, 1);
+        ffi::lua_rawseti(state, KEPT, 1);
+        ffi::lua_pushvalue(state, 2);
+        ffi::lua_pushvalue(state, -2);
+        ffi::lua_rawset(state, KEPT);
         1
     }
 }
@@ -1464,6 +1501,11 @@ pub(crate) fn write_quick(
         }
         _ => {}
     }
+    match key {
+        b"Value" if write_value(host, id, given) => return true,
+        b"Health" if given.number().is_some_and(|health| write_health(host, id, health)) => return true,
+        _ => {}
+    }
     if write(host, id, atom, key, given) {
         return true;
     }
@@ -1588,6 +1630,42 @@ unsafe extern "C-unwind" fn move_parts(state: *mut ffi::lua_State) -> c_int {
         ffi::lua_pushnumber(state, i as f64);
         1
     }
+}
+
+fn write_value(host: &Host, id: InstanceId, given: Given) -> bool {
+    if crate::parallel::active() {
+        return false;
+    }
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+    let Some((class, StandIn::NONE)) = tree.kind(id) else { return false };
+    if !matches!(
+        class,
+        ClassKind::IntValue | ClassKind::NumberValue | ClassKind::BoolValue | ClassKind::StringValue
+    ) {
+        return false;
+    }
+    let Some(property) = names::property_from_name(class, "Value") else { return false };
+    let Some(value) = incoming(property, class.starting_value(property), given) else { return false };
+    crate::bindings::set_value_unheard(host, &mut tree, id, property, value)
+}
+
+fn write_health(host: &Host, id: InstanceId, health: f64) -> bool {
+    if crate::parallel::active() {
+        return false;
+    }
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+    if tree.kind(id) != Some((ClassKind::Humanoid, StandIn::NONE))
+        || tree.set(id, Property::Health, PropertyValue::Number(health)).is_err()
+    {
+        return false;
+    }
+    let most = tree.get_number(id, Property::MaxHealth).unwrap_or(100.0).max(0.0);
+    let health = tree.get_number(id, Property::Health).unwrap_or(0.0);
+    let kept = health.clamp(0.0, most);
+    if kept != health {
+        let _ = tree.set(id, Property::Health, PropertyValue::Number(kept));
+    }
+    true
 }
 
 /// What a script sets something to, from place 3 of the stack.

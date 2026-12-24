@@ -2514,6 +2514,27 @@ fn write_tween_value(lua: &Lua, id: InstanceId, target: TweenTarget, value: Twee
     };
 }
 
+/// [`set_heard_now`] for a value object's Value that nothing listens to.
+pub(crate) fn set_value_unheard(
+    host: &Host,
+    tree: &mut playlibre_instance::InstanceTree,
+    id: InstanceId,
+    property: Property,
+    value: PropertyValue,
+) -> bool {
+    if host.connections.borrow().is_watched(&id) {
+        return false;
+    }
+    let before = tree.get(id, property).ok();
+    if tree.set(id, property, value).is_err() {
+        return false;
+    }
+    if tree.get(id, property).ok() != before {
+        *host.values_heard.borrow_mut().entry(id).or_default() += 1;
+    }
+    true
+}
+
 /// Whether `class` is a value object (IntValue, NumberValue and the rest).
 fn is_value_object(class: ClassKind) -> bool {
     names::is_a_family(class, "ValueBase") == Some(true)
@@ -3660,6 +3681,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         }
     }
     enum_lib.set_readonly(true);
+    crate::values_fast::install(lua)?;
     crate::fast::install(lua)
 }
 
