@@ -21,9 +21,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: sccache
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
-  SCCACHE_CACHE_SIZE: 1500M
   PLAYLIBRE_NO_UPDATE: "1"
   PLAYLIBRE_NO_COMMAND: "1"
 
@@ -48,11 +46,11 @@ jobs:
           cargo test --locked -p playlibre-tests --test soak -- --nocapture --test-threads 1
 
   android-release-memory:
-    # The release's Android libraries are linked with fat LTO, which once
-    # ran the runner out of memory and dropped Android from v0.1.13 and
-    # v0.1.14. This builds them exactly as the Release workflow does, with
-    # the same swap, and records how much memory the link took, so a change
-    # that pushes it over shows up the next morning instead of on a tag.
+    # Linking the release's Android libraries once ran the runner out of
+    # memory (with fat LTO) and dropped Android from v0.1.13 and v0.1.14. This
+    # builds them exactly as the Release workflow does, with the same swap,
+    # and records how much memory the link took, so a change that pushes it
+    # over shows up the next morning instead of on a tag.
     name: android release build (${{ matrix.abi }})
     strategy:
       fail-fast: false
@@ -93,7 +91,6 @@ jobs:
         shell: bash
         env:
           CARGO_PROFILE_DIST_STRIP: "false"
-          CARGO_PROFILE_DIST_LTO: fat
         run: |
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           env="${{ matrix.target }}"; env="${env//-/_}"

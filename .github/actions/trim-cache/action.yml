@@ -1,0 +1,12 @@
+name: Trim the compile cache
+description: Run after the last build, so that only what it used is saved
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sccache --show-stats
+        sccache --stop-server > /dev/null
+        # sccache marks a file each time it uses it.
+        find .sccache -type f ! -newer "$RUNNER_TEMP/sccache-start" -delete
+        du -sh .sccache

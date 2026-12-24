@@ -55,11 +55,22 @@ official Hub server usually builds itself from `main` instead (see
 ## Why releases take a while, and the cache
 
 A full release compiles the whole engine (Bevy, physics, Luau) for Linux,
-Windows and macOS (for Apple silicon and Intel, built side by side and joined into one app), with every
-optimisation on. Already-built libraries are cached, but GitHub only lets a
-run use caches saved on `main`, not ones a tag saved, so releases from a
-version change on `main` restore and save the cache, while a tag pushed by
-hand only restores it.
+Windows, macOS (for Apple silicon and Intel, built side by side and joined
+into one app), Android, iOS and the browser, with every optimisation on. Each
+kind of build keeps what it compiled in one archive, through sccache (see
+`.github/actions/rust`), so a release compiles only the crates that
+changed and those built on them. A change under `vendor/bevy_ecs` or a new
+Rust version compiles nearly everything again, once.
+
+GitHub only lets a run use caches saved on `main`, not ones a tag saved, so a
+tag pushed by hand restores the cache but doesn't save it. All caches together
+get 10 GB; past that GitHub deletes those unused for longest. Keep an eye on
+that when adding a job: one release and CI together save roughly 9 GB, and once
+they don't fit, every release compiles everything again.
+
+GitHub has few Macs to give, and a job that waits 15 minutes for one is
+cancelled (`retry-release.yml` starts it again). So a release asks for as few
+as it can: the job that finishes its half of the Mac app last also packs it.
 
 To try the builds without publishing anything, open **Actions → Release → Run
 workflow**. The files are attached to that run as downloadable artifacts.

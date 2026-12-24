@@ -17,16 +17,45 @@ runs:
       with:
         targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
+    - shell: bash
+      run: |
+        {
+          # Stored nearly uncompressed: the archive is compressed as a whole
+          # instead, which almost halves it, as most of what a crate stores
+          # is in there twice. All archives have to fit in the 10 GB GitHub
+          # gives a repository, or they push each other out.
+          echo "SCCACHE_CACHE_ZSTD_LEVEL=-100000"
+          echo "ZSTD_CLEVEL=10"
+          echo "SCCACHE_CACHE_SIZE=6G"
+          # It would stop during a long link and forget its numbers.
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+          # Both of Windows' linkers read LINK. Without this they write the
+          # time into every procedural macro, and each crate that uses one
+          # then counts as changed.
+          if [[ "$RUNNER_OS" == Windows ]]; then echo "LINK=/Brepro"; fi
+        } >> "$GITHUB_ENV"
     - uses: mozilla-actions/sccache-action@v0.0.9
+    - shell: bash
+      run: |
+        # Runs sccache for all but PlayLibre's own crates; see wrapper.rs.
+        exe=""
+        if [[ "$RUNNER_OS" == Windows ]]; then exe=.exe; fi
+        mkdir -p "$RUNNER_TEMP/wrapper"
+        rustc --edition 2024 -O .github/actions/rust/wrapper.rs -o "$RUNNER_TEMP/wrapper/sccache$exe"
+        echo "RUSTC_WRAPPER=$RUNNER_TEMP/wrapper/sccache$exe" >> "$GITHUB_ENV"
     - uses: actions/cache@v4
       if: inputs.save == 'true' && github.ref == 'refs/heads/main'
       with:
         path: .sccache
-        key: sccache-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
-        restore-keys: sccache-${{ inputs.cache }}-
+        key: crates-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
+        restore-keys: crates-${{ inputs.cache }}-
     - uses: actions/cache/restore@v4
       if: inputs.save != 'true' || github.ref != 'refs/heads/main'
       with:
         path: .sccache
-        key: sccache-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
-        restore-keys: sccache-${{ inputs.cache }}-
+        key: crates-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
+        restore-keys: crates-${{ inputs.cache }}-
+    - shell: bash
+      run: |
+        mkdir -p .sccache
+        touch "$RUNNER_TEMP/sccache-start"

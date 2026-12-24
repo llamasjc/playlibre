@@ -7,6 +7,9 @@
 # With WEB_PLAYER_QUICK=1 it builds the same code in a third of the time, but
 # bigger and slower: enough to see whether it builds and plays (CI does).
 #
+# WEB_PLAYER_PART=webgl or =webgpu builds one of the two players only (webgl
+# comes with the fonts), so a release can build them on two computers.
+#
 # It needs Rust (the toolchain in rust-toolchain or 1.97+), git and curl, on
 # Linux x86_64. Luau, the scripting language, is C++, and a browser has no C
 # library, so the first run also downloads the WASI SDK (a clang and C
@@ -138,12 +141,16 @@ build() {
     finish "$name" &
     finishing+=($!)
 }
-build playlibre_web
-build playlibre_web_webgpu --no-default-features --features webgpu
-cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
-if [ -z "$quick" ]; then
-    compress "$out/NotoSansSC-Regular.otf" "$out/emoji.bin"
-    for pid in "${finishing[@]}"; do wait "$pid"; done
+part="${WEB_PLAYER_PART:-all}"
+if [ "$part" != webgpu ]; then
+    build playlibre_web
+    fonts=("$out/NotoSansSC-Regular.otf" "$out/emoji.bin")
+    cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
+    if [ -z "$quick" ]; then compress "${fonts[@]}"; fi
 fi
+if [ "$part" != webgl ]; then
+    build playlibre_web_webgpu --no-default-features --features webgpu
+fi
+for pid in "${finishing[@]}"; do wait "$pid"; done
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"
 ls -l "$out"
