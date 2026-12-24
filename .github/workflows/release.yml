@@ -554,7 +554,12 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          export VERSION_CODE="$GITHUB_RUN_NUMBER"
+          if [[ "$RELEASE" == true ]]; then
+            VERSION_CODE=$(packaging/ci/android-version-code.sh "$VERSION")
+          else
+            VERSION_CODE="$GITHUB_RUN_NUMBER"
+          fi
+          export VERSION_CODE
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           for abi in arm64-v8a:aarch64-linux-android:AArch64:ELF64 armeabi-v7a:armv7-linux-androideabi:ARM:ELF32; do
             IFS=: read -r name target machine class <<< "$abi"
@@ -584,6 +589,12 @@ jobs:
           gradle -p packaging/android --no-daemon assembleRelease bundleRelease
           out=packaging/android/app/build/outputs
           packaging/ci/check-android-apk.sh "$out/apk/release/app-release.apk"
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          badging=$("$aapt2" dump badging "$out/apk/release/app-release.apk")
+          grep -q "versionCode='$VERSION_CODE'" <<< "$badging" || {
+            echo "::error::The APK doesn't have version code $VERSION_CODE, so phones may refuse it over earlier releases"
+            exit 1
+          }
           if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
             # Every APK must carry the same certificate as the releases before it,
             # or Android won't install it over them.
