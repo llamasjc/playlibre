@@ -60,6 +60,23 @@ fn drift(tag: u32) -> vec2<f32> {
     return vec2(0.8, 0.6) * (x - 5.0 * floor(x / 5.0));
 }
 
+fn ripple(p: vec2<f32>, t: f32, fine: f32) -> vec2<f32> {
+    var slope = vec2(0.0);
+    let waves = array(
+        vec4(0.8, 0.6, 0.7, 1.1),
+        vec4(-0.45, 0.89, 1.3, 1.6),
+        vec4(0.96, -0.28, 2.3, 2.2),
+        vec4(-0.7, -0.71, 3.7, 2.9),
+    );
+    let q = p + 2.0 * sin(p.yx * vec2(0.13, 0.17) + t * 0.2);
+    for (var i = 0u; i < 4u; i++) {
+        let w = waves[i];
+        let a = select(0.08, 0.08 * fine, i >= 2u);
+        slope += w.xy * (a * cos(dot(w.xy, q) * w.z + t * w.w));
+    }
+    return slope;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var out: FragmentOutput;
@@ -110,11 +127,44 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let c = unpack4x8unorm(tag).rgb;
         let tint = select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
         base = vec4(base.rgb * tint, base.a);
-    } else if (tag >> 24u) == 3u {
+    } else if (tag >> 24u) == 4u {
         base.a *= f32(tag & 0xffffu) / 65535.0;
     }
+@if(VERTEX_COLORS) {
+    if (tag >> 24u) == 3u {
+        let c = unpack4x8unorm(tag).rgb;
+        let tint = select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+        base = vec4(mix(tint * in.color.rgb, base.rgb, base.a), 1.0);
+    }
+}
 
     base = pbr_functions::alpha_discard(flags, (*m).alpha_cutoff, base);
+
+@if(BLEND_ALPHA || BLEND_PREMULTIPLIED_ALPHA) {
+    let blend = flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if base.a <= 0.0
+        && (blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND
+            || blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD) {
+        discard;
+    }
+}
+
+    var relief = 0.0;
+    var dh = vec2(0.0);
+    var dp1 = vec3(0.0);
+    var dp2 = vec3(0.0);
+@if(VERTEX_UVS_A) {
+    let textured = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u;
+    let depth = select(0.0, (*m).parallax_depth_scale, textured && (*m).max_parallax_layer_count == 0.0);
+    let texel = max(fwidth(uv).x, fwidth(uv).y);
+    let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+    let h = log2(max(lum, 1e-4));
+    dh = vec2(dpdxFine(h), dpdyFine(h));
+    dp1 = dpdx(in.world_position.xyz);
+    dp2 = dpdy(in.world_position.xyz);
+    let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
+    relief = select(0.0, depth * fade, lum > 1e-3);
+}
 
     let to_eye = view.world_position.xyz - in.world_position.xyz;
     let far = length(to_eye);
@@ -154,6 +204,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             bumps,
         );
 }
+        if relief != 0.0 {
+            let a = cross(dp2, N);
+            let b = cross(N, dp1);
+            let det = dot(dp1, a);
+            let inv = select(0.0, 1.0 / det, abs(det) > 1e-12);
+            N = normalize(N - (a * dh.x + b * dh.y) * (inv * relief * 0.5));
+        }
 
         var metallic = (*m).metallic;
         var rough = (*m).perceptual_roughness;
@@ -177,6 +234,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             metallic *= mr.b;
         }
 }
+
+        if (tag >> 24u) == 2u && N.y > 0.5 {
+            let fine = 1.0 / (1.0 + far * 0.03);
+            let speed = f32(tag & 0xfffu) / 400.0;
+            let slope = ripple(in.world_position.xz, globals.time * speed, fine) / (1.0 + far * 0.008);
+            N = normalize(N - vec3(slope.x, 0.0, slope.y));
+            rough = mix(0.2, rough, fine);
+            let edge = 1.0 - max(dot(N, V), 0.0);
+            let edge2 = edge * edge;
+            base.a = mix(base.a, 1.0, edge2 * edge2 * edge * 0.85);
+        }
 
         let roughness = lighting::perceptualRoughnessToRoughness(rough);
         let a2 = roughness * roughness;

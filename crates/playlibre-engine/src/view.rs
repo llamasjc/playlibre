@@ -1418,6 +1418,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::clusters::Clusters>()
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
+            .init_resource::<crate::bodies::Bodies>()
             .add_systems(
                 DressParts,
                 (
@@ -1434,6 +1435,7 @@ impl Plugin for RenderPlugin {
                     crate::tint::tint_parts,
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
+                    crate::bodies::dress_bodies,
                     crate::clusters::cluster_parts,
                     forget_unused_materials,
                 )
@@ -1898,7 +1900,7 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: crate::pictures::slant_samples(),
+        anisotropy_clamp: crate::pictures::ANISOTROPY,
         ..default()
     });
     image
@@ -2134,18 +2136,7 @@ impl CameraRig {
     }
 }
 
-fn setup_scene(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    card: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
-) {
-    if card.is_some_and(|card| {
-        let kind = format!("{:?}", card.device_type);
-        kind == "Cpu" || slow_card(&card.name, kind == "IntegratedGpu")
-    }) {
-        crate::pictures::use_few_slant_samples();
-    }
+fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>) {
     // Parts are unit meshes scaled by their Size.
     commands.insert_resource(PartMeshes {
         block: meshes.add(block_mesh()),
@@ -2343,7 +2334,6 @@ impl GraphicsQuality {
     /// most, stay off unless a level of 8 or more is picked.
     pub fn phone(mut self) -> Self {
         self.phone = true;
-        crate::pictures::use_few_slant_samples();
         if self.auto {
             self.level = self.level.min(Self::PHONE_START);
             self.ceiling = Self::PHONE_TOP;
@@ -2514,7 +2504,7 @@ impl GraphicsQuality {
         }
         match self.look() {
             0..=4 => (1, 1024),
-            5 | 6 => (1, 2048),
+            5 | 6 => (2, 1024),
             7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
@@ -2529,11 +2519,14 @@ impl GraphicsQuality {
     /// How shadow edges are softened. A phone or tablet takes one blended
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
+    /// A computer takes four below level 7 (our bevy_pbr draws those for
+    /// `Temporal`).
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
-        if self.look() < if self.phone { 8 } else { 7 } {
-            bevy::light::ShadowFilteringMethod::Hardware2x2
-        } else {
-            bevy::light::ShadowFilteringMethod::Gaussian
+        use bevy::light::ShadowFilteringMethod as Filter;
+        match (self.phone, self.look()) {
+            (true, 0..=7) => Filter::Hardware2x2,
+            (false, 0..=6) => Filter::Temporal,
+            _ => Filter::Gaussian,
         }
     }
 
@@ -2582,11 +2575,11 @@ impl GraphicsQuality {
         if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
     }
 
-    /// Whether edges are smoothed. On a computer that goes down to the
-    /// lowest level automatic drops to: it costs far less than what the
-    /// levels above add, and jagged edges show more than any of it.
+    /// Whether edges are smoothed. On a computer automatic never goes below
+    /// the levels that do: it costs far less than what the levels above add,
+    /// and jagged edges show more than any of it.
     pub fn smoothing(&self) -> bool {
-        self.look() >= if self.phone { 8 } else { Self::LOOK_FLOOR }
+        self.look() >= if self.phone { 8 } else { 2 }
     }
 
     fn look(&self) -> u8 {
@@ -2594,10 +2587,13 @@ impl GraphicsQuality {
     }
 
     /// Whether edges are smoothed with MSAA, which draws each pixel four
-    /// times; otherwise they are smoothed after drawing (see
-    /// [`crate::finish`]).
+    /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
         self.look() >= 8 && !self.ambient_occlusion() && !self.temporal()
+    }
+
+    pub fn smaa(&self) -> bool {
+        self.smoothing() && !self.msaa() && !self.temporal() && !self.phone && !WEB && self.look() >= 6
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2788,8 +2784,9 @@ fn auto_quality(
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
     let temporal = quality.temporal();
+    let smaa = quality.smaa() || (oit && quality.msaa());
     let finish = crate::finish::Finish {
-        smooth: quality.smoothing() && !quality.msaa() && !temporal,
+        smooth: quality.smoothing() && !quality.msaa() && !temporal && !smaa,
         sharpness: match (quality.sharpen(), temporal) {
             (false, _) if quality.msaa() || !quality.smoothing() || WEBGL => 0,
             (false, _) => 25,
@@ -2846,7 +2843,7 @@ fn auto_quality(
                 entity.insert(msaa);
             }
         }
-        if oit && quality.msaa() {
+        if smaa {
             entity.insert(bevy::anti_alias::smaa::Smaa::default());
         } else {
             entity.remove::<bevy::anti_alias::smaa::Smaa>();
@@ -3095,7 +3092,8 @@ fn update_lighting(
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
     let horizon = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight)).to_srgba();
-    let glare = haze.map_or(0.0, |air| air.glow()) * look.daylight;
+    let glare = haze.map_or(0.0, |air| air.glow()) * look.daylight * 0.3;
+    let misty = haze.is_some() || fog_end < edge;
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dim moonlit
         // grey at night (a bright haze at night washes the world out, a
@@ -3129,7 +3127,16 @@ fn update_lighting(
         ),
     };
     let fog_colour = Color::srgb(fog_colour.r, fog_colour.g, fog_colour.b);
+    let lit = illuminance * bevy::camera::Exposure::default().exposure();
+    let glow = if misty && lit > 0.001 { crate::sky::haze(look.daylight) / lit } else { 0.0 };
+    // Glare makes the air glow more, and warmer.
+    let warm = if glow + glare > 0.0 { glare / (glow + glare) } else { 0.0 };
+    let glow = Color::srgb(1.0, 1.0 - 0.05 * warm, 1.0 - 0.15 * warm).with_alpha(glow + glare);
     for mut f in &mut fogs {
+        if f.directional_light_color != glow {
+            f.directional_light_color = glow;
+            f.directional_light_exponent = crate::sky::HAZE_TIGHTNESS;
+        }
         let changed = match (&f.falloff, &falloff) {
             (
                 bevy::pbr::FogFalloff::Linear { start, end },
@@ -3150,11 +3157,6 @@ fn update_lighting(
         }
         if f.color != fog_colour {
             f.color = fog_colour;
-        }
-        let glare = Color::srgb(1.0, 0.95, 0.85).with_alpha(glare * 0.3);
-        if f.directional_light_color != glare {
-            f.directional_light_color = glare;
-            f.directional_light_exponent = GLARE_WIDTH;
         }
     }
     let shadows = shadows && quality.as_ref().is_none_or(|q| q.shadows());
@@ -3340,9 +3342,6 @@ pub fn shadow_edge(softness: f32) -> f32 {
     if softness <= 0.05 { -1.0 } else { (softness.min(1.0) - USUAL_SOFTNESS).max(0.0) * 1.25 }
 }
 
-/// How narrow the glare round the sun is.
-pub(crate) const GLARE_WIDTH: f32 = 8.0;
-
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
 
@@ -3493,6 +3492,10 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             material.alpha_mode = AlphaMode::Add;
         }
     }
+    if let Some(depth) = relief(appearance.material) {
+        material.parallax_depth_scale = depth;
+        material.max_parallax_layer_count = 0.0;
+    }
     let shine = appearance.reflectance.clamp(0.0, 1.0);
     if shine > 0.0 && !material.unlit {
         let own = material.base_color.to_linear();
@@ -3504,6 +3507,35 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
         material.perceptual_roughness = material.perceptual_roughness.min(1.0 - 0.9 * shine);
     }
     material
+}
+
+/// How deep, in studs, the dark parts of a material's texture sink below
+/// the light parts (negative: the light parts sink, like brick mortar).
+fn relief(material: Material) -> Option<f32> {
+    Some(match material {
+        Material::Wood | Material::WoodPlanks => 0.025,
+        Material::Brick => -0.08,
+        Material::Grass | Material::LeafyGrass => 0.03,
+        Material::Sand | Material::Snow | Material::Salt => 0.02,
+        Material::Rock
+        | Material::Slate
+        | Material::Granite
+        | Material::Basalt
+        | Material::Limestone
+        | Material::Cobblestone
+        | Material::Pebble
+        | Material::CrackedLava => 0.06,
+        Material::Marble => 0.015,
+        Material::Concrete
+        | Material::Asphalt
+        | Material::Pavement
+        | Material::Sandstone
+        | Material::Ground
+        | Material::Mud
+        | Material::Fabric => 0.015,
+        Material::DiamondPlate | Material::CorrodedMetal => 0.05,
+        _ => return None,
+    })
 }
 
 pub(crate) fn visibility_for(appearance: &PartAppearance) -> Visibility {
@@ -4412,7 +4444,9 @@ fn gui_navigation<'a>(
         *stick_was = None;
         return;
     }
-    if session.gui_selected().is_some() {
+    let selected = session.gui_selected().is_some();
+    let mut asked = false;
+    if selected {
         // The stick moves once each time it's pushed a new way.
         let mut way = nav.step.or(nav.stick.filter(|w| *stick_was != Some(*w)));
         if keyboard {
@@ -4424,19 +4458,23 @@ fn gui_navigation<'a>(
         }
         if let Some(way) = way {
             session.gui_navigate(way.name());
+            asked = true;
         }
         if nav.press || (keyboard && keys.just_pressed(KeyCode::Enter)) {
             session.gui_press_selected();
+            asked = true;
         }
         if nav.back {
             session.gui_navigate("Clear");
+            asked = true;
         }
     }
     *stick_was = nav.stick;
     if nav.toggle || (keyboard && keys.just_pressed(KeyCode::Backslash)) {
         session.gui_navigate("Toggle");
+        asked = true;
     }
-    let navigating = session.gui_selected().is_some();
+    let navigating = if asked { session.gui_selected().is_some() } else { selected };
     crate::devices::GUI_NAVIGATING.store(navigating, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -5542,7 +5580,7 @@ struct DecalSync {
     structure: u64,
     arranged_epoch: u64,
     arranged: usize,
-    fade: (u32, Option<InstanceId>),
+    fade: (u32, Option<InstanceId>, u32),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
     /// Those and the parts they are on, each with which of `ids` to look at
@@ -5615,6 +5653,7 @@ fn sync_decals(
     mut sync: Local<DecalSync>,
     mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<DecalMaterial>)>,
     own: Res<SelfFade>,
+    bodies: Res<crate::bodies::Bodies>,
 ) {
     let Some(meshes) = meshes else { return };
     let tree = engine.tree.borrow();
@@ -5624,7 +5663,7 @@ fn sync_decals(
     // pictures or the player's own fading changed, or the tree is new).
     let tree_ptr = std::rc::Rc::as_ptr(&engine.tree) as usize;
     let (epoch, _) = tree.touched_since(sync.read);
-    let fade = (own.fade.to_bits(), own.model);
+    let fade = (own.fade.to_bits(), own.model, bodies.generation);
     let forget = pictures.seen.check();
     let arrived = {
         let stream = &mut *stream;
@@ -5693,6 +5732,9 @@ fn sync_decals(
         if let Some(layer) = crate::clothes::Layer::of(&tree, id) {
             // Clothes: their picture cut up over the model's body parts.
             let Some(model) = part else { continue };
+            if bodies.clothed.contains(&model) {
+                continue;
+            }
             let limbs: Vec<(crate::clothes::Limb, InstanceId)> = crate::clothes::Limb::ALL
                 .into_iter()
                 .filter_map(|l| Some((l, tree.find_first_child(model, l.name()).ok().flatten()?)))
@@ -6458,6 +6500,10 @@ mod tests {
             ),
             (Filter::Gaussian, Filter::Hardware2x2)
         );
+        assert_eq!(
+            (computer.shadow_filter(), phone.shadow_filter()),
+            (Filter::Temporal, Filter::Hardware2x2)
+        );
         assert!(phone.shadow_distance() < computer.shadow_distance());
         assert!(phone.small_part_reach() < 1.0 && computer.small_part_reach() == 1.0);
         assert!(phone.far_model() < computer.far_model());
@@ -6476,7 +6522,10 @@ mod tests {
         assert!(mid.smoothing() && !mid.msaa());
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
-        assert!(!GraphicsQuality::new(false, 2).smoothing());
+        assert!(!GraphicsQuality::new(false, 1).smoothing());
+        assert!(GraphicsQuality::new(false, 2).smoothing() && !GraphicsQuality::new(false, 5).smaa());
+        assert!(mid.smaa() && !top.smaa());
+        assert!(!GraphicsQuality::new(false, 10).phone().smaa());
     }
 
     /// Automatic settles at level 3 on most computers, aiming as high as it
@@ -6537,7 +6586,7 @@ mod tests {
     fn ambient_occlusion_is_for_computers_at_the_top_levels() {
         assert!(!GraphicsQuality::new(false, 8).ambient_occlusion());
         let top = GraphicsQuality::new(false, 9);
-        assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa());
+        assert!(top.ambient_occlusion() && top.smoothing() && !top.msaa() && top.smaa());
         assert!(!GraphicsQuality::new(false, 10).phone().ambient_occlusion());
     }
 

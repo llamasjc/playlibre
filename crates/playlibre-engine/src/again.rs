@@ -41,6 +41,7 @@ use bevy::shader::Shader;
 
 use crate::clouds::CloudMaterial;
 use crate::highlights::HighlightLooks;
+use crate::sky::SkyMaterial;
 use crate::sprites::SpriteMaterial;
 use crate::view::{CameraRig, DecalMaterial};
 
@@ -447,6 +448,7 @@ impl Watch {
             && !dressed::<DecalMaterial>(main)
             && !dressed::<SpriteMaterial>(main)
             && !dressed::<CloudMaterial>(main)
+            && !dressed::<SkyMaterial>(main)
             && !dressed::<ForwardDecalMaterial<StandardMaterial>>(main)
             && !main
                 .get_resource::<GizmoHandles>()
@@ -558,6 +560,7 @@ fn watched_resources(main: &World) -> Vec<ComponentId> {
         news::<DecalMaterial>(main),
         news::<SpriteMaterial>(main),
         news::<CloudMaterial>(main),
+        news::<SkyMaterial>(main),
         news::<ForwardDecalMaterial<StandardMaterial>>(main),
         of::<GlobalAmbientLight>(main),
         of::<ClearColor>(main),

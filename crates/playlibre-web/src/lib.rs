@@ -58,6 +58,9 @@ mod video_frame;
 #[path = "../../playlibre/src/viewport_frame.rs"]
 mod viewport_frame;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bevy::app::PanicHandlerPlugin;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
@@ -110,24 +113,26 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         join: Some((title, name)),
         ..Default::default()
     };
-    // Bevy's panic handler would take the place of the one above, and the
-    // page would never hear why the player stopped.
-    app.add_plugins(DefaultPlugins.build().disable::<bevy::app::PanicHandlerPlugin>().set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "PlayLibre".into(),
-            canvas: Some("#game".into()),
-            fit_canvas_to_parent: true,
-            // Keys like Space and the arrows move the player, not the page.
-            prevent_default_event_handling: true,
-            visible: false,
-            ..default()
-        }),
-        ..default()
-    }));
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "PlayLibre".into(),
+                    canvas: Some("#game".into()),
+                    fit_canvas_to_parent: true,
+                    // Keys like Space and the arrows move the player, not the page.
+                    prevent_default_event_handling: true,
+                    visible: false,
+                    ..default()
+                }),
+                ..default()
+            })
+            .disable::<PanicHandlerPlugin>(),
+    );
+    app.insert_resource(RenderErrorHandler(render_failed));
     wake::setup(&mut app);
     kept_gui::add(&mut app);
     app.add_plugins(EguiPlugin::default())
-        .insert_resource(RenderErrorHandler(on_render_error))
         .insert_resource(load_graphics())
         .init_resource::<render_scale::RenderScale>()
         .add_systems(
@@ -154,17 +159,33 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     Ok(())
 }
 
-/// Bevy's own answer to a graphics error is to quit, which leaves an empty
-/// page here. This way the page says why, and can start again.
-fn on_render_error(error: &RenderError, _: &mut World, _: &mut World) -> RenderErrorPolicy {
-    panic!("The browser's graphics stopped working ({:?}). {}", error.ty, error.description.trim());
-}
-
 /// Joins the game at `socket_url`, a `wss://` address on the Hub.
 #[wasm_bindgen]
 pub fn join(socket_url: String) {
     play::join_when_ready(socket_url);
 }
+
+fn render_failed(error: &RenderError, _: &mut World, _: &mut World) -> RenderErrorPolicy {
+    if !RENDER_FAILED.swap(true, Ordering::Relaxed) && !(cfg!(feature = "webgpu") && use_webgl()) {
+        let text = format!("{:?}: {}", error.ty, error.description);
+        report_crash(&text);
+        report::crashed(&text);
+    }
+    RenderErrorPolicy::StopRendering
+}
+
+static RENDER_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn use_webgl() -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let Some(storage) = window.session_storage().ok().flatten() else { return false };
+    if storage.get_item(WEBGL).ok().flatten().is_some() || storage.set_item(WEBGL, "1").is_err() {
+        return false;
+    }
+    window.location().reload().is_ok()
+}
+
+const WEBGL: &str = "playlibre.webgl";
 
 const GRAPHICS: &str = "playlibre.graphics";
 

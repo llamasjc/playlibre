@@ -70,6 +70,8 @@ pub(crate) struct WorldState {
     pub(crate) rumble: Option<[f32; 2]>,
     /// A script turned the player's own controls off (`ControlModule:Disable()`).
     pub(crate) controls_off: bool,
+    pub(crate) core_gui_changes: u64,
+    pub(crate) core_gui_seen: Vec<(String, u64, bool)>,
     /// Where the player's own controls point, in world space.
     pub(crate) move_input: Vec3,
     /// Humanoids asked to walk somewhere (or to stop, with `None`).

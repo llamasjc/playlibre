@@ -6,7 +6,7 @@ exclude = ["vendor"]
 default-members = ["crates/playlibre"]
 
 [workspace.package]
-version = "0.1.77"
+version = "0.1.78"
 edition = "2024"
 rust-version = "1.97"
 license = "AGPL-3.0-only"
@@ -16,15 +16,15 @@ authors = ["PlayLibre contributors"]
 [workspace.dependencies]
 # A fast hash for maps looked up thousands of times a frame.
 foldhash = "0.2"
-playlibre-instance = { path = "crates/playlibre-instance", version = "0.1.77" }
-playlibre-script = { path = "crates/playlibre-script", version = "0.1.77" }
-playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.77", default-features = false }
-playlibre-net = { path = "crates/playlibre-net", version = "0.1.77" }
-playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.77" }
-playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.77" }
-playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.77" }
-playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.77" }
-playlibre-analyze = { path = "crates/playlibre-analyze", version = "0.1.77" }
+playlibre-instance = { path = "crates/playlibre-instance", version = "0.1.78" }
+playlibre-script = { path = "crates/playlibre-script", version = "0.1.78" }
+playlibre-engine = { path = "crates/playlibre-engine", version = "0.1.78", default-features = false }
+playlibre-net = { path = "crates/playlibre-net", version = "0.1.78" }
+playlibre-rbx = { path = "crates/playlibre-rbx", version = "0.1.78" }
+playlibre-avatar = { path = "crates/playlibre-avatar", version = "0.1.78" }
+playlibre-hub = { path = "crates/playlibre-hub", version = "0.1.78" }
+playlibre-bus = { path = "crates/playlibre-bus", version = "0.1.78" }
+playlibre-analyze = { path = "crates/playlibre-analyze", version = "0.1.78" }
 rbx_mesh = { version = "0.8.2", default-features = false, features = ["mesh", "mesh-v1", "union-graphics", "csgphs-v8-ruzstd"] }
 thiserror = "2"
 # The clock, in a browser too (the same as std::time everywhere else).
@@ -36,7 +36,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "std", "async_executor", "bevy_asset", "bevy_log", "bevy_window", "bevy_winit", "bevy_render",
     "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_color", "bevy_image", "bevy_mesh",
     "bevy_shader", "bevy_material", "bevy_post_process", "bevy_anti_alias", "bevy_gizmos", "bevy_gizmos_render",
-    "bevy_audio", "bevy_curve", "wav", "mp3", "jpeg", "png", "tonemapping_luts", "ktx2", "zstd_rust", "bevy_gilrs", "x11", "wayland",
+    "bevy_audio", "bevy_curve", "wav", "mp3", "jpeg", "png", "tonemapping_luts", "smaa_luts", "ktx2", "zstd_rust", "bevy_gilrs", "x11", "wayland",
 ] }
 rapier3d = "0.36"
 mimalloc = "0.1"
@@ -67,7 +67,7 @@ overflow-checks = false
 # The builds attached to GitHub Releases: `cargo build --profile dist`.
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
 
@@ -102,4 +102,5 @@ rapier3d = { path = "vendor/rapier3d" }
 rbx_binary = { path = "vendor/rbx_binary" }
 bevy_ecs = { path = "vendor/bevy_ecs" }
 rbx_types = { path = "vendor/rbx_types" }
+rbx_mesh = { path = "vendor/rbx_mesh" }
 wgpu-hal = { path = "vendor/wgpu-hal" }

@@ -31,10 +31,49 @@ pub fn raycast(
         return None;
     }
     let dir = direction / reach;
+    let best = tree.with_part_index(|index| nearest_part(tree, index, origin, dir, reach, &keep));
+    with_terrain(tree, origin, dir, reach, &keep, best)
+}
+
+pub fn raycast_close(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    origin: Vec3,
+    direction: Vec3,
+    keep: impl Fn(InstanceId) -> bool,
+) -> Option<RayHit> {
+    let reach = direction.length();
+    if reach <= 0.0 {
+        return None;
+    }
+    let dir = direction / reach;
+    let best = nearest_part(tree, index, origin, dir, reach, &keep);
+    with_terrain(tree, origin, dir, reach, &keep, best)
+}
+
+fn nearest_part(
+    tree: &InstanceTree,
+    index: &PartIndex,
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+    keep: &impl Fn(InstanceId) -> bool,
+) -> Option<RayHit> {
     let mut best: Option<RayHit> = None;
-    tree.visit_ray(origin, dir, reach, |part, entered| {
-        nearest_hit(tree, part, entered, origin, dir, reach, &keep, &mut best)
+    index.visit_ray_close(origin, dir, reach, |part, entered| {
+        nearest_hit(tree, part, entered, origin, dir, reach, keep, &mut best)
     });
+    best
+}
+
+fn with_terrain(
+    tree: &InstanceTree,
+    origin: Vec3,
+    dir: Vec3,
+    reach: f32,
+    keep: &impl Fn(InstanceId) -> bool,
+    mut best: Option<RayHit>,
+) -> Option<RayHit> {
     if let Some(terrain) = tree.terrain().filter(|t| keep(*t))
         && let Ok(voxels) = tree.voxels(terrain)
         && let Some((t, normal, _)) = voxels.raycast(origin, dir, best.map_or(reach, |b| b.distance))
@@ -951,8 +990,8 @@ fn cells_round(pos: Vec3, reach: f32) -> Option<CellRange> {
     let reach = Vec3::new(reach, reach, reach);
     let (lo, hi) = (index_cell(pos - reach), index_cell(pos + reach));
     let count = (i64::from(hi.0) - i64::from(lo.0) + 1)
-        * (i64::from(hi.1) - i64::from(lo.1) + 1)
-        * (i64::from(hi.2) - i64::from(lo.2) + 1);
+        .saturating_mul(i64::from(hi.1) - i64::from(lo.1) + 1)
+        .saturating_mul(i64::from(hi.2) - i64::from(lo.2) + 1);
     (count <= INDEX_MAX_CELLS).then_some((lo, hi))
 }
 
@@ -1163,8 +1202,8 @@ impl PartIndex {
     pub fn near_box(&self, lo: Vec3, hi: Vec3) -> Vec<InstanceId> {
         let (a, b) = (index_cell(lo), index_cell(hi));
         let count = (i64::from(b.0) - i64::from(a.0) + 1)
-            * (i64::from(b.1) - i64::from(a.1) + 1)
-            * (i64::from(b.2) - i64::from(a.2) + 1);
+            .saturating_mul(i64::from(b.1) - i64::from(a.1) + 1)
+            .saturating_mul(i64::from(b.2) - i64::from(a.2) + 1);
         let mut out: Vec<InstanceId> = self.huge.iter().copied().collect();
         if count > 4096 {
             // A very big box: every part is a candidate.
@@ -1203,8 +1242,8 @@ impl PartIndex {
         for (lo, hi) in boxes {
             let (a, b) = (index_cell(*lo), index_cell(*hi));
             let count = (i64::from(b.0) - i64::from(a.0) + 1)
-                * (i64::from(b.1) - i64::from(a.1) + 1)
-                * (i64::from(b.2) - i64::from(a.2) + 1);
+                .saturating_mul(i64::from(b.1) - i64::from(a.1) + 1)
+                .saturating_mul(i64::from(b.2) - i64::from(a.2) + 1);
             if count > 4096 {
                 // A very big box: every part is a candidate anyway.
                 let mut out = self.near_box(*lo, *hi);
@@ -1223,7 +1262,7 @@ impl PartIndex {
         let mut cells: Vec<(i32, i32, i32)> = Vec::new();
         let size = |a: i32, b: i32| (i64::from(b) - i64::from(a) + 1).max(0);
         let (sx, sy, sz) = (size(lo_all.0, hi_all.0), size(lo_all.1, hi_all.1), size(lo_all.2, hi_all.2));
-        if sx * sy * sz <= 1 << 22 {
+        if sx.saturating_mul(sy).saturating_mul(sz) <= 1 << 22 {
             let (sx, sy) = (sx as usize, sy as usize);
             let mut marked = vec![false; sx * sy * sz as usize];
             for (a, b) in &spans {

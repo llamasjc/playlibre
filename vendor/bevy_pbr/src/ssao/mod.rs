@@ -2,7 +2,7 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
 use bevy_camera::{Camera, Camera3d};
 use bevy_core_pipeline::{
-    prepass::{DepthPrepass, NormalPrepass, ViewPrepassTextures},
+    prepass::DepthPrepass,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
@@ -110,7 +110,7 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
 /// SSAO is not supported on `WebGL2`, and is not currently supported on `WebGPU`.
 #[derive(Component, ExtractComponent, Reflect, PartialEq, Clone, Debug)]
 #[reflect(Component, Debug, Default, PartialEq, Clone)]
-#[require(DepthPrepass, NormalPrepass)]
+#[require(DepthPrepass)]
 #[extract_component_sync_target((Self, ScreenSpaceAmbientOcclusionResources, SsaoPipelineId, SsaoBindGroups))]
 #[doc(alias = "Ssao")]
 #[extract_app(RenderApp)]
@@ -382,7 +382,7 @@ impl FromWorld for SsaoPipelines {
                 ShaderStages::COMPUTE,
                 (
                     texture_2d(TextureSampleType::Float { filterable: true }),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    texture_depth_2d(),
                     texture_2d(TextureSampleType::Uint),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                     uniform_buffer::<GlobalsUniform>(false),
@@ -497,7 +497,7 @@ fn extract_ssao_settings(
     cameras: Extract<
         Query<
             (RenderEntity, &Camera, &ScreenSpaceAmbientOcclusion, &Msaa),
-            (With<Camera3d>, With<DepthPrepass>, With<NormalPrepass>),
+            (With<Camera3d>, With<DepthPrepass>),
         >,
     >,
 ) {
@@ -665,7 +665,6 @@ fn prepare_ssao_bind_groups(
     views: Query<(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
-        &ViewPrepassTextures,
         &ViewDepthStencilTexture,
     )>,
 ) {
@@ -676,7 +675,7 @@ fn prepare_ssao_bind_groups(
         return;
     };
 
-    for (entity, ssao_resources, prepass_textures, view_depth) in &views {
+    for (entity, ssao_resources, view_depth) in &views {
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.common_bind_group_layout),
@@ -719,7 +718,7 @@ fn prepare_ssao_bind_groups(
             &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
             &BindGroupEntries::sequential((
                 &ssao_resources.preprocessed_depth_texture.default_view,
-                prepass_textures.normal_view().unwrap(),
+                &view_depth.attachment.texture.default_view,
                 &pipelines.hilbert_index_lut,
                 &ssao_resources.ssao_noisy_texture.default_view,
                 globals_uniforms.clone(),

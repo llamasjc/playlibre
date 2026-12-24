@@ -50,7 +50,10 @@ const UNUSED: &[&str] = &[
     "bevy_pbr::atmosphere::",
     "bevy_pbr::contact_shadows::",
     "bevy_pbr::decal::clustered::extract_",
+    "bevy_pbr::decal::forward::",
     "bevy_pbr::deferred::",
+    "bevy_pbr::light_probe::generate::",
+    "bevy_pbr::light_probe::gather_light_probes<bevy_light::probe::IrradianceVolume>",
     "bevy_pbr::lightmap::",
     "bevy_pbr::medium::",
     "bevy_pbr::ssr::",
@@ -82,6 +85,7 @@ const UNUSED_MAIN: &[&str] = &[
     "bevy_light::atmosphere::",
     "bevy_light::gizmos::",
     "bevy_mesh::components::mark_2d_meshes_as_changed_if_their_assets_changed",
+    "bevy_pbr::decal::forward::",
     "bevy_pbr::deferred::",
     "bevy_time::delayed_commands::check_delayed_command_queues",
 ];
@@ -448,6 +452,9 @@ mod tests {
             paths.extend(schedule.unwrap().graph().systems.iter().map(|(_, system, _)| system.path()));
         }
         let sometimes = SOMETIMES.iter().map(|(part, _)| part);
+        for schedule in app.world().resource::<Schedules>().iter().map(|(_, s)| s) {
+            paths.extend(schedule.graph().systems.iter().map(|(_, system, _)| system.path()));
+        }
         let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).collect::<Vec<_>>();
         let again = [crate::again::AGAIN, crate::again::REBIND, crate::again::STEPPED].concat();
         // (The interface is drawn by the app, which has a test of its own.)

@@ -891,9 +891,6 @@ fn apply_fog(
                 ),
                 fog_params.directional_light_exponent
             ) * light.color.rgb * view_bindings::view.exposure;
-
-            // The glare round the sun is in the far air, so shadows near by leave
-            // it alone (and looking them up would cost as much as the light itself).
             scattering += scattering_contribution;
         }
     }

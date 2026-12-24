@@ -253,9 +253,8 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
 }
 
 fn clear_screenshots(mut commands: Commands, captured: Query<Entity, With<Captured>>) {
-    // PlayLibre: not looked up anew in every frame.
     for entity in &captured {
-        commands.entity(entity).try_despawn();
+        commands.entity(entity).despawn();
     }
 }
 

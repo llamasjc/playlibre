@@ -3,6 +3,8 @@
 //! `HealthDisplayDistance`, `HealthDisplayType`, `NameOcclusion` and
 //! `DisplayName`, with the viewing player's own display distances.
 
+use bevy::tasks::{ComputeTaskPool, ParallelSlice};
+use playlibre_instance::geometry::raycast_close;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
 /// The usual display distance, in studs.
@@ -81,6 +83,37 @@ fn enemies(tree: &InstanceTree, a: Option<InstanceId>, b: Option<InstanceId>) ->
     tree.get_color(a, Property::TeamColor) != tree.get_color(b, Property::TeamColor)
 }
 
+const SIGHT_FOR: f64 = 0.1;
+
+#[derive(Default)]
+pub struct Sight {
+    kept: std::collections::HashMap<InstanceId, (f64, bool)>,
+}
+
+impl Sight {
+    pub fn hidden(&mut self, now: f64, humanoid: InstanceId, cast: &mut dyn FnMut() -> bool) -> bool {
+        if let Some(hidden) = self.kept(now, humanoid) {
+            return hidden;
+        }
+        let hidden = cast();
+        self.keep(now, humanoid, hidden);
+        hidden
+    }
+
+    fn kept(&self, now: f64, humanoid: InstanceId) -> Option<bool> {
+        let after = SIGHT_FOR * (1.0 + (humanoid.to_bits() % 16) as f64 / 32.0);
+        let &(then, hidden) = self.kept.get(&humanoid)?;
+        (0.0..after).contains(&(now - then)).then_some(hidden)
+    }
+
+    fn keep(&mut self, now: f64, humanoid: InstanceId, hidden: bool) {
+        if self.kept.len() > 4096 {
+            self.kept.retain(|_, (then, _)| (0.0..SIGHT_FOR * 2.0).contains(&(now - *then)));
+        }
+        self.kept.insert(humanoid, (now, hidden));
+    }
+}
+
 /// The labels to draw for a player viewing from `eye`. `viewer` is the
 /// viewing player and `own` their character, which gets no label.
 pub fn labels(
@@ -89,12 +122,23 @@ pub fn labels(
     viewer: Option<InstanceId>,
     own: Option<InstanceId>,
 ) -> Vec<Label> {
+    labels_with(tree, eye, viewer, own, None)
+}
+
+pub fn labels_with(
+    tree: &InstanceTree,
+    eye: Vec3,
+    viewer: Option<InstanceId>,
+    own: Option<InstanceId>,
+    mut sight: Option<(&mut Sight, f64)>,
+) -> Vec<Label> {
     let humanoids = tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid);
     if humanoids.is_empty() {
         return Vec::new();
     }
     let (viewer_names, viewer_health) = viewer_distances(tree, viewer);
     let mut out = Vec::new();
+    let mut checks = Vec::new();
     for h in humanoids {
         let Some(model) = tree.parent(h).ok().flatten().filter(|m| tree.class(*m) == Ok(ClassKind::Model))
         else {
@@ -158,16 +202,78 @@ pub fn labels(
         let hides =
             occlusion != NO_OCCLUSION && (occlusion != ENEMY_OCCLUSION || enemies(tree, viewer, player));
         if hides {
+            match sight.as_ref().and_then(|(sight, now)| sight.kept(*now, h)) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => checks.push((out.len(), pos, model)),
+            }
+        }
+        out.push(Label { humanoid: h, head, at, name: name.filter(|n| !n.is_empty()), health });
+    }
+    if checks.is_empty() {
+        return out;
+    }
+    let mut gone = vec![false; out.len()];
+    for (check, hidden) in checks.iter().zip(hidden(tree, eye, own, &checks)) {
+        gone[check.0] = hidden;
+        if let Some((sight, now)) = sight.as_mut() {
+            sight.keep(*now, out[check.0].humanoid, hidden);
+        }
+    }
+    let mut gone = gone.into_iter();
+    out.retain(|_| !gone.next().unwrap_or(false));
+    out
+}
+
+const SHARED_CHECKS: usize = 16;
+
+fn hidden(
+    tree: &InstanceTree,
+    eye: Vec3,
+    own: Option<InstanceId>,
+    checks: &[(usize, Vec3, InstanceId)],
+) -> Vec<bool> {
+    tree.with_part_index(|index| {
+        let blocked = |&(_, pos, model): &(usize, Vec3, InstanceId)| {
             let solid = |p: InstanceId| {
                 !tree.is_descendant_of(p, model).unwrap_or(false)
                     && own.is_none_or(|o| !tree.is_descendant_of(p, o).unwrap_or(false))
                     && tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01
             };
-            if playlibre_instance::geometry::raycast(tree, eye, (pos - eye) * 0.98, solid).is_some() {
-                continue;
+            raycast_close(tree, index, eye, (pos - eye) * 0.98, solid).is_some()
+        };
+        match ComputeTaskPool::try_get() {
+            Some(pool) if checks.len() >= SHARED_CHECKS && pool.thread_num() > 1 => {
+                let size = checks.len().div_ceil(pool.thread_num() * 4).max(2);
+                checks
+                    .par_chunk_map(pool, size, |_, part| part.iter().map(blocked).collect::<Vec<_>>())
+                    .concat()
             }
+            _ => checks.iter().map(blocked).collect(),
         }
-        out.push(Label { humanoid: h, head, at, name: name.filter(|n| !n.is_empty()), health });
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sight_is_kept_a_moment() {
+        let mut sight = Sight::default();
+        let h = InstanceId::from_bits(7);
+        let mut casts = 0;
+        let mut hidden = true;
+        for frame in 0..30 {
+            let mut cast = || {
+                casts += 1;
+                hidden
+            };
+            assert!(sight.hidden(f64::from(frame) / 100.0, h, &mut cast));
+        }
+        assert!((2..=3).contains(&casts), "{casts}");
+        hidden = false;
+        let mut cast = || hidden;
+        assert!(!sight.hidden(1.0, h, &mut cast));
     }
-    out
 }

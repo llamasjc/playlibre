@@ -28,7 +28,7 @@ pub struct Model {
 
 fn index(token: Option<&str>, len: usize) -> Option<usize> {
     let n: i64 = token.filter(|t| !t.is_empty())?.parse().ok()?;
-    let i = if n < 0 { len as i64 + n } else { n - 1 };
+    let i = if n < 0 { (len as i64).checked_add(n)? } else { n - 1 };
     (0..len as i64).contains(&i).then_some(i as usize)
 }
 

@@ -1208,7 +1208,8 @@ fn swatches(ui: &mut egui::Ui, color: &mut Color3, label: &str) {
 fn draw_avatar(ui: &mut egui::Ui, look: &Look) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 340.0), egui::Sense::hover());
     let picture = egui::Rect::from_min_size(rect.min, egui::vec2(220.0, 312.0));
-    let texture = crate::hub_home::avatar_texture(ui.ctx(), look, playlibre_avatar::Shot::Body, (330, 468));
+    let size = crate::hub_home::pixels(ui.ctx(), picture.size());
+    let texture = crate::hub_home::avatar_texture(ui.ctx(), look, playlibre_avatar::Shot::Body, size);
     ui.painter().image(
         texture.id(),
         picture,

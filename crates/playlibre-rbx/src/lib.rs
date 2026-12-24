@@ -653,8 +653,10 @@ impl<'a> Importer<'a> {
                 }
                 match named {
                     Some((text, name)) => {
-                        if let Some(collision) = physics.as_deref().and_then(meshes::union_collision) {
-                            let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));
+                        let file = format!("{}.collision.obj", name.trim_end_matches(".obj"));
+                        if !self.file_names.contains(&file)
+                            && let Some(collision) = physics.as_deref().and_then(meshes::union_collision)
+                        {
                             self.add_file(file, || collision.into_bytes());
                         }
                         if let Some(key) = key {

@@ -206,6 +206,13 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         })?,
     )?;
     layer.set(
+        "core_gui_set",
+        lua.create_function(|lua, ()| {
+            crate::bindings::host(lua).world.borrow_mut().core_gui_changes += 1;
+            Ok(())
+        })?,
+    )?;
+    layer.set(
         "move_input",
         lua.create_function(|lua, ()| {
             Ok(crate::bindings::vector_value(crate::bindings::host(lua).world.borrow().move_input))
@@ -1283,7 +1290,24 @@ pub(crate) fn camera_settings(lua: &Lua) -> (bool, f32, f32) {
 
 /// Whether scripts left the on-screen part `kind`, such as "Chat", on.
 pub(crate) fn core_gui_enabled(lua: &Lua, kind: &str) -> bool {
-    every_step(lua).and_then(|l| l.core_gui_enabled.call(kind)).unwrap_or(true)
+    let host = crate::bindings::host(lua);
+    {
+        let world = host.world.borrow();
+        let at = world.core_gui_changes;
+        if let Some(&(_, seen, on)) = world.core_gui_seen.iter().find(|(k, _, _)| k == kind)
+            && seen == at
+        {
+            return on;
+        }
+    }
+    let on = every_step(lua).and_then(|l| l.core_gui_enabled.call(kind)).unwrap_or(true);
+    let mut world = host.world.borrow_mut();
+    let at = world.core_gui_changes;
+    match world.core_gui_seen.iter_mut().find(|(k, _, _)| k == kind) {
+        Some(seen) => (seen.1, seen.2) = (at, on),
+        None => world.core_gui_seen.push((kind.to_owned(), at, on)),
+    }
+    on
 }
 
 /// Whether a script may hold something of the layer's on `id`: an event of

@@ -808,12 +808,9 @@ impl Conn {
         buf.resize(256 * 1024, 0);
         let mut taken = 0;
         // Messages still waiting from last time come first: no more is read
-        // until they're down to one step's worth. Unless it's all one
-        // message that hasn't wholly arrived: the rest of it has to be read,
-        // or it never would be (a big game's scripts over a slow connection).
-        let room =
-            self.received.len() < READ_BUDGET || next_message(&self.received, self.max_message).is_none();
-        while !self.closed && taken < READ_BUDGET && room {
+        // until they're down to one step's worth.
+        let whole = next_message(&self.received, self.max_message).is_some();
+        while !self.closed && taken < READ_BUDGET && (self.received.len() < READ_BUDGET || !whole) {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.closed = true,
                 Ok(n) => {
@@ -7031,6 +7028,43 @@ mod tests {
         let got = deliver(&mut host, &mut guest, |_, m| m.len() >= 2);
         assert_eq!(got, vec![big, small]);
         assert!(!host.closed);
+    }
+
+    #[test]
+    fn a_message_longer_than_a_steps_reading_arrives_in_pieces() {
+        let (mut host, mut guest) = pair(MAX_FROM_GUEST);
+        connect(&mut host, &mut guest);
+        let mut seed = 1u64;
+        let text: String = (0..3 * READ_BUDGET)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                char::from(b'a' + (seed >> 60) as u8)
+            })
+            .collect();
+        let big = json!({ "t": "big", "s": text });
+        host.send(&big);
+        host.seal();
+        let wire = std::mem::take(&mut host.unsent);
+        let mut got = Vec::new();
+        for piece in wire.chunks(64 * 1024) {
+            let mut at = 0;
+            while at < piece.len() {
+                match host.stream.write(&piece[at..]) {
+                    Ok(n) => at += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+                got.extend(guest.receive());
+            }
+            got.extend(guest.receive());
+        }
+        let start = Instant::now();
+        while got.is_empty() && start.elapsed() < Duration::from_secs(2) {
+            got.extend(guest.receive());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, vec![big]);
+        assert!(!guest.closed);
     }
 
     #[test]

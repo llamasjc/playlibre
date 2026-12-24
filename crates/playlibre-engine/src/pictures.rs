@@ -813,23 +813,7 @@ pub fn full_side(width: u32, height: u32) -> u32 {
     side
 }
 
-/// How many samples along a slanted surface (a floor seen from standing
-/// height) a picture may take: with few, floors turn to mush a little way
-/// off. Only slanted surfaces take more than one, so a graphics card hardly
-/// notices 16; phones and slow cards take 4.
-#[cfg(feature = "view")]
-pub fn slant_samples() -> u16 {
-    SLANT.load(Ordering::Relaxed)
-}
-
-#[cfg(feature = "view")]
-static SLANT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(16);
-
-/// Pictures loaded from now on take fewer samples (see [`slant_samples`]).
-#[cfg(feature = "view")]
-pub fn use_few_slant_samples() {
-    SLANT.store(4, Ordering::Relaxed);
-}
+pub const ANISOTROPY: u16 = if cfg!(any(target_os = "android", target_os = "ios")) { 4 } else { 16 };
 
 #[cfg(feature = "view")]
 pub fn sharp_sampler(repeat: bool) -> ImageSampler {
@@ -841,7 +825,7 @@ pub fn sharp_sampler(repeat: bool) -> ImageSampler {
     ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
         address_mode_u: mode,
         address_mode_v: mode,
-        anisotropy_clamp: slant_samples(),
+        anisotropy_clamp: ANISOTROPY,
         ..bevy::image::ImageSamplerDescriptor::linear()
     })
 }

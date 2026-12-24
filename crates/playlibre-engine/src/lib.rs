@@ -17,6 +17,8 @@ mod beat;
 pub mod between;
 #[cfg(feature = "view")]
 mod bevy_shaders;
+#[cfg(feature = "view")]
+mod bodies;
 pub mod breaking;
 pub mod camera;
 pub mod character;
@@ -86,6 +88,8 @@ pub mod session;
 mod shadow_hold;
 #[cfg(feature = "view")]
 pub mod skins;
+#[cfg(feature = "view")]
+mod sky;
 #[cfg(feature = "view")]
 pub mod sky_pictures;
 mod smooth;

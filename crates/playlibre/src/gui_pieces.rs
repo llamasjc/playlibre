@@ -71,6 +71,8 @@ struct Kept {
     inputs: Vec<(InstanceId, ClassKind, Rect)>,
     found: Vec<(InstanceId, Rect)>,
     notes: Rc<Notes>,
+    points: Rect,
+    buttons: Rect,
     /// Whether it covers the whole view (see `gui::cover`).
     covers: bool,
     reach: Option<Rect>,
@@ -80,7 +82,7 @@ impl Kept {
     /// A button looks different with the pointer on it, so one that is
     /// pointed at is drawn, not taken from here.
     fn fits(&self, pointer: Option<Pos2>) -> bool {
-        pointer.is_none_or(|p| !self.notes.on_button(p))
+        pointer.is_none_or(|p| !self.buttons.contains(p) || !self.notes.on_button(p))
     }
 }
 
@@ -435,7 +437,7 @@ fn again(
     if kept.covers {
         crate::gui::cover();
     }
-    if let Some(at) = pointer.map(|p| p - by) {
+    if let Some(at) = pointer.map(|p| p - by).filter(|at| kept.points.contains(*at)) {
         for o in kept.notes.points.iter().filter(|o| o.shows.contains(at)) {
             boxes.under.push(o.id);
             *hit = Some((o.id, o.class));
@@ -526,14 +528,20 @@ fn record(
     let kept = (!notes.moving && !pointer.is_some_and(|p| notes.on_button(p)))
         .then(|| meshes_since(ctx, layer, first))
         .flatten()
-        .map(|meshes| Kept {
-            meshes,
-            rects: boxes.rects[from.0..].to_vec(),
-            inputs: boxes.inputs[from.1..].to_vec(),
-            found: boxes.found[from.2..].to_vec(),
-            notes: Rc::new(notes),
-            covers,
-            reach,
+        .map(|meshes| {
+            let points = notes.points.iter().map(|o| o.shows).chain(notes.scrolls.iter().map(|s| s.1));
+            let buttons = notes.points.iter().filter(|o| o.class.is_button()).map(|o| o.shows);
+            Kept {
+                meshes,
+                rects: boxes.rects[from.0..].to_vec(),
+                inputs: boxes.inputs[from.1..].to_vec(),
+                found: boxes.found[from.2..].to_vec(),
+                points: points.fold(Rect::NOTHING, Rect::union),
+                buttons: buttons.fold(Rect::NOTHING, Rect::union),
+                notes: Rc::new(notes),
+                covers,
+                reach,
+            }
         });
     (reach, kept)
 }

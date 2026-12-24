@@ -44,7 +44,7 @@ fn unzigzag(n: u64) -> i64 {
 }
 
 fn wrap(n: i64) -> i64 {
-    (n + HALF_TURN).rem_euclid(2 * HALF_TURN) - HALF_TURN
+    n.wrapping_add(HALF_TURN).rem_euclid(2 * HALF_TURN) - HALF_TURN
 }
 
 fn turn(degrees: f32) -> i64 {
@@ -79,7 +79,9 @@ fn diff(q: Values, base: Values) -> [i64; 6] {
 }
 
 fn undiff(d: [i64; 6], base: Values) -> Values {
-    std::array::from_fn(|i| if i < 3 { base[i].wrapping_add(d[i]) } else { wrap(base[i] + wrap(d[i])) })
+    std::array::from_fn(|i| {
+        if i < 3 { base[i].wrapping_add(d[i]) } else { wrap(base[i].wrapping_add(wrap(d[i]))) }
+    })
 }
 
 #[derive(Default)]
@@ -220,7 +222,7 @@ impl Bases {
             }
             let bits = (generation << 32) | (index & 0xFFFF_FFFF);
             let q = if back == 0 {
-                d
+                std::array::from_fn(|i| if i < 3 { d[i] } else { wrap(d[i]) })
             } else {
                 let base = step
                     .checked_sub(back)
@@ -419,6 +421,45 @@ mod tests {
             if let Some(snap) = guest.read(&written.bodies[0][..cut]) {
                 assert!(snap.moves.len() < 4);
             }
+        }
+    }
+
+    #[test]
+    fn odd_bytes_read_without_panicking() {
+        let mut bases = Bases::default();
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (step, back) in [(4, 0), (5, 1)] {
+            let mut huge = vec![MARK];
+            write_varint(&mut huge, step);
+            write_varint(&mut huge, step);
+            huge.extend_from_slice(&1.0f64.to_le_bytes());
+            for n in [7, 0, back] {
+                write_varint(&mut huge, n);
+            }
+            for _ in 0..6 {
+                write_varint(&mut huge, u64::MAX - 1);
+            }
+            assert!(bases.read(&huge).is_some());
+        }
+        let mut good = Snapshots::default().write(5, 1.0, &moves(20, 0.0), None).bodies.remove(0);
+        good.truncate(40);
+        for _ in 0..20_000 {
+            let mut body = if next() % 2 == 0 { good.clone() } else { vec![MARK] };
+            for _ in 0..next() % 64 {
+                body.push(if next() % 3 == 0 { 0xFF } else { next() as u8 });
+            }
+            if let Some(b) = body.get_mut(next() as usize % 48) {
+                *b = next() as u8;
+            }
+            let _ = bases.read(&body);
+            body[0] = ACK;
+            let _ = read_acks(&body);
         }
     }
 }

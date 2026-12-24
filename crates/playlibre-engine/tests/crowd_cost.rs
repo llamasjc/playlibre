@@ -5,8 +5,9 @@
 //!
 //! `cargo test --release -p playlibre-engine --features bevy/multi_threaded --test crowd_cost -- --ignored --nocapture`
 //!
-//! `CROWD=100` sets how many, `CROWD_FRAMES=600` how many frames, and
-//! `CROWD_DRAW=0` steps the game alone.
+//! `CROWD=100` sets how many, `CROWD_FRAMES=600` how many frames,
+//! `CROWD_RATE=500` how many frames a second, `CROWD_CLOTHES=1` dresses
+//! them in a shirt and pants, and `CROWD_DRAW=0` steps the game alone.
 
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,6 @@ use playlibre_engine::character::{Hat, Look};
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
-
-const DT: f32 = 1.0 / 60.0;
 
 const CROWD: &str = r#"
     local Players = game:GetService("Players")
@@ -53,6 +52,14 @@ const CROWD: &str = r#"
     local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
     character:WaitForChild("Humanoid")
     character.Archivable = true
+    if CLOTHES then
+        local shirt = Instance.new("Shirt")
+        shirt.ShirtTemplate = "crowd-shirt.png"
+        shirt.Parent = character
+        local pants = Instance.new("Pants")
+        pants.PantsTemplate = "crowd-pants.png"
+        pants.Parent = character
+    end
     local count = COUNT
     for i = 1, count do
         local model = character:Clone()
@@ -74,6 +81,31 @@ const CROWD: &str = r#"
     end
     print("ready")
 "#;
+
+fn clothes() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("playlibre-crowd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, colour) in [("crowd-shirt.png", [190u8, 50, 45]), ("crowd-pants.png", [45, 60, 110])] {
+        let (w, h) = (585u32, 559u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let stripe = (x / 8 + y / 8) % 2 == 0;
+                let c = colour.map(|c| if stripe { c } else { c / 2 + 20 });
+                px.extend([c[0], c[1], c[2], 255]);
+            }
+        }
+        let image = Image::new(
+            bevy::render::render_resource::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            bevy::render::render_resource::TextureDimension::D2,
+            px,
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::all(),
+        );
+        image.try_into_dynamic().unwrap().save(dir.join(name)).unwrap();
+    }
+    dir
+}
 
 fn world(count: usize) -> InstanceTree {
     let mut tree = InstanceTree::new();
@@ -97,8 +129,12 @@ fn world(count: usize) -> InstanceTree {
     let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
     let id = tree.create(ClassKind::LocalScript, "Crowd").unwrap();
     tree.set_parent(id, Some(starter)).unwrap();
-    tree.set(id, Property::Source, PropertyValue::String(CROWD.replace("COUNT", &count.to_string())))
-        .unwrap();
+    let dressed = env("CROWD_CLOTHES", 0u8) == 1;
+    if dressed {
+        playlibre_engine::pictures::set_folders(vec![clothes()]);
+    }
+    let source = CROWD.replace("COUNT", &count.to_string()).replace("CLOTHES", &dressed.to_string());
+    tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     tree
 }
 
@@ -112,12 +148,13 @@ fn a_crowd_of_characters_is_cheap() {
     let count = env("CROWD", 100usize);
     let frames = env("CROWD_FRAMES", 600usize);
     let draw = env("CROWD_DRAW", 1u8) == 1;
+    let dt = 1.0 / env("CROWD_RATE", 60.0f32);
     let state = EngineState::new(world(count));
     let mut session = PlaySession::start(state.tree.clone(), true).unwrap();
     session.set_local_look(Look { hat: Hat::Crown, ..Look::for_player(0) });
     session.load_characters_now();
     for _ in 0..20 {
-        session.step(DT, CharacterInput::default());
+        session.step(1.0 / 60.0, CharacterInput::default());
     }
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
     assert!(log.iter().any(|l| l == "ready"), "{log:?}");
@@ -125,13 +162,19 @@ fn a_crowd_of_characters_is_cheap() {
     let mut labels_time = Duration::ZERO;
     let mut labels_count = 0;
     let mut times = Vec::with_capacity(frames);
+    let mut sight = playlibre_engine::labels::Sight::default();
+    let mut frame = 0;
     let mut label = |session: &PlaySession| {
         let t = Instant::now();
         let tree = session.shown_tree();
         let tree = tree.borrow();
         let eye = playlibre_instance::Vec3::new(0.0, 12.0, -20.0);
         let own = session.character().map(|c| c.model);
-        labels_count = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own).len();
+        let now = f64::from(frame) * f64::from(dt);
+        frame += 1;
+        let sight = Some((&mut sight, now));
+        labels_count =
+            playlibre_engine::labels::labels_with(&tree, eye, session.local_player(), own, sight).len();
         labels_time += t.elapsed();
     };
     if draw {
@@ -147,7 +190,7 @@ fn a_crowd_of_characters_is_cheap() {
                     ..default()
                 }),
         )
-        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(dt as f64)))
         .insert_non_send(EngineState { session: Some(session), ..state })
         .insert_resource(GraphicsQuality::new(false, env("CROWD_LEVEL", 6)))
         .add_plugins((EnginePlugin, RenderPlugin))
@@ -171,14 +214,19 @@ fn a_crowd_of_characters_is_cheap() {
             times.push(t.elapsed());
         }
         let sync = playlibre_engine::view::take_sync_seconds();
+        let world = app.world_mut();
+        let meshes =
+            world.query::<(&Mesh3d, &InheritedVisibility)>().iter(world).filter(|(_, v)| v.get()).count();
+        println!("{meshes} meshes shown");
         let mut engine = app.world_mut().non_send_mut::<EngineState>();
         report(count, &times, labels_time, labels_count, Some(sync), engine.session.as_mut().unwrap());
     } else {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         session.take_frame_times();
         session.physics_mut().take_timing();
         for _ in 0..frames {
             let t = Instant::now();
-            session.step(DT, CharacterInput::default());
+            session.step(dt, CharacterInput::default());
             label(&session);
             times.push(t.elapsed());
         }

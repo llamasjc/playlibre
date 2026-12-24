@@ -1072,6 +1072,7 @@ pub struct ViewLightsUniformOffset {
 #[derive(Resource, Default)]
 pub struct LightMeta {
     pub view_gpu_lights: DynamicUniformBuffer<GpuLights>,
+    pub short_shadow_maps: bool,
 }
 
 #[derive(Component)]
@@ -1168,6 +1169,7 @@ pub fn prepare_lights(
     mut last: ResMut<LastLights>,
 ) {
     last.0.clear();
+    let light_meta = &mut *light_meta;
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
@@ -1308,6 +1310,7 @@ pub fn prepare_lights(
         })
         .count()
         .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
+    light_meta.short_shadow_maps = spot_light_shadow_maps_count == 0;
 
     // Sort lights by
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
@@ -1588,7 +1591,11 @@ pub fn prepare_lights(
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: CORE_3D_SHADOW_MAP_FORMAT,
+            format: if light_meta.short_shadow_maps {
+                SHORT_SHADOW_MAP_FORMAT
+            } else {
+                CORE_3D_SHADOW_MAP_FORMAT
+            },
             label: Some("directional_light_shadow_map_texture"),
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
@@ -2620,6 +2627,7 @@ pub fn check_views_lights_need_specialization(
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut light_key_cache: ResMut<LightKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
+    light_meta: Res<LightMeta>,
 ) {
     for (light_entity, extracted_view_light) in &view_light_entities {
         if !shadow_render_phases.contains_key(&extracted_view_light.retained_view_entity) {
@@ -2635,6 +2643,10 @@ pub fn check_views_lights_need_specialization(
         light_key.set(
             MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
             !is_directional_light,
+        );
+        light_key.set(
+            MeshPipelineKey::SHORT_SHADOW_MAP,
+            light_meta.short_shadow_maps && is_directional_light,
         );
         if let Some(current_key) =
             light_key_cache.get_mut(&extracted_view_light.retained_view_entity)

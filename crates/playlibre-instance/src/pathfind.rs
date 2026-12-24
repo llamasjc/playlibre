@@ -29,6 +29,7 @@ pub const MAX_DROP: f32 = 20.0;
 const MAX_VISITS: usize = 40_000;
 /// How far past the start and the goal the search may wander, in cells.
 const MARGIN: i32 = 40;
+const FARTHEST: f32 = 1.0e8;
 /// A tile's width, in cells.
 const TILE: i32 = 16;
 /// A tile's height, in studs.
@@ -353,6 +354,9 @@ impl Mesh {
         agent: Agent,
         keep: &dyn Fn(InstanceId) -> bool,
     ) -> Option<Vec<Waypoint>> {
+        if ![start.x, start.y, start.z, goal.x, goal.y, goal.z].iter().all(|v| v.abs() < FARTHEST) {
+            return None;
+        }
         let ground = Ground::of(tree, keep);
         let (sx, sz, gx, gz) = (cell(start.x), cell(start.z), cell(goal.x), cell(goal.z));
         let (min_x, max_x) = (sx.min(gx) - MARGIN, sx.max(gx) + MARGIN);

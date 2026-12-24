@@ -238,13 +238,7 @@ fn sample_sun_map(
     }
     }
 
-    return sample_shadow_map(
-        light_local.xy,
-        light_local.z,
-        array_index,
-        frag_coord_xy,
-        texel_size,
-    );
+    return sample_cascade_map(light_local.xy, light_local.z, array_index, frag_coord_xy, texel_size, cascade_index);
 }
 
 fn sample_directional_cascade(
@@ -307,6 +301,22 @@ fn sample_directional_cascade(
         surface_normal,
         frag_coord_xy,
     ));
+}
+
+fn sample_cascade_map(
+    light_local: vec2<f32>,
+    depth: f32,
+    array_index: i32,
+    frag_coord_xy: vec2<f32>,
+    texel_size: f32,
+    cascade_index: u32,
+) -> f32 {
+@if(SHADOW_FILTER_METHOD_GAUSSIAN) {
+    if (cascade_index > 0u) {
+        return sample_shadow_map_hardware(light_local, depth, array_index);
+    }
+}
+    return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size);
 }
 
 fn fetch_directional_shadow(

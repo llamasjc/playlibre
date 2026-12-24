@@ -183,7 +183,6 @@ pub fn from_asset(inst: &Instance, asset: &Asset, find: Find) -> Option<Triangle
 /// [`set_shape_cache`]) so opening the game again doesn't redo them.
 #[derive(Default)]
 pub struct Rebuilt {
-    shapes: HashMap<u64, Option<Triangles>>,
     /// The shapes as .obj text with their file names, made once for all
     /// the copies of a union.
     texts: HashMap<u64, Option<(String, String)>>,
@@ -208,37 +207,32 @@ impl Rebuilt {
         let cache = cache_dir();
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(wanted.len().max(1));
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let shapes = std::thread::scope(|scope| {
+        let texts = std::thread::scope(|scope| {
             let work = || {
                 let mut done = Vec::new();
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&(key, inst)) = wanted.get(i) else { break };
-                    let file = cache.as_ref().map(|dir| dir.join(format!("union-{key:016x}.shape")));
-                    let shape =
-                        match file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| decode(&b)) {
-                            Some(shape) => shape,
-                            None => {
-                                // A shape made with a saved asset (a union inside
-                                // it that keeps its shape online) isn't kept: it
-                                // changes once that asset is saved.
-                                let asked = AtomicBool::new(false);
-                                let tracked = |id: &str| {
-                                    asked.store(true, Ordering::Relaxed);
-                                    find(id)
-                                };
-                                let shape = from_parts(inst, &tracked);
-                                if let Some(file) = &file
-                                    && !asked.load(Ordering::Relaxed)
-                                {
-                                    keep(file, &encode(shape.as_ref()));
-                                }
-                                shape
-                            }
-                        };
-                    // Its text too, here rather than one by one as the file's instances are made.
-                    let text = shape.as_ref().map(named_obj);
-                    done.push((key, shape, text));
+                    let text_file = cache.as_ref().map(|dir| dir.join(format!("union-{key:016x}.obj")));
+                    if let Some(text) =
+                        text_file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(read_text)
+                    {
+                        done.push((key, text));
+                        continue;
+                    }
+                    // A shape made with a saved asset (a union inside it that
+                    // keeps its shape online) isn't kept: it changes once
+                    // that asset is saved.
+                    let asked = AtomicBool::new(false);
+                    let tracked = |id: &str| {
+                        asked.store(true, Ordering::Relaxed);
+                        find(id)
+                    };
+                    let text = from_parts(inst, &tracked).as_ref().map(named_obj);
+                    if let Some(f) = text_file.filter(|_| !asked.load(Ordering::Relaxed)) {
+                        keep(&f, &write_text(text.as_ref()));
+                    }
+                    done.push((key, text));
                 }
                 done
             };
@@ -253,32 +247,36 @@ impl Rebuilt {
             }
             done
         });
-        let mut rebuilt = Self::default();
-        for (key, shape, text) in shapes {
-            rebuilt.shapes.insert(key, shape);
-            rebuilt.texts.insert(key, text);
-        }
-        rebuilt
+        Self { texts: texts.into_iter().collect() }
     }
 
-    /// [`Rebuilt::shape`] as .obj text, and the file name for it.
+    /// `inst`'s shape rebuilt from its parts, as .obj text, and the file name for it.
     pub fn obj(&mut self, inst: &Instance, find: Find) -> Option<(String, String)> {
         let key = key(inst)?;
         if let Some(text) = self.texts.get(&key) {
             return text.clone();
         }
-        let text = self.shape(inst, find).as_ref().map(named_obj);
+        let text = from_parts(inst, find).as_ref().map(named_obj);
         self.texts.insert(key, text.clone());
         text
     }
+}
 
-    /// `inst`'s shape rebuilt from its parts, as [`from_parts`].
-    pub fn shape(&self, inst: &Instance, find: Find) -> Option<Triangles> {
-        match key(inst).and_then(|k| self.shapes.get(&k)) {
-            Some(shape) => shape.clone(),
-            None => from_parts(inst, find),
-        }
+/// A kept shape's file name and text, a line each; empty for a union that
+/// couldn't be rebuilt.
+fn write_text(text: Option<&(String, String)>) -> Vec<u8> {
+    text.map_or_else(Vec::new, |(text, name)| format!("{name}\n{text}").into_bytes())
+}
+
+/// A shape as [`write_text`] kept it: `Some(None)` for a union that
+/// couldn't be rebuilt, `None` for a damaged file.
+fn read_text(bytes: Vec<u8>) -> Option<Option<(String, String)>> {
+    if bytes.is_empty() {
+        return Some(None);
     }
+    let all = String::from_utf8(bytes).ok()?;
+    let (name, text) = all.split_once('\n')?;
+    (meshes::file_name("union", text) == name).then(|| Some((text.to_owned(), name.to_owned())))
 }
 
 /// Every drawn shape kept in a file (see [`graphics`]) as .obj text with
@@ -407,67 +405,6 @@ fn key(inst: &Instance) -> Option<u64> {
         }
     }
     Some(h)
-}
-
-const MAGIC: &[u8; 4] = b"PLUS";
-
-fn encode(shape: Option<&Triangles>) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let Some(t) = shape else {
-        out.push(0);
-        return out;
-    };
-    out.push(1);
-    for n in [t.positions.len(), t.normals.len(), t.uvs.len(), t.corners.len()] {
-        out.extend((n as u32).to_le_bytes());
-    }
-    let floats = t.positions.iter().flatten().chain(t.normals.iter().flatten()).chain(t.uvs.iter().flatten());
-    for f in floats {
-        out.extend(f.to_le_bytes());
-    }
-    for c in &t.corners {
-        out.extend(c.to_le_bytes());
-    }
-    out
-}
-
-/// A shape as [`encode`] wrote it: `Some(None)` for a union that couldn't
-/// be rebuilt, `None` for a damaged file.
-fn decode(bytes: &[u8]) -> Option<Option<Triangles>> {
-    let rest = bytes.strip_prefix(MAGIC)?;
-    let (&kind, rest) = rest.split_first()?;
-    if kind == 0 {
-        return rest.is_empty().then_some(None);
-    }
-    let words: Vec<[u8; 4]> = rest.as_chunks::<4>().0.to_vec();
-    if words.len() * 4 != rest.len() || words.len() < 4 {
-        return None;
-    }
-    let count = |i: usize| u32::from_le_bytes(words[i]) as usize;
-    let (p, n, u, c) = (count(0), count(1), count(2), count(3));
-    if 4 + p * 3 + n * 3 + u * 2 + c != words.len() || c % 3 != 0 || [n, u].iter().any(|&k| k != 0 && k != p)
-    {
-        return None;
-    }
-    let mut at = 4;
-    let mut floats = |k: usize| {
-        let out: Vec<f32> = words[at..at + k].iter().map(|w| f32::from_le_bytes(*w)).collect();
-        at += k;
-        out
-    };
-    let positions = floats(p * 3);
-    let normals = floats(n * 3);
-    let uvs = floats(u * 2);
-    let corners: Vec<u32> = words[at..].iter().map(|w| u32::from_le_bytes(*w)).collect();
-    if corners.iter().any(|&i| i as usize >= p) {
-        return None;
-    }
-    Some(Some(Triangles {
-        positions: positions.as_chunks::<3>().0.to_vec(),
-        normals: normals.as_chunks::<3>().0.to_vec(),
-        uvs: uvs.as_chunks::<2>().0.to_vec(),
-        corners,
-    }))
 }
 
 /// The fullest copy of each union shape in a file, found by its asset
@@ -746,25 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_comes_back_from_its_cache_file_as_it_went_in() {
-        let t = Triangles {
-            positions: vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.5]],
-            normals: vec![[0.0, 1.0, 0.0]; 3],
-            uvs: Vec::new(),
-            corners: vec![0, 1, 2],
-        };
-        assert_eq!(decode(&encode(Some(&t))), Some(Some(t.clone())));
-        assert_eq!(decode(&encode(None)), Some(None), "a union that couldn't be rebuilt is kept too");
-        let mut bad = encode(Some(&t));
-        bad.truncate(bad.len() - 4);
-        assert_eq!(decode(&bad), None, "a cut-off file is made again");
-        let mut wrong = encode(Some(&t));
-        let last = wrong.len() - 4;
-        wrong[last..].copy_from_slice(&9u32.to_le_bytes());
-        assert_eq!(decode(&wrong), None, "a corner past the end is made again");
-    }
-
-    #[test]
     fn every_union_in_a_file_is_rebuilt_once_and_kept() {
         let dom = cups();
         let unions: Vec<&Instance> = dom.descendants().filter(|i| i.class == "UnionOperation").collect();
@@ -774,16 +692,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("union-shapes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         set_shape_cache(Some(dir.clone()));
-        let first = Rebuilt::all_in(&dom, &find_nothing);
+        let mut first = Rebuilt::all_in(&dom, &find_nothing);
         for inst in &unions {
-            assert_eq!(first.shape(inst, &find_nothing), from_parts(inst, &find_nothing), "{}", inst.name);
+            let made = from_parts(inst, &find_nothing).as_ref().map(named_obj);
+            assert_eq!(first.obj(inst, &find_nothing), made, "{}", inst.name);
         }
-        assert!(first.shape(unions[0], &find_nothing).is_some());
+        assert!(first.obj(unions[0], &find_nothing).is_some());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "one file for each different union");
         // Opened again, the shapes come from the files.
-        let again = Rebuilt::all_in(&dom, &find_nothing);
+        let mut again = Rebuilt::all_in(&dom, &find_nothing);
         for inst in &unions {
-            assert_eq!(again.shape(inst, &find_nothing), first.shape(inst, &find_nothing));
+            assert_eq!(again.obj(inst, &find_nothing), first.obj(inst, &find_nothing));
         }
         set_shape_cache(None);
         let _ = std::fs::remove_dir_all(&dir);

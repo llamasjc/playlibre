@@ -331,7 +331,7 @@ pub fn play_ui(
                 let eye = gt.translation();
                 let eye = playlibre_instance::Vec3::new(eye.x, eye.y, eye.z);
                 let own = session.character().map(|c| c.model);
-                let labels = playlibre_engine::labels::labels(&tree, eye, session.local_player(), own);
+                let labels = gui::labels(ui, &tree, eye, session.local_player(), own);
                 gui::overhead_labels(ui, (cam, gt), &labels);
             }
             playlibre_engine::view::VIEW_COVERED.store(false, std::sync::atomic::Ordering::Relaxed);

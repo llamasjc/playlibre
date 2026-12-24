@@ -28,8 +28,9 @@ fn sky_light(h: f32) -> vec3<f32> {
     return mix(look.horizon.rgb, look.zenith.rgb, 0.4 + 0.4 * h);
 }
 
-fn fade(t: f32, colour: vec3<f32>) -> vec3<f32> {
-    return mix(colour, look.horizon.rgb, 1.0 - exp(-t / 22000.0));
+fn fade(t: f32, dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
+    let haze = look.light_colour.rgb * look.layer.z * pow(max(dot(dir, look.light.xyz), 0.0), look.layer.w);
+    return mix(colour, look.horizon.rgb + haze, 1.0 - exp(-t / 22000.0));
 }
 
 fn soft(p: vec3<f32>) -> f32 {
@@ -40,30 +41,46 @@ fn soft(p: vec3<f32>) -> f32 {
     return smoothstep(lo, lo + 0.3, n - e * 0.06);
 }
 
+fn density(p: vec3<f32>) -> f32 {
+    return soft(p) * look.shape.y;
+}
+
+fn layer_at(eye: vec3<f32>, dir: vec3<f32>, height: f32) -> f32 {
+    return (height - eye.y) / dir.y;
+}
+
 fn flat_layer(eye: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
-    let mid = (look.layer.x + look.layer.y) * 0.5;
-    let rise = mid - eye.y;
-    if abs(dir.y) < 0.0001 || rise / dir.y <= 0.0 {
+    if abs(dir.y) < 0.0001 {
         return vec4<f32>(0.0);
     }
-    let t = rise / dir.y;
-    if t > FAR {
+    let t0 = layer_at(eye, dir, look.layer.x);
+    let t1 = layer_at(eye, dir, look.layer.y);
+    let near = max(min(t0, t1), 0.0);
+    let far = max(t0, t1);
+    if far <= 0.0 || near > FAR {
         return vec4<f32>(0.0);
     }
+    let t = mix(near, far, 0.35);
     let p = eye + dir * t;
-    let d = soft(p) * look.shape.y;
+    let d = density(p);
     if d <= 0.0 {
         return vec4<f32>(0.0);
     }
     let sun = look.light.xyz;
-    let toward = vec3<f32>(sun.x, 0.0, sun.z) * 900.0;
-    let ahead = soft(p + toward) * look.shape.y;
-    let shade = clamp(1.0 - (ahead - d) * 1.5, 0.35, 1.0);
+    let toward = normalize(vec3<f32>(sun.x, max(sun.y, 0.15), sun.z)) * 700.0;
+    let ahead = density(p + toward);
+    let shade = clamp(exp(-ahead * 1.6) * 1.15, 0.3, 1.0);
+    let powder = 1.0 - exp(-d * 4.0);
+    let cosine = dot(dir, sun);
+    let forward = pow(max(cosine, 0.0), 6.0) * (1.0 - d) * 1.4;
     let sun_light = look.light_colour.rgb * look.light_colour.a;
-    let s = (sun_light * shade * 0.75 * mix(1.0, 0.55, d) + sky_light(0.5) * 0.45) * look.tint.rgb;
+    let low = mix(look.horizon.rgb, look.zenith.rgb, 0.3) * 0.55;
+    let high = sky_light(0.6);
+    let ambient = mix(low, high, clamp(1.0 - d * 1.2, 0.0, 1.0));
+    let s = (sun_light * (shade * mix(0.55, 1.0, powder) * 0.8 + forward) + ambient * 0.5) * look.tint.rgb;
     let alpha = clamp(1.0 - exp(-d * 6.0), 0.0, 1.0);
     let keep = 1.0 - smoothstep(FAR * 0.5, FAR, t);
-    return vec4<f32>(fade(t, s), alpha * keep);
+    return vec4<f32>(fade(t, dir, s), alpha * keep);
 }
 
 @fragment
@@ -71,6 +88,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let eye = view.world_position;
     let dir = normalize(in.world_position.xyz - eye);
     let c = flat_layer(eye, dir);
+    if c.a <= 0.0 {
+        discard;
+    }
     var colour = c.rgb;
 @if(TONEMAP_IN_SHADER) {
     colour = tone_mapping(vec4<f32>(colour, 1.0), view.color_grading).rgb;

@@ -10,7 +10,8 @@ use crate::part_changes::{self, PartChanges};
 use crate::view::{MaterialTextures, PartAppearance, SharedMaterials, alpha_of, material_for};
 
 const TINTED: u32 = 1 << 24;
-const FADED: u32 = 3 << 24;
+const DRESSED: u32 = 3 << 24;
+const FADED: u32 = 4 << 24;
 
 /// How see-through all parts are for the material they share. Its alpha is 1,
 /// theirs is in their tags.
@@ -48,12 +49,16 @@ pub(crate) fn material(look: &PartAppearance, textures: &MaterialTextures) -> St
     material
 }
 
-fn tag(look: &PartAppearance) -> MeshTag {
+pub(crate) fn tag(look: &PartAppearance) -> MeshTag {
     if faded(look) {
         return MeshTag::new(FADED | (alpha_of(look) * 65535.0).round() as u32);
     }
     let [r, g, b, _] = look.color.to_srgba().to_u8_array();
     MeshTag::new(TINTED | u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+}
+
+pub(crate) fn dressed_tag(look: &PartAppearance) -> MeshTag {
+    MeshTag::new(tag(look).value & 0xff_ffff | DRESSED)
 }
 
 type TintedPart =
@@ -112,7 +117,7 @@ mod tests {
                 assert_eq!(shared.alpha_mode, own.alpha_mode);
                 assert_eq!(shared.emissive, own.emissive);
                 let tag = tag(&look).value;
-                assert_eq!(tag >> 24, 3);
+                assert_eq!(tag >> 24, FADED >> 24);
                 let alpha = (tag & 0xffff) as f32 / 65535.0;
                 assert!((alpha - own.base_color.alpha()).abs() < 1e-4, "{kind:?} {alpha}");
             }

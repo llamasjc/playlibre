@@ -462,9 +462,9 @@ fn scripts_can_blur_the_view() {
 
 /// The air, the sky's own light and shadow edges.
 mod air {
-    use bevy::prelude::{LinearRgba, Vec3};
+    use bevy::prelude::Vec3;
     use playlibre_engine::view::{shadow_edge, sky_at, with_sky};
-    use playlibre_engine::view_effects::{Air, DomeLook, dome_colour};
+    use playlibre_engine::view_effects::Air;
     use playlibre_instance::{ClassKind, Color3, InstanceTree, Property, PropertyValue};
 
     fn an_atmosphere(extras: &[(&str, PropertyValue)]) -> Air {
@@ -493,22 +493,10 @@ mod air {
     }
 
     #[test]
-    fn glare_needs_haze_and_lights_the_sky_round_the_sun() {
+    fn glare_needs_haze() {
         let air = an_atmosphere(&[("Glare", PropertyValue::Number(10.0))]);
         assert!(air.glow() > 0.3);
         assert_eq!(Air { haze: 0.0, ..air }.glow(), 0.0);
-        let look = |air| DomeLook {
-            zenith: LinearRgba::rgb(0.1, 0.3, 0.8),
-            horizon: LinearRgba::rgb(0.4, 0.6, 0.9),
-            glow: 0.0,
-            sun: Vec3::new(0.8, 0.6, 0.0),
-            daylight: 1.0,
-            air,
-        };
-        let at = |air, dir: Vec3| dome_colour(&look(air), dir).red;
-        let near = Vec3::new(0.8, 0.6, 0.0);
-        assert!(at(Some(air), near) > at(Some(Air { glare: 0.0, ..air }), near) + 0.2);
-        assert_eq!(at(Some(Air { haze: 0.0, ..air }), near), at(None, near));
     }
 
     #[test]
