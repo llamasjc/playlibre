@@ -1542,7 +1542,7 @@ fn joints_worlds_terrain_copies_and_older_names() {
             "true 2, 4, 2 0, 1, 0",
             "true false",
             "Spirits false false",
-            "true 0.5 nil",
+            "true 0.6000003814697266 nil",
             "1",
             "1, 1, 1",
             "Grass",

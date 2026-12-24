@@ -3531,6 +3531,12 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                     let _ = tree.set(id, Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape)));
                 }
                 crate::starts::apply(&mut tree, id, class);
+                for (key, value) in names::starts(class, &api_name) {
+                    let _ = match key {
+                        Ok(property) => tree.set(id, *property, value.clone()),
+                        Err(name) => tree.set_extra(id, name, Some(value.clone())),
+                    };
+                }
                 if parent.is_some() {
                     tree.set_parent(id, parent).map_err(tree_err)?;
                 }

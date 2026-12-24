@@ -43,6 +43,7 @@ local function button(parent, text, y, pressed)
 	b.Position = UDim2.new(0, 14, 0, y)
 	b.Size = UDim2.new(0, WIDTH - 28, 0, ROW - 6)
 	b.BackgroundColor3 = Color3.fromRGB(236, 238, 242)
+	b.BorderSizePixel = 0
 	b.Text = text
 	b.TextColor3 = Color3.fromRGB(20, 60, 140)
 	b.TextSize = 17
@@ -98,6 +99,7 @@ local function show(dialog, player, node)
 	frame.Position = UDim2.new(0.5, 0, 1, -24)
 	frame.Size = UDim2.new(0, WIDTH, 0, height)
 	frame.BackgroundColor3 = Color3.fromRGB(252, 252, 250)
+	frame.BorderSizePixel = 0
 	frame.Parent = gui
 	label(frame, text, 14, text_height)
 	local y = 14 + text_height + 8

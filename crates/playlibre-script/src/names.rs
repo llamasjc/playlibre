@@ -11,10 +11,10 @@
 //! See `CONTRIBUTING.md` for the clean-room rules.
 
 use playlibre_instance::{
-    ActuatorType, CameraType, ClassKind, EasingDirection, EasingStyle, EnumKind, EnumValue, FillDirection,
-    KeyCode, Material, ModelStreamingMode, NormalId, PartShape, PathStatus, PathWaypointAction, Property,
-    RaycastFilterType, ScaleType, StreamOutBehavior, TextXAlignment, TextYAlignment, UserInputState,
-    UserInputType,
+    ActuatorType, CameraType, ClassKind, Color3, EasingDirection, EasingStyle, EnumKind, EnumValue,
+    FillDirection, KeyCode, Material, ModelStreamingMode, NormalId, PartShape, PathStatus,
+    PathWaypointAction, Property, PropertyValue, RaycastFilterType, ScaleType, StreamOutBehavior,
+    TextXAlignment, TextYAlignment, UDim2, UserInputState, UserInputType, Vec3,
 };
 
 /// A weld's or motor's two offsets, as CFrames.
@@ -133,6 +133,91 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
         "SoundGroup" => (ClassKind::Folder, None),
         _ => return None,
     })
+}
+
+enum Start {
+    Num(f64),
+    Bool(bool),
+    Color(u8, u8, u8),
+    Vec(f32, f32, f32),
+    NoSize,
+}
+
+type ClassStarts = (&'static [&'static str], &'static [(&'static str, Start)]);
+
+/// What `Instance.new` starts these classes with, besides `starts::apply`.
+const STARTS: &[ClassStarts] = &[
+    (
+        &[
+            "Frame",
+            "TextLabel",
+            "TextButton",
+            "TextBox",
+            "ImageLabel",
+            "ImageButton",
+            "ScrollingFrame",
+            "ViewportFrame",
+            "CanvasGroup",
+            "VideoFrame",
+        ],
+        &[
+            ("Size", Start::NoSize),
+            ("BorderSizePixel", Start::Num(1.0)),
+            ("BackgroundColor3", Start::Color(163, 162, 165)),
+        ],
+    ),
+    (&["ScrollingFrame", "CanvasGroup"], &[("ClipsDescendants", Start::Bool(true))]),
+    (&["UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout"], &[("SortOrder", Start::Num(0.0))]),
+    (
+        &[
+            "Part",
+            "WedgePart",
+            "MeshPart",
+            "Seat",
+            "VehicleSeat",
+            "SpawnLocation",
+            "SkateboardPlatform",
+            "UnionOperation",
+            "IntersectOperation",
+            "NegateOperation",
+            "PartOperation",
+        ],
+        &[("Size", Start::Vec(4.0, 1.2, 2.0))],
+    ),
+    (&["TrussPart", "CornerWedgePart"], &[("Size", Start::Vec(2.0, 2.0, 2.0))]),
+    (&["SpawnLocation"], &[("Anchored", Start::Bool(false)), ("Color", Start::Color(163, 162, 165))]),
+    (&["RopeConstraint", "RodConstraint", "SpringConstraint"], &[("Visible", Start::Bool(false))]),
+    (&["BodyForce", "BodyThrust"], &[("Force", Start::Vec(0.0, 1.0, 0.0))]),
+    (&["BodyAngularVelocity"], &[("AngularVelocity", Start::Vec(0.0, 2.0, 0.0))]),
+];
+
+type Starts = foldhash::HashMap<&'static str, Vec<(Result<Property, &'static str>, PropertyValue)>>;
+
+/// The values a new `name`, kept as a `class`, starts with. Members the
+/// tree doesn't know come by name.
+pub fn starts(class: ClassKind, name: &str) -> &'static [(Result<Property, &'static str>, PropertyValue)] {
+    static BY_CLASS: std::sync::OnceLock<Starts> = std::sync::OnceLock::new();
+    let all = BY_CLASS.get_or_init(|| {
+        let mut all = Starts::default();
+        for (classes, values) in STARTS {
+            for &name in *classes {
+                let class = stand_in(name).map(|(c, _)| c).or_else(|| class_from_name(name));
+                let Some(class) = class else { continue };
+                all.entry(name).or_default().extend(values.iter().map(|(key, value)| {
+                    let value = match *value {
+                        Start::Num(n) => PropertyValue::Number(n),
+                        Start::Bool(b) => PropertyValue::Bool(b),
+                        Start::Color(r, g, b) => PropertyValue::Color3(Color3::from_rgb8(r, g, b)),
+                        Start::Vec(x, y, z) => PropertyValue::Vec3(Vec3::new(x, y, z)),
+                        Start::NoSize => PropertyValue::UDim2(UDim2::default()),
+                    };
+                    (property_from_name(class, key).ok_or(*key), value)
+                }));
+            }
+        }
+        all
+    });
+    if class == ClassKind::Other { &[] } else { all.get(name).map_or(&[], Vec::as_slice) }
 }
 
 /// The kept property (see `InstanceTree::set_extra`) that names the class

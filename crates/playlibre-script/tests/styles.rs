@@ -164,7 +164,7 @@ fn queries_turn_rules_on() {
     run(&rt, "print(_G.panel.BorderSizePixel) _G.q:SetConditions({ MinSize = Vector2.new(0, 0) })");
     steps(&rt, 2);
     run(&rt, "print(_G.panel.BorderSizePixel, _G.q.IsActive)");
-    assert_eq!(printed(&rt), vec!["false 100000, 0", "0", "5 true"]);
+    assert_eq!(printed(&rt), vec!["false 100000, 0", "1", "5 true"]);
 }
 
 #[test]

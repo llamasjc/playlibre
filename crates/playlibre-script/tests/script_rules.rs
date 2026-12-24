@@ -145,6 +145,27 @@ fn tables_sent_through_events_are_copies() {
 }
 
 #[test]
+fn new_instances_start_as_documented() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        eq(Instance.new("Part").Size, Vector3.new(4, 1.2, 2))
+        eq(Instance.new("TrussPart").Size, Vector3.new(2, 2, 2))
+        eq(Instance.new("Part").BrickColor.Name, "Medium stone grey")
+        local label = Instance.new("TextLabel")
+        eq(label.Size, UDim2.new())
+        eq(label.TextSize, 8)
+        eq(label.BorderSizePixel, 1)
+        eq(Instance.new("UIListLayout").SortOrder, Enum.SortOrder.Name)
+        eq(Instance.new("RopeConstraint").Visible, false)
+        eq(Instance.new("BillboardGui").StudsOffset, Vector3.zero)
+        eq(Instance.new("ScrollingFrame").ClipsDescendants, true)
+    "#,
+    );
+}
+
+#[test]
 fn values_compare_by_what_they_hold() {
     let rt = runtime();
     run(
