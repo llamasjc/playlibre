@@ -124,7 +124,7 @@ fn blades(voxels: &Voxels, chunk: (i32, i32, i32)) -> Option<Mesh> {
 #[derive(Resource, Default)]
 struct Grass {
     terrain: Option<playlibre_instance::InstanceId>,
-    version: u64,
+    version: (u64, u64),
     revision: u64,
     eye: Option<Vec3>,
     wanted: Vec<(i32, i32, i32)>,
@@ -211,7 +211,7 @@ fn sync_grass(
     grass.revision = revision;
     let Some(eye) = cameras.iter().next().map(|t| t.translation()) else { return };
     let reach = grass_reach(quality.as_deref());
-    let version = voxels.version();
+    let version = voxels.mark();
     let moved = grass.eye.is_none_or(|e| e.distance_squared(eye) > 16.0 * 16.0);
     if moved || version != grass.version {
         grass.eye = Some(eye);
@@ -309,7 +309,7 @@ fn sway_leaves(
     time: Res<Time>,
     changes: Res<crate::part_changes::PartChanges>,
     mut leaves: ResMut<Leaves>,
-    looks: Query<&PartAppearance>,
+    looks: Query<&PartAppearance, crate::clusters::Seen>,
     mut parts: Query<(&PartLink, &PartAppearance, &mut Transform), crate::clusters::Seen>,
 ) {
     let leaves = &mut *leaves;
@@ -409,5 +409,47 @@ mod tests {
         let rock =
             v.chunks().filter(|c| middle(*c).x < 0.0 && middle(*c).z < 0.0).filter_map(|c| blades(&v, c));
         assert_eq!(rock.count(), 0);
+    }
+
+    /// Bushes that stand still long enough are drawn as pieces of a cluster.
+    #[test]
+    fn bushes_in_a_cluster_sway_once_the_wind_blows() {
+        use playlibre_instance::{ClassKind, InstanceTree, PropertyValue, Vec3 as V3};
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let bush = tree.create(ClassKind::Part, "Bush").unwrap();
+        tree.set(bush, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+        tree.set(bush, Property::Size, PropertyValue::Vec3(V3::new(4.0, 4.0, 4.0))).unwrap();
+        tree.set_parent(bush, Some(ws)).unwrap();
+        let mut app = App::new();
+        app.world_mut().register_disabling_component::<crate::clusters::InCluster>();
+        app.insert_non_send(EngineState::new(tree))
+            .init_resource::<Time>()
+            .init_resource::<Leaves>()
+            .init_resource::<crate::part_changes::PartChanges>()
+            .add_systems(Update, (crate::part_changes::note_changes, sway_leaves).chain());
+        let look = PartAppearance {
+            color: Color::WHITE,
+            transparency: 0.0,
+            material: Material::LeafyGrass,
+            texture_repeat: 1.0,
+            reflectance: 0.0,
+            shadow: true,
+        };
+        let drawn = app.world_mut().spawn((PartLink(bush), look, Transform::default())).id();
+        let mut changes = app.world_mut().resource_mut::<crate::part_changes::PartChanges>();
+        changes.note(drawn, crate::part_changes::LOOK);
+        app.update();
+        app.world_mut().entity_mut(drawn).insert(crate::clusters::InCluster);
+        for _ in 0..40 {
+            app.update();
+        }
+        let tree = app.world().non_send::<EngineState>().tree.clone();
+        let wind = PropertyValue::Vec3(V3::new(20.0, 0.0, 0.0));
+        tree.borrow_mut().set_extra(ws, "GlobalWind", Some(wind)).unwrap();
+        for _ in 0..40 {
+            app.update();
+        }
+        assert_ne!(app.world().get::<Transform>(drawn).unwrap().rotation, Quat::IDENTITY);
     }
 }

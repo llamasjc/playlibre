@@ -18,35 +18,147 @@ pub fn paint_jobs(
     shapes: Vec<egui::epaint::ClippedShape>,
     pixels_per_point: f32,
 ) -> Vec<EguiPaintJob> {
-    fn add(jobs: &mut Vec<EguiPaintJob>, clip_rect: egui::Rect, mesh: PlacedMesh) {
-        if !mesh.mesh.is_empty() && clip_rect.is_positive() {
-            jobs.push(EguiPaintJob {
-                clip_rect,
-                primitive: EguiPrimitive::Mesh(mesh),
-            });
+    KeptShapes::default().paint_jobs(ctx, shapes, pixels_per_point)
+}
+
+/// Shapes between meshes that were tessellated together, and into what.
+struct KeptRun {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    jobs: Vec<EguiPaintJob>,
+}
+
+/// What everything tessellated depends on besides the shapes.
+#[derive(Clone, PartialEq)]
+struct Setting {
+    pixels_per_point: f32,
+    font_image: [usize; 2],
+    options: egui::epaint::TessellationOptions,
+}
+
+/// The last frame's shapes and their triangles, to use those again where the
+/// shapes are the same.
+#[derive(Default)]
+pub struct KeptShapes {
+    setting: Option<Setting>,
+    /// How full the picture of the letters was.
+    filled: f32,
+    runs: Vec<KeptRun>,
+}
+
+/// Whether two shapes come out the same. Text is only compared by where its
+/// layout is kept: egui lends the same one out again each frame.
+fn same_shape(a: &egui::Shape, b: &egui::Shape) -> bool {
+    use egui::Shape;
+    match (a, b) {
+        (Shape::Text(a), Shape::Text(b)) => {
+            Arc::ptr_eq(&a.galley, &b.galley)
+                && a.pos == b.pos
+                && a.underline == b.underline
+                && a.fallback_color == b.fallback_color
+                && a.override_text_color == b.override_text_color
+                && a.opacity_factor == b.opacity_factor
+                && a.angle == b.angle
+        }
+        (Shape::Vec(a), Shape::Vec(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_shape(a, b))
+        }
+        (Shape::Mesh(a), Shape::Mesh(b)) => Arc::ptr_eq(a, b),
+        (Shape::Callback(_), _) | (_, Shape::Callback(_)) => false,
+        _ => a == b,
+    }
+}
+
+impl KeptShapes {
+    /// [`paint_jobs`], with last frame's triangles where they are the same.
+    pub fn paint_jobs(
+        &mut self,
+        ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+    ) -> Vec<EguiPaintJob> {
+        let (font_image, filled) =
+            ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
+        let setting = Setting {
+            pixels_per_point,
+            font_image,
+            options: ctx.tessellation_options(|options| *options),
+        };
+        // (Less full than before: the letters were started over.)
+        if self.setting.as_ref() != Some(&setting) || filled < self.filled {
+            self.runs.clear();
+            self.setting = Some(setting);
+        }
+        self.filled = filled;
+        let mut at = 0;
+        let jobs = make_jobs(shapes, |loose, jobs| {
+            let run = at;
+            at += 1;
+            if let Some(kept) = self.runs.get(run)
+                && kept.shapes.len() == loose.len()
+                && kept.shapes.iter().zip(loose.iter()).all(|(a, b)| {
+                    a.clip_rect == b.clip_rect && same_shape(&a.shape, &b.shape)
+                })
+            {
+                loose.clear();
+                jobs.extend_from_slice(&kept.jobs);
+                return;
+            }
+            let shapes = std::mem::take(loose);
+            let from = jobs.len();
+            tessellate(ctx, shapes.clone(), pixels_per_point, jobs);
+            let made = KeptRun {
+                shapes,
+                jobs: jobs[from..].to_vec(),
+            };
+            match self.runs.get_mut(run) {
+                Some(kept) => *kept = made,
+                None => self.runs.push(made),
+            }
+        });
+        self.runs.truncate(at);
+        jobs
+    }
+}
+
+fn add_mesh(jobs: &mut Vec<EguiPaintJob>, clip_rect: egui::Rect, mesh: PlacedMesh) {
+    if !mesh.mesh.is_empty() && clip_rect.is_positive() {
+        jobs.push(EguiPaintJob {
+            clip_rect,
+            primitive: EguiPrimitive::Mesh(mesh),
+        });
+    }
+}
+
+fn tessellate(
+    ctx: &egui::Context,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+    jobs: &mut Vec<EguiPaintJob>,
+) {
+    for made in ctx.tessellate(shapes, pixels_per_point) {
+        match made.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => add_mesh(
+                jobs,
+                made.clip_rect,
+                PlacedMesh {
+                    mesh: Arc::new(mesh),
+                    at: egui::Vec2::ZERO,
+                },
+            ),
+            egui::epaint::Primitive::Callback(callback) => jobs.push(EguiPaintJob {
+                clip_rect: made.clip_rect,
+                primitive: EguiPrimitive::Callback(callback),
+            }),
         }
     }
-    let loosen = |loose: &mut Vec<_>, jobs: &mut Vec<EguiPaintJob>| {
-        if loose.is_empty() {
-            return;
-        }
-        for made in ctx.tessellate(std::mem::take(loose), pixels_per_point) {
-            match made.primitive {
-                egui::epaint::Primitive::Mesh(mesh) => add(
-                    jobs,
-                    made.clip_rect,
-                    PlacedMesh {
-                        mesh: Arc::new(mesh),
-                        at: egui::Vec2::ZERO,
-                    },
-                ),
-                egui::epaint::Primitive::Callback(callback) => jobs.push(EguiPaintJob {
-                    clip_rect: made.clip_rect,
-                    primitive: EguiPrimitive::Callback(callback),
-                }),
-            }
-        }
-    };
+}
+
+/// Puts the meshes among the shapes in the list, and has `loosen` do so with
+/// the shapes between them.
+fn make_jobs(
+    shapes: Vec<egui::epaint::ClippedShape>,
+    mut loosen: impl FnMut(&mut Vec<egui::epaint::ClippedShape>, &mut Vec<EguiPaintJob>),
+) -> Vec<EguiPaintJob> {
     let mut jobs = Vec::new();
     let mut loose = Vec::new();
     for shape in shapes {
@@ -63,13 +175,17 @@ pub fn paint_jobs(
         };
         match mesh {
             Some(mesh) => {
-                loosen(&mut loose, &mut jobs);
-                add(&mut jobs, shape.clip_rect, mesh);
+                if !loose.is_empty() {
+                    loosen(&mut loose, &mut jobs);
+                }
+                add_mesh(&mut jobs, shape.clip_rect, mesh);
             }
             None => loose.push(shape),
         }
     }
-    loosen(&mut loose, &mut jobs);
+    if !loose.is_empty() {
+        loosen(&mut loose, &mut jobs);
+    }
     jobs
 }
 

@@ -44,6 +44,31 @@ pub fn raycast(
     best
 }
 
+/// Whether [`raycast`] would hit anything. Looks no further than the first
+/// thing found in the way.
+pub fn blocked(
+    tree: &InstanceTree,
+    origin: Vec3,
+    direction: Vec3,
+    keep: impl Fn(InstanceId) -> bool,
+) -> bool {
+    let reach = direction.length();
+    if reach <= 0.0 {
+        return false;
+    }
+    let dir = direction / reach;
+    let mut hit = None;
+    tree.visit_ray(origin, dir, reach, |part, entered| {
+        nearest_hit(tree, part, entered, origin, dir, reach, &keep, &mut hit) && hit.is_none()
+    });
+    hit.is_some()
+        || tree
+            .terrain()
+            .filter(|t| keep(*t))
+            .and_then(|t| tree.voxels(t).ok())
+            .is_some_and(|voxels| voxels.raycast(origin, dir, reach).is_some())
+}
+
 /// A ray from `origin` along the unit vector `dir` against one part: how
 /// far along it hits, and the outward normal there.
 pub fn ray_part(tree: &InstanceTree, part: InstanceId, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
@@ -337,6 +362,33 @@ mod tests {
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn blocked_agrees_with_raycast() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut parts = Vec::new();
+        for i in 0..60 {
+            let p = tree.create(ClassKind::Part, "Part").unwrap();
+            let at =
+                Vec3::new((i * 37 % 80) as f32 - 40.0, (i * 11 % 30) as f32, (i * 53 % 90) as f32 - 45.0);
+            tree.set(p, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(3.0, 5.0, 2.0))).unwrap();
+            tree.set_parent(p, Some(ws)).unwrap();
+            parts.push(p);
+        }
+        let eye = Vec3::new(1.0, 12.0, 2.0);
+        let mut both = [0, 0];
+        for i in 0..400 {
+            let turn = i as f32 * 0.7;
+            let way = Vec3::new(turn.cos() * 40.0, (i % 41) as f32 - 20.0, turn.sin() * 40.0);
+            let keep = |p| p != parts[i % parts.len()];
+            let hit = raycast(&tree, eye, way, keep).is_some();
+            assert_eq!(blocked(&tree, eye, way, keep), hit);
+            both[usize::from(hit)] += 1;
+        }
+        assert!(both.iter().all(|n| *n > 20), "{both:?}");
     }
 
     #[test]

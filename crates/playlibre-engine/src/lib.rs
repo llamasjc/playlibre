@@ -77,7 +77,7 @@ mod rigid;
 mod schedules;
 pub mod seat;
 #[cfg(feature = "view")]
-mod seen;
+pub mod seen;
 pub mod sensors;
 pub mod session;
 #[cfg(feature = "view")]

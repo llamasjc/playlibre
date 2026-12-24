@@ -82,6 +82,8 @@ pub(crate) struct Hills {
     steepest: f32,
     /// The first direction in view and how many are.
     view: (usize, usize),
+    /// Counts up each time the ground is another one.
+    version: u32,
 }
 
 impl Default for Hills {
@@ -101,6 +103,7 @@ impl Default for Hills {
             peaks: [f32::NEG_INFINITY; WAYS],
             steepest: f32::NEG_INFINITY,
             view: (0, 0),
+            version: 0,
         }
     }
 }
@@ -111,7 +114,7 @@ impl Hills {
     pub(crate) fn follow(&mut self, voxels: Option<&Voxels>, settled: bool) {
         let Some(voxels) = voxels.filter(|v| !v.is_empty()) else {
             if self.mark.take().is_some() {
-                *self = Hills::default();
+                *self = Hills { version: self.version.wrapping_add(1), ..Hills::default() };
             }
             return;
         };
@@ -141,7 +144,7 @@ impl Hills {
                     }
                 }
             }
-            self.done.fill(false);
+            self.forget();
         }
         if !settled {
             return;
@@ -159,7 +162,27 @@ impl Hills {
             let Some(at) = self.even.pop_first() else { break };
             self.even_out(at);
         }
+        self.forget();
+    }
+
+    fn forget(&mut self) {
         self.done.fill(false);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Whether `eye` is in the ground, or all but. (From in there its surface
+    /// is see-through.)
+    pub(crate) fn inside(&self, eye: Vec3A) -> bool {
+        let (x, y, z) = cell_at(playlibre_instance::Vec3::new(
+            eye.x - CELL / 2.0,
+            eye.y - CELL / 2.0,
+            eye.z - CELL / 2.0,
+        ));
+        (0..8).any(|i| self.ground.is_solid(x + (i & 1), y + (i >> 1 & 1), z + (i >> 2)))
     }
 
     fn even_out(&mut self, (cx, cz): (i32, i32)) {
@@ -201,18 +224,13 @@ impl Hills {
     }
 
     /// Looks round from `eye` over the directions the `corners` of the view
-    /// point in. `false` when the ground can't be said to hide anything.
-    pub(crate) fn look(&mut self, eye: Vec3A, corners: [Vec3A; 4], ranges: (f32, f32)) -> bool {
+    /// point in. What is hidden is so from anywhere within `slack` of the eye.
+    /// `false` when the ground can't be said to hide anything.
+    pub(crate) fn look(&mut self, eye: Vec3A, slack: f32, corners: [Vec3A; 4], ranges: (f32, f32)) -> bool {
         if self.columns.is_empty() || !eye.is_finite() {
             return false;
         }
-        // From inside the ground its surface is see-through.
-        let (x, y, z) = cell_at(playlibre_instance::Vec3::new(
-            eye.x - CELL / 2.0,
-            eye.y - CELL / 2.0,
-            eye.z - CELL / 2.0,
-        ));
-        if (0..8).any(|i| self.ground.is_solid(x + (i & 1), y + (i >> 1 & 1), z + (i >> 2))) {
+        if self.inside(eye) {
             return false;
         }
         let ahead = corners.iter().sum::<Vec3A>().xz();
@@ -226,7 +244,7 @@ impl Hills {
             let turn = ahead.angle_to(c);
             turns = (turns.0.min(turn), turns.1.max(turn));
         }
-        if self.eye.distance(eye) > SLACK || self.ranges != ranges || self.steps.is_empty() {
+        if self.eye.distance(eye) > SLACK - slack || self.ranges != ranges || self.steps.is_empty() {
             (self.eye, self.ranges) = (eye, ranges);
             // How far out groups are sure to be drawn at a level of detail
             // no rougher than the one a range ends.
@@ -428,8 +446,8 @@ mod tests {
             let ground = 1000.0 - v.raycast(above, down, 1000.0).unwrap().0;
             let eye = Vec3A::new(eye.0, ground + 7.0, eye.1);
             let ahead = Quat::from_rotation_y(i as f32 * 1.7) * Vec3::NEG_Z;
-            assert!(hills.look(eye + Vec3A::new(1.0, 0.0, -1.0), corners(ahead), (512.0, 1024.0)));
-            assert!(hills.look(eye, corners(ahead), (512.0, 1024.0)));
+            assert!(hills.look(eye + Vec3A::new(1.0, 0.0, -1.0), 0.0, corners(ahead), (512.0, 1024.0)));
+            assert!(hills.look(eye, 0.0, corners(ahead), (512.0, 1024.0)));
             for n in 0..2000 {
                 let spin = |k: f32| (n as f32 * k).fract() - 0.5;
                 let center = Vec3A::new(spin(0.618) * 900.0, spin(0.414) * 160.0 + 40.0, spin(0.732) * 900.0)
@@ -475,7 +493,7 @@ mod tests {
         let mut hills = followed(&v);
         let eye = Vec3A::new(0.0, 30.0, 0.0);
         let (behind, half) = (Vec3A::new(0.0, 30.0, 140.0), Vec3A::splat(4.0));
-        let look = |hills: &mut Hills| hills.look(eye, corners(Vec3::Z), (512.0, 1024.0));
+        let look = |hills: &mut Hills| hills.look(eye, 0.0, corners(Vec3::Z), (512.0, 1024.0));
         assert!(look(&mut hills) && hills.hide(behind, half));
         assert!(!hills.hide(Vec3A::new(0.0, 300.0, 140.0), half));
         assert!(!hills.hide(Vec3A::new(0.0, 30.0, 30.0), half));
@@ -486,7 +504,7 @@ mod tests {
             hills.follow(Some(&v), true);
         }
         assert!(look(&mut hills) && !hills.hide(behind, half));
-        assert!(!hills.look(Vec3A::new(120.0, 30.0, 60.0), corners(Vec3::X), (512.0, 1024.0)));
+        assert!(!hills.look(Vec3A::new(120.0, 30.0, 60.0), 0.0, corners(Vec3::X), (512.0, 1024.0)));
     }
 
     #[test]
@@ -496,7 +514,7 @@ mod tests {
         let mut hills = followed(&v);
         let t = web_time::Instant::now();
         for i in 0..1000 {
-            hills.look(Vec3A::new(i as f32 * 2.5, 200.0, 1000.0), corners(Vec3::X), (512.0, 1024.0));
+            hills.look(Vec3A::new(i as f32 * 2.5, 200.0, 1000.0), 0.0, corners(Vec3::X), (512.0, 1024.0));
         }
         println!("look: {:?}", t.elapsed() / 1000);
         let t = web_time::Instant::now();
