@@ -11,7 +11,7 @@
 
 use mlua::{Lua, ObjectLike, Value};
 use playlibre_instance::animation::{Clip, Limb, Pose, sample_keys};
-use playlibre_instance::{InstanceId, Rotation, Vec3};
+use playlibre_instance::{EasingDirection, EasingStyle, InstanceId, Rotation, Vec3};
 
 use crate::bindings::{host, push_instance};
 use crate::names::keyframes as names;
@@ -38,10 +38,7 @@ pub(crate) struct Motion {
     pub name: String,
     pub length: f32,
     pub looped: bool,
-    /// Whether moves go gently in and out of each key (built-in clips with
-    /// few keys) or straight from one to the next (sequences).
-    ease: bool,
-    keys: Vec<(f32, Pose)>,
+    keys: Keys,
     pub moves: Moves,
     /// Keyframes that have a name of their own, for `KeyframeReached`.
     pub keyframes: Vec<(f32, String)>,
@@ -58,14 +55,70 @@ pub(crate) fn clip_moves(clip: &Clip) -> Moves {
 /// The priority a track plays at unless told otherwise (`Core`).
 pub(crate) const CORE: u32 = 1000;
 
+/// How a value goes from one key to the next.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Curve {
+    Linear,
+    Constant,
+    Eased(EasingStyle, EasingDirection),
+}
+
+impl Curve {
+    /// From a pose's `EasingStyle` and `EasingDirection` numbers. The
+    /// older styles turn the other way round from tweens.
+    fn of(style: Option<u32>, direction: Option<u32>) -> Self {
+        let direction = match direction {
+            Some(1) => EasingDirection::Out,
+            Some(2) => EasingDirection::InOut,
+            _ => EasingDirection::In,
+        };
+        let flipped = match direction {
+            EasingDirection::In => EasingDirection::Out,
+            EasingDirection::Out => EasingDirection::In,
+            EasingDirection::InOut => EasingDirection::InOut,
+        };
+        match style {
+            Some(1) => Curve::Constant,
+            Some(2) => Curve::Eased(EasingStyle::Elastic, flipped),
+            Some(3) => Curve::Eased(EasingStyle::Cubic, flipped),
+            Some(4) => Curve::Eased(EasingStyle::Bounce, flipped),
+            Some(5) => Curve::Eased(EasingStyle::Cubic, direction),
+            _ => Curve::Linear,
+        }
+    }
+
+    fn apply(self, t: f32) -> f32 {
+        match self {
+            Curve::Linear => t,
+            Curve::Constant => 0.0,
+            Curve::Eased(style, direction) => style.ease(direction, t),
+        }
+    }
+}
+
+/// One channel's value at a key, and how it goes on to the next key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Key {
+    time: f32,
+    value: [f32; 2],
+    curve: Curve,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Keys {
+    /// Whole poses, eased gently in and out of each (built-in clips).
+    Poses(Vec<(f32, Pose)>),
+    /// Each channel on its own, as a sequence's poses give them.
+    Channels(Box<[Vec<Key>; CHANNELS]>),
+}
+
 impl Motion {
     pub(crate) fn built_in(clip: &'static Clip) -> Self {
         Self {
             name: clip.name.to_owned(),
             length: clip.length,
             looped: clip.looped,
-            ease: true,
-            keys: clip.keys.to_vec(),
+            keys: Keys::Poses(clip.keys.to_vec()),
             moves: clip_moves(clip),
             keyframes: Vec::new(),
             markers: Vec::new(),
@@ -74,11 +127,38 @@ impl Motion {
     }
 
     pub(crate) fn is_still(&self) -> bool {
-        self.keys.is_empty()
+        match &self.keys {
+            Keys::Poses(keys) => keys.is_empty(),
+            Keys::Channels(_) => !self.moves.iter().any(|m| *m),
+        }
     }
 
     pub(crate) fn sample(&self, time: f32) -> Pose {
-        sample_keys(&self.keys, self.length, self.looped, time, self.ease)
+        match &self.keys {
+            Keys::Poses(keys) => sample_keys(keys, self.length, self.looped, time, true),
+            Keys::Channels(channels) => {
+                let time = if self.looped && self.length > 0.0 {
+                    time.rem_euclid(self.length)
+                } else {
+                    time.clamp(0.0, self.length)
+                };
+                let at = |c: Channel| channel_at(&channels[c as usize], time);
+                let limb = |c: Channel| {
+                    let [swing, out] = at(c);
+                    Limb { swing, out }
+                };
+                let [nod, turn] = at(Channel::Head);
+                Pose {
+                    left_arm: limb(Channel::LeftArm),
+                    right_arm: limb(Channel::RightArm),
+                    left_leg: limb(Channel::LeftLeg),
+                    right_leg: limb(Channel::RightLeg),
+                    nod,
+                    turn,
+                    bob: at(Channel::Bob)[0],
+                }
+            }
+        }
     }
 }
 
@@ -278,19 +358,22 @@ fn poses(lua: &Lua, id: InstanceId, out: &mut Vec<(String, InstanceId)>) {
 }
 
 /// The value of one channel `time` seconds in, between its keys.
-fn channel_at(keys: &[(f32, [f32; 2])], time: f32) -> [f32; 2] {
+fn channel_at(keys: &[Key], time: f32) -> [f32; 2] {
     let Some(first) = keys.first() else { return [0.0; 2] };
-    if time <= first.0 {
-        return first.1;
+    if time <= first.time {
+        return first.value;
     }
-    for pair in keys.windows(2) {
-        let ((t0, a), (t1, b)) = (pair[0], pair[1]);
-        if time <= t1 {
-            let t = if t1 > t0 { (time - t0) / (t1 - t0) } else { 1.0 };
-            return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        }
-    }
-    keys.last().map_or([0.0; 2], |k| k.1)
+    let i = keys.partition_point(|k| k.time < time);
+    let Some(b) = keys.get(i) else { return keys.last().map_or([0.0; 2], |k| k.value) };
+    let a = keys[i - 1];
+    let t = if b.time > a.time { (time - a.time) / (b.time - a.time) } else { 1.0 };
+    let t = a.curve.apply(t);
+    [a.value[0] + (b.value[0] - a.value[0]) * t, a.value[1] + (b.value[1] - a.value[1]) * t]
+}
+
+/// `angle` (degrees) moved by whole turns to be as near `near` as it can.
+fn nearest_turn(angle: f32, near: f32) -> f32 {
+    angle - ((angle - near) / 360.0).round() * 360.0
 }
 
 /// The motion a keyframe sequence describes. A joint that a keyframe has
@@ -309,7 +392,7 @@ pub(crate) fn from_sequence(lua: &Lua, sequence: InstanceId) -> mlua::Result<Mot
         poses(lua, *frame, &mut all);
     }
     let classic = all.iter().any(|(name, _)| name == names::R6_TORSO);
-    let mut channels: [Vec<(f32, [f32; 2])>; CHANNELS] = Default::default();
+    let mut channels: [Vec<Key>; CHANNELS] = Default::default();
     let mut keyframes = Vec::new();
     let mut markers = Vec::new();
     for (time, name, frame) in &frames {
@@ -330,45 +413,33 @@ pub(crate) fn from_sequence(lua: &Lua, sequence: InstanceId) -> mlua::Result<Mot
                 continue;
             }
             let Some(cf) = crate::types::as_cframe(&get(lua, pose, names::CFRAME)?) else { continue };
-            channels[channel as usize].push((*time, values(channel, rest, cf.rot, cf.pos)));
+            let curve = Curve::of(
+                enum_number(&get(lua, pose, names::EASING_STYLE)?),
+                enum_number(&get(lua, pose, names::EASING_DIRECTION)?),
+            );
+            let keys = &mut channels[channel as usize];
+            let mut value = values(channel, rest, cf.rot, cf.pos);
+            if let Some(last) = keys.last()
+                && channel != Channel::Bob
+            {
+                // So a limb going on past straight up or behind, or the
+                // head past looking back, doesn't spin the long way round.
+                value = [nearest_turn(value[0], last.value[0]), nearest_turn(value[1], last.value[1])];
+            }
+            match keys.last_mut() {
+                Some(last) if (last.time - *time).abs() < 1e-4 => *last = Key { time: *time, value, curve },
+                _ => keys.push(Key { time: *time, value, curve }),
+            }
         }
     }
-    let mut times: Vec<f32> = frames.iter().map(|f| f.0).collect();
-    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
     let moves: Moves = std::array::from_fn(|c| !channels[c].is_empty());
-    let keys = if moves.iter().any(|m| *m) {
-        times
-            .iter()
-            .map(|&t| {
-                let at = |c: Channel| channel_at(&channels[c as usize], t);
-                let limb = |c: Channel| {
-                    let [swing, out] = at(c);
-                    Limb { swing, out }
-                };
-                let [nod, turn] = at(Channel::Head);
-                let pose = Pose {
-                    left_arm: limb(Channel::LeftArm),
-                    right_arm: limb(Channel::RightArm),
-                    left_leg: limb(Channel::LeftLeg),
-                    right_leg: limb(Channel::RightLeg),
-                    nod,
-                    turn,
-                    bob: at(Channel::Bob)[0],
-                };
-                (t, pose)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     let looped = matches!(get(lua, sequence, names::LOOP)?, Value::Boolean(true));
     let priority = enum_number(&get(lua, sequence, names::PRIORITY)?).unwrap_or(CORE);
     Ok(Motion {
         name: get(lua, sequence, names::NAME).map(text)?,
-        length: times.last().copied().unwrap_or(0.0),
+        length: frames.last().map_or(0.0, |f| f.0),
         looped,
-        ease: false,
-        keys,
+        keys: Keys::Channels(Box::new(channels)),
         moves,
         keyframes,
         markers,

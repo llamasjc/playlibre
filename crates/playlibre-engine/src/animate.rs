@@ -102,8 +102,9 @@ pub struct Frame {
 pub struct Moves {
     now: Move,
     time: f32,
-    /// The move fading out: which, how far in, and how much it showed.
-    from: Option<(Move, f32, f32)>,
+    /// Moves fading out, oldest first: which, how far in, and how much
+    /// each shows before the new one's fade.
+    from: smallvec::SmallVec<[(Move, f32, f32); 3]>,
     fade: f32,
     faded: f32,
     air: f32,
@@ -136,14 +137,22 @@ impl Moves {
         } else {
             Move::Idle
         };
-        if let Some((_, t, w)) = &mut self.from {
+        for (_, t, _) in &mut self.from {
             *t += f.dt;
-            if self.faded >= self.fade {
-                *w = 0.0;
-            }
+        }
+        if self.faded >= self.fade {
+            self.from.clear();
         }
         if next != self.now {
-            self.from = Some((self.now, self.time, self.shown()));
+            let shown = self.shown();
+            for (_, _, w) in &mut self.from {
+                *w *= 1.0 - shown;
+            }
+            self.from.retain(|f| f.2 > 0.01);
+            if self.from.len() == self.from.inline_size() {
+                self.from.remove(0);
+            }
+            self.from.push((self.now, self.time, shown));
             self.now = next;
             self.time = 0.0;
             self.faded = 0.0;
@@ -177,12 +186,12 @@ impl Moves {
         if source != Source::Off {
             let sample = |m: Move, t: f32| play(tree, runtime, source, m.value(), t, base);
             let w = self.shown();
-            if let Some((m, t, was)) = self.from
-                && w < 1.0
-                && was > 0.0
-                && let Some(p) = sample(m, t)
-            {
-                out = mix_pose(base, p, was * (1.0 - w));
+            if w < 1.0 {
+                for &(m, t, was) in &self.from {
+                    if let Some(p) = sample(m, t) {
+                        out = mix_pose(out, p, was * (1.0 - w));
+                    }
+                }
             }
             if let Some(p) = sample(self.now, self.time) {
                 out = mix_pose(out, p, w);
