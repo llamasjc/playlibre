@@ -145,6 +145,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, wake::PacePlugin))
         .add_systems(Startup, setup_ui_camera)
+        .add_systems(Update, check_card)
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
         // Before the frame's news of changed images goes out, or letters
         // first shown in a frame would be blank until the next one.
@@ -188,7 +189,22 @@ fn load_graphics() -> GraphicsQuality {
         Some(level) => GraphicsQuality::new(false, level),
         None => GraphicsQuality::default(),
     };
-    if touch_screen() { quality.phone() } else { quality }
+    if touch_screen() { quality.phone().browser() } else { quality.browser() }
+}
+
+fn check_card(
+    adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+    mut quality: ResMut<GraphicsQuality>,
+    mut done: Local<bool>,
+) {
+    let Some(info) = adapter.filter(|_| !*done) else { return };
+    *done = true;
+    let kind = format!("{:?}", info.device_type);
+    if kind == "Cpu" {
+        quality.software();
+    } else if !quality.is_phone() && playlibre_engine::view::slow_card(&info.name, kind == "IntegratedGpu") {
+        quality.weak_card();
+    }
 }
 
 const ACCESS: &str = "playlibre.access";

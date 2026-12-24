@@ -2275,6 +2275,8 @@ pub struct GraphicsQuality {
     weak: bool,
     /// See [`GraphicsQuality::set_busy`].
     busy: f32,
+    /// See [`GraphicsQuality::browser`].
+    browser: bool,
 }
 
 impl Default for GraphicsQuality {
@@ -2312,6 +2314,7 @@ impl GraphicsQuality {
             settle: Self::SETTLE,
             weak: false,
             busy: 0.0,
+            browser: false,
         }
     }
 
@@ -2374,6 +2377,17 @@ impl GraphicsQuality {
         self
     }
 
+    /// In a browser, where drawing costs far more: automatic starts lower,
+    /// drops sooner, and goes down to drawing fewer pixels.
+    pub fn browser(mut self) -> Self {
+        self.browser = true;
+        if self.auto {
+            self.level = self.level.min(Self::BROWSER_START);
+        }
+        self
+    }
+
+    const BROWSER_START: u8 = 4;
     const PHONE_START: u8 = 3;
     const PHONE_TOP: u8 = 6;
     /// The fewest pixels for each point a slow phone goes down to.
@@ -2398,8 +2412,10 @@ impl GraphicsQuality {
         let software = self.software;
         let weak = self.weak;
         let busy = self.busy;
+        let browser = self.browser;
         *self = Self::new(auto, level);
         self.phone = phone;
+        self.browser = browser;
         self.software = software;
         if weak {
             self.weak_card();
@@ -2440,6 +2456,7 @@ impl GraphicsQuality {
             return false;
         }
         let goal = 1.0 / self.target;
+        let wait = if self.browser { 1.0 } else { 2.0 };
         self.average += (dt.min(goal * 4.0) - self.average) * 0.05;
         self.since_drop += dt;
         if let Some(t) = &mut self.since_climb {
@@ -2451,7 +2468,7 @@ impl GraphicsQuality {
             self.retry = Self::RETRY;
             self.since_climb = None;
         }
-        if self.slow_for > 2.0 && !self.phone {
+        if self.slow_for > wait && !self.phone {
             self.since_drop = 0.0;
         }
         if self.since_drop > self.retry && self.ceiling < self.top() {
@@ -2478,7 +2495,7 @@ impl GraphicsQuality {
             self.fast_for = 0.0;
             return false;
         }
-        if self.slow_for > 2.0 && self.level > self.floor() {
+        if self.slow_for > wait && self.level > self.floor() {
             let step = self.step(goal);
             if self.since_climb.is_some_and(|t| t < 30.0) {
                 self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
@@ -2517,7 +2534,7 @@ impl GraphicsQuality {
 
     /// The lowest level automatic drops to.
     fn floor(&self) -> u8 {
-        if self.phone || self.weak { 1 } else { Self::LOOK_FLOOR }
+        if self.phone || self.weak || self.browser { 1 } else { Self::LOOK_FLOOR }
     }
 
     /// Automatic on a slow card is as low as it goes and frames are still
@@ -2752,7 +2769,7 @@ impl GraphicsQuality {
     /// Whether automatic draws every pixel: on a computer with a graphics
     /// card that isn't slow.
     fn every_pixel(&self) -> bool {
-        self.auto && !self.phone && !self.software && !self.weak
+        self.auto && !self.phone && !self.software && !self.weak && !self.browser
     }
 
     /// On a phone or tablet, how many pixels the 3D view draws for each
@@ -2762,7 +2779,7 @@ impl GraphicsQuality {
     /// level 1, when frames are still slow there, goes on down to 0.7.
     /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        (self.phone || WEB && !self.every_pixel()).then_some(match self.level {
+        (self.phone || self.browser || WEB && !self.every_pixel()).then_some(match self.level {
             1 if self.phone => self.squeeze,
             1 | 2 => 1.0,
             3 | 4 => 1.25,
@@ -2779,7 +2796,7 @@ impl GraphicsQuality {
 /// built in, but are fast.
 pub fn slow_card(name: &str, integrated: bool) -> bool {
     if integrated {
-        return !name.starts_with("Apple");
+        return !name.contains("Apple");
     }
     name.split_whitespace().any(|word| {
         word == "GT"
@@ -6470,6 +6487,28 @@ mod tests {
             cpu.frame(1.0 / 120.0);
         }
         assert_eq!((cpu.level, cpu.render_share()), (1, 0.5));
+    }
+
+    #[test]
+    fn browsers_drop_to_fewer_pixels() {
+        let mut q = GraphicsQuality::default().browser();
+        assert_eq!(q.level, 4);
+        for _ in 0..(20 * 30) {
+            q.frame(1.0 / 20.0);
+        }
+        assert_eq!(q.level, 1);
+        assert_eq!((q.render_share(), q.render_density()), (0.5, Some(1.0)));
+        q.set(true, 6);
+        assert!(q.browser);
+        let mut fixed = GraphicsQuality::new(false, 10).browser();
+        assert_eq!(fixed.level, 10);
+        fixed.frame(1.0 / 5.0);
+        assert_eq!(fixed.level, 10);
+        let mut fast = GraphicsQuality::default().browser();
+        for _ in 0..(120 * 60) {
+            fast.frame(1.0 / 60.0);
+        }
+        assert!(fast.level > 4);
     }
 
     #[test]
