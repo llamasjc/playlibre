@@ -1008,6 +1008,9 @@ pub(crate) fn new_index(
         let cf = as_cframe(value).ok_or_else(|| runtime_err(format!("{key} expects a CFrame")))?;
         let host = host(lua);
         let mut tree = host.tree.borrow_mut();
+        if let Some(here) = crate::bindings::turns_here(host, &tree, id) {
+            tree.note_turn(id, key == names::joint::C1, here);
+        }
         tree.set(id, halves.0, PropertyValue::Vec3(cf.pos)).map_err(tree_err)?;
         tree.set(id, halves.1, PropertyValue::Vec3(cf.rot.to_orientation())).map_err(tree_err)?;
         return Ok(true);

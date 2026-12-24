@@ -138,6 +138,8 @@ struct InstanceData {
 /// The extra naming the class an instance was made as, when it stands in for
 /// one with no kind here.
 pub const STAND_IN: &str = "ClassName";
+/// The extras a joint's `Transform` is kept in.
+pub const TRANSFORM: [&str; 2] = ["TransformPosition", "TransformOrientation"];
 
 /// What anything but a terrain reads as its cells.
 static NO_VOXELS: std::sync::LazyLock<crate::voxels::Voxels> = std::sync::LazyLock::new(Default::default);
@@ -1433,6 +1435,51 @@ impl InstanceTree {
     pub fn keep(&self, id: InstanceId) -> Option<crate::Kept> {
         let data = self.data(id).ok()?;
         Some(crate::Kept::new(data.class, data.name.clone(), data.values.clone(), data.rare.clone()))
+    }
+
+    /// Notes that a local script (or, not `here`, one of the server's) is
+    /// about to turn the joint `id`: by its C1 when `second`, else its C0.
+    /// Only for the computer that is the server too. What a local script
+    /// gives it is for this screen, and [`turned_here`](Self::turned_here).
+    pub fn note_turn(&mut self, id: InstanceId, second: bool, here: bool) {
+        let (pos, turn) = crate::kept::JOINT_HALVES[usize::from(second)];
+        let noted =
+            |rare: &Rare| rare.turned.as_ref().is_some_and(|t| t.shared[usize::from(second)].is_some());
+        let Ok(data) = self.data(id) else { return };
+        if noted(data.rare()) == here {
+            return;
+        }
+        let shared = self.get_vec3(id, pos).zip(self.get_vec3(id, turn)).filter(|_| here);
+        let Ok(data) = self.data_mut(id) else { return };
+        data.rare.make().turned.get_or_insert_default().shared[usize::from(second)] = shared;
+        data.revision = next_revision();
+        data.still = data.revision;
+        self.note_touched(id);
+    }
+
+    /// The same for its `Transform`.
+    pub fn note_transform(&mut self, id: InstanceId, here: bool) {
+        let Ok(data) = self.data_mut(id) else { return };
+        if data.rare().turned.as_ref().is_some_and(|t| t.transform) != here {
+            data.rare.make().turned.get_or_insert_default().transform = here;
+        }
+    }
+
+    /// Whether `id` is a joint whose `property` was last set by a local script
+    /// on the computer that is the server too, and so isn't for the others.
+    pub fn turned_here(&self, id: InstanceId, property: Property) -> bool {
+        let Some(turned) = self.data(id).ok().and_then(|data| data.rare().turned.as_ref()) else {
+            return false;
+        };
+        crate::kept::JOINT_HALVES
+            .iter()
+            .zip(&turned.shared)
+            .any(|((pos, turn), shared)| shared.is_some() && (property == *pos || property == *turn))
+    }
+
+    /// Whether the same goes for its `Transform`.
+    pub fn transformed_here(&self, id: InstanceId) -> bool {
+        self.data(id).is_ok_and(|data| data.rare().turned.as_ref().is_some_and(|t| t.transform))
     }
 
     /// Every attribute on `id`, sorted by name.

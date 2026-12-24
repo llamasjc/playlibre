@@ -3,8 +3,8 @@ use crate::{CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue
 pub const BONE: &str = "Bone";
 pub const WRAP_LAYER: &str = "WrapLayer";
 const CLASS_NAME: &str = "ClassName";
-const TRANSFORM_POSITION: &str = "TransformPosition";
-const TRANSFORM_ORIENTATION: &str = "TransformOrientation";
+const TRANSFORM_POSITION: &str = crate::tree::TRANSFORM[0];
+const TRANSFORM_ORIENTATION: &str = crate::tree::TRANSFORM[1];
 
 pub const LAYER_GAP: f32 = 0.03;
 

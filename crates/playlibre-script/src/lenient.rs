@@ -469,6 +469,9 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             if let Some(id) = crate::bindings::as_instance(&obj) {
                 let host = crate::bindings::host(lua);
                 let mut tree = host.tree.borrow_mut();
+                if let Some(here) = crate::bindings::turns_here(host, &tree, id) {
+                    tree.note_transform(id, here);
+                }
                 let _ =
                     tree.set_extra(id, "TransformPosition", Some(PropertyValue::Vec3(Vec3::new(x, y, z))));
                 let _ = tree.set_extra(
