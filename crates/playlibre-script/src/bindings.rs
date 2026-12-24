@@ -3958,6 +3958,7 @@ fn stop_destroyed_scripts(lua: &Lua) {
         if host.destroys_seen.replace(Some(tree.destroy_count())) == Some(tree.destroy_count()) {
             return;
         }
+        crate::fast::forget_old_lists(lua, host, &tree);
         // Each script looked at once, not each of its (maybe thousands of)
         // connections and waiting threads.
         let mut connections = host.connections.borrow_mut();

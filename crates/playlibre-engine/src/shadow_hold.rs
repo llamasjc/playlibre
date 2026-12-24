@@ -63,7 +63,7 @@ impl Plugin for ShadowHoldPlugin {
 
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(RenderApp)]
-struct Kept(Vec<(Entity, Entity, u32)>);
+pub(crate) struct Kept(Vec<(Entity, Entity, u32)>);
 
 struct Drawn {
     cascade: Cascade,
@@ -77,7 +77,7 @@ struct Drawn {
 type Holds = HashMap<(Entity, Entity), Vec<Drawn>>;
 
 #[derive(Resource, Default)]
-struct Held {
+pub(crate) struct Held {
     maps: Holds,
     /// Seconds since the game frame that the maps have aged by.
     aged: f32,
@@ -120,6 +120,10 @@ impl Default for Casting {
 }
 
 impl Casting {
+    pub fn renewed(&self) -> bool {
+        self.renewed
+    }
+
     /// Whether it is in the still map, or can go into it now.
     pub fn holds(&self, entity: Entity) -> bool {
         self.renewed || has(&self.drawn, entity)
@@ -162,10 +166,16 @@ pub(crate) struct Casters {
     bits: Vec<u64>,
     /// Something left a still map or has to go into one now.
     urgent: bool,
+    /// Counts up each time something starts or stops being one that moves.
+    version: u32,
     pub lists: HashMap<(Entity, Entity), Vec<Casting>>,
 }
 
 impl Casters {
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
     pub fn moves(&self, entity: Entity) -> bool {
         has(&self.bits, entity)
     }
@@ -189,6 +199,7 @@ impl Casters {
         }
         if !moves {
             add(&mut self.bits, entity);
+            self.version = self.version.wrapping_add(1);
             self.urgent |= away && self.lists.values().flatten().any(|l| has(&l.drawn, entity));
         }
     }
@@ -208,6 +219,7 @@ impl Casters {
                     .is_none_or(|m| !m.always && self.clock - m.last > m.rest);
                 if rests {
                     *word &= !(1 << bit);
+                    self.version = self.version.wrapping_add(1);
                     self.urgent = true;
                 }
             }
@@ -282,7 +294,7 @@ type Sun = (
     Has<MovingShadows>,
 );
 
-fn hold(
+pub(crate) fn hold(
     time: Res<Time<Real>>,
     cameras: Query<(Entity, &GlobalTransform, &Projection, &Camera), With<CameraRig>>,
     mut lights: Query<Sun>,

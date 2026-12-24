@@ -298,6 +298,13 @@ pub fn check_game(game: CorpusGame) -> Result<Played, String> {
     judge(game, played)
 }
 
+/// How much longer a game over a bad network may take, in seconds.
+const LATE: f32 = 5.0;
+
+fn printed_all(log: &[LogEntry], expect: &[String]) -> bool {
+    expect.iter().all(|line| log.iter().any(|entry| entry.text.contains(line.as_str())))
+}
+
 /// Hosts a corpus game and plays it from a second computer that joins
 /// through a pretend network in `weather`, in real time; checks the same
 /// things as [`check_game`] (what either side printed counts) and that the
@@ -342,7 +349,10 @@ pub fn check_game_joined(game: CorpusGame, weather: Weather) -> Result<Played, S
             joined_at = Some(now);
         }
         match joined_at {
-            Some(at) if now - at >= game.seconds => break,
+            // Lost packets are sent again, which takes a while: a game that
+            // hasn't printed everything yet gets a little longer.
+            Some(at) if now - at >= game.seconds + LATE => break,
+            Some(at) if now - at >= game.seconds && printed_all(&log, &game.expect) => break,
             None if now > 60.0 => {
                 log.push(LogEntry {
                     time: f64::from(now),

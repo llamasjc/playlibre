@@ -281,6 +281,10 @@ impl Plugin for MeshRenderPlugin {
                             gpu_preprocessing::write_batched_instance_buffers::<MeshPipeline>
                                 .in_set(RenderSystems::PrepareResourcesFlush)
                                 .after(write_mesh_culling_data_buffer),
+                            gpu_preprocessing::write_instance_input_buffers::<MeshPipeline>
+                                .in_set(RenderSystems::PrepareResourcesFlush)
+                                .after(gpu_preprocessing::write_batched_instance_buffers::<MeshPipeline>)
+                                .run_if(resource_exists_and_equals(bevy_render::SameScene(true))),
                             gpu_preprocessing::delete_old_work_item_buffers::<MeshPipeline>
                                 .in_set(RenderSystems::PrepareResources),
                             collect_meshes_for_gpu_building

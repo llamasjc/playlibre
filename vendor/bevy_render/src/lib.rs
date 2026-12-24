@@ -245,6 +245,11 @@ pub enum RenderSystems {
 #[derive(ScheduleLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct RenderStartup;
 
+/// Whether this frame draws what was made ready for the last one once more,
+/// with only the camera and what moves in other places.
+#[derive(bevy_ecs::resource::Resource, Clone, Copy, Default, PartialEq)]
+pub struct SameScene(pub bool);
+
 /// Constructs a `T` resource with `from_world` and inserts it.
 pub fn init_gpu_resource<R: Resource + FromWorld>(world: &mut World) {
     let res = R::from_world(world);

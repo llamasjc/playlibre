@@ -378,6 +378,7 @@ impl Plugin for PbrPlugin {
                 ExtractSchedule,
                 (
                     extract_lights,
+                    extract_moved_lights.run_if(resource_exists_and_equals(bevy_render::SameScene(true))),
                     extract_ambient_light_resource,
                     extract_ambient_light,
                     extract_shadow_filtering_method,
@@ -391,6 +392,10 @@ impl Plugin for PbrPlugin {
                     prepare_lights
                         .in_set(RenderSystems::CreateViews)
                         .after(sort_cameras),
+                    move_lights
+                        .in_set(RenderSystems::CreateViews)
+                        .after(prepare_lights)
+                        .run_if(resource_exists_and_equals(bevy_render::SameScene(true))),
                     prepare_clusters_for_cpu_clustering
                         .in_set(RenderSystems::PrepareResources)
                         .run_if(
@@ -401,6 +406,7 @@ impl Plugin for PbrPlugin {
                 ),
             )
             .init_gpu_resource::<LightMeta>()
+            .init_resource::<LastLights>()
             .init_resource::<RenderShadowLodOrigin>();
 
         render_app

@@ -1196,6 +1196,32 @@ unsafe fn push_remembered(state: *mut ffi::lua_State, host: &Host, root: Instanc
     }
 }
 
+/// Lets go of the remembered lists that are out of date, as something in them
+/// came, went or was destroyed. A map that is gone would otherwise stay in
+/// memory with everything in it, until enough other lists were asked for.
+pub(crate) fn forget_old_lists(lua: &Lua, host: &Host, tree: &InstanceTree) {
+    let mut tables = Vec::new();
+    host.fast.lists.borrow_mut().retain(|root, list| {
+        let current =
+            tree.watched_descendants(*root) == Some(list.stamp) && !tree.is_destroyed(*root).unwrap_or(true);
+        if !current {
+            tables.extend(list.table.take().map(|(table, _)| table));
+        }
+        current
+    });
+    if tables.is_empty() {
+        return;
+    }
+    // (Only gives numbers back, which can't fail.)
+    let _ = unsafe {
+        lua.exec_raw::<()>((), |state| {
+            for table in tables {
+                ffi::lua_unref(state, table);
+            }
+        })
+    };
+}
+
 /// Puts together the list of everything under `root` and remembers it, when
 /// it is a long one: the second time it is the same, as a table to copy.
 /// `Err` has the list if it isn't on the stack.

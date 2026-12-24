@@ -84,6 +84,13 @@ pub(crate) struct HighlightLooks {
     pieces: u64,
 }
 
+impl HighlightLooks {
+    /// Whether any are drawn, and a number that changes with what they are on.
+    pub(crate) fn drawn(&self) -> (bool, u64) {
+        (self.shown, self.pieces)
+    }
+}
+
 #[derive(bevy::ecs::schedule::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Painted;
 
@@ -148,7 +155,11 @@ pub(crate) fn build(app: &mut App) {
         .init_gpu_resource::<PaintUniform>()
         .add_render_command::<MaskItem, DrawMask>()
         .add_systems(RenderStartup, init_pipelines.after(MeshPipelineSystems))
-        .add_systems(ExtractSchedule, extract)
+        .add_systems(ExtractSchedule, (extract, extract_looks.run_if(crate::again::same_after_step)))
+        .add_systems(
+            Render,
+            write_looks.in_set(RenderSystems::PrepareResources).run_if(crate::again::same_after_step),
+        )
         .add_systems(
             Render,
             (
@@ -298,8 +309,8 @@ fn sync_highlights(
     }
     let mut class = VisibilityClass::default();
     class.push(TypeId::of::<HighlightPiece>());
-    kept.changes += 1;
-    looks.pieces = kept.changes;
+    // Moving a piece is no reason to list them all again.
+    let mut remade = false;
     let mut watched: HashSet<InstanceId> = HashSet::new();
     let mut watched_drawn = EntityHashSet::default();
     let mut undrawn: Vec<InstanceId> = Vec::new();
@@ -347,6 +358,7 @@ fn sync_highlights(
             {
                 if m.0 != mesh {
                     m.0 = mesh;
+                    remade = true;
                 }
                 t.set_if_neq(transform);
                 if g.value != tag.value {
@@ -354,6 +366,7 @@ fn sync_highlights(
                 }
                 if (p.slot, p.occluded) != (piece.slot, occluded) {
                     *p = piece;
+                    remade = true;
                 }
                 continue;
             }
@@ -369,6 +382,7 @@ fn sync_highlights(
                 .insert(class.clone())
                 .id();
             pieces.0.insert(key, entity);
+            remade = true;
         }
     }
     pieces.0.retain(|key, entity| {
@@ -376,8 +390,11 @@ fn sync_highlights(
             return true;
         }
         commands.entity(*entity).despawn();
+        remade = true;
         false
     });
+    kept.changes += u64::from(remade);
+    looks.pieces = kept.changes;
     *kept = Kept {
         tree: at,
         epoch,
@@ -409,6 +426,25 @@ fn extract(
         }
     }
     phases.retain(|view, _| live.contains(view));
+}
+
+/// For frames that draw the same things: only the colours can be new.
+fn extract_looks(looks: Extract<Res<HighlightLooks>>, mut last: ResMut<HighlightLooks>) {
+    if looks.shown {
+        last.clone_from(&looks);
+    }
+}
+
+fn write_looks(
+    looks: Res<HighlightLooks>,
+    mut uniform: ResMut<PaintUniform>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+) {
+    if looks.shown {
+        uniform.0.set(PaintLooks { fill: looks.fill, line: looks.line });
+        uniform.0.write_buffer(&device, &queue);
+    }
 }
 
 #[derive(Resource)]

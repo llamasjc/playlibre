@@ -166,6 +166,11 @@ pub struct Shown {
     pub slow: u32,
 }
 
+/// While this is there, every frame is one between, and nothing is moved in it.
+/// For tests.
+#[derive(Resource)]
+pub struct HoldGame;
+
 /// The mean time of a frame between, since the last game frame.
 #[derive(Resource, Default)]
 pub(crate) struct BetweenTime(pub Option<f32>);
@@ -238,6 +243,9 @@ fn gap(extra: f32) -> f32 {
 fn frame(world: &mut World) {
     let now = Instant::now();
     world.resource_scope(|world, mut pace: Mut<Pace>| {
+        if world.contains_resource::<HoldGame>() {
+            return draw_between(world, &mut pace);
+        }
         if let Some(last) = pace.frame.replace(now) {
             let took = (now - last).as_secs_f32();
             let own = (took - std::mem::take(&mut pace.waited)).clamp(0.0, 0.1);
