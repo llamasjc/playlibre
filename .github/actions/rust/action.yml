@@ -32,7 +32,7 @@ runs:
           # Both of Windows' linkers read LINK. Without this they write the
           # time into every procedural macro, and each crate that uses one
           # then counts as changed.
-          if [[ "$RUNNER_OS" == Windows ]]; then echo "LINK=/Brepro"; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then echo "LINK=-Brepro"; fi
         } >> "$GITHUB_ENV"
     - uses: mozilla-actions/sccache-action@v0.0.9
     - shell: bash
