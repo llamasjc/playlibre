@@ -943,7 +943,7 @@ pub(crate) async fn view_picture(
         w.u32(side);
         w.bytes(&bytes);
         if let Some(out) = crate::offload::call(crate::offload::PICTURE, w.0).await {
-            return picture_done(&out, sampler);
+            return picture_done(out, sampler);
         }
     }
     view_picture_now(&bytes, sampler, side, PACK.load(Ordering::Relaxed))
@@ -972,27 +972,32 @@ pub(crate) fn picture_work(job: &[u8]) -> Vec<u8> {
         return vec![0];
     };
     let format = FORMATS.iter().position(|f| *f == image.texture_descriptor.format).unwrap_or(0);
-    let mut w = crate::offload::Writer::default();
-    w.u8(1);
+    let (width, height, levels) = (image.width(), image.height(), image.texture_descriptor.mip_level_count);
+    let mut w = crate::offload::Writer(image.data.unwrap_or_default());
+    w.0.reserve_exact(PICTURE_TAIL);
     w.u8(format as u8);
-    w.u32(image.width());
-    w.u32(image.height());
-    w.u32(image.texture_descriptor.mip_level_count);
+    w.u32(width);
+    w.u32(height);
+    w.u32(levels);
     w.u32(full);
     w.u8(u8::from(solid));
-    w.bytes(image.data.as_deref().unwrap_or_default());
+    w.u8(1);
     w.0
 }
 
-#[cfg(all(feature = "view", target_arch = "wasm32"))]
-fn picture_done(out: &[u8], sampler: ImageSampler) -> Option<(Image, u32, bool)> {
-    let mut r = crate::offload::Reader(out);
-    (r.u8()? == 1).then_some(())?;
+#[cfg(feature = "view")]
+const PICTURE_TAIL: usize = 19;
+
+#[cfg(all(feature = "view", any(test, target_arch = "wasm32")))]
+fn picture_done(mut out: Vec<u8>, sampler: ImageSampler) -> Option<(Image, u32, bool)> {
+    let at = out.len().checked_sub(PICTURE_TAIL)?;
+    let mut r = crate::offload::Reader(&out[at..]);
     let format = *FORMATS.get(usize::from(r.u8()?))?;
     let (width, height, levels, full) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
     let solid = r.u8()? != 0;
-    let data = r.bytes()?.to_vec();
-    Some((view_image(data, width, height, format, levels, sampler), full, solid))
+    (r.u8()? == 1).then_some(())?;
+    out.truncate(at);
+    Some((view_image(out, width, height, format, levels, sampler), full, solid))
 }
 
 #[cfg(feature = "view")]
@@ -1250,6 +1255,25 @@ mod tests {
         let last = &image.data.as_ref().unwrap()[total as usize - 4..];
         assert!(last[3] > 0 && last[3] < 255, "{last:?}");
         assert!(last[0] > last[2], "{last:?}");
+    }
+
+    #[test]
+    fn pictures_from_a_worker_come_back_whole() {
+        let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
+        let mut job = crate::offload::Writer::default();
+        job.u8(0);
+        job.u32(128);
+        job.bytes(&bytes);
+        let (image, full, solid) = picture_done(picture_work(&job.0), ImageSampler::linear()).unwrap();
+        let (here, here_full, here_solid) =
+            view_picture_now(&bytes, ImageSampler::linear(), 128, false).unwrap();
+        assert_eq!(
+            (image.width(), image.height(), full, solid),
+            (here.width(), here.height(), here_full, here_solid)
+        );
+        assert_eq!(image.texture_descriptor.mip_level_count, here.texture_descriptor.mip_level_count);
+        assert_eq!(image.data, here.data);
+        assert!(picture_done(vec![0], ImageSampler::linear()).is_none());
     }
 
     #[test]

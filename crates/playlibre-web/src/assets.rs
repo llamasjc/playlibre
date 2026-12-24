@@ -13,7 +13,10 @@ thread_local! {
     static FETCHING: Cell<usize> = const { Cell::new(0) };
     static FONT: Cell<u8> = const { Cell::new(0) };
     static EMOJI: Cell<bool> = const { Cell::new(false) };
+    static TOLD: Cell<bool> = const { Cell::new(false) };
 }
+
+const ARRIVAL_MS: i32 = 250;
 
 fn version() -> String {
     web_sys::window()
@@ -126,27 +129,60 @@ fn fetch_now(hash: String) {
     let url = HUB.with_borrow(|hub| format!("{hub}/assets/{hash}"));
     FETCHING.set(FETCHING.get() + 1);
     wasm_bindgen_futures::spawn_local(async move {
-        let bytes = get(&url).await;
-        // Only what the hash says: nobody on the way can swap in another file.
-        if let Some(bytes) = bytes
-            && data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)) == hash
+        if let Some(buffer) = get_buffer(&url).await
+            && sha256(&buffer).await == hash
         {
-            playlibre_engine::pictures::keep_hub_asset(&hash, &bytes);
+            playlibre_engine::pictures::keep_hub_asset(&hash, &js_sys::Uint8Array::new(&buffer).to_vec());
         }
         FETCHING.set(FETCHING.get() - 1);
-        if FETCHING.get() == 0 {
-            playlibre_engine::pictures::hub_asset_arrived();
-        }
+        arrived();
     });
 }
 
-async fn get(url: &str) -> Option<Vec<u8>> {
+fn arrived() {
+    if FETCHING.get() == 0 {
+        playlibre_engine::pictures::hub_asset_arrived();
+        return;
+    }
+    if TOLD.replace(true) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    let tell = wasm_bindgen::closure::Closure::once_into_js(|| {
+        TOLD.set(false);
+        playlibre_engine::pictures::hub_asset_arrived();
+    });
+    if window.set_timeout_with_callback_and_timeout_and_arguments_0(tell.unchecked_ref(), ARRIVAL_MS).is_err()
+    {
+        TOLD.set(false);
+    }
+}
+
+async fn sha256(buffer: &js_sys::ArrayBuffer) -> String {
+    let subtle =
+        web_sys::window().filter(|w| w.is_secure_context()).and_then(|w| w.crypto().ok()).map(|c| c.subtle());
+    if let Some(subtle) = subtle
+        && let Ok(promise) = subtle.digest_with_str_and_buffer_source("SHA-256", buffer)
+        && let Ok(digest) = JsFuture::from(promise).await
+        && let Ok(digest) = digest.dyn_into::<js_sys::ArrayBuffer>()
+    {
+        return data_encoding::HEXLOWER.encode(&js_sys::Uint8Array::new(&digest).to_vec());
+    }
+    let bytes = js_sys::Uint8Array::new(buffer).to_vec();
+    data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes))
+}
+
+async fn get_buffer(url: &str) -> Option<js_sys::ArrayBuffer> {
     let window = web_sys::window()?;
     let response = JsFuture::from(window.fetch_with_str(url)).await.ok()?;
     let response: web_sys::Response = response.dyn_into().ok()?;
     if !response.ok() {
         return None;
     }
-    let buffer = JsFuture::from(response.array_buffer().ok()?).await.ok()?;
+    JsFuture::from(response.array_buffer().ok()?).await.ok()?.dyn_into().ok()
+}
+
+async fn get(url: &str) -> Option<Vec<u8>> {
+    let buffer = get_buffer(url).await?;
     Some(js_sys::Uint8Array::new(&buffer).to_vec())
 }

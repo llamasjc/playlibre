@@ -68,6 +68,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
 use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
+use bevy::render::render_asset::RenderAssetBytesPerFrame;
 use bevy::render::render_resource::BlendState;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
@@ -77,6 +78,8 @@ use wasm_bindgen::prelude::*;
 
 /// The phone and tablet layout isn't used in a browser yet.
 const MOBILE: bool = false;
+
+const UPLOAD_PER_FRAME: usize = 8 << 20;
 
 fn report_crash(text: &str) {
     let Some(window) = web_sys::window() else { return };
@@ -146,6 +149,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     #[cfg(target_feature = "atomics")]
     app.add_plugins(bevy::render::drawn_here::DrawHerePlugin);
     app.insert_resource(RenderErrorHandler(render_failed));
+    app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_PER_FRAME));
     wake::setup(&mut app);
     kept_gui::add(&mut app);
     app.add_plugins(EguiPlugin::default())
