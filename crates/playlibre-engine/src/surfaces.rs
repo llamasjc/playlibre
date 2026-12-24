@@ -105,6 +105,7 @@ impl SurfacePictures {
     pub(crate) fn forget_unused(&mut self) {
         self.materials.retain(|_, h| crate::view::in_use(h));
         self.tiled.retain(|_, h| crate::view::in_use(h));
+        self.baked_handles.retain(|_, h| h.as_ref().is_none_or(crate::view::in_use));
     }
 }
 
