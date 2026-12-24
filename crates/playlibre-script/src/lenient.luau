@@ -1528,6 +1528,11 @@ add(setters, "Sound", {
 		s.values.SoundGroup = v
 		L.set_sound_group(self, v)
 	end,
+	TimePosition = function(self, v)
+		local t = math.max(tonumber(v) or 0, 0)
+		L.keep(self, "TimePosition", t)
+		L.keep(self, "playlibre.seek", t)
+	end,
 })
 add(getters, "Sound", {
 	TimeLength = function(_, s)
@@ -5727,8 +5732,22 @@ add(methods, "SoundService", {
 	GetMixerTime = function()
 		return time()
 	end,
-	SetListener = NOOP,
+	SetListener = function(self, kind, value)
+		local s = CURRENT
+		local name = if typeof(kind) == "EnumItem" then kind.Name else tostring(kind)
+		s.values.__listener = { kind, value }
+		L.keep(self, "playlibre.listener", name)
+		local cf = if typeof(value) == "CFrame" then value else nil
+		L.keep(self, "playlibre.listenerAt", cf and cf.Position)
+		L.keep(self, "playlibre.listenerLook", cf and cf.LookVector)
+		L.keep(self, "playlibre.listenerUp", cf and cf.UpVector)
+		L.keep(self, "playlibre.listenerObject", if typeof(value) == "Instance" then value else nil)
+	end,
 	GetListener = function()
+		local l = CURRENT.values.__listener
+		if l then
+			return l[1], l[2]
+		end
 		return Enum.ListenerType.Camera, nil
 	end,
 })
