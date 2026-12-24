@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use playlibre_instance::{PropertyValue, place};
 use playlibre_script::{AnimationFile, ScriptRuntime, set_animation_files};
 
+mod common;
+
+use common::run;
+
 static FILE: Mutex<String> = Mutex::new(String::new());
 static ARRIVED: AtomicBool = AtomicBool::new(false);
 static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -22,12 +26,6 @@ fn hub(name: &str) -> AnimationFile {
         AnimationFile::Ready(FILE.lock().unwrap().clone().into_bytes())
     } else {
         AnimationFile::Waiting
-    }
-}
-
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
     }
 }
 

@@ -3,7 +3,7 @@
 
 use crate::geometry::{PartIndex, RayHit};
 use crate::voxels::{CELL, Voxels};
-use crate::{EnumValue, InstanceId, InstanceTree, PartShape, Property, Rotation, Vec3};
+use crate::{InstanceId, InstanceTree, PartShape, Property, Rotation, Vec3};
 
 /// Closer than this, two shapes touch.
 const TOUCHING: f64 = 1e-3;
@@ -56,12 +56,8 @@ impl Solid {
     pub fn of_part(tree: &InstanceTree, part: InstanceId) -> Option<Solid> {
         let center = tree.get_vec3(part, Property::Position)?;
         let size = tree.get_vec3(part, Property::Size)?;
-        let turn = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
-        let shape = match tree.get_enum(part, Property::Shape) {
-            Some(EnumValue::Shape(s)) => s,
-            _ => PartShape::Block,
-        };
-        Some(Solid { shape, ..Solid::block(center, Rotation::from_orientation(turn), size) })
+        let shape = tree.part_shape(part);
+        Some(Solid { shape, ..Solid::block(center, tree.turn(part), size) })
     }
 
     /// The ball around the middle that holds all of it.
@@ -171,12 +167,11 @@ fn weights(corners: &[Corner]) -> Option<Vec<f64>> {
         if m[i][i].abs() <= scale * 1e-12 {
             return None;
         }
-        for row in 0..n {
-            if row != i {
-                let by = m[row][i] / m[i][i];
-                for column in i..4 {
-                    m[row][column] -= by * m[i][column];
-                }
+        let top = m[i];
+        for (_, row) in m[..n].iter_mut().enumerate().filter(|(at, _)| *at != i) {
+            let by = row[i] / top[i];
+            for (x, t) in row.iter_mut().zip(top).skip(i) {
+                *x -= by * t;
             }
         }
     }

@@ -2,15 +2,15 @@
 
 use playlibre_script::ScriptRuntime;
 
+mod common;
+
+use common::runtime;
+
 const CHECKS: &str = r#"
     local function eq(a, b)
         if a ~= b then error(`got {a}, wanted {b}`, 2) end
     end
 "#;
-
-fn runtime() -> ScriptRuntime {
-    ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts")
-}
 
 fn run(rt: &ScriptRuntime, src: &str) {
     if let Err(err) = rt.run("test", &format!("{CHECKS}{src}")) {

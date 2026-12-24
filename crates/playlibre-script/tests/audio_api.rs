@@ -3,22 +3,9 @@
 use playlibre_instance::{InstanceId, PropertyValue};
 use playlibre_script::ScriptRuntime;
 
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
+mod common;
 
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
-}
-
-fn steps(rt: &ScriptRuntime, n: usize) {
-    for _ in 0..n {
-        let errors = rt.step(1.0 / 30.0);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-}
+use common::{printed, run, steps};
 
 fn find(rt: &ScriptRuntime, name: &str) -> InstanceId {
     let tree = rt.tree().borrow();

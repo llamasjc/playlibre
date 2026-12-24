@@ -1,4 +1,4 @@
-use crate::{CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
+use crate::{CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation};
 
 pub const BONE: &str = "Bone";
 pub const WRAP_LAYER: &str = "WrapLayer";
@@ -10,9 +10,7 @@ pub const LAYER_GAP: f32 = 0.03;
 
 pub fn is_bone(tree: &InstanceTree, id: InstanceId) -> bool {
     match tree.class(id) {
-        Ok(ClassKind::Attachment) => {
-            matches!(tree.get_extra(id, CLASS_NAME), Ok(Some(PropertyValue::String(c))) if c == BONE)
-        }
+        Ok(ClassKind::Attachment) => tree.extra_text(id, CLASS_NAME) == Some(BONE),
         Ok(ClassKind::Other) => tree.get_str(id, Property::OtherClass) == Some(BONE),
         _ => false,
     }
@@ -31,10 +29,7 @@ pub fn bone_cframe(tree: &InstanceTree, id: InstanceId) -> CFrame {
             .and_then(|v| crate::rich_cframe(&v))
             .unwrap_or_default();
     }
-    CFrame::new(
-        tree.get_vec3(id, Property::Position).unwrap_or_default(),
-        Rotation::from_orientation(tree.get_vec3(id, Property::Orientation).unwrap_or_default()),
-    )
+    CFrame::new(tree.get_vec3(id, Property::Position).unwrap_or_default(), tree.turn(id))
 }
 
 pub fn bone_transform(tree: &InstanceTree, id: InstanceId) -> CFrame {
@@ -49,13 +44,6 @@ pub fn bone_transform(tree: &InstanceTree, id: InstanceId) -> CFrame {
 pub fn set_bone_transform(tree: &mut InstanceTree, id: InstanceId, cf: CFrame) {
     let _ = tree.set_extra(id, TRANSFORM_POSITION, Some(PropertyValue::Vec3(cf.pos)));
     let _ = tree.set_extra(id, TRANSFORM_ORIENTATION, Some(PropertyValue::Vec3(cf.rot.to_orientation())));
-}
-
-fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
-    Some(CFrame::new(
-        tree.get_vec3(part, Property::Position)?,
-        Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default()),
-    ))
 }
 
 pub fn bone_world_with(
@@ -87,7 +75,7 @@ pub fn bone_world_with(
 }
 
 pub fn bone_world(tree: &InstanceTree, id: InstanceId, transformed: bool) -> CFrame {
-    bone_world_with(tree, id, transformed, &|p| part_cframe(tree, p))
+    bone_world_with(tree, id, transformed, &|p| tree.part_cframe(p))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,24 +277,13 @@ pub fn wrap_layer(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
 
 pub fn layer_lift(tree: &InstanceTree, part: InstanceId) -> Option<f32> {
     let layer = wrap_layer(tree, part)?;
-    let number = |name: &str| match tree.get_extra(layer, name) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
-        _ => None,
-    };
-    if matches!(tree.get_extra(layer, "Enabled"), Ok(Some(PropertyValue::Bool(false)))) {
+    let number = |name: &str| tree.extra_finite(layer, name).map(|n| n as f32);
+    if tree.extra_bool(layer, "Enabled") == Some(false) {
         return None;
     }
     let order = number("Order").unwrap_or(1.0).clamp(0.0, 100.0);
     let puff = number("Puffiness").unwrap_or(1.0).clamp(0.0, 4.0);
     Some((order + 1.0) * LAYER_GAP * puff.max(0.25))
-}
-
-pub fn add_wrap_layer(tree: &mut InstanceTree, part: InstanceId, order: f32) -> Option<InstanceId> {
-    let layer = tree.create(ClassKind::Other, WRAP_LAYER).ok()?;
-    tree.set(layer, Property::OtherClass, PropertyValue::String(WRAP_LAYER.into())).ok()?;
-    let _ = tree.set_extra(layer, "Order", Some(PropertyValue::Number(f64::from(order))));
-    tree.set_parent(layer, Some(part)).ok()?;
-    Some(layer)
 }
 
 pub fn add_bone(tree: &mut InstanceTree, parent: InstanceId, name: &str, at: CFrame) -> Option<InstanceId> {
@@ -318,23 +295,10 @@ pub fn add_bone(tree: &mut InstanceTree, parent: InstanceId, name: &str, at: CFr
     Some(bone)
 }
 
-pub fn skin_point(p: Vec3, joints: [u16; 4], weights: [f32; 4], rest: &[CFrame], now: &[CFrame]) -> Vec3 {
-    let mut out = Vec3::ZERO;
-    let mut total = 0.0;
-    for (j, w) in joints.iter().zip(weights) {
-        let j = *j as usize;
-        if w <= 0.0 || j >= rest.len() || j >= now.len() {
-            continue;
-        }
-        out = out + (now[j] * rest[j].inverse()).point_to_world(p) * w;
-        total += w;
-    }
-    if total > 0.0 { out / total } else { p }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Vec3;
 
     fn part(tree: &mut InstanceTree, name: &str, parent: InstanceId, at: Vec3) -> InstanceId {
         let id = tree.create(ClassKind::Part, name).unwrap();
@@ -345,6 +309,28 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-4
+    }
+
+    fn add_wrap_layer(tree: &mut InstanceTree, part: InstanceId, order: f32) -> Option<InstanceId> {
+        let layer = tree.create(ClassKind::Other, WRAP_LAYER).ok()?;
+        tree.set(layer, Property::OtherClass, PropertyValue::String(WRAP_LAYER.into())).ok()?;
+        let _ = tree.set_extra(layer, "Order", Some(PropertyValue::Number(f64::from(order))));
+        tree.set_parent(layer, Some(part)).ok()?;
+        Some(layer)
+    }
+
+    fn skin_point(p: Vec3, joints: [u16; 4], weights: [f32; 4], rest: &[CFrame], now: &[CFrame]) -> Vec3 {
+        let mut out = Vec3::ZERO;
+        let mut total = 0.0;
+        for (j, w) in joints.iter().zip(weights) {
+            let j = *j as usize;
+            if w <= 0.0 || j >= rest.len() || j >= now.len() {
+                continue;
+            }
+            out = out + (now[j] * rest[j].inverse()).point_to_world(p) * w;
+            total += w;
+        }
+        if total > 0.0 { out / total } else { p }
     }
 
     #[test]
@@ -383,7 +369,7 @@ mod tests {
         let follows = bind(&tree, shirt, &names);
         assert_eq!(follows, vec![Follow::Bone(neck), Follow::Part(arm), Follow::Rest]);
         assert_eq!(wearer(&tree, shirt), Some(model));
-        let at = |tree: &InstanceTree, p| part_cframe(tree, p);
+        let at = |tree: &InstanceTree, p| tree.part_cframe(p);
         let rest = [CFrame::IDENTITY; 3];
         let on = CFrame::new(Vec3::new(4.0, 5.0, 6.0), Rotation::about_y(0.4));
         let mut rig = Rig::new(&tree, &follows);

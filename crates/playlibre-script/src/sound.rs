@@ -165,7 +165,7 @@ pub(crate) fn sound_looped(lua: &Lua, id: InstanceId, sound_id: &str, loops: u32
 }
 
 fn marked(tree: &InstanceTree, id: InstanceId) -> bool {
-    matches!(tree.get_extra(id, sound::PLAYED_ON_REMOVE), Ok(Some(PropertyValue::Bool(true))))
+    tree.extra_bool(id, sound::PLAYED_ON_REMOVE) == Some(true)
 }
 
 /// The longest a copy playing for a destroyed sound stays, in seconds, in
@@ -193,7 +193,7 @@ pub(crate) fn play_on_remove(lua: &Lua, id: InstanceId) {
     let set = |v: bool| PropertyValue::Bool(v);
     let now = host.clock.get();
     for s in sounds {
-        if !matches!(tree.get_extra(s, sound::PLAY_ON_REMOVE), Ok(Some(PropertyValue::Bool(true)))) {
+        if tree.extra_bool(s, sound::PLAY_ON_REMOVE) != Some(true) {
             continue;
         }
         let at = tree

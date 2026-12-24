@@ -21,7 +21,6 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use mlua::{Lua, Table, Value};
-use playlibre_instance::PropertyValue;
 use web_time::Instant;
 
 use crate::bindings::{Side, host, running_side};
@@ -138,7 +137,7 @@ fn runtime_err(message: impl Into<String>) -> mlua::Error {
 pub(crate) fn enabled(lua: &Lua) -> bool {
     let host = host(lua);
     let tree = host.tree.borrow();
-    matches!(tree.get_extra(tree.workspace(), HTTP_ENABLED), Ok(Some(PropertyValue::Bool(true))))
+    tree.extra_bool(tree.workspace(), HTTP_ENABLED) == Some(true)
 }
 
 /// Whether the running code may send a request: server code only.

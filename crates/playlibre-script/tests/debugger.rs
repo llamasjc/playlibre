@@ -3,6 +3,10 @@ use std::collections::{BTreeSet, HashMap};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 use playlibre_script::{ScriptRuntime, Step};
 
+mod common;
+
+use common::printed;
+
 fn runtime(source: &str, lines: &[u32]) -> (ScriptRuntime, InstanceId) {
     let mut tree = InstanceTree::new();
     let workspace = tree.workspace();
@@ -12,10 +16,6 @@ fn runtime(source: &str, lines: &[u32]) -> (ScriptRuntime, InstanceId) {
     let rt = ScriptRuntime::new_with_tree(tree).unwrap();
     rt.set_breakpoints(HashMap::from([(script, lines.iter().copied().collect::<BTreeSet<u32>>())]));
     (rt, script)
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 const SOURCE: &str = "local total = 0

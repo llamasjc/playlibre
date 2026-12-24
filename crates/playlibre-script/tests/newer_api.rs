@@ -159,7 +159,7 @@ fn global_wind_is_kept() {
 }
 
 #[test]
-fn typeof_names_what_roblox_names() {
+fn typeof_names_what_the_public_docs_name() {
     assert_eq!(
         output(
             r#"

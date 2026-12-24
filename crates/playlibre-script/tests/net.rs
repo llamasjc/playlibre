@@ -4,6 +4,10 @@
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 use playlibre_script::{NetMessage, NetRole, ScriptRuntime, map_instances};
 
+mod common;
+
+use common::printed;
+
 /// A server and a client over copies of one tree, so ids match.
 fn pair() -> (ScriptRuntime, ScriptRuntime, InstanceId, InstanceId) {
     let mut tree = InstanceTree::new();
@@ -28,10 +32,6 @@ fn pair() -> (ScriptRuntime, ScriptRuntime, InstanceId, InstanceId) {
 
 fn run(rt: &ScriptRuntime, src: &str) {
     rt.run("test", src).unwrap_or_else(|e| panic!("script failed: {e}"));
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 /// Hands every message from one side to the other.

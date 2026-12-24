@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, PropertyValue, place};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, place};
 
 /// What the app found for an animation file's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +81,7 @@ fn listed_name(tree: &InstanceTree, key: &str) -> Option<String> {
 }
 
 fn listed(tree: &InstanceTree) -> Option<String> {
-    match tree.get_extra(tree.workspace(), playlibre_instance::ANIMATION_FILES) {
-        Ok(Some(PropertyValue::String(list))) => Some(list),
-        _ => None,
-    }
+    tree.extra_text(tree.workspace(), playlibre_instance::ANIMATION_FILES).map(str::to_owned)
 }
 
 impl Files {

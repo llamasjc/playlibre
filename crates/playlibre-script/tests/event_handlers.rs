@@ -3,6 +3,10 @@
 use playlibre_instance::{Change, ClassKind, InstanceTree, Property, PropertyValue};
 use playlibre_script::{ScriptError, ScriptRuntime};
 
+mod common;
+
+use common::printed;
+
 fn runtime() -> ScriptRuntime {
     ScriptRuntime::new_with_tree(InstanceTree::new()).expect("runtime starts")
 }
@@ -16,10 +20,6 @@ fn pump(rt: &ScriptRuntime) -> Vec<ScriptError> {
     let mut changes: Vec<Change> = Vec::new();
     rt.tree().borrow_mut().take_changes(&mut changes);
     rt.fire_changes(&changes)
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 #[test]

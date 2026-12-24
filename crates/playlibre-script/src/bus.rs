@@ -65,10 +65,6 @@ impl BusLink {
     }
 }
 
-fn unix_seconds() -> f64 {
-    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
-
 fn topics(lua: &Lua) -> mlua::Result<Table> {
     match lua.named_registry_value::<Value>(TOPICS_KEY)? {
         Value::Table(t) => Ok(t),
@@ -119,7 +115,7 @@ pub(crate) fn subscribe(lua: &Lua, topic: String, f: Function) -> mlua::Result<T
 pub(crate) fn publish(lua: &Lua, topic: String, data: Value) -> mlua::Result<()> {
     let data = to_json(&data, 0)?;
     playlibre_bus::check_message(&topic, &data).map_err(runtime_err)?;
-    let message = Message { topic, data, sent: unix_seconds() };
+    let message = Message { topic, data, sent: crate::net::local_time() };
     {
         let host = host(lua);
         let mut bus = host.bus.borrow_mut();

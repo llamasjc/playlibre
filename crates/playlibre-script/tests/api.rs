@@ -3,19 +3,9 @@
 use playlibre_instance::{ClassKind, Property, PropertyValue, Vec3};
 use playlibre_script::{OutputLevel, OutputLine, ScriptRuntime};
 
-fn runtime() -> ScriptRuntime {
-    ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts")
-}
+mod common;
 
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
-}
+use common::{printed, run, runtime};
 
 #[test]
 fn creates_and_parents_parts() {

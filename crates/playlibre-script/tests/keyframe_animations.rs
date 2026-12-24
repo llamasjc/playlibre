@@ -4,19 +4,13 @@
 use playlibre_instance::InstanceId;
 use playlibre_script::ScriptRuntime;
 
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
+mod common;
+
+use common::{printed, run};
 
 /// Runs `src` with `sequence` made first.
 fn run_with_sequence(rt: &ScriptRuntime, src: &str) {
     run(rt, &format!("{SEQUENCE}\n{src}"));
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 fn named(rt: &ScriptRuntime, name: &str) -> InstanceId {

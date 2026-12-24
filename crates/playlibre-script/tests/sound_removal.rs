@@ -4,15 +4,9 @@
 use playlibre_instance::{ClassKind, Property, PropertyValue};
 use playlibre_script::ScriptRuntime;
 
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
+mod common;
 
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
-}
+use common::{printed, run};
 
 #[test]
 fn a_sound_set_to_play_on_remove_plays_where_it_was_and_then_goes() {

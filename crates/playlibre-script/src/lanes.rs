@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mlua::{Lua, MultiValue, Thread, Value};
-use playlibre_instance::{Change, ClassKind, InstanceId, InstanceTree, PropertyValue};
+use playlibre_instance::{Change, ClassKind, InstanceId, InstanceTree};
 use serde_json::Value as Json;
 
 use crate::ScriptError;
@@ -212,7 +212,7 @@ pub(crate) fn actor_of(tree: &InstanceTree, id: InstanceId) -> Option<InstanceId
     let mut at = Some(id);
     while let Some(a) = at {
         if tree.class(a) == Ok(ClassKind::Model)
-            && matches!(tree.get_extra(a, crate::names::STAND_IN), Ok(Some(PropertyValue::String(c))) if c == "Actor")
+            && tree.extra_text(a, crate::names::STAND_IN) == Some("Actor")
         {
             return Some(a);
         }

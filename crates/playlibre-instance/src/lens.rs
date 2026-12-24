@@ -1,4 +1,4 @@
-use crate::{InstanceId, InstanceTree, Property, PropertyValue};
+use crate::{InstanceId, InstanceTree, Property};
 
 pub const PROJECTION_TYPE: &str = "ProjectionType";
 pub const ORTHOGRAPHIC_SIZE: &str = "OrthographicSize";
@@ -55,10 +55,7 @@ impl Default for Lens {
 
 impl Lens {
     pub fn of(tree: &InstanceTree, camera: InstanceId) -> Self {
-        let number = |key| match tree.get_extra(camera, key) {
-            Ok(Some(PropertyValue::Number(n))) => Some(n),
-            _ => None,
-        };
+        let number = |key| tree.extra_number(camera, key);
         let usual = Self::default();
         Self {
             orthographic: number(PROJECTION_TYPE) == Some(1.0),

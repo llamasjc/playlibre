@@ -1362,8 +1362,7 @@ fn keep_sequence(tree: &mut InstanceTree, dom: &WeakDom, address: &str) -> Optio
     };
     // The same address again replaces the older sequence.
     for old in tree.children(holder).map(<[InstanceId]>::to_vec).unwrap_or_default() {
-        if matches!(tree.get_extra(old, playlibre_instance::ANIMATION_ASSET), Ok(Some(PropertyValue::String(a))) if a == address)
-        {
+        if tree.extra_text(old, playlibre_instance::ANIMATION_ASSET) == Some(address) {
             let _ = tree.destroy(old);
         }
     }
