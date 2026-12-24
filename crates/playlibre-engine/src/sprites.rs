@@ -82,9 +82,10 @@ pub(crate) struct Paint {
     pub unlit: bool,
     pub opaque: bool,
     pub two_sided: bool,
+    pub additive: bool,
 }
 
-type PaintKey = (Option<AssetId<Image>>, [u32; 3], [bool; 3]);
+type PaintKey = (Option<AssetId<Image>>, [u32; 3], [bool; 4]);
 
 impl Paint {
     fn key(&self) -> PaintKey {
@@ -94,7 +95,11 @@ impl Paint {
         } else {
             [q(self.emissive.red), q(self.emissive.green), q(self.emissive.blue)]
         };
-        (self.picture.as_ref().map(Handle::id), glow, [self.unlit, self.opaque, self.two_sided])
+        (
+            self.picture.as_ref().map(Handle::id),
+            glow,
+            [self.unlit, self.opaque, self.two_sided, self.additive],
+        )
     }
 
     fn material(&self) -> StandardMaterial {
@@ -103,7 +108,13 @@ impl Paint {
             base_color_texture: self.picture.clone(),
             emissive: self.emissive,
             unlit: self.unlit,
-            alpha_mode: if self.opaque { AlphaMode::Opaque } else { AlphaMode::Blend },
+            alpha_mode: if self.additive {
+                AlphaMode::Add
+            } else if self.opaque {
+                AlphaMode::Opaque
+            } else {
+                AlphaMode::Blend
+            },
             perceptual_roughness: 0.9,
             cull_mode: if self.two_sided { None } else { StandardMaterial::default().cull_mode },
             double_sided: self.two_sided,
@@ -280,15 +291,22 @@ impl<const N: usize> Colours<N> {
     pub(crate) fn new(colours: [Color; N]) -> Self {
         let light = colours.map(LinearRgba::from);
         let brightest = light.iter().flat_map(|c| [c.red, c.green, c.blue]).fold(1.0, f32::max);
-        let part = |n: f32| (n.clamp(0.0, 1.0) * 65535.0).round() as u32;
-        let packed = light.map(|c| {
-            [
-                part(c.red / brightest) | part(c.green / brightest) << 16,
-                part(c.blue / brightest) | part(c.alpha) << 16,
-            ]
-        });
-        Self { packed, brightest }
+        Self { packed: light.map(|c| pack_colour(c, brightest)), brightest }
     }
+}
+
+/// One colour packed as a piece holds it, against `brightest`.
+pub(crate) fn pack_colour(c: LinearRgba, brightest: f32) -> [u32; 2] {
+    let part = |n: f32| (n.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    let b = brightest.max(1e-6);
+    [part(c.red / b) | part(c.green / b) << 16, part(c.blue / b) | part(c.alpha) << 16]
+}
+
+/// A strip point's colour: sRGB red, green and blue and a straight alpha, a byte each.
+pub(crate) fn pack_point(c: LinearRgba) -> u32 {
+    let [r, g, b, _] = Color::from(LinearRgba { alpha: 1.0, ..c }).to_srgba().to_u8_array();
+    let a = (c.alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16 | a << 24
 }
 
 pub(crate) fn pack_frame(columns: u32, rows: u32, frame: u32) -> u32 {
@@ -352,14 +370,14 @@ impl Pieces<'_> {
         self.texels.push([signed(q.x) | signed(q.y) << 16, signed(q.z) | frame << 16, colour[0], colour[1]]);
     }
 
-    pub(crate) fn point(&mut self, left: Vec3, right: Vec3, along: f32, alpha: f32) {
+    pub(crate) fn point(&mut self, left: Vec3, right: Vec3, along: f32, colour: u32) {
         for at in [left, right] {
             self.low = self.low.min(at.into());
             self.high = self.high.max(at.into());
         }
         self.count += 1;
         self.texels.push([left.x.to_bits(), left.y.to_bits(), left.z.to_bits(), along.to_bits()]);
-        self.texels.push([right.x.to_bits(), right.y.to_bits(), right.z.to_bits(), alpha.to_bits()]);
+        self.texels.push([right.x.to_bits(), right.y.to_bits(), right.z.to_bits(), colour]);
     }
 }
 

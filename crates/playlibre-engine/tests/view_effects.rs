@@ -454,3 +454,104 @@ fn scripts_can_blur_the_view() {
     assert_eq!(blur_look(&tree).unwrap().widest, 12.0);
     assert_eq!(playlibre_engine::sun_rays::rays_look(&tree).unwrap().intensity, 0.5);
 }
+
+#[test]
+fn effects_follow_their_curves() {
+    use bevy::math::Vec3 as V;
+    use playlibre_engine::effects::{colour_curve, number_curve, sample_number};
+    use playlibre_engine::view_effects::trail_look;
+    let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+    rt.run(
+        "fx",
+        r#"
+        local p = Instance.new("Part", workspace)
+        local e = Instance.new("ParticleEmitter", p)
+        e.Color = ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1))
+        e.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 1),
+            NumberSequenceKeypoint.new(0.2, 0),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        e.Size = NumberSequence.new(1, 3)
+        assert(typeof(e.Color) == "ColorSequence" and #e.Color.Keypoints == 2)
+        assert(e.Color.Keypoints[2].Value == Color3.new(0, 0, 1))
+        assert(#e.Transparency.Keypoints == 3 and e.Size.Keypoints[2].Value == 3)
+        local plain = Instance.new("ParticleEmitter", p)
+        plain.Name = "Plain"
+        plain.Color = ColorSequence.new(Color3.new(0, 1, 0))
+        assert(plain.Color.Keypoints[1].Value == Color3.new(0, 1, 0))
+        local t = Instance.new("Trail", p)
+        t.Transparency = NumberSequence.new(0, 1)
+        t.WidthScale = NumberSequence.new(1, 0)
+        t.LightEmission = 1
+        t.FaceCamera = true
+        t.MaxLength = 5
+        "#,
+    )
+    .unwrap();
+    let tree = rt.tree().borrow();
+    let part = tree.find_first_child(tree.workspace(), "Part").unwrap().unwrap();
+    let e = tree.find_first_child(part, "ParticleEmitter").unwrap().unwrap();
+    assert_eq!(tree.get_color(e, Property::Color), Some(Color3::new(1.0, 0.0, 0.0)));
+    let colours = colour_curve(&tree, e, "Color", V::ONE);
+    assert_eq!(colours.last().unwrap().1, V::new(0.0, 0.0, 1.0));
+    let see = number_curve(&tree, e, "Transparency", 0.0);
+    assert!((sample_number(&see, 0.1) - 0.5).abs() < 1e-5 && (sample_number(&see, 0.6) - 0.5).abs() < 1e-5);
+    assert_eq!(sample_number(&number_curve(&tree, e, "Size", 0.0), 0.5), 2.0);
+    let plain = tree.find_first_child(part, "Plain").unwrap().unwrap();
+    assert_eq!(colour_curve(&tree, plain, "Color", V::ONE)[0].1, V::new(0.0, 1.0, 0.0));
+
+    let trail = tree.find_first_child(part, "Trail").unwrap().unwrap();
+    let look = trail_look(&tree, trail);
+    assert!(look.additive && look.face_camera && look.max_length == 5.0);
+    assert_eq!(sample_number(&look.width, 0.25), 0.75);
+    assert!(look.colour_at(0.0).alpha == 1.0 && look.colour_at(1.0).alpha == 0.0);
+}
+
+#[test]
+fn particles_leave_their_shapes_the_right_way() {
+    use bevy::math::Vec3 as V;
+    use playlibre_engine::effects::{Emission, Source};
+    let mut seed = 7u32;
+    let mut r = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let half = V::new(2.0, 1.0, 3.0);
+    let sphere = Emission { source: Source::Sphere, way: 1.0, surface: true, partial: 1.0 };
+    for _ in 0..50 {
+        let (at, out) = sphere.start(half, V::Y, &mut r);
+        assert!(((at / half).length() - 1.0).abs() < 1e-4, "{at}");
+        assert!(at.dot(out) > 0.0 && (out.length() - 1.0).abs() < 1e-4);
+    }
+    let inward = Emission { way: -1.0, ..sphere };
+    let (at, out) = inward.start(half, V::Y, &mut r);
+    assert!(at.dot(out) < 0.0);
+    let disc = Emission { source: Source::Disc, way: 1.0, surface: false, partial: 0.5 };
+    for _ in 0..50 {
+        let (at, out) = disc.start(V::ONE, V::Y, &mut r);
+        assert!(at.y.abs() < 1e-5 && out.y.abs() < 1e-5);
+        assert!((0.5 - 1e-4..=1.0 + 1e-4).contains(&at.length()), "{at}");
+    }
+    let face = Emission { surface: true, ..Emission::BOX };
+    let (at, out) = face.start(half, V::NEG_Z, &mut r);
+    assert_eq!((at.z, out), (-3.0, V::NEG_Z));
+}
+
+#[test]
+fn trails_keep_to_their_longest() {
+    use bevy::math::Vec3 as V;
+    use playlibre_engine::view_effects::{TrailHistory, trail_edges};
+    let mut trail = TrailHistory::default();
+    for i in 0..40 {
+        let x = i as f32 * 0.5;
+        trail.record_within(i as f32 * 0.1, V::new(x, 0.0, 0.0), V::new(x, 1.0, 0.0), 100.0, 0.1, 5.0);
+    }
+    let strip: Vec<_> = trail.strip_run(4.0, 100.0).collect();
+    let length = strip.last().unwrap().3 - strip[0].3;
+    assert!((4.5..=5.5).contains(&length), "{length}");
+    let (a, b) = trail_edges(V::ZERO, V::Y * 2.0, 0.5, V::X, None);
+    assert_eq!((a, b), (V::new(0.0, 0.5, 0.0), V::new(0.0, 1.5, 0.0)));
+    let (a, b) = trail_edges(V::ZERO, V::Y * 2.0, 1.0, V::X, Some(V::new(0.0, 10.0, 0.0)));
+    assert!((a.y - 1.0).abs() < 1e-5 && (b.y - 1.0).abs() < 1e-5 && (a - b).length() > 1.99);
+}
