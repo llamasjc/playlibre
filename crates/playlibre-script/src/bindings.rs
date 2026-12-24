@@ -407,17 +407,47 @@ impl ScriptTime {
 }
 
 /// Each script's running time, by its key.
-type ScriptTimes = foldhash::HashMap<usize, Rc<ScriptTime>>;
+#[derive(Default)]
+pub(crate) struct ScriptTimes {
+    by_key: foldhash::HashMap<usize, Rc<ScriptTime>>,
+    done: foldhash::HashMap<Rc<str>, (f64, u64)>,
+    tidy_at: usize,
+}
+
+impl ScriptTimes {
+    fn tidy(&mut self) {
+        let done = &mut self.done;
+        self.by_key.retain(|_, time| {
+            let used = Rc::strong_count(time) > 1 || Rc::strong_count(&time.name) > 1;
+            if !used {
+                let total = done.entry(time.name.clone()).or_default();
+                total.0 += time.seconds.get();
+                total.1 += time.runs.get();
+            }
+            used
+        });
+        self.tidy_at = (self.by_key.len() * 2).max(1024);
+    }
+
+    pub(crate) fn each(&self) -> impl Iterator<Item = (&Rc<str>, f64, u64)> {
+        let now = self.by_key.values().map(|t| (&t.name, t.seconds.get(), t.runs.get()));
+        now.chain(self.done.iter().map(|(name, (seconds, runs))| (name, *seconds, *runs)))
+    }
+}
 
 /// Where the running time of `script` is added up.
 fn time_of(host: &Host, script: &Rc<str>) -> Rc<ScriptTime> {
-    host.script_time
-        .borrow_mut()
-        .entry(Rc::as_ptr(script).cast::<u8>() as usize)
-        .or_insert_with(|| {
-            Rc::new(ScriptTime { name: script.clone(), seconds: Cell::new(0.0), runs: Cell::new(0) })
-        })
-        .clone()
+    let mut times = host.script_time.borrow_mut();
+    let key = Rc::as_ptr(script).cast::<u8>() as usize;
+    if let Some(time) = times.by_key.get(&key) {
+        return time.clone();
+    }
+    if times.by_key.len() >= times.tidy_at {
+        times.tidy();
+    }
+    let time = Rc::new(ScriptTime { name: script.clone(), seconds: Cell::new(0.0), runs: Cell::new(0) });
+    times.by_key.insert(key, time.clone());
+    time
 }
 
 impl Host {

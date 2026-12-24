@@ -1538,10 +1538,10 @@ impl ScriptRuntime {
     pub fn script_times(&self) -> Vec<(String, f64, u64)> {
         let mut merged: foldhash::HashMap<Rc<str>, (f64, u64)> = Default::default();
         for lua in self.vms() {
-            for time in bindings::host(&lua).script_time.borrow().values() {
-                let entry = merged.entry(time.name.clone()).or_default();
-                entry.0 += time.seconds.get();
-                entry.1 += time.runs.get();
+            for (name, seconds, runs) in bindings::host(&lua).script_time.borrow().each() {
+                let entry = merged.entry(name.clone()).or_default();
+                entry.0 += seconds;
+                entry.1 += runs;
             }
         }
         let mut out: Vec<(String, f64, u64)> =

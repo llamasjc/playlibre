@@ -311,6 +311,18 @@ fn a_script_in_two_places_is_listed_once_with_all_its_time() {
 }
 
 #[test]
+fn thousands_of_short_runs_keep_their_time() {
+    let rt = runtime();
+    for _ in 0..5000 {
+        rt.run("short", "local _ = 1").unwrap();
+    }
+    let times = rt.script_times();
+    let short: Vec<_> = times.iter().filter(|(name, ..)| name == "short").collect();
+    assert_eq!(short.len(), 1, "{times:?}");
+    assert_eq!(short[0].2, 5000, "{times:?}");
+}
+
+#[test]
 fn the_newer_frame_events_come_in_order_with_the_frame_time() {
     let rt = runtime();
     run(
