@@ -9,6 +9,12 @@ use crate::{
     serializer::CompressionType,
 };
 
+thread_local! {
+    // PlayLibre's change: setting one up took longer than unpacking most chunks.
+    static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const ZSTD_MAGIC_NUMBER: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 
 /// The most bytes one chunk may unpack to. The biggest real places have
@@ -58,7 +64,13 @@ impl Chunk {
 
             if compressed_data.starts_with(ZSTD_MAGIC_NUMBER) {
                 log::trace!("ZSTD compression");
-                zstd::bulk::decompress(&compressed_data, header.len as usize)?
+                DECOMPRESSOR.with_borrow_mut(|kept| {
+                    let decompressor = match kept {
+                        Some(d) => d,
+                        None => kept.insert(zstd::bulk::Decompressor::new()?),
+                    };
+                    decompressor.decompress(&compressed_data, header.len as usize)
+                })?
             } else {
                 log::trace!("LZ4 compression");
                 if header.len as usize > compressed_data.len().saturating_mul(MAX_LZ4_RATIO) + 64 {
