@@ -1747,10 +1747,16 @@ fn make_service(lua: &Lua, name: &'static str) -> mlua::Result<Table> {
                 lua,
                 &t,
                 GET_TEXT_SIZE,
-                |_, (text, size, _font, frame): (String, Option<f32>, Value, Value)| {
+                |_, (text, size, font, frame): (String, Option<f32>, Value, Value)| {
+                    let font = match &font {
+                        Value::String(s) => s.to_string_lossy(),
+                        Value::UserData(u) => mlua::ObjectLike::get::<String>(u, "Name").unwrap_or_default(),
+                        Value::Table(t) => t.get::<String>("Name").unwrap_or_default(),
+                        _ => String::new(),
+                    };
                     let size = size.unwrap_or(14.0).max(1.0);
                     let width = crate::types::as_vector2(&frame).map(|f| f.x).unwrap_or(f32::INFINITY);
-                    let (w, h) = crate::measure_text(&text, size, width);
+                    let (w, h) = crate::measure_text(&text, size, width, &font);
                     Ok(LuaVector2(Vec2::new(w.ceil(), h.ceil())))
                 },
             )?;

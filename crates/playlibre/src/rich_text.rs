@@ -19,6 +19,35 @@ struct Style {
     small_caps: bool,
     face: Face,
     mark: Option<Color32>,
+    stroke: Option<TagStroke>,
+}
+
+/// The outline a `<stroke>` tag gives its text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TagStroke {
+    pub colour: Color32,
+    pub width: f32,
+    /// The width is a share of the text's size.
+    pub scaled: bool,
+    pub square: bool,
+}
+
+/// Splits `job`'s sections so that the letters after the first `most` have
+/// their own, and gives back the first of those.
+pub fn split_after(job: &mut LayoutJob, strokes: &mut Vec<Option<TagStroke>>, most: usize) -> usize {
+    let Some((at, _)) = job.text.char_indices().nth(most) else { return usize::MAX };
+    let at = egui::text::ByteIndex(at);
+    let Some(i) = job.sections.iter().position(|s| s.byte_range.end > at) else { return usize::MAX };
+    if job.sections[i].byte_range.start >= at {
+        return i;
+    }
+    let mut rest = job.sections[i].clone();
+    job.sections[i].byte_range.end = at;
+    rest.byte_range.start = at;
+    rest.leading_space = 0.0;
+    job.sections.insert(i + 1, rest);
+    strokes.insert(i + 1, strokes[i]);
+    i + 1
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -151,6 +180,19 @@ pub fn plain_job(text: &str, size: f32, face: Face, colour: Color32, width: f32)
 /// at `width`; `scale` is how many screen points a GUI pixel is (for sizes
 /// the tags give).
 pub fn job(text: &str, size: f32, face: Face, colour: Color32, width: f32, scale: f32) -> LayoutJob {
+    job_and_strokes(text, size, face, colour, width, scale).0
+}
+
+/// [`job`], and the outline of each of its sections.
+pub fn job_and_strokes(
+    text: &str,
+    size: f32,
+    face: Face,
+    colour: Color32,
+    width: f32,
+    scale: f32,
+) -> (LayoutJob, Vec<Option<TagStroke>>) {
+    let mut strokes = Vec::new();
     let mut job = LayoutJob {
         wrap: egui::text::TextWrapping { max_width: width, ..Default::default() },
         ..Default::default()
@@ -165,6 +207,7 @@ pub fn job(text: &str, size: f32, face: Face, colour: Color32, width: f32, scale
         small_caps: false,
         face,
         mark: None,
+        stroke: None,
     };
     let mut stack: Vec<(String, Style)> = Vec::new();
     let mut style = base;
@@ -186,7 +229,9 @@ pub fn job(text: &str, size: f32, face: Face, colour: Color32, width: f32, scale
                         stack.truncate(at);
                     }
                 }
-                Tag::Break => push(&mut job, "\n", style),
+                Tag::Break => {
+                    push(&mut job, &mut strokes, "\n", style);
+                }
                 Tag::Open(name, attrs) => {
                     stack.push((name.clone(), style));
                     apply(&mut style, &name, &attrs, base, scale);
@@ -200,15 +245,14 @@ pub fn job(text: &str, size: f32, face: Face, colour: Color32, width: f32, scale
         // Plain text up to the next tag.
         let first = rest.chars().next().map_or(1, char::len_utf8);
         let next = rest[first..].find('<').map_or(rest.len(), |i| i + first);
-        push(&mut job, &unescape(&rest[..next]), style);
+        push(&mut job, &mut strokes, &unescape(&rest[..next]), style);
         rest = &rest[next..];
     }
-    job
+    (job, strokes)
 }
 
-/// `text` without its tags (for measuring and for plain uses).
-#[cfg(test)]
-fn plain(text: &str) -> String {
+/// `text` without its tags.
+pub fn plain(text: &str) -> String {
     job(text, 14.0, Face::default(), Color32::WHITE, f32::INFINITY, 1.0).text
 }
 
@@ -274,6 +318,21 @@ fn apply(style: &mut Style, name: &str, attrs: &[(String, String)], base: Style,
         "s" => style.strike = true,
         "uc" | "uppercase" => style.upper = true,
         "sc" | "smallcaps" => style.small_caps = true,
+        "stroke" => {
+            let find = |names: &[&str]| {
+                attrs.iter().find(|(k, _)| names.contains(&k.as_str())).map(|(_, v)| v.trim())
+            };
+            let number = |names: &[&str]| find(names).and_then(|v| v.parse::<f32>().ok());
+            let clear = number(&["transparency", "tr"]).unwrap_or(0.0).clamp(0.0, 1.0);
+            let c = find(&["color"]).and_then(self::colour).unwrap_or(Color32::BLACK);
+            let alpha = ((1.0 - clear) * 255.0).round() as u8;
+            style.stroke = Some(TagStroke {
+                colour: Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                width: number(&["thickness", "th"]).unwrap_or(1.0).max(0.0),
+                scaled: find(&["sizing"]) == Some("scaled"),
+                square: find(&["joins"]) == Some("miter"),
+            });
+        }
         "mark" => {
             let alpha = attrs
                 .iter()
@@ -366,7 +425,28 @@ fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn push(job: &mut LayoutJob, text: &str, style: Style) {
+fn push(job: &mut LayoutJob, strokes: &mut Vec<Option<TagStroke>>, text: &str, style: Style) {
+    // (Text added after some of the same look joins its section, whatever its outline.)
+    let mut own = LayoutJob::default();
+    write(&mut own, text, style);
+    let start = job.text.len();
+    job.text.push_str(&own.text);
+    for mut s in own.sections {
+        s.byte_range = egui::text::ByteIndex(s.byte_range.start.0 + start)
+            ..egui::text::ByteIndex(s.byte_range.end.0 + start);
+        match job.sections.last_mut() {
+            Some(last) if last.format == s.format && strokes.last() == Some(&style.stroke) => {
+                last.byte_range.end = s.byte_range.end;
+            }
+            _ => {
+                job.sections.push(s);
+                strokes.push(style.stroke);
+            }
+        }
+    }
+}
+
+fn write(job: &mut LayoutJob, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }
@@ -422,6 +502,16 @@ fn small_caps_run(job: &mut LayoutJob, run: &str, lower: bool, format: &TextForm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_tags_outline_their_text() {
+        let text = "won <stroke color=\"#00A2FF\" th=\"2\" transparency=\"0.5\" joins=\"miter\">25</stroke>!";
+        let (j, strokes) = job_and_strokes(text, 14.0, Face::default(), Color32::WHITE, f32::INFINITY, 1.0);
+        assert_eq!((j.text.as_str(), j.sections.len()), ("won 25!", 3));
+        let s = strokes[1].unwrap();
+        assert_eq!((s.width, s.scaled, s.square, s.colour.a()), (2.0, false, true, 128));
+        assert!(strokes[0].is_none() && strokes[2].is_none());
+    }
 
     #[test]
     fn tags_go_and_their_looks_stay() {

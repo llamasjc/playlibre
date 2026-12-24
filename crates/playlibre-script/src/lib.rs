@@ -125,10 +125,11 @@ impl DragPhase {
 pub type SavedData =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>;
 
-/// Measures GUI text: the text, its size in points and the width it wraps
-/// at, giving how wide and tall it is. The app hands in the one its GUI
+/// Measures GUI text: the text, its size in points, the width it wraps at
+/// and its font (an `Enum.Font` name, or a weight, style and family), giving
+/// how wide and tall it is. The app hands in the one its GUI
 /// draws with, so `TextService:GetTextSize` matches what players see.
-pub type TextMeasure = fn(&str, f32, f32) -> (f32, f32);
+pub type TextMeasure = fn(&str, f32, f32, &str) -> (f32, f32);
 
 static TEXT_MEASURE: std::sync::OnceLock<TextMeasure> = std::sync::OnceLock::new();
 
@@ -140,7 +141,7 @@ pub fn set_text_measure(measure: TextMeasure) {
 /// How big `text` is at `size`, wrapped at `width`: with the app's measure
 /// if it gave one, or estimated (half a point of width a character, wrapped
 /// at spaces, one `size` a line).
-pub(crate) fn measure_text(text: &str, size: f32, width: f32) -> (f32, f32) {
+pub(crate) fn measure_text(text: &str, size: f32, width: f32, font: &str) -> (f32, f32) {
     if text.is_empty() {
         return (0.0, size);
     }
@@ -149,7 +150,7 @@ pub(crate) fn measure_text(text: &str, size: f32, width: f32) -> (f32, f32) {
         if parallel::active() {
             parallel::forbid("measuring text");
         }
-        return measure(text, size, width);
+        return measure(text, size, width, font);
     }
     let char_width = size * 0.5;
     let max_chars = if width.is_finite() && width > 0.0 {

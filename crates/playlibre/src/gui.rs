@@ -192,26 +192,35 @@ pub fn scroll_axes(tree: &InstanceTree, id: InstanceId) -> (bool, bool) {
 /// children along the axes AutomaticCanvasSize names (X 1, Y 2, XY 3), and
 /// never smaller than the frame.
 pub fn canvas_size(tree: &InstanceTree, id: InstanceId, frame: Rect, k: f32) -> egui::Vec2 {
-    let canvas = res2(udim2(tree, id, Property::CanvasSize), Vec2::new(frame.width(), frame.height()), k);
-    let mut canvas = egui::vec2(canvas.x, canvas.y);
     let axes = extra_enum(tree, id, "AutomaticCanvasSize").unwrap_or(0);
-    if axes != 0 {
-        let origin = Rect::from_min_size(Pos2::ZERO, frame.size());
-        let inner = padded(tree, id, origin, k);
-        let pad = origin.max - inner.max;
-        let mut extent = egui::vec2(0.0, 0.0);
-        for (_, _, r) in arrange_unsorted(tree, id, origin, k).iter() {
-            extent.x = extent.x.max(r.max.x + pad.x);
-            extent.y = extent.y.max(r.max.y + pad.y);
-        }
-        if axes & 1 != 0 {
-            canvas.x = canvas.x.max(extent.x);
-        }
-        if axes & 2 != 0 {
-            canvas.y = canvas.y.max(extent.y);
-        }
+    let canvas = res2(udim2(tree, id, Property::CanvasSize), Vec2::new(frame.width(), frame.height()), k);
+    let fixed = egui::vec2(canvas.x, canvas.y).max(frame.size());
+    if axes == 0 {
+        return fixed;
     }
-    egui::vec2(canvas.x.max(frame.width()), canvas.y.max(frame.height()))
+    let bar = tree.get_number(id, Property::ScrollBarThickness).unwrap_or(12.0) as f32 * k;
+    let (sideways, upright) = scroll_axes(tree, id);
+    let inset = |name: &str, shows: bool| match extra_enum(tree, id, name) {
+        Some(2) => bar,
+        Some(1) if shows => bar,
+        _ => 0.0,
+    };
+    let measure = |canvas: egui::Vec2| {
+        // The scroll bars that show leave less room for what's inside.
+        let taken = egui::vec2(
+            inset("VerticalScrollBarInset", upright && canvas.y > frame.height() + 0.5),
+            inset("HorizontalScrollBarInset", sideways && canvas.x > frame.width() + 0.5),
+        );
+        let origin = Rect::from_min_size(Pos2::ZERO, (frame.size() - taken).max(egui::Vec2::ZERO));
+        let size = Vec2::new(origin.width(), origin.height());
+        let held = held(tree, id, size, (false, false), Vec2::new(f32::INFINITY, f32::INFINITY), k);
+        egui::vec2(
+            if axes & 1 != 0 { fixed.x.max(held.x + taken.x) } else { fixed.x },
+            if axes & 2 != 0 { fixed.y.max(held.y + taken.y) } else { fixed.y },
+        )
+    };
+    let first = measure(fixed);
+    if first == fixed { first } else { measure(first) }
 }
 
 /// The space the reference platform's top bar takes at the top of the screen, in pixels.
@@ -561,41 +570,15 @@ fn arrange_now(
     rect: Rect,
     k: f32,
 ) -> Vec<(InstanceId, ClassKind, Rect)> {
+    let start = rect.min.to_vec2();
     let rect = padded(tree, parent, rect, k);
-    let mut items: Vec<(InstanceId, ClassKind)> = tree
-        .children(parent)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|&c| Some((c, tree.class(c).ok()?)))
-        .filter(|(c, class)| class.is_gui_object() && tree.get_bool(*c, Property::Visible) != Some(false))
-        .collect();
+    let mut items = shown_in(tree, parent);
     if let Some(grid) = child_of_class(tree, parent, ClassKind::UIGridLayout) {
         by_layout_order(tree, grid, &mut items);
         let parent_size = Vec2::new(rect.width(), rect.height());
-        let cell = res2(udim2(tree, grid, Property::CellSize), parent_size, k);
-        let gap = res2(udim2(tree, grid, Property::CellPadding), parent_size, k);
-        let cell = at_ratio(tree, grid, Vec2::new(cell.x.max(0.0), cell.y.max(0.0)), parent_size);
+        let Grid { cell, gap, rows_first, per_line, cols, rows, block } =
+            Grid::of(tree, grid, items.len(), parent_size, rect.size(), k);
         let (cw, ch) = (cell.x, cell.y);
-        let rows_first = tree.get_enum(grid, Property::FillDirection)
-            != Some(playlibre_instance::EnumValue::FillDirection(
-                playlibre_instance::FillDirection::Vertical,
-            ));
-        // How many cells fit along the direction being filled (at least one).
-        let fit =
-            |span: f32, size: f32, gap: f32| (((span + gap) / (size + gap).max(1.0)).floor() as usize).max(1);
-        let mut per_line =
-            if rows_first { fit(rect.width(), cw, gap.x) } else { fit(rect.height(), ch, gap.y) };
-        if let Some(most) = extra_number(tree, grid, "FillDirectionMaxCells").filter(|n| *n >= 1.0) {
-            per_line = per_line.min(most as usize);
-        }
-        let count = items.len();
-        let lines = count.div_ceil(per_line).max(1);
-        let used = count.min(per_line);
-        let (cols, rows) = if rows_first { (used, lines) } else { (lines, used) };
-        let block = egui::vec2(
-            cols as f32 * (cw + gap.x) - if cols > 0 { gap.x } else { 0.0 },
-            rows as f32 * (ch + gap.y) - if rows > 0 { gap.y } else { 0.0 },
-        );
         let place = |align: Option<i64>, free: f32| match align {
             Some(0) => free / 2.0,
             Some(2) => free,
@@ -621,13 +604,21 @@ fn arrange_now(
                 }
                 let min =
                     Pos2::new(origin.x + col as f32 * (cw + gap.x), origin.y + row as f32 * (ch + gap.y));
-                (c, class, Rect::from_min_size(min, egui::vec2(cw, ch)))
+                let size = limited(tree, c, cell, parent_size, k);
+                (c, class, Rect::from_min_size(min, egui::vec2(size.x.max(0.0), size.y.max(0.0))))
             })
             .collect();
+    }
+    if let Some(cells) = table_cells(tree, parent) {
+        let at = |c| cells.iter().find(|(id, _)| *id == c).map(|(_, r)| moved(*r, start));
+        return items.into_iter().filter_map(|(c, class)| Some((c, class, at(c)?))).collect();
     }
     let Some(list) = child_of_class(tree, parent, ClassKind::UIListLayout) else {
         return items.into_iter().map(|(c, class)| (c, class, layout(tree, c, rect, k))).collect();
     };
+    if stands_for(tree, list, "UITableLayout") {
+        return Table::of(tree, parent, list, rect.size(), k).place(rect);
+    }
     let flow = Flow::of(tree, list, rect.size(), k);
     by_layout_order(tree, list, &mut items);
     let parent_size = Vec2::new(rect.width(), rect.height());
@@ -638,7 +629,7 @@ fn arrange_now(
             (c, class, egui::vec2(size.x.max(0.0), size.y.max(0.0)))
         })
         .collect();
-    if matches!(extra(tree, list, "ClassName"), Some(PropertyValue::String(c)) if c == "UIPageLayout") {
+    if stands_for(tree, list, "UIPageLayout") {
         let at = extra_number(tree, list, "PageAt").unwrap_or(0.0);
         let step = flow.along(rect.size()) + flow.gap;
         return sized
@@ -653,9 +644,10 @@ fn arrange_now(
             .collect();
     }
     let sizes: Vec<egui::Vec2> = sized.iter().map(|(_, _, s)| *s).collect();
-    let flex: Vec<FlexItem> = sized.iter().map(|(c, _, _)| FlexItem::of(tree, *c)).collect();
+    let flex: Vec<FlexItem> = sized.iter().map(|(c, _, _)| FlexItem::of(tree, *c, k)).collect();
     if flow.flexes() || flex.iter().any(|f| f.set) {
-        let boxes = flow.flex(&sizes, &flex, rect.size());
+        let across = |i: usize, along: f32| across_at(tree, sized[i].0, along, &flow, parent_size, k);
+        let boxes = flow.flex(&sizes, &flex, &across, rect.size()).0;
         return sized
             .into_iter()
             .zip(boxes)
@@ -668,6 +660,202 @@ fn arrange_now(
         .zip(spots)
         .map(|((c, class, size), at)| (c, class, Rect::from_min_size(rect.min + at, size)))
         .collect()
+}
+
+/// Whether a list layout was made as the layout class `name`.
+fn stands_for(tree: &InstanceTree, list: InstanceId, name: &str) -> bool {
+    matches!(extra(tree, list, "ClassName"), Some(PropertyValue::String(c)) if c == name)
+}
+
+type Cells = std::rc::Rc<[(InstanceId, Rect)]>;
+
+thread_local! {
+    /// Where the cells of each table's rows go in their row.
+    static CELLS: std::cell::RefCell<foldhash::HashMap<InstanceId, Cells>> =
+        std::cell::RefCell::new(foldhash::HashMap::default());
+}
+
+/// The cells of `row`, when it is a row (or column) of a table.
+fn table_cells(tree: &InstanceTree, row: InstanceId) -> Option<Cells> {
+    let table = tree.parent(row).ok().flatten()?;
+    let list = child_of_class(tree, table, ClassKind::UIListLayout)?;
+    if !stands_for(tree, list, "UITableLayout") {
+        return None;
+    }
+    CELLS.with_borrow(|c| c.get(&row).cloned())
+}
+
+/// A table layout: the GUI objects beside it are its rows, and theirs its
+/// cells (columns and their cells with MajorAxis ColumnMajor). Cells in a
+/// row are as tall as its tallest, and in a column as wide as its widest.
+struct Table {
+    lines: Vec<(InstanceId, ClassKind)>,
+    cells: Vec<Vec<InstanceId>>,
+    /// Column widths and row heights.
+    widths: Vec<f32>,
+    heights: Vec<f32>,
+    gap: Vec2,
+    columns: bool,
+    align: (i64, i64),
+    room: Vec2,
+    k: f32,
+    block: egui::Vec2,
+}
+
+impl Table {
+    fn of(tree: &InstanceTree, parent: InstanceId, list: InstanceId, room: egui::Vec2, k: f32) -> Table {
+        let room = Vec2::new(room.x, room.y);
+        let columns = extra_enum(tree, list, "MajorAxis") == Some(1);
+        let gap = match extra(tree, list, "Padding") {
+            Some(&PropertyValue::UDim2(u)) => res2(u, room, k),
+            _ => Vec2::ZERO,
+        };
+        let mut lines = shown_in(tree, parent);
+        by_layout_order(tree, list, &mut lines);
+        let cells: Vec<Vec<InstanceId>> = lines
+            .iter()
+            .map(|(line, _)| {
+                let mut cells = shown_in(tree, *line);
+                by_layout_order(tree, list, &mut cells);
+                cells.into_iter().map(|(c, _)| c).collect()
+            })
+            .collect();
+        let most = cells.iter().map(Vec::len).max().unwrap_or(0);
+        let (cols, rows) = if columns { (lines.len(), most) } else { (most, lines.len()) };
+        let long =
+            |sizes: &[f32], gap: f32| sizes.iter().sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
+        let share = |on: &str, span: f32, gap: f32, n: usize| {
+            (extra_bool(tree, list, on, false) && n > 0)
+                .then(|| ((span - gap * (n - 1) as f32) / n as f32).max(0.0))
+        };
+        let wide = share("FillEmptySpaceColumns", room.x, gap.x, cols);
+        let tall = share("FillEmptySpaceRows", room.y, gap.y, rows);
+        let mut widths = vec![wide.unwrap_or(0.0); cols];
+        let mut heights = vec![tall.unwrap_or(0.0); rows];
+        for (i, line) in cells.iter().enumerate() {
+            for (j, &cell) in line.iter().enumerate() {
+                let (col, row) = if columns { (i, j) } else { (j, i) };
+                let mut size = size_in(tree, cell, room, k);
+                size = Vec2::new(wide.unwrap_or(size.x), tall.unwrap_or(size.y));
+                let size = constrained(tree, cell, size, room, k);
+                widths[col] = widths[col].max(size.x);
+                heights[row] = heights[row].max(size.y);
+            }
+        }
+        let block = egui::vec2(long(&widths, gap.x), long(&heights, gap.y));
+        let align = |name| extra_enum(tree, list, name).unwrap_or(1);
+        let align = (align("HorizontalAlignment"), align("VerticalAlignment"));
+        let table = Table { lines, cells, widths, heights, gap, columns, align, room, k, block };
+        CELLS.with_borrow_mut(|kept| {
+            if kept.len() > 4096 {
+                kept.clear();
+            }
+            for (i, (line, _)) in table.lines.iter().enumerate() {
+                kept.insert(*line, table.cells_of(tree, i));
+            }
+        });
+        table
+    }
+
+    fn starts(sizes: &[f32], gap: f32) -> Vec<f32> {
+        let next = |at: &mut f32, size: &f32| {
+            let start = *at;
+            *at += size + gap;
+            Some(start)
+        };
+        sizes.iter().scan(0.0, next).collect()
+    }
+
+    fn cells_of(&self, tree: &InstanceTree, line: usize) -> Cells {
+        let (sizes, gap) =
+            if self.columns { (&self.heights, self.gap.y) } else { (&self.widths, self.gap.x) };
+        let starts = Table::starts(sizes, gap);
+        self.cells[line]
+            .iter()
+            .enumerate()
+            .map(|(j, &cell)| {
+                let (at, size) = if self.columns {
+                    (egui::vec2(0.0, starts[j]), Vec2::new(self.widths[line], sizes[j]))
+                } else {
+                    (egui::vec2(starts[j], 0.0), Vec2::new(sizes[j], self.heights[line]))
+                };
+                let size = limited(tree, cell, size, self.room, self.k);
+                (cell, Rect::from_min_size(at.to_pos2(), egui::vec2(size.x.max(0.0), size.y.max(0.0))))
+            })
+            .collect()
+    }
+
+    fn place(self, rect: Rect) -> Vec<(InstanceId, ClassKind, Rect)> {
+        let place = |align: i64, free: f32| match align {
+            0 => free / 2.0,
+            2 => free,
+            _ => 0.0,
+        };
+        let free = rect.size() - self.block;
+        let min = rect.min + egui::vec2(place(self.align.0, free.x), place(self.align.1, free.y));
+        let (xs, ys) = (Table::starts(&self.widths, self.gap.x), Table::starts(&self.heights, self.gap.y));
+        self.lines
+            .iter()
+            .enumerate()
+            .map(|(i, &(line, class))| {
+                let (at, size) = if self.columns {
+                    (egui::vec2(xs[i], 0.0), egui::vec2(self.widths[i], self.block.y))
+                } else {
+                    (egui::vec2(0.0, ys[i]), egui::vec2(self.block.x, self.heights[i]))
+                };
+                (line, class, Rect::from_min_size(min + at, size))
+            })
+            .collect()
+    }
+}
+
+/// How a grid layout splits a box into cells.
+struct Grid {
+    cell: Vec2,
+    gap: Vec2,
+    rows_first: bool,
+    per_line: usize,
+    cols: usize,
+    rows: usize,
+    /// How much room the cells take (AbsoluteContentSize).
+    block: egui::Vec2,
+}
+
+impl Grid {
+    /// `count` cells sized by `parent`, on lines as long as `room`.
+    fn of(
+        tree: &InstanceTree,
+        grid: InstanceId,
+        count: usize,
+        parent: Vec2,
+        room: egui::Vec2,
+        k: f32,
+    ) -> Grid {
+        let cell = res2(udim2(tree, grid, Property::CellSize), parent, k);
+        let gap = res2(udim2(tree, grid, Property::CellPadding), parent, k);
+        let cell = at_ratio(tree, grid, Vec2::new(cell.x.max(0.0), cell.y.max(0.0)), parent);
+        let rows_first = tree.get_enum(grid, Property::FillDirection)
+            != Some(playlibre_instance::EnumValue::FillDirection(
+                playlibre_instance::FillDirection::Vertical,
+            ));
+        let (span, size, space) = if rows_first { (room.x, cell.x, gap.x) } else { (room.y, cell.y, gap.y) };
+        // How many cells fit on a line (at least one): four quarters do,
+        // whatever the rounding.
+        let mut per_line = if span.is_finite() {
+            (((span + space) / (size + space).max(1.0) + 1e-3).floor() as usize).max(1)
+        } else {
+            count.max(1)
+        };
+        if let Some(most) = extra_number(tree, grid, "FillDirectionMaxCells").filter(|n| *n >= 1.0) {
+            per_line = per_line.min(most as usize);
+        }
+        let lines = count.div_ceil(per_line);
+        let used = count.min(per_line);
+        let (cols, rows) = if rows_first { (used, lines) } else { (lines, used) };
+        let long = |n: usize, size: f32, gap: f32| if n > 0 { n as f32 * (size + gap) - gap } else { 0.0 };
+        let block = egui::vec2(long(cols, cell.x, gap.x), long(rows, cell.y, gap.y));
+        Grid { cell, gap, rows_first, per_line, cols, rows, block }
+    }
 }
 
 /// How a list layout lines things up: which way it fills, the gap between
@@ -699,11 +887,27 @@ struct FlexItem {
     shrink: f32,
     /// Its own ItemLineAlignment (0 = the list's).
     line_align: i64,
+    /// The sizes its size constraint keeps it between.
+    limits: Option<(egui::Vec2, egui::Vec2)>,
+    /// The axes it sizes itself on (AutomaticSize).
+    auto: i64,
 }
 
 impl FlexItem {
-    fn of(tree: &InstanceTree, id: InstanceId) -> FlexItem {
-        let Some(item) = others_named(tree, id, "UIFlexItem").next() else { return FlexItem::default() };
+    fn of(tree: &InstanceTree, id: InstanceId, k: f32) -> FlexItem {
+        let limits = child_of_class(tree, id, ClassKind::UISizeConstraint).map(|c| {
+            let k = k * own_scale(tree, id);
+            let v = |p| {
+                let v = vec2(tree, c, p);
+                egui::vec2(v.x * k, v.y * k)
+            };
+            let lo = v(Property::MinSize);
+            (lo, v(Property::MaxSize).max(lo))
+        });
+        let auto = extra_enum(tree, id, "AutomaticSize").unwrap_or(0);
+        let Some(item) = others_named(tree, id, "UIFlexItem").next() else {
+            return FlexItem { limits, auto, ..Default::default() };
+        };
         // FlexMode: None = 0, Grow = 1, Shrink = 2, Fill = 3, Custom = 4.
         let (grow, shrink) = match extra_enum(tree, item, "FlexMode").unwrap_or(0) {
             1 => (1.0, 0.0),
@@ -720,7 +924,13 @@ impl FlexItem {
             grow,
             shrink,
             line_align: extra_enum(tree, item, "ItemLineAlignment").unwrap_or(0),
+            limits,
+            auto,
         }
+    }
+
+    fn within(&self, size: f32, axis: impl Fn(egui::Vec2) -> f32) -> f32 {
+        self.limits.map_or(size, |(lo, hi)| size.max(axis(lo)).min(axis(hi)))
     }
 }
 
@@ -731,9 +941,7 @@ impl Flow {
                 playlibre_instance::FillDirection::Horizontal,
             ));
         let span = if horizontal { room.x } else { room.y };
-        // Padding in scale needs a size to be a share of; a box still being
-        // measured (no size yet) has none.
-        let gap = res1(udim(tree, list, Property::Padding), if span.is_finite() { span } else { 0.0 }, k);
+        let gap = res1(udim(tree, list, Property::Padding), span, k);
         let h_align = extra_enum(tree, list, "HorizontalAlignment").unwrap_or(1);
         let v_align = extra_enum(tree, list, "VerticalAlignment").unwrap_or(1);
         let (along, across) = if horizontal { (h_align, v_align) } else { (v_align, h_align) };
@@ -766,13 +974,16 @@ impl Flow {
     /// their grow ratios (every item, under Fill), and shrink by their
     /// shrink ratios when the line is too long; what is left is spread by
     /// the Space modes. Across the line each item is aligned, or stretched,
-    /// by its own or the list's ItemLineAlignment.
+    /// by its own or the list's ItemLineAlignment. `across_at` measures an
+    /// item again once its length changed (wrapped text gets taller). Also
+    /// how much room the lines take.
     fn flex(
         &self,
         sizes: &[egui::Vec2],
         items: &[FlexItem],
+        across_at: &dyn Fn(usize, f32) -> f32,
         area: egui::Vec2,
-    ) -> Vec<(egui::Vec2, egui::Vec2)> {
+    ) -> (Vec<(egui::Vec2, egui::Vec2)>, egui::Vec2) {
         let place = |align: i64, free: f32| match align {
             0 => free / 2.0,
             2 => free,
@@ -792,54 +1003,71 @@ impl Flow {
         let lines = self.lines(sizes, room);
         let mut out = vec![(egui::Vec2::ZERO, egui::Vec2::ZERO); sizes.len()];
         let mut alongs: Vec<f32> = sizes.iter().map(|s| self.along(*s)).collect();
+        let fill = self.main_flex == 1;
+        let share = |i: usize, grows: bool| match (items[i].set, grows) {
+            (true, true) => items[i].grow,
+            (true, false) => items[i].shrink * self.along(sizes[i]),
+            (false, true) => f32::from(fill),
+            (false, false) => f32::from(fill) * self.along(sizes[i]),
+        };
         for line in &lines {
-            let free = room - self.length(&sizes[line.clone()]);
-            let fill = self.main_flex == 1;
-            if free > 0.0 {
-                let grow = |i: usize| {
-                    if items[i].set {
-                        items[i].grow
-                    } else if fill {
-                        1.0
-                    } else {
-                        0.0
-                    }
+            let spare = room - self.length(&sizes[line.clone()]);
+            if spare == 0.0 || !spare.is_finite() {
+                continue;
+            }
+            // An item stopped by its size constraint leaves its part to the others.
+            let mut open: Vec<usize> = line.clone().filter(|&i| share(i, spare > 0.0) > 0.0).collect();
+            let mut free = spare;
+            while !open.is_empty() && free * spare > 0.0 {
+                let total: f32 = open.iter().map(|&i| share(i, spare > 0.0)).sum();
+                let size = |i: usize| {
+                    let wants = self.along(sizes[i]) + free * share(i, spare > 0.0) / total;
+                    (wants, items[i].within(wants.max(0.0), |v| self.along(v)))
                 };
-                let total: f32 = line.clone().map(grow).sum();
-                if total > 0.0 {
-                    for i in line.clone() {
-                        alongs[i] += free * grow(i) / total;
+                let stopped: Vec<usize> = open
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let (wants, gets) = size(i);
+                        (wants - gets) * spare > 1e-3
+                    })
+                    .collect();
+                if stopped.is_empty() {
+                    for &i in &open {
+                        alongs[i] = size(i).1;
                     }
+                    break;
                 }
-            } else if free < 0.0 {
-                let shrink = |i: usize| {
-                    let r = if items[i].set {
-                        items[i].shrink
-                    } else if fill {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    r * self.along(sizes[i])
-                };
-                let total: f32 = line.clone().map(shrink).sum();
-                if total > 0.0 {
-                    for i in line.clone() {
-                        alongs[i] = (alongs[i] + free * shrink(i) / total).max(0.0);
-                    }
+                for &i in &stopped {
+                    alongs[i] = size(i).1;
                 }
+                for &i in &stopped {
+                    free -= alongs[i] - self.along(sizes[i]);
+                }
+                open.retain(|i| !stopped.contains(i));
             }
         }
-        // Across: one line has the whole box; several each have their tallest.
-        let mut crosses: Vec<f32> = if lines.len() == 1 {
-            vec![self.across(area)]
-        } else {
-            lines
-                .iter()
-                .map(|l| sizes[l.clone()].iter().map(|s| self.across(*s)).fold(0.0, f32::max))
-                .collect()
+        let grown = if self.horizontal { 2 } else { 1 };
+        let acrosses: Vec<f32> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if items[i].auto & grown != 0 && (alongs[i] - self.along(*s)).abs() > 0.01 {
+                    across_at(i, alongs[i])
+                } else {
+                    self.across(*s)
+                }
+            })
+            .collect();
+        let tallest: Vec<f32> =
+            lines.iter().map(|l| acrosses[l.clone()].iter().copied().fold(0.0, f32::max)).collect();
+        let line_length = |l: &std::ops::Range<usize>| {
+            alongs[l.clone()].iter().sum::<f32>() + self.gap * l.len().saturating_sub(1) as f32
         };
         let block = |c: &[f32]| c.iter().sum::<f32>() + self.gap * c.len().saturating_sub(1) as f32;
+        let content = self.vec(lines.iter().map(line_length).fold(0.0, f32::max), block(&tallest));
+        // Across: one line has the whole box; several each have their tallest.
+        let mut crosses: Vec<f32> = if lines.len() == 1 { vec![self.across(area)] } else { tallest };
         let mut cross_free = if lines.len() == 1 { 0.0 } else { self.across(area) - block(&crosses) };
         if self.cross_flex == 1 && cross_free > 0.0 {
             let each = cross_free / crosses.len() as f32;
@@ -848,23 +1076,23 @@ impl Flow {
         }
         let (mut cross_at, cross_gap) = spread(self.cross_flex, cross_free, lines.len(), self.across);
         for (line, cross) in lines.iter().zip(&crosses) {
-            let used: f32 =
-                line.clone().map(|i| alongs[i]).sum::<f32>() + self.gap * line.len().saturating_sub(1) as f32;
-            let (mut cursor, extra_gap) = spread(self.main_flex, room - used, line.len(), self.along);
+            let (mut cursor, extra_gap) =
+                spread(self.main_flex, room - line_length(line), line.len(), self.along);
             for i in line.clone() {
-                let mut across = self.across(sizes[i]);
+                let mut across = acrosses[i];
+                let stretched = items[i].within(*cross, |v| self.across(v));
                 let how = if items[i].line_align != 0 { items[i].line_align } else { self.line_align };
                 let off = match how {
                     1 => 0.0,
                     2 => (cross - across) / 2.0,
                     3 => cross - across,
                     4 => {
-                        across = *cross;
+                        across = stretched;
                         0.0
                     }
                     // Automatic: stretched under Fill across, else the list's alignment.
                     _ if self.cross_flex == 1 => {
-                        across = *cross;
+                        across = stretched;
                         0.0
                     }
                     _ => place(self.across, cross - across),
@@ -874,7 +1102,7 @@ impl Flow {
             }
             cross_at += cross + self.gap + cross_gap;
         }
-        out
+        (out, content)
     }
 
     fn along(&self, s: egui::Vec2) -> f32 {
@@ -965,7 +1193,8 @@ impl Flow {
 /// ratio constraint.
 fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
     let Some(print) = print_of(id) else { return constrained_now(tree, id, size, parent, k) };
-    let key = (id, print, [size.x, size.y, parent.x, parent.y, k].map(f32::to_bits));
+    let most = most_auto(tree, id, parent);
+    let key = (id, print, [size.x, size.y, parent.x, parent.y, k, most.x, most.y].map(f32::to_bits));
     let found = MEMO.with_borrow_mut(|m| {
         let pass = m.pass;
         m.sizes.get_mut(&key).map(|(s, used)| {
@@ -1017,7 +1246,7 @@ struct Memo {
     /// Which tree the prints are of (its epoch), and how far into its
     /// touched and moved logs they had read.
     synced: Option<(u64, usize, usize)>,
-    sizes: foldhash::HashMap<(InstanceId, u64, [u32; 5]), (Vec2, u64)>,
+    sizes: foldhash::HashMap<(InstanceId, u64, [u32; 7]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
 }
@@ -1233,7 +1462,14 @@ fn at_ratio(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2) -> Ve
 }
 
 fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
-    let mut size = automatic(tree, id, size, k);
+    let axes = extra_enum(tree, id, "AutomaticSize").unwrap_or(0);
+    let size = automatic(tree, id, size, most_auto(tree, id, parent), axes, k);
+    limited(tree, id, size, parent, k)
+}
+
+/// `size` after the size constraint, UI scale and aspect ratio in `id`.
+fn limited(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
+    let mut size = size;
     if let Some(limits) = child_of_class(tree, id, ClassKind::UISizeConstraint) {
         let lo = vec2(tree, limits, Property::MinSize);
         let hi = vec2(tree, limits, Property::MaxSize);
@@ -1244,6 +1480,37 @@ fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2
     let own = own_scale(tree, id);
     size = Vec2::new(size.x * own, size.y * own);
     at_ratio(tree, id, size, Vec2::new(parent.x * own, parent.y * own))
+}
+
+/// The most room an object with AutomaticSize can grow into: its parent's
+/// size, on the axes the parent doesn't size itself on.
+fn most_auto(tree: &InstanceTree, id: InstanceId, parent: Vec2) -> Vec2 {
+    if extra_enum(tree, id, "AutomaticSize").unwrap_or(0) == 0 {
+        return Vec2::ZERO;
+    }
+    let up = tree.parent(id).ok().flatten();
+    let grows = up.map_or(0, |up| {
+        extra_enum(tree, up, "AutomaticSize").unwrap_or(0)
+            | extra_enum(tree, up, "AutomaticCanvasSize").unwrap_or(0)
+    });
+    let most = |bit: i64, span: f32| if grows & bit == 0 && span > 0.0 { span } else { f32::INFINITY };
+    Vec2::new(most(1, parent.x), most(2, parent.y))
+}
+
+/// How big a list's item is across the line when it is `along` long.
+fn across_at(tree: &InstanceTree, id: InstanceId, along: f32, flow: &Flow, parent: Vec2, k: f32) -> f32 {
+    let own = own_scale(tree, id).max(1e-3);
+    let mut size = size_in(tree, id, parent, k);
+    let axis = if flow.horizontal {
+        size.x = along / own;
+        2
+    } else {
+        size.y = along / own;
+        1
+    };
+    let size = automatic(tree, id, size, most_auto(tree, id, parent), axis, k);
+    let size = limited(tree, id, size, parent, k);
+    flow.across(egui::vec2(size.x, size.y)).max(0.0)
 }
 
 thread_local! {
@@ -1264,6 +1531,7 @@ pub(crate) fn share_text_context() -> Box<dyn FnOnce() + Send> {
 
 /// How wide and tall `text` is at `size` points, wrapped at `width`: laid
 /// out with the drawing fonts while drawing, or estimated otherwise.
+#[cfg(test)]
 fn measure_text(text: &str, size: f32, width: f32, rich: Option<f32>) -> (f32, f32) {
     measure_text_in(text, size, width, rich, TextLook::default())
 }
@@ -1357,18 +1625,19 @@ fn text_job(
     colour: Color32,
     width: f32,
     rich: Option<f32>,
-) -> egui::text::LayoutJob {
-    let mut job = match rich {
-        Some(k) => crate::rich_text::job(text, size, look.face, colour, width, k),
-        None => crate::rich_text::plain_job(text, size, look.face, colour, width),
+) -> (egui::text::LayoutJob, Vec<Option<crate::rich_text::TagStroke>>) {
+    let (mut job, mut tags) = match rich {
+        Some(k) => crate::rich_text::job_and_strokes(text, size, look.face, colour, width, k),
+        None => (crate::rich_text::plain_job(text, size, look.face, colour, width), Vec::new()),
     };
+    tags.resize(job.sections.len(), None);
     if look.line > 1.0 {
         for s in &mut job.sections {
             let row = s.format.font_id.size * 1.2;
             s.format.line_height = Some(row * look.line);
         }
     }
-    job
+    (job, tags)
 }
 
 fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: TextLook) -> (f32, f32) {
@@ -1401,7 +1670,7 @@ fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: T
             if let Some(found) = MEASURED.with_borrow(|m| m.get(&key).copied()) {
                 return found;
             }
-            let job = text_job(text, size, look, Color32::WHITE, width, rich);
+            let job = text_job(text, size, look, Color32::WHITE, width, rich).0;
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             let found = (galley.size().x, galley.size().y);
             MEASURED.with_borrow_mut(|m| {
@@ -1427,93 +1696,136 @@ fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: T
     })
 }
 
-/// A GUI object's size grown to fit what's inside it, along the axes its
-/// AutomaticSize names (X = 1, Y = 2, XY = 3): its children, and its text.
-fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
-    let axes = extra_enum(tree, id, "AutomaticSize").unwrap_or(0);
-    if axes == 0 {
-        return size;
-    }
-    let (grow_x, grow_y) = (axes & 1 != 0, axes & 2 != 0);
-    let origin = Rect::from_min_size(Pos2::ZERO, egui::vec2(size.x.max(0.0), size.y.max(0.0)));
-    let inner = padded(tree, id, origin, k);
-    // Read the far-side padding itself: an empty box clamps its inner rect.
-    let (pad_right, pad_bottom) = match child_of_class(tree, id, ClassKind::UIPadding) {
-        Some(pad) => (
-            res1(udim(tree, pad, Property::PaddingRight), origin.width(), k),
-            res1(udim(tree, pad, Property::PaddingBottom), origin.height(), k),
-        ),
-        None => (0.0, 0.0),
-    };
-    let mut extent = Vec2::new(0.0, 0.0);
-    match child_of_class(tree, id, ClassKind::UIListLayout)
-        .filter(|_| child_of_class(tree, id, ClassKind::UIGridLayout).is_none())
-    {
-        // A list's own size is what it holds, wherever its alignment puts
-        // it: centred items in a box still being measured would otherwise
-        // stick out on the left and count for only half.
-        Some(list) => {
-            let content = list_content(tree, id, list, size, (grow_x, grow_y), inner, k);
-            extent.x = inner.min.x + content.x + pad_right;
-            extent.y = inner.min.y + content.y + pad_bottom;
-        }
-        None => {
-            for (_, _, r) in arrange_unsorted(tree, id, origin, k).iter() {
-                extent.x = extent.x.max(r.max.x + pad_right);
-                extent.y = extent.y.max(r.max.y + pad_bottom);
-            }
-        }
-    }
-    if let Ok(class) = tree.class(id)
-        && is_text(class)
-    {
-        let text = tree.get_string(id, Property::Text).unwrap_or_default();
-        let text_size = tree.get_number(id, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
-        // Wrapped text that can't grow sideways wraps at its own width, so it
-        // grows downwards by as many lines as it wraps to, as on the reference platform.
-        let wraps = tree.get_bool(id, Property::TextWrapped) == Some(true) && !grow_x;
-        let width = if wraps { inner.width().max(1.0) } else { f32::INFINITY };
-        let (w, h) =
-            measure_text_in(&text, text_size, width, is_rich(tree, id).then_some(k), text_look(tree, id));
-        extent.x = extent.x.max(inner.min.x + w + pad_right);
-        extent.y = extent.y.max(inner.min.y + h + pad_bottom);
-    }
-    Vec2::new(
-        if grow_x { size.x.max(extent.x) } else { size.x },
-        if grow_y { size.y.max(extent.y) } else { size.y },
-    )
-}
-
-/// The room a list in `id` takes. Along an axis the box grows on, a
-/// wrapping list wraps at the widest the box may get (its size
-/// constraint), not at the size it is still growing from.
-fn list_content(
-    tree: &InstanceTree,
-    id: InstanceId,
-    list: InstanceId,
-    size: Vec2,
-    (grow_x, grow_y): (bool, bool),
-    inner: Rect,
-    k: f32,
-) -> egui::Vec2 {
-    let limit =
-        child_of_class(tree, id, ClassKind::UISizeConstraint).map(|c| vec2(tree, c, Property::MaxSize));
-    let pads = egui::vec2(size.x.max(0.0) - inner.width(), size.y.max(0.0) - inner.height());
-    let room_on = |grows: bool, now: f32, most: Option<f32>, pad: f32| {
-        if grows { most.map_or(f32::INFINITY, |m| (m * k - pad).max(0.0)) } else { now }
-    };
-    let room = egui::vec2(
-        room_on(grow_x, inner.width(), limit.map(|l| l.x), pads.x),
-        room_on(grow_y, inner.height(), limit.map(|l| l.y), pads.y),
-    );
-    let flow = Flow::of(tree, list, room, k);
-    let mut items: Vec<(InstanceId, ClassKind)> = tree
-        .children(id)
+/// The visible GUI objects inside `parent`, in tree order.
+fn shown_in(tree: &InstanceTree, parent: InstanceId) -> Vec<(InstanceId, ClassKind)> {
+    tree.children(parent)
         .unwrap_or_default()
         .iter()
         .filter_map(|&c| Some((c, tree.class(c).ok()?)))
         .filter(|(c, class)| class.is_gui_object() && tree.get_bool(*c, Property::Visible) != Some(false))
-        .collect();
+        .collect()
+}
+
+/// A GUI object's size grown to fit what's inside it along `axes` (X = 1,
+/// Y = 2, XY = 3): its children, and its text. Text and cells wrap at
+/// `most` at the latest.
+fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, most: Vec2, axes: i64, k: f32) -> Vec2 {
+    if axes == 0 {
+        return size;
+    }
+    let grows = (axes & 1 != 0, axes & 2 != 0);
+    let mut extent = held(tree, id, size, grows, most, k);
+    if let Ok(class) = tree.class(id)
+        && is_text(class)
+    {
+        let mut text = tree.get_string(id, Property::Text).unwrap_or_default();
+        if text.is_empty() && class == ClassKind::TextBox {
+            text = tree.get_string(id, Property::PlaceholderText).unwrap_or_default();
+        }
+        let text_size = tree.get_number(id, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
+        let room = Room::of(tree, id, size, grows, most, k);
+        let wraps = tree.get_bool(id, Property::TextWrapped) == Some(true);
+        let width = if wraps { room.most.x.max(1.0) } else { f32::INFINITY };
+        let (w, h) =
+            measure_text_in(&text, text_size, width, is_rich(tree, id).then_some(k), text_look(tree, id));
+        extent = extent.max(egui::vec2(w, h) + room.pads);
+    }
+    Vec2::new(
+        if grows.0 { size.x.max(extent.x) } else { size.x },
+        if grows.1 { size.y.max(extent.y) } else { size.y },
+    )
+}
+
+/// The space inside a GUI object's padding.
+struct Room {
+    inner: Rect,
+    pads: egui::Vec2,
+    /// How far what's inside can go before it wraps: on an axis the object
+    /// grows on, to the biggest it may get.
+    most: egui::Vec2,
+}
+
+impl Room {
+    fn of(
+        tree: &InstanceTree,
+        id: InstanceId,
+        size: Vec2,
+        (grow_x, grow_y): (bool, bool),
+        most: Vec2,
+        k: f32,
+    ) -> Room {
+        let origin = Rect::from_min_size(Pos2::ZERO, egui::vec2(size.x.max(0.0), size.y.max(0.0)));
+        let inner = padded(tree, id, origin, k);
+        // Read the far-side padding itself: an empty box clamps its inner rect.
+        let far = child_of_class(tree, id, ClassKind::UIPadding).map_or(egui::Vec2::ZERO, |pad| {
+            egui::vec2(
+                res1(udim(tree, pad, Property::PaddingRight), origin.width(), k),
+                res1(udim(tree, pad, Property::PaddingBottom), origin.height(), k),
+            )
+        });
+        let pads = inner.min.to_vec2() + far;
+        let limit =
+            child_of_class(tree, id, ClassKind::UISizeConstraint).map(|c| vec2(tree, c, Property::MaxSize));
+        let own = own_scale(tree, id).max(1e-3);
+        let far = |grows: bool, now: f32, least: f32, limit: Option<f32>, most: f32, pad: f32| {
+            if grows {
+                (limit.map_or(f32::INFINITY, |m| m * k).min((most / own).max(least)) - pad).max(0.0)
+            } else {
+                now
+            }
+        };
+        let most = egui::vec2(
+            far(grow_x, inner.width(), size.x, limit.map(|l| l.x), most.x, pads.x),
+            far(grow_y, inner.height(), size.y, limit.map(|l| l.y), most.y, pads.y),
+        );
+        Room { inner, pads, most }
+    }
+}
+
+/// How big `id` has to be to hold its children and padding. A layout's
+/// children take what the layout needs, wherever its alignment puts them:
+/// centred items in a box still being measured would otherwise stick out
+/// on the left and count for only half.
+fn held(
+    tree: &InstanceTree,
+    id: InstanceId,
+    size: Vec2,
+    grows: (bool, bool),
+    most: Vec2,
+    k: f32,
+) -> egui::Vec2 {
+    let room = Room::of(tree, id, size, grows, most, k);
+    if let Some(grid) = child_of_class(tree, id, ClassKind::UIGridLayout) {
+        let parent = Vec2::new(room.inner.width(), room.inner.height());
+        let count = shown_in(tree, id).len();
+        return Grid::of(tree, grid, count, parent, room.most, k).block + room.pads;
+    }
+    if let Some(list) = child_of_class(tree, id, ClassKind::UIListLayout) {
+        if stands_for(tree, list, "UITableLayout") {
+            return Table::of(tree, id, list, room.inner.size(), k).block + room.pads;
+        }
+        return list_content(tree, id, list, room.inner, room.most, k) + room.pads;
+    }
+    let origin = Rect::from_min_size(Pos2::ZERO, egui::vec2(size.x.max(0.0), size.y.max(0.0)));
+    let far = room.pads - room.inner.min.to_vec2();
+    let mut extent = egui::Vec2::ZERO;
+    for (_, _, r) in arrange_unsorted(tree, id, origin, k).iter() {
+        extent = extent.max(r.max.to_vec2() + far);
+    }
+    extent
+}
+
+/// The room a list in `id` takes, its lines at most `room` long.
+fn list_content(
+    tree: &InstanceTree,
+    id: InstanceId,
+    list: InstanceId,
+    inner: Rect,
+    room: egui::Vec2,
+    k: f32,
+) -> egui::Vec2 {
+    let flow = Flow::of(tree, list, inner.size(), k);
+    let mut items = shown_in(tree, id);
     by_layout_order(tree, list, &mut items);
     let parent = Vec2::new(inner.width(), inner.height());
     let sizes: Vec<egui::Vec2> = items
@@ -1523,6 +1835,14 @@ fn list_content(
             egui::vec2(s.x.max(0.0), s.y.max(0.0))
         })
         .collect();
+    // (A box that grows along the list leaves nothing to share out.)
+    if flow.along(room) == flow.along(inner.size()) {
+        let flex: Vec<FlexItem> = items.iter().map(|(c, _)| FlexItem::of(tree, *c, k)).collect();
+        if flow.flexes() || flex.iter().any(|f| f.set) {
+            let across = |i: usize, along: f32| across_at(tree, items[i].0, along, &flow, parent, k);
+            return flow.flex(&sizes, &flex, &across, inner.size()).1;
+        }
+    }
     flow.content(&sizes, flow.along(room))
 }
 
@@ -1585,7 +1905,10 @@ pub fn draw(
     boxes.under.clear();
     TEXT_CONTEXT.with_borrow_mut(|c| *c = Some(ui.ctx().clone()));
     FONTS.set(fonts_key(ui.ctx()));
-    playlibre_script::set_text_measure(|text, size, width| measure_text(text, size, width, None));
+    playlibre_script::set_text_measure(|text, size, width, font| {
+        let face = face_from_text(font).unwrap_or_else(|| face_from_name(font));
+        measure_text_in(text, size, width, None, TextLook { face, line: 1.0 })
+    });
     COVER.set((area, false));
     sizes_on(tree);
     // Offsets, text sizes and the top bar are in the game's pixels.
@@ -1623,15 +1946,13 @@ pub fn draw(
     hit
 }
 
-/// The start of `text` with at most `most` letters showing (all of it when
-/// `most` is negative), for typewriter effects. In rich text the markup
-/// doesn't count, and is kept, and `&lt;` and the like count as one.
-pub fn visible_graphemes(text: &str, most: i64, rich: bool) -> String {
-    if most < 0 {
-        return text.to_owned();
-    }
+/// The start of `text` with at most `most` letters, then `end`. In rich
+/// text the markup doesn't count, and is kept, and `&lt;` and the like
+/// count as one.
+fn first_letters(text: &str, most: usize, rich: bool, end: &str) -> String {
     let mut shown = 0;
     let mut out = String::new();
+    let mut end = Some(end);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if rich && c == '<' {
@@ -1646,6 +1967,7 @@ pub fn visible_graphemes(text: &str, most: i64, rich: bool) -> String {
             continue;
         }
         if shown >= most {
+            out.push_str(end.take().unwrap_or_default());
             if rich {
                 continue;
             }
@@ -1666,8 +1988,8 @@ pub fn visible_graphemes(text: &str, most: i64, rich: bool) -> String {
     out
 }
 
-/// How text that doesn't fit is cut short (TextTruncate): not at all, at
-/// the last letter that fits, or at the last whole word that fits.
+/// How text that doesn't fit is cut short (TextTruncate): not at all,
+/// after the last whole word that fits, or after the last letter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Truncate {
     No,
@@ -1677,35 +1999,83 @@ pub enum Truncate {
 
 /// The longest start of `text` that, with "..." after it, `fits`; all of
 /// `text` when it fits as it is.
-pub fn truncated(text: &str, how: Truncate, fits: impl Fn(&str) -> bool) -> String {
+pub fn truncated(text: &str, how: Truncate, rich: bool, fits: impl Fn(&str) -> bool) -> String {
     if how == Truncate::No || fits(text) {
         return text.to_owned();
     }
-    let ends: Vec<usize> = match how {
-        Truncate::SplitWord => {
-            let mut ends: Vec<usize> =
-                text.char_indices().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i).collect();
-            ends.insert(0, 0);
-            ends
-        }
-        _ => text.char_indices().map(|(i, _)| i).collect(),
+    let plain: Vec<char> =
+        if rich { crate::rich_text::plain(text) } else { text.to_owned() }.chars().collect();
+    let cut = |end: usize| {
+        let spaces = plain[..end].iter().rev().take_while(|c| c.is_whitespace()).count();
+        first_letters(text, end - spaces, rich, "...")
     };
-    let cut = |end: usize| format!("{}...", text[..end].trim_end());
-    // The most that fits, found by halving the gap.
-    let (mut lo, mut hi) = (0usize, ends.len());
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if fits(&cut(ends[mid])) {
-            lo = mid;
-        } else {
-            hi = mid;
+    let longest = |ends: &[usize]| {
+        // The most that fits, found by halving the gap.
+        let (mut lo, mut hi) = (0usize, ends.len());
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if fits(&cut(ends[mid])) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        ends.get(lo).copied().unwrap_or(0)
+    };
+    if how == Truncate::AtEnd {
+        let words: Vec<usize> =
+            std::iter::once(0).chain((0..plain.len()).filter(|&i| plain[i].is_whitespace())).collect();
+        let end = longest(&words);
+        if end > 0 {
+            return cut(end);
         }
     }
-    cut(ends.get(lo).copied().unwrap_or(0))
+    let letters: Vec<usize> = (0..plain.len()).collect();
+    cut(longest(&letters))
+}
+
+/// Whether `galley` breaks a line inside a word.
+fn splits_words(galley: &egui::Galley) -> bool {
+    let letter = |c: char| c.is_alphanumeric() && c < '\u{2e80}';
+    galley.rows.windows(2).any(|w| {
+        !w[0].ends_with_newline
+            && w[0].row.glyphs.last().is_some_and(|g| letter(g.chr))
+            && w[1].row.glyphs.first().is_some_and(|g| letter(g.chr))
+    })
+}
+
+/// An outline round text.
+struct Outline {
+    colour: Color32,
+    width: f32,
+    /// The width is a share of the text's size.
+    scaled: bool,
+    square: bool,
+    gradient: Option<Gradient>,
+}
+
+/// An outline ready to draw: its width, whether its corners are square, its
+/// gradient, the text and the colour that goes over the text's own.
+type Line<'a> = (f32, bool, Option<&'a Gradient>, std::sync::Arc<egui::Galley>, Option<Color32>);
+
+/// Where copies of text go to outline it by `width`.
+fn outline_steps(width: f32, square: bool) -> Vec<egui::Vec2> {
+    let mut steps = Vec::new();
+    let mut r = width;
+    while r > 0.0 {
+        let n = (r * std::f32::consts::TAU / 2.5).ceil().clamp(8.0, 24.0) as usize;
+        for i in 0..n {
+            let (y, x) = (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+            let by = if square { 1.0 / x.abs().max(y.abs()) } else { 1.0 };
+            steps.push(egui::vec2(x, y) * r * by);
+        }
+        r -= (width / 3.0).max(2.0);
+    }
+    steps
 }
 
 /// Draws `text` inside `rect` as a text object's properties say: aligned,
-/// wrapped or scaled to fit, and outlined when `stroke` is given.
+/// wrapped or scaled to fit, tinted by `gradient`, over its `outlines`.
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     painter: &egui::Painter,
@@ -1717,7 +2087,7 @@ fn draw_text(
     size: f32,
     colour: Color32,
     gradient: Option<&Gradient>,
-    stroke: Option<&Outline>,
+    outlines: &[Outline],
     scale: f32,
 ) {
     use playlibre_instance::{EnumValue, TextXAlignment, TextYAlignment};
@@ -1737,47 +2107,24 @@ fn draw_text(
         TextXAlignment::Right => egui::Align::RIGHT,
     };
     let rich = is_rich(tree, id);
-    let text = match extra_number(tree, id, "MaxVisibleGraphemes") {
-        Some(most) => visible_graphemes(&text, most as i64, rich),
-        None => text,
-    };
     // A sign's canvas is drawn `detail` times its own size (see
     // `canvas_detail`). Letters are not quite as wide for their height at
     // every size, so what fits and where lines break is worked out at the
     // canvas's own size, or text would jump about as the player walks up.
     let detail = crate::rich_text::detail();
-    let (room, size) = (rect.size() / detail, size / detail);
+    let (room, size, own_scale) = (rect.size() / detail, size / detail, scale / detail);
     let truncate = match extra_number(tree, id, "TextTruncate").map(|n| n as u32) {
-        Some(1) if !scaled && !rich => Truncate::AtEnd,
-        Some(2) if !scaled && !rich => Truncate::SplitWord,
+        Some(1) if !scaled => Truncate::AtEnd,
+        Some(2) if !scaled => Truncate::SplitWord,
         _ => Truncate::No,
     };
     crate::rich_text::set_detail(1.0);
     let look = text_look(tree, id);
     let lay_text = |text: &str, size: f32| {
         let width = if wrapped { room.x.max(1.0) } else { f32::INFINITY };
-        let mut job = text_job(text, size, look, colour, width, None);
+        let mut job = text_job(text, size, look, colour, width, rich.then_some(own_scale)).0;
         job.halign = halign;
         painter.layout_job(job)
-    };
-    let text = if truncate == Truncate::No {
-        text
-    } else {
-        let size = size.clamp(1.0, 100.0);
-        truncated(&text, truncate, |t| {
-            let g = lay_text(t, size);
-            g.size().x <= room.x + 0.5 && g.size().y <= room.y.max(size) + 0.5
-        })
-    };
-    let job = |size: f32, width: f32, scale: f32| {
-        let mut job = text_job(&text, size, look, colour, width, rich.then_some(scale));
-        job.halign = halign;
-        job
-    };
-    let wraps = wrapped || scaled;
-    let lay = |size: f32| {
-        let width = if wraps { room.x.max(1.0) } else { f32::INFINITY };
-        painter.layout_job(job(size, width, scale / detail))
     };
     // A text size constraint keeps the size (scaled or not) within its limits.
     let (least, most) = match child_of_class(tree, id, ClassKind::UITextSizeConstraint) {
@@ -1787,12 +2134,31 @@ fn draw_text(
         }
         None => (1.0, 100.0),
     };
+    let (least, most) = (least * own_scale, most * own_scale);
+    let size = size.max(least).min(most);
+    let text = if truncate == Truncate::No {
+        text
+    } else {
+        truncated(&text, truncate, rich, |t| {
+            let g = lay_text(t, size);
+            g.size().x <= room.x + 0.5 && g.size().y <= room.y.max(size) + 0.5
+        })
+    };
+    let shown = extra_number(tree, id, "MaxVisibleGraphemes").filter(|n| *n >= 0.0).map(|n| n as usize);
+    let wraps = wrapped || scaled;
+    let wrap = if wraps { room.x.max(1.0) } else { f32::INFINITY };
+    let job_at = |size: f32, width: f32, scale: f32| {
+        let (mut job, tags) = text_job(&text, size, look, colour, width, rich.then_some(scale));
+        job.halign = halign;
+        (job, tags)
+    };
+    let lay = |size: f32| painter.layout_job(job_at(size, wrap, own_scale).0);
     let size = if scaled {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
-            for v in [room.x, room.y, least, most, scale / detail] {
+            for v in [room.x, room.y, least, most, own_scale] {
                 v.to_bits().hash(&mut h);
             }
             (rich, wrapped, look.face).hash(&mut h);
@@ -1805,7 +2171,7 @@ fn draw_text(
             while hi - lo > 1.0 {
                 let mid = ((lo + hi) / 2.0).floor();
                 let g = lay(mid);
-                if g.size().x <= room.x + 0.5 && g.size().y <= room.y + 0.5 {
+                if g.size().x <= room.x + 0.5 && g.size().y <= room.y + 0.5 && !splits_words(&g) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -1820,22 +2186,55 @@ fn draw_text(
             lo
         })
     } else {
-        size.max(least).min(most.max(least))
+        size
     };
     crate::rich_text::set_detail(detail);
-    let galley = if detail == 1.0 {
-        lay(size)
-    } else {
-        let mut big = job(size * detail, f32::INFINITY, scale);
-        if wraps {
-            crate::rich_text::set_detail(1.0);
-            let own = lay(size);
-            crate::rich_text::set_detail(detail);
-            crate::rich_text::keep_lines(&mut big, &own);
+    let width = if detail == 1.0 { wrap } else { f32::INFINITY };
+    let (mut job, mut tags) = job_at(size * detail, width, scale);
+    let hidden = shown.map_or(usize::MAX, |n| crate::rich_text::split_after(&mut job, &mut tags, n));
+    if detail != 1.0 && wraps {
+        crate::rich_text::set_detail(1.0);
+        let own = lay(size);
+        crate::rich_text::set_detail(detail);
+        crate::rich_text::keep_lines(&mut job, &own);
+    }
+    let (size, slack) = (size * detail, 0.5 * detail);
+    // Letters not shown yet keep their place.
+    let paint = |colour_of: &dyn Fn(usize) -> Option<Color32>| {
+        let mut job = job.clone();
+        for (i, s) in job.sections.iter_mut().enumerate() {
+            let c = if i < hidden { colour_of(i) } else { Some(Color32::TRANSPARENT) };
+            if let Some(c) = c {
+                s.format.color = c;
+                s.format.underline.color = c;
+                s.format.strikethrough.color = c;
+                s.format.background = Color32::TRANSPARENT;
+            }
         }
-        painter.layout_job(big)
+        painter.layout_job(job)
     };
-    let slack = 0.5 * detail;
+    let galley = if hidden == usize::MAX { painter.layout_job(job.clone()) } else { paint(&|_| None) };
+    let mut lines: Vec<Line> = Vec::new();
+    let tagged = tags.iter().any(Option::is_some);
+    for o in outlines {
+        let width = if o.scaled { o.width * size } else { o.width };
+        let (galley, over) = if tagged || hidden != usize::MAX {
+            let clear = Color32::TRANSPARENT;
+            (paint(&|i| Some(if tags[i].is_none() { o.colour } else { clear })), None)
+        } else {
+            (galley.clone(), Some(o.colour))
+        };
+        lines.push((width, o.square, o.gradient.as_ref(), galley, over));
+    }
+    let mut seen: Vec<crate::rich_text::TagStroke> = Vec::new();
+    for t in tags.iter().flatten() {
+        if !seen.contains(t) {
+            seen.push(*t);
+            let galley = paint(&|i| Some(if tags[i] == Some(*t) { t.colour } else { Color32::TRANSPARENT }));
+            let width = if t.scaled { t.width * size } else { t.width * scale };
+            lines.push((width, t.square, None, galley, None));
+        }
+    }
     let bounds = galley.rect;
     let left = match x {
         TextXAlignment::Left => rect.min.x,
@@ -1852,7 +2251,10 @@ fn draw_text(
     // keeps the clip of what's around it: every change of clip starts a
     // new batch for the graphics card, and a screen of labels each with
     // its own was a draw call per label.
-    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |s| s.width.max(slack)));
+    let ink = galley
+        .mesh_bounds
+        .translate(pos.to_vec2())
+        .expand(lines.iter().map(|l| l.0.max(slack)).fold(0.0, f32::max));
     let clipped;
     let painter = if bounds_rect.contains_rect(ink) {
         painter
@@ -1860,33 +2262,27 @@ fn draw_text(
         clipped = painter.with_clip_rect(bounds_rect.intersect(painter.clip_rect()));
         &clipped
     };
-    if let Some(stroke) = stroke {
-        let w = stroke.width.max(slack);
-        let start = next_shape(painter);
-        for (dx, dy) in [
-            (-1.0, 0.0),
-            (1.0, 0.0),
-            (0.0, -1.0),
-            (0.0, 1.0),
-            (-0.7, -0.7),
-            (0.7, -0.7),
-            (-0.7, 0.7),
-            (0.7, 0.7),
-        ] {
-            painter.galley_with_override_text_color(
-                pos + egui::vec2(dx * w, dy * w),
-                galley.clone(),
-                stroke.colour,
-            );
+    for (width, square, over, galley, colour) in lines {
+        if width <= 0.0 {
+            continue;
         }
-        if let Some(g) = &stroke.gradient {
+        let start = next_shape(painter);
+        for step in outline_steps(width.max(slack), square) {
+            match colour {
+                Some(c) => painter.galley_with_override_text_color(pos + step, galley.clone(), c),
+                None => painter.galley(pos + step, galley.clone(), Color32::TRANSPARENT),
+            }
+        }
+        if let Some(g) = over {
             gradient_since(painter, start, bounds_rect, g);
         }
     }
-    let start = next_shape(painter);
-    painter.galley(pos, galley, colour);
-    if let Some(g) = gradient {
-        gradient_since(painter, start, bounds_rect, g);
+    if colour.a() > 0 {
+        let start = next_shape(painter);
+        painter.galley(pos, galley, colour);
+        if let Some(g) = gradient {
+            gradient_since(painter, start, bounds_rect, g);
+        }
     }
 }
 
@@ -1900,51 +2296,82 @@ fn stroke_side(position: Option<i64>) -> StrokeKind {
     }
 }
 
-/// How a UI stroke inside `id` goes round it: whether it outlines the box
-/// even on a text object (ApplyStrokeMode Border) and on which side of the
-/// edge (BorderStrokePosition).
-fn stroke_mode(tree: &InstanceTree, id: InstanceId) -> (bool, StrokeKind) {
-    let Some(s) = child_of_class(tree, id, ClassKind::UIStroke) else { return (false, StrokeKind::Outside) };
-    (
-        extra_enum(tree, s, "ApplyStrokeMode") == Some(1),
-        stroke_side(extra_enum(tree, s, "BorderStrokePosition")),
-    )
-}
-
-/// The line a UI stroke draws round a box or its text.
-#[derive(Debug, Clone, PartialEq)]
-struct Outline {
+/// A UI stroke round a GUI object's box.
+struct Edge {
     colour: Color32,
     width: f32,
-    /// How far out from the box's edge it's moved (BorderOffset).
-    offset: f32,
-    /// It turns corners with a round outside (LineJoinMode).
-    rounded: bool,
+    /// How far out from the object's edge the stroke's outer side is.
+    out: f32,
+    square: bool,
     gradient: Option<Gradient>,
 }
 
-/// A UI stroke inside `id`, if it has an enabled one, for a box at `r`.
-fn stroke_of(tree: &InstanceTree, id: InstanceId, r: Rect, k: f32) -> Option<Outline> {
-    let s = child_of_class(tree, id, ClassKind::UIStroke)?;
-    if tree.get_bool(s, Property::Enabled) == Some(false) {
-        return None;
+impl Edge {
+    fn draw(&self, painter: &egui::Painter, r: Rect, round: Round) {
+        if self.width <= 0.0 || self.colour == Color32::TRANSPARENT {
+            return;
+        }
+        let corner =
+            Round(round.0.map(|r| if r > 0.0 || !self.square { (r + self.out).max(0.0) } else { 0.0 }));
+        let start = self.gradient.as_ref().map(|_| next_shape(painter));
+        let stroke = Stroke::new(self.width, self.colour);
+        painter.rect_stroke(r.expand(self.out), corner, stroke, StrokeKind::Inside);
+        if let Some((g, start)) = self.gradient.as_ref().zip(start) {
+            gradient_since(painter, start, r, g);
+        }
     }
-    let alpha = 1.0 - tree.get_number(s, Property::Transparency).unwrap_or(0.0) as f32;
-    let c = tree.get_color(s, Property::Color).unwrap_or(Color3::new(0.0, 0.0, 0.0));
-    let short = r.width().min(r.height());
-    let thickness = tree.get_number(s, Property::Thickness).unwrap_or(1.0).max(0.0) as f32;
-    // ScaledSize thicknesses are parts of the box's shorter side.
-    let unit = if extra_enum(tree, s, "StrokeSizingMode") == Some(1) { short } else { k };
-    Some(Outline {
-        colour: color(c, alpha),
-        width: thickness * unit,
-        offset: match extra(tree, s, "BorderOffset") {
+}
+
+/// The enabled UI strokes inside `id` (drawn at `r`), lowest ZIndex first:
+/// those round its box, and those round its text.
+fn strokes_of(
+    tree: &InstanceTree,
+    id: InstanceId,
+    class: ClassKind,
+    r: Rect,
+    k: f32,
+) -> (Vec<Edge>, Vec<Outline>) {
+    let mut found: Vec<InstanceId> = tree
+        .children(id)
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|&s| {
+            tree.class(s) == Ok(ClassKind::UIStroke) && tree.get_bool(s, Property::Enabled) != Some(false)
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        let z = |s| extra_number(tree, s, "ZIndex").unwrap_or(1.0);
+        z(*a).total_cmp(&z(*b))
+    });
+    let (mut edges, mut outlines) = (Vec::new(), Vec::new());
+    for s in found {
+        let alpha = 1.0 - tree.get_number(s, Property::Transparency).unwrap_or(0.0) as f32;
+        let colour = color(tree.get_color(s, Property::Color).unwrap_or(Color3::new(0.0, 0.0, 0.0)), alpha);
+        let width = tree.get_number(s, Property::Thickness).unwrap_or(1.0).max(0.0) as f32;
+        let scaled = extra_enum(tree, s, "StrokeSizingMode") == Some(1);
+        let square = extra_enum(tree, s, "LineJoinMode") == Some(2);
+        let gradient = gradient_of(tree, s);
+        if is_text(class) && extra_enum(tree, s, "ApplyStrokeMode") != Some(1) {
+            let width = if scaled { width } else { width * k };
+            outlines.push(Outline { colour, width, scaled, square, gradient });
+            continue;
+        }
+        let short = r.width().min(r.height());
+        let width = if scaled { width * short } else { width * k };
+        let offset = match extra(tree, s, "BorderOffset") {
             Some(&PropertyValue::UDim(u)) => res1(u, short, k),
             _ => 0.0,
-        },
-        rounded: extra_enum(tree, s, "LineJoinMode").unwrap_or(0) == 0,
-        gradient: gradient_of(tree, s),
-    })
+        };
+        let out = offset
+            + match stroke_side(extra_enum(tree, s, "BorderStrokePosition")) {
+                StrokeKind::Outside => width,
+                StrokeKind::Middle => width / 2.0,
+                StrokeKind::Inside => 0.0,
+            };
+        edges.push(Edge { colour, width, out, square, gradient });
+    }
+    (edges, outlines)
 }
 
 /// An image label's or button's picture, tinted and scaled as it says.
@@ -2352,13 +2779,13 @@ fn draw_child(
     }
 
     let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
-    let stroke = stroke_of(tree, child, r, k);
+    let (edges, mut outlines) = strokes_of(tree, child, class, r, k);
     let turned = turn.is_some();
     let shadows = shadows_of(tree, child, r, k);
     let mut reach = if turned {
         Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
     } else {
-        r.expand(border.max(0.0) + stroke.as_ref().map_or(0.0, |s| (s.width + s.offset).max(0.0)) + 2.0)
+        r.expand(border.max(0.0) + edges.iter().map(|e| e.out).fold(0.0, f32::max) + 2.0)
     };
     for shadow in &shadows {
         reach = reach.union(shadow.rect.expand(shadow.blur));
@@ -2403,26 +2830,8 @@ fn draw_child(
         for shadow in shadows.iter().filter(|s| s.shape && s.inset) {
             shadow.draw_inside(painter, r, round);
         }
-        let (boxed, side) = stroke_mode(tree, child);
-        let on_text = is_text(class) && !boxed;
-        if let Some(s) = stroke.as_ref().filter(|_| !on_text) {
-            let start = s.gradient.as_ref().map(|_| next_shape(painter));
-            let around = r.expand(s.offset);
-            let round = if s.offset > 0.0 { Round(round.0.map(|r| r + s.offset)) } else { round };
-            if side == StrokeKind::Outside && round.most() <= 0.0 && s.rounded {
-                // A line this thick turns a sharp corner with a round outside.
-                painter.rect_stroke(
-                    around.expand(s.width),
-                    s.width,
-                    Stroke::new(s.width, s.colour),
-                    StrokeKind::Inside,
-                );
-            } else {
-                painter.rect_stroke(around, round, Stroke::new(s.width, s.colour), side);
-            }
-            if let Some((g, start)) = s.gradient.as_ref().zip(start) {
-                gradient_since(painter, start, around.expand(s.width), g);
-            }
+        for edge in &edges {
+            edge.draw(painter, r, round);
         }
         if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
             crate::viewport_frame::draw(painter, tree, child, r);
@@ -2464,11 +2873,13 @@ fn draw_child(
             }
         }
         let inner = padded(tree, child, r, k);
-        if !text.is_empty() && text_alpha > 0.0 && !action_image {
-            let outline = stroke.filter(|_| on_text).or_else(|| {
-                let (colour, w) = text_stroke(tree, child, text_alpha).filter(|_| is_text(class))?;
-                Some(Outline { colour, width: w * k, offset: 0.0, rounded: true, gradient: None })
-            });
+        if outlines.is_empty()
+            && is_text(class)
+            && let Some((colour, width)) = text_stroke(tree, child, text_alpha)
+        {
+            outlines.push(Outline { colour, width: width * k, scaled: false, square: false, gradient: None });
+        }
+        if !text.is_empty() && (text_alpha > 0.0 || !outlines.is_empty()) && !action_image {
             for shadow in shadows.iter().filter(|s| !s.shape) {
                 // A text shadow is the text again, moved and in the shadow's colour.
                 let [cr, cg, cb, ca] = shadow.colour.to_srgba_unmultiplied();
@@ -2484,13 +2895,12 @@ fn draw_child(
                     size,
                     colour,
                     None,
-                    None,
+                    &[],
                     k,
                 );
             }
             let colour = color(text_color, text_alpha);
-            let over = gradient.as_ref();
-            draw_text(painter, r, tree, child, inner, text, size, colour, over, outline.as_ref(), k);
+            draw_text(painter, r, tree, child, inner, text, size, colour, gradient.as_ref(), &outlines, k);
         }
         if boxes.navigated == Some(child) {
             // A light ring with a dark edge, seen on any background.
@@ -3911,18 +4321,23 @@ mod tests {
 
     #[test]
     fn typewriter_text_and_text_cut_short() {
-        assert_eq!(visible_graphemes("Hello", 3, false), "Hel");
-        assert_eq!(visible_graphemes("Hello", -1, false), "Hello");
-        assert_eq!(visible_graphemes("Hello", 0, false), "");
         // Markup is kept and not counted; an entity is one letter.
-        assert_eq!(visible_graphemes("<b>Hi</b> &lt;3", 4, true), "<b>Hi</b> &lt;");
-        assert_eq!(visible_graphemes("<b>Hi</b> there", 1, true), "<b>H</b>");
+        assert_eq!(first_letters("<b>Hi</b> &lt;3", 4, true, ""), "<b>Hi</b> &lt;");
+        assert_eq!(first_letters("<b>Hi</b> there", 1, true, "..."), "<b>H...</b>");
         let fits = |t: &str| t.chars().count() <= 10;
-        assert_eq!(truncated("short", Truncate::AtEnd, fits), "short");
-        assert_eq!(truncated("a long sentence here", Truncate::AtEnd, fits), "a long...");
-        assert_eq!(truncated("a longer sentence", Truncate::AtEnd, fits), "a longe...");
-        assert_eq!(truncated("a longer sentence", Truncate::SplitWord, fits), "a...");
-        assert_eq!(truncated("a longer sentence", Truncate::No, fits), "a longer sentence");
+        assert_eq!(truncated("short", Truncate::AtEnd, false, fits), "short");
+        assert_eq!(truncated("a long sentence here", Truncate::SplitWord, false, fits), "a long...");
+        assert_eq!(truncated("a longer sentence", Truncate::SplitWord, false, fits), "a longe...");
+        assert_eq!(truncated("a longer sentence", Truncate::AtEnd, false, fits), "a...");
+        assert_eq!(truncated("unbelievable", Truncate::AtEnd, false, fits), "unbelie...", "no word fits");
+        assert_eq!(truncated("a longer sentence", Truncate::No, false, fits), "a longer sentence");
+        let fits = |t: &str| crate::rich_text::plain(t).chars().count() <= 10;
+        assert_eq!(truncated("<b>a longer</b> one", Truncate::SplitWord, true, fits), "<b>a longe...</b>");
+        // Letters still to come are there, unseen.
+        let mut job = crate::rich_text::plain_job("Hello", 14.0, Default::default(), Color32::WHITE, 100.0);
+        let mut tags = vec![None];
+        assert_eq!(crate::rich_text::split_after(&mut job, &mut tags, 3), 1);
+        assert_eq!((job.sections.len(), tags.len(), job.text.as_str()), (2, 2, "Hello"));
     }
 
     fn gui(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
@@ -4616,6 +5031,139 @@ mod tests {
         tree.set_extra(a, "FlexMode", n(0.0)).unwrap();
         let r = rects_of(&tree, row, &boxes);
         assert_eq!([r[0].width(), r[1].width(), r[2].width()], [200.0, 200.0, 0.0]);
+    }
+
+    #[test]
+    fn flexed_text_boxes_wrap_and_size_constraints_hold() {
+        let (mut tree, row, _list, boxes) = flex_row();
+        let n = |v: f64| Some(PropertyValue::Number(v));
+        for b in &boxes {
+            let f = other(&mut tree, *b, "UIFlexItem");
+            tree.set_extra(f, "FlexMode", n(1.0)).unwrap();
+        }
+        // The first stops at 80 and the others share what it leaves.
+        let c = gui(&mut tree, ClassKind::UISizeConstraint, boxes[0], "Limit");
+        set(&mut tree, c, Property::MaxSize, PropertyValue::Vec2(Vec2::new(80.0, 500.0)));
+        let r = rects_of(&tree, row, &boxes);
+        assert_eq!([r[0].width(), r[1].width(), r[2].width()], [80.0, 160.0, 160.0]);
+        assert!((r[2].max.x - 400.0).abs() < 1e-3);
+
+        // A row as tall as its text, which wraps at the width it is given.
+        let text = gui(&mut tree, ClassKind::TextLabel, row, "Text");
+        set(&mut tree, text, Property::GuiSize, PropertyValue::UDim2(UDim2::new(1.0, 0.0, 0.0, 0.0)));
+        set(&mut tree, text, Property::TextWrapped, PropertyValue::Bool(true));
+        set(&mut tree, text, Property::Text, PropertyValue::String("word ".repeat(30)));
+        tree.set_extra(text, "AutomaticSize", n(2.0)).unwrap();
+        let whole = rects_of(&tree, row, &[text])[0].height();
+        let f = other(&mut tree, text, "UIFlexItem");
+        tree.set_extra(f, "FlexMode", n(2.0)).unwrap();
+        let squeezed = rects_of(&tree, row, &[text])[0];
+        assert!(squeezed.width() < 260.0 && squeezed.height() > whole, "{squeezed:?} {whole}");
+        tree.set_extra(row, "AutomaticSize", n(2.0)).unwrap();
+        set(&mut tree, row, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 400.0, 0.0, 0.0)));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        assert_eq!(layout(&tree, row, area, 1.0).height(), squeezed.height());
+    }
+
+    #[test]
+    fn cells_keep_their_constraints_and_boxes_grow_to_hold_a_grid() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let n = |v: f64| Some(PropertyValue::Number(v));
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
+        set(&mut tree, frame, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 300.0, 0.0, 0.0)));
+        tree.set_extra(frame, "AutomaticSize", n(2.0)).unwrap();
+        let grid = gui(&mut tree, ClassKind::UIGridLayout, frame, "Grid");
+        set(&mut tree, grid, Property::CellSize, PropertyValue::UDim2(UDim2::new(1.0 / 3.0, 0.0, 0.0, 40.0)));
+        set(&mut tree, grid, Property::CellPadding, PropertyValue::UDim2(UDim2::default()));
+        tree.set_extra(grid, "VerticalAlignment", n(0.0)).unwrap();
+        let cells: Vec<_> =
+            (0..7).map(|i| gui(&mut tree, ClassKind::Frame, frame, &format!("C{i}"))).collect();
+        gui(&mut tree, ClassKind::UIAspectRatioConstraint, cells[1], "Square");
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let r = layout(&tree, frame, area, 1.0);
+        assert_eq!(r.height(), 120.0, "three to a row, three rows");
+        let placed = arrange(&tree, frame, r);
+        assert_eq!(placed[1].2.size(), egui::vec2(40.0, 40.0));
+        assert_eq!(placed[6].2.min, Pos2::new(0.0, 80.0));
+    }
+
+    #[test]
+    fn long_text_wraps_at_the_most_its_box_may_grow() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let tip = gui(&mut tree, ClassKind::TextLabel, screen, "Tip");
+        set(&mut tree, tip, Property::GuiSize, PropertyValue::UDim2(UDim2::default()));
+        tree.set_extra(tip, "AutomaticSize", Some(PropertyValue::Number(3.0))).unwrap();
+        set(&mut tree, tip, Property::TextWrapped, PropertyValue::Bool(true));
+        set(&mut tree, tip, Property::Text, PropertyValue::String("word ".repeat(60)));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let line = measure_text("word", 14.0, f32::INFINITY, None).1;
+        let r = layout(&tree, tip, area, 1.0);
+        assert!(r.width() <= 800.0 && r.height() > line, "no wider than the screen: {r:?}");
+        let limit = gui(&mut tree, ClassKind::UISizeConstraint, tip, "Limit");
+        set(&mut tree, limit, Property::MaxSize, PropertyValue::Vec2(Vec2::new(200.0, 1000.0)));
+        let narrow = layout(&tree, tip, area, 1.0);
+        assert!(narrow.width() <= 200.0 && narrow.height() > r.height() * 2.0, "{narrow:?}");
+    }
+
+    #[test]
+    fn tables_line_up_their_cells() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
+        let table = gui(&mut tree, ClassKind::UIListLayout, frame, "Table");
+        tree.set_extra(table, "ClassName", Some(PropertyValue::String("UITableLayout".into()))).unwrap();
+        let gap = PropertyValue::UDim2(UDim2::new(0.0, 10.0, 0.0, 5.0));
+        tree.set_extra(table, "Padding", Some(gap)).unwrap();
+        let mut cells = Vec::new();
+        let rows: Vec<_> = (0..2)
+            .map(|i| {
+                let row = gui(&mut tree, ClassKind::Frame, frame, &format!("Row{i}"));
+                for j in 0..2 {
+                    let cell = gui(&mut tree, ClassKind::Frame, row, &format!("Cell{j}"));
+                    let size = UDim2::new(0.0, (50 + 30 * i * j) as f32, 0.0, (20 + 10 * i) as f32);
+                    set(&mut tree, cell, Property::GuiSize, PropertyValue::UDim2(size));
+                    cells.push(cell);
+                }
+                row
+            })
+            .collect();
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let at = |tree: &InstanceTree| {
+            let placed = arrange(tree, frame, area);
+            let inside: Vec<Rect> =
+                placed.iter().flat_map(|(row, _, r)| arrange(tree, *row, *r)).map(|(_, _, r)| r).collect();
+            (placed, inside)
+        };
+        let (placed, inside) = at(&tree);
+        assert_eq!(placed[1].0, rows[1]);
+        assert_eq!(placed[1].2, Rect::from_min_size(Pos2::new(0.0, 25.0), egui::vec2(140.0, 30.0)));
+        assert_eq!(inside[1], Rect::from_min_size(Pos2::new(60.0, 0.0), egui::vec2(80.0, 20.0)));
+        assert_eq!(inside[2], Rect::from_min_size(Pos2::new(0.0, 25.0), egui::vec2(50.0, 30.0)));
+        tree.set_extra(table, "FillEmptySpaceColumns", Some(PropertyValue::Bool(true))).unwrap();
+        assert_eq!(at(&tree).1[3].x_range(), egui::Rangef::new(205.0, 400.0));
+    }
+
+    #[test]
+    fn a_centred_list_scrolls_over_all_of_it() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let scroll = gui(&mut tree, ClassKind::ScrollingFrame, screen, "Scroll");
+        set(&mut tree, scroll, Property::CanvasSize, PropertyValue::UDim2(UDim2::default()));
+        tree.set_extra(scroll, "AutomaticCanvasSize", Some(PropertyValue::Number(2.0))).unwrap();
+        let list = gui(&mut tree, ClassKind::UIListLayout, scroll, "List");
+        tree.set_extra(list, "VerticalAlignment", Some(PropertyValue::Number(0.0))).unwrap();
+        for i in 0..6 {
+            let row = gui(&mut tree, ClassKind::Frame, scroll, &format!("Row{i}"));
+            set(&mut tree, row, Property::GuiSize, PropertyValue::UDim2(UDim2::new(1.0, 0.0, 0.0, 100.0)));
+        }
+        let frame = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        assert_eq!(canvas_size(&tree, scroll, frame, 1.0), egui::vec2(200.0, 600.0));
     }
 
     #[test]
