@@ -113,6 +113,51 @@ pub fn stay_fast() {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 pub fn stay_fast() {}
 
+/// Lets the threads that draw and step the game go before this one.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn stay_back() {
+    // SAFETY: on Linux this only changes the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn stay_back() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    const BELOW_NORMAL: i32 = -1;
+    // SAFETY: the handle always stands for the calling thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn stay_back() {}
+
+/// Lets waits end on the millisecond.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn exact_waits() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(milliseconds: u32) -> u32;
+    }
+    // SAFETY: takes a plain number.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn exact_waits() {}
+
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub fn tid() -> i32 {
@@ -122,6 +167,22 @@ pub fn tid() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn only_the_thread_that_asks_stays_back() {
+        // SAFETY: only reads the calling thread's priority.
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let before = nice();
+        std::thread::spawn(move || {
+            super::stay_back();
+            assert!(nice() >= 10);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(nice(), before);
+    }
+
     #[test]
     fn lists() {
         assert_eq!(super::parse_list("0-3,6,8-9"), vec![0, 1, 2, 3, 6, 8, 9]);

@@ -738,6 +738,7 @@ fn open(args: Vec<String>) {
         }
     };
 
+    playlibre_script::cores::exact_waits();
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -782,6 +783,7 @@ fn open(args: Vec<String>) {
                 ..default()
             })
             .set(graphics::render_plugin())
+            .set(background_threads())
             // PlayLibre has its own ways of doing what these are for, and
             // their systems would run every frame with nothing to do.
             .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() })
@@ -1032,6 +1034,16 @@ pub(crate) fn save_access(access: game_menu::Access) {
     *ACCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = access;
     let _ = std::fs::create_dir_all(server::data_dir());
     let _ = std::fs::write(server::data_dir().join("access"), access.to_text());
+}
+
+/// Loading and building things in the background waits for the frame.
+#[cfg(feature = "app")]
+fn background_threads() -> bevy::app::TaskPoolPlugin {
+    let mut options = bevy::app::TaskPoolOptions::default();
+    for pool in [&mut options.io, &mut options.async_compute] {
+        pool.on_thread_spawn = Some(std::sync::Arc::new(playlibre_script::cores::stay_back));
+    }
+    bevy::app::TaskPoolPlugin { task_pool_options: options }
 }
 
 #[cfg(feature = "app")]
