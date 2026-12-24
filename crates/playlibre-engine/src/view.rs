@@ -1634,6 +1634,7 @@ pub(crate) struct MaterialTextures {
     plate: Handle<Image>,
     rust: Handle<Image>,
     fabric: Handle<Image>,
+    metal: Handle<Image>,
     /// Ripples, scrolled along on terrain water so it is seen to flow.
     pub(crate) water: Handle<Image>,
     ground: [Handle<Image>; 4],
@@ -2041,6 +2042,7 @@ pub(crate) fn material_textures(images: &mut Assets<Image>) -> MaterialTextures 
             0.72 + (1.0 - (t * 2.0 - 1.0).powi(2)) * 0.2 + fbm(u, v, 24, 2, 167) * 0.08
         })
     };
+    let metal = || make_texture(|u, v| 0.84 + streaks(u, v, 3, 96, 173) * 0.1 + fbm(u, v, 4, 3, 179) * 0.08);
     let snow = || make_texture(|u, v| 0.9 + fbm(u, v, 6, 4, 37) * 0.1);
     // Crossing ripples (whole numbers of waves across, so it tiles), light
     // where they crest.
@@ -2054,9 +2056,9 @@ pub(crate) fn material_textures(images: &mut Assets<Image>) -> MaterialTextures 
             0.8 + crest * crest * 0.2
         })
     };
-    let makers: [&(dyn Fn() -> Image + Sync); 18] = [
+    let makers: [&(dyn Fn() -> Image + Sync); 19] = [
         &wood, &planks, &brick, &grass, &sand, &rock, &concrete, &pavement, &slate, &granite, &marble,
-        &cobble, &pebble, &plate, &rust, &fabric, &snow, &water,
+        &cobble, &pebble, &plate, &rust, &fabric, &metal, &snow, &water,
     ];
     let mut made = bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
         .scope(|pool| {
@@ -2083,6 +2085,7 @@ pub(crate) fn material_textures(images: &mut Assets<Image>) -> MaterialTextures 
         plate: next(),
         rust: next(),
         fabric: next(),
+        metal: next(),
         snow: next(),
         water: next(),
         ground: ground_textures().map(|i| images.add(i)),
@@ -3508,6 +3511,7 @@ pub(crate) fn material_for(appearance: &PartAppearance, textures: &MaterialTextu
             }
         }
         Material::Metal => {
+            material.base_color_texture = Some(textures.metal.clone());
             material.metallic = 0.65;
             material.perceptual_roughness = 0.3;
         }
