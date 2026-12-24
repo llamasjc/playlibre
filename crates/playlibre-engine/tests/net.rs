@@ -2057,3 +2057,101 @@ fn a_joined_player_rides_conveyors_and_the_hosts_platforms() {
         assert!((on_host - x(&guest).unwrap()).abs() < 3.0, "{name}: the host has them at {on_host}");
     }
 }
+
+/// How far a character's right hand is above its torso, on the host and on
+/// the computer of the player it belongs to.
+fn hand_heights(host: &PlaySession, guest: &PlaySession) -> [f32; 2] {
+    let own = guest.character().unwrap().limbs;
+    let guests = {
+        let t = guest.runtime().tree().borrow();
+        let y = |id| t.get_vec3(id, Property::Position).unwrap().y;
+        y(own.right_arm) - y(own.torso)
+    };
+    let t = host.runtime().tree().borrow();
+    let model = t.get_ref(host.players()[1], Property::Character).unwrap();
+    let y = |name| {
+        let part = t.find_first_child(model, name).unwrap().unwrap();
+        t.get_vec3(part, Property::Position).unwrap().y
+    };
+    [y("Right Arm") - y("Torso"), guests]
+}
+
+#[test]
+fn a_joined_player_standing_still_has_its_arms_down_for_everyone() {
+    let mut host = PlaySession::host(Rc::new(RefCell::new(game())), 0, None, true).unwrap();
+    let address = format!("127.0.0.1:{}", host.host_address().unwrap().port());
+    let mut guest = PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &address, "Bea").unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, guest| guest.character().is_some());
+    let steps = |host: &mut PlaySession, guest: &mut PlaySession, n: usize, input: CharacterInput| {
+        for _ in 0..n {
+            host.step(DT, CharacterInput::default());
+            guest.step(DT, input);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    steps(&mut host, &mut guest, 180, CharacterInput::default());
+    let [there, here] = hand_heights(&host, &guest);
+    assert!(there < 0.5 && (there - here).abs() < 0.2, "standing: {there} on the host, {here} at home");
+    host.runtime()
+        .run(
+            "t",
+            r#"
+            local h = game.Players.Bea.Character.Humanoid
+            print("floor", h.FloorMaterial.Name, h:GetState().Name)
+            "#,
+        )
+        .unwrap();
+    steps(&mut host, &mut guest, 1, CharacterInput::default());
+    let lines = printed(&mut host);
+    assert!(lines.iter().any(|l| l == "floor Plastic Running"), "{lines:?}");
+
+    // A jump still throws them up, and landing brings them down again.
+    guest.step(DT, CharacterInput { jump: true, ..Default::default() });
+    let mut most = f32::MIN;
+    for _ in 0..40 {
+        steps(&mut host, &mut guest, 1, CharacterInput::default());
+        most = most.max(hand_heights(&host, &guest)[0]);
+    }
+    assert!(most > there + 1.0, "jumping: {most}, standing: {there}");
+    steps(&mut host, &mut guest, 120, CharacterInput::default());
+    let landed = hand_heights(&host, &guest)[0];
+    assert!((landed - there).abs() < 0.2, "landed: {landed}, standing: {there}");
+}
+
+#[test]
+fn a_joined_players_click_reaches_its_own_scripts_and_the_hosts() {
+    let mut tree = game();
+    let ws = tree.workspace();
+    let chest = tree.create(ClassKind::Part, "Chest").unwrap();
+    tree.set(chest, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    tree.set(chest, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 4.0, 6.0))).unwrap();
+    tree.set_parent(chest, Some(ws)).unwrap();
+    let detector = tree.create(ClassKind::ClickDetector, "ClickDetector").unwrap();
+    tree.set(detector, Property::MaxActivationDistance, PropertyValue::Number(500.0)).unwrap();
+    tree.set_parent(detector, Some(chest)).unwrap();
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let address = format!("127.0.0.1:{}", host.host_address().unwrap().port());
+    let mut guest = PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &address, "Bea").unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, guest| guest.character().is_some());
+    for (session, at) in [(&host, "host"), (&guest, "home")] {
+        let hear = format!(
+            "workspace.Chest.ClickDetector.MouseClick:Connect(function(p) print('{at} heard', p.Name) end)"
+        );
+        session.runtime().run("t", &hear).unwrap();
+    }
+    let part = {
+        let t = guest.runtime().tree().borrow();
+        t.find_first_child(t.workspace(), "Chest").unwrap().unwrap()
+    };
+    assert!(guest.click_part(part));
+    let (mut there, mut here) = (Vec::new(), Vec::new());
+    for _ in 0..60 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        there.extend(printed(&mut host).into_iter().filter(|l| l.contains(" heard ")));
+        here.extend(printed(&mut guest).into_iter().filter(|l| l.contains(" heard ")));
+    }
+    assert_eq!(there, ["host heard Bea"]);
+    assert_eq!(here, ["home heard Bea"], "once, by its own scripts");
+}

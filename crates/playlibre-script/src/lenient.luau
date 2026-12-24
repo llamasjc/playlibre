@@ -10867,6 +10867,12 @@ end
 
 -- Asking the mouse what it points at casts a ray, so it's only done when
 -- some click detector has a cursor (`detectors`, from the engine).
+-- What the mouse looks through: its TargetFilter, and all in it.
+function L.mouse_filter()
+	local m = store["service:Mouse"]
+	return m and m.values.TargetFilter
+end
+
 function L.mouse_icon(detectors)
 	local uis = store["service:UserInputService"]
 	if uis then

@@ -1167,6 +1167,51 @@ impl Physics {
         self.held.insert(id);
     }
 
+    /// Works out what a character moved by its own player's computer is on
+    /// or in. It is held here, so the step never looks at that itself, and
+    /// without this it would always seem to be falling.
+    pub(crate) fn feel_ground(&mut self, tree: &InstanceTree, model: InstanceId, root: InstanceId) {
+        let (Some(pos), Some(size)) =
+            (tree.get_vec3(root, Property::Position), tree.get_vec3(root, Property::Size))
+        else {
+            return;
+        };
+        let wet = self.water_at(tree, pos);
+        let legs = if tree.get_bool(root, Property::CanCollide) == Some(false) {
+            hip_height(tree, root)
+        } else {
+            hip_raised(tree, root, size)
+        };
+        // Where it stands arrives rounded, a little late and between steps.
+        const SLACK: f32 = 0.35;
+        let down = Vec3::new(0.0, -(size.y * 0.5 + legs + SLACK), 0.0);
+        let (x, z) = (size.x * 0.4, size.z * 0.4);
+        let keep = |id: InstanceId| {
+            tree.get_bool(id, Property::CanCollide) != Some(false)
+                && !tree.is_descendant_of(id, model).unwrap_or(false)
+        };
+        let rising = self.velocity(root).y > 10.0;
+        let grounded = !rising
+            && [(0.0, 0.0), (x, z), (-x, z), (x, -z), (-x, -z)]
+                .into_iter()
+                .any(|(x, z)| self.raycast(tree, pos + Vec3::new(x, 0.0, z), down, keep).is_some());
+        let reach = Vec3::new(1.5, 2.5, 1.5);
+        let climbing = !grounded
+            && (-2.0..40.0).contains(&self.velocity(root).y)
+            && self
+                .climbable_near(tree, pos - reach, pos + reach)
+                .is_some_and(|(_, top)| top.y > pos.y - reach.y);
+        for (set, on) in
+            [(&mut self.grounded, grounded), (&mut self.wet, wet), (&mut self.climbing, climbing)]
+        {
+            if on {
+                set.insert(root);
+            } else {
+                set.remove(&root);
+            }
+        }
+    }
+
     /// Whether `id` is holding on to something it climbs.
     pub fn is_climbing(&self, id: InstanceId) -> bool {
         self.climbing.contains(&id)

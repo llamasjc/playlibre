@@ -1331,6 +1331,12 @@ pub(crate) fn has_kept(lua: &Lua, id: InstanceId) -> bool {
     crate::bindings::host(lua).lenient_keys.borrow().contains(&id)
 }
 
+/// What the mouse looks through, with all in it: its `TargetFilter`.
+pub(crate) fn mouse_filter(lua: &Lua) -> Option<InstanceId> {
+    let filter = layer(lua).and_then(|l| l.get::<Function>("mouse_filter")?.call::<Value>(())).ok()?;
+    crate::bindings::as_instance(&filter)
+}
+
 /// The picture the mouse pointer is drawn as (empty for the usual one).
 pub(crate) fn mouse_icon(lua: &Lua, detectors: bool) -> Option<String> {
     layer(lua).and_then(|l| l.get::<Function>("mouse_icon")?.call(detectors)).ok()

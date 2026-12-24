@@ -444,18 +444,27 @@ pub(crate) fn set_mouse(lua: &Lua, ray: Option<crate::MouseRay>) {
     host(lua).mouse.set(ray);
 }
 
-/// What the mouse ray hits, ignoring the local character: the point and the part.
+/// What the mouse ray hits, ignoring the local character, the mouse's
+/// `TargetFilter` and parts with `CanQuery` off: the point and the part.
 fn mouse_hit(lua: &Lua) -> Option<(crate::MouseRay, Vec3, Option<InstanceId>)> {
     let ray = host(lua).mouse.get()?;
     let character = local_character(lua);
+    let filter = crate::lenient::mouse_filter(lua);
     let host = host(lua);
     let tree = host.tree.borrow();
+    let inside = |part, of: Option<InstanceId>| {
+        of.is_some_and(|of| part == of || tree.is_descendant_of(part, of).unwrap_or(false))
+    };
     let hit = geometry::raycast_close(
         &tree,
         &crate::bindings::part_index(host, &tree),
         ray.origin,
         ray.direction * mouse::REACH,
-        |part| character.is_none_or(|c| !tree.is_descendant_of(part, c).unwrap_or(false)),
+        |part| {
+            tree.get_bool(part, Property::CanQuery) != Some(false)
+                && !inside(part, character)
+                && !inside(part, filter)
+        },
     );
     Some(match hit {
         Some(hit) => (ray, hit.position, Some(hit.part)),

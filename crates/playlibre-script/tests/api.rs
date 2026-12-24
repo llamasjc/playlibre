@@ -984,6 +984,42 @@ fn tools_equip_activate_and_read_the_mouse() {
 }
 
 #[test]
+fn the_mouse_looks_through_its_filter_and_parts_rays_miss() {
+    let rt = runtime();
+    add_player(&rt, "Sam");
+    rt.set_mouse(Some(playlibre_script::MouseRay {
+        origin: Vec3::new(0.0, 50.0, 0.0),
+        direction: Vec3::new(0.0, -1.0, 0.0),
+        x: 100.0,
+        y: 50.0,
+    }));
+    run(
+        &rt,
+        r#"
+        local function slab(name, y, parent)
+            local part = Instance.new("Part")
+            part.Name, part.Anchored, part.Size = name, true, Vector3.new(20, 1, 20)
+            part.Position, part.Parent = Vector3.new(0, y, 0), parent
+            return part
+        end
+        slab("Floor", 0, workspace)
+        local ghosts = Instance.new("Folder", workspace)
+        slab("Ghost", 10, ghosts)
+        local weather = slab("Weather", 20, workspace)
+        local mouse = game.Players.LocalPlayer:GetMouse()
+        print(mouse.Target.Name)
+        weather.CanQuery, weather.CanCollide = false, false
+        print(mouse.Target.Name)
+        mouse.TargetFilter = ghosts
+        print(mouse.Target.Name, mouse.Hit.Position)
+        mouse.TargetFilter = nil
+        print(mouse.Target.Name)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["Weather", "Ghost", "Floor 0, 0.5, 0", "Ghost"]);
+}
+
+#[test]
 fn the_mouse_keeps_its_place_when_off_the_view() {
     use playlibre_script::MouseRay;
     let rt = runtime();
