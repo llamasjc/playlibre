@@ -1,11 +1,15 @@
 //! Edge smoothing and sharpening done while the 3D view is copied to the
 //! screen, in place of a full-screen pass for each and one for the copy.
 
+use bevy::anti_alias::{smaa::Smaa, taa::TemporalAntiAliasing};
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::CameraOutputMode;
 use bevy::core_pipeline::FullscreenShader;
+use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::core_pipeline::tonemapping::{Tonemapping, prepare_view_tonemapping_pipelines};
 use bevy::core_pipeline::upscaling::upscaling;
+use bevy::post_process::dof::DepthOfField;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
@@ -18,9 +22,12 @@ use bevy::render::render_resource::{
     SpecializedRenderPipeline, SpecializedRenderPipelines, TextureFormat, TextureSampleType, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
-use bevy::render::view::ViewTarget;
+use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+
+use crate::colour_filter::ColourFilter;
+use crate::sun_rays::SunRays;
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash, ExtractComponent)]
 #[extract_app(RenderApp)]
@@ -38,7 +45,14 @@ pub(crate) fn build(app: &mut App) {
     render_app
         .init_gpu_resource::<SpecializedRenderPipelines<FinishPipeline>>()
         .add_systems(RenderStartup, init_pipeline)
-        .add_systems(Render, prepare.in_set(RenderSystems::Prepare).ambiguous_with_all())
+        .add_systems(
+            Render,
+            (prepare, straight)
+                .chain()
+                .in_set(RenderSystems::Prepare)
+                .before(prepare_view_tonemapping_pipelines)
+                .ambiguous_with_all(),
+        )
         .add_systems(Core3d, finish.after(Core3dSystems::PostProcess).before(upscaling));
 }
 
@@ -141,6 +155,46 @@ fn prepare(
         }
         camera.output_mode = CameraOutputMode::Skip;
         commands.entity(entity).insert(Finishing { pipeline: id, clear: clear_color });
+    }
+}
+
+type NothingLater = (
+    Without<SunRays>,
+    Without<ColourFilter>,
+    Without<DepthOfField>,
+    Without<TemporalAntiAliasing>,
+    Without<Smaa>,
+    Without<OrderIndependentTransparencySettings>,
+);
+
+/// Lets what draws the last of the 3D view draw it to the screen, where nothing reads it after.
+#[allow(clippy::type_complexity)]
+fn straight(
+    clear: Res<ClearColor>,
+    mut views: Query<
+        (&Finish, &mut ViewTarget, &ExtractedView, &mut ExtractedCamera, &Tonemapping),
+        NothingLater,
+    >,
+) {
+    for (finish, mut target, view, mut camera, tonemapping) in &mut views {
+        if finish.smooth || finish.sharpness > 0 || camera.sorted_camera_index_for_target > 0 {
+            continue;
+        }
+        let CameraOutputMode::Write { blend_state: None, clear_color: ClearColorConfig::Default } =
+            camera.output_mode
+        else {
+            continue;
+        };
+        if camera.hdr {
+            if tonemapping.is_enabled() {
+                target.end_with_tonemapping();
+            }
+        } else if matches!(camera.clear_color, ClearColorConfig::Default)
+            && target.out_texture_view_format() == Some(view.target_format)
+            && target.draw_to_output(Some(clear.0.into()))
+        {
+            camera.output_mode = CameraOutputMode::Skip;
+        }
     }
 }
 

@@ -61,11 +61,9 @@ pub(crate) struct Members {
     /// Members only the class database knows, by class and name, with what
     /// they start as: `None` for those the usual way has to answer.
     plain: RefCell<foldhash::HashMap<Box<[u8]>, Vec<PlainMember>>>,
-    lists: RefCell<foldhash::HashMap<InstanceId, LongList>>,
+    lists: RefCell<Lists>,
     /// The one handed out last, and how far a script got through it.
     walk: RefCell<Option<Walk>>,
-    /// Counts up as those are used.
-    lists_used: Cell<u64>,
 }
 
 struct PlainMember {
@@ -76,9 +74,95 @@ struct PlainMember {
 }
 
 /// From how many objects on what `GetDescendants` gave is remembered, and
-/// for how many of the things asked about last.
+/// how many objects those lists have in them at most.
 const LONG_LIST: usize = 48;
-const MOST_LISTS: usize = 128;
+const MOST_LISTED: usize = 1 << 18;
+
+#[derive(Default)]
+struct Lists {
+    by_root: foldhash::HashMap<InstanceId, LongList>,
+    /// How many objects they have in them.
+    listed: usize,
+    /// Counts up as lists are asked for.
+    clock: u64,
+    /// What `clock` was when old ones were last dropped.
+    swept: u64,
+    /// The tree's structure and how much it had destroyed when outdated ones
+    /// were last dropped.
+    looked: (u64, u64),
+}
+
+impl Lists {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn remove(&mut self, root: InstanceId) -> Option<c_int> {
+        let list = self.by_root.remove(&root)?;
+        self.listed -= list.ids.len();
+        list.table.map(|(table, _)| table)
+    }
+
+    /// Drops the lists `keep` says no to, and gives their tables.
+    fn retain(&mut self, keep: impl Fn(InstanceId, &LongList) -> bool) -> Vec<c_int> {
+        let (mut tables, mut listed) = (Vec::new(), 0);
+        self.by_root.retain(|root, list| {
+            let kept = keep(*root, list);
+            if kept {
+                listed += list.ids.len();
+            } else {
+                tables.extend(list.table.take().map(|(table, _)| table));
+            }
+            kept
+        });
+        self.listed = listed;
+        tables
+    }
+
+    /// Makes room for `more` objects by dropping lists nobody asked for in
+    /// a while. A script that goes through more than fit, over and over,
+    /// keeps the ones that did.
+    fn make_room(&mut self, more: usize) -> (bool, Vec<c_int>) {
+        let mut tables = Vec::new();
+        if self.listed + more > MOST_LISTED && self.clock - self.swept > 2 * self.by_root.len() as u64 {
+            let since = self.swept;
+            tables = self.retain(|_, list| list.used > since);
+            self.swept = self.clock;
+        }
+        (self.listed + more <= MOST_LISTED, tables)
+    }
+}
+
+/// Lets go of the lists that something came to or went from, which would
+/// keep what was destroyed from being freed.
+pub(crate) fn drop_outdated_lists(lua: &Lua) {
+    let host = host(lua);
+    let tables = {
+        let tree = host.tree.borrow();
+        let mut lists = host.fast.lists.borrow_mut();
+        let now = (tree.game_structure(), tree.destroy_count());
+        if lists.looked == now {
+            return;
+        }
+        lists.looked = now;
+        host.fast.walk.take();
+        lists.retain(|root, list| {
+            tree.watched_descendants(root) == Some(list.stamp) && !tree.is_destroyed(root).unwrap_or(true)
+        })
+    };
+    if tables.is_empty() {
+        return;
+    }
+    // SAFETY: only gives up references `push_long` made.
+    let _ = unsafe {
+        lua.exec_raw::<()>((), |state| {
+            for table in tables {
+                ffi::lua_unref(state, table);
+            }
+        })
+    };
+}
 
 /// Everything under something, as of the tree's number for it (`stamp`):
 /// scripts that look through a whole map, or each of its houses, a few times
@@ -86,7 +170,7 @@ const MOST_LISTS: usize = 128;
 /// time.
 struct LongList {
     stamp: u64,
-    /// `lists_used` when it was last asked for.
+    /// The clock of the [`Lists`] when it was last asked for.
     used: u64,
     ids: Rc<[InstanceId]>,
     /// The table to copy, made once the same list is asked for again, and
@@ -550,6 +634,19 @@ fn cframe_of(tree: &InstanceTree, id: InstanceId) -> Option<CFrame> {
     Some(CFrame::new(pos, Rotation::from_orientation(orientation)))
 }
 
+/// Where an attachment is, unless it is a bone.
+fn world_position(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Vec3> {
+    if class != ClassKind::Attachment || playlibre_instance::skin::is_bone(tree, id) {
+        return None;
+    }
+    let offset = tree.get_vec3(id, Property::Position).unwrap_or_default();
+    let part = tree.parent(id).ok()?.filter(|p| tree.class(*p).is_ok_and(ClassKind::is_physical));
+    match part {
+        Some(part) => Some(cframe_of(tree, part)?.point_to_world(offset)),
+        None => Some(offset),
+    }
+}
+
 /// Members made up from something else that games read every frame. `None`
 /// for the rest, and for what the usual way has to answer.
 fn worked_out(
@@ -564,26 +661,22 @@ fn worked_out(
             crate::services::local_player_in(host, tree).map(Read::Instance)
         }
         b"AssemblyLinearVelocity" if class.is_physical() => {
-            Some(Read::Vector(crate::world::velocity_in(host, id)))
+            Some(Read::Vector(crate::world::velocity_in(host, tree, id)))
         }
         b"AssemblyAngularVelocity" if class.is_physical() => {
-            Some(Read::Vector(crate::world::spin_in(host, id)))
+            Some(Read::Vector(crate::world::spin_in(host, tree, id)))
         }
         b"MoveDirection" if class == ClassKind::Humanoid => {
             let model = tree.parent(id).ok()?;
             let root = model.and_then(|m| tree.find_first_child(m, names::character::ROOT_PART).ok()?);
-            let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, root));
-            Some(Read::Vector(crate::compat::move_direction(v)))
+            let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, tree, root));
+            let ground = root.map_or(Vec3::ZERO, |root| crate::world::ground_in(host, root));
+            Some(Read::Vector(crate::compat::move_direction(v - ground)))
         }
         b"WorldPosition"
             if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>
         {
-            let offset = tree.get_vec3(id, Property::Position).unwrap_or_default();
-            let part = tree.parent(id).ok()?.filter(|p| tree.class(*p).is_ok_and(ClassKind::is_physical));
-            Some(Read::Vector(match part {
-                Some(part) => cframe_of(tree, part)?.point_to_world(offset),
-                None => offset,
-            }))
+            world_position(tree, id, class).map(Read::Vector)
         }
         _ => match host.fast.plain_member(tree, id, class, key)?.0 {
             PropertyValue::Bool(b) => Some(Read::Bool(b)),
@@ -703,6 +796,7 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
         known::VIEWPORT_SIZE if class == ClassKind::Camera => {
             return Some(Read::Vector2(viewport_size(host)));
         }
+        known::WORLD_POSITION => return world_position(&tree, id, class).map(Read::Vector),
         _ => {}
     }
     let property = Members::known(&host.fast.known, class as usize, atom)?;
@@ -1181,9 +1275,9 @@ unsafe fn push_remembered(state: *mut ffi::lua_State, host: &Host, root: Instanc
     unsafe {
         let table = {
             let mut lists = host.fast.lists.borrow_mut();
-            let Some(list) = lists.get_mut(&root).filter(|l| l.stamp == stamp) else { return false };
-            list.used = host.fast.lists_used.get() + 1;
-            host.fast.lists_used.set(list.used);
+            let used = lists.tick();
+            let Some(list) = lists.by_root.get_mut(&root).filter(|l| l.stamp == stamp) else { return false };
+            list.used = used;
             let Some((table, places)) = &list.table else { return false };
             let walk = Walk { ids: list.ids.clone(), places: places.clone(), next: 0 };
             *host.fast.walk.borrow_mut() = Some(walk);
@@ -1194,32 +1288,6 @@ unsafe fn push_remembered(state: *mut ffi::lua_State, host: &Host, root: Instanc
         ffi::lua_clonetable(state, -1);
         true
     }
-}
-
-/// Lets go of the remembered lists that are out of date, as something in them
-/// came, went or was destroyed. A map that is gone would otherwise stay in
-/// memory with everything in it, until enough other lists were asked for.
-pub(crate) fn forget_old_lists(lua: &Lua, host: &Host, tree: &InstanceTree) {
-    let mut tables = Vec::new();
-    host.fast.lists.borrow_mut().retain(|root, list| {
-        let current =
-            tree.watched_descendants(*root) == Some(list.stamp) && !tree.is_destroyed(*root).unwrap_or(true);
-        if !current {
-            tables.extend(list.table.take().map(|(table, _)| table));
-        }
-        current
-    });
-    if tables.is_empty() {
-        return;
-    }
-    // (Only gives numbers back, which can't fail.)
-    let _ = unsafe {
-        lua.exec_raw::<()>((), |state| {
-            for table in tables {
-                ffi::lua_unref(state, table);
-            }
-        })
-    };
 }
 
 /// Puts together the list of everything under `root` and remembers it, when
@@ -1234,7 +1302,7 @@ unsafe fn push_long(
 ) -> Result<(), Vec<InstanceId>> {
     unsafe {
         let mut lists = host.fast.lists.borrow_mut();
-        if let Some(list) = lists.get_mut(&root)
+        if let Some(list) = lists.by_root.get_mut(&root)
             && *list.ids == *ids
         {
             list.stamp = stamp;
@@ -1251,21 +1319,21 @@ unsafe fn push_long(
                 let places = places.collect();
                 let table = ffi::lua_ref(state, -1);
                 ffi::lua_pop(state, 1);
-                if let Some(list) = host.fast.lists.borrow_mut().get_mut(&root) {
+                if let Some(list) = host.fast.lists.borrow_mut().by_root.get_mut(&root) {
                     list.table = Some((table, places));
                 }
             }
             return if push_remembered(state, host, root, stamp) { Ok(()) } else { Err(ids) };
         }
-        let mut old = lists.remove(&root);
-        if old.is_none() && lists.len() >= MOST_LISTS {
-            let oldest = lists.iter().min_by_key(|(_, list)| list.used).map(|(root, _)| *root);
-            old = oldest.and_then(|root| lists.remove(&root));
+        let old = lists.remove(root);
+        let (fits, dropped) = lists.make_room(ids.len());
+        if fits {
+            let used = lists.tick();
+            lists.listed += ids.len();
+            lists.by_root.insert(root, LongList { stamp, used, ids: ids.as_slice().into(), table: None });
         }
-        let used = host.fast.lists_used.get();
-        lists.insert(root, LongList { stamp, used, ids: ids.as_slice().into(), table: None });
         drop(lists);
-        if let Some((table, _)) = old.and_then(|l| l.table) {
+        for table in old.into_iter().chain(dropped) {
             ffi::lua_unref(state, table);
         }
         Err(ids)

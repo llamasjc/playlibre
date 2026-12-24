@@ -85,6 +85,7 @@ fn needed(before: &InstanceTree, after: &InstanceTree, changes: &[Change]) -> BT
     let script = |id: &InstanceId| before.class(*id).or_else(|_| after.class(*id)).is_ok_and(is_script);
     for change in changes {
         match change {
+            Change::TagHere { .. } => {}
             Change::Created(id) => {
                 if after.exists(*id) {
                     need.insert("add");

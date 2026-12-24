@@ -1861,3 +1861,81 @@ fn a_joined_players_local_script_walks_them_with_move_to() {
     }
     assert_eq!(seen, ["walked true 1.0"]);
 }
+
+/// Where `name` sits from the guest's own root, on the guest's computer.
+fn from_root(g: &PlaySession, name: &str) -> Option<Vec3> {
+    let c = g.character()?;
+    let t = g.runtime().tree().borrow();
+    let part = t.descendants_of_class(t.workspace(), ClassKind::Part);
+    let part = part.into_iter().find(|p| t.name(*p) == Ok(name))?;
+    Some(t.get_vec3(part, Property::Position)? - t.get_vec3(c.root, Property::Position)?)
+}
+
+#[test]
+fn what_the_host_welds_to_a_walking_player_stays_with_them() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Welder",
+        r#"
+        game.Players.PlayerAdded:Connect(function(player)
+            if player.Name ~= "Bea" then return end
+            local char = player.Character or player.CharacterAdded:Wait()
+            local root = char:WaitForChild("HumanoidRootPart")
+            local start = root.Position
+            repeat task.wait() until (root.Position - start).Magnitude > 3
+            local function on(name, parent, offset)
+                local p = Instance.new("Part")
+                p.Name = name
+                p.Size = Vector3.new(1, 1, 1)
+                p.CFrame = root.CFrame * offset
+                p.Parent = parent
+                local w = Instance.new("WeldConstraint")
+                w.Part0, w.Part1 = root, p
+                w.Parent = p
+                return w
+            end
+            on("Pack", char, CFrame.new(0, 4, 0))
+            local w = on("Pet", workspace, CFrame.new(0, 6, 0))
+            repeat task.wait() until (root.Position - start).Magnitude > 20
+            w:Destroy()
+            for _, p in workspace:GetChildren() do
+                if p.Name == "Pet" then
+                    p.Anchored = true
+                    p.Position = Vector3.new(0, 50, 0)
+                end
+            end
+        end)
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| g.character().is_some());
+    let walk = CharacterInput { move_dir: Vec3::new(0.0, 0.0, 1.0), ..CharacterInput::default() };
+    until(&mut host, &mut guest, walk, |_, g| {
+        from_root(g, "Pet").is_some() && from_root(g, "Pack").is_some()
+    });
+    let mut seen = Vec::new();
+    for i in 0..40 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, walk);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if i >= 10 {
+            seen.push((from_root(&guest, "Pack").unwrap(), from_root(&guest, "Pet").unwrap()));
+        }
+    }
+    for (pack, pet) in &seen {
+        assert!((*pack - Vec3::new(0.0, 4.0, 0.0)).length() < 0.06, "{seen:?}");
+        assert!((*pet - Vec3::new(0.0, 6.0, 0.0)).length() < 0.06, "{seen:?}");
+    }
+    until(&mut host, &mut guest, walk, |_, g| {
+        let y = g.character().and_then(|c| g.runtime().tree().borrow().get_vec3(c.root, Property::Position));
+        from_root(g, "Pet").zip(y).is_some_and(|(p, at)| (p + at - Vec3::new(0.0, 50.0, 0.0)).length() < 0.1)
+    });
+}

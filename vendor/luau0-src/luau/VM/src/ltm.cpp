@@ -70,6 +70,7 @@ const char* const luaT_eventname[] = {
     "__concat",
     "__type",
     "__metatable",
+    "__typeof",
 };
 // clang-format on
 
@@ -156,6 +157,14 @@ const TString* luaT_objtypenamestr(lua_State* L, const TValue* o)
             return tsvalue(type);
 
         return L->global->ttname[ttype(o)];
+    }
+
+    if (ttistable(o) && hvalue(o)->metatable)
+    {
+        const TValue* type = luaH_getstr(hvalue(o)->metatable, L->global->tmname[TM_TYPEOF]);
+
+        if (ttisstring(type))
+            return tsvalue(type);
     }
 
     // Tagged lightuserdata can be named using lua_setlightuserdataname

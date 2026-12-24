@@ -799,6 +799,7 @@ pub struct ViewTarget {
     has_output: bool,
     /// What the output is cleared with, if this view draws right into it.
     straight: Option<Option<LinearRgba>>,
+    ends_with_tonemapping: bool,
 }
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
@@ -1014,12 +1015,21 @@ impl ViewTarget {
         let Some(out) = &self.out_texture else {
             return false;
         };
-        let main = out.as_main(self.main_textures.a.texture.texture.clone(), clear_color);
+        let main = out.as_main(&self.main_textures.a, clear_color);
         self.main_textures.a = main.clone();
         self.main_textures.b = main;
         self.main_texture_format = out.view_format;
         self.straight = Some(clear_color);
         true
+    }
+
+    /// Asks for tonemapping to write to the output, as the last thing drawn.
+    pub fn end_with_tonemapping(&mut self) {
+        self.ends_with_tonemapping = self.out_texture.is_some();
+    }
+
+    pub fn ends_with_tonemapping(&self) -> bool {
+        self.ends_with_tonemapping
     }
 
     /// The final texture this view will render to, as a color attachment.
@@ -1581,6 +1591,7 @@ pub fn prepare_view_targets(
             out_texture: out_attachment.cloned(),
             has_output: out_attachment.is_some(),
             straight: None,
+            ends_with_tonemapping: false,
         });
     }
 }

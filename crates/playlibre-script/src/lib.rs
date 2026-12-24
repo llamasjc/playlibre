@@ -60,7 +60,7 @@ mod vector;
 pub mod web;
 mod world;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use mlua::Lua;
@@ -77,6 +77,7 @@ pub use kept::set_script_cache;
 pub fn animation_key(id: &str) -> String {
     keyframes::id_key(id)
 }
+pub use compat::assembly_root;
 pub use mlua;
 #[cfg(target_os = "android")]
 pub use parallel::worker_tids;
@@ -392,13 +393,21 @@ pub struct ScriptRuntime {
     precompiled: RefCell<Option<precompile::Precompiled>>,
     /// Engine snippets asked every frame, compiled once (see [`Self::snippet`]).
     snippets: RefCell<std::collections::HashMap<&'static str, mlua::Function>>,
+    /// The devices every VM knows of, and how many VMs that was.
+    devices: Cell<Option<(Devices, usize)>>,
 }
 
 impl ScriptRuntime {
     /// Creates a runtime bound to `tree`.
     pub fn new(tree: SharedTree) -> mlua::Result<Self> {
         let lua = new_vm(bindings::Shares::new(tree.clone()))?;
-        Ok(Self { lua, tree, precompiled: RefCell::new(None), snippets: RefCell::default() })
+        Ok(Self {
+            lua,
+            tree,
+            precompiled: RefCell::new(None),
+            snippets: RefCell::default(),
+            devices: Cell::new(None),
+        })
     }
 
     /// `source` compiled as a function of the main VM, once: the UI and the
@@ -429,8 +438,17 @@ impl ScriptRuntime {
 
     /// Runs `f` in every VM, with the errors each raised.
     fn each(&self, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
-        self.vms()
-            .iter()
+        Self::each_of(self.vms(), f)
+    }
+
+    /// [`each`](Self::each) for the events a VM away with a long job (which
+    /// has nothing connected) can miss.
+    fn each_here(&self, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+        Self::each_of(lanes::vms_here(&self.lua), f)
+    }
+
+    fn each_of(vms: Vec<Lua>, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+        vms.iter()
             .flat_map(|lua| {
                 let mut errors = f(lua);
                 errors.extend(bindings::take_errors(lua));
@@ -453,7 +471,7 @@ impl ScriptRuntime {
     /// alive in a script, or something is connected to its events), so
     /// they must not be freed yet.
     pub fn held(&self, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
-        self.vms().iter().flat_map(|lua| bindings::held(lua, ids)).collect()
+        lanes::held(&self.lua, ids)
     }
 
     /// Like [`held`](Self::held), for instances outside the game that were
@@ -610,12 +628,12 @@ impl ScriptRuntime {
 
     /// Fires `part`'s touch event with `other` as the argument.
     pub fn fire_touched(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_touched(lua, part, other))
+        self.each_here(|lua| bindings::fire_touched(lua, part, other))
     }
 
     /// Fires `part.TouchEnded(other)`.
     pub fn fire_touch_ended(&self, part: InstanceId, other: InstanceId) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_touch_ended(lua, part, other))
+        self.each_here(|lua| bindings::fire_touch_ended(lua, part, other))
     }
 
     /// Takes the parts `Part:Break()` was called on since the last call.
@@ -845,7 +863,7 @@ impl ScriptRuntime {
 
     /// Adds the parts with a `Touched` or `TouchEnded` connection to `out`.
     pub fn touch_listeners(&self, out: &mut Vec<InstanceId>) {
-        for lua in self.vms().iter() {
+        for lua in lanes::vms_here(&self.lua).iter() {
             bindings::touch_listeners(lua, out);
         }
     }
@@ -909,9 +927,10 @@ impl ScriptRuntime {
             let func = self
                 .lua
                 .load(
-                    "local done, id, userId, productId, spent = ...
+                    "local done, bound, id, userId, productId, spent = ...
                      local market = game:GetService(\"MarketplaceService\")
-                     local callback = rawget(market, \"ProcessReceipt\")
+                     local callback = bound(Enum.ReceiptType.DeveloperProduct, productId)
+                         or rawget(market, \"ProcessReceipt\")
                      if type(callback) ~= \"function\" then
                          done(id, false)
                          return
@@ -920,18 +939,21 @@ impl ScriptRuntime {
                          PlayerId = userId,
                          PlaceIdWherePurchased = game.PlaceId,
                          PurchaseId = tostring(id),
+                         ReceiptType = Enum.ReceiptType.DeveloperProduct,
                          ProductId = productId,
                          CurrencyType = Enum.CurrencyType.Robux,
                          CurrencySpent = spent,
                      })
-                     done(id, ok and decision == Enum.ProductPurchaseDecision.PurchaseGranted)
+                     done(id, ok and (decision == Enum.ProductPurchaseDecision.PurchaseGranted
+                         or decision == Enum.ReceiptDecision.Processed))
                      if not ok then
                          error(decision, 0)
                      end",
                 )
                 .set_name("=MarketplaceService")
                 .into_function()?;
-            let args = (done, receipt.id, receipt.user_id, receipt.product_id, receipt.price);
+            let bound = lenient::layer(&self.lua)?.get::<mlua::Function>("receipt_handler")?;
+            let args = (done, bound, receipt.id, receipt.user_id, receipt.product_id, receipt.price);
             let args = mlua::IntoLuaMulti::into_lua_multi(args, &self.lua)?;
             bindings::spawn(&self.lua, func, args, "MarketplaceService", None)
         };
@@ -975,7 +997,8 @@ impl ScriptRuntime {
     /// Fires change events (`Changed`, `GetPropertyChangedSignal`,
     /// `ChildAdded`) for changes the host has drained from the tree.
     pub fn fire_changes(&self, changes: &[playlibre_instance::Change]) -> Vec<ScriptError> {
-        self.each(|lua| bindings::fire_changes(lua, changes))
+        lanes::note_destroyed(&self.lua, changes);
+        self.each_here(|lua| bindings::fire_changes(lua, changes))
     }
 
     /// Fires a text button's click events, as if the player clicked it.
@@ -1161,6 +1184,10 @@ impl ScriptRuntime {
 
     /// Tells scripts what the player plays with (touch, a controller).
     pub fn set_devices(&self, devices: Devices) -> Vec<ScriptError> {
+        let now = Some((devices, lanes::count(&self.lua)));
+        if self.devices.replace(now) == now {
+            return Vec::new();
+        }
         self.each(|lua| {
             world::set_devices(lua, devices);
             Vec::new()
@@ -1349,6 +1376,16 @@ impl ScriptRuntime {
         world::set_velocities(&self.lua, velocities)
     }
 
+    /// Tells scripts which part each welded part moves with.
+    pub fn set_roots(&self, roots: std::sync::Arc<std::collections::HashMap<InstanceId, InstanceId>>) {
+        world::set_roots(&self.lua, roots)
+    }
+
+    /// Tells scripts how fast the ground carries each character.
+    pub fn set_grounds(&self, grounds: std::collections::HashMap<InstanceId, playlibre_instance::Vec3>) {
+        world::set_grounds(&self.lua, grounds)
+    }
+
     /// Tells scripts how fast each part spins (`AssemblyAngularVelocity`).
     pub fn set_angular_velocities(
         &self,
@@ -1373,12 +1410,7 @@ impl ScriptRuntime {
 
     /// Where the parts players drag with Physical DragDetectors should go.
     pub fn drag_goals(&self) -> Vec<DragGoal> {
-        let vms = self.vms();
-        vms.iter()
-            .flat_map(|lua| {
-                bindings::host(lua).world.borrow().drag_goals.values().copied().collect::<Vec<_>>()
-            })
-            .collect()
+        bindings::host(&self.lua).world.borrow().drag_goals.values().copied().collect()
     }
 
     /// A player pressed on (`DragPhase::Start`), dragged over (`Move`) or
@@ -1478,7 +1510,7 @@ impl ScriptRuntime {
 
     /// Takes everything scripts have printed since the last call.
     pub fn take_output(&self) -> Vec<OutputLine> {
-        self.vms().iter().flat_map(bindings::take_output).collect()
+        lanes::vms_here(&self.lua).iter().flat_map(bindings::take_output).collect()
     }
 
     /// The number of live signal connections.

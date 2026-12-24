@@ -258,7 +258,7 @@ fn lighting_has_fog_and_ambient() {
         print(workspace.FallenPartsDestroyHeight)
         "#,
     );
-    assert_eq!(printed(&rt), ["300 0 0.5, 0.5, 0.5", "-100"]);
+    assert_eq!(printed(&rt), ["300 0 0.5, 0.5, 0.5", "-500"]);
 }
 
 #[test]

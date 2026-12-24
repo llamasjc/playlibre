@@ -269,7 +269,7 @@ impl UserData for LuaTrack {
             extra_member(lua, this.0, names::KEYFRAME_REACHED)
         });
         fields.add_field_method_get(names::DID_LOOP, |lua, this| extra_member(lua, this.0, names::DID_LOOP));
-        fields.add_meta_field(MetaMethod::Type, names::TRACK_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

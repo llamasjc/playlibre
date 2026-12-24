@@ -140,7 +140,49 @@ pub(crate) fn default_value(lua: &Lua, class: &str, key: &str) -> mlua::Result<O
         .map(|v| to_lua(lua, v, enum_name))
         .transpose()?
         .unwrap_or(Value::Nil);
+    if value.is_nil() {
+        return empty_value(lua, &descriptor.properties[key].data_type).map(Some);
+    }
     Ok(Some(value))
+}
+
+/// What a property the database has no default for starts at: nil only for
+/// the kinds that can be nil.
+fn empty_value(lua: &Lua, kind: &rbx_reflection::DataType) -> mlua::Result<Value> {
+    use rbx_types::VariantType as T;
+    Ok(match kind {
+        rbx_reflection::DataType::Enum(name) => {
+            let first = db().enums.get(*name).and_then(|e| e.items.values().min());
+            match first {
+                Some(n) => to_lua(lua, &Variant::Enum(rbx_types::Enum::from_u32(*n)), Some(name))?,
+                None => Value::Nil,
+            }
+        }
+        rbx_reflection::DataType::Value(kind) => match kind {
+            T::Bool => Value::Boolean(false),
+            T::Int32 | T::Int64 => Value::Integer(0),
+            T::Float32 | T::Float64 => Value::Number(0.0),
+            T::String | T::ContentId => Value::String(lua.create_string("")?),
+            T::Vector3 => call(lua, "Vector3", "new", ())?,
+            T::Vector2 => call(lua, "Vector2", "new", ())?,
+            T::Color3 | T::Color3uint8 => call(lua, "Color3", "new", ())?,
+            T::UDim2 => call(lua, "UDim2", "new", ())?,
+            T::CFrame => call(lua, "CFrame", "new", ())?,
+            T::BrickColor => call(lua, "BrickColor", "new", 194)?,
+            T::Faces => call(lua, "Faces", "new", ())?,
+            T::Axes => call(lua, "Axes", "new", ())?,
+            _ => Value::Nil,
+        },
+        _ => Value::Nil,
+    })
+}
+
+/// `value`, or what `key` starts at when it's nil.
+pub(crate) fn or_default(lua: &Lua, class: &str, key: &str, value: Value) -> mlua::Result<Value> {
+    if !value.is_nil() {
+        return Ok(value);
+    }
+    Ok(default_value(lua, class, key)?.unwrap_or(Value::Nil))
 }
 
 /// How a value kept by name (see `InstanceTree::set_extra`) reads in a

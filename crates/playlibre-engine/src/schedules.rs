@@ -8,12 +8,11 @@
 
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
-use bevy::app::{
-    FixedFirst, FixedLast, FixedPostUpdate, FixedPreUpdate, RunFixedMainLoop, TransformGizmoRenderStep,
-};
+use bevy::app::{RunFixedMainLoop, TransformGizmoRenderStep};
 use bevy::camera::visibility::{NoCpuCulling, VisibilityRange};
 use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::schedule::Core3d;
+use bevy::ecs::message::{MessageRegistry, ShouldUpdateMessages};
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
 use bevy::ecs::schedule::{Schedule, ScheduleLabel, Schedules, SingleThreadedExecutor, Wanted};
 use bevy::gizmos::frustum::FrustumGizmoSystems;
@@ -29,13 +28,15 @@ use bevy::pbr::decal::ForwardDecalMaterial;
 use bevy::post_process::dof::DepthOfField;
 use bevy::prelude::*;
 use bevy::render::renderer::RecordInOrder;
-use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, MovedOnly, Render, RenderApp};
+use bevy::time::run_fixed_main_schedule;
+
 use bevy::window::{ClosingWindow, WindowCloseRequested, WindowClosed, WindowEvent, WindowFocused};
 
 use crate::beat::Beat;
 use crate::clouds::CloudMaterial;
 use crate::sprites::SpriteMaterial;
-use crate::view::{DecalMaterial, Upkeep};
+use crate::view::{DecalMaterial, GraphicsQuality, Upkeep};
 
 use crate::again;
 
@@ -62,6 +63,9 @@ const UNUSED: &[&str] = &[
     "bevy_post_process::effect_stack::",
     "bevy_post_process::motion_blur::",
 ];
+
+/// Finds what lamps cast shadows of.
+const LAMP_SHADOWS: &str = "bevy_light::check_point_light_mesh_visibility";
 
 /// Of those, the ones that others count on.
 const NEEDED: &[&str] = &["::extract_transmissive_camera_phases"];
@@ -90,6 +94,69 @@ const UNUSED_MAIN: &[&str] = &[
     "bevy_time::delayed_commands::check_delayed_command_queues",
 ];
 
+/// What comes out the same as in the last whole frame while things only move
+/// (see [`crate::between`]).
+const SAME: &[&str] = &[
+    "bevy_core_pipeline::core_3d::extract_",
+    "bevy_core_pipeline::upscaling::prepare_",
+    "bevy_extract::extract_component::extract_components<",
+    "bevy_extract::extract_instances::",
+    "bevy_extract::extract_resource::extract_resource<",
+    "bevy_gizmos_render::",
+    "bevy_pbr::cluster::gpu::extract_",
+    "bevy_pbr::cluster::gpu::prepare_clustering_pipelines",
+    "bevy_pbr::decal::",
+    "bevy_pbr::light_probe::",
+    "bevy_pbr::material::",
+    "bevy_pbr::prepass::check_",
+    "bevy_pbr::prepass::queue_",
+    "bevy_pbr::prepass::specialize_",
+    "bevy_pbr::render::fog::",
+    "bevy_pbr::render::gpu_preprocess::prepare_preprocess_",
+    "bevy_pbr::render::light::check_",
+    "bevy_pbr::render::light::extract_ambient_",
+    "bevy_pbr::render::light::extract_shadow_filtering_",
+    "bevy_pbr::render::light::queue_",
+    "bevy_pbr::render::light::specialize_",
+    "bevy_pbr::render::mesh::check_",
+    "bevy_pbr::render::mesh::collect_gpu_culled_",
+    "bevy_pbr::render::morph::",
+    "bevy_pbr::ssao::extract_",
+    "bevy_pbr::ssao::prepare_ssao_pipelines",
+    "bevy_post_process::bloom::downsampling_pipeline::",
+    "bevy_post_process::bloom::upsampling_pipeline::",
+    "bevy_post_process::msaa_writeback::prepare_",
+    "bevy_render::batching::gpu_preprocessing::batch_",
+    "bevy_render::batching::gpu_preprocessing::clear_",
+    "bevy_render::batching::gpu_preprocessing::collect_",
+    "bevy_render::batching::gpu_preprocessing::delete_",
+    "bevy_render::batching::gpu_preprocessing::prepare_",
+    "bevy_render::batching::gpu_preprocessing::write_indirect_parameters_build_jobs",
+    "bevy_render::batching::sort_binned_",
+    "bevy_render::camera::clear_dirty_",
+    "bevy_render::camera::expire_",
+    "bevy_render::camera::sort_cameras",
+    "bevy_render::erased_render_asset::",
+    "bevy_render::globals::extract_time",
+    "bevy_render::material_bind_groups::",
+    "bevy_render::mesh::",
+    "bevy_render::render_asset::",
+    "bevy_render::render_phase::sort_phase_system<bevy_core_pipeline::core_3d::",
+    "bevy_render::render_phase::sort_phase_system<playlibre_engine::",
+    "bevy_render::render_resource::pipeline_cache::",
+    "bevy_render::storage::",
+    "bevy_render::uniform::",
+    "bevy_render::view::visibility::",
+    "playlibre_engine::colour_filter::prepare_",
+    "playlibre_engine::highlights::queue_",
+    "playlibre_engine::schedules::",
+    "playlibre_engine::sun_rays::prepare_",
+];
+
+/// Of those, the ones that have to run in every frame.
+const EACH_FRAME: &[&str] =
+    &["::Readback,", "::prepare_generated_environment_map_intermediate_", "::shadow_hold::Kept,"];
+
 type When = fn(&World) -> bool;
 
 /// The ones for components that many games never have: they start with the first one.
@@ -97,9 +164,6 @@ const ONCE: &[(&str, When)] = &[
     ("bevy_camera::visibility::check_visibility_gpu_culling", ever::<NoCpuCulling>),
     ("bevy_camera::visibility::range::check_visibility_ranges", ever::<VisibilityRange>),
     ("bevy_camera::visibility::update_skinned_mesh_bounds", ever::<SkinnedMesh>),
-    ("bevy_light::check_point_light_mesh_visibility", |world| {
-        ever::<PointLight>(world) || ever::<SpotLight>(world)
-    }),
     ("bevy_light::cluster::add_light_probe_and_decal_aabbs", |world| {
         ever::<LightProbe>(world) || ever::<ClusteredDecal>(world)
     }),
@@ -235,6 +299,8 @@ fn choose_main(path: &'static str) -> Wanted {
     let find = |list: &[(&str, When)]| list.iter().find(|(part, _)| fits(path, part)).map(|(_, when)| *when);
     if has(UNUSED_MAIN) {
         Wanted::No
+    } else if path == LAMP_SHADOWS {
+        Wanted::While(lamps_cast_shadows)
     } else if has(NOW_AND_THEN) {
         Wanted::While(due)
     } else if let Some(when) = find(ONCE) {
@@ -252,10 +318,18 @@ const SOMETIMES: &[(&str, When)] = &[
     ("bevy_post_process::dof::", |world| InUse::any(world, |n| n.dof)),
 ];
 
+fn moved_only_leaves_out(path: &str) -> bool {
+    let has = |parts: &[&str]| parts.iter().any(|part| path.contains(part));
+    (!has(UNUSED) || has(NEEDED)) && SAME.iter().any(|part| path.starts_with(part)) && !has(EACH_FRAME)
+}
+
 fn choose(path: &'static str) -> Wanted {
     let has = |parts: &[&str]| parts.iter().any(|part| path.contains(part));
     if has(UNUSED) && !has(NEEDED) {
         return Wanted::No;
+    }
+    if moved_only_leaves_out(path) {
+        return Wanted::While(|world| !MovedOnly::is(world));
     }
     let sometimes = SOMETIMES.iter().find(|(part, _)| path.contains(part));
     sometimes.map_or(Wanted::Yes, |(_, when)| Wanted::While(*when))
@@ -279,6 +353,9 @@ fn choose_preparing(path: &'static str) -> Wanted {
     }
     if has(again::REBIND) {
         return Wanted::While(again::rebind);
+    }
+    if moved_only_leaves_out(path) {
+        return Wanted::While(|world| !again::same(world) && !MovedOnly::is(world));
     }
     match choose(path) {
         Wanted::Yes => Wanted::While(|world| !again::same(world)),
@@ -339,6 +416,10 @@ fn look_what_is_used(mut used: ResMut<InUse>, cameras: Extract<Query<Options, Wi
 /// thread, which only the threaded executor can arrange.
 const THREADED: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
+fn lamps_cast_shadows(world: &World) -> bool {
+    world.get_resource::<GraphicsQuality>().is_none_or(|q| q.light_shadows() > 0)
+}
+
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
     app.edit_schedule(label, |schedule: &mut Schedule| {
         schedule.set_executor(SingleThreadedExecutor::choosing(choose_main));
@@ -375,14 +456,16 @@ pub(crate) fn build(app: &mut App) {
     on_one_thread(main, First);
     on_one_thread(main, Upkeep);
     on_one_thread(main, PreUpdate);
-    on_one_thread(main, RunFixedMainLoop);
-    on_one_thread(main, SpawnScene);
+    // No scenes are ever spawned, and nothing runs at Bevy's fixed rate.
+    main.edit_schedule(SpawnScene, |schedule| {
+        schedule.set_executor(SingleThreadedExecutor::choosing(|_| Wanted::No));
+    });
+    let _ = main.remove_systems_in_set(RunFixedMainLoop, run_fixed_main_schedule, RemoveSystemsOnly);
+    // (Messages would wait for it before they are dropped.)
+    if let Some(mut messages) = main.world_mut().get_resource_mut::<MessageRegistry>() {
+        messages.should_update = ShouldUpdateMessages::Always;
+    }
     on_one_thread(main, Last);
-    on_one_thread(main, FixedFirst);
-    on_one_thread(main, FixedPreUpdate);
-    on_one_thread(main, FixedUpdate);
-    on_one_thread(main, FixedPostUpdate);
-    on_one_thread(main, FixedLast);
     if THREADED {
         return;
     }
@@ -411,6 +494,8 @@ pub(crate) fn build(app: &mut App) {
     if crate::aside::spare_core() {
         render.init_resource::<bevy::render::renderer::SubmitAside>();
     }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    app.init_resource::<bevy::render::renderer::HoldBack>();
 }
 
 #[cfg(test)]
@@ -424,7 +509,10 @@ mod tests {
     use bevy::window::ExitCondition;
     use playlibre_instance::InstanceTree;
 
-    use super::{NEEDED, NOW_AND_THEN, ONCE, SOMETIMES, UNUSED, UNUSED_MAIN, WAITING, fits, on_one_thread};
+    use super::{
+        EACH_FRAME, LAMP_SHADOWS, NEEDED, NOW_AND_THEN, ONCE, SAME, SOMETIMES, UNUSED, UNUSED_MAIN, WAITING,
+        fits, on_one_thread,
+    };
     use crate::beat::Beat;
     use crate::view::{EnginePlugin, EngineState, RenderPlugin, Upkeep};
 
@@ -446,16 +534,30 @@ mod tests {
         .insert_non_send(EngineState::new(InstanceTree::new()))
         .add_plugins((EnginePlugin, RenderPlugin, RenderDiagnosticsPlugin));
         app.finish();
+        assert!(
+            app.get_schedule(RunFixedMainLoop)
+                .unwrap()
+                .graph()
+                .systems
+                .iter()
+                .all(|(_, system, _)| { !system.path().contains("run_fixed_main_schedule") })
+        );
+        app.world_mut().write_message(AppExit::Success);
+        app.world_mut().run_schedule(First);
+        app.world_mut().run_schedule(First);
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
         let schedules = app.sub_app(RenderApp).world().resource::<Schedules>();
         let mut paths = Vec::new();
         for schedule in [schedules.get(ExtractSchedule), schedules.get(Render), schedules.get(Core3d)] {
             paths.extend(schedule.unwrap().graph().systems.iter().map(|(_, system, _)| system.path()));
         }
         let sometimes = SOMETIMES.iter().map(|(part, _)| part);
+        let same = SAME.iter().filter(|part| !paths.iter().any(|path| path.starts_with(**part)));
+        assert_eq!(same.collect::<Vec<_>>(), Vec::<&&str>::new());
         for schedule in app.world().resource::<Schedules>().iter().map(|(_, s)| s) {
             paths.extend(schedule.graph().systems.iter().map(|(_, system, _)| system.path()));
         }
-        let mut gone = UNUSED.iter().chain(NEEDED).chain(sometimes).collect::<Vec<_>>();
+        let mut gone = UNUSED.iter().chain(NEEDED).chain(EACH_FRAME).chain(sometimes).collect::<Vec<_>>();
         let again = [crate::again::AGAIN, crate::again::REBIND, crate::again::STEPPED].concat();
         // (The interface is drawn by the app, which has a test of its own.)
         gone.extend(again.iter().filter(|part| {
@@ -482,6 +584,7 @@ mod tests {
                 paths.extend(schedule.systems().unwrap().map(|(_, system)| system.path()));
             });
         }
+        assert!(paths.contains(&LAMP_SHADOWS));
         let when = ONCE.iter().chain(WAITING).map(|(part, _)| part);
         let mut gone = UNUSED_MAIN.iter().chain(NOW_AND_THEN).chain(when).collect::<Vec<_>>();
         gone.retain(|part| !paths.iter().any(|path| fits(path, part)) && !in_vendored(part));

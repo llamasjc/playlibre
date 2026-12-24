@@ -13,6 +13,7 @@ use bevy::asset::AssetEvent;
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::camera::{CameraUpdateSystems, Viewport};
 use bevy::ecs::schedule::{ScheduleCleanupPolicy, ScheduleLabel, SingleThreadedExecutor};
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{
@@ -20,7 +21,8 @@ use bevy_egui::{
     EguiManagedTextures, EguiPostUpdateSet, EguiRenderOutput, PrimaryEguiContext, egui,
 };
 use playlibre_engine::seen::Beside;
-use playlibre_engine::view::{CameraRig, EngineState, GraphicsQuality, InputCapture};
+use playlibre_engine::view::{CameraRig, EngineSet, EngineState, GraphicsQuality, InputCapture};
+use playlibre_script::InputChange;
 
 use crate::Editor;
 
@@ -31,6 +33,21 @@ pub struct UiAsks {
     pub view: Option<Viewport>,
     pub camera: Option<(Transform, CameraRig)>,
     pub quality: Option<GraphicsQuality>,
+    /// The mouse, while it is over the game's view.
+    pub mouse: Option<Mouse>,
+}
+
+/// Where the UI found the mouse, for [`tell_mouse`].
+pub struct Mouse {
+    pub on_ui: bool,
+    /// The wheel scrolls something of the game's.
+    pub scrolls: bool,
+    /// The game's view, and how big a pixel of its GUI is, in the window's
+    /// logical pixels.
+    pub view: Rect,
+    pub gui_px: f32,
+    /// The window's cursor is what points.
+    pub follows: bool,
 }
 
 /// Everything the UI reads and changes.
@@ -49,8 +66,6 @@ pub struct UiWorld<'w, 's> {
     pub adapter: Option<Res<'w, bevy::render::renderer::RenderAdapterInfo>>,
     pub quality: Option<Res<'w, GraphicsQuality>>,
     pub captions: Option<Res<'w, playlibre_engine::sounds::Captions>>,
-    pub motion: Res<'w, bevy::input::mouse::AccumulatedMouseMotion>,
-    pub wheel: Res<'w, bevy::input::mouse::AccumulatedMouseScroll>,
     pub asks: ResMut<'w, UiAsks>,
 }
 
@@ -82,6 +97,7 @@ pub fn build(app: &mut App) {
         .init_resource::<Triangles>()
         .configure_sets(PostUpdate, EguiPostUpdateSet::EndPass.before(VisibilitySystems::CheckVisibility))
         .add_systems(PostUpdate, place_view.after(crate::render_scale::apply).before(CameraUpdateSystems))
+        .add_systems(Update, tell_mouse.before(EngineSet::Input))
         .add_systems(
             UiOutput,
             (
@@ -117,6 +133,49 @@ pub fn settings() -> EguiContextSettings {
 /// The frame's UI as triangles, for [`hand_over`].
 #[derive(Resource, Default)]
 struct Triangles(Vec<bevy_egui::EguiPaintJob>, bevy_egui::output::KeptShapes);
+
+/// Tells the game's scripts where the mouse is and how it moved before they
+/// run, rather than when the UI is drawn after them.
+fn tell_mouse(
+    mut engine: NonSendMut<EngineState>,
+    asks: Res<UiAsks>,
+    motion: Res<AccumulatedMouseMotion>,
+    wheel: Res<AccumulatedMouseScroll>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<CameraRig>>,
+) {
+    let Some(session) = engine.session.as_mut() else { return };
+    let Some(mouse) = &asks.mouse else {
+        session.set_mouse_delta(0.0, 0.0);
+        return;
+    };
+    if mouse.follows
+        && let Some(at) = window.single().ok().and_then(Window::cursor_position)
+        && mouse.view.contains(at)
+        && let Ok((camera, place)) = cameras.single()
+        && let Ok(ray) = camera.viewport_to_world(place, at)
+    {
+        let v = |v: Vec3| playlibre_instance::Vec3::new(v.x, v.y, v.z);
+        session.set_mouse(Some(playlibre_script::MouseRay {
+            origin: v(ray.origin),
+            direction: v(ray.direction.as_vec3()),
+            x: (at.x - mouse.view.min.x) / mouse.gui_px,
+            y: (at.y - mouse.view.min.y) / mouse.gui_px,
+        }));
+    }
+    let notches = match wheel.unit {
+        MouseScrollUnit::Line => wheel.delta.y,
+        MouseScrollUnit::Pixel => wheel.delta.y / 40.0,
+    };
+    if notches != 0.0 {
+        session.input_changed(InputChange::Wheel(notches), mouse.on_ui || mouse.scrolls);
+    }
+    let (dx, dy) = (motion.delta.x, motion.delta.y);
+    if motion.delta != Vec2::ZERO {
+        session.input_changed(InputChange::Movement { dx, dy }, mouse.on_ui);
+    }
+    session.set_mouse_delta(dx, dy);
+}
 
 fn draw(
     mut screens: Query<(&mut EguiInput, &mut EguiFullOutput), With<PrimaryEguiContext>>,
@@ -263,6 +322,7 @@ mod tests {
             view: Some(Viewport { physical_size: UVec2::new(640, 480), ..default() }),
             camera: Some((place, look)),
             quality: Some(GraphicsQuality::new(false, 3)),
+            ..default()
         };
         app.update();
         let world = app.world_mut();

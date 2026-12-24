@@ -1,5 +1,6 @@
 AccessoryType Unknown=0 Hat=1 Hair=2 Face=3 Neck=4 Shoulder=5 Front=6 Back=7 Waist=8 TShirt=9 Shirt=10 Pants=11 Jacket=12 Sweater=13 Shorts=14 LeftShoe=15 RightShoe=16 DressSkirt=17 Eyebrow=18 Eyelash=19
 AlignType Parallel=0 Perpendicular=1 PrimaryAxisParallel=2 PrimaryAxisPerpendicular=3 PrimaryAxisLookAt=4 AllAxes=5
+AnimationNodeType InvalidNode=0 AddNode=1 OverNode=2 Blend1DNode=3 Blend2DNode=4 ClipNode=5 GraphOutput=6 MaskNode=7 PrioritySelectNode=8 RandomSequenceNode=9 SelectNode=10 SequenceNode=11 SpeedNode=12 SubtractNode=13 OneShotNode=14 CompositeNode=15 StateMachineNode=16
 AssetType Image=1 TShirt=2 Audio=3 Mesh=4 Lua=5 Hat=8 Place=9 Model=10 Shirt=11 Pants=12 Decal=13 Head=17 Face=18 Gear=19 Badge=21 Animation=24 Torso=27 RightArm=28 LeftArm=29 LeftLeg=30 RightLeg=31 Package=32 GamePass=34 Plugin=38 MeshPart=40 HairAccessory=41 FaceAccessory=42 NeckAccessory=43 ShoulderAccessory=44 FrontAccessory=45 BackAccessory=46 WaistAccessory=47 ClimbAnimation=48 DeathAnimation=49 FallAnimation=50 IdleAnimation=51 JumpAnimation=52 RunAnimation=53 SwimAnimation=54 WalkAnimation=55 PoseAnimation=56 EarAccessory=57 EyeAccessory=58 EmoteAnimation=61 Video=62 TShirtAccessory=64 ShirtAccessory=65 PantsAccessory=66 JacketAccessory=67 SweaterAccessory=68 ShortsAccessory=69 LeftShoeAccessory=70 RightShoeAccessory=71 DressSkirtAccessory=72 FontFamily=73 EyebrowAccessory=76 EyelashAccessory=77 MoodAnimation=78 DynamicHead=79 FaceMakeup=88 LipMakeup=89 EyeMakeup=90 AvatarBackground=92 TextDocument=93 AnimatedImage=95
 AudioSortType Relevance=1 MostUsed=2 Trending=3 RecentlyCreated=4 ShortestToLongest=5 LongestToShortest=6
 AvatarSettingsTouchAndQueryDetectionMode UseParts=0 UseCollider=1 UseHitbox=2
@@ -21,9 +22,13 @@ ParticleEmitter2DEmissionMode Point=0 BoundingBox=1
 Platform Windows=0 OSX=1 IOS=2 Android=3 XBoxOne=4 PS4=5 PS3=6 XBox360=7 WiiU=8 NX=9 Ouya=10 AndroidTV=11 Chromecast=12 Linux=13 SteamOS=14 WebOS=15 DOS=16 BeOS=17 UWP=18 PS5=19 MetaOS=20 Web=21 None=22
 PlayerDeviceTrustDecision Accept=0 Reject=1
 PlayerDeviceTrustLevel Pending=0 Unknown=1 None=2 Standard=3 Full=4
+PlayerPresence Loading=0 Connected=1
 ProjectionType Perspective=0 Orthographic=1
+ReplicationMode Automatic=0 Low=1 Medium=2 High=3
+SerializationFormat Binary=0 Json=1 Luau=2
 Technology Legacy=0 Voxel=1 Compatibility=2 ShadowMap=3 Future=4 Unified=5
 TeleportType ToPlace=0 ToInstance=1 ToReservedServer=2 ToVIPServer=3 ToInstanceBack=4
-TestCaseStatus Pass=0 Fail=1 TimedOut=2 Skipped=3
+TestCaseStatus Pass=0 Fail=1 TimedOut=2 Skipped=3 Cancelled=4 Unsupported=5
 TestRunStatus Pass=0 Fail=1 NoTests=2 Skipped=3
 TextChatCommandMatchMode StartsWith=0 Exact=1 WholeWord=2
+UIBlurStrength Light=0 Medium=1 Heavy=2

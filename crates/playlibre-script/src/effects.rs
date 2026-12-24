@@ -6,7 +6,9 @@
 //! value there and the whole curve beside it.
 
 use mlua::{Lua, MetaMethod, Table, UserData, UserDataFields, UserDataMethods, Value};
-use playlibre_instance::{ClassKind, Color3, InstanceId, Property, PropertyValue, Vec2};
+use playlibre_instance::{
+    ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, Vec2, curves,
+};
 
 use crate::bindings::{LuaColor3, as_number, host};
 use crate::names::{self, constructors, effects};
@@ -162,19 +164,6 @@ pub(crate) fn from_lua(property: Property, value: &Value) -> Option<PropertyValu
     }
 }
 
-/// A gradient's `Color` (a ColorSequence) or `Transparency` (a
-/// NumberSequence): they are kept as their two ends.
-fn gradient_ends(class: ClassKind, key: &str) -> Option<(Property, Property)> {
-    if class != ClassKind::UIGradient {
-        return None;
-    }
-    match key {
-        "Color" => Some((Property::GradientColor0, Property::GradientColor1)),
-        "Transparency" => Some((Property::GradientTransparency0, Property::GradientTransparency1)),
-        _ => None,
-    }
-}
-
 /// Reads a gradient's sequence member, if `key` is one.
 pub(crate) fn gradient_index(
     lua: &Lua,
@@ -182,26 +171,32 @@ pub(crate) fn gradient_index(
     class: ClassKind,
     key: &str,
 ) -> mlua::Result<Option<Value>> {
-    let Some((a, b)) = gradient_ends(class, key) else { return Ok(None) };
+    let Some((first, last)) = curves::sequence_ends(class, key) else { return Ok(None) };
     let host = host(lua);
     let tree = host.tree.borrow();
-    let value = if a == Property::GradientColor0 {
-        let c = |p| tree.get_color(id, p).unwrap_or(Color3::WHITE);
-        Value::UserData(lua.create_userdata(LuaColorSequence(vec![(0.0, c(a)), (1.0, c(b))]))?)
+    let value = if key == "Color" {
+        let points = curves::colour_sequence(&tree, id, key).unwrap_or_else(|| {
+            let c = |p| tree.get_color(id, p).unwrap_or(Color3::WHITE);
+            vec![(0.0, c(first)), (1.0, c(last))]
+        });
+        Value::UserData(lua.create_userdata(LuaColorSequence(points))?)
     } else {
-        let n = |p| tree.get_number(id, p).unwrap_or(0.0) as f32;
-        Value::UserData(lua.create_userdata(LuaNumberSequence(vec![(0.0, n(a)), (1.0, n(b))]))?)
+        let points = curves::number_sequence(&tree, id, key).unwrap_or_else(|| {
+            let n = |p| tree.get_number(id, p).unwrap_or(0.0) as f32;
+            vec![(0.0, n(first)), (1.0, n(last))]
+        });
+        Value::UserData(lua.create_userdata(LuaNumberSequence(points))?)
     };
     Ok(Some(value))
 }
 
-/// Sets a gradient's sequence member from a sequence (its first and last
-/// keypoints) or a single value; false if `key` isn't one.
 /// Whether member `key` sets several properties of a gradient at once.
 pub(crate) fn is_gradient_end(class: ClassKind, key: &str) -> bool {
-    gradient_ends(class, key).is_some()
+    curves::sequence_ends(class, key).is_some()
 }
 
+/// Sets a gradient's sequence member from a sequence or a single value; false if
+/// `key` isn't one.
 pub(crate) fn gradient_new_index(
     lua: &Lua,
     id: InstanceId,
@@ -209,32 +204,50 @@ pub(crate) fn gradient_new_index(
     key: &str,
     value: &Value,
 ) -> mlua::Result<bool> {
-    let Some((a, b)) = gradient_ends(class, key) else { return Ok(false) };
-    let (first, last) = if a == Property::GradientColor0 {
-        let ends = match value {
-            Value::UserData(ud) if ud.is::<LuaColorSequence>() => {
-                let s = ud.borrow::<LuaColorSequence>()?;
-                s.0.first().zip(s.0.last()).map(|(f, l)| (f.1, l.1))
-            }
-            other => as_color(other).map(|c| (c, c)),
+    let Some((first, last)) = curves::sequence_ends(class, key) else { return Ok(false) };
+    let (a, b, text) = if key == "Color" {
+        let points = match value {
+            Value::UserData(ud) if ud.is::<LuaColorSequence>() => ud.borrow::<LuaColorSequence>()?.0.clone(),
+            other => as_color(other).map(|c| vec![(0.0, c), (1.0, c)]).unwrap_or_default(),
         };
-        let (f, l) = ends.ok_or_else(|| err(format!("{key} expects a ColorSequence")))?;
-        (PropertyValue::Color3(f), PropertyValue::Color3(l))
+        let (Some(a), Some(b)) = (points.first(), points.last()) else {
+            return Err(err(format!("{key} expects a ColorSequence")));
+        };
+        let varied = points.iter().any(|p| p.1 != a.1);
+        let text = (varied && points.len() > 2).then(|| curves::colours_text(&points));
+        (PropertyValue::Color3(a.1), PropertyValue::Color3(b.1), text)
     } else {
-        let ends = match value {
+        let points = match value {
             Value::UserData(ud) if ud.is::<LuaNumberSequence>() => {
-                let s = ud.borrow::<LuaNumberSequence>()?;
-                s.0.first().zip(s.0.last()).map(|(f, l)| (f.1, l.1))
+                ud.borrow::<LuaNumberSequence>()?.0.clone()
             }
-            other => as_number(other).map(|n| (n, n)),
+            other => as_number(other).map(|n| vec![(0.0, n), (1.0, n)]).unwrap_or_default(),
         };
-        let (f, l) = ends.ok_or_else(|| err(format!("{key} expects a NumberSequence")))?;
-        (PropertyValue::Number(f as f64), PropertyValue::Number(l as f64))
+        let (Some(a), Some(b)) = (points.first(), points.last()) else {
+            return Err(err(format!("{key} expects a NumberSequence")));
+        };
+        let varied = points.iter().any(|p| p.1 != a.1);
+        let text = (varied && points.len() > 2).then(|| curves::numbers_text(&points));
+        (PropertyValue::Number(f64::from(a.1)), PropertyValue::Number(f64::from(b.1)), text)
     };
-    let host = host(lua);
-    let mut tree = host.tree.borrow_mut();
-    tree.set(id, a, first).map_err(|e| err(e.to_string()))?;
-    tree.set(id, b, last).map_err(|e| err(e.to_string()))?;
+    let text = text.map(PropertyValue::String);
+    let only_middle = {
+        let host = host(lua);
+        let mut tree = host.tree.borrow_mut();
+        let same =
+            |tree: &InstanceTree, p: Property, v: &PropertyValue| tree.get(id, p).is_ok_and(|x| x == *v);
+        let ends_kept = same(&tree, first, &a) && same(&tree, last, &b);
+        tree.set(id, first, a).map_err(|e| err(e.to_string()))?;
+        tree.set(id, last, b).map_err(|e| err(e.to_string()))?;
+        let changed = tree.get_extra(id, key).ok().flatten() != text;
+        if changed {
+            tree.set_extra(id, key, text).map_err(|e| err(e.to_string()))?;
+        }
+        ends_kept && changed
+    };
+    if only_middle {
+        crate::lenient::fire_changed(lua, id, key)?;
+    }
     Ok(true)
 }
 

@@ -84,7 +84,13 @@ fi
 bindgen_version="$(grep -A1 '^name = "wasm-bindgen"$' "$root/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p')"
 if ! wasm-bindgen --version 2>/dev/null | grep -q " $bindgen_version\$"; then
     echo "== Installing wasm-bindgen $bindgen_version"
-    cargo install --locked --quiet wasm-bindgen-cli --version "$bindgen_version"
+    bindgen="$tools/wasm-bindgen-$bindgen_version-x86_64-unknown-linux-musl"
+    if [ ! -x "$bindgen/wasm-bindgen" ]; then
+        rm -rf "$bindgen"
+        curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$bindgen_version/$(basename "$bindgen").tar.gz" \
+            | tar xz -C "$tools"
+    fi
+    export PATH="$bindgen:$PATH"
 fi
 rustup target add wasm32-unknown-unknown >/dev/null
 
@@ -100,6 +106,25 @@ quick="${WEB_PLAYER_QUICK:-}"
 if [ -n "$quick" ]; then
     export CARGO_PROFILE_WEB_LTO=false CARGO_PROFILE_WEB_CODEGEN_UNITS=16
 fi
+compress() {
+    local pids=() pid
+    for f in "$@"; do
+        gzip -9kf "$f" & pids+=($!)
+        zstd -19 -qf "$f" & pids+=($!)
+        if command -v brotli >/dev/null; then brotli -q 11 -f "$f" & pids+=($!); fi
+    done
+    for pid in "${pids[@]}"; do wait "$pid"; done
+}
+finish() {
+    local name="$1" wasm="$out/$1_bg.wasm"
+    "$binaryen/bin/wasm-opt" -O4 --low-memory-unused --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+        --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
+        "$wasm" -o "$wasm.opt"
+    mv "$wasm.opt" "$wasm"
+    echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
+    compress "$wasm" "$out/$name.js"
+}
+finishing=()
 build() {
     local name="$1"
     shift
@@ -110,25 +135,15 @@ build() {
         echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
         return
     fi
-    "$binaryen/bin/wasm-opt" -O4 --low-memory-unused --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-        --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
-        "$wasm" -o "$wasm.opt"
-    mv "$wasm.opt" "$wasm"
-    echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
-    for f in "$wasm" "$out/$name.js"; do
-        gzip -9kf "$f"
-        zstd -19 -qf "$f"
-        if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
-    done
+    finish "$name" &
+    finishing+=($!)
 }
 build playlibre_web
 build playlibre_web_webgpu --no-default-features --features webgpu
 cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
-for f in "$out/NotoSansSC-Regular.otf" "$out/emoji.bin"; do
-    [ -z "$quick" ] || break
-    gzip -9kf "$f"
-    zstd -19 -qf "$f"
-    if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
-done
+if [ -z "$quick" ]; then
+    compress "$out/NotoSansSC-Regular.otf" "$out/emoji.bin"
+    for pid in "${finishing[@]}"; do wait "$pid"; done
+fi
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"
 ls -l "$out"

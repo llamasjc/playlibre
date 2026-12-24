@@ -10,6 +10,8 @@ pub(crate) use error::{
     protect_lua_call, protect_lua_closure,
 };
 pub(crate) use path::parse_path as parse_lookup_path;
+#[cfg(feature = "luau")]
+pub(crate) use error::script_error_text;
 pub(crate) use short_names::short_type_name;
 pub(crate) use types::TypeKey;
 pub(crate) use userdata::{

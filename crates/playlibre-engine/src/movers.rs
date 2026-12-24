@@ -23,6 +23,7 @@
 //! push its assembly instead, solved implicitly so even very stiff springs
 //! stay steady.
 
+use playlibre_instance::physical::Assembly;
 use playlibre_instance::{
     CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3,
 };
@@ -54,23 +55,73 @@ struct End {
     point: Vec3,
     /// 1 / mass, or 0 when nothing can move it (anchored).
     inv_mass: f32,
+    /// What it moves with, unless that is anchored.
+    whole: Option<Assembly>,
 }
 
-fn mass_of(tree: &InstanceTree, part: InstanceId) -> f32 {
-    playlibre_instance::physical::mass(tree, part)
+impl End {
+    fn arm(&self) -> Vec3 {
+        self.whole.map_or(Vec3::ZERO, |w| self.point - w.middle)
+    }
+
+    /// How fast the end itself moves.
+    fn velocity(&self, physics: &Physics) -> Vec3 {
+        if self.inv_mass <= 0.0 {
+            return Vec3::ZERO;
+        }
+        physics.velocity(self.root) + physics.angular_velocity(self.root).cross(self.arm())
+    }
+
+    /// Pushes the end with `impulse`: off its assembly's middle that turns
+    /// it as well, unless it is `centred`.
+    fn push(&self, physics: &mut Physics, impulse: Vec3, centred: bool) {
+        let Some(whole) = self.whole else { return };
+        physics.set_velocity(self.root, physics.velocity(self.root) + impulse * self.inv_mass);
+        if !centred {
+            self.turn(physics, whole.spin_from(self.arm().cross(impulse)));
+        }
+    }
+
+    fn turn(&self, physics: &mut Physics, more: Vec3) {
+        if more.length() > 1e-6 {
+            physics.set_angular_velocity(self.root, physics.angular_velocity(self.root) + more);
+        }
+    }
+
+    /// How easily an impulse along `way` moves the end.
+    fn give(&self, way: Vec3, centred: bool) -> f32 {
+        let turning = self.whole.filter(|_| !centred).map_or(0.0, |w| {
+            let arm = self.arm();
+            w.spin_from(arm.cross(way)).cross(arm).dot(way)
+        });
+        self.inv_mass + turning.max(0.0)
+    }
+
+    /// How hard it is to turn along `turn`.
+    fn inertia(&self, turn: Vec3) -> f32 {
+        let axis = turn.normalize_or_zero();
+        let axis = if axis == Vec3::ZERO { Vec3::new(0.0, 1.0, 0.0) } else { axis };
+        self.whole.map_or(f32::INFINITY, |w| w.inertia_about(axis))
+    }
+}
+
+/// Everything that moves with `root`, as one body.
+fn whole(tree: &InstanceTree, welds: &Welds, root: InstanceId) -> Assembly {
+    let body = crate::character::body_parts(tree, root);
+    Assembly::of(tree, root, welds.carried_by(root).chain(body.into_iter().flatten()))
+}
+
+fn end_at(tree: &InstanceTree, welds: &Welds, part: InstanceId, point: Vec3) -> End {
+    let root = welds.root_for(part);
+    let root = crate::character::body_root(tree, root).unwrap_or(root);
+    let anchored = tree.get_bool(root, Property::Anchored) != Some(false);
+    let whole = (!anchored).then(|| whole(tree, welds, root));
+    End { root, point, inv_mass: whole.map_or(0.0, |w| 1.0 / w.mass), whole }
 }
 
 fn end(tree: &InstanceTree, welds: &Welds, attachment: Option<InstanceId>) -> Option<End> {
     let (point, part) = attachment_world(tree, attachment?)?;
-    let root = welds.root_for(part);
-    let anchored = tree.get_bool(root, Property::Anchored) != Some(false);
-    let inv_mass = if anchored {
-        0.0
-    } else {
-        let mass: f32 = mass_of(tree, root) + welds.carried_by(root).map(|p| mass_of(tree, p)).sum::<f32>();
-        1.0 / mass
-    };
-    Some(End { root, point, inv_mass })
+    Some(end_at(tree, welds, part, point))
 }
 
 /// The part a legacy body mover is inside, as an end.
@@ -79,24 +130,8 @@ fn parent_end(tree: &InstanceTree, welds: &Welds, mover: InstanceId) -> Option<E
     if !tree.class(part).ok()?.is_physical() {
         return None;
     }
-    let root = welds.root_for(part);
-    if tree.get_bool(root, Property::Anchored) != Some(false) {
-        return None;
-    }
-    let mass: f32 = mass_of(tree, root) + welds.carried_by(root).map(|p| mass_of(tree, p)).sum::<f32>();
-    Some(End { root, point: tree.get_vec3(part, Property::Position)?, inv_mass: 1.0 / mass })
-}
-
-/// Roughly how hard an assembly is to spin, about any axis through its root.
-fn inertia_of(tree: &InstanceTree, welds: &Welds, root: InstanceId) -> f32 {
-    let at = tree.get_vec3(root, Property::Position).unwrap_or_default();
-    let one = |p: InstanceId| {
-        let s = tree.get_vec3(p, Property::Size).unwrap_or_default();
-        let r = tree.get_vec3(p, Property::Position).unwrap_or_default() - at;
-        // A box's own spin, averaged over the three axes, plus its distance.
-        mass_of(tree, p) * (s.dot(s) / 18.0 + r.dot(r) * 2.0 / 3.0)
-    };
-    (one(root) + welds.carried_by(root).map(one).sum::<f32>()).max(0.01)
+    let e = end_at(tree, welds, part, tree.get_vec3(part, Property::Position)?);
+    (e.inv_mass > 0.0).then_some(e)
 }
 
 /// How a part is turned in the world.
@@ -164,13 +199,17 @@ fn kept_vec(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<Vec3> {
     }
 }
 
+fn second(tree: &InstanceTree, id: InstanceId) -> Option<InstanceId> {
+    crate::kept_joints::attachment(tree, id, Property::Attachment1, "Attachment1")
+}
+
 /// Turns a vector given in a constraint's RelativeTo frame (Attachment0 0,
 /// Attachment1 1, World 2) into world space.
 fn in_world(tree: &InstanceTree, id: InstanceId, v: Vec3, default: i64) -> Vec3 {
     let relative = kept_number(tree, id, "RelativeTo").map_or(default, |n| n as i64);
     let attachment = match relative {
         0 => tree.get_ref(id, Property::Attachment0),
-        1 => tree.get_ref(id, Property::Attachment1),
+        1 => second(tree, id),
         _ => None,
     };
     match attachment.and_then(|a| attachment_turn(tree, a)) {
@@ -256,6 +295,23 @@ fn spring_dv(pos: Vec3, vel: Vec3, target: Vec3, k: f32, c: f32, dt: f32) -> Vec
     new_v - vel
 }
 
+/// The most force a spring pulls with.
+fn most_pull(tree: &InstanceTree, spring: InstanceId) -> f32 {
+    kept_number(tree, spring, "MaxForce").map_or(1e30, |n| n.clamp(0.0, 1e30))
+}
+
+/// How the assembly a mover works relative to moves: Attachment1's, when
+/// `RelativeTo` says so.
+fn relative_to(tree: &InstanceTree, id: InstanceId, other: Option<End>) -> Option<End> {
+    other.filter(|e| e.inv_mass > 0.0 && kept_number(tree, id, "RelativeTo") == Some(1.0))
+}
+
+/// The turn that takes the X axis of `from` to that of `to`, the short way.
+fn axis_turn(from: bevy::math::Quat, to: bevy::math::Quat) -> Vec3 {
+    let (a, b) = (from * bevy::math::Vec3::X, to * bevy::math::Vec3::X);
+    turn_between(bevy::math::Quat::IDENTITY, bevy::math::Quat::from_rotation_arc(a, b))
+}
+
 /// A rope or spring as a joint, when both ends are parts the physics
 /// engine moves itself (not a character).
 fn as_joint(
@@ -283,6 +339,7 @@ fn as_joint(
             length: number(tree, id, Property::FreeLength).max(0.0),
             stiffness: number(tree, id, Property::Stiffness).max(0.0),
             damping: number(tree, id, Property::Damping).max(0.0),
+            most: most_pull(tree, id),
         }
     };
     Some(JointSpec { id, part0: p0, part1: p1, frame0: frame(l0), frame1: frame(l1), kind })
@@ -351,11 +408,12 @@ pub fn apply(
             continue;
         }
         let a0 = tree.get_ref(id, Property::Attachment0);
-        let a1 = tree.get_ref(id, Property::Attachment1);
+        let a1 = second(tree, id);
         match class {
             ClassKind::LinearVelocity => {
                 let Some(e) = end(tree, welds, a0).filter(|e| e.inv_mass > 0.0) else { continue };
-                let v = physics.velocity(e.root);
+                let base = relative_to(tree, id, end(tree, welds, a1)).filter(|b| b.root != e.root);
+                let v = physics.velocity(e.root) - base.map_or(Vec3::ZERO, |b| b.velocity(physics));
                 let mode = kept_number(tree, id, "VelocityConstraintMode").map_or(2, |n| n as i64);
                 // Reach the target this step if the force allows, holding against gravity too.
                 let accel = match mode {
@@ -386,16 +444,24 @@ pub fn apply(
                     }
                 };
                 let max = number(tree, id, Property::MaxForce) * e.inv_mass;
-                push(physics, &e, limit_force(tree, id, accel, max, e.inv_mass) * dt);
+                let impulse = limit_force(tree, id, accel, max, e.inv_mass) * (dt / e.inv_mass);
+                match base.filter(|_| kept_bool(tree, id, "ReactionForceEnabled") != Some(false)) {
+                    Some(b) => {
+                        let share = e.inv_mass / (e.inv_mass + b.inv_mass);
+                        e.push(physics, impulse * share, true);
+                        b.push(physics, impulse * -share, true);
+                    }
+                    None => e.push(physics, impulse, true),
+                }
             }
-            ClassKind::VectorForce | ClassKind::BodyForce => {
-                let e = if class == ClassKind::BodyForce {
-                    parent_end(tree, welds, id)
-                } else {
-                    end(tree, welds, a0)
-                };
-                let Some(e) = e.filter(|e| e.inv_mass > 0.0) else { continue };
-                push(physics, &e, vec(tree, id, Property::Force) * e.inv_mass * dt);
+            ClassKind::VectorForce => {
+                let Some(e) = end(tree, welds, a0).filter(|e| e.inv_mass > 0.0) else { continue };
+                let force = in_world(tree, id, vec(tree, id, Property::Force), 0);
+                e.push(physics, force * dt, kept_bool(tree, id, "ApplyAtCenterOfMass") == Some(true));
+            }
+            ClassKind::BodyForce => {
+                let Some(e) = parent_end(tree, welds, id) else { continue };
+                e.push(physics, vec(tree, id, Property::Force) * dt, true);
             }
             ClassKind::BodyVelocity => {
                 let Some(e) = parent_end(tree, welds, id) else { continue };
@@ -419,30 +485,44 @@ pub fn apply(
             ClassKind::AlignPosition => {
                 let Some(e) = end(tree, welds, a0).filter(|e| e.inv_mass > 0.0) else { continue };
                 let one = kept_number(tree, id, "Mode") == Some(0.0);
-                let target = match end(tree, welds, a1).filter(|_| !one) {
+                let other = end(tree, welds, a1).filter(|_| !one);
+                let target = match other {
                     Some(other) => other.point,
                     None if a1.is_none() || one => vec(tree, id, Property::Position),
                     None => continue,
                 };
-                let v = physics.velocity(e.root);
-                let wanted = if tree.get_bool(id, Property::RigidityEnabled) == Some(true) {
+                let back = other
+                    .filter(|o| o.inv_mass > 0.0 && o.root != e.root)
+                    .filter(|_| kept_bool(tree, id, "ReactionForceEnabled") == Some(true));
+                let centred = kept_bool(tree, id, "ApplyAtCenterOfMass") == Some(true);
+                let rigid = tree.get_bool(id, Property::RigidityEnabled) == Some(true);
+                let v = if centred { physics.velocity(e.root) } else { e.velocity(physics) }
+                    - back.map_or(Vec3::ZERO, |b| b.velocity(physics));
+                let wanted = if rigid {
                     (target - e.point) / dt
                 } else {
                     let r = number(tree, id, Property::Responsiveness).max(0.01);
-                    v + spring_dv(e.point, v, target, r * r, 2.0 * r, dt)
+                    let wanted = v + spring_dv(e.point, v, target, r * r, 2.0 * r, dt);
+                    clamp_length(wanted, number(tree, id, Property::MaxVelocity))
                 };
-                let wanted = clamp_length(wanted, number(tree, id, Property::MaxVelocity));
-                let accel = (wanted - v) / dt + up;
-                let accel = if tree.get_bool(id, Property::RigidityEnabled) == Some(true) {
-                    accel
+                let change = wanted - v;
+                let way = change.normalize_or_zero();
+                let give = e.give(way, centred) + back.map_or(0.0, |b| b.give(way, centred));
+                let held = if back.is_some() { Vec3::ZERO } else { up / e.inv_mass };
+                let force = change / (give * dt) + held;
+                let force = if rigid {
+                    force
                 } else if kept_number(tree, id, "ForceLimitMode") == Some(1.0) {
                     let most =
                         kept_vec(tree, id, "MaxAxesForce").unwrap_or(Vec3::new(10000.0, 10000.0, 10000.0));
-                    clamp_axes(accel, most * e.inv_mass)
+                    clamp_axes(force, most)
                 } else {
-                    clamp_length(accel, number(tree, id, Property::MaxForce) * e.inv_mass)
+                    clamp_length(force, number(tree, id, Property::MaxForce))
                 };
-                push(physics, &e, accel * dt);
+                e.push(physics, force * dt, centred);
+                if let Some(b) = back {
+                    b.push(physics, force * -dt, centred);
+                }
             }
             ClassKind::RopeConstraint | ClassKind::SpringConstraint | ClassKind::RodConstraint => {
                 if let Some(joint) = as_joint(tree, welds, id, class, dt) {
@@ -478,6 +558,8 @@ pub fn apply(
                     let c = number(tree, id, Property::Damping) / m_eff;
                     let x = dist - number(tree, id, Property::FreeLength);
                     let sprung = (rel - dt * k * x) / (1.0 + dt * c + dt * dt * k);
+                    let most = most_pull(tree, id) * w * dt;
+                    let sprung = rel + (sprung - rel).clamp(-most, most);
                     if kept_bool(tree, id, "LimitsEnabled") == Some(true) {
                         let low = kept_number(tree, id, "MinLength").unwrap_or(0.0).max(0.0);
                         let high = kept_number(tree, id, "MaxLength").unwrap_or(5.0).max(low);
@@ -504,15 +586,22 @@ pub fn apply(
             ClassKind::AngularVelocity => {
                 let Some(e) = end(tree, welds, a0).filter(|e| e.inv_mass > 0.0) else { continue };
                 let target = in_world(tree, id, vec(tree, id, Property::AngularVelocity), 2);
+                let back = relative_to(tree, id, end(tree, welds, a1))
+                    .filter(|b| b.root != e.root)
+                    .filter(|_| kept_bool(tree, id, "ReactionTorqueEnabled") == Some(true));
                 let spin = physics.angular_velocity(e.root);
-                let most = number(tree, id, Property::MaxTorque) / inertia_of(tree, welds, e.root) * dt;
-                physics.drive_spin(e.root, spin + clamp_length(target - spin, most));
+                let off = target - spin + back.map_or(Vec3::ZERO, |b| physics.angular_velocity(b.root));
+                let turned = twist(&e, back.as_ref(), off, number(tree, id, Property::MaxTorque) * dt);
+                physics.drive_spin(e.root, spin + turned.0);
+                if let Some(b) = back {
+                    b.turn(physics, turned.1);
+                }
             }
             ClassKind::BodyAngularVelocity => {
                 let Some(e) = parent_end(tree, welds, id) else { continue };
                 let target = vec(tree, id, Property::AngularVelocity);
                 let spin = physics.angular_velocity(e.root);
-                let inertia = inertia_of(tree, welds, e.root);
+                let inertia = e.inertia(target - spin);
                 let rate = (number(tree, id, Property::BodyPower) / inertia).min(1.0 / dt);
                 let most = vec(tree, id, Property::BodyMaxTorque) * (dt / inertia);
                 physics.drive_spin(e.root, spin + clamp_axes((target - spin) * (rate * dt), most));
@@ -538,9 +627,16 @@ pub fn apply(
                         crate::physics::orientation_quat(o)
                     }
                 };
-                let off = turn_between(now, target);
-                let spin = physics.angular_velocity(e.root);
-                let inertia = inertia_of(tree, welds, e.root);
+                let first = class == ClassKind::AlignOrientation
+                    && kept_bool(tree, id, "PrimaryAxisOnly") == Some(true);
+                let off = if first { axis_turn(now, target) } else { turn_between(now, target) };
+                let back = end(tree, welds, a1)
+                    .filter(|b| class == ClassKind::AlignOrientation && !one && b.root != e.root)
+                    .filter(|b| b.inv_mass > 0.0)
+                    .filter(|_| kept_bool(tree, id, "ReactionTorqueEnabled") == Some(true));
+                let spin = physics.angular_velocity(e.root)
+                    - back.map_or(Vec3::ZERO, |b| physics.angular_velocity(b.root));
+                let inertia = e.inertia(off);
                 let rigid = class == ClassKind::AlignOrientation
                     && tree.get_bool(id, Property::RigidityEnabled) == Some(true);
                 let wanted = if rigid {
@@ -557,24 +653,28 @@ pub fn apply(
                     Some(most) => clamp_length(wanted, most.max(0.0)),
                     None => wanted,
                 };
-                let change = wanted - spin;
-                let change = if rigid {
-                    change
-                } else if class == ClassKind::BodyGyro {
-                    clamp_axes(change, vec(tree, id, Property::BodyMaxTorque) * (dt / inertia))
-                } else {
-                    clamp_length(change, number(tree, id, Property::MaxTorque) / inertia * dt)
-                };
-                if change.length() > 1e-6 {
-                    physics.set_angular_velocity(e.root, spin + change);
+                let mut change = wanted - spin;
+                if first {
+                    let x = now * bevy::math::Vec3::X;
+                    let x = Vec3::new(x.x, x.y, x.z);
+                    change = change - x * change.dot(x);
+                }
+                if class == ClassKind::BodyGyro {
+                    let most = vec(tree, id, Property::BodyMaxTorque) * (dt / inertia);
+                    e.turn(physics, clamp_axes(change, most));
+                    continue;
+                }
+                let most = if rigid { f32::INFINITY } else { number(tree, id, Property::MaxTorque) * dt };
+                let turned = twist(&e, back.as_ref(), change, most);
+                e.turn(physics, turned.0);
+                if let Some(b) = back {
+                    b.turn(physics, turned.1);
                 }
             }
             ClassKind::Torque => {
                 let Some(e) = end(tree, welds, a0).filter(|e| e.inv_mass > 0.0) else { continue };
                 let t = in_world(tree, id, vec(tree, id, Property::TorqueVector), 0);
-                let spin = physics.angular_velocity(e.root);
-                let more = Vec3::new(t.x, t.y, t.z) * (dt / inertia_of(tree, welds, e.root));
-                physics.set_angular_velocity(e.root, spin + more);
+                e.turn(physics, e.whole.map_or(Vec3::ZERO, |w| w.spin_from(t * dt)));
             }
             ClassKind::NoCollisionConstraint => {
                 if let (Some(p0), Some(p1)) =
@@ -589,6 +689,16 @@ pub fn apply(
     line_forces(tree, welds, physics, dt);
     drag_pulls(tree, welds, physics, drags, up, dt);
     joints
+}
+
+/// How much `e` and `back` (turned the other way, when there is one) turn
+/// to change how fast they turn against each other by `change`, with at
+/// most `most` of an angular impulse.
+fn twist(e: &End, back: Option<&End>, change: Vec3, most: f32) -> (Vec3, Vec3) {
+    let ease = 1.0 / e.inertia(change);
+    let other = back.map_or(0.0, |b| 1.0 / b.inertia(change));
+    let impulse = clamp_length(change / (ease + other), most);
+    (impulse * ease, impulse * -other)
 }
 
 /// Physical DragDetectors: pull the grip point of each dragged part to its
@@ -610,39 +720,30 @@ fn drag_pulls(
         {
             continue;
         }
-        let root = welds.root_for(goal.part);
-        if tree.get_bool(root, Property::Anchored) != Some(false) {
-            continue;
-        }
-        let mass: f32 = mass_of(tree, root) + welds.carried_by(root).map(|p| mass_of(tree, p)).sum::<f32>();
-        if mass.is_nan() || mass <= 0.0 {
-            continue;
-        }
+        let e = end_at(tree, welds, goal.part, Vec3::ZERO);
+        let Some(whole) = e.whole else { continue };
+        let (root, mass) = (e.root, whole.mass);
         let pos = vec(tree, goal.part, Property::Position);
         let turn = part_turn(tree, goal.part);
         let g = turn * bevy::math::Vec3::new(goal.grip.x, goal.grip.y, goal.grip.z);
         let point = pos + Vec3::new(g.x, g.y, g.z);
-        let middle = vec(tree, root, Property::Position);
-        let arm = point - middle;
-        let inertia = inertia_of(tree, welds, root);
+        let e = End { point, ..e };
         let v = physics.velocity(root);
         let spin = physics.angular_velocity(root);
-        let at_point = v + spin.cross(arm);
+        let at_point = e.velocity(physics);
         let r = goal.responsiveness.max(0.01);
         let wanted = at_point + spring_dv(point, at_point, goal.target, r * r, 2.0 * r, dt);
         // As heavy as the grip feels: less than the whole mass when held
         // off the middle, where some of the pull turns it instead.
-        let feel = 1.0 / (1.0 / mass + arm.dot(arm) / inertia);
+        let feel = 1.0 / e.give((wanted - at_point).normalize_or_zero(), false);
         let force = (wanted - at_point) * (feel / dt) + up * mass;
         let force = clamp_length(force, goal.max_force);
         physics.set_velocity(root, v + force * (dt / mass));
-        let twist = arm.cross(force) * (dt / inertia);
-        let most_spin = goal.max_torque * dt / inertia;
-        let mut spin = spin + twist;
+        let mut spin = spin + whole.spin_from(e.arm().cross(force) * dt);
         if let Some(o) = goal.turn {
             let off = turn_between(part_turn(tree, goal.part), crate::physics::orientation_quat(o));
             let to = spin + spring_dv(Vec3::ZERO, spin, off, r * r, 2.0 * r, dt);
-            spin = spin + clamp_length(to - spin, most_spin);
+            spin = spin + twist(&e, None, to - spin, goal.max_torque * dt).0;
         }
         physics.set_angular_velocity(root, spin);
     }
@@ -682,25 +783,9 @@ fn line_forces(tree: &InstanceTree, welds: &Welds, physics: &mut Physics, dt: f3
         }
         let force = d * (size / dist);
         let middle = kept_bool(tree, id, "ApplyAtCenterOfMass", false);
-        let mut shove = |e: &End, force: Vec3| {
-            if e.inv_mass <= 0.0 {
-                return;
-            }
-            let v = physics.velocity(e.root);
-            physics.set_velocity(e.root, v + force * (e.inv_mass * dt));
-            if !middle {
-                let at = tree.get_vec3(e.root, Property::Position).unwrap_or(e.point);
-                let turn = (e.point - at).cross(force);
-                if turn.length() > 1e-6 {
-                    let spin = physics.angular_velocity(e.root);
-                    physics
-                        .set_angular_velocity(e.root, spin + turn * (dt / inertia_of(tree, welds, e.root)));
-                }
-            }
-        };
-        shove(&e0, force);
+        e0.push(physics, force * dt, middle);
         if kept_bool(tree, id, "ReactionForceEnabled", false) {
-            shove(&e1, force * -1.0);
+            e1.push(physics, force * -dt, middle);
         }
     }
 }

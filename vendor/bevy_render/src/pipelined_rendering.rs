@@ -13,7 +13,7 @@ use bevy_ecs::{
 use bevy_platform::cell::SyncCell;
 use bevy_tasks::ComputeTaskPool;
 
-use crate::RenderApp;
+use crate::{renderer::HoldBack, MovedOnly, RenderApp};
 
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
@@ -225,6 +225,7 @@ impl Plugin for PipelinedRenderingPlugin {
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    HoldBack::main_done(app_world);
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
@@ -241,6 +242,9 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .unwrap()
             });
             if let Some(mut render_app) = render_app {
+                let moved = world.get_resource::<MovedOnly>().copied().unwrap_or_default();
+                render_app.world_mut().insert_resource(moved);
+                let before = HoldBack::hand_over(world);
                 render_app.extract(world);
 
                 if world.get_resource::<DrawOnMainThread>().is_some_and(|here| here.0) {
@@ -249,6 +253,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                 } else {
                     render_channels.send_blocking(render_app);
                 }
+                HoldBack::wait(world, before);
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());

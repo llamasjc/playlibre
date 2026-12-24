@@ -2,13 +2,14 @@ use bevy_app::prelude::*;
 use bevy_asset::{
     embedded_asset, load_embedded_asset, AssetServer, Assets, Handle, RenderAssetUsages,
 };
-use bevy_camera::Camera;
+use bevy_camera::{Camera, CameraOutputMode, ClearColorConfig};
 use bevy_ecs::prelude::*;
 use bevy_image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 #[cfg(not(feature = "tonemapping_luts"))]
 use bevy_log::error;
 use bevy_log::warn;
 use bevy_render::{
+    camera::ExtractedCamera,
     extract_component::ExtractComponentPlugin,
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
@@ -352,23 +353,30 @@ pub fn init_tonemapping_pipeline(
 #[derive(Component)]
 pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
 
+/// Tonemapping writes to the camera's output, cleared to this first.
+#[derive(Component)]
+pub struct TonemappingToOutput(ClearColorConfig);
+
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
     pipeline_cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<TonemappingPipeline>>,
     upscaling_pipeline: Res<TonemappingPipeline>,
-    view_targets: Query<
-        (
-            Entity,
-            &ExtractedView,
-            Option<&Tonemapping>,
-            Option<&DebandDither>,
-            Option<&TonemappingBloom>,
-        ),
-        With<ViewTarget>,
-    >,
+    mut view_targets: Query<(
+        Entity,
+        &ExtractedView,
+        &ViewTarget,
+        Option<&mut ExtractedCamera>,
+        Option<&Tonemapping>,
+        Option<&DebandDither>,
+        Option<&TonemappingBloom>,
+        Has<TonemappingToOutput>,
+    )>,
 ) {
-    for (entity, view, tonemapping, dither, bloom) in view_targets.iter() {
+    for (entity, view, target, camera, tonemapping, dither, bloom, to_output) in &mut view_targets {
+        if to_output {
+            commands.entity(entity).remove::<TonemappingToOutput>();
+        }
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -386,7 +394,7 @@ pub fn prepare_view_tonemapping_pipelines(
                 .any(|section| *section != default()),
         );
 
-        let key = TonemappingPipelineKey {
+        let mut key = TonemappingPipelineKey {
             target_format: view.target_format,
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
@@ -395,7 +403,23 @@ pub fn prepare_view_tonemapping_pipelines(
                 .filter(|_| bloom_in_tonemapping(bloom, tonemapping))
                 .map(|b| b.energy_conserving),
         };
-        let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+        let mut pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+
+        if target.ends_with_tonemapping()
+            && let Some(format) = target.out_texture_view_format()
+            && let Some(mut camera) = camera
+            && let CameraOutputMode::Write { clear_color, .. } = camera.output_mode
+        {
+            key.target_format = format;
+            let last = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+            if pipeline_cache.get_render_pipeline(last).is_some() {
+                pipeline = last;
+                camera.output_mode = CameraOutputMode::Skip;
+                commands
+                    .entity(entity)
+                    .insert(TonemappingToOutput(clear_color));
+            }
+        }
 
         commands
             .entity(entity)

@@ -31,6 +31,7 @@ use static_assertions::assert_eq_size;
 use wgpu::{BindingResource, BufferUsages, DownlevelFlags, Features};
 
 use crate::{
+    MovedOnly,
     occlusion_culling::OcclusionCulling,
     render_phase::{
         BinnedPhaseItem, BinnedRenderPhaseBatch, BinnedRenderPhaseBatchSet,
@@ -399,6 +400,11 @@ where
     /// if `uniform_index` is not in bounds of [`Self::buffer`].
     pub fn set(&self, uniform_index: u32, element: BDI) {
         self.buffer.set(uniform_index, element);
+    }
+
+    /// PlayLibre: the data at the given index, to change parts of it.
+    pub fn change(&self, uniform_index: u32) -> &BDI::Blob {
+        self.buffer.change(uniform_index)
     }
 
     // Ensures that the buffers are nonempty, which the GPU requires before an
@@ -2637,21 +2643,18 @@ pub fn collect_buffers_for_phase<PI, GFBD>(
     // Insert the `PhaseIndirectParametersBuffers` into the global table.
     // Replace the contents of the per-phase resource with the old indirect
     // parameters buffers in order to reuse allocations.
-    let untyped_phase_indirect_parameters_buffers = mem::replace(
+    let old_untyped_phase_indirect_parameters_buffers = indirect_parameters_buffers
+        .entry(TypeId::of::<PI>())
+        .or_insert_with(|| {
+            UntypedPhaseIndirectParametersBuffers::new(
+                indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
+            )
+        });
+    mem::swap(
         &mut phase_indirect_parameters_buffers.buffers,
-        UntypedPhaseIndirectParametersBuffers::new(
-            indirect_parameters_buffers_settings.allow_copies_from_indirect_parameter_buffers,
-        ),
+        old_untyped_phase_indirect_parameters_buffers,
     );
-    if let Some(mut old_untyped_phase_indirect_parameters_buffers) = indirect_parameters_buffers
-        .insert(
-            TypeId::of::<PI>(),
-            untyped_phase_indirect_parameters_buffers,
-        )
-    {
-        old_untyped_phase_indirect_parameters_buffers.clear();
-        phase_indirect_parameters_buffers.buffers = old_untyped_phase_indirect_parameters_buffers;
-    }
+    phase_indirect_parameters_buffers.buffers.clear();
 }
 
 /// A system, part of the render world, that gathers up the batch ranges from
@@ -2758,6 +2761,7 @@ pub fn write_batched_instance_buffers<GFBD>(
     mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
     mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
     sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
+    moved_only: Option<Res<MovedOnly>>,
 ) where
     GFBD: GetFullBatchData,
 {
@@ -2767,6 +2771,7 @@ pub fn write_batched_instance_buffers<GFBD>(
         phase_instance_buffers,
     } = gpu_array_buffer.into_inner();
 
+    let moved_only = moved_only.is_some_and(|moved| moved.0);
     let render_device = &*render_device;
     let render_queue = &*render_queue;
 
@@ -2787,9 +2792,13 @@ pub fn write_batched_instance_buffers<GFBD>(
             ref mut late_non_indexed_indirect_parameters_buffer,
         } = *phase_instance_buffers;
 
-        data_buffer.write_buffer(render_device);
         late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
         late_non_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+
+        if moved_only {
+            continue;
+        }
+        data_buffer.write_buffer(render_device);
 
         for phase_work_item_buffers in work_item_buffers.values_mut() {
             match *phase_work_item_buffers {
@@ -2823,12 +2832,14 @@ pub fn write_batched_instance_buffers<GFBD>(
         }
     }
 
-    bin_unpacking_buffers
-        .bin_unpacking_metadata
-        .write_buffer(render_device, render_queue);
-    bin_unpacking_buffers
-        .uniform_allocation_metadata
-        .write_buffer(render_device, render_queue);
+    if !moved_only {
+        bin_unpacking_buffers
+            .bin_unpacking_metadata
+            .write_buffer(render_device, render_queue);
+        bin_unpacking_buffers
+            .uniform_allocation_metadata
+            .write_buffer(render_device, render_queue);
+    }
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.

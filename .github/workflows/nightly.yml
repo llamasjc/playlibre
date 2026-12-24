@@ -20,6 +20,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_DIR: ${{ github.workspace }}/.sccache
+  SCCACHE_CACHE_SIZE: 1500M
   PLAYLIBRE_NO_UPDATE: "1"
   PLAYLIBRE_NO_COMMAND: "1"
 
@@ -31,11 +35,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
         with:
-          shared-key: ci-check
-          save-if: false
+          cache: ci-check
+          save: "false"
       - name: Soak
         env:
           SOAK_SECONDS: ${{ (inputs.soak_minutes || '120') }}
@@ -81,13 +84,11 @@ jobs:
           sudo mkswap /swapfile
           sudo swapon /swapfile
           free -h
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
+          cache: dist-android-${{ matrix.abi }}
+          save: "false"
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: dist-android-${{ matrix.abi }}
-          save-if: false
       - name: Build with the release settings
         shell: bash
         env:
@@ -136,12 +137,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
+          cache: nightly-android
+          save: "false"
           targets: x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: nightly-android-x86_64
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

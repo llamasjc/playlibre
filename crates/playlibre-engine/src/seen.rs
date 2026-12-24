@@ -1351,6 +1351,7 @@ mod tests {
     use bevy::light::check_point_light_mesh_visibility;
 
     use super::*;
+    use crate::highlights::HighlightPiece;
 
     #[derive(Resource, Default)]
     struct News(Vec<Entity>);
@@ -1497,6 +1498,14 @@ mod tests {
                                 2 => e.insert(RenderLayers::layer(2)),
                                 3 => e.insert(VisibilityRange::abrupt(5.0, 30.0)),
                                 4 => e.remove::<Mesh3d>(),
+                                6 | 7 => {
+                                    let mut class = VisibilityClass::default();
+                                    class.push(TypeId::of::<HighlightPiece>());
+                                    if how == 7 {
+                                        class.push(TypeId::of::<Mesh3d>());
+                                    }
+                                    e.insert(class)
+                                }
                                 _ => &mut e,
                             };
                             if how != 5 {

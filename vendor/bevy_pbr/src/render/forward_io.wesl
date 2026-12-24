@@ -113,6 +113,12 @@ struct VertexOutput {
     @location(6) @interpolate(flat) instance_index: u32,
     @if(VISIBILITY_RANGE_DITHER)
     @location(7) @interpolate(flat) visibility_range_dither: i32,
+    @if(SURFACE_IN_VERTEX && !VERTEX_COLORS)
+    @location(5) @interpolate(flat) surface_base: vec4<f32>,
+    @if(SURFACE_IN_VERTEX)
+    @location(8) @interpolate(flat) surface_look: vec4<f32>,
+    @if(SURFACE_IN_VERTEX)
+    @location(9) @interpolate(flat) surface_ids: vec4<u32>,
 }
 
 struct FragmentOutput {

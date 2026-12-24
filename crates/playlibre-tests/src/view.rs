@@ -142,6 +142,18 @@ fn aim_off_screen(
     }
 }
 
+/// Draws `size` pictures from here on.
+pub fn resize(app: &mut App, size: UVec2) {
+    let world = app.world_mut();
+    let image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
+    let image = world.resource_mut::<Assets<Image>>().add(image);
+    let mut cameras = world.query_filtered::<&mut RenderTarget, With<CameraRig>>();
+    for mut target in cameras.iter_mut(world) {
+        *target = RenderTarget::Image(image.clone().into());
+    }
+    world.insert_resource(Target(image));
+}
+
 #[derive(Resource)]
 struct Size(UVec2);
 

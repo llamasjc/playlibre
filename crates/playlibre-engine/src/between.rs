@@ -12,6 +12,7 @@ use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseWheel};
 use bevy::input::touch::TouchInput;
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
+use bevy::render::MovedOnly;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::pipelined_rendering::DrawOnMainThread;
 use bevy::time::TimeUpdateStrategy;
@@ -20,9 +21,10 @@ use web_time::{Duration, Instant};
 
 use playlibre_instance::InstanceId;
 
+use crate::CharacterInput;
 use crate::aside::Away;
 use crate::physics::{Blend, TICK};
-use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, to_bevy};
+use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, Walking, to_bevy};
 
 /// Whether to draw such frames. Scripts written for the reference platform
 /// count on Heartbeat, Stepped and RenderStepped once in every frame drawn,
@@ -38,14 +40,18 @@ const NEAR: f32 = 2.0;
 const MOST_GLIDES: usize = 4000;
 /// Steps slower than this run on their own thread, until they are quicker
 /// than the second.
-const SLOW_STEP: f32 = 0.006;
-const QUICK_STEP: f32 = 0.004;
+const SLOW_STEP: f32 = 0.002;
+const QUICK_STEP: f32 = 0.0012;
 /// How much longer than the usual time between game frames glides last.
 const SPARE: f32 = 1.2;
-const WORTH: f32 = 0.2;
-/// Seconds in which what a frame between took is mostly forgotten while
-/// none are drawn.
-const LOOK_AGAIN: f32 = 10.0;
+/// How much less time a frame has to take the other way to change to it.
+const WORTH: f32 = 0.05;
+/// Seconds between tries of the other way, at first and after many that
+/// changed nothing, and how long one lasts.
+const LOOK_AGAIN: (f32, f32) = (0.5, 8.0);
+const TRY: f32 = 0.1;
+/// Game frames left out of a try, as things settle.
+const SETTLE: u32 = 3;
 const SLOW_SCREEN: f32 = 0.012;
 /// How long to wait for a step when nothing moves before looking for input
 /// and drawing again.
@@ -67,12 +73,84 @@ pub(crate) struct Rider {
     pub rotation: Quat,
     /// Where it is.
     pub placed: Vec3,
+    /// Whether it turns with it too.
+    pub turns: bool,
 }
 
 impl Rider {
     pub fn at(&self, a: f32) -> (Vec3, Quat) {
         let (shown, turn) = self.blend.at(a);
+        let turn = if self.turns { turn } else { Quat::IDENTITY };
         (to_bevy(shown) + turn * self.offset, turn * self.rotation)
+    }
+}
+
+/// Whether drawing frames between makes for more frames than drawing only
+/// game frames: found by trying the other way now and then.
+struct Choice {
+    on: bool,
+    trying: bool,
+    /// Seconds since a try began or ended, and game frames.
+    since: f32,
+    games: u32,
+    /// Time and frames in the try.
+    took: f32,
+    frames: f32,
+    /// Mean time of a frame out of tries.
+    usual: f32,
+    /// Seconds to the next try.
+    wait: f32,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            on: false,
+            trying: false,
+            since: 0.0,
+            games: 0,
+            took: 0.0,
+            frames: 0.0,
+            usual: 0.0,
+            wait: LOOK_AGAIN.0,
+        }
+    }
+}
+
+impl Choice {
+    /// A game frame and the frames between after it took `took` seconds.
+    fn note(&mut self, took: f32, frames: u32) {
+        self.since += took;
+        self.games += 1;
+        if self.trying {
+            if self.games > SETTLE {
+                self.took += took;
+                self.frames += frames as f32;
+            }
+            if self.since > TRY && self.frames > 0.0 {
+                self.trying = false;
+                let (usual, tried) = (self.usual, self.took / self.frames);
+                if tried < usual * (1.0 - WORTH) {
+                    self.usual = tried;
+                    self.wait = LOOK_AGAIN.0;
+                } else {
+                    self.on = !self.on;
+                    self.wait = (self.wait * 2.0).min(LOOK_AGAIN.1);
+                }
+                (self.since, self.games) = (0.0, 0);
+            }
+            return;
+        }
+        if self.games > SETTLE {
+            let each = took / frames as f32;
+            let share = (took / TRY).min(1.0).max(1.0 / (self.games - SETTLE) as f32);
+            self.usual += (each - self.usual) * share;
+        }
+        if self.since > self.wait && self.games > SETTLE * 2 {
+            self.on = !self.on;
+            self.trying = true;
+            (self.since, self.games, self.took, self.frames) = (0.0, 0, 0.0, 0.0);
+        }
     }
 }
 
@@ -104,6 +182,11 @@ pub struct Motion {
     /// and where they were drawn.
     pub(crate) moved: Vec<(Entity, Transform)>,
     glides: HashMap<Entity, Glide>,
+    /// The own character's root this frame.
+    pub(crate) root: Option<crate::along::Root>,
+    camera_keeps: crate::along::Keeps,
+    /// The camera glides from the root rather than from the middle of the world.
+    camera_rides: Option<Blend>,
     camera_glide: Option<(Entity, Glide)>,
     camera_was: Option<(Entity, Glide)>,
     look: Option<Look>,
@@ -126,7 +209,7 @@ pub struct Motion {
     since: f32,
 }
 
-type WindowQuery = QueryState<&'static Window, With<PrimaryWindow>>;
+type Windows = QueryState<&'static Window, With<PrimaryWindow>>;
 
 #[derive(Resource)]
 struct Pace {
@@ -139,6 +222,7 @@ struct Pace {
     /// What a game frame keeps the main thread busy for, not waiting for the
     /// one before to be drawn.
     busy: f32,
+    choice: Choice,
     /// How long the last frame waited for the step.
     waited: f32,
     drawn: u32,
@@ -148,8 +232,9 @@ struct Pace {
     stepped_to: Instant,
     away: Option<Away>,
     window: Option<UVec2>,
-    windows: Option<WindowQuery>,
+    windows: Windows,
     motion: MessageCursor<MouseMotion>,
+    keys: MessageCursor<KeyboardInput>,
 }
 
 /// The step a game frame shows, when it ran on the other thread.
@@ -178,6 +263,7 @@ pub struct HoldGame;
 pub(crate) struct BetweenTime(pub Option<f32>);
 
 pub(crate) fn build(app: &mut App) {
+    let windows = app.world_mut().query_filtered();
     app.init_resource::<Motion>()
         .init_resource::<BetweenTime>()
         .insert_resource(Pace {
@@ -187,6 +273,7 @@ pub(crate) fn build(app: &mut App) {
             game_cost: 0.0,
             between_cost: 0.0,
             busy: 0.0,
+            choice: Choice::default(),
             waited: 0.0,
             drawn: 0,
             period: 0.0,
@@ -194,8 +281,9 @@ pub(crate) fn build(app: &mut App) {
             stepped_to: Instant::now(),
             away: None,
             window: None,
-            windows: None,
+            windows,
             motion: MessageCursor::default(),
+            keys: MessageCursor::default(),
         })
         .init_schedule(Frame)
         .init_schedule(Between)
@@ -273,6 +361,9 @@ fn frame(world: &mut World) {
                 back
             });
             let Some((engine, took)) = back else {
+                if let Some(input) = input_now(world, &pace.keys) {
+                    away.hear(input);
+                }
                 pace.away = Some(away);
                 return draw_between(world, pace);
             };
@@ -302,15 +393,23 @@ fn draw_between(world: &mut World, pace: &mut Pace) {
     {
         world.get_resource_or_init::<DrawOnMainThread>().0 = true;
     }
+    let gizmos = world
+        .get_resource::<bevy::gizmos::GizmoHandles>()
+        .is_some_and(|gizmos| gizmos.handles().values().any(Option::is_some));
+    world.get_resource_or_init::<MovedOnly>().0 = !gizmos;
     world.run_schedule(Between);
 }
 
 fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     pace.was_between = false;
+    if let Some(mut moved) = world.get_resource_mut::<MovedOnly>() {
+        moved.0 = false;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(mut here) = world.get_resource_mut::<DrawOnMainThread>() {
         here.0 = false;
     }
+    HURRY.store(false, std::sync::atomic::Ordering::Relaxed);
     let drawn = std::mem::take(&mut pace.drawn);
     world.resource_mut::<BetweenTime>().0 = (drawn > 0).then_some(pace.between_cost);
     pace.game = now;
@@ -321,16 +420,13 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let limit = if was_aside { QUICK_STEP } else { SLOW_STEP };
     let aside = allowed_now && pace.step_cost > limit && crate::aside::possible();
     {
-        // Only worth it where the main thread takes clearly longer over a
-        // game frame than a frame between takes to be drawn.
-        let extra = (pace.busy - pace.between_cost).max(0.0);
-        let gap = gap(extra);
-        let mut motion = world.resource_mut::<Motion>();
-        motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && extra > pace.busy * WORTH));
-        if !motion.on {
-            // Looked at again now and then.
-            pace.between_cost *= (-since_game / LOOK_AGAIN).exp();
+        if allowed_now && !aside && !was_aside && since < 0.1 {
+            pace.choice.note(since, drawn + 1);
         }
+        let extra = (pace.busy - pace.between_cost).max(0.0);
+        let gap = if aside { TICK } else { gap(extra) };
+        let mut motion = world.resource_mut::<Motion>();
+        motion.on = allowed_now && (aside || (pace.game_cost < gap * 0.9 && pace.choice.on));
         motion.gone = if motion.length > 0.0 { (since / motion.length).min(1.0) } else { 1.0 };
         motion.aside = aside;
         motion.riders.clear();
@@ -355,6 +451,9 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
         pace.motion.clear(messages);
     }
+    if let Some(messages) = world.get_resource::<Messages<KeyboardInput>>() {
+        pace.keys.clear(messages);
+    }
     let ending = world.get_resource::<Messages<AppExit>>().is_some_and(|m| !m.is_empty());
     if aside
         && !ending
@@ -378,16 +477,16 @@ pub fn settle(world: &mut World) {
     }
 }
 
-fn window_size(world: &mut World, windows: &mut Option<WindowQuery>) -> Option<UVec2> {
-    windows.get_or_insert_with(|| world.query_filtered()).iter(world).next().map(|w| w.physical_size())
+fn window_size(world: &World, windows: &mut Windows) -> Option<UVec2> {
+    windows.iter(world).next().map(|w| w.physical_size())
 }
 
 /// Whether frames may be drawn between game frames now.
-fn allowed(world: &mut World, pace: &Pace) -> bool {
+fn allowed(world: &World, pace: &mut Pace) -> bool {
     BETWEEN && world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
 }
 
-fn visible(world: &mut World, pace: &Pace) -> bool {
+fn visible(world: &World, pace: &mut Pace) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic))
         || crate::view::FPS_CAP.load(Relaxed) > 0
@@ -403,7 +502,7 @@ fn visible(world: &mut World, pace: &Pace) -> bool {
     // Waiting for the screen already spaces the frames out, unless the game
     // can't keep up with it.
     pace.step_cost > SLOW_SCREEN
-        || world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).all(|w| {
+        || pace.windows.iter(world).all(|w| {
             matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
         })
 }
@@ -414,12 +513,43 @@ fn room(world: &World, pace: &Pace, since: f32) -> bool {
     since + half < motion.gap && (motion.riders.is_empty() || motion.behind + since < TICK)
 }
 
+static HURRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the next frame be a game frame: the player did something that shows
+/// only then.
+pub fn hurry() {
+    HURRY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The character's input with the keys and the camera as they are now, not
+/// as they were in the last game frame.
+fn input_now(world: &mut World, cursor: &MessageCursor<KeyboardInput>) -> Option<CharacterInput> {
+    let walk = world.get_resource::<Walking>()?.0?;
+    let turn = world.query_filtered::<&Transform, With<CameraRig>>().iter(world).next()?.rotation;
+    let keys = world.get_resource::<ButtonInput<KeyCode>>()?;
+    let messages = world.get_resource::<Messages<KeyboardInput>>()?;
+    let mut cursor = cursor.clone();
+    let news: Vec<_> =
+        cursor.read(messages).filter(|m| !m.repeat).map(|m| (m.key_code, m.state.is_pressed())).collect();
+    // (A key pressed and let go again since counts for this step.)
+    let pressed = |key| {
+        let mut heard = news.iter().filter(|n| n.0 == key).map(|n| n.1).peekable();
+        if heard.peek().is_none() {
+            keys.pressed(key) || keys.just_pressed(key)
+        } else {
+            heard.any(|down| down)
+        }
+    };
+    Some(walk.input(pressed, turn))
+}
+
 /// Whether something happened that the game should hear of at once.
-fn asked(world: &mut World, pace: &mut Pace) -> bool {
+fn asked(world: &World, pace: &mut Pace) -> bool {
     fn any<M: Message>(world: &World) -> bool {
         world.get_resource::<Messages<M>>().is_some_and(|m| m.iter_current_update_messages().next().is_some())
     }
-    any::<KeyboardInput>(world)
+    HURRY.load(std::sync::atomic::Ordering::Relaxed)
+        || any::<KeyboardInput>(world)
         || any::<MouseButtonInput>(world)
         || any::<MouseWheel>(world)
         || any::<TouchInput>(world)
@@ -454,7 +584,9 @@ fn advance(world: &mut World, cursor: &MessageCursor<MouseMotion>, since: f32) -
             put(world, *entity, glide.at(along));
         }
         if let Some((camera, glide)) = &motion.camera_glide {
-            put(world, *camera, glide.at(along));
+            let (at, turn) = glide.at(along);
+            let root = motion.camera_rides.map_or(Vec3::ZERO, |b| to_bevy(b.at(a).0));
+            put(world, *camera, (root + at, turn));
         }
         if let Some(look) = &motion.look {
             let gone = look
@@ -538,10 +670,31 @@ pub(crate) fn start_glides(
 }
 
 impl Motion {
+    /// As in a game whose steps take their own thread.
+    #[cfg(test)]
+    pub(crate) fn pretend(&mut self, length: f32, gone: f32) {
+        (self.on, self.aside, self.length, self.gone) = (true, true, length, gone);
+    }
+
     pub(crate) fn note_move(&mut self, entity: Entity, from: Transform) {
         if self.on || !self.glides.is_empty() {
             self.moved.push((entity, from));
         }
+    }
+
+    /// Has the parts in `froms` glide from there.
+    pub(crate) fn start_from(&mut self, froms: &mut HashMap<Entity, (Vec3, Quat)>) {
+        for (entity, from) in &mut self.moved {
+            if let Some((at, turn)) = froms.remove(entity) {
+                (from.translation, from.rotation) = (at, turn);
+            }
+        }
+        if self.on || !self.glides.is_empty() {
+            self.moved.extend(froms.iter().map(|(entity, (at, turn))| {
+                (*entity, Transform::from_translation(*at).with_rotation(*turn))
+            }));
+        }
+        froms.clear();
     }
 
     /// Whether frames between are being drawn.
@@ -573,12 +726,55 @@ impl Motion {
         self.look = Some(Look { camera, root, translation: at.translation, rotation: at.rotation });
     }
 
-    /// A script put the camera at `at`; it was drawn at `from`.
-    pub(crate) fn scripted_camera(&mut self, camera: Entity, from: Transform, at: &mut Transform) {
+    /// A script put the camera at `at`; it was drawn at `from`. `by` is where
+    /// the root was when a camera following it was only shaken a little.
+    pub(crate) fn scripted_camera(
+        &mut self,
+        camera: Entity,
+        from: Transform,
+        at: &mut Transform,
+        by: Option<Vec3>,
+    ) {
         self.look = None;
         let mut from = from;
+        let rode = self.camera_rides.take().is_some();
+        let mut offset = None;
         if let Some((_, glide)) = self.camera_was.take() {
-            (from.translation, from.rotation) = glide.at(self.gone);
+            let (place, turn) = glide.at(self.gone);
+            from.rotation = turn;
+            if rode {
+                offset = Some(place);
+            } else {
+                from.translation = place;
+            }
+        }
+        if let Some(root) = self.root
+            && let kept = self.camera_keeps.look(root.seen, (at.translation, at.rotation), true)
+            && let Some(by) = by.or(kept.then_some(root.seen.0))
+        {
+            let to = at.translation - by;
+            at.translation = root.now.0 + to;
+            if let Some((blend, a)) = root.blend {
+                let shown = to_bevy(blend.at(a).0);
+                let start = offset.unwrap_or(from.translation - shown);
+                let mut goal = *at;
+                goal.translation = to;
+                at.translation = shown + to;
+                if self.on {
+                    if start.distance_squared(to) < JUMP * JUMP
+                        && from.rotation.angle_between(at.rotation) < 0.8
+                    {
+                        from.translation = start;
+                        at.translation = shown + start;
+                        at.rotation = from.rotation;
+                    } else {
+                        from = goal;
+                    }
+                    self.camera_rides = Some(blend);
+                    self.camera_glide = Some((camera, Glide { id: None, from, to: goal }));
+                }
+                return;
+            }
         }
         let near = from.translation.distance_squared(at.translation) < JUMP * JUMP
             && from.rotation.angle_between(at.rotation) < 0.8;
@@ -593,6 +789,9 @@ impl Motion {
     pub(crate) fn still_camera(&mut self) {
         self.look = None;
         self.camera_was = self.camera_glide.take();
+        if self.camera_was.is_none() {
+            self.camera_rides = None;
+        }
     }
 }
 
@@ -652,6 +851,27 @@ mod tests {
         assert_eq!(moved(&mut world, part, 41.0), 41.0);
     }
 
+    fn played(choice: &mut Choice, seconds: f32, game: f32, between: f32) -> f32 {
+        let (mut t, mut on) = (0.0, 0.0);
+        while t < seconds {
+            let drawn = if choice.on { ((TICK / 4.0 - game) / between) as u32 } else { 0 };
+            let took = game + drawn as f32 * between;
+            on += if choice.on { took } else { 0.0 };
+            t += took;
+            choice.note(took, drawn + 1);
+        }
+        on / t
+    }
+
+    #[test]
+    fn frames_between_are_drawn_where_they_make_for_more_frames() {
+        let mut choice = Choice::default();
+        assert!(played(&mut choice, 30.0, 0.001, 0.0005) > 0.95);
+        played(&mut choice, 10.0, 0.0005, 0.0007);
+        assert!(played(&mut choice, 30.0, 0.0005, 0.0007) < 0.05);
+        assert!(played(&mut choice, 30.0, 0.0005, 0.00049) < 0.05);
+    }
+
     #[test]
     fn heavy_games_step_at_the_physics_rate_and_light_ones_faster() {
         assert_eq!(gap(0.02), TICK);
@@ -683,6 +903,40 @@ mod tests {
     }
 
     #[test]
+    fn a_running_step_hears_keys_pressed_since() {
+        let walked = |hear: bool| {
+            let mut tree = InstanceTree::new();
+            let ws = tree.workspace();
+            let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+            let v = |x, y, z| PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z));
+            tree.set(floor, Property::Size, v(100.0, 1.0, 100.0)).unwrap();
+            tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            tree.set_parent(floor, Some(ws)).unwrap();
+            let script = tree.create(ClassKind::Script, "Busy").unwrap();
+            let source = "game:GetService('RunService').Heartbeat:Connect(function() local t = os.clock() while os.clock() - t < 0.05 do end end)";
+            tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+            tree.set_parent(script, Some(ws)).unwrap();
+            let mut engine = EngineState::new(tree);
+            let mut session = crate::PlaySession::start(engine.tree.clone(), true).unwrap();
+            session.load_characters_now();
+            engine.session = Some(session);
+            crate::view::step_engine(&mut engine, TICK, Default::default());
+            let root = engine.session.as_ref().unwrap().character().unwrap().root;
+            let mut away = crate::aside::start(engine, TICK, Default::default());
+            if hear {
+                away.hear(CharacterInput {
+                    move_dir: playlibre_instance::Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                });
+            }
+            let engine = away.take(None).unwrap().0;
+            engine.session.as_ref().unwrap().physics().velocity(root).x
+        };
+        assert_eq!(walked(false), 0.0);
+        assert!(walked(true) > 1.0);
+    }
+
+    #[test]
     fn a_blend_carries_its_riders() {
         let v = |x| playlibre_instance::Vec3::new(x, 0.0, 0.0);
         let rider = Rider {
@@ -692,7 +946,184 @@ mod tests {
             offset: Vec3::Y,
             rotation: Quat::IDENTITY,
             placed: Vec3::new(2.0, 1.0, 0.0),
+            turns: true,
         };
         assert_eq!(rider.at(0.5).0, Vec3::new(1.0, 1.0, 0.0));
+    }
+
+    fn view(tree: InstanceTree, size: UVec2, level: u8) -> (App, Handle<Image>) {
+        use bevy::camera::RenderTarget;
+        use bevy::render::{pipelined_rendering::PipelinedRenderingPlugin, render_resource::TextureFormat};
+        let mut engine = EngineState::new(tree);
+        let mut session = crate::PlaySession::start(engine.tree.clone(), true).unwrap();
+        session.load_characters_now();
+        engine.session = Some(session);
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .build()
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .disable::<bevy::log::LogPlugin>()
+                .disable::<PipelinedRenderingPlugin>()
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
+                    ..default()
+                }),
+        )
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(TICK)))
+        .insert_resource(crate::view::GraphicsQuality::new(false, level))
+        .insert_non_send(engine)
+        .add_plugins((crate::view::EnginePlugin, crate::view::RenderPlugin));
+        app.finish();
+        app.cleanup();
+        app.main_mut().update_schedule = Some(Main.intern());
+        app.update();
+        let image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        let camera = app.world_mut().query_filtered::<Entity, With<CameraRig>>().single(app.world()).unwrap();
+        app.world_mut().entity_mut(camera).insert(RenderTarget::Image(image.clone().into()));
+        (app, image)
+    }
+
+    fn whole(app: &mut App) {
+        let mut motion = app.world_mut().resource_mut::<Motion>();
+        motion.on = true;
+        motion.aside = true;
+        motion.gone = if motion.length > 0.0 { 1.0 / SPARE } else { 1.0 };
+        motion.riders.clear();
+        motion.look = None;
+        motion.since = 0.0;
+        motion.gap = TICK;
+        motion.length = TICK * SPARE;
+        app.main_mut().update_schedule = Some(Main.intern());
+        app.sub_app_mut(bevy::render::RenderApp).insert_resource(MovedOnly(false));
+        app.update();
+    }
+
+    fn pictures(tree: &InstanceTree, size: UVec2, level: u8, moved_only: bool) -> Vec<Vec<u8>> {
+        use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+        use std::sync::{Arc, Mutex};
+        let shots = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let (mut app, target) = view(tree.clone(), size, level);
+        for _ in 0..300 {
+            whole(&mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut n = 0;
+        let mut shoot = |app: &mut App| {
+            let (keep, at) = (shots.clone(), n);
+            n += 1;
+            app.world_mut().spawn(Screenshot::image(target.clone())).observe(
+                move |shot: On<ScreenshotCaptured>| {
+                    keep.lock().unwrap().insert(at, shot.image.data.clone().unwrap());
+                },
+            );
+        };
+        for _ in 0..12 {
+            shoot(&mut app);
+            whole(&mut app);
+            for i in 1..=4 {
+                let since = TICK * i as f32 / 5.0;
+                app.world_mut().resource_mut::<Motion>().turn_rate = Vec2::new(4.0, 1.0);
+                assert!(advance(app.world_mut(), &MessageCursor::default(), since));
+                app.main_mut().update_schedule = Some(Between.intern());
+                app.sub_app_mut(bevy::render::RenderApp).insert_resource(MovedOnly(moved_only));
+                shoot(&mut app);
+                let _ = app.world().resource::<bevy::time::TimeReceiver>().0.try_recv();
+                app.update();
+            }
+        }
+        for _ in 0..20 {
+            whole(&mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shots = std::mem::take(&mut *shots.lock().unwrap());
+        assert_eq!(shots.len(), n);
+        shots.into_values().collect()
+    }
+
+    #[test]
+    #[ignore = "draws with the machine's graphics; run by hand"]
+    fn frames_between_look_like_whole_ones() {
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run(
+            "scene",
+            r#"
+            local function part(name, pos, size, color)
+                local p = Instance.new("Part")
+                p.Name = name
+                p.Anchored = true
+                p.Position = pos
+                p.Size = size
+                p.Color = color
+                p.Parent = workspace
+                return p
+            end
+            part("Floor", Vector3.new(0, -0.5, 0), Vector3.new(200, 1, 200), Color3.new(0.4, 0.5, 0.4))
+            for i = 0, 199 do
+                part("Brick", Vector3.new(i % 20 * 4 - 40, 1, math.floor(i / 20) * 4 - 40), Vector3.new(2, 2, 2), Color3.new(i % 7 / 7, 0.5, 0.3))
+            end
+            local s = Instance.new("Script")
+            s.Source = [[
+                local moving = {}
+                for i = 1, 30 do
+                    local p = Instance.new("Part")
+                    p.Anchored = true
+                    p.Size = Vector3.new(2, 2, 2)
+                    p.Shape = i % 3 == 0 and Enum.PartType.Ball or Enum.PartType.Block
+                    p.Color = Color3.new(1, i / 30, 0)
+                    p.Transparency = i % 4 == 0 and 0.5 or 0
+                    p.Parent = workspace
+                    if i % 10 == 1 then
+                        local l = Instance.new("PointLight")
+                        l.Range = 20
+                        l.Brightness = 4
+                        l.Shadows = true
+                        l.Parent = p
+                    end
+                    moving[i] = p
+                end
+                local h = Instance.new("Highlight")
+                h.Parent = moving[2]
+                local loose = Instance.new("Part")
+                loose.Position = Vector3.new(6, 60, -6)
+                loose.Parent = workspace
+                local n = 0
+                local extra = {}
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    n += 1
+                    for i, p in moving do
+                        p.CFrame = CFrame.new(math.sin(n / 30 + i) * 15, 3 + i % 5, math.cos(n / 25 + i) * 15) * CFrame.Angles(0, n / 20, 0)
+                    end
+                    if n % 3 == 0 then
+                        local p = Instance.new("Part")
+                        p.Anchored = true
+                        p.Position = Vector3.new(n % 11 - 5, 8, n % 7)
+                        p.Color = Color3.new(0, 0, 1)
+                        p.Parent = workspace
+                        table.insert(extra, p)
+                        if #extra > 4 then table.remove(extra, 1):Destroy() end
+                    end
+                end)
+            ]]
+            s.Parent = game:GetService("ServerScriptService")
+            "#,
+        )
+        .unwrap();
+        let tree = rt.tree().borrow().clone();
+        let size = UVec2::new(480, 270);
+        for level in [1, 4, 8, 10] {
+            let [moved, again] = [true, false].map(|only| pictures(&tree, size, level, only));
+            let far = |a: &[u8], b: &[u8]| {
+                let pairs = a.chunks(4).zip(b.chunks(4));
+                pairs.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8)).count()
+            };
+            let off: Vec<usize> = moved.iter().zip(&again).map(|(a, b)| far(a, b)).collect();
+            let steps: Vec<usize> = again.windows(2).map(|w| far(&w[0], &w[1])).collect();
+            assert!(steps.iter().all(|n| *n > 500));
+            assert!(off.iter().all(|n| *n < 100), "level {level}: {off:?}");
+        }
     }
 }

@@ -7,7 +7,8 @@
 //! graphics level and the picture size, `VC_SHOT=view.png` saves the last frame.
 //! `VC_WALL=-30` stands a big wall across the view at that Z (most of the
 //! factory behind it), to see what hidden things cost. `VC_NO_OCCLUSION=1`
-//! draws without occlusion culling. `VC_PASSES=1` prints each render pass's
+//! draws without occlusion culling. `VC_WARM=60` plays that many seconds first
+//! at a tiny size. `VC_PASSES=1` prints each render pass's
 //! time on the graphics card (or on what stands in for one).
 
 use std::time::{Duration, Instant};
@@ -62,11 +63,19 @@ fn a_big_place_plays_smoothly() {
         .ok()
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some(UVec2::new(w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or(UVec2::new(960, 540));
-    let mut app = view::app(tree, riders, size, env("VC_LEVEL", 6));
+    let warm: usize = env("VC_WARM", 0);
+    let first = if warm > 0 { UVec2::new(64, 36) } else { size };
+    let mut app = view::app(tree, riders, first, env("VC_LEVEL", 6));
     if std::env::var_os("VC_NO_OCCLUSION").is_some() {
         app.world_mut().resource_mut::<playlibre_engine::occlusion::Occlusion>().on = false;
     }
 
+    if warm > 0 {
+        for _ in 0..warm * 60 {
+            app.update();
+        }
+        view::resize(&mut app, size);
+    }
     let count: usize = env("VC_FRAMES", 600);
     let settle = count / 3;
     let (mut frames, mut steps) = (Vec::new(), Vec::new());
@@ -93,6 +102,10 @@ fn a_big_place_plays_smoothly() {
         }
         if i == count - settle - 1 {
             playlibre_engine::view::take_sync_seconds();
+            if let Some(mut store) = app.world_mut().get_resource_mut::<bevy::diagnostic::DiagnosticsStore>()
+            {
+                store.iter_mut().for_each(bevy::diagnostic::Diagnostic::clear_history);
+            }
         }
         if i == count - 1 {
             sync = playlibre_engine::view::take_sync_seconds();

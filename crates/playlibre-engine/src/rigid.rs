@@ -79,7 +79,8 @@ pub enum JointKind {
     /// The two frames' origins stay exactly `length` apart.
     Rod { length: f32 },
     /// The two frames' origins pulled towards `length` apart, like a spring.
-    Spring { length: f32, stiffness: f32, damping: f32 },
+    /// with at most `most` force.
+    Spring { length: f32, stiffness: f32, damping: f32, most: f32 },
 }
 
 /// A joint between two parts. Each frame is in its part's own space (an
@@ -111,13 +112,24 @@ pub(crate) struct Spec {
     pub floats: Option<bool>,
     /// How heavy it is for its size (reference-like units).
     pub density: f32,
+    /// [`GLIDES`] slides over anything.
     pub friction: f32,
     pub elasticity: f32,
+    /// How much its friction and its elasticity count against another part's.
+    pub weights: (f32, f32),
+    /// How an anchored part moves what touches it: a velocity, a spin and
+    /// the point it spins about.
+    pub belt: Option<Belt>,
     pub sail: bool,
     /// Air pushes on each face it meets (`EnableFluidForces`, with the
     /// workspace's fluid forces on): drag, and lift on a slanted face.
     pub fluid: bool,
 }
+
+pub(crate) type Belt = (Vec3, Vec3, Vec3);
+
+/// The friction of a part something else drives over what it rests on.
+pub(crate) const GLIDES: f32 = -1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Key {
@@ -173,6 +185,8 @@ struct Entry {
     /// How a dynamic part was turned then.
     turn: Quat,
     friction: f32,
+    weights: (f32, f32),
+    belt: Option<Belt>,
     /// The last step that had it.
     wanted: u64,
 }
@@ -369,13 +383,26 @@ fn id_bits(id: InstanceId) -> u128 {
     u128::from(id.to_bits())
 }
 
-fn set_friction(colliders: &mut ColliderSet, entry: &mut Entry, friction: f32) {
-    if entry.friction == friction {
+fn hooks_for(spec: &Spec) -> ActiveHooks {
+    let own = spec.belt.is_some() || spec.weights != (1.0, 1.0);
+    let more = if own { ActiveHooks::MODIFY_SOLVER_CONTACTS } else { ActiveHooks::empty() };
+    ActiveHooks::FILTER_CONTACT_PAIRS | more
+}
+
+/// How a part's friction mixes with another's: the mean, unless it glides.
+fn friction_rule(friction: f32) -> CoefficientCombineRule {
+    if friction == GLIDES { CoefficientCombineRule::Min } else { CoefficientCombineRule::Average }
+}
+
+fn set_surface(colliders: &mut ColliderSet, entry: &mut Entry, spec: &Spec) {
+    if entry.friction == spec.friction && entry.weights == spec.weights && entry.belt == spec.belt {
         return;
     }
-    entry.friction = friction;
+    (entry.friction, entry.weights, entry.belt) = (spec.friction, spec.weights, spec.belt);
     if let Some(c) = colliders.get_mut(entry.collider) {
-        c.set_friction(friction);
+        c.set_friction(spec.friction.max(0.0));
+        c.set_friction_combine_rule(friction_rule(spec.friction));
+        c.set_active_hooks(hooks_for(spec));
     }
 }
 
@@ -433,13 +460,12 @@ fn collider_for(spec: &Spec, offset: Pose) -> Collider {
     };
     let mut builder = ColliderBuilder::new(shape)
         .position(offset * local)
-        .density(spec.density.max(0.01))
-        .friction(spec.friction)
-        // Something slippery slides on anything.
-        .friction_combine_rule(CoefficientCombineRule::Min)
+        .density(spec.density)
+        .friction(spec.friction.max(0.0))
+        .friction_combine_rule(friction_rule(spec.friction))
         .restitution(spec.elasticity)
         .user_data(id_bits(spec.id))
-        .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS);
+        .active_hooks(hooks_for(spec));
     if !spec.can_collide {
         builder = builder.sensor(true);
     }
@@ -453,6 +479,7 @@ type Ignored<'a> = (&'a HashSet<(InstanceId, InstanceId)>, &'a HashSet<(Instance
 struct Filter<'a> {
     ignored: Ignored<'a>,
     groups: &'a crate::physics::Groups,
+    parts: &'a HashMap<InstanceId, Entry>,
     /// Touching pairs let through so far this step.
     pairs: std::sync::atomic::AtomicUsize,
 }
@@ -482,6 +509,29 @@ impl PhysicsHooks for Filter<'_> {
             return None;
         }
         Some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let colliders = [context.collider1, context.collider2].map(|c| &context.colliders[c]);
+        let parts = colliders.map(|c| self.parts.get(&InstanceId::from_bits(c.user_data as u64)));
+        let ModifiableContacts::Rigid(contacts) = &mut context.contacts else { return };
+        let mean = |a: f32, b: f32, wa: f32, wb: f32| {
+            if wa + wb > 0.0 { (a * wa + b * wb) / (wa + wb) } else { (a + b) * 0.5 }
+        };
+        let [a, b] = parts.map(|p| p.map_or((1.0, 1.0), |p| p.weights));
+        let [one, two] = colliders;
+        if colliders.iter().all(|c| c.friction_combine_rule() == CoefficientCombineRule::Average) {
+            *contacts.friction = mean(one.friction(), two.friction(), a.0, b.0);
+        }
+        *contacts.restitution = mean(one.restitution(), two.restitution(), a.1, b.1);
+        for (part, way) in parts.into_iter().zip([1.0, -1.0]) {
+            let Some((along, spin, middle)) = part.and_then(|p| p.belt) else { continue };
+            let normal = *contacts.normal;
+            for contact in contacts.solver_contacts.iter_mut() {
+                let v = rv(along + spin.cross(lv(contact.anchor1) - middle));
+                contact.tangent_velocity += (v - normal * v.dot(normal)) * way;
+            }
+        }
     }
 }
 
@@ -825,6 +875,8 @@ impl Rigid {
                 if spec.role == Role::Fixed
                     && entry.pose == (spec.pos, spec.orientation)
                     && entry.friction == spec.friction
+                    && entry.weights == spec.weights
+                    && entry.belt == spec.belt
                     && entry.key == Key::of(spec)
                 {
                     continue;
@@ -872,6 +924,8 @@ impl Rigid {
                         velocity: (RVec::NAN, RVec::NAN),
                         turn: spec.rot(),
                         friction: spec.friction,
+                        weights: spec.weights,
+                        belt: spec.belt,
                         wanted: steps,
                     },
                 );
@@ -880,7 +934,7 @@ impl Rigid {
                 }
             }
             let Some(entry) = self.parts.get_mut(&spec.id) else { continue };
-            set_friction(&mut self.world.colliders, entry, spec.friction);
+            set_surface(&mut self.world.colliders, entry, spec);
             let Some(handle) = entry.body else { continue };
             let moved = entry.pose != (spec.pos, spec.orientation);
             match spec.role {
@@ -971,7 +1025,7 @@ impl Rigid {
             let local = pose_of(offset.0, offset.1);
             match self.parts.get_mut(&spec.id) {
                 Some(entry) => {
-                    set_friction(&mut self.world.colliders, entry, spec.friction);
+                    set_surface(&mut self.world.colliders, entry, spec);
                     if entry.offset != offset {
                         let (_, shape_local) = shape_for(spec.size, spec.shape);
                         if let Some(c) = self.world.colliders.get_mut(entry.collider) {
@@ -997,6 +1051,8 @@ impl Rigid {
                             velocity: (RVec::ZERO, RVec::ZERO),
                             turn: Quat::IDENTITY,
                             friction: spec.friction,
+                            weights: spec.weights,
+                            belt: spec.belt,
                             wanted: steps,
                         },
                     );
@@ -1033,7 +1089,7 @@ impl Rigid {
         self.world.integration_parameters.dt = dt / slices as f32;
         #[cfg(not(target_arch = "wasm32"))]
         self.world.set_thread_pool(threads_for(specs.iter().filter(|s| s.role == Role::Dynamic).count()));
-        let filter = Filter { ignored, groups, pairs: Default::default() };
+        let filter = Filter { ignored, groups, parts: &self.parts, pairs: Default::default() };
         for k in 1..=slices {
             filter.pairs.store(0, std::sync::atomic::Ordering::Relaxed);
             let t = k as f32 / slices as f32;
@@ -1147,7 +1203,7 @@ impl Rigid {
                     JointKind::Rope { length } | JointKind::Rod { length } => {
                         RopeJoint::new(length.max(0.01)).data
                     }
-                    JointKind::Spring { length, stiffness, damping } => {
+                    JointKind::Spring { length, stiffness, damping, .. } => {
                         SpringJoint::new(length, stiffness, damping).data
                     }
                 };
@@ -1261,8 +1317,9 @@ impl Rigid {
                 JointKind::Rod { length } => {
                     joint.data.set_limits(JointAxis::LinX, [length.max(0.0), length.max(0.0)]);
                 }
-                JointKind::Spring { length, stiffness, damping } => {
+                JointKind::Spring { length, stiffness, damping, most } => {
                     joint.data.set_motor_position(JointAxis::LinX, length, stiffness, damping);
+                    joint.data.set_motor_max_force(JointAxis::LinX, most);
                 }
             }
         }

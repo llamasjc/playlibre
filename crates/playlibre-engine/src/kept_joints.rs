@@ -68,7 +68,7 @@ pub(crate) fn kept_class(tree: &InstanceTree, name: &str) -> Vec<InstanceId> {
 }
 
 /// Where a constraint is: from its own property, or kept beside it.
-fn attachment(tree: &InstanceTree, id: InstanceId, p: Property, name: &str) -> Option<InstanceId> {
+pub(crate) fn attachment(tree: &InstanceTree, id: InstanceId, p: Property, name: &str) -> Option<InstanceId> {
     if tree.class(id).is_ok_and(|c| c.has_property(p)) {
         tree.get_ref(id, p)
     } else {

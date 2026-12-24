@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use mlua::{Function, Lua, MultiValue, Value};
+use mlua::{Function, Lua, MultiValue, Table, Value};
 use playlibre_instance::serde_json::{self, Value as Json, json};
 use playlibre_instance::{CFrame, Color3, EnumKind, InstanceId, Rotation, UDim, UDim2, Vec2, Vec3};
 
@@ -57,7 +57,7 @@ pub(crate) fn dropped_for_size(lua: &Lua, remote: InstanceId, args: &MultiValue)
     if !is_unreliable(&host(lua).tree.borrow(), remote) {
         return Ok(false);
     }
-    let size = wire_size(&encode_args(args)?);
+    let size = wire_size(&encode_args(lua, args)?);
     if size <= UNRELIABLE_LIMIT {
         return Ok(false);
     }
@@ -172,14 +172,23 @@ fn floats(values: &[f32]) -> Json {
 /// A script value as JSON for sending. Tables become lists or objects;
 /// instances, vectors, colours, CFrames, UDims and enum items are tagged
 /// objects like `{"$v3": [x, y, z]}`.
-pub fn encode(value: &Value) -> mlua::Result<Json> {
-    encode_at(value, 0)
+pub fn encode(lua: &Lua, value: &Value) -> mlua::Result<Json> {
+    encode_in(lua, value, &mut Vec::new())
 }
 
-fn encode_at(value: &Value, depth: usize) -> mlua::Result<Json> {
-    if depth > 32 {
-        return Err(runtime_err("tables sent over the network can't be nested that deeply"));
+/// The tables around the one being copied.
+type Path = Vec<*const std::ffi::c_void>;
+
+fn enter(path: &mut Path, table: &Table) -> mlua::Result<()> {
+    let at = table.to_pointer();
+    if path.len() > 100 || path.contains(&at) {
+        return Err(runtime_err("tables cannot be cyclic"));
     }
+    path.push(at);
+    Ok(())
+}
+
+fn encode_in(lua: &Lua, value: &Value, path: &mut Path) -> mlua::Result<Json> {
     Ok(match value {
         Value::Nil => Json::Null,
         Value::Boolean(b) => Json::Bool(*b),
@@ -190,12 +199,17 @@ fn encode_at(value: &Value, depth: usize) -> mlua::Result<Json> {
             Err(_) => json!({ "$s": bytes(&s.as_bytes()) }),
         },
         Value::Buffer(b) => json!({ "$b": bytes(&b.to_vec()) }),
+        Value::Table(table) if has_type(table) => match crate::items::as_text(lua, value) {
+            Some(text) => json!({ "$t": text }),
+            None => Json::Null,
+        },
         Value::Table(table) => {
+            enter(path, table)?;
             let len = table.raw_len();
             let pairs: Vec<(Value, Value)> = table.pairs::<Value, Value>().collect::<mlua::Result<_>>()?;
-            if pairs.len() == len {
+            let json = if pairs.len() == len || len > 0 && pairs.iter().any(|(k, _)| k.is_string()) {
                 let items: mlua::Result<Vec<Json>> =
-                    (1..=len).map(|i| encode_at(&table.raw_get::<Value>(i)?, depth + 1)).collect();
+                    (1..=len).map(|i| encode_in(lua, &table.raw_get::<Value>(i)?, path)).collect();
                 Json::Array(items?)
             } else {
                 let mut map = serde_json::Map::new();
@@ -211,10 +225,12 @@ fn encode_at(value: &Value, depth: usize) -> mlua::Result<Json> {
                             )));
                         }
                     };
-                    map.insert(key, encode_at(&v, depth + 1)?);
+                    map.insert(key, encode_in(lua, &v, path)?);
                 }
                 Json::Object(map)
-            }
+            };
+            path.pop();
+            json
         }
         Value::Vector(v) => json!({ "$v3": floats(&[v.x(), v.y(), v.z()]) }),
         Value::UserData(ud) => {
@@ -249,16 +265,51 @@ fn encode_at(value: &Value, depth: usize) -> mlua::Result<Json> {
             } else if let Ok(b) = ud.borrow::<LuaBrickColor>() {
                 json!({ "$bc": b.0 })
             } else {
-                return Err(runtime_err("that value can't be sent over the network"));
+                match crate::items::as_text(lua, value) {
+                    Some(text) => json!({ "$t": text }),
+                    None => Json::Null,
+                }
             }
         }
-        other => return Err(runtime_err(format!("a {} can't be sent over the network", other.type_name()))),
+        _ => Json::Null,
     })
 }
 
+/// Whether `typeof` gives the table a name of its own.
+fn has_type(table: &Table) -> bool {
+    table.metatable().is_some_and(|m| m.contains_key("__typeof").unwrap_or(false))
+}
+
+/// `args` as whoever gets them sees them: tables are copies.
+pub(crate) fn copy_args(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
+    if !args.iter().any(Value::is_table) {
+        return Ok(args);
+    }
+    args.into_iter().map(|v| copy_value(lua, v, &mut Path::new())).collect()
+}
+
+fn copy_value(lua: &Lua, value: Value, path: &mut Path) -> mlua::Result<Value> {
+    let Value::Table(table) = &value else { return Ok(value) };
+    // Fonts and the like are tables here.
+    if has_type(table) {
+        return Ok(value);
+    }
+    enter(path, table)?;
+    let len = table.raw_len();
+    let copy = lua.create_table_with_capacity(len, 0)?;
+    table.for_each::<Value, Value>(|k, v| {
+        if len > 0 && k.is_string() {
+            return Ok(());
+        }
+        copy.raw_set(k, copy_value(lua, v, path)?)
+    })?;
+    path.pop();
+    Ok(Value::Table(copy))
+}
+
 /// Script arguments as a JSON list.
-pub(crate) fn encode_args(args: &MultiValue) -> mlua::Result<Json> {
-    Ok(Json::Array(args.iter().map(encode).collect::<mlua::Result<_>>()?))
+pub(crate) fn encode_args(lua: &Lua, args: &MultiValue) -> mlua::Result<Json> {
+    Ok(Json::Array(args.iter().map(|v| encode(lua, v)).collect::<mlua::Result<_>>()?))
 }
 
 fn tagged<'a>(map: &'a serde_json::Map<String, Json>, tag: &str) -> Option<&'a Json> {
@@ -289,11 +340,13 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
         Json::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
         Json::String(s) => Value::String(lua.create_string(s)?),
         Json::Array(items) => {
-            let table = lua.create_table()?;
-            for (i, item) in items.iter().enumerate() {
-                table.raw_set(i + 1, decode(lua, item)?)?;
+            if items.iter().all(Json::is_number) {
+                let numbers = items.iter().map(|n| n.as_f64().unwrap_or(0.0));
+                return Ok(Value::Table(lua.create_sequence_from(numbers)?));
             }
-            Value::Table(table)
+            let values: Vec<Value> =
+                items.iter().map(|item| decode(lua, item)).collect::<mlua::Result<_>>()?;
+            Value::Table(lua.create_sequence_from(values)?)
         }
         Json::Object(map) => {
             if let Some(bits) = tagged(map, "$i").and_then(Json::as_u64) {
@@ -317,6 +370,9 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
             }
             if let Some(b) = tagged(map, "$b").and_then(unbytes) {
                 return Ok(Value::Buffer(lua.create_buffer(b)?));
+            }
+            if let Some(text) = tagged(map, "$t").and_then(Json::as_str) {
+                return crate::items::from_text(lua, text);
             }
             if let Some(v) = tagged(map, "$nr").and_then(|j| float_list(j, 2)) {
                 return Ok(Value::UserData(lua.create_userdata(LuaNumberRange(Vec2::new(v[0], v[1])))?));
@@ -365,7 +421,7 @@ pub fn decode(lua: &Lua, json: &Json) -> mlua::Result<Value> {
                     None => Value::Nil,
                 });
             }
-            let table = lua.create_table()?;
+            let table = lua.create_table_with_capacity(0, map.len())?;
             for (k, v) in map {
                 table.raw_set(k.as_str(), decode(lua, v)?)?;
             }
@@ -479,7 +535,7 @@ pub(crate) fn send_invoke_fn(lua: &Lua) -> mlua::Result<Function> {
             .and_then(as_instance)
             .ok_or_else(|| runtime_err("call it with a colon, like remote:InvokeServer()"))?;
         let rest: MultiValue = args.collect();
-        let args = encode_args(&rest)?;
+        let args = encode_args(lua, &rest)?;
         let host = host(lua);
         let mut net = host.net.borrow_mut();
         net.next_call += 1;
@@ -524,7 +580,7 @@ pub(crate) fn reply_fn(lua: &Lua) -> mlua::Result<Function> {
         let ok = matches!(args.next(), Some(Value::Boolean(true)));
         let rest: MultiValue = args.collect();
         let (ok, values) = if ok {
-            match encode_args(&rest) {
+            match encode_args(lua, &rest) {
                 Ok(values) => (true, values),
                 Err(err) => (false, Json::String(err.to_string())),
             }

@@ -7,7 +7,7 @@ use playlibre_script::{
     MouseRay, NetRole, OutputLevel, ScriptRuntime, SharedTree, UserInput, VelocityRequest, names,
 };
 
-use crate::character::{Character, CharacterInput};
+use crate::character::{Character, CharacterInput, Newest};
 use crate::physics::Physics;
 
 /// How long a character stays dead before respawning, in seconds, unless
@@ -378,6 +378,18 @@ pub struct MovementModes {
     pub touch_off: bool,
 }
 
+/// What a step's scripts saw and did.
+#[cfg_attr(not(feature = "view"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scripted {
+    /// The own character's root as scripts left it.
+    pub root: (playlibre_instance::Vec3, playlibre_instance::Vec3),
+    pub epoch: u64,
+    /// What they touched, in the tree's log.
+    pub from: usize,
+    pub to: usize,
+}
+
 pub struct PlaySession {
     pub(crate) frame_times: FrameTimes,
     pub(crate) runtime: ScriptRuntime,
@@ -448,6 +460,12 @@ pub struct PlaySession {
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
     pub(crate) camera_moved: bool,
+    /// What scripts saw and moved in the last step.
+    pub(crate) scripted: Option<Scripted>,
+    /// What the player does by now, while a step runs on its own thread.
+    pub(crate) newest: Option<Newest>,
+    /// Whether the player's input walks and jumps.
+    controls: (bool, bool),
     pub(crate) recorder: Option<Box<crate::replay::Recorder>>,
     pub(crate) feed: Option<Box<crate::replay::Feed>>,
     pub(crate) follow: Option<u64>,
@@ -527,6 +545,9 @@ impl PlaySession {
             player_answers: Vec::new(),
             place_id: 0,
             camera_moved: false,
+            scripted: None,
+            newest: None,
+            controls: (true, true),
             recorder: None,
             feed: None,
             follow: None,
@@ -1121,7 +1142,7 @@ impl PlaySession {
             let _ = tree.set(character.root, Property::Orientation, facing);
         }
         // Arms and legs swing with the walking speed.
-        let v = self.physics.velocity(character.root);
+        let v = self.physics.velocity(character.root) - self.physics.ground_velocity(character.root);
         let speed = (v.x * v.x + v.z * v.z).sqrt();
         let moved = if sitting { 0.0 } else { speed * dt };
         avatar.stride = crate::character::stride_after(avatar.stride, moved, dt);
@@ -1259,6 +1280,12 @@ impl PlaySession {
                 break;
             }
         }
+    }
+
+    /// Tells scripts of what pressing or clicking something changed, so that
+    /// what they change in turn shows with it.
+    pub fn settle_input(&mut self) {
+        self.settle_changes();
     }
 
     /// The mouse moved or its wheel turned. The GUI objects under the
@@ -1703,6 +1730,26 @@ impl PlaySession {
         let Some(character) = self.character() else { return true };
         let tree = self.runtime.tree().borrow();
         tree.get_number(character.humanoid, Property::JumpPower).is_none_or(|p| p > 0.0)
+    }
+
+    pub(crate) fn touched_now(&self) -> usize {
+        self.runtime.tree().borrow().touched_len()
+    }
+
+    /// Notes what scripts did since `from`, before the step's physics.
+    pub(crate) fn note_scripted(&mut self, from: usize) {
+        let root = self.character().map(|c| c.root);
+        let tree = self.runtime.tree().borrow();
+        let scripted = root.and_then(|root| {
+            Some(Scripted {
+                root: tree.pose(root)?,
+                epoch: tree.touched_epoch(),
+                from,
+                to: tree.touched_len(),
+            })
+        });
+        drop(tree);
+        self.scripted = scripted;
     }
 
     pub fn camera_moved(&self) -> bool {
@@ -2192,25 +2239,42 @@ impl PlaySession {
         if let Some(feed) = &mut self.feed {
             feed.pump(dt);
         }
-        let input = if self.killcam.is_some() { CharacterInput::default() } else { input };
+        let input = if self.killcam.is_some() {
+            self.newest = None;
+            CharacterInput::default()
+        } else {
+            input
+        };
         self.step_game(dt, input);
+        self.newest = None;
         self.after_step(dt);
     }
 
-    fn step_game(&mut self, dt: f32, mut input: CharacterInput) {
-        self.beat.frame(f64::from(dt));
-        if self.beat.due() {
-            self.tidy();
-        }
-        // (Scripts see which way the player walks, flat.)
-        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-        let (walk, jump) = self.runtime.player_controls(flat);
+    /// The player's input as it is now, if it changed since the step began.
+    pub(crate) fn newest_input(&self, input: CharacterInput) -> CharacterInput {
+        self.newest.as_ref().map_or(input, |newest| self.controlled(newest.get()))
+    }
+
+    fn controlled(&self, mut input: CharacterInput) -> CharacterInput {
+        let (walk, jump) = self.controls;
         if !walk {
             input.move_dir = Vec3::ZERO;
             input.throttle = 0.0;
             input.steer = 0.0;
         }
         input.jump &= jump;
+        input
+    }
+
+    fn step_game(&mut self, dt: f32, input: CharacterInput) {
+        self.beat.frame(f64::from(dt));
+        if self.beat.due() {
+            self.tidy();
+        }
+        // (Scripts see which way the player walks, flat.)
+        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+        self.controls = self.runtime.player_controls(flat);
+        let input = self.controlled(input);
         match self.runtime.net_role() {
             NetRole::Client => {
                 self.client_step(dt, input);
@@ -2396,6 +2460,7 @@ impl PlaySession {
 
     fn simulate(&mut self, dt: f32, input: CharacterInput) {
         let began = web_time::Instant::now();
+        let before_scripts = self.touched_now();
         // Everything that changed since last frame, for Changed events.
         let mut changes = std::mem::take(&mut self.changes);
         self.runtime.tree().borrow_mut().take_changes(&mut changes);
@@ -2415,6 +2480,7 @@ impl PlaySession {
         self.settle_changes();
         changed += at.elapsed().as_secs_f64();
         self.camera_moved = self.runtime.take_camera_set();
+        self.note_scripted(before_scripts);
         let scripted = began.elapsed().as_secs_f64();
         let physics_time;
         for index in 0..self.avatars.len() {
@@ -2453,6 +2519,7 @@ impl PlaySession {
         }
         self.npcs.follow_parts(&tree.borrow());
         let local = self.local();
+        let input = self.newest_input(input);
         let mut inputs: Vec<CharacterInput> = self
             .avatars
             .iter()
@@ -2509,10 +2576,18 @@ impl PlaySession {
                 }
             }
             self.physics.set_collision_rules(self.runtime.collision_rules());
-            for (id, request) in self.runtime.take_velocity_requests() {
+            let mut asked = Vec::new();
+            for (part, request) in self.runtime.take_velocity_requests() {
+                let id = self.moved_by(&tree, part);
                 if tree.get_bool(id, Property::Anchored) != Some(false) {
+                    match request {
+                        VelocityRequest::Set(v) => self.physics.set_belt(&mut tree, id, names::BELT, v),
+                        VelocityRequest::Spin(v) => self.physics.set_belt(&mut tree, id, names::BELT_SPIN, v),
+                        VelocityRequest::Add(_) => {}
+                    }
                     continue;
                 }
+                asked.push((part, id));
                 if self.owners.owned.contains_key(&id) {
                     self.owners.pushed.insert(id);
                 }
@@ -2520,8 +2595,7 @@ impl PlaySession {
                     VelocityRequest::Set(v) => v,
                     VelocityRequest::Add(dv) => self.physics.velocity(id) + dv,
                     VelocityRequest::Spin(spin) => {
-                        let root = self.welds.root_for(id);
-                        self.physics.set_angular_velocity(root, spin);
+                        self.physics.set_angular_velocity(id, spin);
                         continue;
                     }
                 };
@@ -2543,7 +2617,19 @@ impl PlaySession {
             crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
             let (_, on_heads, groups) = self.welds.pose_joints(&mut tree, dt, &|_| true);
             self.physics.set_on_heads(on_heads);
+            let pushed: Vec<_> = asked
+                .into_iter()
+                .map(|(part, id)| (part, id, self.physics.velocity(id), self.physics.angular_velocity(id)))
+                .collect();
             self.welds.before_physics_with(&tree, &mut self.physics, &groups);
+            // Welded since the last step: the push goes to what it moves with now.
+            for (part, id, v, spin) in pushed {
+                let root = self.moved_by(&tree, part);
+                if root != id {
+                    self.physics.set_velocity(root, v);
+                    self.physics.set_angular_velocity(root, spin);
+                }
+            }
             let goals = self.runtime.drag_goals();
             let due = self.physics.due(dt);
             let ticks = due > 0.0;
@@ -2627,6 +2713,7 @@ impl PlaySession {
             }
             self.fire_died(humanoid);
         }
+        self.share_roots();
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
         self.runtime.set_angular_velocities(
             self.physics.angular_velocities().iter().map(|(k, v)| (*k, *v)).collect(),
@@ -2661,7 +2748,19 @@ impl PlaySession {
             }
         }
         for id in result.fell {
-            let _ = tree.borrow_mut().destroy(id);
+            let mut t = tree.borrow_mut();
+            let mut model = t.parent(id).ok().flatten();
+            let _ = t.destroy(id);
+            // The last part of a model takes the model with it.
+            while let Some(m) = model.filter(|m| t.class(*m) == Ok(ClassKind::Model)) {
+                let mut parts = false;
+                let _ = t.visit_descendants(m, |d| parts |= t.class(d).is_ok_and(|c| c.is_physical()));
+                if parts {
+                    break;
+                }
+                model = t.parent(m).ok().flatten();
+                let _ = t.destroy(m);
+            }
         }
 
         for index in 0..self.avatars.len() {
@@ -2673,6 +2772,20 @@ impl PlaySession {
         t.scripts += scripted - changed;
         t.physics += physics_time;
         t.other += began.elapsed().as_secs_f64() - scripted - physics_time;
+    }
+
+    /// The part physics moves for `part`: its assembly's root, or its body's.
+    pub(crate) fn moved_by(&self, tree: &InstanceTree, part: InstanceId) -> InstanceId {
+        let root = self.welds.root_for(part);
+        crate::character::body_root(tree, root).unwrap_or(root)
+    }
+
+    /// Tells scripts which part each welded part moves with.
+    pub(crate) fn share_roots(&mut self) {
+        if let Some(roots) = self.welds.changed_roots() {
+            self.runtime.set_roots(roots);
+        }
+        self.runtime.set_grounds(self.physics.ground_velocities().iter().map(|(k, v)| (*k, *v)).collect());
     }
 
     /// Where frame time went since the last call, and resets the sums.

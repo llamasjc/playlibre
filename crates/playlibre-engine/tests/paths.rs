@@ -63,7 +63,7 @@ fn a_character_walks_round_a_wall_and_jumps_up_a_ledge_to_its_goal() {
     let errors: Vec<_> = log.iter().filter(|l| l.level == LogLevel::Error).collect();
     assert!(errors.is_empty(), "{errors:?}");
     let text: Vec<_> = log.iter().map(|l| l.text.as_str()).collect();
-    assert!(text.contains(&"status true Path"), "{text:?}");
+    assert!(text.contains(&"status true Instance"), "{text:?}");
     assert!(text.iter().any(|t| t.starts_with("arrived") && !t.ends_with(" 0")), "{text:?}");
     let tree = session.runtime().tree().borrow();
     let walker = tree.find_first_child(tree.workspace(), "Walker").unwrap().unwrap();

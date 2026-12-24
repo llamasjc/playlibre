@@ -12,6 +12,7 @@ use std::time::Duration;
 use bevy::platform::cell::SyncCell;
 
 use crate::CharacterInput;
+use crate::character::Newest;
 use crate::view::EngineState;
 
 /// The deepest a script's native calls can go, as on a main thread.
@@ -81,7 +82,10 @@ fn run(job: Job) {
 }
 
 /// A step being run.
-pub(crate) struct Away(SyncCell<Option<Receiver<Done>>>);
+pub(crate) struct Away {
+    done: SyncCell<Option<Receiver<Done>>>,
+    newest: Newest,
+}
 
 /// Whether this is a computer with a core to spare for another busy thread.
 pub(crate) fn spare_core() -> bool {
@@ -94,8 +98,13 @@ pub(crate) fn possible() -> bool {
     spare_core() && thread().is_some()
 }
 
-pub(crate) fn start(engine: EngineState, dt: f32, input: CharacterInput) -> Away {
+pub(crate) fn start(mut engine: EngineState, dt: f32, input: CharacterInput) -> Away {
     let (back, done) = channel();
+    let newest = Newest::default();
+    newest.set(input);
+    if let Some(session) = engine.session.as_mut() {
+        session.newest = Some(newest.clone());
+    }
     let winches = crate::movers::take_winches();
     let setup = SETUP.get().map(|make| make());
     let job = Job { engine: Moved(engine), winches, dt, input, setup, back };
@@ -104,13 +113,18 @@ pub(crate) fn start(engine: EngineState, dt: f32, input: CharacterInput) -> Away
     {
         run(unsent.0);
     }
-    Away(SyncCell::new(Some(done)))
+    Away { done: SyncCell::new(Some(done)), newest }
 }
 
 impl Away {
+    /// Tells the running step what the player does now.
+    pub fn hear(&self, input: CharacterInput) {
+        self.newest.set(input);
+    }
+
     /// The game back again and how long its step took, waiting at most `wait`.
     pub fn take(&mut self, wait: Option<Duration>) -> Option<(EngineState, f32)> {
-        let done = self.0.get().as_ref()?;
+        let done = self.done.get().as_ref()?;
         let done = match wait {
             None => done.recv().expect("the game step thread"),
             Some(wait) => match done.recv_timeout(wait) {
@@ -119,7 +133,7 @@ impl Away {
                 Err(RecvTimeoutError::Disconnected) => panic!("the game step thread stopped"),
             },
         };
-        *self.0.get() = None;
+        *self.done.get() = None;
         crate::movers::put_winches(done.winches);
         Some((done.engine.0, done.took))
     }
@@ -127,7 +141,7 @@ impl Away {
 
 impl Drop for Away {
     fn drop(&mut self) {
-        if let Some(done) = self.0.get().take() {
+        if let Some(done) = self.done.get().take() {
             let _ = done.recv();
         }
     }

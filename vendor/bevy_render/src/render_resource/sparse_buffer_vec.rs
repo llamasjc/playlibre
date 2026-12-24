@@ -547,6 +547,12 @@ where
         self.note_changed_index(index);
     }
 
+    /// PlayLibre: the value at the given index, marked as changed.
+    pub fn change(&self, index: u32) -> &T::Blob {
+        self.note_changed_index(index);
+        &self.values[index as usize]
+    }
+
     /// Adds a new value and returns its index.
     pub fn push(&mut self, value: T) -> u32 {
         let index = self.values.len() as u32;

@@ -157,3 +157,94 @@ fn global_wind_is_kept() {
         Some(playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(10.0, 0.0, 5.0)))
     );
 }
+
+#[test]
+fn typeof_names_what_roblox_names() {
+    assert_eq!(
+        output(
+            r#"
+            print(typeof(Enum), typeof(Enum.Material), typeof(Enum.Material.Wood))
+            print(typeof(Rect.new(0, 0, 1, 1)), typeof(Font.fromEnum(Enum.Font.Arial)), typeof(Faces.new()), typeof(Axes.new()))
+            print(typeof(Region3.new(Vector3.zero, Vector3.one)), typeof(PathWaypoint.new(Vector3.zero)))
+            for _, name in { "RunService", "HttpService", "TweenService", "MarketplaceService", "Players" } do
+                assert(typeof(game:GetService(name)) == "Instance", name)
+            end
+            print(typeof(game:GetService("TweenService"):Create(workspace, TweenInfo.new(1), {})))
+            print(typeof({}), typeof(setmetatable({}, {})))
+            "#
+        ),
+        ["Enums Enum EnumItem", "Rect Font Faces Axes", "Region3 PathWaypoint", "Instance", "table table"]
+    );
+}
+
+#[test]
+fn sequences_read_back_whole() {
+    assert_eq!(
+        output(
+            r#"
+            local e = Instance.new("ParticleEmitter")
+            print(typeof(e.Size), typeof(e.Color), typeof(e.Transparency))
+            local size = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 3), NumberSequenceKeypoint.new(1, 0),
+            })
+            e.Size = size
+            print(e.Size == size, #e.Size.Keypoints, #e:Clone().Size.Keypoints, e.Size.Keypoints[2].Value)
+            local beam = Instance.new("Beam")
+            beam.Color = ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1))
+            print(beam.Color.Keypoints[2].Value == Color3.new(0, 0, 1))
+            print(NumberRange.new(1, 2) == NumberRange.new(1, 2), NumberRange.new(1, 2) == NumberRange.new(1, 3))
+            "#
+        ),
+        ["NumberSequence ColorSequence NumberSequence", "true 3 3 3", "true", "true false"]
+    );
+}
+
+#[test]
+fn attributes_hold_fonts_and_enum_items() {
+    assert_eq!(
+        output(
+            r#"
+            local p = Instance.new("Part")
+            p:SetAttribute("Font", Font.fromEnum(Enum.Font.GothamBold))
+            p:SetAttribute("Kind", Enum.Material.Wood)
+            print(p:GetAttribute("Font").Weight, p:GetAttribute("Kind") == Enum.Material.Wood)
+            "#
+        ),
+        ["Enum.FontWeight.Bold true"]
+    );
+}
+
+#[test]
+fn receipts_go_to_the_handler_bound_for_them() {
+    assert_eq!(
+        output(
+            r#"
+            local market = game:GetService("MarketplaceService")
+            local bound = market:BindReceiptHandler(Enum.ReceiptType.DeveloperProduct, function() end, { 1 })
+            print(bound.Connected)
+            bound:Disconnect()
+            print(bound.Connected)
+            local avatar = game:GetService("AvatarEditorService")
+            print(avatar:GetAccessoryType(Enum.AvatarAssetType.HairAccessory))
+            "#
+        ),
+        ["true", "false", "Enum.AccessoryType.Hair"]
+    );
+}
+
+#[test]
+fn body_movers_tell_their_force() {
+    assert_eq!(
+        output(
+            r#"
+            local part = Instance.new("Part")
+            part.Parent = workspace
+            local push = Instance.new("BodyVelocity")
+            push.Velocity = Vector3.new(0, 9, 0)
+            push.Parent = part
+            print(push:GetLastForce())
+            "#
+        ),
+        ["0, 4000, 0"]
+    );
+}

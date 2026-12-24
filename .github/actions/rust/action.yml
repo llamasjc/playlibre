@@ -1,0 +1,32 @@
+name: Rust
+description: Rust with a compile cache
+inputs:
+  cache:
+    required: true
+  save:
+    default: "true"
+  targets:
+    default: ""
+  components:
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      id: rust
+      with:
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+    - uses: mozilla-actions/sccache-action@v0.0.9
+    - uses: actions/cache@v4
+      if: inputs.save == 'true' && github.ref == 'refs/heads/main'
+      with:
+        path: .sccache
+        key: sccache-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
+        restore-keys: sccache-${{ inputs.cache }}-
+    - uses: actions/cache/restore@v4
+      if: inputs.save != 'true' || github.ref != 'refs/heads/main'
+      with:
+        path: .sccache
+        key: sccache-${{ inputs.cache }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/config.toml', 'vendor/**') }}
+        restore-keys: sccache-${{ inputs.cache }}-

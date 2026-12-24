@@ -93,11 +93,6 @@ enum Action {
     PressButton2(InstanceId, bool),
     /// While playing: the right mouse button went down and up on the same GUI button.
     ClickButton2(InstanceId),
-    /// While playing: the mouse moved or its wheel turned over the view
-    /// (and whether the game's UI is under it).
-    MouseChanged(playlibre_script::InputChange, bool),
-    /// While playing: how far the mouse moved this frame.
-    MouseDelta(f32, f32),
     /// Forget the current game's saved data.
     ClearData,
     /// While playing: hold or put away the tool in a hotbar slot.
@@ -137,6 +132,41 @@ enum Action {
         target: Option<String>,
         place: Option<(i64, String)>,
     },
+}
+
+impl Action {
+    /// Whether the player pressed, clicked or let go of something in the game.
+    fn is_press(&self) -> bool {
+        matches!(
+            self,
+            Action::ClickButton(_)
+                | Action::PressButton(..)
+                | Action::ClickButton2(_)
+                | Action::PressButton2(..)
+                | Action::ClickPart(_)
+                | Action::DragStart(..)
+                | Action::DragEnd
+                | Action::TriggerPrompt(_)
+                | Action::Mouse(..)
+                | Action::WalkTo(_)
+                | Action::ToggleTool(_)
+                | Action::FocusTextBox(..)
+        )
+    }
+}
+
+/// Whether anything of the game's screens changed since `read` (how long the
+/// tree's logs were).
+fn screens_changed(tree: &InstanceTree, screens: Option<InstanceId>, read: (usize, usize)) -> bool {
+    let (epoch, touched) = tree.touched_since(read.0);
+    let (arranged_epoch, arranged) = tree.arranged_since(read.1);
+    if epoch != tree.touched_epoch() || arranged_epoch != tree.arranged_epoch() {
+        return true;
+    }
+    touched.iter().chain(arranged).any(|id| {
+        tree.class(*id).is_ok_and(ClassKind::is_gui_object)
+            || screens.is_some_and(|s| tree.is_descendant_of(*id, s).unwrap_or(false))
+    })
 }
 
 /// Another game about to take the open one's place, waiting for the creator
@@ -360,8 +390,6 @@ pub fn editor_ui(
         adapter,
         quality: graphics,
         captions,
-        motion,
-        wheel,
         asks,
     } = world;
     let mut quality = graphics.as_deref().cloned();
@@ -1306,26 +1334,21 @@ pub fn editor_ui(
             }
         });
     }
-    if playing && over_view {
-        // The wheel, in notches, and the mouse moving (counted even while
-        // the cursor is locked, so first-person games can look round).
-        let notches = match wheel.unit {
-            bevy::input::mouse::MouseScrollUnit::Line => wheel.delta.y,
-            bevy::input::mouse::MouseScrollUnit::Pixel => wheel.delta.y / 40.0,
-        };
-        if notches != 0.0 {
-            let processed = on_ui || boxes.scroll.is_some();
-            actions.push(Action::MouseChanged(playlibre_script::InputChange::Wheel(notches), processed));
+    asks.mouse = (playing && over_view).then(|| {
+        let zoom = ctx.zoom_factor();
+        let cursor = window.single().ok().and_then(Window::cursor_position);
+        crate::ui_pass::Mouse {
+            on_ui,
+            scrolls: boxes.scroll.is_some(),
+            view: Rect::from_corners(
+                Vec2::new(central.min.x, central.min.y) * zoom,
+                Vec2::new(central.max.x, central.max.y) * zoom,
+            ),
+            gui_px: gui::gui_px(&ctx) * zoom,
+            follows: !editor.touch.has_pointer()
+                && pointer.zip(cursor).is_some_and(|(p, c)| (Vec2::new(p.x, p.y) * zoom).distance(c) < 1.0),
         }
-        if motion.delta != Vec2::ZERO {
-            let (dx, dy) = (motion.delta.x, motion.delta.y);
-            actions.push(Action::MouseChanged(playlibre_script::InputChange::Movement { dx, dy }, on_ui));
-        }
-    }
-    if playing {
-        let delta = if over_view { motion.delta } else { Vec2::ZERO };
-        actions.push(Action::MouseDelta(delta.x, delta.y));
-    }
+    });
 
     // The terrain brush works while the mouse is held down.
     if editor.tool == Tool::Terrain
@@ -1480,8 +1503,17 @@ pub fn editor_ui(
     }
 
     editor.history.tick(now, gizmo_hot && ctx.input(|i| i.pointer.primary_down()));
+    let pressed = playing && actions.iter().any(Action::is_press);
+    let read = pressed.then(|| (tree_rc.borrow().touched_len(), tree_rc.borrow().arranged_len()));
     for action in actions {
         Next::Action(action).go_or_ask(engine, editor, now);
+    }
+    if let (Some(read), Some(session)) = (read, engine.session.as_mut()) {
+        playlibre_engine::between::hurry();
+        session.settle_input();
+        if screens_changed(&tree_rc.borrow(), gui_root, read) {
+            ctx.request_discard("a click changed the screen");
+        }
     }
 
     // Remember the editing camera while playing, and put it back after.
@@ -6504,16 +6536,6 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::ClickButton2(id) => {
             if let Some(session) = engine.session.as_mut() {
                 session.click_button2(id);
-            }
-        }
-        Action::MouseChanged(change, processed) => {
-            if let Some(session) = engine.session.as_mut() {
-                session.input_changed(change, processed);
-            }
-        }
-        Action::MouseDelta(dx, dy) => {
-            if let Some(session) = engine.session.as_mut() {
-                session.set_mouse_delta(dx, dy);
             }
         }
         Action::PressButton(id, down) => {

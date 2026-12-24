@@ -139,6 +139,11 @@ impl Timeline {
         Some(shown)
     }
 
+    /// The newest stamp heard.
+    pub fn newest(&self) -> Option<f64> {
+        self.newest.is_finite().then_some(self.newest)
+    }
+
     /// The moment last drawn (host seconds).
     pub fn shown(&self) -> Option<f64> {
         self.shown

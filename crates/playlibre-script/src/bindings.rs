@@ -151,6 +151,9 @@ struct Connection {
     handler: RegistryKey,
     /// Disconnect after the first time it fires.
     once: bool,
+    /// How many changes the tree had recorded when it connected: it doesn't
+    /// hear those.
+    since: u64,
 }
 
 /// Every connection, kept by signal so firing one doesn't look at the rest.
@@ -276,13 +279,14 @@ impl Connections {
         }
     }
 
-    /// Takes out a signal's one-shot connections.
-    fn take_once(&mut self, signal: SignalKind) -> Vec<Connection> {
+    /// Takes out a signal's one-shot connections that hear the change `at`.
+    fn take_once(&mut self, signal: SignalKind, at: u64) -> Vec<Connection> {
         let Some(list) = self.by_signal.get_mut(&signal) else { return Vec::new() };
-        if !list.iter().any(|c| c.once) {
+        if !list.iter().any(|c| c.once && c.since <= at) {
             return Vec::new();
         }
-        let (once, kept): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|c| c.once);
+        let (once, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(list).into_iter().partition(|c| c.once && c.since <= at);
         *list = kept;
         if list.is_empty() {
             self.by_signal.remove(&signal);
@@ -407,6 +411,29 @@ fn time_of(host: &Host, script: &Rc<str>) -> Rc<ScriptTime> {
         .clone()
 }
 
+impl Host {
+    /// Whether this VM hears no events, so it misses none while it is away.
+    pub(crate) fn hears_nothing(&self) -> bool {
+        self.connections.borrow().len() == 0
+            && !self.tag_sets_heard.get()
+            && self.to_client.borrow().is_empty()
+            && self.debug.borrow().is_none()
+    }
+
+    /// The VM is back: its clock goes on from `now`, without the
+    /// instances destroyed meanwhile.
+    pub(crate) fn catch_up(&self, lua: &Lua, now: f64, destroyed: &[Change]) {
+        self.clock.set(now);
+        self.destroys_seen.set(None);
+        forget_destroyed(lua, destroyed);
+    }
+
+    /// Whether anything in this VM is connected to `signal`.
+    pub(crate) fn is_heard(&self, signal: SignalKind) -> bool {
+        self.connections.borrow().by_signal.contains_key(&signal)
+    }
+}
+
 /// Host state stored in the VM's app data.
 pub(crate) struct Host {
     /// How much memory the game's scripts may use (see [`crate::MEMORY_LIMIT`]).
@@ -457,7 +484,7 @@ pub(crate) struct Host {
     /// Instances to destroy, and when.
     pub(crate) debris: RefCell<Vec<(InstanceId, f64)>>,
     /// Attribute and tag names that signals refer to by number.
-    interned: RefCell<Vec<String>>,
+    interned: RefCell<foldhash::HashMap<String, u32>>,
     /// Where the player's mouse points, set by the host each frame.
     pub(crate) mouse: SharedCell<Option<crate::MouseRay>>,
     /// Where the mouse last was over the view, in GUI pixels.
@@ -535,16 +562,17 @@ pub(crate) fn part_index<'a>(
 pub(crate) fn intern(lua: &Lua, name: &str) -> u32 {
     let host = host(lua);
     let mut names = host.interned.borrow_mut();
-    if let Some(i) = names.iter().position(|n| n == name) {
-        return i as u32;
+    if let Some(&i) = names.get(name) {
+        return i;
     }
-    names.push(name.to_owned());
-    (names.len() - 1) as u32
+    let i = names.len() as u32;
+    names.insert(name.to_owned(), i);
+    i
 }
 
 /// The number for `name`, if anything has asked for one (so something may be listening).
 fn interned(lua: &Lua, name: &str) -> Option<u32> {
-    host(lua).interned.borrow().iter().position(|n| n == name).map(|i| i as u32)
+    host(lua).interned.borrow().get(name).copied()
 }
 
 /// Whether `id` is a character: a model with a humanoid in it.
@@ -577,15 +605,17 @@ pub(crate) fn tree_err(err: TreeError) -> mlua::Error {
 fn describe_tree_error(err: TreeError) -> String {
     match err {
         TreeError::Dead(_) => "the instance no longer exists".into(),
-        TreeError::ParentLocked(_) => "the Parent property is locked".into(),
-        TreeError::WouldCycle { .. } => "cannot set Parent: it would create a cycle".into(),
+        TreeError::ParentLocked(_) => "The Parent property is locked".into(),
+        TreeError::WouldCycle { .. } => "Attempt to set parent would result in circular reference".into(),
         TreeError::NotCreatable(class) => format!("{} cannot be created", names::class_name(class)),
         TreeError::NoSuchProperty { class, property } => format!(
             "{} is not a valid member of {}",
             names::property_name(property),
             names::class_name(class)
         ),
-        TreeError::BadAttribute(kind) => format!("attributes can't hold a {}", names::value_kind_name(kind)),
+        TreeError::BadAttribute(kind) => {
+            format!("{} is not a supported attribute type", names::value_kind_name(kind))
+        }
         TreeError::TooMany => {
             format!(
                 "the game already has {} instances, the most there can be",
@@ -593,7 +623,7 @@ fn describe_tree_error(err: TreeError) -> String {
             )
         }
         TreeError::WrongType { property, expected, got } => format!(
-            "{} expects a {}, got a {}",
+            "Unable to assign property {}. {} expected, got {}",
             names::property_name(property),
             names::value_kind_name(expected),
             names::value_kind_name(got)
@@ -613,6 +643,7 @@ static WAIT_MARK: u8 = 0;
 /// What `task.desynchronize()` and `task.synchronize()` yield after the wait mark.
 static DESYNC_MARK: u8 = 0;
 static SYNC_MARK: u8 = 0;
+static MESSAGE_MARK: u8 = 0;
 
 fn mark_value(mark: &'static u8) -> Value {
     Value::LightUserData(mlua::LightUserData(std::ptr::from_ref(mark) as *mut std::ffi::c_void))
@@ -687,7 +718,10 @@ fn resume_returning(
     host.current_owner.set(previous_owner);
     // A thread of a script destroyed before the last look (one it didn't
     // find waiting) may have waited or connected again: look again.
-    if owner.is_some() && host.tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner)) {
+    if owner.is_some()
+        && !crate::parallel::active()
+        && host.tree.try_borrow().is_ok_and(|tree| !owner_alive(&tree, owner))
+    {
         host.destroys_seen.set(None);
     }
     match result {
@@ -715,7 +749,8 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
     }
     // Parallel Luau: on in the next parallel phase, or serially
     // right after this one.
-    let queue = if is_mark(yielded.get(1), &DESYNC_MARK) {
+    let message = is_mark(yielded.get(1), &MESSAGE_MARK);
+    let queue = if message || is_mark(yielded.get(1), &DESYNC_MARK) {
         Some(&host.lanes.parallel)
     } else if is_mark(yielded.get(1), &SYNC_MARK) {
         Some(&host.lanes.serial)
@@ -729,6 +764,7 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
             script: script.clone(),
             owner,
             since: host.clock.get(),
+            message,
         });
         return;
     }
@@ -858,6 +894,11 @@ pub(crate) fn resume_job(lua: &Lua, job: crate::lanes::Job) {
     if !owner_alive(&host(lua).tree.borrow(), job.owner) {
         return;
     }
+    run_job(lua, job);
+}
+
+pub(crate) fn run_job(lua: &Lua, job: crate::lanes::Job) {
+    crate::parallel::take_read();
     if let Some(err) = resume(lua, job.thread, job.args, &job.script, job.owner) {
         host(lua).errors.borrow_mut().push(err);
     }
@@ -1148,6 +1189,20 @@ impl Objects {
         }
     }
 
+    /// The instances that have one.
+    fn all(&self) -> impl Iterator<Item = InstanceId> {
+        let places = self.places.borrow();
+        let mut all: Vec<InstanceId> = self.others.borrow().keys().copied().collect();
+        all.extend(
+            places
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, object))| !object.is_null())
+                .map(|(at, (rest, _))| InstanceId::from_bits((u64::from(*rest) << 32) | at as u64)),
+        );
+        all.into_iter()
+    }
+
     fn put(&self, id: InstanceId, object: *mut std::ffi::c_void) {
         let (at, rest) = Self::place(id);
         let mut places = self.places.borrow_mut();
@@ -1210,6 +1265,7 @@ pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserDa
 /// running script, or Debris or a tween will still touch it. The rest
 /// can be freed.
 pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
+    crate::fast::drop_outdated_lists(lua);
     if ids.is_empty() {
         return Default::default();
     }
@@ -1252,6 +1308,16 @@ pub(crate) fn held_outside(lua: &Lua, ids: &[InstanceId]) -> Vec<InstanceId> {
                     .is_some_and(|t| t.raw_get::<Value>(id.to_bits().to_string()).is_ok_and(|v| !v.is_nil()))
         })
         .collect()
+}
+
+/// Every instance a VM that [`hears_nothing`](Host::hears_nothing) holds,
+/// as [`held`] would find them.
+pub(crate) fn holding(lua: &Lua) -> std::collections::HashSet<InstanceId> {
+    let host = host(lua);
+    let mut all: std::collections::HashSet<InstanceId> = host.objects.all().collect();
+    all.extend(host.debris.borrow().iter().map(|(d, _)| *d));
+    all.extend(host.tweens.borrow().list.iter().map(|t| t.instance));
+    all
 }
 
 /// A script table holding the objects for `ids`, in order.
@@ -1447,7 +1513,7 @@ pub(crate) fn is_class(lua: &Lua, id: InstanceId, name: &str) -> mlua::Result<bo
 
 fn class_arg(name: &str) -> mlua::Result<ClassKind> {
     names::class_from_name(name)
-        .ok_or_else(|| mlua::Error::runtime(format!("{name} is not a valid class name")))
+        .ok_or_else(|| mlua::Error::runtime(format!("Unable to create an Instance of type \"{name}\"")))
 }
 
 pub(crate) fn class_of(lua: &Lua, id: InstanceId) -> mlua::Result<ClassKind> {
@@ -1586,6 +1652,30 @@ pub(crate) fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<Option<C
     model_pivot_part(lua, model)?.map(|part| part_cframe(lua, part)).transpose()
 }
 
+fn set_parent(lua: &Lua, id: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
+    let mut tree = host(lua).tree.borrow_mut();
+    tree.set_parent(id, parent).map_err(|err| {
+        let name = |i: Option<InstanceId>| i.and_then(|i| tree.name(i).ok()).unwrap_or("NULL");
+        match err {
+            TreeError::ParentLocked(_) => mlua::Error::runtime(format!(
+                "The Parent property of {} is locked, current parent: {}, new parent {}",
+                name(Some(id)),
+                name(tree.parent(id).ok().flatten()),
+                name(parent)
+            )),
+            TreeError::WouldCycle { .. } if parent == Some(id) => {
+                mlua::Error::runtime(format!("Attempt to set {} as its own parent", name(Some(id))))
+            }
+            TreeError::WouldCycle { .. } => mlua::Error::runtime(format!(
+                "Attempt to set parent of {} to {} would result in circular reference",
+                name(Some(id)),
+                name(parent)
+            )),
+            err => tree_err(err),
+        }
+    })
+}
+
 /// A model's pivot starts where the first part put in it is.
 fn note_first_part(lua: &Lua, child: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
     let Some(model) = parent else { return Ok(()) };
@@ -1662,6 +1752,9 @@ impl UserData for LuaInstance {
         });
         methods.add_method(IS_A, |lua, this, name: String| is_a(lua, this.0, &name));
         methods.add_method(IS_DESCENDANT_OF, |lua, this, other: Value| {
+            if other.is_nil() {
+                return Ok(true);
+            }
             let other = as_instance(&other)
                 .ok_or_else(|| mlua::Error::runtime("IsDescendantOf expects an Instance"))?;
             host(lua).tree.borrow().is_descendant_of(this.0, other).map_err(tree_err)
@@ -1729,7 +1822,7 @@ impl UserData for LuaInstance {
                 .and_then(|c| host(lua).tree.borrow().service(c));
             match service {
                 Some(id) => Ok(Value::UserData(push_instance(lua, id)?)),
-                None => Err(mlua::Error::runtime(format!("{name} is not a valid service name"))),
+                None => Err(mlua::Error::runtime(format!("'{name}' is not a valid Service name"))),
             }
         });
         methods.add_method(names::methods::GET_PLAYERS, |lua, this, ()| {
@@ -1975,7 +2068,9 @@ impl UserData for LuaInstance {
             let key = key.to_str()?;
             let key: &str = &key;
             if key == CLASS_NAME {
-                return Err(mlua::Error::runtime("ClassName can't be changed"));
+                return Err(mlua::Error::runtime(
+                    "Unable to assign property ClassName. Property is read only",
+                ));
             }
             if key == PARENT {
                 let parent = match &value {
@@ -1985,7 +2080,7 @@ impl UserData for LuaInstance {
                     // back as being in it.
                     Value::Table(_) => {
                         host(lua).fast.stand_in_parents.set(true);
-                        host(lua).tree.borrow_mut().set_parent(id, None).map_err(tree_err)?;
+                        set_parent(lua, id, None)?;
                         return stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), value);
                     }
                     other => Some(
@@ -1995,7 +2090,7 @@ impl UserData for LuaInstance {
                 };
                 stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), Value::Nil)?;
                 note_first_part(lua, id, parent)?;
-                return host(lua).tree.borrow_mut().set_parent(id, parent).map_err(tree_err);
+                return set_parent(lua, id, parent);
             }
             let class = class_of(lua, id)?;
             if key == names::PART_CFRAME && has_cframe(class) {
@@ -2025,7 +2120,7 @@ impl UserData for LuaInstance {
             };
             let value = property_from_lua(property, &value).ok_or_else(|| {
                 mlua::Error::runtime(format!(
-                    "{key} expects a {}, got a {}",
+                    "Unable to assign property {key}. {} expected, got {}",
                     names::value_kind_name(property.expected_kind()),
                     value.type_name()
                 ))
@@ -2081,6 +2176,7 @@ struct RunService;
 
 impl UserData for RunService {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
         fields.add_field_method_get(names::services::HEARTBEAT, |_, _| Ok(Signal(SignalKind::Heartbeat)));
         fields.add_field_method_get(names::services::STEPPED, |_, _| Ok(Signal(SignalKind::Stepped)));
         fields.add_field_method_get(names::services::RENDER_STEPPED, |_, _| {
@@ -2351,6 +2447,10 @@ struct TweenState {
 struct TweenService;
 
 impl UserData for TweenService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "TweenService");
         methods.add_method(names::methods::CREATE, |lua, _, (target, info, goals): (Value, Value, Table)| {
@@ -2593,7 +2693,7 @@ impl UserData for LuaTween {
         fields.add_field_method_get("TweenInfo", |lua, this| Ok(this.with(lua, |t| t.info)));
         fields.add_field_method_get("ClassName", |_, _| Ok(names::tween::TYPE_NAME));
         fields.add_field_method_get("Name", |_, _| Ok(names::tween::TYPE_NAME));
-        fields.add_meta_field(MetaMethod::Type, names::tween::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -2761,6 +2861,7 @@ impl UserData for Signal {
                     owner: host.current_owner.get(),
                     handler,
                     once: false,
+                    since: host.tree.borrow().changes_made(),
                 });
                 Ok(ConnectionHandle(id))
             });
@@ -2778,6 +2879,7 @@ impl UserData for Signal {
                 owner: host.current_owner.get(),
                 handler,
                 once: true,
+                since: host.tree.borrow().changes_made(),
             });
             Ok(ConnectionHandle(id))
         });
@@ -2816,6 +2918,7 @@ impl UserData for ConnectionHandle {
 }
 
 /// A handler to run.
+#[derive(Clone)]
 struct Handler {
     script: Rc<str>,
     /// The instance the script belongs to.
@@ -2823,6 +2926,7 @@ struct Handler {
     func: Function,
     /// Where its script's running time is added up.
     time: Rc<ScriptTime>,
+    since: u64,
 }
 
 /// A signal's handlers, as of the tree's `destroys`th destroyed instance.
@@ -2864,6 +2968,7 @@ fn handlers_of(host: &Host, lua: &Lua, signal: SignalKind) -> Option<(Rc<[Handle
                 owner: c.owner,
                 func,
                 time: time_of(host, &c.script),
+                since: c.since,
             }),
             Err(err) => host
                 .errors
@@ -2903,7 +3008,7 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
     // Each handler's time runs from the end of the one before.
     let mut clock = Instant::now();
     let mut renew = clock;
-    for Handler { script, owner, func: handler, time } in handlers {
+    for Handler { script, owner, func: handler, time, .. } in handlers {
         let next = spare.take().or_else(|| {
             let mut pool = host.spare_threads.borrow_mut();
             std::iter::from_fn(|| pool.pop()).find(Thread::is_finished)
@@ -2955,12 +3060,20 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
 }
 
 pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
+    fire_change(lua, u64::MAX, signal, args);
+}
+
+/// Fires `signal` for the tree's `at`th change, to what was connected by then.
+fn fire_change(lua: &Lua, at: u64, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
     let host = host(lua);
-    let Some((handlers, once)) = handlers_of(host, lua, signal) else { return };
+    let Some((mut handlers, once)) = handlers_of(host, lua, signal) else { return };
+    if handlers.iter().any(|h| h.since > at) {
+        handlers = handlers.iter().filter(|h| h.since <= at).cloned().collect();
+    }
     // One-shot connections are gone once they have fired.
     if once {
-        let spent = host.connections.borrow_mut().take_once(signal);
+        let spent = host.connections.borrow_mut().take_once(signal, at);
         for conn in spent {
             let _ = lua.remove_registry_value(conn.handler);
         }
@@ -3000,12 +3113,13 @@ fn prelude() -> String {
     format!(
         r#"
         local yield = coroutine.yield
-        local lib, load_module, side, mark, desync_mark, sync_mark, can_desync, in_parallel = ...
+        local lib, load_module, side, mark, desync_mark, sync_mark, message_mark, can_desync, in_parallel = ...
         lib["{wait}"] = function(seconds) return yield(mark, seconds or 0) end
         -- Parallel Luau: under an Actor, the rest of the thread runs in the
         -- next parallel phase (desynchronize), or serially right after it
         -- (synchronize). Elsewhere there is nothing to switch.
         lib.desynchronize = function() if can_desync() then yield(mark, desync_mark) end end
+        lib.__desynchronize_message = function() if can_desync() then yield(mark, message_mark) end end
         lib.synchronize = function() if in_parallel() then yield(mark, sync_mark) end end
         local wait = lib["{wait}"]
         local wait_for_child = function(self, name, timeout)
@@ -3222,7 +3336,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         tag_sets_heard: Cell::new(false),
         styles: Default::default(),
         debris: RefCell::new(Vec::new()),
-        interned: RefCell::new(Vec::new()),
+        interned: RefCell::default(),
         mouse: shares.mouse,
         mouse_at: shares.mouse_at,
         mouse_delta: shares.mouse_delta,
@@ -3420,8 +3534,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         })?,
     )?;
     let load_module = lua.create_function(|lua, module: Value| {
-        let id =
-            as_instance(&module).ok_or_else(|| mlua::Error::runtime("require expects a ModuleScript"))?;
+        let id = as_instance(&module)
+            .ok_or_else(|| mlua::Error::runtime("Attempted to call require with invalid argument(s)."))?;
         let (class, name, source, built_in) = {
             let host = host(lua);
             let tree = host.tree.borrow();
@@ -3441,11 +3555,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             return crate::lenient::player_module(lua, kind);
         }
         if class != ClassKind::ModuleScript {
-            return Err(mlua::Error::runtime(format!(
-                "require expects a {}, got a {}",
-                names::class_name(ClassKind::ModuleScript),
-                names::class_name(class)
-            )));
+            return Err(mlua::Error::runtime("Attempted to call require with invalid argument(s)."));
         }
         let env = script_env(lua, Some(id))?;
         load_script(lua, &name, &source.unwrap_or_default(), env, true, Some(id))
@@ -3473,6 +3583,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             wait_mark(),
             mark_value(&DESYNC_MARK),
             mark_value(&SYNC_MARK),
+            mark_value(&MESSAGE_MARK),
             lua.create_function(|lua, ()| {
                 Ok(!cfg!(target_arch = "wasm32") && host(lua).lanes.is_lane() && !crate::parallel::active())
             })?,
@@ -3954,7 +4065,7 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
 }
 
 /// Whether the script that owns a thread or connection still exists.
-fn owner_alive(tree: &playlibre_instance::InstanceTree, owner: Option<InstanceId>) -> bool {
+pub(crate) fn owner_alive(tree: &playlibre_instance::InstanceTree, owner: Option<InstanceId>) -> bool {
     owner.is_none_or(|id| tree.exists(id) && !tree.is_destroyed(id).unwrap_or(true))
 }
 
@@ -3968,7 +4079,7 @@ fn stop_destroyed_scripts(lua: &Lua) {
         if host.destroys_seen.replace(Some(tree.destroy_count())) == Some(tree.destroy_count()) {
             return;
         }
-        crate::fast::forget_old_lists(lua, host, &tree);
+        crate::fast::drop_outdated_lists(lua);
         // Each script looked at once, not each of its (maybe thousands of)
         // connections and waiting threads.
         let mut connections = host.connections.borrow_mut();
@@ -4155,6 +4266,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
                 script: w.script,
                 owner: w.owner,
                 since: now,
+                message: false,
             });
             continue;
         }
@@ -4317,8 +4429,12 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
     let watched = |id: &InstanceId| host.connections.borrow().is_watched(id);
     let heard_at =
         |id: InstanceId, signal: fn(InstanceId) -> SignalKind| host.connections.borrow().is_heard(id, signal);
+    let first = host.tree.borrow().changes_taken().saturating_sub(changes.len() as u64);
+    let at = Cell::new(first);
     let with_instance = |signal: SignalKind, id: InstanceId| {
-        fire(lua, signal, || Ok(std::iter::once(Value::UserData(push_instance(lua, id)?)).collect()));
+        fire_change(lua, at.get(), signal, || {
+            Ok(std::iter::once(Value::UserData(push_instance(lua, id)?)).collect())
+        });
     };
     // Changes are heard after the fact, against the tree as it is now: a
     // folder parented and then filled in the same frame already holds its
@@ -4333,7 +4449,8 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
             *moves_left.entry(*id).or_default() += 1;
         }
     }
-    for change in changes {
+    for (i, change) in changes.iter().enumerate() {
+        at.set(first + i as u64);
         match change {
             Change::PropertyChanged { id, property } if watched(id) => {
                 let name = names::property_name(*property);
@@ -4344,21 +4461,23 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                     let fired =
                         name == "Value" && heard.get_mut(id).filter(|n| **n > 0).map(|n| *n -= 1).is_some();
                     if name == "Value" && !fired {
-                        fire(lua, SignalKind::Changed(*id), || {
+                        fire_change(lua, at.get(), SignalKind::Changed(*id), || {
                             let object = push_instance(lua, *id)?;
                             Ok(std::iter::once(object.get::<Value>(name)?).collect())
                         });
                     }
                 } else {
-                    fire(lua, SignalKind::Changed(*id), || {
+                    fire_change(lua, at.get(), SignalKind::Changed(*id), || {
                         Ok(std::iter::once(Value::String(lua.create_string(name)?)).collect())
                     });
                 }
-                fire(lua, SignalKind::PropertyChanged(*id, *property), || Ok(MultiValue::new()));
+                fire_change(lua, at.get(), SignalKind::PropertyChanged(*id, *property), || {
+                    Ok(MultiValue::new())
+                });
                 if *property == Property::Health {
                     let health = host.tree.borrow().get_number(*id, Property::Health);
                     if let Some(health) = health {
-                        fire(lua, SignalKind::HealthChanged(*id), || {
+                        fire_change(lua, at.get(), SignalKind::HealthChanged(*id), || {
                             Ok(std::iter::once(Value::Number(health)).collect())
                         });
                     }
@@ -4429,7 +4548,7 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                     }
                 };
                 for item in listening {
-                    fire(lua, SignalKind::AncestryChanged(item), || {
+                    fire_change(lua, at.get(), SignalKind::AncestryChanged(item), || {
                         let parent = match new_parent {
                             Some(p) => Value::UserData(push_instance(lua, *p)?),
                             None => Value::Nil,
@@ -4462,10 +4581,10 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                         (tree.class(*id) == Ok(ClassKind::Tool), held(old_parent), held(new_parent))
                     };
                     if is_tool && from && !to {
-                        fire(lua, SignalKind::ToolUnequipped(*id), || Ok(MultiValue::new()));
+                        fire_change(lua, at.get(), SignalKind::ToolUnequipped(*id), || Ok(MultiValue::new()));
                     }
                     if is_tool && to && !from {
-                        fire(lua, SignalKind::ToolEquipped(*id), || {
+                        fire_change(lua, at.get(), SignalKind::ToolEquipped(*id), || {
                             Ok(std::iter::once(Value::UserData(lua.create_userdata(crate::items::Mouse)?))
                                 .collect())
                         });
@@ -4489,42 +4608,26 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                 }
             }
             Change::AttributeChanged { id, name } if watched(id) => {
-                fire(lua, SignalKind::AttributeChanged(*id), || {
+                fire_change(lua, at.get(), SignalKind::AttributeChanged(*id), || {
                     Ok(std::iter::once(Value::String(lua.create_string(name)?)).collect())
                 });
                 if let Some(n) = interned(lua, name) {
-                    fire(lua, SignalKind::AttributeNamedChanged(*id, n), || Ok(MultiValue::new()));
+                    fire_change(lua, at.get(), SignalKind::AttributeNamedChanged(*id, n), || {
+                        Ok(MultiValue::new())
+                    });
                 }
             }
-            Change::TagAdded { id, tag } if tags_heard || sets_heard => {
-                tag_set(tag, true);
+            Change::TagHere { id, tag, here } if tags_heard || sets_heard => {
+                tag_set(tag, *here);
                 if let Some(n) = interned(lua, tag).filter(|_| tags_heard) {
-                    with_instance(SignalKind::TagAdded(n), *id);
+                    with_instance(
+                        if *here { SignalKind::TagAdded(n) } else { SignalKind::TagRemoved(n) },
+                        *id,
+                    );
                 }
             }
-            Change::TagRemoved { id, tag } if tags_heard || sets_heard => {
-                tag_set(tag, false);
-                if let Some(n) = interned(lua, tag).filter(|_| tags_heard) {
-                    with_instance(SignalKind::TagRemoved(n), *id);
-                }
-            }
-            Change::Destroyed(id) if watched(id) || tags_heard || sets_heard => {
-                if watched(id) {
-                    fire(lua, SignalKind::Destroying(*id), || Ok(MultiValue::new()));
-                }
-                if !tags_heard && !sets_heard {
-                    continue;
-                }
-                let tags = host.tree.borrow().tags(*id).map(|t| t.to_vec()).unwrap_or_default();
-                for tag in &tags {
-                    tag_set(tag, false);
-                }
-                if !tags_heard {
-                    continue;
-                }
-                for n in tags.iter().filter_map(|t| interned(lua, t)) {
-                    with_instance(SignalKind::TagRemoved(n), *id);
-                }
+            Change::Destroyed(id) if watched(id) => {
+                fire_change(lua, at.get(), SignalKind::Destroying(*id), || Ok(MultiValue::new()));
             }
             _ => {}
         }

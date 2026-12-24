@@ -191,12 +191,16 @@ fn models_made_from_a_description_wear_it() {
         print("copy shirt", m:FindFirstChildOfClass("Shirt").ShirtTemplate)
         print("copy head", tostring(m.Head.Color))
         print("player untouched", character:FindFirstChildOfClass("Shirt") == nil)
+        Instance.new("ForceField", character)
+        local shielded = Players:CreateHumanoidModelFromDescription(h:GetAppliedDescription(), h.RigType)
+        print("copy shield", shielded:FindFirstChildOfClass("ForceField"))
         "#,
         2,
     );
     has(&log, "copy shirt rbxassetid://55");
     has(&log, "copy head 0, 1, 0");
     has(&log, "player untouched true");
+    has(&log, "copy shield nil");
 }
 
 /// ApplyDescriptionReset takes off accessories the description doesn't

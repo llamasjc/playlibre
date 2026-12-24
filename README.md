@@ -664,7 +664,7 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   ones.
 - **ServerStorage and StarterPlayer:** `ServerStorage` keeps templates out of
   the world; `StarterPlayer.CharacterWalkSpeed` and `CharacterJumpPower` are
-  what new characters start with. `workspace.FallenPartsDestroyHeight` (-100)
+  what new characters start with. `workspace.FallenPartsDestroyHeight` (-500)
   is how low loose parts and characters can fall.
 - **Input:** `UserInputService.InputBegan` and `InputEnded` fire with an input
   object (`KeyCode`, `UserInputType`) and whether the game's UI already used

@@ -776,9 +776,12 @@ pub(crate) fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,
 ) -> bool {
-    let adapter_info = RenderAdapterInfo::new(render_adapter.get_info());
+    let too_old = || {
+        let adapter_info = RenderAdapterInfo::new(render_adapter.get_info());
+        bevy_render::get_adreno_model(&adapter_info).is_some_and(|model| model <= 610)
+    };
 
-    bevy_render::get_adreno_model(&adapter_info).is_none_or(|model| model > 610)
+    !(cfg!(target_os = "android") && too_old())
         && render_device
             .limits()
             .max_binding_array_elements_per_shader_stage

@@ -86,6 +86,7 @@ pub fn main_opaque_pass_3d(
         StoreOp::Discard
     }));
 
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "main_opaque_pass_3d");
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("main_opaque_pass_3d"),
         color_attachments: &color_attachments,
@@ -94,7 +95,6 @@ pub fn main_opaque_pass_3d(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
 
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
@@ -140,5 +140,6 @@ pub fn main_opaque_pass_3d(
         error!("Error encountered while rendering the transparent phase {err:?}");
     }
 
-    pass_span.end(&mut render_pass);
+    drop(render_pass);
+    time_span.end(ctx.command_encoder());
 }

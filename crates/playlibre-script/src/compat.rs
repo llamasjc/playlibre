@@ -6,8 +6,8 @@
 
 use mlua::{Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
 use playlibre_instance::{
-    CFrame, ClassKind, Color3, EnumKind, EnumValue, InstanceId, Property, PropertyValue, Rotation,
-    UserInputState, Vec2, Vec3, geometry,
+    CFrame, ClassKind, Color3, EnumKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue,
+    Rotation, UserInputState, Vec2, Vec3, geometry, physical,
 };
 
 use crate::UserInput;
@@ -587,8 +587,47 @@ pub(crate) fn input_state(lua: &Lua, began: bool) -> mlua::Result<Value> {
 // Members on instances
 // ---------------------------------------------------------------------------
 
-fn part_mass(lua: &Lua, id: InstanceId) -> f32 {
-    playlibre_instance::physical::mass(&host(lua).tree.borrow(), id)
+/// The part an assembly moves with: an anchored one if there is one, then
+/// by weight, `RootPriority` and size.
+pub fn assembly_root(tree: &InstanceTree, parts: &[InstanceId]) -> InstanceId {
+    let volume = |p: InstanceId| {
+        let s = tree.get_vec3(p, Property::Size).unwrap_or_default();
+        s.x * s.y * s.z
+    };
+    let rank = |p: InstanceId| {
+        (
+            tree.name(p) == Ok(names::character::ROOT_PART),
+            tree.get_bool(p, Property::Anchored) == Some(true),
+            !physical::massless(tree, p),
+            physical::root_priority(tree, p),
+        )
+    };
+    let mut best = (parts[0], rank(parts[0]));
+    for &p in &parts[1..] {
+        let ranked = rank(p);
+        if ranked > best.1 || (ranked == best.1 && volume(p) > volume(best.0)) {
+            best = (p, ranked);
+        }
+    }
+    best.0
+}
+
+/// Everything that moves with `part`, as one body.
+pub(crate) fn assembly_of(lua: &Lua, part: InstanceId) -> physical::Assembly {
+    let parts = connected(lua, part);
+    let tree = host(lua).tree.borrow();
+    physical::Assembly::of(&tree, assembly_root(&tree, &parts), parts)
+}
+
+/// Whether something anchored holds `parts` still. A body's limbs are
+/// anchored but go where its root does.
+fn held(tree: &InstanceTree, parts: &[InstanceId]) -> bool {
+    let anchored = |p: InstanceId| tree.get_bool(p, Property::Anchored) == Some(true);
+    let body = parts
+        .iter()
+        .find(|p| tree.name(**p) == Ok(names::character::ROOT_PART) && !anchored(**p))
+        .and_then(|p| tree.parent(*p).ok().flatten());
+    parts.iter().any(|p| anchored(*p) && (body.is_none() || tree.parent(*p).ok().flatten() != body))
 }
 
 fn owner_call(lua: &Lua, part: InstanceId) -> mlua::Result<()> {
@@ -598,7 +637,7 @@ fn owner_call(lua: &Lua, part: InstanceId) -> mlua::Result<()> {
     let anchored = {
         let host = host(lua);
         let tree = host.tree.borrow();
-        connected(lua, part).iter().any(|p| tree.get_bool(*p, Property::Anchored) == Some(true))
+        held(&tree, &connected(lua, part))
     };
     if anchored {
         return Err(runtime_err(
@@ -783,11 +822,17 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
             Value::UserData(lua.create_userdata(LuaBrickColor(nearest_brick(color)))?)
         }
         ASSEMBLY_MASS if class.is_physical() => {
-            Value::Number(connected(lua, id).into_iter().map(|p| part_mass(lua, p)).sum::<f32>() as f64)
+            let parts = connected(lua, id);
+            let tree = host(lua).tree.borrow();
+            if held(&tree, &parts) {
+                return Ok(Some(Value::Number(f64::INFINITY)));
+            }
+            let root = assembly_root(&tree, &parts);
+            Value::Number(physical::Assembly::of(&tree, root, parts).mass as f64)
         }
         DISTRIBUTED_GAME_TIME if class == ClassKind::Workspace => Value::Number(clock(lua)),
         MOVE_DIRECTION if class == ClassKind::Humanoid => {
-            crate::bindings::vector_value(move_direction(humanoid_velocity(lua, id)))
+            crate::bindings::vector_value(move_direction(humanoid_velocity(lua, id) - ground_under(lua, id)))
         }
         DISPLAY_NAME if class == ClassKind::Humanoid => {
             let host = host(lua);
@@ -818,16 +863,19 @@ pub(crate) fn server_time_now(host: &crate::bindings::Host) -> f64 {
     }
 }
 
+fn humanoid_root(lua: &Lua, humanoid: InstanceId) -> Option<InstanceId> {
+    let host = host(lua);
+    let tree = host.tree.borrow();
+    let model = tree.parent(humanoid).ok()??;
+    tree.find_first_child(model, names::character::ROOT_PART).ok()?
+}
+
 fn humanoid_velocity(lua: &Lua, humanoid: InstanceId) -> Vec3 {
-    let root = {
-        let host = host(lua);
-        let tree = host.tree.borrow();
-        tree.parent(humanoid)
-            .ok()
-            .flatten()
-            .and_then(|m| tree.find_first_child(m, names::character::ROOT_PART).ok().flatten())
-    };
-    root.map_or(Vec3::ZERO, |r| crate::world::velocity_of(lua, r))
+    humanoid_root(lua, humanoid).map_or(Vec3::ZERO, |r| crate::world::velocity_of(lua, r))
+}
+
+fn ground_under(lua: &Lua, humanoid: InstanceId) -> Vec3 {
+    humanoid_root(lua, humanoid).map_or(Vec3::ZERO, |r| crate::world::ground_of(lua, r))
 }
 
 /// Sets members beyond the saved properties; true when `key` was one.
@@ -895,10 +943,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         }
         let impulse =
             as_vector3(&impulse).ok_or_else(|| runtime_err("ApplyAngularImpulse expects a Vector3"))?;
-        // Roughly how hard it is to spin: a box's own turning weight.
-        let size = host(lua).tree.borrow().get_vec3(this.0, Property::Size).unwrap_or(Vec3::ONE);
-        let inertia = (part_mass(lua, this.0) * size.dot(size) / 18.0).max(0.01);
-        let spin = crate::world::spin_of(lua, this.0) + impulse / inertia;
+        let spin = crate::world::spin_of(lua, this.0) + assembly_of(lua, this.0).spin_from(impulse);
         crate::world::request_spin(lua, this.0, spin);
         Ok(())
     });
@@ -912,17 +957,17 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
                     .ok_or_else(|| runtime_err("SetNetworkOwner expects a Player or nil"))?,
             ),
         };
-        crate::world::request_owner(lua, this.0, Some(owner));
+        crate::world::request_owner(lua, connected(lua, this.0), Some(owner));
         Ok(())
     });
     m.add_method(SET_NETWORK_OWNERSHIP_AUTO, |lua, this, ()| {
         owner_call(lua, this.0)?;
-        crate::world::request_owner(lua, this.0, None);
+        crate::world::request_owner(lua, connected(lua, this.0), None);
         Ok(())
     });
     m.add_method(GET_NETWORK_OWNER, |lua, this, ()| {
         owner_call(lua, this.0)?;
-        match crate::world::network_owner(lua, this.0) {
+        match crate::world::network_owner(lua, &connected(lua, this.0)) {
             Some(player) => Ok(Value::UserData(push_instance(lua, player)?)),
             None => Ok(Value::Nil),
         }
@@ -1067,6 +1112,12 @@ pub(crate) fn get_service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> 
         return Ok(Some(Value::Table(t)));
     }
     let service = make_service(lua, name)?;
+    let meta = match service.metatable() {
+        Some(meta) => meta,
+        None => lua.create_table()?,
+    };
+    meta.raw_set("__typeof", crate::names::INSTANCE_TYPE_NAME)?;
+    service.set_metatable(Some(meta))?;
     cache.set(name, service.clone())?;
     Ok(Some(Value::Table(service)))
 }

@@ -163,6 +163,10 @@ pub(crate) fn angle_of(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> O
     Some(angle_between(&f0, &f1))
 }
 
+fn frame_axis(tree: &InstanceTree, part: InstanceId) -> Rotation {
+    Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default())
+}
+
 impl Hinges {
     /// Works out every hinge and its motor, and hands them to physics as
     /// joints (alongside `others`, the other joints this step).
@@ -200,10 +204,19 @@ impl Hinges {
             let actuator = tree.get_enum(hinge, Property::ActuatorType);
             let servo = actuator == Some(EnumValue::ActuatorType(ActuatorType::Servo));
             let motor = match actuator {
-                Some(EnumValue::ActuatorType(ActuatorType::Motor)) => Some((
-                    number(tree, hinge, Property::MotorVelocity),
-                    number(tree, hinge, Property::MotorMaxTorque),
-                )),
+                Some(EnumValue::ActuatorType(ActuatorType::Motor)) => {
+                    let mut wanted = number(tree, hinge, Property::MotorVelocity);
+                    let most =
+                        crate::kept_joints::kept_number(tree, hinge, "MotorMaxAcceleration", f32::INFINITY);
+                    if most.is_finite() {
+                        let axis = (frame_axis(tree, p0) * l0.rot).x;
+                        let spin = |p| physics.angular_velocity(welds.root_for(p));
+                        let now = (spin(p1) - spin(p0)).dot(axis);
+                        let step = most.abs() * dt;
+                        wanted = now + crate::clamp_lenient(wanted - now, -step, step);
+                    }
+                    Some((wanted, number(tree, hinge, Property::MotorMaxTorque)))
+                }
                 Some(EnumValue::ActuatorType(ActuatorType::Servo)) => {
                     let mut target = number(tree, hinge, Property::TargetAngle).to_radians();
                     // A servo can't turn past the hinge's limits.

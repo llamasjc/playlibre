@@ -138,6 +138,10 @@ pub fn stand_in(name: &str) -> Option<(ClassKind, Option<PartShape>)> {
 /// The kept property (see `InstanceTree::set_extra`) that names the class
 /// a stand-in was made as, so scripts see that class.
 pub const STAND_IN: &str = playlibre_instance::STAND_IN;
+/// Where an anchored part's velocity is kept: it carries what touches it.
+pub const BELT: &str = "playlibre.belt";
+/// The same, for how it spins.
+pub const BELT_SPIN: &str = "playlibre.belt_spin";
 pub const CAMERA_FOCUS: &str = "playlibre.focus";
 
 /// The picture an input action label shows, kept on it for drawing.
@@ -502,7 +506,6 @@ pub mod user_input {
     pub const GET_KEYS_PRESSED: &str = "GetKeysPressed";
     pub const GET_MOUSE_BUTTONS_PRESSED: &str = "GetMouseButtonsPressed";
     pub const GET_MOUSE_DELTA: &str = "GetMouseDelta";
-    pub const INPUT_OBJECT_TYPE_NAME: &str = "InputObject";
     pub const KEY_CODE: &str = "KeyCode";
     pub const USER_INPUT_TYPE: &str = "UserInputType";
     pub const POSITION: &str = "Position";

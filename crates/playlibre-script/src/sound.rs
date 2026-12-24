@@ -152,7 +152,7 @@ pub(crate) fn sound_looped(lua: &Lua, id: InstanceId, sound_id: &str, loops: u32
             lua,
             id,
             "DidLoop",
-            MultiValue::from_iter([Value::String(s), Value::Integer(loops.into())]),
+            MultiValue::from_iter([Value::String(s), Value::Number(loops.into())]),
         )
     });
     if let Err(err) = fired {

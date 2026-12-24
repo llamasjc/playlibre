@@ -1,10 +1,6 @@
 use bevy::prelude::*;
 use bevy::shader::{Shader, Source};
 
-const MARK: &str = "fn fetch_directional_shadow(";
-const END: &str = "        }\n    }\n    return shadow;\n}";
-const FADED: &str = "        }\n    }\n    let last = (*light).cascades[(*light).num_cascades - 1u].far_bound;\n    return mix(shadow, 1.0, smoothstep(0.4 * last, last, -view_z));\n}";
-
 const SUN: &str = "        var shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags";
@@ -45,8 +41,7 @@ struct Patch {
     changes: &'static [(&'static str, &'static str)],
 }
 
-const PATCHES: [Patch; 3] = [
-    Patch { mark: MARK, changes: &[(END, FADED)] },
+const PATCHES: [Patch; 2] = [
     Patch { mark: SUN_LIGHT, changes: &[(SUN, SUN_FACING), (SUN_LIGHT, SUN_LIGHT_FACING)] },
     Patch { mark: "fn getDistanceAttenuation(", changes: &[RANGE, CONE[0], CONE[1]] },
 ];
@@ -104,8 +99,7 @@ fn patch(mut shaders: ResMut<Assets<Shader>>, mut done: Local<[bool; PATCHES.len
 mod tests {
     use super::*;
 
-    const SHADERS: [&str; 3] = [
-        include_str!("../../../vendor/bevy_pbr/src/render/shadows.wesl"),
+    const SHADERS: [&str; 2] = [
         include_str!("../../../vendor/bevy_pbr/src/render/pbr_functions.wesl"),
         include_str!("../../../vendor/bevy_pbr/src/render/pbr_lighting.wesl"),
     ];
@@ -125,6 +119,6 @@ mod tests {
 
     #[test]
     fn half_a_change_is_never_made() {
-        assert_eq!(PATCHES[1].apply(SUN_LIGHT), None);
+        assert_eq!(PATCHES[0].apply(SUN_LIGHT), None);
     }
 }

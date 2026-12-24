@@ -40,13 +40,52 @@ pub(crate) struct Readings {
     pub(crate) local_player: Option<playlibre_instance::InstanceId>,
 }
 
+/// What this thread is running.
+#[derive(Clone, Copy)]
+enum Phase {
+    Serial,
+    Parallel(Frozen),
+    /// Parallel code the main thread doesn't wait for. The game may be
+    /// changing: it has to be asked for before it is read.
+    Loose(*const Ask),
+}
+
+/// How a loose job gets to read the game: it says so, then waits.
+struct Ask {
+    want: Box<dyn Fn()>,
+    answer: std::sync::mpsc::Receiver<Look>,
+}
+
+/// The game, held still for a loose job until it is done.
+pub(crate) struct Look(Frozen);
+
+// SAFETY: whoever gives a job a `Look` keeps the tree and index borrowed,
+// unchanged, until that job is done (see `look`).
+unsafe impl Send for Look {}
+
+/// What a loose job is given to read.
+///
+/// # Safety
+///
+/// As for [`enter`], until the job it is sent to is done.
+pub(crate) unsafe fn look(tree: &InstanceTree, index: &PartIndex, readings: Readings) -> Look {
+    Look(Frozen { tree, index, readings })
+}
+
 thread_local! {
-    static PHASE: Cell<Option<Frozen>> = const { Cell::new(None) };
+    static PHASE: Cell<Phase> = const { Cell::new(Phase::Serial) };
+    /// Whether parallel code on this thread read the game.
+    static READ: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this thread is running a lane's parallel code right now.
 pub(crate) fn active() -> bool {
-    PHASE.with(|p| p.get().is_some())
+    PHASE.with(|p| !matches!(p.get(), Phase::Serial))
+}
+
+/// Whether parallel code on this thread read the game since this was last asked.
+pub(crate) fn take_read() -> bool {
+    READ.replace(false)
 }
 
 /// The error a script gets for touching, in parallel, what only serial code may.
@@ -97,19 +136,54 @@ pub(crate) unsafe fn enter<R>(
     readings: Readings,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Leave;
-    impl Drop for Leave {
-        fn drop(&mut self) {
-            PHASE.with(|p| p.set(None));
-        }
-    }
-    PHASE.with(|p| p.set(Some(Frozen { tree, index, readings })));
+    PHASE.set(Phase::Parallel(Frozen { tree, index, readings }));
     let _leave = Leave;
     f()
 }
 
+struct Leave;
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        PHASE.set(Phase::Serial);
+    }
+}
+
+/// Runs `f` as parallel code the main thread doesn't wait for. The first
+/// time it reads the game it calls `want` and waits for the `answer`.
+pub(crate) fn enter_loose<R>(
+    want: Box<dyn Fn()>,
+    answer: std::sync::mpsc::Receiver<Look>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let ask = Ask { want, answer };
+    PHASE.set(Phase::Loose(&ask));
+    let _leave = Leave;
+    f()
+}
+
+#[inline]
 fn frozen() -> Option<Frozen> {
-    PHASE.with(|p| p.get())
+    match PHASE.get() {
+        Phase::Serial => None,
+        Phase::Parallel(f) => {
+            READ.set(true);
+            Some(f)
+        }
+        Phase::Loose(ask) => {
+            READ.set(true);
+            // SAFETY: `enter_loose` keeps it until the job is done.
+            let ask = unsafe { &*ask };
+            (ask.want)();
+            match ask.answer.recv() {
+                Ok(Look(f)) => {
+                    PHASE.set(Phase::Parallel(f));
+                    Some(f)
+                }
+                Err(_) => forbid("reading a game that has ended"),
+            }
+        }
+    }
 }
 
 /// What parallel code reads instead of the shared state, in a phase.
@@ -312,9 +386,12 @@ pub(crate) struct SendBox<T>(pub(crate) T);
 // so no reference count or borrow flag is ever touched from two threads.
 unsafe impl<T> Send for SendBox<T> {}
 
-type Task = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) type Task = Box<dyn FnOnce() + Send + 'static>;
 
-static WORKERS: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Task>>> = std::sync::Mutex::new(Vec::new());
+type Workers = std::sync::Mutex<Vec<std::sync::mpsc::Sender<Task>>>;
+
+static WORKERS: Workers = std::sync::Mutex::new(Vec::new());
+static LOOSE_WORKERS: Workers = std::sync::Mutex::new(Vec::new());
 
 #[cfg(target_os = "android")]
 static WORKER_TIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
@@ -324,8 +401,8 @@ pub fn worker_tids() -> Vec<i32> {
     WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn worker(i: usize) -> std::sync::mpsc::Sender<Task> {
-    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+fn worker(workers: &Workers, i: usize) -> std::sync::mpsc::Sender<Task> {
+    let mut workers = workers.lock().unwrap_or_else(|e| e.into_inner());
     while workers.len() <= i {
         let (tx, rx) = std::sync::mpsc::channel::<Task>();
         std::thread::Builder::new()
@@ -344,6 +421,12 @@ fn worker(i: usize) -> std::sync::mpsc::Sender<Task> {
     workers[i].clone()
 }
 
+/// Runs `task` on a thread for work the main thread doesn't wait for, each
+/// `i` on its own.
+pub(crate) fn run_loose(i: usize, task: Task) {
+    worker(&LOOSE_WORKERS, i).send(task).expect("a thread for parallel scripts");
+}
+
 pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec<T> {
     let Some(last) = jobs.pop() else { return Vec::new() };
     let n = jobs.len();
@@ -356,7 +439,7 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec
         // SAFETY: every task reports back, even on a panic, and all are
         // waited for before returning.
         let task: Task = unsafe { std::mem::transmute(task) };
-        worker(i).send(task).expect("a thread for parallel scripts");
+        worker(&WORKERS, i).send(task).expect("a thread for parallel scripts");
     }
     let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(last));
     let mut theirs: Vec<Option<std::thread::Result<T>>> = (0..n).map(|_| None).collect();

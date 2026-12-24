@@ -1,5 +1,5 @@
 use bevy_app::{App, Plugin};
-use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
+use bevy_asset::{Handle, embedded_asset, load_embedded_asset};
 use bevy_camera::{Camera, Camera3d};
 use bevy_core_pipeline::{
     prepass::DepthPrepass,
@@ -11,19 +11,22 @@ use bevy_ecs::{
     reflect::ReflectComponent,
     resource::Resource,
     schedule::IntoScheduleConfigs,
-    system::{Commands, Local, Query, Res, ResMut},
+    system::{Commands, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_image::ToExtents;
-use bevy_reflect::{std_traits::ReflectDefault, Reflect};
+use bevy_math::UVec2;
+use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use bevy_render::{
+    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
     camera::{ExtractedCamera, TemporalJitter},
     diagnostic::RecordDiagnostics,
     extract_component::ExtractComponent,
     globals::{GlobalsBuffer, GlobalsUniform},
     render_resource::{
         binding_types::{
-            sampler, texture_2d, texture_depth_2d, texture_storage_2d, uniform_buffer,
+            sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+            texture_depth_2d, texture_storage_2d, uniform_buffer,
         },
         *,
     },
@@ -32,9 +35,8 @@ use bevy_render::{
     sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
     view::{Msaa, ViewDepthStencilTexture, ViewUniform, ViewUniformOffset, ViewUniforms},
-    Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
 };
-use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
+use bevy_shader::{Shader, ShaderDefVal, load_shader_library};
 use bevy_utils::prelude::default;
 use core::mem;
 use tracing::{error, warn};
@@ -47,6 +49,7 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
         load_shader_library!(app, "utils.wesl");
 
         embedded_asset!(app, "preprocess_depth.wesl");
+        embedded_asset!(app, "pick_tiles.wesl");
         embedded_asset!(app, "ssao.wesl");
         embedded_asset!(app, "spatial_denoise.wesl");
 
@@ -58,14 +61,14 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
             return;
         };
 
-        if render_app
-            .world()
-            .resource::<RenderDevice>()
-            .limits()
-            .max_storage_textures_per_shader_stage
-            < 5
+        let limits = render_app.world().resource::<RenderDevice>().limits();
+        if limits.max_storage_textures_per_shader_stage < 5
+            || limits.max_storage_buffers_per_shader_stage < 3
+            || limits.max_compute_invocations_per_workgroup < 256
         {
-            warn!("ScreenSpaceAmbientOcclusionPlugin not loaded. GPU lacks support: Limits::max_storage_textures_per_shader_stage is less than 5.");
+            warn!(
+                "ScreenSpaceAmbientOcclusionPlugin not loaded. GPU lacks support for its storage textures, storage buffers or workgroup size."
+            );
             return;
         }
 
@@ -186,22 +189,25 @@ fn ssao(
         &ExtractedCamera,
         &SsaoPipelineId,
         &SsaoBindGroups,
+        &ScreenSpaceAmbientOcclusionResources,
         &ViewUniformOffset,
     )>,
     pipelines: Res<SsaoPipelines>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+    let (camera, pipeline_id, bind_groups, resources, view_uniform_offset) = view.into_inner();
 
     let (
         Some(camera_size),
         Some(preprocess_depth_pipeline),
+        Some(pick_tiles_pipeline),
         Some(spatial_denoise_pipeline),
         Some(ssao_pipeline),
     ) = (
         camera.physical_viewport_size,
         pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
+        pipeline_cache.get_compute_pipeline(pipelines.pick_tiles_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.spatial_denoise_pipeline),
         pipeline_cache.get_compute_pipeline(pipeline_id.0),
     )
@@ -215,6 +221,31 @@ fn ssao(
 
     let command_encoder = ctx.command_encoder();
     command_encoder.push_debug_group("ssao");
+    for buffer in [
+        &resources.ranges_buffer,
+        &resources.tiles_buffer,
+        &resources.count_buffer,
+    ] {
+        command_encoder.clear_buffer(buffer, 0, None);
+    }
+    for texture in [
+        &resources.ssao_noisy_texture,
+        &resources.screen_space_ambient_occlusion_texture,
+    ] {
+        command_encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("ssao_clear"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &texture.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..default()
+        });
+    }
 
     {
         let mut preprocess_depth_pass =
@@ -237,6 +268,25 @@ fn ssao(
     }
 
     {
+        let mut pick_tiles_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("ssao_pick_tiles"),
+            timestamp_writes: None,
+        });
+        pick_tiles_pass.set_pipeline(pick_tiles_pipeline);
+        pick_tiles_pass.set_bind_group(0, &bind_groups.pick_tiles_bind_group, &[]);
+        pick_tiles_pass.set_bind_group(
+            1,
+            &bind_groups.common_bind_group,
+            &[view_uniform_offset.offset],
+        );
+        pick_tiles_pass.dispatch_workgroups(
+            camera_size.x.div_ceil(128),
+            camera_size.y.div_ceil(128),
+            1,
+        );
+    }
+
+    {
         let mut ssao_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("ssao"),
             timestamp_writes: None,
@@ -248,7 +298,7 @@ fn ssao(
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(16), 1);
+        ssao_pass.dispatch_workgroups_indirect(&resources.count_buffer, 4);
     }
 
     {
@@ -263,11 +313,7 @@ fn ssao(
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        spatial_denoise_pass.dispatch_workgroups(
-            camera_size.x.div_ceil(16),
-            camera_size.y.div_ceil(16),
-            1,
-        );
+        spatial_denoise_pass.dispatch_workgroups_indirect(&resources.count_buffer, 4);
     }
 
     command_encoder.pop_debug_group();
@@ -277,10 +323,12 @@ fn ssao(
 #[derive(Resource)]
 struct SsaoPipelines {
     preprocess_depth_pipeline: CachedComputePipelineId,
+    pick_tiles_pipeline: CachedComputePipelineId,
     spatial_denoise_pipeline: CachedComputePipelineId,
 
     common_bind_group_layout: BindGroupLayoutDescriptor,
     preprocess_depth_bind_group_layout: BindGroupLayoutDescriptor,
+    pick_tiles_bind_group_layout: BindGroupLayoutDescriptor,
     ssao_bind_group_layout: BindGroupLayoutDescriptor,
     spatial_denoise_bind_group_layout: BindGroupLayoutDescriptor,
 
@@ -371,7 +419,21 @@ impl FromWorld for SsaoPipelines {
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
-                    texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                    storage_buffer_sized(false, None),
+                ),
+            ),
+        );
+
+        let pick_tiles_bind_group_layout = BindGroupLayoutDescriptor::new(
+            "ssao_pick_tiles_bind_group_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    texture_depth_2d(),
+                    storage_buffer_read_only_sized(false, None),
+                    uniform_buffer::<SsaoSettingsUniform>(false),
+                    storage_buffer_sized(false, None),
+                    storage_buffer_sized(false, None),
                 ),
             ),
         );
@@ -387,6 +449,8 @@ impl FromWorld for SsaoPipelines {
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
                     uniform_buffer::<GlobalsUniform>(false),
                     uniform_buffer::<SsaoSettingsUniform>(false),
+                    texture_depth_2d(),
+                    storage_buffer_read_only_sized(false, None),
                 ),
             ),
         );
@@ -397,8 +461,9 @@ impl FromWorld for SsaoPipelines {
                 ShaderStages::COMPUTE,
                 (
                     texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
+                    texture_depth_2d(),
                     texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                    storage_buffer_read_only_sized(false, None),
                 ),
             ),
         );
@@ -420,6 +485,17 @@ impl FromWorld for SsaoPipelines {
                 ..default()
             });
 
+        let pick_tiles_pipeline =
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some("ssao_pick_tiles_pipeline".into()),
+                layout: vec![
+                    pick_tiles_bind_group_layout.clone(),
+                    common_bind_group_layout.clone(),
+                ],
+                shader: load_embedded_asset!(world, "pick_tiles.wesl"),
+                ..default()
+            });
+
         let spatial_denoise_pipeline =
             pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                 label: Some("ssao_spatial_denoise_pipeline".into()),
@@ -434,10 +510,12 @@ impl FromWorld for SsaoPipelines {
 
         Self {
             preprocess_depth_pipeline,
+            pick_tiles_pipeline,
             spatial_denoise_pipeline,
 
             common_bind_group_layout,
             preprocess_depth_bind_group_layout,
+            pick_tiles_bind_group_layout,
             ssao_bind_group_layout,
             spatial_denoise_bind_group_layout,
 
@@ -526,6 +604,19 @@ pub struct ScreenSpaceAmbientOcclusionResources {
     ssao_noisy_texture: CachedTexture, // Pre-spatially denoised texture
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
     settings_buffer: Buffer,
+    ranges_buffer: Buffer,
+    tiles_buffer: Buffer,
+    count_buffer: Buffer,
+}
+
+fn work_sizes(viewport: UVec2) -> [u64; 2] {
+    let cells = |size: u32| {
+        u64::from(viewport.x.div_ceil(16 << size)) * u64::from(viewport.y.div_ceil(16 << size))
+    };
+    [
+        (0..4).map(cells).sum::<u64>() * 8,
+        cells(0).next_multiple_of(256) * 4,
+    ]
 }
 
 fn prepare_ssao_textures(
@@ -533,21 +624,32 @@ fn prepare_ssao_textures(
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
-    views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
-    mut kept_settings: Local<Option<(Vec<u8>, Buffer)>>,
+    views: Query<(
+        Entity,
+        &ExtractedCamera,
+        &ScreenSpaceAmbientOcclusion,
+        Option<&ScreenSpaceAmbientOcclusionResources>,
+    )>,
 ) {
-    for (entity, camera, ssao_settings) in &views {
+    for (entity, camera, ssao_settings, old) in &views {
         let Some(physical_viewport_size) = camera.physical_viewport_size else {
             continue;
         };
         let size = physical_viewport_size.to_extents();
 
+        let half_size = UVec2::new(
+            physical_viewport_size.x.div_ceil(2),
+            physical_viewport_size.y.div_ceil(2),
+        )
+        .max(UVec2::splat(8))
+        .to_extents();
+
         let preprocessed_depth_texture = texture_cache.get(
             &render_device,
             TextureDescriptor {
                 label: Some("ssao_preprocessed_depth_texture"),
-                size,
-                mip_level_count: 5,
+                size: half_size,
+                mip_level_count: 4,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: pipelines.depth_format,
@@ -565,7 +667,9 @@ fn prepare_ssao_textures(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: pipelines.depth_format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                usage: TextureUsages::STORAGE_BINDING
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             },
         );
@@ -579,10 +683,41 @@ fn prepare_ssao_textures(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: pipelines.depth_format,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                usage: TextureUsages::STORAGE_BINDING
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             },
         );
+
+        let [ranges_size, tiles_size] = work_sizes(physical_viewport_size);
+        let (ranges_buffer, tiles_buffer, count_buffer) = match old {
+            Some(old)
+                if old.ranges_buffer.size() == ranges_size
+                    && old.tiles_buffer.size() == tiles_size =>
+            {
+                (
+                    old.ranges_buffer.clone(),
+                    old.tiles_buffer.clone(),
+                    old.count_buffer.clone(),
+                )
+            }
+            _ => {
+                let create = |label, size, usage| {
+                    render_device.create_buffer(&BufferDescriptor {
+                        label: Some(label),
+                        size,
+                        usage: usage | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                };
+                (
+                    create("ssao_ranges_buffer", ranges_size, BufferUsages::empty()),
+                    create("ssao_tiles_buffer", tiles_size, BufferUsages::empty()),
+                    create("ssao_count_buffer", 16, BufferUsages::INDIRECT),
+                )
+            }
+        };
 
         let mut settings_uniform_buffer = encase::UniformBuffer::new(Vec::new());
         settings_uniform_buffer
@@ -592,20 +727,11 @@ fn prepare_ssao_textures(
             })
             .unwrap();
 
-        // The same settings need no new buffer.
-        let settings = settings_uniform_buffer.into_inner();
-        let settings_buffer = match &*kept_settings {
-            Some((kept, buffer)) if *kept == settings => buffer.clone(),
-            _ => {
-                let buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-                    label: Some("ssao_settings_buffer"),
-                    contents: &settings,
-                    usage: BufferUsages::UNIFORM,
-                });
-                *kept_settings = Some((settings, buffer.clone()));
-                buffer
-            }
-        };
+        let settings_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("ssao_settings_buffer"),
+            contents: settings_uniform_buffer.as_ref(),
+            usage: BufferUsages::UNIFORM,
+        });
 
         commands
             .entity(entity)
@@ -614,6 +740,9 @@ fn prepare_ssao_textures(
                 ssao_noisy_texture,
                 screen_space_ambient_occlusion_texture: ssao_texture,
                 settings_buffer,
+                ranges_buffer,
+                tiles_buffer,
+                count_buffer,
             });
     }
 }
@@ -651,6 +780,7 @@ fn prepare_ssao_pipelines(
 pub struct SsaoBindGroups {
     pub common_bind_group: BindGroup,
     pub preprocess_depth_bind_group: BindGroup,
+    pub pick_tiles_bind_group: BindGroup,
     pub ssao_bind_group: BindGroup,
     pub spatial_denoise_bind_group: BindGroup,
 }
@@ -676,6 +806,7 @@ fn prepare_ssao_bind_groups(
     };
 
     for (entity, ssao_resources, view_depth) in &views {
+        let depth_view = &view_depth.attachment.texture.default_view;
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.common_bind_group_layout),
@@ -704,12 +835,24 @@ fn prepare_ssao_bind_groups(
             "ssao_preprocess_depth_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.preprocess_depth_bind_group_layout),
             &BindGroupEntries::sequential((
-                &view_depth.attachment.texture.default_view,
+                depth_view,
                 &create_depth_view(0),
                 &create_depth_view(1),
                 &create_depth_view(2),
                 &create_depth_view(3),
-                &create_depth_view(4),
+                ssao_resources.ranges_buffer.as_entire_binding(),
+            )),
+        );
+
+        let pick_tiles_bind_group = render_device.create_bind_group(
+            "ssao_pick_tiles_bind_group",
+            &pipeline_cache.get_bind_group_layout(&pipelines.pick_tiles_bind_group_layout),
+            &BindGroupEntries::sequential((
+                depth_view,
+                ssao_resources.ranges_buffer.as_entire_binding(),
+                ssao_resources.settings_buffer.as_entire_binding(),
+                ssao_resources.tiles_buffer.as_entire_binding(),
+                ssao_resources.count_buffer.as_entire_binding(),
             )),
         );
 
@@ -718,11 +861,13 @@ fn prepare_ssao_bind_groups(
             &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
             &BindGroupEntries::sequential((
                 &ssao_resources.preprocessed_depth_texture.default_view,
-                &view_depth.attachment.texture.default_view,
+                depth_view,
                 &pipelines.hilbert_index_lut,
                 &ssao_resources.ssao_noisy_texture.default_view,
                 globals_uniforms.clone(),
                 ssao_resources.settings_buffer.as_entire_binding(),
+                depth_view,
+                ssao_resources.tiles_buffer.as_entire_binding(),
             )),
         );
 
@@ -731,16 +876,18 @@ fn prepare_ssao_bind_groups(
             &pipeline_cache.get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
             &BindGroupEntries::sequential((
                 &ssao_resources.ssao_noisy_texture.default_view,
-                &ssao_resources.preprocessed_depth_texture.default_view,
+                depth_view,
                 &ssao_resources
                     .screen_space_ambient_occlusion_texture
                     .default_view,
+                ssao_resources.tiles_buffer.as_entire_binding(),
             )),
         );
 
         commands.entity(entity).insert(SsaoBindGroups {
             common_bind_group,
             preprocess_depth_bind_group,
+            pick_tiles_bind_group,
             ssao_bind_group,
             spatial_denoise_bind_group,
         });

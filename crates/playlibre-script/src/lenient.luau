@@ -121,6 +121,7 @@ local function make_enum(name, items)
 		__tostring = function()
 			return name
 		end,
+		__typeof = "Enum",
 	})
 	local value = 0
 	for _, item in ipairs(items) do
@@ -299,6 +300,7 @@ function L.add_enums(lib, database)
 				__tostring = function()
 					return name
 				end,
+				__typeof = "Enum",
 			})
 			for _, pair in ipairs(items) do
 				if rawget(existing, pair[1]) == nil then
@@ -340,6 +342,14 @@ function L.add_enums(lib, database)
 			return list
 		end)
 	end
+	if getmetatable(lib) == nil then
+		setmetatable(lib, {
+			__tostring = function()
+				return "Enums"
+			end,
+			__typeof = "Enums",
+		})
+	end
 	-- Looking items up by name or number, on every enumeration.
 	for name, t in pairs(lib) do
 		if type(t) == "table" and getmetatable(t) == nil then
@@ -372,8 +382,16 @@ function L.add_enums(lib, database)
 				__tostring = function()
 					return name
 				end,
+				__typeof = "Enum",
 			})
 		end
+	end
+	if getmetatable(lib) == nil then
+		setmetatable(lib, {
+			__tostring = function()
+				return "Enums"
+			end,
+		})
 	end
 end
 
@@ -2561,7 +2579,7 @@ add(methods, "Actor", {
 	end,
 	BindToMessageParallel = function(_, topic, fn)
 		return bind_to_message(topic, function(...)
-			task.desynchronize()
+			task.__desynchronize_message()
 			return fn(...)
 		end)
 	end,
@@ -2569,6 +2587,11 @@ add(methods, "Actor", {
 		task.__actor_send(self, topic, ...)
 	end,
 })
+function L.actor_hears(key_id, topic)
+	local s = store[key_id]
+	local list = s and s.topics and s.topics[topic]
+	return list ~= nil and #list > 0
+end
 -- A message for an Actor reached this VM: its handlers here run.
 function L.actor_receive(key_id, topic, ...)
 	local s = store[key_id]
@@ -3924,8 +3947,17 @@ local function ordered_store(name, scope)
 		end)
 		return L.list_pages(rows, size)
 	end
+	store.Name = "Instance"
+	store.ClassName = "OrderedDataStore"
+	function store.IsA(_, class)
+		return class == "OrderedDataStore" or class == "GlobalDataStore" or class == "Instance"
+	end
 	return setmetatable(store, {
+		__typeof = "Instance",
 		__index = function(_, k)
+			if k == "Parent" then
+				return service("DataStoreService")
+			end
 			error(tostring(k) .. " is not a valid member of OrderedDataStore", 2)
 		end,
 		__tostring = function()
@@ -4218,6 +4250,7 @@ function editable_image(size)
 	end
 	local img
 	img = L.stand_in("EditableImage", {
+		kind = "EditableImage",
 		props = { Name = "EditableImage" },
 		getters = {
 			Size = function()
@@ -4816,6 +4849,51 @@ for _, class in ipairs({ "Decal", "Texture" }) do
 end
 
 
+local function none()
+	return 0
+end
+local function heap_size()
+	return collectgarbage("count") / 1024
+end
+local function ping()
+	local player = game:GetService("Players").LocalPlayer
+	return player and player:GetNetworkPing() * 1000 or 0
+end
+
+function L.stats_item(name, read, format)
+	return L.stand_in(name, {
+		props = { Name = name, ClassName = "StatsItem", DisplayName = name },
+		methods = {
+			GetValue = read,
+			GetValueString = function()
+				return string.format(format, read())
+			end,
+		},
+	}, "stats:" .. name)
+end
+
+function L.stats_group(name, items)
+	return L.stand_in(name, {
+		props = items,
+		methods = {
+			GetChildren = function()
+				local list = {}
+				for _, item in items do
+					table.insert(list, item)
+				end
+				return list
+			end,
+			FindFirstChild = function(_, k)
+				return items[k]
+			end,
+			WaitForChild = function(_, k)
+				return items[k]
+			end,
+			GetValue = none,
+		},
+	}, "stats:" .. name)
+end
+
 local SERVICES = {
 	-- Shared by every VM (see shared_table.rs).
 	SharedTableRegistry = {
@@ -5325,10 +5403,38 @@ local SERVICES = {
 		},
 	},
 	Stats = {
+		getters = {
+			Network = function()
+				return L.stats_group("Network", {
+					ServerStatsItem = L.stats_group("ServerStatsItem", {
+						["Data Ping"] = L.stats_item("Data Ping", ping, "%.2f ms"),
+						["Send kBps"] = L.stats_item("Send kBps", none, "%.2f KB/s"),
+						["Receive kBps"] = L.stats_item("Receive kBps", none, "%.2f KB/s"),
+					}),
+				})
+			end,
+			PerformanceStats = function()
+				return L.stats_group("PerformanceStats", {
+					Memory = L.stats_item("Memory", heap_size, "%.2f MB"),
+					Ping = L.stats_item("Ping", ping, "%.2f ms"),
+					CPU = L.stats_item("CPU", none, "%.2f ms"),
+					GPU = L.stats_item("GPU", none, "%.2f ms"),
+				})
+			end,
+		},
 		props = { DataReceiveKbps = 0, DataSendKbps = 0, HeartbeatTimeMs = 16, PhysicsReceiveKbps = 0, PhysicsSendKbps = 0, InstanceCount = 0, PrimitivesCount = 0 },
 		methods = {
 			GetTotalMemoryUsageMb = function()
 				return collectgarbage("count") / 1024
+			end,
+			FindFirstChild = function(self, name)
+				local ok, child = pcall(function()
+					return self[name]
+				end)
+				return ok and typeof(child) == "Instance" and child or nil
+			end,
+			WaitForChild = function(self, name)
+				return self[name]
 			end,
 			GetMemoryUsageMbForTag = function()
 				return 0
@@ -5663,7 +5769,7 @@ local function stand_in(name, def, key_id)
 		__tostring = function()
 			return name
 		end,
-		__type = name,
+		__typeof = def.kind or "Instance",
 	})
 	return obj
 end
@@ -5829,7 +5935,7 @@ function L.copy_character(model)
 		return nil
 	end
 	for _, d in ipairs(copy:GetDescendants()) do
-		if d:IsA("LuaSourceContainer") then
+		if d:IsA("LuaSourceContainer") or d:IsA("ForceField") then
 			d:Destroy()
 		end
 	end
@@ -6599,6 +6705,9 @@ local function root_of(part)
 			best = p
 		else
 			local a, b = p.RootPriority, best.RootPriority
+			if p.Massless ~= best.Massless then
+				a, b = p.Massless and 0 or 1, best.Massless and 0 or 1
+			end
 			local hrp = p.Name == "HumanoidRootPart" and p.Parent and p.Parent:FindFirstChildOfClass("Humanoid")
 			if hrp or a > b or (a == b and volume(p) > volume(best)) then
 				best = p
@@ -7803,7 +7912,7 @@ do
 		GetVelocityAtPosition = function(self, at)
 			local root = root_of(self)
 			local w = root.AssemblyAngularVelocity
-			return velocity(root) + w:Cross(at - root.Position)
+			return velocity(root) + w:Cross(at - root.AssemblyCenterOfMass)
 		end,
 	})
 	add(methods, "Model", {
@@ -7832,8 +7941,9 @@ do
 	add(getters, "BasePart", {
 		AssemblyCenterOfMass = function(self)
 			local sum, total = Vector3.zero, 0
+			local root = root_of(self)
 			for _, p in ipairs(assembly(self, true)) do
-				local m = p:GetMass()
+				local m = p.Massless and p ~= root and 0 or p:GetMass()
 				sum += p.Position * m
 				total += m
 			end
@@ -9990,11 +10100,11 @@ do
 		end
 		g.PathWaypoint = table.freeze({
 			new = function(position, action, label)
-				return table.freeze({
+				return table.freeze(setmetatable({
 					Position = position or Vector3.zero,
 					Action = action or Enum.PathWaypointAction.Walk,
 					Label = label or "",
-				})
+				}, { __typeof = "PathWaypoint" }))
 			end,
 		})
 		g.Vector3.FromAxis = function(axis)
@@ -10162,8 +10272,14 @@ do
 			end,
 		})
 		-- Content: a picture by address, or one a script draws (an EditableImage).
+		local ContentMeta = {
+			__typeof = "Content",
+			__eq = function(a, b)
+				return a.SourceType == b.SourceType and a.Uri == b.Uri and a.Object == b.Object
+			end,
+		}
 		local function content(kind, uri, object)
-			return table.freeze({ SourceType = kind, Uri = uri, Object = object })
+			return table.freeze(setmetatable({ SourceType = kind, Uri = uri, Object = object }, ContentMeta))
 		end
 		g.Content = table.freeze({
 			none = content("None", nil, nil),
@@ -10233,8 +10349,11 @@ do
 		local function box(min, max)
 			return { CFrame = CFrame.new((min + max) / 2), Size = max - min, Min = min, Max = max }
 		end
-		local Region3Meta = {}
+		local Region3Meta = { __typeof = "Region3" }
 		Region3Meta.__index = Region3Meta
+		Region3Meta.__eq = function(a, b)
+			return a.CFrame == b.CFrame and a.Size == b.Size
+		end
 		Region3Meta.__tostring = function(r)
 			return tostring(r.CFrame.Position) .. "; " .. tostring(r.Size)
 		end
@@ -10269,7 +10388,10 @@ do
 			end,
 		})
 
-		local RectMeta = {}
+		local RectMeta = { __typeof = "Rect" }
+		RectMeta.__eq = function(a, b)
+			return a.Min == b.Min and a.Max == b.Max
+		end
 		RectMeta.__index = function(r, k)
 			if k == "Width" then
 				return r.Max.X - r.Min.X
@@ -10289,9 +10411,29 @@ do
 			end,
 		})
 
-		local function flags(names)
+		local function flags(kind, names)
+			local meta = {
+				__typeof = kind,
+				__eq = function(a, b)
+					for _, n in ipairs(names) do
+						if a[n] ~= b[n] then
+							return false
+						end
+					end
+					return true
+				end,
+				__tostring = function(t)
+					local on = {}
+					for _, n in ipairs(names) do
+						if t[n] then
+							table.insert(on, n)
+						end
+					end
+					return table.concat(on, ", ")
+				end,
+			}
 			return function(...)
-				local t = {}
+				local t = setmetatable({}, meta)
 				for _, n in ipairs(names) do
 					t[n] = false
 				end
@@ -10299,13 +10441,13 @@ do
 					local n = typeof(v) == "string" and v or v.Name
 					t[n] = true
 				end
-				return t
+				return setmetatable(t, meta)
 			end
 		end
-		g.Faces = table.freeze({ new = flags({ "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
-		g.Axes = table.freeze({ new = flags({ "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+		g.Faces = table.freeze({ new = flags("Faces", { "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+		g.Axes = table.freeze({ new = flags("Axes", { "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
 
-		local FontMeta = {}
+		local FontMeta = { __typeof = "Font" }
 		FontMeta.__index = FontMeta
 		FontMeta.__eq = function(a, b)
 			return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
@@ -10923,6 +11065,7 @@ L.parts = {
 	methods = methods,
 	signals = signals,
 	plain_signals = plain_signals,
+	signals = signals,
 	new_signal = new_signal,
 	slot = slot,
 	NIL = NIL,

@@ -13,24 +13,7 @@ struct Patch {
     swaps: &'static [(&'static str, &'static str)],
 }
 
-const PATCHES: [Patch; 4] = [
-    Patch {
-        mark: "fn sectional_color_grading(",
-        swaps: &[
-            (
-                "color = powsafe(color * gain + lift, 1.0 / gamma);",
-                "color = color * gain + lift;\n    if abs(gamma - 1.0) > 0.001 {\n        color = powsafe(color, 1.0 / gamma);\n    }",
-            ),
-            (
-                "color = color * powsafe(vec3(2.0), (*color_grading).exposure);",
-                "color = color * exp2((*color_grading).exposure);",
-            ),
-            (
-                "color = color * powsafe(vec3(2.0), color_grading.exposure);",
-                "color = color * exp2(color_grading.exposure);",
-            ),
-        ],
-    },
+const PATCHES: [Patch; 3] = [
     Patch {
         mark: "fn F_Schlick_vec(",
         swaps: &[(
@@ -145,7 +128,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t.contains("fn drift(tag: u32)")));
+        assert!(texts.iter().any(|t| t.contains("in.surface_ids.x;")));
         assert!(!texts.iter().any(|t| t.contains(super::SURFACE_MARK)));
         for patch in &super::PATCHES {
             let text = texts.iter().find(|t| t.contains(patch.mark)).expect(patch.mark);

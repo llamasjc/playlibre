@@ -88,6 +88,7 @@ struct Lights {
 };
 
 const AMBIENT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESHES_BIT: u32           = 1u << 0u;
+const AMBIENT_LIGHT_FLAGS_LAMPS_BIT: u32                                = 1u << 1u;
 
 struct Fog {
     base_color: vec4<f32>,

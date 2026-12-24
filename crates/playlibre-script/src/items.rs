@@ -55,7 +55,7 @@ pub(crate) fn attribute_from_lua(value: &Value) -> mlua::Result<Option<PropertyV
             } else if let Some(u) = as_udim2(value) {
                 PropertyValue::UDim2(u)
             } else if ud.is::<LuaInstance>() {
-                return Err(runtime_err("attributes can't hold an Instance"));
+                return Err(runtime_err("Instance is not a supported attribute type"));
             } else {
                 // CFrames, BrickColors, NumberRanges, enum items, Rects,
                 // sequences and fonts: see `rich_attribute`.
@@ -64,8 +64,17 @@ pub(crate) fn attribute_from_lua(value: &Value) -> mlua::Result<Option<PropertyV
         }
         // Rects and fonts are made in Lua.
         Value::Table(t) if t.metatable().is_some() => return Ok(None),
-        other => return Err(runtime_err(format!("attributes can't hold a {}", other.type_name()))),
+        other => {
+            return Err(runtime_err(format!(
+                "{} is not a supported attribute type",
+                capital(other.type_name())
+            )));
+        }
     }))
+}
+
+fn capital(name: &str) -> String {
+    name[..1].to_uppercase() + &name[1..]
 }
 
 /// Marks an attribute whose value is kept with the scripts rather than in
@@ -111,6 +120,24 @@ function codec.encode(v)
         for _, x in { v.Origin.X, v.Origin.Y, v.Origin.Z, v.Direction.X, v.Direction.Y, v.Direction.Z } do
             table.insert(out, n(x))
         end
+    elseif kind == "Faces" or kind == "Axes" then
+        for name in string.gmatch(tostring(v), "%w+") do table.insert(out, name) end
+    elseif kind == "Font" then
+        table.insert(out, v.Weight.Name); table.insert(out, v.Style.Name); table.insert(out, v.Family)
+    elseif kind == "EnumItem" then
+        table.insert(out, tostring(v.EnumType)); table.insert(out, v.Name)
+    elseif kind == "DateTime" then
+        table.insert(out, string.format("%d", v.UnixTimestampMillis))
+    elseif kind == "TweenInfo" then
+        for _, x in {
+            v.Time, v.EasingStyle.Name, v.EasingDirection.Name, v.RepeatCount, v.Reverses and 1 or 0, v.DelayTime,
+        } do
+            table.insert(out, tostring(x))
+        end
+    elseif kind == "PhysicalProperties" then
+        for _, x in { v.Density, v.Friction, v.Elasticity, v.FrictionWeight, v.ElasticityWeight } do
+            table.insert(out, n(x))
+        end
     else
         return nil
     end
@@ -148,6 +175,14 @@ function codec.decode(text)
         local weight = Enum.FontWeight[parts[1] or "Regular"] or Enum.FontWeight.Regular
         local style = Enum.FontStyle[parts[2] or "Normal"] or Enum.FontStyle.Normal
         return Font.new(table.concat(parts, " ", 3), weight, style)
+    elseif kind == "DateTime" then
+        return DateTime.fromUnixTimestampMillis(x[1] or 0)
+    elseif kind == "TweenInfo" then
+        return TweenInfo.new(
+            x[1], Enum.EasingStyle[parts[2]], Enum.EasingDirection[parts[3]], x[4], x[5] == 1, x[6]
+        )
+    elseif kind == "PhysicalProperties" then
+        return PhysicalProperties.new(table.unpack(x, 1, 5))
     elseif kind == "EnumItem" then
         local ok, item = pcall(function() return Enum[parts[1]][parts[2]] end)
         return ok and item or nil
@@ -165,6 +200,15 @@ fn codec(lua: &Lua) -> mlua::Result<mlua::Table> {
     let t: mlua::Table = lua.load(CODEC).set_name("=playlibre.attributes").eval()?;
     lua.set_named_registry_value(CODEC_KEY, &t)?;
     Ok(t)
+}
+
+/// A value's text form, if it has one, for sending it to another computer.
+pub(crate) fn as_text(lua: &Lua, value: &Value) -> Option<String> {
+    codec(lua).ok()?.get::<mlua::Function>("encode").ok()?.call(value.clone()).ok()?
+}
+
+pub(crate) fn from_text(lua: &Lua, text: &str) -> mlua::Result<Value> {
+    codec(lua)?.get::<mlua::Function>("decode")?.call(text)
 }
 
 /// The tree's stand-in for a value with no kind of its own there: as text,
@@ -244,6 +288,7 @@ fn get_tags(lua: &Lua, id: InstanceId) -> mlua::Result<Vec<String>> {
 
 impl UserData for CollectionService {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
         for event in ["TagAdded", "TagRemoved"] {
             fields.add_field_function_get(event, move |lua, obj: mlua::AnyUserData| {
                 host(lua).tag_sets_heard.set(true);
@@ -445,7 +490,7 @@ impl UserData for Mouse {
             fields.add_field_method_get(name, |_, _| Ok(Signal(SignalKind::MouseKeyDown)));
         }
         fields.add_field_method_get(mouse::KEY_UP, |_, _| Ok(Signal(SignalKind::MouseKeyUp)));
-        fields.add_meta_field(MetaMethod::Type, mouse::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {

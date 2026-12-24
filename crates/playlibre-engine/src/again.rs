@@ -76,6 +76,7 @@ pub(crate) const AGAIN: &[&str] = &[
     "::write_indirect_parameters_buffers",
     "::write_instance_input_buffers",
     "::write_mesh_culling_data_buffer",
+    "playlibre_engine::highlights::extract_areas",
     "playlibre_engine::shadow_hold::skip",
 ];
 

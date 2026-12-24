@@ -665,6 +665,66 @@ fn between(rng: &mut u64, (lo, hi): (f32, f32)) -> f32 {
 struct Emitters {
     all: bevy::platform::collections::HashMap<InstanceId, Emitter>,
     frame: u32,
+    /// The emitters of each class, with when to look at each again.
+    lists: [(Vec<InstanceId>, Vec<Wait>); EMITTERS.len()],
+    /// The class and place of what waits for each instance to change.
+    waiting: HashMap<InstanceId, Vec<(u8, u32)>>,
+    /// The tree, and how far its logs of changes were read.
+    tree: usize,
+    epochs: (u64, u64),
+    read: (usize, usize),
+    reach: f32,
+    eye: Vec3,
+    /// How far the camera has gone.
+    gone: f32,
+}
+
+const EMITTERS: [ClassKind; 4] =
+    [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles];
+
+/// An emitter that is off or out of reach, with nothing in the air, is left
+/// alone until the camera could have come near it, it or what it is on
+/// changes, or this many frames (more for some, so they aren't all looked at
+/// in one).
+const FAR_FRAMES: u32 = 128;
+
+#[derive(Clone, Copy, Default)]
+struct Wait {
+    frame: u32,
+    gone: f32,
+}
+
+impl Emitters {
+    /// Looks again at what waited for something that changed.
+    fn wake(&mut self, tree: &InstanceTree) {
+        let at = std::ptr::from_ref(tree) as usize;
+        let (touch_epoch, touched) = tree.touched_since(self.read.0);
+        let (arrange_epoch, arranged) = tree.arranged_since(self.read.1);
+        if (self.tree, self.epochs) != (at, (touch_epoch, arrange_epoch)) {
+            self.wake_all();
+        } else if !self.waiting.is_empty() {
+            for id in touched.iter().chain(arranged) {
+                for (class, at) in self.waiting.remove(id).into_iter().flatten() {
+                    self.lists[class as usize].1[at as usize] = Wait::default();
+                }
+            }
+        }
+        self.tree = at;
+        self.epochs = (tree.touched_epoch(), tree.arranged_epoch());
+        self.read = (tree.touched_len(), tree.arranged_len());
+    }
+
+    fn wake_all(&mut self) {
+        self.waiting.clear();
+        self.lists.iter_mut().for_each(|(_, waits)| waits.fill(Wait::default()));
+    }
+}
+
+/// An emitter, what it is on, and the part that is on if it is an attachment.
+fn holders(tree: &InstanceTree, id: InstanceId) -> impl Iterator<Item = InstanceId> {
+    let on = tree.parent(id).ok().flatten();
+    let attached = on.filter(|p| tree.class(*p) == Ok(ClassKind::Attachment));
+    [Some(id), on, attached.and_then(|p| tree.parent(p).ok().flatten())].into_iter().flatten()
 }
 
 fn linear(c: Vec3) -> LinearRgba {
@@ -783,8 +843,41 @@ fn update_particles(
     let emitters = &mut *emitters;
     emitters.frame = emitters.frame.wrapping_add(1);
     let now = emitters.frame;
-    for class in [ClassKind::ParticleEmitter, ClassKind::Fire, ClassKind::Smoke, ClassKind::Sparkles] {
-        for id in tree.descendants_of_class(tree.workspace(), class) {
+    if let Some(eye) = eye {
+        emitters.gone += eye.distance(emitters.eye);
+        emitters.eye = eye;
+    }
+    let gone = emitters.gone;
+    let mut rearranged = false;
+    for (class, (ids, waits)) in EMITTERS.into_iter().zip(&mut emitters.lists) {
+        let found = tree.descendants_of_class(tree.workspace(), class);
+        if *ids != found {
+            *ids = found;
+            waits.clear();
+            waits.resize(ids.len(), Wait::default());
+            rearranged = true;
+        }
+    }
+    if rearranged || emitters.reach != reach {
+        emitters.reach = reach;
+        emitters.wake_all();
+    }
+    emitters.wake(&tree);
+    for (k, (class, (ids, waits))) in EMITTERS.into_iter().zip(&mut emitters.lists).enumerate() {
+        for (at, (&id, wait)) in ids.iter().zip(waits).enumerate() {
+            if gone < wait.gone && now < wait.frame && (bursts.is_empty() || !bursts.contains_key(&id)) {
+                continue;
+            }
+            let mut rest = |gone: f32| {
+                *wait = Wait { frame: now + FAR_FRAMES + at as u32 % FAR_FRAMES, gone };
+                let place = (k as u8, at as u32);
+                for on in holders(&tree, id) {
+                    let waiting = emitters.waiting.entry(on).or_default();
+                    if !waiting.contains(&place) {
+                        waiting.push(place);
+                    }
+                }
+            };
             let emitter = emitters.all.entry(id).or_insert_with(|| Emitter::new(id));
             emitter.seen = now;
             let enabled = tree.get_bool(id, Property::Enabled) == Some(true);
@@ -792,6 +885,7 @@ fn update_particles(
             if !enabled && burst == 0 && emitter.particles.is_empty() {
                 emitter.carry = 0.0;
                 emitter.last = None;
+                rest(f32::INFINITY);
                 continue;
             }
             let revision = tree.revision(id).unwrap_or(0);
@@ -818,7 +912,8 @@ fn update_particles(
                 Some((was, _)) if raw_dt > 0.0 => (centre - was) / raw_dt,
                 _ => Vec3::ZERO,
             };
-            let near = eye.is_none_or(|e| e.distance_squared(centre) < reach * reach);
+            let far = eye.map_or(0.0, |e| e.distance(centre) - reach);
+            let near = eye.is_none() || far < 0.0;
             let mut count = if near { burst as usize } else { 0 };
             if enabled && near {
                 *carry += s.rate.max(0.0) * share * dt;
@@ -836,6 +931,10 @@ fn update_particles(
                 _ => None,
             };
             if particles.is_empty() && count == 0 {
+                if !near {
+                    *last = None;
+                    rest(gone + far);
+                }
                 continue;
             }
             let book = if own.is_some() { s.flipbook } else { Flipbook::NONE };
@@ -929,6 +1028,9 @@ fn update_particles(
                 }
             });
         }
+    }
+    if !rearranged {
+        return;
     }
     // Emitters that are gone take their particles with them.
     emitters.all.retain(|_, emitter| {

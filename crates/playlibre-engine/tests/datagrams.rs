@@ -49,7 +49,7 @@ fn game() -> InstanceTree {
             print("ping " .. tostring(n))
             ping:FireAllClients(n)
         end)
-        game.ReplicatedStorage.ChildAdded:Wait()
+        task.wait()
         local slider = workspace.Slider
         for i = 1, 120 do
             slider.Position = slider.Position + Vector3.new(0.25, 0, 0)

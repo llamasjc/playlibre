@@ -516,8 +516,44 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
     return !l_isfalse(L->top);
 }
 
+// playlibre: joins short text and numbers without making a string of each number first
+static bool concatshort(lua_State* L, int total, int last)
+{
+    char buf[LUA_BUFFERSIZE];
+    size_t tl = 0;
+    StkId first = L->base + last + 1 - total;
+
+    for (int i = 0; i < total; i++)
+    {
+        const TValue* o = first + i;
+
+        if (ttisstring(o))
+        {
+            size_t l = tsvalue(o)->len;
+            if (l >= LUA_BUFFERSIZE - tl)
+                return false;
+            memcpy(buf + tl, svalue(o), l);
+            tl += l;
+        }
+        else if (ttisnumber(o))
+        {
+            if (LUA_BUFFERSIZE - tl <= LUAI_MAXNUM2STR)
+                return false;
+            tl = luai_num2str(buf + tl, nvalue(o)) - buf;
+        }
+        else
+            return false;
+    }
+
+    setsvalue(L, first, luaS_newlstr(L, buf, tl));
+    return true;
+}
+
 void luaV_concat(lua_State* L, int total, int last)
 {
+    if (concatshort(L, total, last))
+        return;
+
     do
     {
         StkId top = L->base + last + 1;

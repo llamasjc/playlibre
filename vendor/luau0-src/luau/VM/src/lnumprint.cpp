@@ -297,6 +297,16 @@ char* luai_num2str(char* buf, double n)
         return buf + 1;
     }
 
+    // playlibre: whole numbers are their digits
+    double whole = sign ? -n : n;
+    if (whole < 1e9 && double(int(whole)) == whole)
+    {
+        char digits[20];
+        char* start = printunsignedrev(digits + 10, uint64_t(whole));
+        memcpy(buf, start, 10);
+        return buf + (digits + 10 - start);
+    }
+
     // convert binary to decimal using Schubfach
     Decimal d = schubfach(exponent, fraction);
     LUAU_ASSERT(d.s < uint64_t(1e17));

@@ -1,6 +1,7 @@
 import bevy_pbr::render::{
     forward_io::VertexOutput,
     mesh_functions::get_tag,
+    surface_vertex::{surface, surface_uv},
     view_transformations::position_world_to_clip,
 };
 
@@ -68,5 +69,12 @@ fn vertex(v: Corner) -> VertexOutput {
     out.position = position_world_to_clip(out.world_position.xyz);
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = v.instance_index;
+@if(SURFACE_IN_VERTEX) {
+    let surface = surface(v.instance_index);
+    out.color *= surface.base;
+    out.surface_look = surface.look;
+    out.surface_ids = surface.ids;
+    out.uv = surface_uv(v.instance_index, out.uv, out.world_normal);
+}
     return out;
 }

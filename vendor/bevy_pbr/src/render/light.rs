@@ -51,6 +51,7 @@ use bevy_render::view::{
     RenderExtractedShadowMapVisibleEntities, RenderShadowLodOrigin, RenderShadowMapVisibleEntities,
     RenderVisibleEntities, VisibilityExtractionSystemParam,
 };
+use bevy_render::MovedOnly;
 use bevy_render::{
     batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport},
     camera::SortedCameras,
@@ -224,6 +225,7 @@ bitflags::bitflags! {
     #[repr(transparent)]
     struct AmbientLightFlags: u32 {
         const AFFECTS_LIGHTMAPPED_MESHES        = 1 << 0;
+        const LAMPS                             = 1 << 1;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -459,6 +461,13 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
             )>,
         >,
+    >,
+    all_lights: Extract<
+        Query<(
+            RenderEntity,
+            &ViewVisibility,
+            AnyOf<(&PointLight, &SpotLight, &DirectionalLight)>,
+        )>,
     >,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
@@ -976,6 +985,16 @@ pub fn extract_lights(
         ));
     }
 
+    // PlayLibre: lights that didn't change keep theirs.
+    for (render_entity, view_visibility, (point, spot, sun)) in &all_lights {
+        let casts = point.is_some_and(|l| l.shadow_maps_enabled)
+            || spot.is_some_and(|l| l.shadow_maps_enabled)
+            || sun.is_some_and(|l| l.shadow_maps_enabled);
+        if casts && view_visibility.get() {
+            all_lights_found.insert(render_entity);
+        }
+    }
+
     // Clear out any shadow maps that correspond to lights that have become
     // invisible or have their shadow mapping turned off.
     for (render_entity, _, _) in existing_render_shadow_map_visible_entities
@@ -1156,7 +1175,7 @@ pub fn prepare_lights(
         Query<(Entity, &MainEntity, &ExtractedRectLight, &RenderLayers)>,
         Query<&mut DirectionalLightViewEntities>,
     ),
-    sorted_cameras: Res<SortedCameras>,
+    (sorted_cameras, moved_only): (Res<SortedCameras>, Option<Res<MovedOnly>>),
     (gpu_preprocessing_support, decals): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
@@ -1170,6 +1189,7 @@ pub fn prepare_lights(
 ) {
     last.0.clear();
     let light_meta = &mut *light_meta;
+    let moved_only = moved_only.is_some_and(|moved| moved.0);
     let views_iter = views.iter();
     let views_count = views_iter.len();
     let Some(mut view_gpu_lights_writer) =
@@ -1334,7 +1354,7 @@ pub fn prepare_lights(
     //   lights are chosen if the light count limit is exceeded.
     directional_light_entities.sort_by_cached_key(|entity| {
         let light = directional_lights.get(*entity).unwrap().2;
-        (light.volumetric, light.shadow_maps_enabled, *entity)
+        (!light.volumetric, !light.shadow_maps_enabled, *entity)
     });
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
@@ -1692,10 +1712,12 @@ pub fn prepare_lights(
         for face_index in 0..6 {
             let retained_view_entity =
                 RetainedViewEntity::new(*light_main_entity, None, face_index);
-            shadow_render_phases.prepare_for_new_frame(
-                retained_view_entity,
-                gpu_preprocessing_support.max_supported_mode,
-            );
+            if !moved_only {
+                shadow_render_phases.prepare_for_new_frame(
+                    retained_view_entity,
+                    gpu_preprocessing_support.max_supported_mode,
+                );
+            }
             live_shadow_mapping_lights.insert(retained_view_entity);
         }
     }
@@ -1759,10 +1781,12 @@ pub fn prepare_lights(
             );
         }
 
-        shadow_render_phases.prepare_for_new_frame(
-            retained_view_entity,
-            gpu_preprocessing_support.max_supported_mode,
-        );
+        if !moved_only {
+            shadow_render_phases.prepare_for_new_frame(
+                retained_view_entity,
+                gpu_preprocessing_support.max_supported_mode,
+            );
+        }
         live_shadow_mapping_lights.insert(retained_view_entity);
     }
 
@@ -1894,6 +1918,9 @@ pub fn prepare_lights(
 
         if ambient_light.affects_lightmapped_meshes {
             ambient_light_flags |= AmbientLightFlags::AFFECTS_LIGHTMAPPED_MESHES;
+        }
+        if global_clusterable_object_meta.gpu_clustered_lights.len() > 0 {
+            ambient_light_flags |= AmbientLightFlags::LAMPS;
         }
 
         let mut gpu_lights = GpuLights {
@@ -2118,8 +2145,10 @@ pub fn prepare_lights(
                 // Subsequent views with the same light entity will **NOT** reuse the same shadow map
                 // (Because the cascades are unique to each view)
                 // TODO: Implement GPU culling for shadow passes.
-                shadow_render_phases
-                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                if !moved_only {
+                    shadow_render_phases
+                        .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                }
                 live_shadow_mapping_lights.insert(retained_view_entity);
             }
         }

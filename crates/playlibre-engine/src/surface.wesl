@@ -4,18 +4,16 @@ import package::{
         pbr_bindings,
         pbr_functions,
         pbr_lighting as lighting,
-        pbr_lighting::LAYER_BASE,
-        mesh_bindings::mesh,
         mesh_view_bindings as view_bindings,
         mesh_view_bindings::{view, globals},
         mesh_view_types,
-        mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
         clustered_forward as clustering,
         shadows,
         forward_io::{VertexOutput, FragmentOutput},
     },
     prepass::utils as prepass_utils,
 };
+import package::render::surface_vertex::{SURFACE_SHADOWED, SURFACE_UPRIGHT, SURFACE_GLOWS};
 import bevy_render::maths::PI;
 
 @if(BINDLESS)
@@ -34,30 +32,75 @@ import package::render::pbr_functions::visibility_range_dither;
 @if(TONEMAP_IN_SHADER)
 import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
-fn face_size(instance: u32, normal: vec3<f32>) -> vec2<f32> {
-    let rows = mesh[instance].world_from_local;
-    let size = sqrt(rows[0].xyz * rows[0].xyz + rows[1].xyz * rows[1].xyz + rows[2].xyz * rows[2].xyz);
-    let facing = abs(normal.x * rows[0].xyz + normal.y * rows[1].xyz + normal.z * rows[2].xyz) / size;
-    if facing.x > 0.9 {
-        return size.zy;
-    }
-    return vec2(size.x, length(size.yz * step(vec2(0.01), facing.zy)));
-}
-
 fn pow5(x: f32) -> f32 {
     let x2 = x * x;
     return x2 * x2 * x;
 }
 
-// How far the ripples of water have moved (see `water_tag`).
-fn drift(tag: u32) -> vec2<f32> {
-    if (tag >> 24u) != 2u {
-        return vec2(0.0);
+// Whether light falls by another normal than the mesh's own.
+@if(LOAD_PREPASS_NORMALS || (VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP))
+const OTHER_NORMAL: bool = true;
+@else
+const OTHER_NORMAL: bool = false;
+
+struct Lit {
+    N: vec3<f32>,
+    V: vec3<f32>,
+    diffuse: vec3<f32>,
+    F0: vec3<f32>,
+    // How much brighter rough shine is, see `specular_multiscatter`.
+    scatter: f32,
+    NdotV: f32,
+    roughness: f32,
+}
+
+// The share of light from `L` that a surface sends to the eye.
+fn shine(L: vec3<f32>, strength: f32, on: Lit) -> vec3<f32> {
+    let H = normalize(L + on.V);
+    let NdotL = saturate(dot(on.N, L));
+    let NdotH = saturate(dot(on.N, H));
+    let LdotH = saturate(dot(L, H));
+
+    let f90 = 2.0 * on.roughness * LdotH * LdotH - 0.5;
+    let burley = (1.0 + f90 * pow5(1.0 - NdotL)) * (1.0 + f90 * pow5(1.0 - on.NdotV));
+
+    let a = NdotH * on.roughness;
+    let a2 = on.roughness * on.roughness;
+    let k = on.roughness / (1.0 - NdotH * NdotH + a * a);
+    let smith = NdotL * sqrt((on.NdotV - a2 * on.NdotV) * on.NdotV + a2)
+        + on.NdotV * sqrt((NdotL - a2 * NdotL) * NdotL + a2);
+    let F90 = saturate(dot(on.F0, vec3(50.0 * 0.33)));
+    let F = on.F0 + (F90 - on.F0) * pow5(1.0 - LdotH);
+
+    return (on.diffuse * burley + F * (1.0 + on.F0 * on.scatter) * (k * k * 0.5 / smith)) * (NdotL * strength / PI);
+}
+
+// Lamps here have no size and no pictures.
+fn lamp(id: u32, spot: bool, P: vec3<f32>, on: Lit) -> vec3<f32> {
+    let light = &view_bindings::clustered_lights.data[id];
+    let to_light = (*light).position_radius.xyz - P;
+    let d2 = dot(to_light, to_light);
+    let colour = (*light).color_inverse_square_range;
+    let near = d2 * colour.w;
+    if near >= 1.0 {
+        return vec3(0.0);
     }
-    let rate = f32(tag & 0xfffu) * 0.0001;
-    let phase = f32((tag >> 12u) & 0xfffu) * (5.0 / 4096.0);
-    let x = phase + rate * globals.time;
-    return vec2(0.8, 0.6) * (x - 5.0 * floor(x / 5.0));
+    let L = to_light * inverseSqrt(d2);
+    let fade = 1.0 - near * near;
+    var strength = fade * fade / max(d2, 0.0001);
+    if spot {
+        let cone = (*light).light_custom_data;
+        var facing = vec3(cone.x, sqrt(max(0.0, 1.0 - cone.x * cone.x - cone.y * cone.y)), cone.y);
+        if ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u {
+            facing.y = -facing.y;
+        }
+        let edge = saturate(-dot(facing, L) * cone.z + cone.w);
+        strength *= edge * edge;
+    }
+    if strength <= 0.0 {
+        return vec3(0.0);
+    }
+    return shine(L, strength, on) * colour.rgb;
 }
 
 fn ripple(p: vec2<f32>, t: f32, fine: f32) -> vec2<f32> {
@@ -84,35 +127,54 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
 
-    let mesh_flags = mesh[in.instance_index].flags;
-    let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+    let flags = in.surface_ids.x;
+    let slot = in.surface_ids.y & 0xffffu;
+    let tag = in.surface_ids.w;
 @if(BINDLESS)
-    let m = &pbr_bindings::material_array[material_indices[slot].material];
+    let material_flags = flags;
 @else
-    let m = &pbr_bindings::material;
-    let flags = (*m).flags;
+    let material_flags = pbr_bindings::material.flags;
+    let to_eye = view.world_position.xyz - in.world_position.xyz;
+    let far = length(to_eye);
+    let double_sided = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
+    let front = is_front == ((flags & SURFACE_UPRIGHT) != 0u);
+    let world_normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, front);
+    let view_z = dot(vec4(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), in.world_position);
 
-    let tag = mesh[in.instance_index].tag;
-    var base = (*m).base_color;
+    // First, to keep few registers in use.
+    let sun = &view_bindings::lights.directional_lights[0];
+    var shadow = 1.0;
+    if (flags & (SURFACE_SHADOWED | pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT)) == SURFACE_SHADOWED
+            && ((*sun).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+        shadow = 0.0;
+        if OTHER_NORMAL || dot(world_normal, (*sun).direction_to_light) > 0.0 {
+            shadow = shadows::fetch_directional_shadow(
+                0u, in.world_position, world_normal, view_z, in.position.xy
+            );
+        }
+    }
+
 @if(VERTEX_COLORS)
-    base *= in.color;
+    var base = in.color;
+@else
+    var base = in.surface_base;
 
-@if(VERTEX_UVS)
-    let uv_transform = (*m).uv_transform;
 @if(VERTEX_UVS_A)
-    var uv = (uv_transform * vec3(in.uv + drift(tag), 1.0)).xy;
+    let uv = in.uv;
 @elif(VERTEX_UVS)
-    var uv = (uv_transform * vec3(in.uv_b, 1.0)).xy;
+    let uv = in.uv_b;
 
 @if(VERTEX_UVS) {
-    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
-        if uv_transform[0].x < 0.0 {
-            uv *= -face_size(in.instance_index, in.world_normal);
-        }
+    if (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
 @if(BINDLESS)
         base *= textureSampleBias(
-            bindless_textures_2d[material_indices[slot].base_color_texture],
-            bindless_samplers_filtering[material_indices[slot].base_color_sampler],
+            bindless_textures_2d[in.surface_ids.z & 0xffffu],
+            bindless_samplers_filtering[in.surface_ids.z >> 16u],
             uv,
             view.mip_bias
         );
@@ -123,11 +185,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 }
 
-    if (tag >> 24u) == 1u {
-        let c = unpack4x8unorm(tag).rgb;
-        let tint = select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
-        base = vec4(base.rgb * tint, base.a);
-    } else if (tag >> 24u) == 4u {
+    if (tag >> 24u) == 4u {
         base.a *= f32(tag & 0xffffu) / 65535.0;
     }
 @if(VERTEX_COLORS) {
@@ -138,7 +196,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 }
 
-    base = pbr_functions::alpha_discard(flags, (*m).alpha_cutoff, base);
+    base = pbr_functions::alpha_discard(flags, in.surface_look.w, base);
 
 @if(BLEND_ALPHA || BLEND_PREMULTIPLIED_ALPHA) {
     let blend = flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
@@ -154,32 +212,36 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var dp1 = vec3(0.0);
     var dp2 = vec3(0.0);
 @if(VERTEX_UVS_A) {
-    let textured = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u;
-    let depth = select(0.0, (*m).parallax_depth_scale, textured && (*m).max_parallax_layer_count == 0.0);
-    let texel = max(fwidth(uv).x, fwidth(uv).y);
-    let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
-    let h = log2(max(lum, 1e-4));
-    dh = vec2(dpdxFine(h), dpdyFine(h));
-    dp1 = dpdx(in.world_position.xyz);
-    dp2 = dpdy(in.world_position.xyz);
-    let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
-    relief = select(0.0, depth * fade, lum > 1e-3);
+    // Browsers want the condition from a uniform.
+@if(BINDLESS)
+    let depth = unpack2x16float(in.surface_ids.y).y;
+@else
+    let depth = select(
+        0.0,
+        pbr_bindings::material.parallax_depth_scale,
+        pbr_bindings::material.max_parallax_layer_count == 0.0,
+    );
+    if depth != 0.0 && (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+        let texel = max(fwidth(uv).x, fwidth(uv).y);
+        let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+        let h = log2(max(lum, 1e-4));
+        dh = vec2(dpdxFine(h), dpdyFine(h));
+        dp1 = dpdx(in.world_position.xyz);
+        dp2 = dpdy(in.world_position.xyz);
+        let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
+        relief = select(0.0, depth * fade, lum > 1e-3);
+    }
 }
 
-    let to_eye = view.world_position.xyz - in.world_position.xyz;
-    let far = length(to_eye);
     var colour = base.rgb;
 
-    if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
+    if (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         let orthographic = view.clip_from_view[3].w == 1.0;
         var V = to_eye / far;
         if orthographic {
             V = normalize(vec3(view.clip_from_world[0].z, view.clip_from_world[1].z, view.clip_from_world[2].z));
         }
 
-        let double_sided = (flags & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
-        let front = pbr_functions::winding_corrected_front_facing(mesh_flags, is_front);
-        let world_normal = pbr_functions::prepare_world_normal(in.world_normal, double_sided, front);
 @if(LOAD_PREPASS_NORMALS)
         var N = prepass_utils::prepass_normal(in.position, 0u);
 @else
@@ -212,10 +274,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             N = normalize(N - (a * dh.x + b * dh.y) * (inv * relief * 0.5));
         }
 
-        var metallic = (*m).metallic;
-        var rough = (*m).perceptual_roughness;
+        var metallic = in.surface_look.x;
+        var rough = in.surface_look.y;
 @if(VERTEX_UVS) {
-        if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u {
+        if (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u {
 @if(BINDLESS)
             let mr = textureSampleBias(
                 bindless_textures_2d[material_indices[slot].metallic_roughness_texture],
@@ -247,10 +309,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
 
         let roughness = lighting::perceptualRoughnessToRoughness(rough);
-        let a2 = roughness * roughness;
         let NdotV = max(dot(N, V), 0.0001);
-        let reflectance = (*m).reflectance;
-        let F0_dielectric = 0.16 * reflectance * reflectance;
+        let F0_dielectric = vec3(in.surface_look.z);
         let F0 = mix(F0_dielectric, base.rgb, metallic);
         let F_ab = lighting::F_AB(rough, NdotV);
         let F90 = saturate(dot(F0, vec3(50.0 * 0.33)));
@@ -259,101 +319,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var diffuse_occlusion = vec3(1.0);
         var specular_occlusion = 1.0;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION) {
-        let ssao = textureLoad(
+        let ssao = 1.0 - textureLoad(
             screen_space_ambient_occlusion_texture, vec2<i32>(in.position.xy - view.viewport.xy), 0i
         ).r;
         diffuse_occlusion = min(diffuse_occlusion, ssao_multibounce(ssao, base.rgb));
         specular_occlusion = saturate(pow(NdotV + ssao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ssao);
 }
 
-        let view_z = dot(vec4(
-            view.view_from_world[0].z,
-            view.view_from_world[1].z,
-            view.view_from_world[2].z,
-            view.view_from_world[3].z
-        ), in.world_position);
-
-        var light = vec3(0.0);
-        let view_grazing = pow5(1.0 - NdotV);
-        let energy = 1.0 + F0 * (1.0 / (F_ab.x + F_ab.y) - 1.0);
-        let shadowed = (mesh_flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
-        let suns = view_bindings::lights.n_directional_lights;
-        for (var i = 0u; i < suns; i = i + 1u) {
-            let sun = &view_bindings::lights.directional_lights[i];
-            let L = (*sun).direction_to_light;
-            let NdotL = saturate(dot(N, L));
-            if NdotL <= 0.0 {
-                continue;
-            }
-            var shadow = 1.0;
-            if shadowed && ((*sun).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
-                shadow = shadows::fetch_directional_shadow(
-                    i, in.world_position, world_normal, view_z, in.position.xy
-                );
-                if shadow <= 0.0 {
-                    continue;
-                }
-            }
-            let H = normalize(L + V);
-            let NdotH = saturate(dot(N, H));
-            let LdotH = saturate(dot(L, H));
-
-            let f90 = 2.0 * roughness * LdotH * LdotH - 0.5;
-            let burley = (1.0 + f90 * pow5(1.0 - NdotL)) * (1.0 + f90 * view_grazing);
-
-            let a = NdotH * roughness;
-            let k = roughness / (1.0 - NdotH * NdotH + a * a);
-            let smith = NdotL * sqrt((NdotV - a2 * NdotV) * NdotV + a2)
-                + NdotV * sqrt((NdotL - a2 * NdotL) * NdotL + a2);
-            let F = F0 + (F90 - F0) * pow5(1.0 - LdotH);
-            let shine = F * energy * (k * k * 0.5 / smith);
-
-            light += (diffuse_colour * burley + shine) * (*sun).color.rgb * (NdotL * shadow / PI);
-        }
-
-        let cluster = clustering::view_fragment_cluster_index(in.position.xy, view_z, orthographic);
-        let ranges = clustering::unpack_clusterable_object_index_ranges(cluster);
-        let first = ranges.first_point_light_index_offset;
-        let spots = ranges.first_spot_light_index_offset;
-        let last = ranges.first_rect_light_index_offset;
-        if first < last {
-            var input: lighting::LightingInput;
-            input.layers[LAYER_BASE].NdotV = NdotV;
-            input.layers[LAYER_BASE].N = N;
-            input.layers[LAYER_BASE].R = reflect(-V, N);
-            input.layers[LAYER_BASE].perceptual_roughness = rough;
-            input.layers[LAYER_BASE].roughness = roughness;
-            input.P = in.world_position.xyz;
-            input.V = V;
-            input.diffuse_color = diffuse_colour;
-            input.metallic = metallic;
-            input.F0_dielectric = F0_dielectric;
-            input.F0_metallic = base.rgb;
-            input.F_ab = F_ab;
-            for (var i = first; i < last; i = i + 1u) {
-                let id = clustering::get_clusterable_object_id(i);
-                let casts = shadowed && (view_bindings::clustered_lights.data[id].flags
-                    & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u;
-                var shadow = 1.0;
-                if i < spots {
-                    if casts {
-                        shadow = shadows::fetch_point_shadow(id, in.world_position, world_normal, in.position.xy);
-                    }
-                    light += lighting::point_light(id, &input, true, true) * shadow;
-                } else {
-                    if casts {
-                        shadow = shadows::fetch_spot_shadow(
-                            id,
-                            in.world_position,
-                            world_normal,
-                            view_bindings::clustered_lights.data[id].shadow_map_near_z,
-                            in.position.xy,
-                        );
-                    }
-                    light += lighting::spot_light(id, &input, true) * shadow;
-                }
-            }
-        }
+        let around = lighting::EnvBRDFApprox(diffuse_colour, vec2(0.4524, 0.00005))
+            + lighting::EnvBRDFApprox(F0, F_ab) * F90;
+        var light = around * view_bindings::lights.ambient_color.rgb * diffuse_occlusion;
 
 @if(ENVIRONMENT_MAP) {
         let sky = view_bindings::light_probes.intensity_for_view;
@@ -376,13 +351,57 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
 }
 
-        let around = lighting::EnvBRDFApprox(diffuse_colour, vec2(0.4524, 0.00005))
-            + lighting::EnvBRDFApprox(F0, F_ab) * F90;
-        light += around * view_bindings::lights.ambient_color.rgb * diffuse_occlusion;
+        var on: Lit;
+        on.N = N;
+        on.V = V;
+        on.diffuse = diffuse_colour;
+        on.F0 = F0;
+        on.scatter = 1.0 / (F_ab.x + F_ab.y) - 1.0;
+        on.NdotV = NdotV;
+        on.roughness = roughness;
 
-        let emissive = (*m).emissive;
-        colour = view.exposure * light
-            + emissive.rgb * (base.a * mix(1.0, view.exposure, emissive.a));
+        let suns = view_bindings::lights.n_directional_lights;
+        if suns > 0u && shadow > 0.0 {
+            light += shine((*sun).direction_to_light, shadow, on) * (*sun).color.rgb;
+        }
+        if suns > 1u {
+            let fill = &view_bindings::lights.directional_lights[min(1u, u32(constants::MAX_DIRECTIONAL_LIGHTS) - 1u)];
+            light += shine((*fill).direction_to_light, 1.0, on) * (*fill).color.rgb;
+        }
+
+        if (view_bindings::lights.ambient_light_flags & mesh_view_types::AMBIENT_LIGHT_FLAGS_LAMPS_BIT) != 0u {
+            let cluster = clustering::view_fragment_cluster_index(in.position.xy, view_z, orthographic);
+            let ranges = clustering::unpack_clusterable_object_index_ranges(cluster);
+            let spots = ranges.first_spot_light_index_offset;
+            for (var i = ranges.first_point_light_index_offset; i < ranges.first_rect_light_index_offset; i += 1u) {
+                let id = clustering::get_clusterable_object_id(i);
+                var lit = lamp(id, i >= spots, in.world_position.xyz, on);
+@if(SHADOW_FILTER_METHOD_GAUSSIAN) {
+                let source = &view_bindings::clustered_lights.data[id];
+                if (flags & SURFACE_SHADOWED) != 0u
+                    && ((*source).flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u
+                    && any(lit > vec3(0.0)) {
+                    if i < spots {
+                        lit *= shadows::fetch_point_shadow(id, in.world_position, world_normal, in.position.xy);
+                    } else {
+                        lit *= shadows::fetch_spot_shadow(
+                            id, in.world_position, world_normal, (*source).shadow_map_near_z, in.position.xy
+                        );
+                    }
+                }
+}
+                light += lit;
+            }
+        }
+
+        colour = view.exposure * light;
+        if (flags & SURFACE_GLOWS) != 0u {
+@if(BINDLESS)
+            let emissive = pbr_bindings::material_array[material_indices[slot].material].emissive;
+@else
+            let emissive = pbr_bindings::material.emissive;
+            colour += emissive.rgb * (base.a * mix(1.0, view.exposure, emissive.a));
+        }
     }
 
 @if(DISTANCE_FOG) {

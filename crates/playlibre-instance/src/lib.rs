@@ -16,6 +16,7 @@
 
 pub mod animation;
 pub mod csg;
+pub mod curves;
 mod enums;
 pub mod geometry;
 pub mod lens;
@@ -1497,7 +1498,7 @@ impl ClassKind {
             Property::FogColor => PropertyValue::Color3(Color3::new(0.75, 0.75, 0.75)),
             Property::FogStart => PropertyValue::Number(0.0),
             Property::FogEnd => PropertyValue::Number(100_000.0),
-            Property::FallenPartsDestroyHeight => PropertyValue::Number(-100.0),
+            Property::FallenPartsDestroyHeight => PropertyValue::Number(-500.0),
             Property::Attachment0 | Property::Attachment1 => PropertyValue::Ref(None),
             Property::VectorVelocity | Property::Force => PropertyValue::Vec3(Vec3::ZERO),
             Property::MaxForce => PropertyValue::Number(match self {

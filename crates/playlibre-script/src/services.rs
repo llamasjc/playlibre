@@ -55,6 +55,7 @@ struct UserInputService;
 
 impl UserData for UserInputService {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
         use names::events::*;
         fields.add_field_method_get(INPUT_BEGAN, |_, _| Ok(Signal(SignalKind::InputBegan)));
         fields.add_field_method_get(INPUT_ENDED, |_, _| Ok(Signal(SignalKind::InputEnded)));
@@ -236,7 +237,7 @@ impl UserData for InputObject {
             ))
         });
         fields.add_field_method_get(user_input::DELTA, |_, _| Ok(LuaVector3(playlibre_instance::Vec3::ZERO)));
-        fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 }
 
@@ -289,7 +290,7 @@ impl UserData for ChangedInput {
             };
             Ok(LuaVector3(playlibre_instance::Vec3::new(dx, dy, 0.0)))
         });
-        fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 }
 
@@ -420,6 +421,10 @@ pub(crate) fn input(lua: &Lua, input: UserInput, began: bool, processed: bool) -
 struct DataStoreService;
 
 impl UserData for DataStoreService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method(
             data_store::GET_DATA_STORE,
@@ -669,7 +674,7 @@ impl DataStore {
 
 impl UserData for DataStore {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(MetaMethod::Type, data_store::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -824,7 +829,12 @@ pub(crate) fn to_json(value: &Value, depth: usize) -> mlua::Result<serde_json::V
         Value::Number(n) => json_number(*n)?,
         Value::String(s) => serde_json::Value::String(s.to_str()?.to_owned()),
         Value::Table(t) => table_to_json(t, depth)?,
-        other => return Err(runtime_err(format!("a {} can't be saved", other.type_name()))),
+        other => {
+            return Err(runtime_err(format!(
+                "104: Cannot store {} in data store. Data stores can only accept valid UTF-8 characters.",
+                other.type_name()
+            )));
+        }
     })
 }
 
@@ -839,10 +849,13 @@ fn table_to_json(table: &Table, depth: usize) -> mlua::Result<serde_json::Value>
     }
     let mut map = serde_json::Map::new();
     for (k, v) in pairs {
-        let Value::String(k) = k else {
-            return Err(runtime_err("saved tables must be lists or have only string keys"));
+        let k = match k {
+            Value::String(k) => k.to_str()?.to_owned(),
+            Value::Integer(n) => n.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err(runtime_err("104: Cannot store Dictionary in data store: invalid key type")),
         };
-        map.insert(k.to_str()?.to_owned(), to_json(&v, depth + 1)?);
+        map.insert(k, to_json(&v, depth + 1)?);
     }
     Ok(serde_json::Value::Object(map))
 }
@@ -916,6 +929,10 @@ pub(crate) fn load_data(lua: &Lua, json: &str) -> Result<(), String> {
 struct Debris;
 
 impl UserData for Debris {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "Debris");
         for name in [debris::ADD_ITEM, debris::OLD_ADD_ITEM] {
@@ -1496,11 +1513,12 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             return Ok(());
         }
         if crate::net::role(lua) == crate::net::NetRole::Client {
-            let args = crate::net::encode_args(&args)?;
+            let args = crate::net::encode_args(lua, &args)?;
             crate::net::send(lua, crate::net::NetMessage::ServerEvent { remote: this.0, args });
             return Ok(());
         }
         let player = local_player(lua).ok_or_else(|| runtime_err("FireServer needs a player in the game"))?;
+        let args = crate::net::copy_args(lua, args)?;
         fire_args_everywhere(lua, SignalKind::ServerEvent(this.0), Some(player), args);
         Ok(())
     });
@@ -1519,9 +1537,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         }
         // Local scripts here belong to the local player; other players are elsewhere.
         if Some(player) == local_player(lua) {
+            let args = crate::net::copy_args(lua, args)?;
             host(lua).to_client.borrow_mut().push((this.0, args));
         } else if role(lua) == NetRole::Server {
-            let args = crate::net::encode_args(&args)?;
+            let args = crate::net::encode_args(lua, &args)?;
             crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: Some(player), args });
         }
         Ok(())
@@ -1535,13 +1554,17 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         match role(lua) {
             NetRole::Client => return Err(runtime_err("FireAllClients can only be used by the server")),
             NetRole::Server => {
-                let json = crate::net::encode_args(&args)?;
+                let json = crate::net::encode_args(lua, &args)?;
                 crate::net::send(lua, NetMessage::ClientEvent { remote: this.0, player: None, args: json });
                 if local_player(lua).is_some() {
+                    let args = crate::net::copy_args(lua, args)?;
                     host(lua).to_client.borrow_mut().push((this.0, args));
                 }
             }
-            NetRole::Solo => host(lua).to_client.borrow_mut().push((this.0, args)),
+            NetRole::Solo => {
+                let args = crate::net::copy_args(lua, args)?;
+                host(lua).to_client.borrow_mut().push((this.0, args));
+            }
         }
         Ok(())
     });
@@ -1557,6 +1580,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             all.push_front(Value::UserData(obj));
             return f.call::<()>(all);
         }
+        let args = crate::net::copy_args(lua, args)?;
         fire_args_everywhere(lua, SignalKind::BindableEvent(id), None, args);
         Ok(())
     });

@@ -6,6 +6,8 @@ import package::render::{
     forward_io::{Vertex, UncompressedVertex, VertexOutput, decompress_vertex},
     view_transformations::position_world_to_clip,
 };
+@if(SURFACE_IN_VERTEX)
+import package::render::surface_vertex::{surface, surface_uv};
 
 @if(MORPH_TARGETS)
 /// The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
@@ -93,6 +95,20 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(VISIBILITY_RANGE_DITHER)
     out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
         vertex_no_morph.instance_index, mesh_world_from_local[3]);
+
+@if(SURFACE_IN_VERTEX) {
+    let surface = surface(vertex_no_morph.instance_index);
+@if(VERTEX_COLORS)
+    out.color *= surface.base;
+@else
+    out.surface_base = surface.base;
+    out.surface_look = surface.look;
+    out.surface_ids = surface.ids;
+@if(VERTEX_NORMALS && VERTEX_UVS_A)
+    out.uv = surface_uv(vertex_no_morph.instance_index, vertex.uv, out.world_normal);
+@if(VERTEX_NORMALS && VERTEX_UVS_B && !VERTEX_UVS_A)
+    out.uv_b = surface_uv(vertex_no_morph.instance_index, vertex.uv_b, out.world_normal);
+}
 
     return out;
 }

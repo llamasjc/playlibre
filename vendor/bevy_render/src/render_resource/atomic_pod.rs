@@ -193,7 +193,7 @@ macro_rules! impl_atomic_pod {
                                 self.0[::core::mem::offset_of!($pod_ty, $field_name) / 4 + i]
                                     .load(::bevy_platform::sync::atomic::Ordering::Relaxed)
                             });
-                        *::bytemuck::must_cast_ref(&words)
+                        ::bytemuck::must_cast(words)
                     }
 
                     $(

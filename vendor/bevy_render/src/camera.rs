@@ -499,6 +499,10 @@ pub struct ExtractedCamera {
 #[derive(Component, Default, Clone, Copy, Debug)]
 pub struct SmallHdr;
 
+/// Keeps the main textures in the window's own format, so that the camera can draw into it.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct WindowFormat;
+
 pub fn extract_cameras(
     mut commands: Commands,
     mut main_pass_formats: ResMut<CameraMainPassTextureFormats>,
@@ -523,6 +527,7 @@ pub fn extract_cameras(
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
                 Has<SmallHdr>,
+                Has<WindowFormat>,
             ),
         )>,
     >,
@@ -537,7 +542,18 @@ pub fn extract_cameras(
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     extracted_swap_chains: Query<(MainEntity, &ExtractedWindow)>,
+    moved_only: Option<Res<crate::MovedOnly>>,
+    mut extracted: Query<(&mut ExtractedCamera, &mut ExtractedView)>,
 ) {
+    if moved_only.is_some_and(|moved| moved.0) {
+        for (_, render_entity, camera, _, _, transform, ..) in query.iter() {
+            if let Ok((mut extracted, mut view)) = extracted.get_mut(render_entity) {
+                extracted.output_mode = camera.output_mode;
+                view.world_from_view = *transform;
+            }
+        }
+        return;
+    }
     main_pass_formats.clear();
     let primary_window = primary_window.iter().next();
     type ExtractedCameraComponents = (
@@ -572,6 +588,7 @@ pub fn extract_cameras(
             projection,
             no_indirect_drawing,
             small_hdr,
+            window_format,
         ),
     ) in query.iter()
     {
@@ -645,7 +662,13 @@ pub fn extract_cameras(
                             &images,
                             &manual_texture_views,
                         )
-                        .map(|format| normalize_bgra8(target, format))
+                        .map(|format| {
+                            if window_format {
+                                format
+                            } else {
+                                normalize_bgra8(target, format)
+                            }
+                        })
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr

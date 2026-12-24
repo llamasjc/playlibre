@@ -100,6 +100,10 @@ fn decompress(data: &[u8]) -> mlua::Result<Vec<u8>> {
 pub(crate) struct EncodingService;
 
 impl UserData for EncodingService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("Base64Encode", |lua, _, input: Value| {
             lua.create_buffer(data_encoding::BASE64.encode(&bytes(&input, "Base64Encode")?))

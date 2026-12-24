@@ -584,6 +584,20 @@ impl<'a> Importer<'a> {
             let _ = tree.set_extra(id, names::STAND_IN, Some(PropertyValue::String(file_class.to_owned())));
         }
         self.properties(tree, inst, id);
+        if let Some(&Variant::Int32(n)) = inst.properties.get(&"RootPriority".into())
+            && n != 0
+        {
+            let _ = tree.set_extra(id, "RootPriority", Some(PropertyValue::Number(n as f64)));
+        }
+        if tree.get_bool(id, Property::Anchored) == Some(true) {
+            for (name, belt) in [("Velocity", names::BELT), ("RotVelocity", names::BELT_SPIN)] {
+                if let Some(Variant::Vector3(v)) = inst.properties.get(&name.into())
+                    && (v.x, v.y, v.z) != (0.0, 0.0, 0.0)
+                {
+                    let _ = tree.set_extra(id, belt, Some(PropertyValue::Vec3(Vec3::new(v.x, v.y, v.z))));
+                }
+            }
+        }
         if matches!(file_class, "SpecialMesh" | "BlockMesh" | "CylinderMesh") {
             self.special_mesh(tree, inst, parent);
         }
@@ -1451,7 +1465,6 @@ fn unused(name: &str) -> bool {
             | "ModelMeshSize"
             | "NeedsPivotMigration"
             | "LevelOfDetail"
-            | "RootPriority"
             | "formFactorRaw"
             | "RenderFidelity"
             | "CollisionFidelity"
