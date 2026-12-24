@@ -2011,7 +2011,7 @@ impl UserData for RunService {
 // ---------------------------------------------------------------------------
 
 /// How a tween plays: from `TweenInfo.new`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct LuaTweenInfo {
     time: f64,
     style: EasingStyle,
@@ -2036,6 +2036,11 @@ impl UserData for LuaTweenInfo {
         fields.add_field_method_get(REVERSES, |_, this| Ok(this.reverses));
         fields.add_field_method_get(DELAY_TIME, |_, this| Ok(this.delay));
         fields.add_meta_field(MetaMethod::Type, INFO_TYPE_NAME);
+    }
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
+            Ok(crate::effects::same::<LuaTweenInfo>(&a, &b))
+        });
     }
 }
 
@@ -3388,8 +3393,13 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     }
     g.set(globals::ENUM, enum_lib.clone())?;
     g.set(globals::TASK, task_lib)?;
-    g.set(globals::WAIT, wait)?;
-    g.set(globals::TIME, lua.create_function(|lua, ()| Ok(host(lua).clock.get()))?)?;
+    let time = lua.create_function(|lua, ()| Ok(host(lua).clock.get()))?;
+    let old_wait: Function = lua
+        .load("local wait, time = ... return function(seconds) return wait(seconds), time() end")
+        .set_name("=wait")
+        .call((wait, time.clone()))?;
+    g.set(globals::WAIT, old_wait)?;
+    g.set(globals::TIME, time)?;
     crate::calls::install(lua)?;
     crate::sound::install(lua)?;
     crate::animation::install(lua)?;

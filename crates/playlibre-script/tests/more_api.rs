@@ -244,3 +244,45 @@ fn ik_controls_turn_their_chains() {
     assert!(out[4].starts_with("Position 0.00"), "{out:?}");
     assert_eq!(out[5], "true");
 }
+
+#[test]
+fn caught_engine_errors_are_strings() {
+    let out = printed(
+        r#"
+        local ok, err = pcall(function() return workspace.Nope end)
+        print(ok, type(err), err)
+        print(select(2, pcall(function() Instance.new("Part").Transparency = {} end)):find("Transparency") ~= nil)
+        print(select(2, pcall(function() error("plain") end)))
+        print(type(select(2, pcall(error, { code = 1 }))))
+        print(xpcall(function() return workspace.Nope end, function(m) return "handled " .. m end))
+        print(coroutine.resume(coroutine.create(function() return game:GetService("Nope") end)))
+        print(pcall(function() task.wait() return 1, 2 end))
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "false string Nope is not a valid member of Workspace \"Workspace\"",
+            "true",
+            "test:5: plain",
+            "table",
+            "false handled Nope is not a valid member of Workspace \"Workspace\"",
+            "false Nope is not a valid service name",
+            "true 1 2",
+        ]
+    );
+}
+
+#[test]
+fn value_types_compare_by_value() {
+    let out = printed(
+        r#"
+        print(TweenInfo.new(1) == TweenInfo.new(1), TweenInfo.new(1) == TweenInfo.new(2))
+        print(NumberSequence.new(1) == NumberSequence.new(1), NumberSequence.new(1) == NumberSequence.new(2))
+        print(ColorSequence.new(Color3.new()) == ColorSequence.new(Color3.new()), NumberRange.new(1, 2) == NumberRange.new(1, 2))
+        local a, b = wait()
+        print(type(a), type(b))
+        "#,
+    );
+    assert_eq!(out, ["true false", "true false", "true true", "number number"]);
+}

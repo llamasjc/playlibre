@@ -115,6 +115,15 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             }
         })?,
     )?;
+    layer.set(
+        "error_text",
+        lua.create_function(|lua, err: Value| {
+            Ok(match err {
+                Value::Error(err) => Value::String(lua.create_string(lua_error_text(&err))?),
+                other => other,
+            })
+        })?,
+    )?;
     layer.get::<Function>("globals")?.call::<()>(())?;
     crate::animation::install_layer(lua, &layer)?;
     // What the engine says a humanoid's character is doing (climbing,
@@ -1419,6 +1428,18 @@ impl mlua::UserData for LooseItem {
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             Ok(format!("Enum.{}.{}", this.enum_name, this.name))
         });
+    }
+}
+
+fn lua_error_text(err: &mlua::Error) -> String {
+    match err {
+        mlua::Error::RuntimeError(msg) => msg.clone(),
+        mlua::Error::CallbackError { cause, .. } => lua_error_text(cause),
+        mlua::Error::BadArgument { to, pos, cause, .. } => match to {
+            Some(to) => format!("invalid argument #{pos} to '{to}' ({})", lua_error_text(cause)),
+            None => format!("invalid argument #{pos} ({})", lua_error_text(cause)),
+        },
+        other => other.to_string(),
     }
 }
 

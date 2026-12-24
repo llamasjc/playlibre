@@ -10174,7 +10174,40 @@ do
 		g._G = shared_table
 		g.Game = game
 		g.Workspace = workspace
-		g.ypcall = pcall
+		local error_text = L.error_text
+		local raw_pcall, raw_xpcall, raw_resume, raw_close = pcall, xpcall, coroutine.resume, coroutine.close
+		local function caught(ok, ...)
+			if ok or typeof((...)) ~= "error" then
+				return ok, ...
+			end
+			local ok_text, text = raw_pcall(error_text, (...))
+			return false, if ok_text then text else ..., select(2, ...)
+		end
+		g.pcall = function(...)
+			return caught(raw_pcall(...))
+		end
+		g.xpcall = function(f, handler, ...)
+			if type(handler) ~= "function" then
+				return raw_xpcall(f, handler, ...)
+			end
+			return raw_xpcall(f, function(err)
+				if typeof(err) == "error" then
+					local ok_text, text = raw_pcall(error_text, err)
+					if ok_text then
+						err = text
+					end
+				end
+				return handler(err)
+			end, ...)
+		end
+		local co = g.coroutine
+		co.resume = function(...)
+			return caught(raw_resume(...))
+		end
+		co.close = function(...)
+			return caught(raw_close(...))
+		end
+		g.ypcall = g.pcall
 		g.Wait = g.wait
 		g.Spawn = g.spawn
 		g.Delay = g.delay
