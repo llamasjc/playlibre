@@ -489,15 +489,20 @@ pub fn sounds(tree: &InstanceTree, out: &mut Vec<(InstanceId, crate::sounds::Sou
         if clip(&name).is_none_or(|c| c.audio.is_none()) {
             continue;
         }
+        let volume = number(tree, id, "Volume").unwrap_or(1.0).clamp(0.0, 10.0) as f32;
         out.push((
             id,
             crate::sounds::SoundState {
                 name: format!("{SOUND}{name}"),
                 playing: flag(tree, id, "Playing"),
                 looped: flag(tree, id, "Looped"),
-                volume: number(tree, id, "Volume").unwrap_or(1.0).clamp(0.0, 10.0) as f32,
+                volume,
+                own: volume,
+                group: None,
                 speed: 1.0,
                 position: None,
+                ears: None,
+                region: Default::default(),
                 effects: Vec::new(),
                 from: time_position(tree, id) as f32,
             },

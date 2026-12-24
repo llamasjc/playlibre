@@ -1690,7 +1690,7 @@ fn wired_audio_players_are_heard() {
     assert!(sound.playing && sound.name == "playlibre://chime");
     assert!((sound.volume - 2.0 * 0.5 * 0.25).abs() < 1e-4, "{}", sound.volume);
     assert_eq!(sound.position, Some(bevy::math::Vec3::new(0.0, 5.0, 0.0)));
-    assert!(matches!(sound.effects[..], [playlibre_engine::sound_effects::Effect::Echo { .. }]));
+    assert!(matches!(sound.effects[..], [(_, playlibre_engine::sound_effects::Effect::Echo { .. })]));
 
     session.sound_ended(honk);
     let heard = playlibre_engine::sounds::audible_sounds(&shared.borrow(), Some(bevy::math::Vec3::ZERO));

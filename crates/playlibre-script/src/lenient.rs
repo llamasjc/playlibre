@@ -400,6 +400,17 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, sound: Value| crate::sound::play_local(lua, sound))?,
     )?;
     layer.set(
+        "sound_loaded",
+        lua.create_function(|lua, obj: Value| {
+            let Some(id) = crate::bindings::as_instance(&obj) else { return Ok(false) };
+            let host = crate::bindings::host(lua);
+            let tree = host.tree.borrow();
+            let name = tree.get_str(id, playlibre_instance::Property::SoundId).unwrap_or_default();
+            let here = || matches!(tree.get_extra(id, names::sound::LOADED), Ok(Some(PropertyValue::String(s))) if s == name);
+            Ok(!name.is_empty() && (!crate::SOUNDS_LOAD.load(std::sync::atomic::Ordering::Relaxed) || here()))
+        })?,
+    )?;
+    layer.set(
         "set_sound_group",
         lua.create_function(|lua, (sound, group): (Value, Value)| {
             let Some(id) = crate::bindings::as_instance(&sound) else { return Ok(()) };

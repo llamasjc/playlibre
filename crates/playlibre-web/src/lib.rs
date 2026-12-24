@@ -127,6 +127,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
                 }),
                 ..default()
             })
+            .disable::<bevy::audio::AudioPlugin>()
             .disable::<PanicHandlerPlugin>(),
     );
     app.insert_resource(RenderErrorHandler(render_failed));

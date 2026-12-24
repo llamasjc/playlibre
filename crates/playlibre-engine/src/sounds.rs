@@ -19,15 +19,17 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use bevy::audio::{
-    AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackMode, PlaybackSettings, SpatialAudioSink,
-    SpatialListener, SpatialScale, Volume,
-};
+use std::sync::Arc;
+
 use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
+use crate::mixer::{Clip, Group, How, Region, Told, Voice as Mixed};
 #[cfg(test)]
 use crate::pictures::BUILT_IN;
+use crate::sound_effects::Effect;
+use crate::speakers::Speakers;
 use crate::view::{EngineState, to_bevy};
 
 /// Built-in sounds that aren't in a set, by name after [`BUILT_IN`](crate::pictures::BUILT_IN).
@@ -141,7 +143,6 @@ pub fn falloff(distance: f32) -> f32 {
 /// - InverseTapered: whichever of Inverse and LinearSquare is quieter, so it
 ///   falls off as one over the distance close by and tapers to nothing at `far`.
 pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32, scale: f32) -> f32 {
-    use playlibre_script::names::sound as names;
     let near = near.max(0.0);
     let far = far.max(near);
     if !distance.is_finite() || distance >= far {
@@ -164,7 +165,6 @@ pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32, scale: f32) -> f3
 /// How loud the sound `id` (in a part or attachment) is `distance` studs
 /// away, as its roll-off properties say (the docs' defaults where unset).
 fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32, scale: f32) -> f32 {
-    use playlibre_script::names::sound as names;
     let number = |key: &str| tree.extra_finite(id, key).map(|n| n as f32);
     roll_off(
         distance,
@@ -185,7 +185,7 @@ fn rolloff_scale(tree: &InstanceTree) -> f32 {
 /// SoundService's property for how fast inverse roll-off falls.
 const ROLLOFF_SCALE: &str = "RolloffScale";
 
-const TIME_POSITION: &str = "TimePosition";
+use playlibre_script::names::sound::{self as names, TIME_POSITION};
 const SEEK: &str = "playlibre.seek";
 
 fn service_number(tree: &InstanceTree, key: &str) -> Option<f32> {
@@ -273,27 +273,29 @@ fn listener(tree: &InstanceTree, camera: Option<GlobalTransform>) -> Option<Glob
     }
 }
 
-/// What the sound groups a sound is in do to its volume: its `SoundGroup`'s
-/// `Volume`, times that of each sound group that group sits in. A sound
-/// that only sits inside a group, without naming it, isn't in it.
-pub fn group_volume(tree: &InstanceTree, sound: InstanceId) -> f32 {
-    let Ok(Some(PropertyValue::Ref(Some(mut group)))) = tree.get_extra(sound, SOUND_GROUP) else {
-        return 1.0;
+/// The sound groups a sound is in: its `SoundGroup`, the group that sits in,
+/// and so on. A sound that only sits inside a group, without naming it,
+/// isn't in it.
+pub fn groups_of(tree: &InstanceTree, sound: InstanceId) -> Vec<InstanceId> {
+    let mut found = Vec::new();
+    let mut next = match tree.get_extra(sound, SOUND_GROUP) {
+        Ok(Some(PropertyValue::Ref(group))) => group,
+        _ => None,
     };
-    let mut volume = 1.0;
-    // A few groups deep at most (and no going round in circles).
-    for _ in 0..8 {
-        if !is_sound_group(tree, group) {
-            break;
-        }
-        let own = tree.extra_finite(group, "Volume").map_or(GROUP_VOLUME, |n| n.clamp(0.0, 10.0) as f32);
-        volume *= own;
-        match tree.parent(group) {
-            Ok(Some(parent)) => group = parent,
-            _ => break,
-        }
+    while let Some(group) = next.filter(|g| found.len() < 8 && is_sound_group(tree, *g)) {
+        found.push(group);
+        next = tree.parent(group).ok().flatten();
     }
-    volume
+    found
+}
+
+fn own_group_volume(tree: &InstanceTree, group: InstanceId) -> f32 {
+    tree.extra_finite(group, "Volume").map_or(GROUP_VOLUME, |n| n.clamp(0.0, 10.0) as f32)
+}
+
+/// What the sound groups a sound is in do to its volume.
+pub fn group_volume(tree: &InstanceTree, sound: InstanceId) -> f32 {
+    groups_of(tree, sound).into_iter().map(|g| own_group_volume(tree, g)).product()
 }
 
 /// A sound's property naming the sound group it is in.
@@ -315,6 +317,21 @@ fn sound_position(tree: &InstanceTree, id: InstanceId) -> Option<playlibre_insta
         c if c.is_physical() => tree.get_vec3(parent, Property::Position),
         _ => None,
     }
+}
+
+/// The spot of a sound that fills its part (`VolumetricAudio`) nearest to
+/// `listener`.
+fn nearest_spot(tree: &InstanceTree, id: InstanceId, listener: Vec3) -> Option<Vec3> {
+    let part = tree.parent(id).ok().flatten().filter(|p| tree.class(*p) == Ok(ClassKind::Part))?;
+    let at = to_bevy(tree.get_vec3(part, Property::Position)?);
+    let half = to_bevy(tree.get_vec3(part, Property::Size)?) / 2.0;
+    let turned = playlibre_instance::Rotation::from_orientation(
+        tree.get_vec3(part, Property::Orientation).unwrap_or_default(),
+    );
+    let axis = |x, y, z| to_bevy(turned.apply(playlibre_instance::Vec3::new(x, y, z)));
+    let axes = Mat3::from_cols(axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0));
+    let inside = axes.transpose() * (listener - at);
+    Some(at + axes * inside.clamp(-half, half))
 }
 
 /// A small, repeatable noise source.
@@ -605,15 +622,14 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Plays `Sound`s during a game. Needs Bevy's audio plugin (part of
-/// `DefaultPlugins`); without it, it does nothing.
+/// Plays `Sound`s during a game.
 pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Playing>()
+        playlibre_script::SOUNDS_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.init_non_send::<Playing>()
             .init_resource::<Captions>()
-            .add_systems(Startup, add_ears)
             .init_resource::<VideoClocks>()
             .add_systems(
                 Update,
@@ -652,98 +668,137 @@ fn follow_lifecycle(mut events: MessageReader<bevy::window::AppLifecycle>) {
 
 /// One sound being played.
 struct Voice {
-    entity: Entity,
     name: String,
-    looped: bool,
-    /// Comes from somewhere, so plays louder in the ear on its side.
-    placed: bool,
-    effects: Vec<crate::sound_effects::Effect>,
-    volume: f32,
-    speed: f32,
-    position: f64,
+    told: Arc<Told>,
+    how: How,
+    effects: Vec<(u64, Effect)>,
     loops: u32,
     heard_at: Option<f32>,
     doppler: f32,
 }
 
-/// How far apart the ears are. Placed sounds are put in the direction they
-/// come from, half this far from the middle of the head, so both ears are
-/// within one unit of them and the audio library's own fall-off (which only
-/// starts past one unit) never adds to [`roll_off`].
-const EAR_GAP: f32 = 1.0;
-
-/// A sound straight ahead is played at 3/4 volume in each ear (and one to
-/// the side at full volume in the near ear, half in the far one); this
-/// brings straight ahead back to the sound's own volume.
-const PLACED_GAIN: f32 = 4.0 / 3.0;
-
-/// The ears placed sounds are heard with: still at the middle of the
-/// world, facing ahead; each sound is put around them as it is around the
-/// camera (see [`EAR_GAP`]).
-#[derive(Component)]
-struct Ears;
-
-fn add_ears(mut commands: Commands) {
-    commands.spawn((Ears, SpatialListener::new(EAR_GAP), Transform::IDENTITY));
+/// Where a sound at `at` (in the renderer's space) is heard, from -1 on the
+/// left to 1 on the right. Within a stud of the camera it's put closer to
+/// the middle, so it doesn't jump from ear to ear.
+fn side(ears: Option<&GlobalTransform>, at: Vec3) -> f32 {
+    let Some(ears) = ears else { return 0.0 };
+    let local = ears.affine().inverse().transform_point3(at);
+    if local.is_finite() { local.x / local.length().max(1.0) } else { 0.0 }
 }
 
-/// Where a sound at `at` (in the renderer's space) is put around [`Ears`]:
-/// its direction from the camera, as the camera faces, half the ear gap
-/// out. Within a stud of the camera it's put closer in, so it moves
-/// smoothly to the middle rather than jumping from ear to ear.
-fn around_ears(camera: Option<&GlobalTransform>, at: Vec3) -> Vec3 {
-    let Some(camera) = camera else { return Vec3::ZERO };
-    let local = camera.affine().inverse().transform_point3(at);
-    if !local.is_finite() {
-        return Vec3::ZERO;
-    }
-    local / local.length().max(1.0) * (EAR_GAP / 2.0)
-}
-
-#[derive(Resource, Default)]
+#[derive(Default)]
 struct Playing {
+    speakers: Option<Speakers>,
     voices: HashMap<InstanceId, Voice>,
-    /// Loaded sounds by name (`None` when the file couldn't be found).
-    loaded: HashMap<String, Option<Handle<AudioSource>>>,
-    baking: HashMap<String, bevy::tasks::Task<Option<Vec<u8>>>>,
+    /// Voices being made away from the frame.
+    opening: HashMap<InstanceId, (String, Task<Option<Mixed>>)>,
     waiting: Vec<(playlibre_script::LocalSound, f32)>,
-    lengths: HashMap<String, Option<Measured>>,
-    measuring: HashMap<String, bevy::tasks::Task<Option<Measured>>>,
+    /// `PlayLocalSound` copies playing.
+    copies: Vec<(u64, Arc<Told>)>,
+    copied: u64,
+    groups: Vec<InstanceId>,
+    sent_groups: Vec<Group>,
+    ambient: String,
+    hushed: bool,
+    files: Files,
+    /// The file each sound's `TimeLength` was last set from.
+    known: HashMap<InstanceId, String>,
+    looked: f32,
+}
+
+/// Loaded sound files, by name.
+#[derive(Default)]
+struct Files {
+    loaded: HashMap<String, Option<Arc<Clip>>>,
+    loading: HashMap<String, Task<Option<Clip>>>,
+    unpacked: usize,
     seen: crate::pictures::Seen,
 }
 
-#[derive(Clone)]
-struct Measured {
-    length: f64,
-    loudness: std::sync::Arc<[f32]>,
+/// The most bytes of unpacked sound kept, and files loaded at a time before
+/// they are played.
+const MOST_UNPACKED: usize = if cfg!(target_arch = "wasm32") { 16 << 20 } else { 64 << 20 };
+const AHEAD: usize = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
+
+fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    AsyncComputeTaskPool::get_or_init(TaskPool::default).spawn(async move { work() })
 }
 
-impl Measured {
-    fn loudness_at(&self, at: f64) -> f32 {
-        let i = (at.max(0.0) * f64::from(LOUDNESS_RATE)) as usize;
-        self.loudness.get(i).copied().unwrap_or(0.0)
+impl Files {
+    fn keep_up(&mut self) {
+        match self.seen.check() {
+            crate::pictures::Forget::All => {
+                self.loaded.clear();
+                self.loading.clear();
+                self.unpacked = 0;
+            }
+            crate::pictures::Forget::Missing => {
+                self.loaded.retain(|_, s| s.is_some());
+                // (These may have looked before the file came.)
+                self.loading.clear();
+            }
+            crate::pictures::Forget::Nothing => {}
+        }
+        let Files { loaded, loading, unpacked, .. } = self;
+        loading.retain(|name, task| {
+            if !task.is_finished() {
+                return true;
+            }
+            let mut clip = block_on(poll_once(task)).flatten();
+            match &mut clip {
+                Some(clip) => {
+                    let size = clip.samples.as_ref().map_or(0, |s| s.len() * 2);
+                    if *unpacked + size > MOST_UNPACKED {
+                        clip.samples = None;
+                    } else {
+                        *unpacked += size;
+                    }
+                }
+                None => warn!("couldn't find the sound {name:?}"),
+            }
+            loaded.insert(name.clone(), clip.map(Arc::new));
+            false
+        });
+    }
+
+    /// The file `name`; asks for it when it isn't here yet.
+    fn get(&mut self, name: &str) -> Option<Option<Arc<Clip>>> {
+        if let Some(found) = self.loaded.get(name) {
+            return Some(found.clone());
+        }
+        if !self.loading.contains_key(name) {
+            let own = name.to_owned();
+            self.loading.insert(own.clone(), spawn(move || Clip::load(bytes_for(&own)?)));
+        }
+        None
     }
 }
-
-const LOUDNESS_RATE: u32 = 30;
 
 /// How one sound should be playing right now.
 pub struct SoundState {
     pub name: String,
     pub playing: bool,
     pub looped: bool,
-    /// Volume after distance, 0 to 10.
+    /// Volume after distance and sound groups.
     pub volume: f32,
+    /// Volume before its sound groups.
+    pub own: f32,
+    pub group: Option<InstanceId>,
     pub speed: f32,
     /// Where it comes from (in the renderer's space), for a sound in a part
     /// or attachment; `None` plays the same in both ears.
     pub position: Option<Vec3>,
-    pub effects: Vec<crate::sound_effects::Effect>,
+    /// What hears it, when that isn't what hears every sound.
+    pub ears: Option<GlobalTransform>,
+    /// Its own effects, by the instance that makes each.
+    pub effects: Vec<(u64, Effect)>,
+    pub region: Region,
     pub from: f32,
 }
 
-/// The sounds that can be heard: those in the workspace, under players
-/// or in the sound service (heard the same everywhere).
+/// The sounds that can be heard: those in the workspace, under players or
+/// in the sound service (heard the same everywhere), and those in storage
+/// that scripts play.
 pub fn audible_sounds(tree: &InstanceTree, listener: Option<Vec3>) -> Vec<(InstanceId, SoundState)> {
     sounds_heard(tree, listener, |_| true)
 }
@@ -754,47 +809,67 @@ pub fn sounds_heard(
     listener: Option<Vec3>,
     keep: impl Fn(InstanceId) -> bool,
 ) -> Vec<(InstanceId, SoundState)> {
+    sounds_from(tree, listener, listener, keep)
+}
+
+fn sounds_from(
+    tree: &InstanceTree,
+    listener: Option<Vec3>,
+    camera: Option<Vec3>,
+    keep: impl Fn(InstanceId) -> bool,
+) -> Vec<(InstanceId, SoundState)> {
     let mut roots = vec![tree.workspace()];
     roots.extend(tree.service(ClassKind::Players));
     roots.extend(tree.service(ClassKind::SoundService));
+    let heard = roots.len();
+    let stores = [ClassKind::ReplicatedStorage, ClassKind::Lighting];
+    roots.extend(stores.into_iter().filter_map(|class| tree.service(class)));
     let scale = rolloff_scale(tree);
-    let ambient = crate::sound_effects::ambient(&ambient_reverb(tree));
+    let filling = service_number(tree, "VolumetricAudio") == Some(2.0);
     let mut out = Vec::new();
-    for root in roots {
+    for (i, root) in roots.into_iter().enumerate() {
         for id in tree.descendants_of_class(root, ClassKind::Sound) {
             let playing = tree.get_bool(id, Property::Playing) == Some(true);
             if !playing && !keep(id) {
                 continue;
             }
-            let name = tree.get_string(id, Property::SoundId).unwrap_or_default();
-            let mut volume = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32
-                * group_volume(tree, id);
-            let position = sound_position(tree, id).map(to_bevy);
-            if let (Some(at), Some(listener)) = (position, listener) {
-                volume *= sound_falloff(tree, id, at.distance(listener), scale);
+            if i >= heard && !matches!(tree.get_extra(id, names::PLAYED), Ok(Some(_))) {
+                continue;
             }
-            let mut effects = crate::sound_effects::effects_on(tree, id);
-            if position.is_some() {
-                effects.extend(ambient.iter().cloned());
+            let name = tree.get_string(id, Property::SoundId).unwrap_or_default();
+            let mut own = tree.get_number(id, Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32;
+            let mut position = sound_position(tree, id).map(to_bevy);
+            if let (Some(_), Some(listener)) = (position, listener) {
+                if filling {
+                    position = nearest_spot(tree, id, listener).or(position);
+                }
+                own *= position.map_or(1.0, |at| sound_falloff(tree, id, at.distance(listener), scale));
             }
             let from = tree.extra_finite(id, TIME_POSITION).filter(|n| *n > 0.0).map_or(0.0, |n| n as f32);
+            let groups = groups_of(tree, id);
+            let regions = tree.extra_bool(id, "PlaybackRegionsEnabled") == Some(true);
+            let range = |key| crate::sound_effects::range(tree, id, key).filter(|_| regions);
             out.push((
                 id,
                 SoundState {
                     name,
                     playing,
                     looped: tree.get_bool(id, Property::Looped) == Some(true),
-                    volume,
-                    speed: tree.get_number(id, Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0)
+                    volume: own * groups.iter().map(|g| own_group_volume(tree, *g)).product::<f32>(),
+                    own,
+                    group: groups.first().copied(),
+                    speed: tree.get_number(id, Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.0, 20.0)
                         as f32,
                     position,
-                    effects,
+                    ears: None,
+                    effects: crate::sound_effects::effects_in(tree, id),
+                    region: Region { play: range("PlaybackRegion"), repeat: range("LoopRegion") },
                     from,
                 },
             ));
         }
     }
-    crate::audio::audible_players(tree, listener, &crate::session::local_player_name(), &mut out);
+    crate::audio::audible_players(tree, camera, &crate::session::local_player_name(), &mut out);
     crate::video::sounds(tree, &mut out);
     out
 }
@@ -818,331 +893,311 @@ fn step_videos(mut engine: NonSendMut<EngineState>, mut clocks: ResMut<VideoCloc
     }
 }
 
-/// A voice's sinks: plain, spatial, and where a spatial one sits.
-type VoiceSinks<'a> =
-    (Option<&'a mut AudioSink>, Option<&'a mut SpatialAudioSink>, Option<&'a mut Transform>);
+/// The names of `PlayLocalSound` copies, apart from every instance's.
+const COPY: u64 = 1 << 63;
+
+/// Seconds between looks for sounds whose files aren't loaded.
+const LOOK_EVERY: f32 = 0.1;
 
 fn play_sounds(
     mut engine: NonSendMut<EngineState>,
-    mut playing: ResMut<Playing>,
-    sources: Option<ResMut<Assets<AudioSource>>>,
-    mut sinks: Query<VoiceSinks, Without<Camera3d>>,
+    mut playing: NonSendMut<Playing>,
     camera: Query<&GlobalTransform, (With<Camera3d>, Without<crate::rehearse::Understudy>)>,
     (mut captions, time): (ResMut<Captions>, Res<Time>),
-    mut commands: Commands,
 ) {
-    let Some(mut sources) = sources else { return };
     let playing = &mut *playing;
     let engine = &mut *engine;
     let Some(session) = engine.session.as_mut().map(|s| s.shown_mut()) else {
         captions.lines.clear();
         // Stopped: everything goes quiet.
-        for (_, voice) in playing.voices.drain() {
-            commands.entity(voice.entity).despawn();
+        if let Some(speakers) = &playing.speakers {
+            for (id, _) in playing.voices.drain() {
+                speakers.control.stop(id.to_bits());
+            }
+            for (id, _) in playing.copies.drain(..) {
+                speakers.control.stop(id);
+            }
+            speakers.control.tidy();
         }
+        playing.opening.clear();
         playing.waiting.clear();
+        playing.known.clear();
+        playing.groups.clear();
         return;
     };
+    let dt = time.delta_secs();
+    playing.files.keep_up();
+    playing.looked += dt;
+    if playing.looked >= LOOK_EVERY {
+        playing.looked = 0.0;
+        look_for_files(playing, engine.tree.clone(), session);
+    }
+    let restarts = session.take_sound_restarts();
     // In the background: everything pauses, and carries on where it was after.
-    if silent() {
+    let quiet = silent();
+    if playing.hushed != quiet {
+        playing.hushed = quiet;
+        if let Some(speakers) = &playing.speakers {
+            speakers.control.hush(quiet);
+        }
+    }
+    if quiet {
         // Nobody hears what PlayLocalSound starts now.
         session.take_local_sounds();
         playing.waiting.clear();
-        for voice in playing.voices.values() {
-            if let Ok((plain, placed, _)) = sinks.get_mut(voice.entity) {
-                if let Some(sink) = plain {
-                    sink.pause();
-                }
-                if let Some(sink) = placed {
-                    sink.pause();
-                }
-            }
-        }
         return;
     }
-    match playing.seen.check() {
-        crate::pictures::Forget::All => {
-            playing.loaded.clear();
-            playing.baking.clear();
-            playing.lengths.clear();
-            playing.measuring.clear();
-        }
-        crate::pictures::Forget::Missing => {
-            playing.loaded.retain(|_, s| s.is_some());
-            playing.lengths.retain(|_, l| l.is_some());
-            // (These may have looked before the file came.)
-            playing.measuring.clear();
-        }
-        crate::pictures::Forget::Nothing => {}
-    }
-    let lengths = &mut playing.lengths;
-    playing.measuring.retain(|name, task| {
-        if !task.is_finished() {
-            return true;
-        }
-        lengths.insert(name.clone(), bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten());
-        false
-    });
-    // Play and Stop start a sound over.
-    for id in session.take_sound_restarts() {
-        if let Some(voice) = playing.voices.remove(&id) {
-            commands.entity(voice.entity).despawn();
-        }
-    }
-    let dt = time.delta_secs();
     let camera = camera.iter().next().copied();
-    let (ears, ambient, speed_of_sound, doppler_scale) = {
+    let (ears, speed_of_sound, doppler_scale, sounds) = {
         let tree = engine.tree.borrow();
-        (
-            listener(&tree, camera),
-            crate::sound_effects::ambient(&ambient_reverb(&tree)),
-            sound_speed(&tree),
-            service_number(&tree, "DopplerScale").unwrap_or(1.0),
-        )
+        let ears = listener(&tree, camera);
+        let sounds =
+            sounds_from(&tree, ears.map(|t| t.translation()), camera.map(|t| t.translation()), |id| {
+                playing.voices.contains_key(&id)
+            });
+        (ears, sound_speed(&tree), service_number(&tree, "DopplerScale").unwrap_or(1.0), sounds)
     };
     let ears = ears.as_ref();
     let listener = ears.map(|t| t.translation());
-    // Copies PlayLocalSound started: each plays once and then goes.
     let mut locals = std::mem::take(&mut playing.waiting);
     locals.extend(session.take_local_sounds().into_iter().map(|copy| (copy, 0.0)));
-    for (copy, waited) in locals {
-        let (position, volume, effects) = {
-            let tree = engine.tree.borrow();
-            let id = copy.sound;
-            if tree.class(id) == Ok(ClassKind::Sound) {
-                let position = sound_position(&tree, id).map(to_bevy);
-                let mut volume = copy.volume * group_volume(&tree, id);
-                if let (Some(at), Some(listener)) = (position, listener) {
-                    volume *= sound_falloff(&tree, id, at.distance(listener), rolloff_scale(&tree));
-                }
-                let mut effects = crate::sound_effects::effects_on(&tree, id);
-                if position.is_some() {
-                    effects.extend(ambient.iter().cloned());
-                }
-                (position, volume, effects)
-            } else {
-                (None, copy.volume, Vec::new())
+    if sounds.is_empty() && locals.is_empty() && playing.speakers.is_none() {
+        return;
+    }
+    let speakers = playing.speakers.get_or_insert_with(Speakers::open);
+    speakers.pass(f64::from(dt));
+    let control = &speakers.control;
+    control.tidy();
+    {
+        let tree = engine.tree.borrow();
+        let copied = locals.iter().flat_map(|(copy, _)| groups_of(&tree, copy.sound));
+        let wanted = sounds.iter().filter_map(|(id, s)| s.group.map(|_| groups_of(&tree, *id))).flatten();
+        for group in wanted.chain(copied) {
+            if !playing.groups.contains(&group) {
+                playing.groups.push(group);
             }
-        };
-        let handle = match load(playing, &mut sources, &copy.sound_id, false, &effects) {
-            Load::Ready(handle) => handle,
-            Load::Wait => {
+        }
+        playing.groups.retain(|g| tree.exists(*g) && is_sound_group(&tree, *g));
+        let up = |g: InstanceId| tree.parent(g).ok().flatten().filter(|p| playing.groups.contains(p));
+        let depth = |g: InstanceId| std::iter::successors(up(g), |g| up(*g)).take(8).count();
+        let mut order: Vec<InstanceId> = playing.groups.clone();
+        order.sort_by_cached_key(|g| depth(*g));
+        let groups: Vec<Group> = order
+            .into_iter()
+            .map(|g| Group {
+                id: g.to_bits(),
+                into: up(g).map_or(0, InstanceId::to_bits),
+                volume: own_group_volume(&tree, g),
+                effects: crate::sound_effects::effects_in(&tree, g),
+            })
+            .collect();
+        if groups != playing.sent_groups {
+            control.groups(&groups);
+            playing.sent_groups = groups;
+        }
+        let ambient = ambient_reverb(&tree);
+        if ambient != playing.ambient {
+            control.ambient(crate::sound_effects::ambient(&ambient).as_ref());
+            playing.ambient = ambient;
+        }
+    }
+
+    // Copies PlayLocalSound started: each plays once and then goes.
+    for (copy, waited) in locals {
+        let clip = match playing.files.get(&copy.sound_id) {
+            Some(Some(clip)) => clip,
+            Some(None) => continue,
+            None => {
                 if waited < LONGEST_WAIT {
                     playing.waiting.push((copy, waited + dt));
                 }
                 continue;
             }
-            Load::Missing => continue,
         };
-        let placed = position.is_some();
-        let settings = PlaybackSettings {
-            mode: PlaybackMode::Despawn,
-            volume: Volume::Linear(if placed { volume * PLACED_GAIN } else { volume }),
+        let tree = engine.tree.borrow();
+        let id = copy.sound;
+        let (mut position, mut volume, mut group, mut effects) = (None, copy.volume, 0, Vec::new());
+        if tree.class(id) == Ok(ClassKind::Sound) {
+            position = sound_position(&tree, id).map(to_bevy);
+            if let (Some(at), Some(listener)) = (position, listener) {
+                volume *= sound_falloff(&tree, id, at.distance(listener), rolloff_scale(&tree));
+            }
+            group = groups_of(&tree, id).first().map_or(0, |g| g.to_bits());
+            effects = crate::sound_effects::effects_in(&tree, id);
+        }
+        let how = How {
+            playing: true,
+            looped: false,
+            volume,
             speed: copy.speed,
-            spatial: placed,
-            spatial_scale: Some(SpatialScale::new(1.0)),
-            ..default()
+            side: position.map(|at| side(ears, at)),
+            region: Region::default(),
+            group,
+            ambient: false,
+            rings: false,
         };
-        let mut player = commands.spawn((AudioPlayer(handle), settings));
-        if let Some(at) = position {
-            player.insert(Transform::from_translation(around_ears(ears, at)));
+        if let Some(voice) = Mixed::new(clip, copy.from, how, &effects, control.rate()) {
+            playing.copied += 1;
+            let id = COPY | playing.copied;
+            playing.copies.push((id, control.start(id, voice)));
         }
     }
-    let sounds = sounds_heard(&engine.tree.borrow(), listener, |id| playing.voices.contains_key(&id));
-    let mut plain_sounds = std::collections::HashSet::new();
-    {
-        let mut tree = engine.tree.borrow_mut();
-        for (id, sound) in &sounds {
-            let plain = tree.class(*id) == Ok(ClassKind::Sound);
-            if plain {
-                plain_sounds.insert(*id);
-                if matches!(tree.get_extra(*id, SEEK), Ok(Some(_))) {
-                    let _ = tree.set_extra(*id, SEEK, None);
-                    if let Some(voice) = playing.voices.remove(id) {
-                        commands.entity(voice.entity).despawn();
-                    }
-                }
-            } else if !crate::audio::is_player(&tree, *id) {
-                continue;
-            }
-            if sound.name.trim().is_empty() || sound.name.starts_with(crate::video::SOUND) {
-                continue;
-            }
-            let Some(measured) = playing.lengths.get(&sound.name) else {
-                if !playing.measuring.contains_key(&sound.name) {
-                    let name = sound.name.clone();
-                    let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-                    playing.measuring.insert(sound.name.clone(), pool.spawn(async move { measure(&name) }));
-                }
-                continue;
-            };
-            if let Some(measured) = measured
-                && matches!(tree.get_extra(*id, "TimeLength"), Ok(None))
-            {
-                let _ = tree.set_extra(*id, "TimeLength", Some(PropertyValue::Number(measured.length)));
-            }
+    playing.copies.retain(|(id, told)| {
+        if told.ended() {
+            control.leave(*id);
         }
-    }
+        !told.ended()
+    });
 
     let live: std::collections::HashSet<InstanceId> = sounds.iter().map(|(id, _)| *id).collect();
-    playing.voices.retain(|id, voice| {
+    playing.voices.retain(|id, _| {
         let keep = live.contains(id);
         if !keep {
-            commands.entity(voice.entity).despawn();
+            control.stop(id.to_bits());
         }
         keep
     });
+    playing.opening.retain(|id, _| live.contains(id));
 
     let mut ended = Vec::new();
     let mut looped = Vec::new();
     let mut heard = Vec::new();
     let mut times = Vec::new();
     for (id, mut sound) in sounds {
-        let plain = plain_sounds.contains(&id);
-        let placed = sound.position.is_some();
-        let captioned = captions.on
-            && sound.playing
-            && sound.volume > 0.05
-            && !sound.name.starts_with(crate::video::SOUND);
-        let side = sound.position.map(|at| around_ears(ears, at).x / (EAR_GAP / 2.0));
-        // A different file or looping now, or moved into or out of a part:
-        // start again from scratch.
-        if let Some(voice) = playing.voices.get(&id)
-            && (voice.name != sound.name
-                || voice.looped != sound.looped
-                || voice.placed != placed
-                || voice.effects != sound.effects)
-        {
-            if plain && voice.name != sound.name {
-                sound.from = 0.0;
-                times.push((id, 0.0, 0.0));
+        let key = id.to_bits();
+        let video = sound.name.starts_with(crate::video::SOUND);
+        let plain = engine.tree.borrow().class(id) == Ok(ClassKind::Sound);
+        let hears = sound.ears.as_ref().or(ears);
+        let place = sound.position.map(|at| side(hears, at));
+        let captioned = captions.on && sound.playing && sound.volume > 0.05 && !video;
+        let mut how = How {
+            playing: sound.playing,
+            looped: sound.looped,
+            volume: sound.own,
+            speed: sound.speed,
+            side: place,
+            region: sound.region,
+            group: sound.group.map_or(0, InstanceId::to_bits),
+            ambient: plain,
+            rings: !plain,
+        };
+        let sought = plain && {
+            let mut tree = engine.tree.borrow_mut();
+            let sought = matches!(tree.get_extra(id, SEEK), Ok(Some(_)));
+            if sought {
+                let _ = tree.set_extra(id, SEEK, None);
             }
-            commands.entity(voice.entity).despawn();
-            playing.voices.remove(&id);
+            sought
+        };
+        let other = playing.voices.get(&id).is_some_and(|v| v.name != sound.name);
+        if other && plain && !sought && !restarts.contains(&id) {
+            sound.from = 0.0;
         }
-        let around = sound.position.map_or(Vec3::ZERO, |at| around_ears(ears, at));
-        let volume = if placed { sound.volume * PLACED_GAIN } else { sound.volume };
-        match playing.voices.get_mut(&id) {
-            Some(voice) => {
-                let Ok((plain_sink, spatial, transform)) = sinks.get_mut(voice.entity) else { continue };
-                let sink: &mut dyn AudioSinkPlayback = match (plain_sink, spatial) {
-                    (Some(sink), _) => sink.into_inner(),
-                    (None, Some(sink)) => sink.into_inner(),
-                    (None, None) => continue,
-                };
-                if let Some(mut transform) = transform {
-                    transform.set_if_neq(Transform::from_translation(around));
+        let again = sought || other || restarts.contains(&id);
+        if again {
+            playing.opening.remove(&id);
+        }
+        if (again || !playing.voices.contains_key(&id)) && (sound.playing || playing.voices.contains_key(&id))
+        {
+            if sound.name.trim().is_empty() {
+                if playing.voices.remove(&id).is_some() {
+                    control.stop(key);
                 }
-                if captioned && sound.looped {
-                    heard.push((id, side));
-                }
-                if voice.volume != volume {
-                    voice.volume = volume;
-                    sink.set_volume(Volume::Linear(volume));
-                }
-                let mut speed = sound.speed;
-                if let (Some(at), Some(listener)) = (sound.position, listener) {
-                    let distance = at.distance(listener);
-                    if let Some(before) = voice.heard_at
-                        && dt > 0.0
-                    {
-                        let target = doppler_target(speed_of_sound, doppler_scale, (distance - before) / dt);
-                        voice.doppler += (target - voice.doppler) * (dt * 8.0).min(1.0);
+                continue;
+            }
+            let made = match playing.opening.get_mut(&id) {
+                Some((name, task)) if *name == sound.name => {
+                    if !task.is_finished() {
+                        continue;
                     }
-                    voice.heard_at = Some(distance);
-                    speed *= voice.doppler;
+                    let made = block_on(poll_once(task)).flatten();
+                    playing.opening.remove(&id);
+                    made
                 }
-                if (voice.speed - speed).abs() > 1e-3 {
-                    voice.speed = speed;
-                    sink.set_speed(speed);
-                }
-                if sink.empty() {
-                    if sound.playing && !sound.looped && !sound.name.starts_with(crate::video::SOUND) {
-                        ended.push(id);
-                    }
-                    if plain {
-                        times.push((id, 0.0, 0.0));
-                    }
-                    commands.entity(voice.entity).despawn();
-                    playing.voices.remove(&id);
-                    continue;
-                } else if sound.playing && sink.is_paused() {
-                    sink.play();
-                } else if !sound.playing && !sink.is_paused() {
-                    sink.pause();
-                }
-                let measured = playing.lengths.get(&voice.name).and_then(Option::as_ref);
-                if sound.playing {
-                    voice.position += f64::from(dt * voice.speed);
-                    if let Some(m) = measured
-                        && m.length > 0.0
-                        && voice.position >= m.length
-                    {
-                        if sound.looped {
-                            voice.position %= m.length;
-                            voice.loops += 1;
-                            looped.push((id, voice.name.clone(), voice.loops));
+                _ => match playing.files.get(&sound.name) {
+                    Some(Some(clip)) => {
+                        let (from, rate) = (f64::from(sound.from), control.rate());
+                        if clip.samples.is_none() && from > 0.5 {
+                            let effects = sound.effects.clone();
+                            let task = spawn(move || Mixed::new(clip, from, how, &effects, rate));
+                            playing.opening.insert(id, (sound.name.clone(), task));
+                            None
                         } else {
-                            voice.position = m.length;
+                            Mixed::new(clip, from, how, &sound.effects, rate)
                         }
                     }
+                    _ => None,
+                },
+            };
+            let Some(voice) = made else {
+                // Not here yet: what played before stops, and it starts once it is.
+                if playing.voices.remove(&id).is_some() {
+                    control.stop(key);
                 }
-                if plain {
-                    let loud = match measured {
-                        Some(m) if sound.playing => m.loudness_at(voice.position),
-                        _ => 0.0,
-                    };
-                    times.push((id, voice.position, loud));
-                }
+                continue;
+            };
+            let voice = Voice {
+                name: sound.name.clone(),
+                told: control.start(key, voice),
+                how,
+                effects: sound.effects.clone(),
+                loops: 0,
+                heard_at: None,
+                doppler: 1.0,
+            };
+            playing.voices.insert(id, voice);
+            if captioned && !sound.looped {
+                heard.push((id, place));
             }
-            None if sound.playing => {
-                let handle = match load(playing, &mut sources, &sound.name, sound.looped, &sound.effects) {
-                    Load::Ready(handle) => handle,
-                    Load::Wait | Load::Missing => continue,
-                };
-                if captioned {
-                    heard.push((id, side));
-                }
-                let settings = PlaybackSettings {
-                    mode: if sound.looped { PlaybackMode::Loop } else { PlaybackMode::Once },
-                    volume: Volume::Linear(volume),
-                    speed: sound.speed,
-                    spatial: placed,
-                    spatial_scale: Some(SpatialScale::new(1.0)),
-                    start_position: (sound.from > 0.0)
-                        .then(|| std::time::Duration::from_secs_f32(sound.from)),
-                    ..default()
-                };
-                let mut player = commands.spawn((AudioPlayer(handle), settings));
-                if placed {
-                    player.insert(Transform::from_translation(around));
-                }
-                let entity = player.id();
-                playing.voices.insert(
-                    id,
-                    Voice {
-                        entity,
-                        name: sound.name,
-                        looped: sound.looped,
-                        placed,
-                        effects: sound.effects,
-                        volume,
-                        speed: sound.speed,
-                        position: f64::from(sound.from),
-                        loops: 0,
-                        heard_at: None,
-                        doppler: 1.0,
-                    },
-                );
+        }
+        let Some(voice) = playing.voices.get_mut(&id) else { continue };
+        if captioned && sound.looped {
+            heard.push((id, place));
+        }
+        if plain && let (Some(at), Some(listener)) = (sound.position, listener) {
+            let distance = at.distance(listener);
+            if let Some(before) = voice.heard_at
+                && dt > 0.0
+            {
+                let target = doppler_target(speed_of_sound, doppler_scale, (distance - before) / dt);
+                voice.doppler += (target - voice.doppler) * (dt * 8.0).min(1.0);
             }
-            None => {}
+            voice.heard_at = Some(distance);
+            how.speed *= voice.doppler;
+        }
+        if voice.effects != sound.effects {
+            control.effects(key, &sound.effects);
+            voice.effects = sound.effects;
+        }
+        if voice.how != how {
+            control.set(key, how);
+            voice.how = how;
+        }
+        let loops = voice.told.loops();
+        while voice.loops < loops {
+            voice.loops += 1;
+            if plain {
+                looped.push((id, voice.name.clone(), voice.loops));
+            }
+        }
+        if voice.told.ended() {
+            if sound.playing && !video {
+                ended.push(id);
+            }
+            if plain {
+                times.push((id, 0.0, 0.0));
+            }
+            control.leave(key);
+            playing.voices.remove(&id);
+        } else if plain {
+            times.push((id, voice.told.position(), voice.told.loudness()));
         }
     }
     if !times.is_empty() {
         let mut tree = engine.tree.borrow_mut();
         for (id, at, loud) in times {
-            let _ = tree.set_extra(id, TIME_POSITION, Some(PropertyValue::Number(at)));
-            let _ = tree.set_extra(id, "PlaybackLoudness", Some(PropertyValue::Number(f64::from(loud))));
+            let _ = tree.set_extra_quietly(id, TIME_POSITION, PropertyValue::Number(at));
+            let _ = tree.set_extra_quietly(id, "PlaybackLoudness", PropertyValue::Number(f64::from(loud)));
         }
     }
     for id in ended {
@@ -1154,11 +1209,59 @@ fn play_sounds(
     if captions.on || !captions.lines.is_empty() {
         let tree = engine.tree.borrow();
         let heard = heard.into_iter().filter_map(|(id, side)| Some((caption(&tree, id)?, side))).collect();
-        captions.hear(time.delta_secs(), heard);
+        captions.hear(dt, heard);
     }
 }
 
-/// How long a `PlayLocalSound` copy waits for its effects to be worked in.
+/// Loads the files of the game's sounds before they are played, and says
+/// how long each is.
+fn look_for_files(
+    playing: &mut Playing,
+    tree: playlibre_script::SharedTree,
+    session: &mut crate::session::PlaySession,
+) {
+    let mut loaded = Vec::new();
+    {
+        let mut tree = tree.borrow_mut();
+        let players = |tree: &InstanceTree, id| {
+            tree.get_str(id, Property::OtherClass).is_some_and(|c| c == "AudioPlayer")
+        };
+        let mut all = tree.kept_list("sounds", ClassKind::Sound, |_, _| true);
+        all.extend(tree.kept_list("audio players", ClassKind::Other, players));
+        let here: std::collections::HashSet<InstanceId> = all.iter().copied().collect();
+        playing.known.retain(|id, _| here.contains(id));
+        for id in all {
+            let plain = tree.class(id) == Ok(ClassKind::Sound);
+            let name = if plain {
+                tree.get_str(id, Property::SoundId).unwrap_or_default().to_owned()
+            } else {
+                match tree.get_extra(id, "Asset") {
+                    Ok(Some(PropertyValue::String(s))) => s,
+                    _ => continue,
+                }
+            };
+            if name.trim().is_empty() || playing.known.get(&id) == Some(&name) {
+                continue;
+            }
+            if playing.files.loading.len() >= AHEAD && !playing.files.loaded.contains_key(&name) {
+                continue;
+            }
+            let Some(found) = playing.files.get(&name) else { continue };
+            let length = found.map_or(0.0, |clip| clip.length);
+            let _ = tree.set_extra(id, "TimeLength", Some(PropertyValue::Number(length)));
+            if plain {
+                let _ = tree.set_extra(id, names::LOADED, Some(PropertyValue::String(name.clone())));
+                loaded.push(id);
+            }
+            playing.known.insert(id, name);
+        }
+    }
+    for id in loaded {
+        session.sound_loaded(id);
+    }
+}
+
+/// How long a `PlayLocalSound` copy waits for its file.
 const LONGEST_WAIT: f32 = 5.0;
 
 const CAPTION_TIME: f32 = 3.0;
@@ -1243,85 +1346,6 @@ fn words(name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-enum Load {
-    Ready(Handle<AudioSource>),
-    Wait,
-    Missing,
-}
-
-/// The loaded sound `name` (with `effects` worked in, away from the frame).
-fn load(
-    playing: &mut Playing,
-    sources: &mut Assets<AudioSource>,
-    name: &str,
-    looped: bool,
-    effects: &[crate::sound_effects::Effect],
-) -> Load {
-    let key = if effects.is_empty() { name.to_owned() } else { format!("{name}\n{looped}\n{effects:?}") };
-    let found = |h: &Option<Handle<AudioSource>>| h.clone().map_or(Load::Missing, Load::Ready);
-    if let Some(handle) = playing.loaded.get(&key) {
-        return found(handle);
-    }
-    let bytes = if effects.is_empty() {
-        bytes_for(name)
-    } else if let Some(task) = playing.baking.get_mut(&key) {
-        if !task.is_finished() {
-            return Load::Wait;
-        }
-        let bytes = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten();
-        playing.baking.remove(&key);
-        bytes
-    } else {
-        let (name, effects) = (name.to_owned(), effects.to_vec());
-        let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-        let task = pool.spawn(async move {
-            let bytes = bytes_for(&name)?;
-            Some(crate::sound_effects::apply(bytes.clone(), &effects, looped).unwrap_or(bytes))
-        });
-        playing.baking.insert(key, task);
-        return Load::Wait;
-    };
-    if bytes.is_none() && !name.trim().is_empty() {
-        warn!("couldn't find the sound {name:?}");
-    }
-    let handle = bytes.map(|b| sources.add(AudioSource { bytes: b.into() }));
-    let answer = found(&handle);
-    playing.loaded.insert(key, handle);
-    answer
-}
-
-fn measure(name: &str) -> Option<Measured> {
-    use bevy::audio::{Decodable, Source};
-    let bytes = bytes_for(name)?;
-    let source = AudioSource { bytes: bytes.into() };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let d = source.decoder();
-        let channels = d.channels().get() as usize;
-        let rate = d.sample_rate().get();
-        let known = d.total_duration().map(|t| t.as_secs_f64());
-        let window = ((rate / LOUDNESS_RATE).max(1) as usize) * channels;
-        let mut loudness = Vec::new();
-        let (mut sum, mut n, mut total) = (0.0f64, 0usize, 0usize);
-        let rms = |sum: f64, n: usize| ((sum / n as f64).sqrt() * 1414.0).min(1000.0) as f32;
-        for x in d {
-            sum += f64::from(x * x);
-            n += 1;
-            total += 1;
-            if n == window {
-                loudness.push(rms(sum, n));
-                sum = 0.0;
-                n = 0;
-            }
-        }
-        if n > 0 {
-            loudness.push(rms(sum, n));
-        }
-        let length = known.unwrap_or(total as f64 / (channels as f64 * f64::from(rate)));
-        Measured { length, loudness: loudness.into() }
-    }))
-    .ok()
 }
 
 #[cfg(test)]
@@ -1423,7 +1447,6 @@ mod tests {
         assert_eq!(falloff(HEARING_DISTANCE), 0.0);
         assert_eq!(falloff(f32::NAN), 0.0);
 
-        use playlibre_script::names::sound as names;
         let (inverse, linear, square, tapered) = (
             names::ROLL_OFF_INVERSE,
             names::ROLL_OFF_LINEAR,
@@ -1464,27 +1487,17 @@ mod tests {
     fn placed_sounds_sit_on_their_side() {
         // A camera at 0,0,10 looking down -z (the renderer's ahead).
         let camera = GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 10.0));
-        let right = around_ears(Some(&camera), Vec3::new(50.0, 0.0, 10.0));
-        assert!((right - Vec3::new(EAR_GAP / 2.0, 0.0, 0.0)).length() < 1e-5, "{right}");
-        let ahead = around_ears(Some(&camera), Vec3::new(0.0, 0.0, -30.0));
-        assert!(ahead.x.abs() < 1e-5 && ahead.z < 0.0, "{ahead}");
+        assert!((side(Some(&camera), Vec3::new(50.0, 0.0, 10.0)) - 1.0).abs() < 1e-5);
+        assert!((side(Some(&camera), Vec3::new(-50.0, 0.0, 10.0)) + 1.0).abs() < 1e-5);
+        assert!(side(Some(&camera), Vec3::new(0.0, 0.0, -30.0)).abs() < 1e-5);
         // Turned to face +x, the same sound is straight ahead.
         let turned = GlobalTransform::from(
             Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::new(1.0, 0.0, 10.0), Vec3::Y),
         );
-        let now = around_ears(Some(&turned), Vec3::new(50.0, 0.0, 10.0));
-        assert!(now.x.abs() < 1e-5, "{now}");
+        assert!(side(Some(&turned), Vec3::new(50.0, 0.0, 10.0)).abs() < 1e-5);
         // Close in, it moves toward the middle; no camera, the middle.
-        let close = around_ears(Some(&camera), Vec3::new(0.25, 0.0, 10.0));
-        assert!((close.x - 0.25 * EAR_GAP / 2.0).abs() < 1e-5, "{close}");
-        assert_eq!(around_ears(None, Vec3::new(5.0, 0.0, 0.0)), Vec3::ZERO);
-        // Both ears are always within one unit of it, so the audio library
-        // never makes it quieter on top of the roll-off.
-        for p in [right, ahead, now, close] {
-            for ear in [-EAR_GAP / 2.0, EAR_GAP / 2.0] {
-                assert!(p.distance(Vec3::new(ear, 0.0, 0.0)) <= 1.0 + 1e-5);
-            }
-        }
+        assert!((side(Some(&camera), Vec3::new(0.25, 0.0, 10.0)) - 0.25).abs() < 1e-5);
+        assert_eq!(side(None, Vec3::new(5.0, 0.0, 0.0)), 0.0);
     }
 
     fn sound_service(tree: &mut InstanceTree) -> InstanceId {
@@ -1508,20 +1521,9 @@ mod tests {
     }
 
     #[test]
-    fn sounds_are_measured() {
-        let m = measure(&format!("{BUILT_IN}boom")).expect("measured");
-        let samples = synth("boom").unwrap();
-        assert!((m.length - samples.len() as f64 / f64::from(RATE)).abs() < 0.01, "{}", m.length);
-        assert!(m.loudness.iter().any(|&l| l > 50.0));
-        assert!(m.loudness.iter().all(|&l| (0.0..=1000.0).contains(&l)));
-        assert_eq!(m.loudness_at(1_000.0), 0.0);
-    }
-
-    #[test]
     fn ambient_reverb_presets() {
-        assert!(crate::sound_effects::ambient("NoReverb").is_empty());
-        assert_eq!(crate::sound_effects::ambient("Cave").len(), 1);
-        assert_eq!(crate::sound_effects::ambient("UnderWater").len(), 2);
+        assert!(crate::sound_effects::ambient("NoReverb").is_none());
+        assert!(crate::sound_effects::ambient("Cave").is_some());
         let mut tree = InstanceTree::new();
         assert_eq!(ambient_reverb(&tree), "");
         let service = sound_service(&mut tree);
@@ -1553,7 +1555,141 @@ mod tests {
         )
         .unwrap();
         let ears = listener(&tree, Some(camera)).unwrap();
-        let ahead = around_ears(Some(&ears), Vec3::new(50.0, 1.0, 2.0));
-        assert!(ahead.x.abs() < 1e-4 && ahead.z < 0.0, "{ahead}");
+        assert!(side(Some(&ears), Vec3::new(50.0, 1.0, 2.0)).abs() < 1e-4);
+    }
+
+    /// A game with a script, played for nobody to hear.
+    struct Stage {
+        app: App,
+        log: Vec<String>,
+    }
+
+    impl Stage {
+        fn new(source: &str) -> Stage {
+            playlibre_script::SOUNDS_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut tree = InstanceTree::new();
+            let script = tree.create(ClassKind::Script, "Test").unwrap();
+            tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+            tree.set_parent(script, Some(tree.workspace())).unwrap();
+            let mut engine = EngineState::new(tree);
+            engine.session = crate::session::PlaySession::start(engine.tree.clone(), false).ok();
+            assert!(engine.session.is_some());
+            let mut app = App::new();
+            app.init_resource::<Time>().init_resource::<Captions>().insert_non_send(engine);
+            app.insert_non_send(Playing { speakers: Some(Speakers::deaf()), ..default() });
+            app.add_systems(Update, play_sounds);
+            Stage { app, log: Vec::new() }
+        }
+
+        fn run(&mut self, seconds: f32) -> &[String] {
+            for _ in 0..(seconds * 60.0) as u32 {
+                self.app
+                    .world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_micros(16_667));
+                let mut engine = self.app.world_mut().non_send_mut::<EngineState>();
+                let session = engine.session.as_mut().unwrap();
+                session.step(1.0 / 60.0, crate::character::CharacterInput::default());
+                self.log.extend(session.take_log().into_iter().map(|l| l.text));
+                self.app.update();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            &self.log
+        }
+    }
+
+    #[test]
+    fn a_sound_loads_plays_and_ends() {
+        let mut stage = Stage::new(
+            r#"
+            local sound = Instance.new("Sound")
+            sound.SoundId = "playlibre://chime"
+            sound.Loaded:Connect(function() print("loaded", sound.IsLoaded, sound.TimeLength > 0.1) end)
+            sound.Ended:Connect(function() print("ended", sound.Playing, sound.TimePosition) end)
+            print("before", sound.IsLoaded)
+            sound.Parent = workspace
+            if not sound.IsLoaded then sound.Loaded:Wait() end
+            sound:Play()
+            task.wait(sound.TimeLength / 2)
+            print("half", math.abs(sound.TimePosition - sound.TimeLength / 2) < 0.1)
+            sound.PlaybackSpeed = 0
+            task.wait(0.1)
+            local held = sound.TimePosition
+            task.wait(0.2)
+            print("held", sound.TimePosition == held, sound.Playing)
+            sound.PlaybackSpeed = 4
+            "#,
+        );
+        let log = stage.run(6.0);
+        assert_eq!(log, ["before false", "loaded true true", "half true", "held true true", "ended false 0"]);
+    }
+
+    #[test]
+    fn changing_a_playing_sound_does_not_start_it_again() {
+        let mut stage = Stage::new(
+            r#"
+            local sound = Instance.new("Sound")
+            sound.SoundId = "playlibre://chime"
+            sound.Looped = true
+            sound.PlaybackSpeed = 0.25
+            sound.Parent = workspace
+            local group = Instance.new("SoundGroup", game:GetService("SoundService"))
+            sound.Loaded:Wait()
+            sound:Play()
+            task.wait(0.3)
+            local last, back = sound.TimePosition, 0
+            local reverb = Instance.new("ReverbSoundEffect", sound)
+            for i = 1, 30 do
+                reverb.DecayTime = 0.5 + i / 10
+                sound.PlaybackSpeed = 0.25 + i / 1000
+                if i == 10 then sound.SoundGroup = group end
+                if i == 15 then game:GetService("SoundService").AmbientReverb = Enum.ReverbType.Cave end
+                task.wait()
+                if sound.TimePosition < last then back += 1 end
+                last = sound.TimePosition
+            end
+            print("back", back, last > 0.1)
+            "#,
+        );
+        assert_eq!(stage.run(2.5), ["back 0 true"]);
+    }
+
+    #[test]
+    fn play_starts_from_the_time_position_set() {
+        let mut stage = Stage::new(
+            r#"
+            local sound = Instance.new("Sound")
+            sound.SoundId = "playlibre://chime"
+            sound.PlaybackSpeed = 0.1
+            sound.Parent = game:GetService("ReplicatedStorage")
+            sound.Loaded:Wait()
+            sound.TimePosition = 0.2
+            sound:Play()
+            task.wait(0.2)
+            print("on", sound.TimePosition > 0.2 and sound.TimePosition < 0.3)
+            sound:Stop()
+            task.wait(0.1)
+            print("stopped", sound.TimePosition)
+            sound:Play()
+            task.wait(0.2)
+            print("again", sound.TimePosition > 0 and sound.TimePosition < 0.1)
+            "#,
+        );
+        assert_eq!(stage.run(2.0), ["on true", "stopped 0", "again true"]);
+    }
+
+    #[test]
+    fn a_missing_file_does_not_hold_scripts_up() {
+        let mut stage = Stage::new(
+            r#"
+            local sound = Instance.new("Sound")
+            sound.SoundId = "playlibre://no such sound"
+            sound.Parent = workspace
+            sound.Loaded:Wait()
+            sound:Play()
+            print("went on", sound.TimeLength)
+            "#,
+        );
+        assert_eq!(stage.run(1.0), ["went on 0"]);
     }
 }

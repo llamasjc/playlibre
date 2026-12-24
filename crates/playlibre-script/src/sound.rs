@@ -11,9 +11,7 @@
 use mlua::{Lua, MultiValue, Value};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
-use crate::bindings::{
-    SignalKind, as_instance, fire, host, push_instance, require_class, take_errors, tree_err,
-};
+use crate::bindings::{SignalKind, as_instance, fire, host, require_class, take_errors, tree_err};
 use crate::names::sound;
 
 fn set_playing(lua: &Lua, id: InstanceId, playing: bool) -> mlua::Result<()> {
@@ -28,6 +26,30 @@ const METHODS: [(&str, &str, bool, bool, &str); 4] = [
     (sound::PAUSE, "playlibre.sound.pause", false, false, "Paused"),
     (sound::RESUME, "playlibre.sound.resume", true, false, "Resumed"),
 ];
+
+/// `Play` starts from the `TimePosition` a script last set; `Stop` forgets it.
+fn go_back(lua: &Lua, id: InstanceId, playing: bool) {
+    let host = host(lua);
+    host.world.borrow_mut().sound_restarts.push(id);
+    let mut tree = host.tree.borrow_mut();
+    let from = match tree.get_extra(id, sound::FROM) {
+        Ok(Some(PropertyValue::Number(n))) if playing => n,
+        _ => 0.0,
+    };
+    let number = |n: f64| Some(PropertyValue::Number(n));
+    if !playing {
+        let _ = tree.set_extra(id, sound::FROM, None);
+    }
+    let _ = tree.set_extra(id, sound::TIME_POSITION, number(from));
+    // Differs for every call, so joined computers hear each one.
+    let mut now = 1.0 + host.clock.get();
+    if let Ok(Some(PropertyValue::Number(before))) = tree.get_extra(id, sound::PLAYED)
+        && before.abs() >= now
+    {
+        now = before.abs() + 0.001;
+    }
+    let _ = tree.set_extra(id, sound::PLAYED, number(if playing { now } else { -now }));
+}
 
 fn is_playing(lua: &Lua, id: InstanceId) -> bool {
     host(lua).tree.borrow().get_bool(id, Property::Playing) == Some(true)
@@ -44,9 +66,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             let was = is_playing(lua, id);
             set_playing(lua, id, playing)?;
             if restart {
-                host(lua).world.borrow_mut().sound_restarts.push(id);
-                // Stop (and Play) go back to the start.
-                let _ = push_instance(lua, id).and_then(|s| mlua::ObjectLike::set(&s, "TimePosition", 0.0));
+                go_back(lua, id, playing);
             }
             // Pausing a sound that isn't playing, or resuming one that is,
             // changes nothing and fires nothing.
@@ -83,6 +103,8 @@ pub struct LocalSound {
     /// 0 to 10.
     pub volume: f32,
     pub speed: f32,
+    /// Seconds into it.
+    pub from: f64,
 }
 
 /// `SoundService:PlayLocalSound(sound)`.
@@ -99,7 +121,11 @@ pub(crate) fn play_local(lua: &Lua, sound: Value) -> mlua::Result<()> {
             sound: id,
             sound_id: tree.get_string(id, Property::SoundId).unwrap_or_default(),
             volume: number(Property::Volume).unwrap_or(0.5).clamp(0.0, 10.0) as f32,
-            speed: number(Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.05, 20.0) as f32,
+            speed: number(Property::PlaybackSpeed).unwrap_or(1.0).clamp(0.0, 20.0) as f32,
+            from: match tree.get_extra(id, sound::TIME_POSITION) {
+                Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n.max(0.0),
+                _ => 0.0,
+            },
         }
     };
     if !copy.sound_id.trim().is_empty() {
@@ -154,6 +180,23 @@ pub(crate) fn sound_looped(lua: &Lua, id: InstanceId, sound_id: &str, loops: u32
             "DidLoop",
             MultiValue::from_iter([Value::String(s), Value::Number(loops.into())]),
         )
+    });
+    if let Err(err) = fired {
+        host(lua)
+            .errors
+            .borrow_mut()
+            .push(crate::ScriptError { script: "Sound".to_owned(), message: err.to_string() });
+    }
+    take_errors(lua)
+}
+
+/// A sound's file is here (or can't be found).
+pub(crate) fn sound_loaded(lua: &Lua, id: InstanceId) -> Vec<crate::ScriptError> {
+    let name = sound_id(lua, id);
+    let fired = lua.create_string(&name).and_then(|s| {
+        crate::lenient::fire_event(lua, id, "Loaded", MultiValue::from_iter([Value::String(s)]))?;
+        crate::lenient::fire_changed(lua, id, "IsLoaded")?;
+        crate::lenient::fire_changed(lua, id, "TimeLength")
     });
     if let Err(err) = fired {
         host(lua)

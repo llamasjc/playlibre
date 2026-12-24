@@ -521,6 +521,13 @@ pub mod sound {
     /// How loudness falls off with distance: within the near distance it's
     /// full, past the far one silent, and in between as the mode says.
     pub const ROLL_OFF_MIN_DISTANCE: &str = "RollOffMinDistance";
+    pub const TIME_POSITION: &str = "TimePosition";
+    /// The `TimePosition` a script last set.
+    pub const FROM: &str = "playlibre.sound_from";
+    /// When a script last called `Play` (less than nothing for `Stop`).
+    pub const PLAYED: &str = "playlibre.sound_played";
+    /// The `SoundId` whose file is here.
+    pub const LOADED: &str = "playlibre.sound_loaded";
     pub const ROLL_OFF_MAX_DISTANCE: &str = "RollOffMaxDistance";
     pub const ROLL_OFF_MODE: &str = "RollOffMode";
     /// The numbers of the roll-off modes.

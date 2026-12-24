@@ -1614,7 +1614,6 @@ add(props, "SurfaceLight", {
 	Enabled = true,
 })
 add(props, "Sound", {
-	IsLoaded = true,
 	TimePosition = 0,
 	RollOffMaxDistance = 10000,
 	RollOffMinDistance = 10,
@@ -1632,11 +1631,15 @@ add(setters, "Sound", {
 		local t = math.max(tonumber(v) or 0, 0)
 		L.keep(self, "TimePosition", t)
 		L.keep(self, "playlibre.seek", t)
+		L.keep(self, "playlibre.sound_from", t)
 	end,
 })
 add(getters, "Sound", {
 	TimeLength = function(_, s)
 		return stored(s, "TimeLength", 0)
+	end,
+	IsLoaded = function(self)
+		return L.sound_loaded(self)
 	end,
 	IsPlaying = function(self)
 		return self.Playing
@@ -1644,8 +1647,8 @@ add(getters, "Sound", {
 	IsPaused = function(self)
 		return not self.Playing
 	end,
-	PlaybackLoudness = function(self)
-		return self.Playing and 100 or 0
+	PlaybackLoudness = function()
+		return 0
 	end,
 })
 plain_signals("Sound", { "Loaded", "Played", "Paused", "Resumed", "Stopped", "DidLoop" })

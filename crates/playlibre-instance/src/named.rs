@@ -34,6 +34,10 @@ impl NamedValues {
         self.0.iter().find(|(k, _)| k.len() == name.len() && k == name).map(|(_, v)| v)
     }
 
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut PropertyValue> {
+        self.find(name).ok().map(|i| &mut self.0[i].1)
+    }
+
     pub fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
     }

@@ -1592,6 +1592,19 @@ impl InstanceTree {
         Ok(())
     }
 
+    /// [`set_extra`](Self::set_extra) for what changes every frame by
+    /// itself: nothing is told of it.
+    pub fn set_extra_quietly(&mut self, id: InstanceId, name: &str, value: PropertyValue) -> Result<()> {
+        let extras = &mut self.data_mut(id)?.rare.make().extras;
+        match extras.get_mut(name) {
+            Some(kept) => *kept = value,
+            None => {
+                extras.insert(name.to_owned(), value);
+            }
+        }
+        Ok(())
+    }
+
     /// A terrain's cells.
     pub fn voxels(&self, id: InstanceId) -> Result<&crate::voxels::Voxels> {
         Ok(self.data(id)?.voxels.as_deref().unwrap_or(&NO_VOXELS))

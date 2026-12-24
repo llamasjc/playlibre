@@ -426,7 +426,7 @@ pub struct PlaySession {
     /// Particle bursts scripts asked for, for the renderer to send out.
     pub(crate) emits: Vec<(InstanceId, u32)>,
     /// Sounds that `Play` or `Stop` sent back to their beginning.
-    sound_restarts: Vec<InstanceId>,
+    pub(crate) sound_restarts: Vec<InstanceId>,
     /// Sounds `SoundService:PlayLocalSound` started, not yet playing.
     local_sounds: Vec<playlibre_script::LocalSound>,
     /// The GUI objects under the pointer, outermost first.
@@ -1850,6 +1850,12 @@ impl PlaySession {
     /// A sound played to its end: it stops and fires `Ended`.
     pub fn sound_ended(&mut self, sound: InstanceId) {
         let errors = self.runtime.sound_ended(sound);
+        self.collect(errors);
+    }
+
+    /// A sound's file is here (or can't be found).
+    pub fn sound_loaded(&mut self, sound: InstanceId) {
+        let errors = self.runtime.sound_loaded(sound);
         self.collect(errors);
     }
 

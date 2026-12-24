@@ -748,6 +748,7 @@ fn open(args: Vec<String>) {
     app.add_plugins(
         DefaultPlugins
             .build()
+            .disable::<bevy::audio::AudioPlugin>()
             .disable::<bevy::animation::AnimationPlugin>()
             .disable::<bevy::scene::ScenePlugin>()
             .disable::<bevy::world_serialization::WorldSerializationPlugin>()

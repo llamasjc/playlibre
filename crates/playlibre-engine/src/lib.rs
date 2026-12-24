@@ -55,6 +55,8 @@ mod lane;
 mod light_shaders;
 mod lost;
 pub mod mesh_files;
+#[cfg(feature = "view")]
+pub mod mixer;
 pub mod movers;
 #[cfg(feature = "view")]
 mod moving;
@@ -105,6 +107,8 @@ mod snap;
 pub mod sound_effects;
 #[cfg(feature = "view")]
 pub mod sounds;
+#[cfg(feature = "view")]
+pub mod speakers;
 #[cfg(feature = "view")]
 mod sprites;
 #[cfg(feature = "view")]

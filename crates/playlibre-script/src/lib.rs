@@ -90,6 +90,9 @@ pub use playlibre_bus;
 /// memory store calls by ticket (see [`ScriptRuntime::take_bus_requests`]).
 pub type BusRequests = (Vec<playlibre_bus::Message>, Vec<(u64, playlibre_bus::Op)>);
 
+/// Whether anything here loads sounds, so `IsLoaded` waits for it.
+pub static SOUNDS_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the 3D view should be drawn: a script can turn it off
 /// (`RunService:Set3dRenderingEnabled(false)`, as loading screens do).
 pub static RENDERING_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -692,6 +695,11 @@ impl ScriptRuntime {
     /// A sound played to its end: sets `Playing` to false and fires `Ended`.
     pub fn sound_ended(&self, sound: InstanceId) -> Vec<ScriptError> {
         self.each(|lua| sound::sound_ended(lua, sound))
+    }
+
+    /// A sound's file is here (or can't be found): fires `Loaded`.
+    pub fn sound_loaded(&self, sound: InstanceId) -> Vec<ScriptError> {
+        self.each(|lua| sound::sound_loaded(lua, sound))
     }
 
     pub fn sound_looped(&self, sound: InstanceId, sound_id: &str, loops: u32) -> Vec<ScriptError> {

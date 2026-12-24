@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use bevy::prelude::Vec3;
+use bevy::prelude::{GlobalTransform, Transform, Vec3};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 use playlibre_script::reflection::{default_number, enum_item};
 
@@ -68,6 +68,21 @@ fn inverse(d: f32) -> f32 {
     crate::sounds::falloff(d)
 }
 
+/// How loud an emitter is `d` studs away.
+fn distance_volume(tree: &InstanceTree, emitter: InstanceId, d: f32) -> f32 {
+    use playlibre_script::names::sound as names;
+    let mode = match number(tree, "AudioEmitter", emitter, "DistanceAttenuationMode") as u32 {
+        1 => names::ROLL_OFF_INVERSE_TAPERED,
+        2 => names::ROLL_OFF_LINEAR,
+        3 => names::ROLL_OFF_LINEAR_SQUARE,
+        4 => names::ROLL_OFF_INVERSE,
+        _ => return curve_at(&curve(tree, emitter, "playlibre.distance"), d, inverse),
+    };
+    let (near, far) =
+        crate::sound_effects::range(tree, emitter, "DistanceAttenuationBounds").unwrap_or((4.0, 10_000.0));
+    crate::sounds::roll_off(d, near, far, mode, 1.0)
+}
+
 /// Where an emitter or listener is, and which way it faces.
 fn place(tree: &InstanceTree, id: InstanceId, camera: Option<Vec3>) -> Option<(Vec3, Option<Vec3>)> {
     let at = link(tree, id, "PositionInstance").or_else(|| tree.parent(id).ok().flatten())?;
@@ -86,6 +101,12 @@ fn place(tree: &InstanceTree, id: InstanceId, camera: Option<Vec3>) -> Option<(V
         }
         _ => None,
     }
+}
+
+/// Where a listener that isn't at the camera hears from.
+fn ears(tree: &InstanceTree, id: InstanceId, camera: Option<Vec3>) -> Option<GlobalTransform> {
+    let (at, look) = place(tree, id, camera)?;
+    Some(GlobalTransform::from(Transform::from_translation(at).looking_to(look?, Vec3::Y)))
 }
 
 fn to_bevy(v: playlibre_instance::Vec3) -> Vec3 {
@@ -113,7 +134,7 @@ pub fn audibility(
         return 0.0;
     };
     let d = e.distance(l);
-    let mut v = curve_at(&curve(tree, emitter, "playlibre.distance"), d, inverse)
+    let mut v = distance_volume(tree, emitter, d)
         * curve_at(&curve(tree, listener, "playlibre.distance"), d, |_| 1.0);
     if let Some(a) = angle(e_look, e, l) {
         v *= curve_at(&curve(tree, emitter, "playlibre.angle"), a, |_| 1.0);
@@ -129,16 +150,18 @@ fn effect(tree: &InstanceTree, class: &str, id: InstanceId) -> Option<Effect> {
     Some(match class {
         "AudioReverb" => Effect::Reverb {
             decay: n("DecayTime").clamp(0.1, 20.0),
+            ratio: n("DecayRatio").clamp(0.1, 1.0),
+            wait: n("EarlyDelayTime").clamp(0.0, 0.3) + n("LateDelayTime").clamp(0.0, 0.1),
+            cut: n("HighCutFrequency").clamp(20.0, 20_000.0),
             density: n("Density").clamp(0.0, 1.0),
             diffusion: n("Diffusion").clamp(0.0, 1.0),
             dry: n("DryLevel").clamp(-80.0, 20.0),
             wet: n("WetLevel").clamp(-80.0, 20.0),
         },
         "AudioEqualizer" => {
-            let (from, to) = match tree.get_extra(id, "playlibre.mid_range") {
-                Ok(Some(PropertyValue::Vec2(v))) => (v.x, v.y),
-                _ => (400.0, 4000.0),
-            };
+            let kept = |key| crate::sound_effects::range(tree, id, key);
+            let (from, to) =
+                kept("playlibre.mid_range").or_else(|| kept("MidRange")).unwrap_or((400.0, 4000.0));
             let from = from.clamp(20.0, 20_000.0);
             Effect::Equalizer {
                 low: n("LowGain").clamp(-80.0, 10.0),
@@ -149,8 +172,8 @@ fn effect(tree: &InstanceTree, class: &str, id: InstanceId) -> Option<Effect> {
             }
         }
         "AudioEcho" => Effect::Echo {
-            delay: n("DelayTime").clamp(0.01, 5.0),
-            feedback: n("Feedback").clamp(0.0, 0.95),
+            delay: n("DelayTime").clamp(0.001, 5.0),
+            feedback: n("Feedback").clamp(0.0, 1.0),
             dry: n("DryLevel").clamp(-80.0, 10.0),
             wet: n("WetLevel").clamp(-80.0, 10.0),
         },
@@ -176,7 +199,8 @@ fn effect(tree: &InstanceTree, class: &str, id: InstanceId) -> Option<Effect> {
             ratio: n("Ratio").clamp(1.0, 50.0),
             attack: n("Attack").clamp(0.0001, 1.0),
             release: n("Release").clamp(0.0001, 5.0),
-            makeup: n("MakeupGain").clamp(0.0, 30.0),
+            makeup: n("MakeupGain").clamp(-30.0, 30.0),
+            side: None,
         },
         "AudioLimiter" => Effect::Compressor {
             threshold: n("MaxLevel").clamp(-60.0, 0.0),
@@ -184,6 +208,7 @@ fn effect(tree: &InstanceTree, class: &str, id: InstanceId) -> Option<Effect> {
             attack: 0.001,
             release: n("Release").clamp(0.0001, 5.0),
             makeup: 0.0,
+            side: None,
         },
         "AudioFilter" => {
             let kind = enum_item(class, "FilterType", n("FilterType") as u32).unwrap_or("Peak");
@@ -201,8 +226,10 @@ fn effect(tree: &InstanceTree, class: &str, id: InstanceId) -> Option<Effect> {
 #[derive(Clone)]
 struct Path {
     gain: f32,
-    effects: Vec<Effect>,
+    effects: Vec<(u64, Effect)>,
     at: Option<Vec3>,
+    /// What hears it, when that isn't the camera.
+    ears: Option<GlobalTransform>,
 }
 
 struct Graph<'a> {
@@ -236,8 +263,12 @@ impl Graph<'_> {
                 for &l in &self.listeners {
                     let g = audibility(tree, node, l, self.camera);
                     if g > 0.0 {
-                        let next =
-                            Path { gain: path.gain * g, effects: path.effects.clone(), at: at.or(path.at) };
+                        let next = Path {
+                            gain: path.gain * g,
+                            effects: path.effects.clone(),
+                            at: at.or(path.at),
+                            ears: ears(tree, l, self.camera),
+                        };
                         self.walk(l, next, depth + 1, best);
                     }
                 }
@@ -246,11 +277,11 @@ impl Graph<'_> {
             "AudioAnalyzer" | "AudioRecorder" | "AudioSpeechToText" => return,
             "AudioFader" => {
                 if !flag(tree, class, node, "Bypass") {
-                    path.gain *= number(tree, class, node, "Volume").max(0.0);
+                    path.gain *= number(tree, class, node, "Volume").clamp(0.0, 10.0);
                 }
             }
             _ if depth > 0 && !flag(tree, class, node, "Bypass") => {
-                path.effects.extend(effect(tree, class, node))
+                path.effects.extend(effect(tree, class, node).map(|e| (node.to_bits(), e)))
             }
             _ => {}
         }
@@ -301,9 +332,9 @@ pub fn audible_players(
             _ => flag(tree, class, id, "AutoPlay"),
         };
         let mut best = None;
-        graph.walk(id, Path { gain: 1.0, effects: Vec::new(), at: None }, 0, &mut best);
+        graph.walk(id, Path { gain: 1.0, effects: Vec::new(), at: None, ears: None }, 0, &mut best);
         let Some(path) = best else { continue };
-        let volume = number(tree, class, id, "Volume").clamp(0.0, 3.0) * path.gain;
+        let volume = number(tree, class, id, "Volume").clamp(0.0, 10.0) * path.gain;
         let from = tree.extra_finite(id, "playlibre.from").filter(|n| *n > 0.0).map_or(0.0, |n| n as f32);
         out.push((
             id,
@@ -312,9 +343,16 @@ pub fn audible_players(
                 playing,
                 looped: flag(tree, class, id, "Looping"),
                 volume,
-                speed: number(tree, class, id, "PlaybackSpeed").clamp(0.05, 20.0),
+                own: volume,
+                group: None,
+                speed: number(tree, class, id, "PlaybackSpeed").clamp(0.0, 20.0),
                 position: path.at,
+                ears: path.ears,
                 effects: path.effects,
+                region: crate::mixer::Region {
+                    play: crate::sound_effects::range(tree, id, "PlaybackRegion"),
+                    repeat: crate::sound_effects::range(tree, id, "LoopRegion"),
+                },
                 from,
             },
         ));
