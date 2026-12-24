@@ -671,10 +671,12 @@ pub struct Physics {
     /// How fast moving parts spin, in radians per second about each world axis.
     spins: HashMap<InstanceId, Vec3>,
     grounded: HashSet<InstanceId>,
-    /// What each walking character stands on.
-    stood_on: Vec<(InstanceId, InstanceId)>,
+    /// What each walking character stands on, and how fast it fell there.
+    stood_on: Vec<(InstanceId, InstanceId, f32)>,
     /// How fast what each of them stands on carries them along.
     grounds: HashMap<InstanceId, Vec3>,
+    /// What each of them stood on after the last tick, and how fast they sink with it.
+    standing: HashMap<InstanceId, (InstanceId, f32)>,
     /// Anchored parts whose velocity a script just changed.
     stirred: Vec<InstanceId>,
     /// Moving parts that were in water last step.
@@ -703,6 +705,8 @@ pub struct Physics {
     /// The same, and parts held still, only until the assemblies are next set or kept.
     passing: HashSet<(InstanceId, InstanceId)>,
     stopped: HashSet<InstanceId>,
+    /// Characters held in their place on an assembly, by its root: they don't push it.
+    riders: HashSet<(InstanceId, InstanceId)>,
     /// Parts a spinner turns, or a vehicle seat drives, this step: they
     /// slide over what they rest on instead of being held back by it.
     driven: HashSet<InstanceId>,
@@ -980,6 +984,23 @@ impl Physics {
         self.grounds.get(&id).copied().unwrap_or_default()
     }
 
+    /// What `id` stood on after the last tick.
+    pub(crate) fn standing_on(&self, id: InstanceId) -> Option<InstanceId> {
+        self.standing.get(&id).map(|(part, _)| *part)
+    }
+
+    /// Says how fast what `id` stands on carries it, for a part moved from outside.
+    pub(crate) fn set_ground(&mut self, id: InstanceId, v: Vec3) {
+        if v.x != 0.0 || v.z != 0.0 {
+            self.grounds.insert(id, v);
+        } else {
+            self.grounds.remove(&id);
+        }
+        if let Some((_, sink)) = self.standing.get_mut(&id) {
+            *sink = (-v.y).max(0.0);
+        }
+    }
+
     /// Every character something carries along, and how fast.
     pub fn ground_velocities(&self) -> &HashMap<InstanceId, Vec3> {
         &self.grounds
@@ -1013,7 +1034,7 @@ impl Physics {
     }
 
     /// How fast `part`'s surface moves at `at`.
-    fn surface_velocity(&self, tree: &InstanceTree, part: InstanceId, at: Vec3) -> Vec3 {
+    pub(crate) fn surface_velocity(&self, tree: &InstanceTree, part: InstanceId, at: Vec3) -> Vec3 {
         if let Some((v, spin, middle)) = self.belt_of(tree, part) {
             return v + spin.cross(at - middle);
         }
@@ -1115,6 +1136,11 @@ impl Physics {
     /// Sets the joints (hinges, ropes, springs) between parts.
     pub fn set_joints(&mut self, joints: Vec<JointSpec>) {
         self.joints = joints;
+    }
+
+    /// Sets which held characters stand on which assembly (its root), and don't push it.
+    pub(crate) fn set_riders(&mut self, riders: impl IntoIterator<Item = (InstanceId, InstanceId)>) {
+        self.riders = riders.into_iter().collect();
     }
 
     /// Lets `a` and `b` pass through each other for the next step.
@@ -2084,7 +2110,8 @@ impl Physics {
         }
         self.walked = Some(id);
         let v = self.velocity(id);
-        if !tick && v == Vec3::ZERO && self.grounded.contains(&id) {
+        let sinks = self.standing.get(&id).is_some_and(|(_, sink)| *sink > 0.0);
+        if !tick && v == Vec3::ZERO && !sinks && self.grounded.contains(&id) {
             return; // Standing still: ticks see whether the ground is still there.
         }
         let gravity = tree.get_number(tree.workspace(), Property::Gravity).map_or(GRAVITY, |g| g as f32);
@@ -2151,7 +2178,8 @@ impl Physics {
             let _ = tree.set(id, Property::Position, PropertyValue::Vec3(pos));
         }
         self.grounds.remove(&id);
-        self.note_grounds(tree);
+        let stood = self.standing.remove_entry(&id).into_iter().collect();
+        self.note_grounds(tree, &stood, gravity * h);
     }
 
     /// How many seconds the next [`step`](Self::step) of `dt` will simulate.
@@ -2224,11 +2252,21 @@ impl Physics {
         pos - b.after.0
     }
 
-    /// Notes how fast what characters stand on goes along.
-    fn note_grounds(&mut self, tree: &InstanceTree) {
-        for (id, part) in std::mem::take(&mut self.stood_on) {
+    /// Notes what characters stand on and how fast it goes along. `stood` is
+    /// what they stood on before, and `fall` how much faster falling gets.
+    fn note_grounds(
+        &mut self,
+        tree: &InstanceTree,
+        stood: &HashMap<InstanceId, (InstanceId, f32)>,
+        fall: f32,
+    ) {
+        for (id, part, fell) in std::mem::take(&mut self.stood_on) {
             let Some(at) = tree.get_vec3(id, Property::Position) else { continue };
             let v = self.surface_velocity(tree, part, at);
+            // No faster than falling would.
+            let most = stood.get(&id).map_or(0.0, |(_, sink)| *sink).max(fell) + fall;
+            let sink = if self.belt_of(tree, part).is_some() { 0.0 } else { -v.y };
+            self.standing.insert(id, (part, sink.min(most).max(0.0)));
             if v.x != 0.0 || v.z != 0.0 {
                 self.grounds.insert(id, v);
             }
@@ -2310,6 +2348,7 @@ impl Physics {
             tree,
             &specs,
             (&self.ignored, &self.passing),
+            &self.riders,
             &self.groups,
             &mut self.velocities,
             &mut self.spins,
@@ -2342,7 +2381,9 @@ impl Physics {
         }
         let walked = self.walked;
         self.grounds.retain(|id, _| Some(*id) == walked);
-        self.note_grounds(tree);
+        let mut stood = std::mem::take(&mut self.standing);
+        self.standing.extend(walked.and_then(|id| stood.remove_entry(&id)));
+        self.note_grounds(tree, &stood, gravity * dt);
         for m in &moved {
             if self.rigid.is_grounded(m.id) {
                 self.grounded.insert(m.id);
@@ -2781,6 +2822,7 @@ impl Physics {
                 && !self.climbing.contains(&id)
             {
                 let reach = Vec3::new(v.x, 0.0, v.z).length() * h * 1.5 + 0.05;
+                let reach = reach + self.standing.get(&id).map_or(0.0, |(_, sink)| sink * h * 1.5);
                 let mut lowered = bodies[i];
                 lowered.pos.y -= reach;
                 let mut top: Option<(f32, InstanceId)> = None;
@@ -2911,7 +2953,7 @@ impl Physics {
             if grounded {
                 self.grounded.insert(id);
             }
-            self.stood_on.extend(stands_on.map(|part| (id, part)));
+            self.stood_on.extend(stands_on.map(|part| (id, part, -before)));
             if grounded && !bodies[i].walks {
                 // Ground friction, once a frame so it's the same at any frame rate.
                 let damp = (1.0 - 8.0 * slowing).max(0.0);

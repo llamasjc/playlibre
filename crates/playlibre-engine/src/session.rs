@@ -239,6 +239,7 @@ pub(crate) struct Avatar {
     /// For a player on another computer, which moves its own character:
     /// where it last said the character is.
     pub(crate) moved_to: Option<Vec3>,
+    pub(crate) ride: crate::ride::Ride,
     /// The force field a spawn location gave their character, and the
     /// seconds before it goes.
     pub(crate) shield: Option<(InstanceId, f32)>,
@@ -280,6 +281,7 @@ impl Avatar {
             remote,
             input: CharacterInput::default(),
             moved_to: None,
+            ride: Default::default(),
             shield: None,
             teleports: 0,
             look: None,
@@ -755,6 +757,7 @@ impl PlaySession {
         let avatar = &mut self.avatars[index];
         avatar.character = Some(character);
         avatar.moved_to = None;
+        avatar.ride = Default::default();
         avatar.death_seen = false;
         avatar.respawn_in = None;
         avatar.first_spawn_in = None;
@@ -2655,10 +2658,12 @@ impl PlaySession {
                 };
                 self.physics.set_velocity(id, v);
             }
+            let mut riders = Vec::new();
             for (avatar, input) in self.avatars.iter().zip(inputs.iter()) {
                 if avatar.moves_itself(&tree) {
                     if let Some(c) = avatar.character {
                         self.physics.hold(c.root);
+                        riders.extend(avatar.ride.part().map(|part| (c.root, self.moved_by(&tree, part))));
                     }
                 } else if let Some(c) = avatar.character.filter(|c| !c.is_dead(&tree)) {
                     c.drive(&tree, &mut self.physics, *input, dt);
@@ -2716,6 +2721,7 @@ impl PlaySession {
             };
             let own = self.avatars.iter().find(|a| !a.remote).and_then(|a| a.character);
             self.physics.set_own(own.filter(|c| !c.is_dead(&tree)).map(|c| c.root));
+            self.physics.set_riders(riders);
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();
@@ -2739,6 +2745,21 @@ impl PlaySession {
             self.welds.after_physics(&mut tree);
             if ticks {
                 self.hinges.after_physics(&mut tree);
+            }
+            for avatar in &mut self.avatars {
+                if !avatar.moves_itself(&tree) {
+                    avatar.ride = Default::default();
+                    continue;
+                }
+                let went = avatar.ride.went(&tree);
+                let Some(c) = avatar.character.filter(|_| went != Vec3::ZERO) else { continue };
+                let Some(pos) = tree.get_vec3(c.root, Property::Position) else { continue };
+                // (One a script moved stays where it was put.)
+                if avatar.moved_to.is_none_or(|at| (at - pos).length() <= 0.05) {
+                    let _ = tree.set(c.root, Property::Position, PropertyValue::Vec3(pos + went));
+                    avatar.moved_to = tree.get_vec3(c.root, Property::Position);
+                    c.follow(&mut tree, &mut avatar.body);
+                }
             }
             crate::sensors::update(&mut tree, &self.physics);
             for avatar in &mut self.avatars {

@@ -172,6 +172,8 @@ pub struct Track {
     guess: Option<(Vec3, Vec3, f64)>,
     /// Where it was last put, to tell when something else moved it.
     pub drawn: Option<(Vec3, Vec3)>,
+    /// Where it was the frame before.
+    pub before: Option<(Vec3, Vec3)>,
 }
 
 impl Track {
@@ -217,6 +219,16 @@ impl Track {
         while self.snaps.len() > KEPT {
             self.snaps.pop_front();
         }
+    }
+
+    /// How fast `at` went along with it in the last frame, `dt` seconds long.
+    pub fn carries(&self, at: Vec3, dt: f32) -> Vec3 {
+        let (Some(was), Some(now)) = (self.before, self.drawn) else { return Vec3::ZERO };
+        if was == now || dt <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let turn = Rotation::from_orientation(now.1) * Rotation::from_orientation(was.1).transpose();
+        (now.0 + turn.apply(at - was.0) - at) * (1.0 / dt)
     }
 
     /// The newest move.

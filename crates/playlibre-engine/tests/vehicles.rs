@@ -307,6 +307,25 @@ fn a_kart_stops_being_driven_when_its_driver_gets_up() {
 }
 
 #[test]
+fn someone_who_stood_on_a_kart_before_driving_it_gets_up_beside_it() {
+    let mut g = Game::new(&["Bea"]);
+    g.tell("workspace.Bea:PivotTo(CFrame.new(28.5, 5, -3.5))");
+    g.run(1.0);
+    g.sit("Bea", "Kart.Seat");
+    g.drive(2.0, ahead());
+    g.run(3.0);
+    g.tell("workspace.Bea.Humanoid.Sit = false");
+    for _ in 0..90 {
+        g.step(CharacterInput::default());
+        for s in [&g.guests[0], &g.host] {
+            let (bea, kart) = (at(s, "Bea.HumanoidRootPart"), at(s, "Kart.Base"));
+            assert!((kart - Vec3::new(30.0, 1.0, 0.0)).length() > 30.0, "{kart:?}");
+            assert!((bea - kart).length() < 10.0, "{bea:?} {kart:?}");
+        }
+    }
+}
+
+#[test]
 fn a_welded_crate_is_the_nearest_players_to_move() {
     let mut g = Game::new(&["Bea"]);
     g.tell("workspace.Bea:PivotTo(CFrame.new(12, 3, 18))");

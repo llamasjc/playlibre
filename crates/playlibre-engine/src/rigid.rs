@@ -478,6 +478,7 @@ type Ignored<'a> = (&'a HashSet<(InstanceId, InstanceId)>, &'a HashSet<(Instance
 /// pass through each other.
 struct Filter<'a> {
     ignored: Ignored<'a>,
+    riders: &'a HashSet<(InstanceId, InstanceId)>,
     groups: &'a crate::physics::Groups,
     parts: &'a HashMap<InstanceId, Entry>,
     /// Touching pairs let through so far this step.
@@ -504,6 +505,16 @@ impl PhysicsHooks for Filter<'_> {
         }
         if self.groups.apart(a, b) {
             return None;
+        }
+        if !self.riders.is_empty() {
+            let root = |h: Option<RigidBodyHandle>| {
+                h.map(|h| InstanceId::from_bits(context.bodies[h].user_data as u64))
+            };
+            if let (Some(a), Some(b)) = (root(context.rigid_body1), root(context.rigid_body2))
+                && (self.riders.contains(&(a, b)) || self.riders.contains(&(b, a)))
+            {
+                return None;
+            }
         }
         if self.pairs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MOST_CONTACT_PAIRS {
             return None;
@@ -870,6 +881,7 @@ impl Rigid {
         tree: &InstanceTree,
         specs: &[Spec],
         ignored: Ignored<'_>,
+        riders: &HashSet<(InstanceId, InstanceId)>,
         groups: &crate::physics::Groups,
         velocities: &mut HashMap<InstanceId, Vec3>,
         spins: &mut HashMap<InstanceId, Vec3>,
@@ -1110,7 +1122,7 @@ impl Rigid {
         self.world.integration_parameters.dt = dt / slices as f32;
         #[cfg(not(target_arch = "wasm32"))]
         self.world.set_thread_pool(threads_for(specs.iter().filter(|s| s.role == Role::Dynamic).count()));
-        let filter = Filter { ignored, groups, parts: &self.parts, pairs: Default::default() };
+        let filter = Filter { ignored, riders, groups, parts: &self.parts, pairs: Default::default() };
         for k in 1..=slices {
             filter.pairs.store(0, std::sync::atomic::Ordering::Relaxed);
             let t = k as f32 / slices as f32;

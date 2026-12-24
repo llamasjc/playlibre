@@ -1612,6 +1612,8 @@ pub(crate) struct Joined {
     /// had those parts and the body's own.
     along: HashSet<InstanceId>,
     heard: HashMap<InstanceId, crate::weld::Heard>,
+    /// The loose part our character stands on, or jumped from and is still over.
+    on: Option<InstanceId>,
     /// The latest of the host's teleports of our character we have taken.
     teleports: u64,
     /// The host's recent moves of each part that moves, drawn a little
@@ -4062,6 +4064,7 @@ impl Joined {
                 return false;
             }
             let Some((pos, orientation, forget)) = track.sample(moment, delay) else { return false };
+            track.before = track.drawn;
             if (pos, orientation) != (at, turn) || track.drawn.is_none() {
                 let _ = tree.set_pose(*id, pos, orientation);
                 // As the tree keeps it (it may round).
@@ -4406,6 +4409,7 @@ impl PlaySession {
             along: HashSet::new(),
             heard: HashMap::new(),
             teleports: 0,
+            on: None,
             glide: HashMap::new(),
             timeline: crate::smooth::Timeline::default(),
             inbox: VecDeque::new(),
@@ -5238,7 +5242,7 @@ impl PlaySession {
                             peer.warps = peer.warps.max(warps);
                         }
                         self.welds.note_new(&tree.borrow());
-                        self.remote_move(index, &message);
+                        self.remote_move(index, &message, now);
                     }
                     "pm" => {
                         if let Some(n) = message.get("n").and_then(Json::as_u64) {
@@ -6114,7 +6118,7 @@ impl PlaySession {
                 self.physics.set_assemblies(others, []);
             }
             self.move_given(&joined, &mut t, dt, ticks);
-            self.push_local_parts(&mut joined, &t, None, ticks);
+            self.push_local_parts(&mut joined, &mut t, None, ticks);
             self.physics.hear_touches([]);
             self.physics.step(&mut t, dt);
             self.welds.put_given(&mut t);
@@ -6280,7 +6284,7 @@ impl PlaySession {
     /// A joined computer saying where its character went. A move further
     /// than the character could have gone is refused: the character stays,
     /// and the teleport returned puts it back on that computer too.
-    fn remote_move(&mut self, index: usize, message: &Json) {
+    fn remote_move(&mut self, index: usize, message: &Json, now: Instant) {
         let tree = self.runtime.tree().clone();
         let avatar = &self.avatars[index];
         let Some(c) = avatar.character else { return };
@@ -6297,6 +6301,9 @@ impl PlaySession {
         let vel =
             vec3_from(message.get("vel")).filter(|v| [v.x, v.y, v.z].iter().all(|v| v.abs() <= MAX_COORD));
         let yaw = message.get("yaw").and_then(Json::as_f64).filter(|y| y.is_finite()).unwrap_or(0.0) as f32;
+        let on = message.get("part").and_then(Json::as_u64).zip(vec3_from(message.get("at")));
+        let on = on.map(|(part, at)| (InstanceId::from_bits(part), at));
+        let pos = self.avatars[index].ride.put(&tree.borrow(), pos, on, now);
         {
             let mut t = tree.borrow_mut();
             let _ = t.set(c.root, Property::Position, PropertyValue::Vec3(pos));
@@ -6653,14 +6660,20 @@ impl PlaySession {
     fn push_local_parts(
         &mut self,
         joined: &mut Joined,
-        t: &InstanceTree,
+        t: &mut InstanceTree,
         own: Option<InstanceId>,
         ticks: bool,
     ) {
+        let mut belts = Vec::new();
         for (id, request) in self.runtime.take_velocity_requests() {
             let ours = !joined.back.contains_key(&id)
                 || joined.drives.contains(&id)
                 || own.is_some_and(|m| t.is_descendant_of(id, m).unwrap_or(false));
+            let root = self.welds.assembly_root(t, id);
+            if t.get_bool(root, Property::Anchored) == Some(true) {
+                belts.extend([id, root].map(|part| (part, request)));
+                continue;
+            }
             let id = self.moved_by(t, id);
             if !ours || t.get_bool(id, Property::Anchored) != Some(false) {
                 continue;
@@ -6672,6 +6685,17 @@ impl PlaySession {
                     self.physics.set_velocity(id, v);
                 }
                 playlibre_script::VelocityRequest::Spin(spin) => self.physics.set_angular_velocity(id, spin),
+            }
+        }
+        for (part, request) in belts {
+            match request {
+                playlibre_script::VelocityRequest::Set(v) => {
+                    self.physics.set_belt(t, part, playlibre_script::names::BELT, v);
+                }
+                playlibre_script::VelocityRequest::Spin(v) => {
+                    self.physics.set_belt(t, part, playlibre_script::names::BELT_SPIN, v);
+                }
+                playlibre_script::VelocityRequest::Add(_) => {}
             }
         }
         if ticks {
@@ -6801,6 +6825,21 @@ impl PlaySession {
         self.physics.set_assemblies(others, theirs);
     }
 
+    /// Has the part the host moves under `root`, our own character's, carry it along.
+    fn ride(&mut self, joined: &Joined, t: &InstanceTree, root: InstanceId, dt: f32) {
+        let Some(part) = self.physics.standing_on(root) else { return };
+        let Some(at) = t.get_vec3(root, Property::Position) else { return };
+        let base = self.welds.assembly_root(t, part);
+        let v = if t.get_bool(base, Property::Anchored) == Some(true) {
+            self.physics.surface_velocity(t, base, at)
+        } else if let Some(track) = joined.glide.get(&part) {
+            if in_body(t, part) { Vec3::ZERO } else { track.carries(at, dt) }
+        } else {
+            return;
+        };
+        self.physics.set_ground(root, v);
+    }
+
     fn move_own_character(
         &mut self,
         joined: &mut Joined,
@@ -6869,12 +6908,14 @@ impl PlaySession {
                     self.carry_others(joined, &t, c, held);
                 }
                 self.move_given(joined, &mut t, dt, ticks);
-                self.push_local_parts(joined, &t, Some(c.model), ticks);
+                self.push_local_parts(joined, &mut t, Some(c.model), ticks);
+                self.ride(joined, &t, c.root, dt);
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
                 self.physics.hear_touches([]);
                 self.physics.set_own(Some(c.root));
                 self.physics.step(&mut t, dt);
+                self.ride(joined, &t, c.root, dt);
             }
             owning
         };
@@ -6931,8 +6972,16 @@ impl PlaySession {
         }
         joined.moves += 1;
         joined.warps += u64::from(warped);
+        if let Some(part) = self.physics.standing_on(c.root) {
+            joined.on = Some(part);
+        }
+        let at = joined.on.and_then(|part| crate::ride::spot_on(&tree.borrow(), part, pos));
+        joined.on = joined.on.filter(|_| at.is_some());
+        let part = joined.on.and_then(|part| joined.back.get(&part));
         let message = json!({
             "t": "move",
+            "part": part,
+            "at": at.map(|p| [p.x, p.y, p.z]),
             "m": model,
             "seq": joined.teleports,
             "n": joined.moves,

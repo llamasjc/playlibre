@@ -592,6 +592,12 @@ impl Welds {
         self.joints = Some(joints);
     }
 
+    /// The root of the assembly `part` is in, as of the last [`pose_joints`](Self::pose_joints).
+    pub(crate) fn assembly_root(&self, tree: &InstanceTree, part: InstanceId) -> InstanceId {
+        let group = self.joints.as_ref().and_then(|j| Some(&j.groups[*j.group_of.get(&part)?]));
+        group.map_or(part, |parts| root_of(tree, parts))
+    }
+
     /// Works out the assemblies, notes where each carried part sits on its
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.

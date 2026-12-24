@@ -834,3 +834,39 @@ fn people_get_up_a_steep_slope_no_faster_than_they_walk() {
         );
     }
 }
+
+#[test]
+fn people_stay_standing_on_a_platform_going_down() {
+    person(
+        CharacterInput::default(),
+        &[
+            (
+                r#"
+            local lift = part("Lift", Vector3.new(0, 200, 0), Vector3.new(20, 2, 20), true)
+            G.move = make("LinearVelocity", { Attachment0 = attach(lift), MaxForce = math.huge }, lift)
+            G.turn = make("AngularVelocity", { Attachment0 = attach(lift), MaxTorque = math.huge }, lift)
+            "#,
+                2,
+            ),
+            (&hero("hero:PivotTo(CFrame.new(0, 204, 0))"), 60),
+            (
+                &hero(
+                    r#"
+            G.Lift.Anchored = false
+            G.move.VectorVelocity = Y * -15
+            task.wait(0.5)
+            local gap = root.Position.Y - G.Lift.Position.Y
+            for _ = 1, 60 do
+                task.wait()
+                near("height", root.Position.Y - G.Lift.Position.Y, gap, 0.1)
+                same("floor", hum.FloorMaterial, G.Lift.Material)
+            end
+            G.done = true
+            "#,
+                ),
+                120,
+            ),
+            ("same('done', G.done, true)", 1),
+        ],
+    );
+}

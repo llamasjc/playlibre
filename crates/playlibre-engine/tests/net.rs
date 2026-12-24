@@ -2147,3 +2147,157 @@ fn a_joined_players_click_reaches_its_own_scripts_and_the_hosts() {
     assert_eq!(there, ["host heard Bea"]);
     assert_eq!(here, ["home heard Bea"], "once, by its own scripts");
 }
+
+const RAFT: &str = r#"
+    local raft = Instance.new("Part")
+    raft.Name = "Raft"
+    raft.Size = Vector3.new(14, 2, 14)
+    raft.Position = Vector3.new(0, 60, 0)
+    raft.Anchored = true
+    raft.Parent = workspace
+    local at = Instance.new("Attachment", raft)
+    local move = Instance.new("LinearVelocity")
+    move.Attachment0 = at
+    move.MaxForce = math.huge
+    move.VectorVelocity = Vector3.zero
+    move.Parent = raft
+    local turn = Instance.new("AngularVelocity")
+    turn.Attachment0 = at
+    turn.MaxTorque = math.huge
+    turn.AngularVelocity = Vector3.zero
+    turn.Parent = raft
+    game.Players.PlayerAdded:Connect(function(player)
+        local char = player.Character or player.CharacterAdded:Wait()
+        task.wait(0.3)
+        char:PivotTo(CFrame.new(3, 64.5, 0))
+        task.wait(0.7)
+        raft.Anchored = false
+        raft:SetNetworkOwner(nil)
+        raft:SetAttribute("Going", true)
+        GO
+    end)
+"#;
+
+/// Rides the raft for `seconds`: where the guest was on it after each step, and how far it went.
+fn ride(go: &str, seconds: f32) -> (Vec<Vec3>, Vec3, PlaySession, PlaySession) {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0));
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(&mut tree, ClassKind::Script, sss, "Raft", &RAFT.replace("GO", go));
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let raft = |s: &PlaySession| {
+        let t = s.runtime().tree().borrow();
+        let raft = t.find_first_child(t.workspace(), "Raft").ok().flatten()?;
+        let going = t.get_attribute(raft, "Going").ok().flatten().is_some();
+        let turn = playlibre_instance::Rotation::from_orientation(t.get_vec3(raft, Property::Orientation)?);
+        Some((t.get_vec3(raft, Property::Position)?, turn, going))
+    };
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        raft(g).is_some_and(|r| r.2) && g.character().is_some()
+    });
+    let began = raft(&guest).unwrap().0;
+    let mut spots = Vec::new();
+    for _ in 0..(seconds / DT) as usize {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let (at, turn, _) = raft(&guest).unwrap();
+        let c = guest.character().unwrap();
+        let root = guest.runtime().tree().borrow().get_vec3(c.root, Property::Position).unwrap();
+        spots.push(turn.transpose().apply(root - at));
+    }
+    let went = raft(&guest).unwrap().0 - began;
+    (spots, went, host, guest)
+}
+
+fn from_raft(s: &PlaySession) -> Option<Vec3> {
+    let t = s.runtime().tree().borrow();
+    let raft = t.find_first_child(t.workspace(), "Raft").ok().flatten()?;
+    let parts = t.descendants_of_class(t.workspace(), ClassKind::Part);
+    let root = parts.into_iter().find(|p| t.name(*p) == Ok("HumanoidRootPart"))?;
+    Some(t.get_vec3(root, Property::Position)? - t.get_vec3(raft, Property::Position)?)
+}
+
+fn furthest(spots: &[Vec3]) -> f32 {
+    // (They slip a little as it sets off.)
+    let spots = &spots[30..];
+    spots.iter().map(|s| (*s - spots[0]).length()).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_joined_player_goes_along_with_a_moving_platform() {
+    for (velocity, far) in [("30, 0, 0", 90.0), ("0, 12, 0", 36.0), ("8, -12, 0", 40.0)] {
+        let (spots, went, host, guest) = ride(&format!("move.VectorVelocity = Vector3.new({velocity})"), 4.0);
+        assert!(went.length() > far, "{velocity}: the raft went {went:?}");
+        assert!(furthest(&spots) < 0.3, "{velocity}: slid {} {spots:?}", furthest(&spots));
+        // The host has them on the same spot, though the guest sees the raft late.
+        let [here, there] = [&guest, &host].map(|s| from_raft(s).unwrap());
+        assert!((here - there).length() < 0.5, "{velocity}: {here:?} on the host {there:?}");
+    }
+}
+
+#[test]
+fn a_joined_player_goes_round_with_a_turning_platform() {
+    let (spots, ..) = ride("turn.AngularVelocity = Vector3.new(0, 2, 0)", 4.0);
+    assert!(furthest(&spots) < 0.3, "slid {} {spots:?}", furthest(&spots));
+}
+
+#[test]
+fn the_host_lets_a_joined_player_ride_a_fast_platform() {
+    let (spots, went, host, guest) =
+        ride("for v = 1, 240, 2 do move.VectorVelocity = Vector3.new(v, 0, 0) task.wait() end", 6.0);
+    assert!(went.x > 600.0, "{went:?}");
+    assert!(furthest(&spots) < 0.5, "slid {} {spots:?}", furthest(&spots));
+    let [here, there] = [&guest, &host].map(|s| from_raft(s).unwrap());
+    assert!((here - there).length() < 0.5, "{here:?} on the host {there:?}");
+}
+
+#[test]
+fn a_local_script_makes_an_anchored_part_a_conveyor_for_its_player() {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(400.0, 1.0, 400.0));
+    let scripts = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        scripts,
+        "Belt",
+        r#"
+        local floor = workspace:WaitForChild("Floor")
+        local char = game.Players.LocalPlayer.Character or game.Players.LocalPlayer.CharacterAdded:Wait()
+        local root = char:WaitForChild("HumanoidRootPart")
+        task.wait(1)
+        floor.AssemblyLinearVelocity = Vector3.new(10, 0, 0)
+        task.wait(0.5)
+        local from = root.Position.X
+        task.wait(1)
+        print(("carried %d at %d"):format(math.round((root.Position.X - from) / 2), floor.AssemblyLinearVelocity.X))
+        floor.AssemblyLinearVelocity = Vector3.zero
+        task.wait(0.5)
+        from = root.Position.X
+        task.wait(0.5)
+        print(("carried %d"):format(math.round(root.Position.X - from)))
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..900 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        seen.extend(printed(&mut guest).into_iter().filter(|t| t.starts_with("carried")));
+        if seen.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(seen, ["carried 5 at 10", "carried 0"]);
+}

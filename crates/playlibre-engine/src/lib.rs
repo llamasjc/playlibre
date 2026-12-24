@@ -82,6 +82,7 @@ mod rehearse;
 mod rep;
 pub mod replay;
 mod rewind;
+mod ride;
 mod rigid;
 #[cfg(feature = "view")]
 mod schedules;
