@@ -159,6 +159,32 @@ fn older_globals_and_defer_still_work() {
 }
 
 #[test]
+fn kept_and_dropped_delays_both_run() {
+    let rt = runtime_with_player();
+    run(
+        &rt,
+        r#"
+        task.defer(print, "dropped")
+        local kept = task.defer(print, "kept")
+        print(type(kept), coroutine.status(kept))
+        local cancelled = task.delay(0, print, "cancelled")
+        task.cancel(cancelled)
+        task.delay(0.1, function() task.wait(0.1) print("waited") end)
+        local function returned() return task.defer(print, "returned") end
+        print(type(returned()))
+        for i = 1, 3 do task.defer(function() print("loop", i, coroutine.isyieldable()) end) end
+        "#,
+    );
+    assert_eq!(printed(&rt), ["thread suspended", "thread"]);
+    rt.step(0.05);
+    assert_eq!(printed(&rt), ["dropped", "kept", "returned", "loop 1 true", "loop 2 true", "loop 3 true"]);
+    for _ in 0..5 {
+        rt.step(0.05);
+    }
+    assert_eq!(printed(&rt), ["waited"]);
+}
+
+#[test]
 fn vector_and_colour_helpers() {
     let rt = runtime_with_player();
     run(

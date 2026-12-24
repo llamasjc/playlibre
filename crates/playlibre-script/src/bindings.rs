@@ -321,8 +321,14 @@ impl Connections {
 }
 
 /// A thread paused by `task.wait` or scheduled by `task.delay`.
+enum Waiter {
+    Thread(Thread),
+    /// A delay whose thread nobody kept: a spare thread runs it when due.
+    Call(Function),
+}
+
 struct Waiting {
-    thread: Thread,
+    thread: Waiter,
     resume_at: f64,
     since: f64,
     /// `None`: resume with the elapsed time (a wait). `Some`: resume with these (a delay).
@@ -448,6 +454,8 @@ pub(crate) struct Host {
     leftovers: Cell<Leftovers>,
     /// Where each instance's one userdata is.
     pub(crate) objects: Rc<Objects>,
+    /// Instances destroyed since the collector last caught up with them.
+    destroyed_since: Cell<usize>,
     pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
@@ -780,7 +788,7 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
     });
     let now = host.clock.get();
     host.waiting.borrow_mut().push(Waiting {
-        thread,
+        thread: Waiter::Thread(thread),
         resume_at: now + seconds.unwrap_or(0.0).max(0.0),
         since: now,
         args: None,
@@ -854,35 +862,82 @@ fn spawn_named(
     script: &Rc<str>,
     owner: Option<InstanceId>,
 ) -> mlua::Result<()> {
-    // Threads that ran to the end are reused: making a new one for every
-    // event handler was most of what firing an event cost.
-    let reused = host(lua).spare_threads.borrow_mut().pop();
-    let thread = match reused {
-        Some(thread) if thread.reset_with(func).is_ok() => thread,
-        _ => lua.create_thread(func.clone())?,
-    };
+    let thread = spare_thread(lua, func)?;
     match resume_returning(lua, thread.clone(), args, script, owner) {
         Err(err) => host(lua).errors.borrow_mut().push(err),
-        Ok(Some(_)) => {
-            let host = host(lua);
-            let mut spare = host.spare_threads.borrow_mut();
-            if spare.len() < 64 {
-                spare.push(thread);
-            }
-        }
+        Ok(Some(_)) => keep_spare(lua, thread),
         Ok(None) => {}
     }
     Ok(())
 }
 
-/// Makes a thread that runs `func` with `args` in `seconds`.
-fn run_later(lua: &Lua, seconds: f64, func: Function, args: Variadic<Value>) -> mlua::Result<Thread> {
-    let thread = lua.create_thread(func)?;
+/// A thread for `func`: threads that ran to the end are reused, as making a
+/// new one for every event handler was most of what firing an event cost.
+fn spare_thread(lua: &Lua, func: &Function) -> mlua::Result<Thread> {
+    let reused = host(lua).spare_threads.borrow_mut().pop();
+    match reused {
+        Some(thread) if thread.reset_with(func).is_ok() => Ok(thread),
+        _ => lua.create_thread(func.clone()),
+    }
+}
+
+fn keep_spare(lua: &Lua, thread: Thread) {
+    let host = host(lua);
+    let mut spare = host.spare_threads.borrow_mut();
+    if spare.len() < 64 {
+        spare.push(thread);
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C-unwind" {
+    fn lua_resultswanted(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C-unwind" fn call_by_use(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    use mlua::ffi;
+    unsafe {
+        let args = ffi::lua_gettop(state);
+        let pick = if lua_resultswanted(state) == 0 { 2 } else { 1 };
+        ffi::luaL_checkstack(state, 1, std::ptr::null());
+        ffi::lua_pushvalue(state, ffi::lua_upvalueindex(pick));
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, args, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
+/// Calls `dropped` when the caller drops the result, else `kept`.
+#[allow(unsafe_code)]
+fn by_use(lua: &Lua, kept: Function, dropped: Function) -> mlua::Result<Function> {
+    use mlua::ffi;
+    unsafe {
+        lua.exec_raw((kept, dropped), |state| {
+            ffi::lua_pushcclosurek(state, call_by_use, std::ptr::null(), 2, None);
+        })
+    }
+}
+
+/// Runs `func` with `args` in `seconds`; `quiet` when the caller drops the thread.
+fn run_later(
+    lua: &Lua,
+    seconds: f64,
+    func: Function,
+    args: Variadic<Value>,
+    quiet: bool,
+) -> mlua::Result<Option<Thread>> {
+    let (waiter, thread) = if quiet {
+        (Waiter::Call(func), None)
+    } else {
+        let thread = lua.create_thread(func)?;
+        (Waiter::Thread(thread.clone()), Some(thread))
+    };
     let host = host(lua);
     let now = host.clock.get();
     let script = host.current_script.borrow().clone();
     host.waiting.borrow_mut().push(Waiting {
-        thread: thread.clone(),
+        thread: waiter,
         resume_at: now + seconds.max(0.0),
         since: now,
         args: Some(args.into()),
@@ -1439,8 +1494,11 @@ pub(crate) fn waiting_report(lua: &Lua) -> Vec<crate::WaitingThread> {
         lua.globals().get::<Table>("debug").ok().and_then(|d| d.get::<Function>("traceback").ok());
     let mut out: Vec<crate::WaitingThread> = Vec::new();
     for w in host.waiting.borrow().iter() {
-        let trace =
-            traceback.as_ref().and_then(|tb| tb.call::<String>((w.thread.clone(),)).ok()).unwrap_or_default();
+        let trace = match &w.thread {
+            Waiter::Thread(t) => traceback.as_ref().and_then(|tb| tb.call::<String>((t.clone(),)).ok()),
+            Waiter::Call(_) => None,
+        }
+        .unwrap_or_default();
         let trace = trace
             .lines()
             .map(str::trim)
@@ -3355,6 +3413,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         memory_limit: Cell::new(crate::device_memory_limit()),
         collect_at: Cell::new(None),
         leftovers: Cell::default(),
+        destroyed_since: Cell::new(0),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
         next_tween: Cell::new(1),
         inputs_down: shares.inputs_down,
@@ -3494,19 +3553,19 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             Ok(thread)
         })?,
     )?;
-    task_lib.set(
-        names::task::DELAY,
-        lua.create_function(|lua, (seconds, func, args): (f64, Function, Variadic<Value>)| {
-            run_later(lua, seconds, func, args)
-        })?,
-    )?;
+    let delay = |quiet| {
+        lua.create_function(move |lua, (seconds, func, args): (f64, Function, Variadic<Value>)| {
+            run_later(lua, seconds, func, args, quiet)
+        })
+    };
+    task_lib.set(names::task::DELAY, by_use(lua, delay(false)?, delay(true)?)?)?;
     // Deferred: runs at the next step, like a zero-second delay.
-    task_lib.set(
-        names::task::DEFER,
-        lua.create_function(|lua, (func, args): (Function, Variadic<Value>)| {
-            run_later(lua, 0.0, func, args)
-        })?,
-    )?;
+    let defer = |quiet| {
+        lua.create_function(move |lua, (func, args): (Function, Variadic<Value>)| {
+            run_later(lua, 0.0, func, args, quiet)
+        })
+    };
+    task_lib.set(names::task::DEFER, by_use(lua, defer(false)?, defer(true)?)?)?;
     // Actor messages and the SharedTable registry go through Rust: they
     // reach every VM (see crate::lanes).
     task_lib.set(
@@ -3548,7 +3607,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                     None => (host.current_script.borrow().clone(), host.current_owner.get()),
                 };
                 host.waiting.borrow_mut().push(Waiting {
-                    thread: thread.clone(),
+                    thread: Waiter::Thread(thread.clone()),
                     resume_at: now,
                     since: now,
                     args: Some(args.into_iter().collect()),
@@ -3564,7 +3623,10 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     task_lib.set(
         names::task::CANCEL,
         lua.create_function(|lua, thread: Thread| {
-            host(lua).waiting.borrow_mut().retain(|w| w.thread != thread);
+            host(lua)
+                .waiting
+                .borrow_mut()
+                .retain(|w| !matches!(&w.thread, Waiter::Thread(t) if *t == thread));
             Ok(())
         })?,
     )?;
@@ -4263,9 +4325,29 @@ fn clear_leftovers(lua: &Lua) {
     host.leftovers.set(state);
 }
 
+const DESTROYED_STEP: usize = 256;
+
+/// Counts each destroyed instance as a kilobyte of script garbage.
+#[allow(unsafe_code)]
+fn collect_destroyed(lua: &Lua) {
+    let host = host(lua);
+    let owed = host.destroyed_since.get();
+    if owed == 0 {
+        return;
+    }
+    let now = owed.min(DESTROYED_STEP);
+    host.destroyed_since.set(owed - now);
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |state| {
+            mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSTEP, now as std::ffi::c_int);
+        });
+    }
+}
+
 pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     keep_in_limit(lua);
     clear_leftovers(lua);
+    collect_destroyed(lua);
     {
         let host = host(lua);
         let tree = host.tree.borrow();
@@ -4327,7 +4409,10 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     let mut debt = host(lua).heavy_debt.get().saturating_sub(share);
     let mut clock = budget_start;
     for w in due {
-        let key = w.thread.to_pointer() as usize;
+        let key = match &w.thread {
+            Waiter::Thread(t) => t.to_pointer(),
+            Waiter::Call(f) => f.to_pointer(),
+        } as usize;
         let expected = {
             let host = host(lua);
             let known = host.thread_cost.borrow().get(&key).copied();
@@ -4357,8 +4442,22 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
                 Some(args) => args.into_iter().collect(),
                 None => std::iter::once(Value::Number(now - w.since)).collect(),
             };
+            let made = match w.thread {
+                Waiter::Thread(t) => Ok(t),
+                Waiter::Call(f) => lua.create_thread(f),
+            };
+            let thread = match made {
+                Ok(t) => t,
+                Err(err) => {
+                    host(lua)
+                        .errors
+                        .borrow_mut()
+                        .push(ScriptError { script: w.script.to_string(), message: err.to_string() });
+                    continue;
+                }
+            };
             host(lua).lanes.parallel.borrow_mut().push(crate::lanes::Job {
-                thread: w.thread,
+                thread,
                 args,
                 script: w.script,
                 owner: w.owner,
@@ -4367,20 +4466,36 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             });
             continue;
         }
-        let thread = w.thread.clone();
+        let (made, spare) = match w.thread {
+            Waiter::Thread(t) => (Ok(t), false),
+            Waiter::Call(f) => (spare_thread(lua, &f), true),
+        };
+        let thread = match made {
+            Ok(t) => t,
+            Err(err) => {
+                host(lua)
+                    .errors
+                    .borrow_mut()
+                    .push(ScriptError { script: w.script.to_string(), message: err.to_string() });
+                continue;
+            }
+        };
         let args: MultiValue = match w.args {
             Some(args) => args.into_iter().collect(),
             None => std::iter::once(Value::Number(now - w.since)).collect(),
         };
-        if let Some(err) = resume(lua, w.thread, args, &w.script, w.owner) {
-            host(lua).errors.borrow_mut().push(err);
-        }
+        let failed = resume(lua, thread.clone(), args, &w.script, w.owner);
         let took;
         (clock, took) = host(lua).last_resume.get();
         if thread.is_resumable() {
-            host(lua).thread_cost.borrow_mut().insert(key, took);
+            host(lua).thread_cost.borrow_mut().insert(thread.to_pointer() as usize, took);
         } else {
             host(lua).thread_cost.borrow_mut().remove(&key);
+        }
+        match failed {
+            Some(err) => host(lua).errors.borrow_mut().push(err),
+            None if spare && thread.is_finished() => keep_spare(lua, thread),
+            None => {}
         }
         ran_heavy |= took > HEAVY_RESUME;
         if heavy || took > HEAVY_RESUME {
@@ -4470,6 +4585,7 @@ fn forget_destroyed(lua: &Lua, changes: &[Change]) {
     if dead.is_empty() {
         return;
     }
+    host(lua).destroyed_since.set(host(lua).destroyed_since.get() + dead.len());
     let gone: Vec<Connection> = {
         let mut connections = host(lua).connections.borrow_mut();
         let mut gone = Vec::new();

@@ -25,3 +25,8 @@ extern "C" void lua_gcdump(lua_State* L, void* file, const char* (*categoryName)
 {
     luaC_dump(L, file, categoryName);
 }
+
+extern "C" int lua_resultswanted(lua_State* L)
+{
+    return L->ci->nresults;
+}
