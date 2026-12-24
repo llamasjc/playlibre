@@ -16,7 +16,7 @@ ryu = "1"
 foldhash.workspace = true
 # Short names kept inside each instance instead of in memory of their own.
 compact_str = "0.9"
-smallvec = "1"
+smallvec = { version = "1", features = ["union"] }
 triomphe = { version = "0.1.17", default-features = false }
 
 [lints]

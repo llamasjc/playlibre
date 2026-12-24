@@ -784,7 +784,10 @@ type CellRange = ((i32, i32, i32), (i32, i32, i32));
 
 /// The cells in blocks of 8x8x8, so growing never rehashes every cell.
 #[derive(Debug, Default, Clone)]
-struct Grid(foldhash::HashMap<(i32, i32, i32), foldhash::HashMap<u16, Vec<InstanceId>>>);
+struct Grid(foldhash::HashMap<(i32, i32, i32), foldhash::HashMap<u16, Cell>>);
+
+/// The parts in one cell: most cells hold one or two.
+type Cell = smallvec::SmallVec<[InstanceId; 2]>;
 
 /// Where each part was put, looked up by its place in the tree, in pages so
 /// growing never copies every part (and a hole in the ids costs little).
@@ -887,7 +890,7 @@ impl Grid {
     }
 
     #[inline(always)]
-    fn get(&self, cell: &(i32, i32, i32)) -> Option<&Vec<InstanceId>> {
+    fn get(&self, cell: &(i32, i32, i32)) -> Option<&Cell> {
         let (block, at) = Self::split(*cell);
         self.0.get(&block)?.get(&at)
     }
