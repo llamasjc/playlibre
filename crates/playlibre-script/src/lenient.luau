@@ -3121,9 +3121,11 @@ add(methods, "RunService", {
 		render_order += 1
 		render_steps[name] = { name = name, priority = tonumber(priority) or 0, order = render_order, fn = fn }
 		render_list = nil
+		L.render_steps_bound(true)
 	end,
 	UnbindFromRenderStep = function(_, name)
 		render_steps[name] = nil
+		L.render_steps_bound(next(render_steps) ~= nil)
 		render_list = nil
 	end,
 	IsRunMode = function()
@@ -4139,6 +4141,10 @@ end
 -- them back works); once a frame, changed ones go to the renderer, which
 -- shows them where an image's ImageContent names them.
 local dirty_editables = {} -- key -> function that sends the pixels
+local function mark_dirty(key, send)
+	dirty_editables[key] = send
+	L.picture_drawn()
+end
 function L.flush_editables()
 	if next(dirty_editables) == nil then
 		return
@@ -4186,7 +4192,7 @@ function editable_image(size)
 		if gone then
 			error("the EditableImage was destroyed", 3)
 		end
-		dirty_editables[key] = send
+		mark_dirty(key, send)
 	end
 	local function rect(pos, sz)
 		local x0, y0 = math.max(0, math.floor(pos.X)), math.max(0, math.floor(pos.Y))
@@ -4209,7 +4215,7 @@ function editable_image(size)
 		methods = {
 			Destroy = function()
 				gone = true
-				dirty_editables[key] = send
+				mark_dirty(key, send)
 			end,
 			WritePixelsBuffer = function(_, pos, sz, buf)
 				check()
@@ -10549,11 +10555,16 @@ do
 		return true
 	end
 
+	-- (Asked every frame: the name is only worked out for another value.)
+	local behavior, behavior_name = nil, "Default"
 	function L.mouse_behavior()
 		local uis = store[UIS]
 		local v = uis and uis.values.MouseBehavior
-		local name = v ~= nil and string.match(tostring(v), "([^%.]+)$") or "Default"
-		return name, not (uis and uis.values.MouseIconEnabled == false)
+		if v ~= behavior then
+			behavior = v
+			behavior_name = v ~= nil and string.match(tostring(v), "([^%.]+)$") or "Default"
+		end
+		return behavior_name, not (uis and uis.values.MouseIconEnabled == false)
 	end
 end
 

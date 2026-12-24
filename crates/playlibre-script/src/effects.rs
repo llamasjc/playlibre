@@ -161,6 +161,11 @@ pub(crate) fn gradient_index(
 
 /// Sets a gradient's sequence member from a sequence (its first and last
 /// keypoints) or a single value; false if `key` isn't one.
+/// Whether member `key` sets several properties of a gradient at once.
+pub(crate) fn is_gradient_end(class: ClassKind, key: &str) -> bool {
+    gradient_ends(class, key).is_some()
+}
+
 pub(crate) fn gradient_new_index(
     lua: &Lua,
     id: InstanceId,

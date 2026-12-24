@@ -46,6 +46,7 @@ mod net;
 mod parallel;
 mod pathfinding;
 pub mod precompile;
+mod quick;
 mod random_fast;
 pub mod reflection;
 mod services;

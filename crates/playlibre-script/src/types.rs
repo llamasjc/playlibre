@@ -27,6 +27,13 @@ pub(crate) fn as_cframe(value: &Value) -> Option<CFrame> {
     }
 }
 
+/// What `FuzzyEq` says of two CFrames.
+pub(crate) fn nearly(a: CFrame, b: CFrame, epsilon: Option<f32>) -> bool {
+    let e = epsilon.unwrap_or(1e-5);
+    let close = |p: Vec3, q: Vec3| (p - q).length() <= e.max(1e-5) * 10.0;
+    close(a.pos, b.pos) && close(a.rot.x, b.rot.x) && close(a.rot.y, b.rot.y) && close(a.rot.z, b.rot.z)
+}
+
 impl UserData for LuaCFrame {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         use cframe::*;
@@ -167,13 +174,7 @@ impl UserData for LuaCFrame {
         });
         methods.add_method("FuzzyEq", |_, this, (other, epsilon): (Value, Option<f32>)| {
             let o = as_cframe(&other).ok_or_else(|| err("FuzzyEq expects a CFrame"))?;
-            let e = epsilon.unwrap_or(1e-5);
-            let (a, b) = (this.0, o);
-            let close = |p: Vec3, q: Vec3| (p - q).length() <= e.max(1e-5) * 10.0;
-            Ok(close(a.pos, b.pos)
-                && close(a.rot.x, b.rot.x)
-                && close(a.rot.y, b.rot.y)
-                && close(a.rot.z, b.rot.z))
+            Ok(nearly(this.0, o, epsilon))
         });
         methods.add_method("AngleBetween", |_, this, other: Value| {
             let o = as_cframe(&other).ok_or_else(|| err("AngleBetween expects a CFrame"))?;
@@ -721,5 +722,5 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(names::globals::UDIM, udim)?;
-    Ok(())
+    crate::cframe_fast::install_makers(lua)
 }

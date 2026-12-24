@@ -107,17 +107,18 @@
     }
 
 // a slot of `t' moves without a barrier: if `t' is only marked in part, it could move from the
-// part still to be marked to the part already done
+// part still to be marked to the part already done; if `t' is weak and was looked through ahead of
+// time, the slot isn't where it was found
 #define luaC_checktablemoved(L, t, n) \
     { \
-        if (LUAU_UNLIKELY(L->global->parttable == t)) \
-            luaC_tablemoved(L, n); \
+        if (LUAU_UNLIKELY(L->global->parttable == t || L->global->weakscanned != 0)) \
+            luaC_tablemoved(L, t, n); \
     }
 
 #define luaC_checktableresized(L, t) \
     { \
-        if (LUAU_UNLIKELY(L->global->parttable == t)) \
-            luaC_tableresized(L); \
+        if (LUAU_UNLIKELY(L->global->parttable == t || L->global->weakscanned != 0)) \
+            luaC_tableresized(L, t); \
     }
 
 #define luaC_objbarrier(L, p, o) \
@@ -149,8 +150,9 @@ LUAI_FUNC void luaC_freeall(lua_State* L);
 LUAI_FUNC size_t luaC_step(lua_State* L, bool assist);
 LUAI_FUNC void luaC_fullgc(lua_State* L);
 LUAI_FUNC void luaC_upvalclosed(lua_State* L, UpVal* uv);
-LUAI_FUNC void luaC_tablemoved(lua_State* L, LuaNode* n);
-LUAI_FUNC void luaC_tableresized(lua_State* L);
+LUAI_FUNC void luaC_tablemoved(lua_State* L, LuaTable* t, LuaNode* n);
+LUAI_FUNC void luaC_tableresized(lua_State* L, LuaTable* t);
+LUAI_FUNC struct global_State::WeakScan* luaC_weakscan(global_State* g, LuaTable* t);
 LUAI_FUNC void luaC_barrierf(lua_State* L, GCObject* o, GCObject* v);
 LUAI_FUNC void luaC_barriertable(lua_State* L, LuaTable* t, GCObject* v);
 LUAI_FUNC void luaC_barrierback(lua_State* L, GCObject* o, GCObject** gclist);

@@ -677,6 +677,22 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(!matches!(waits, Ok(Some(PropertyValue::Bool(false)))))
         })?,
     )?;
+    // Whether scripts bound anything to the render step, and that one drew
+    // on a picture: with neither, the engine leaves this VM alone there.
+    layer.set(
+        "render_steps_bound",
+        lua.create_function(|lua, bound: bool| {
+            crate::bindings::host(lua).render_steps.set(bound);
+            Ok(())
+        })?,
+    )?;
+    layer.set(
+        "picture_drawn",
+        lua.create_function(|lua, ()| {
+            crate::bindings::host(lua).drawn.set(true);
+            Ok(())
+        })?,
+    )?;
     // A name for a new drawn picture, unique across every script runtime.
     layer.set("editable_key", lua.create_function(|_, ()| Ok(crate::drawn::new_key()))?)?;
     layer.set(
@@ -703,6 +719,14 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     crate::bus::add_to_layer(lua, &layer)?;
     crate::web::add_to_layer(lua, &layer)?;
     crate::styles::add_to_layer(lua, &layer)?;
+    let _ = crate::bindings::host(lua).every_step.set(EveryStep {
+        run_render_steps: layer.get("run_render_steps")?,
+        flush_editables: layer.get("flush_editables")?,
+        gui_selected: layer.get("gui_selected")?,
+        mouse_behavior: layer.get("mouse_behavior")?,
+        core_gui_enabled: layer.get("core_gui_enabled")?,
+        fire_changed: layer.get("fire_changed")?,
+    });
     lua.set_named_registry_value(LAYER_KEY, layer)?;
     lua.set_named_registry_value(GROUPS_KEY, lua.create_table()?)
 }
@@ -718,6 +742,22 @@ pub(crate) fn after_sandbox(lua: &Lua) -> mlua::Result<()> {
 
 fn layer(lua: &Lua) -> mlua::Result<Table> {
     lua.named_registry_value(LAYER_KEY)
+}
+
+/// The layer's functions the engine calls every step, kept so that they
+/// aren't looked up by name each time.
+pub(crate) struct EveryStep {
+    run_render_steps: Function,
+    flush_editables: Function,
+    gui_selected: Function,
+    mouse_behavior: Function,
+    core_gui_enabled: Function,
+    fire_changed: Function,
+}
+
+fn every_step(lua: &Lua) -> mlua::Result<&EveryStep> {
+    let kept = crate::bindings::host(lua).every_step.get();
+    kept.ok_or_else(|| mlua::Error::runtime("the script layer isn't installed"))
 }
 
 pub(crate) fn call(lua: &Lua, name: &str, args: impl mlua::IntoLuaMulti) -> mlua::Result<()> {
@@ -774,9 +814,14 @@ fn groups(lua: &Lua, class: ClassKind, other: Option<&str>) -> mlua::Result<Tabl
 /// Drops what scripts kept on destroyed instances.
 pub(crate) fn forget(lua: &Lua, ids: &[InstanceId]) {
     let keys: Vec<String> = {
-        let mut kept = crate::bindings::host(lua).lenient_keys.borrow_mut();
+        let host = crate::bindings::host(lua);
+        let mut kept = host.lenient_keys.borrow_mut();
         if kept.is_empty() {
             return;
+        }
+        let mut heard = host.fast.heard.borrow_mut();
+        if !heard.is_empty() {
+            ids.iter().for_each(|id| _ = heard.remove(id));
         }
         ids.iter().filter(|id| kept.remove(id)).map(|id| id.to_bits().to_string()).collect()
     };
@@ -886,14 +931,14 @@ pub(crate) fn index(
     let kept = crate::bindings::host(lua).tree.borrow().get_extra(id, key).ok().flatten();
     let other = (api_name != names::class_name(class)).then_some(&*api_name);
     if let Some(kept) = kept {
-        if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_)) {
+        if matches!(kept, PropertyValue::Number(_) | PropertyValue::Bool(_) | PropertyValue::Vec3(_)) {
             note_plain(lua, &api_name, key, &groups(lua, class, other)?)?;
         }
         return crate::reflection::extra_to_lua(lua, &api_name, key, kept).map(Some);
     }
     let groups = groups(lua, class, other)?;
     if let Some(found) = lookup(lua, instance_key(lua, id), Value::UserData(obj), key, groups.clone())? {
-        if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_)) {
+        if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_) | Value::Vector(_)) {
             note_plain(lua, &api_name, key, &groups)?;
         }
         return Ok(Some(found));
@@ -903,7 +948,7 @@ pub(crate) fn index(
 }
 
 /// Remembers what member `key` of `class` starts as, when it is a plain
-/// number or boolean the class database knows and the layer does nothing
+/// number, boolean or vector the class database knows and the layer does nothing
 /// more with: then it reads as what is kept on the instance or else that,
 /// without asking the layer.
 fn note_plain(lua: &Lua, class: &str, key: &str, groups: &Table) -> mlua::Result<()> {
@@ -915,6 +960,7 @@ fn note_plain(lua: &Lua, class: &str, key: &str, groups: &Table) -> mlua::Result
         Value::Boolean(b) => Some(PropertyValue::Bool(b)),
         Value::Number(n) => Some(PropertyValue::Number(n)),
         Value::Integer(n) => Some(PropertyValue::Number(n as f64)),
+        Value::Vector(v) => Some(PropertyValue::Vec3(Vec3::new(v.x(), v.y(), v.z()))),
         _ => None,
     };
     let mut start = crate::reflection::default_value(lua, class, key)?.and_then(plain);
@@ -960,6 +1006,10 @@ pub(crate) fn new_index(
             .or_else(|| crate::items::rich_from_lua(lua, &value).map(Some));
         if let Some(plain) = plain {
             let _ = host.tree.borrow_mut().set_extra(id, key, plain);
+            if in_database {
+                note_plain(lua, &api_name, key, &groups)?;
+                host.fast.note_plain_set(&api_name, key);
+            }
             fire_changed(lua, id, key)?;
             return Ok(true);
         }
@@ -1082,6 +1132,7 @@ pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Resu
     if key == "LocalTransparencyModifier" {
         crate::bindings::host(lua).fast.fade_heard.set(true);
     }
+    crate::bindings::host(lua).fast.heard.borrow_mut().insert(id);
     layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(lua, id), key))
 }
 
@@ -1100,7 +1151,18 @@ pub(crate) fn input_action_changed(lua: &Lua, object: &Value) -> mlua::Result<()
 }
 
 pub(crate) fn fire_changed(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
-    layer(lua)?.get::<Function>("fire_changed")?.call((instance_key(lua, id), key))
+    if !may_hear(crate::bindings::host(lua), id) {
+        return Ok(());
+    }
+    every_step(lua)?.fire_changed.call((instance_key(lua, id), key))
+}
+
+/// Whether anything in the layer may care that a member of `id` changed: a
+/// script asked for the event of one, or it is of a class the layer makes
+/// itself (such as input actions).
+fn may_hear(host: &crate::bindings::Host, id: InstanceId) -> bool {
+    host.tree.borrow().plain_class(id).is_none_or(|class| class == ClassKind::Other)
+        || host.fast.heard.borrow().contains(&id)
 }
 
 /// Hands the pictures scripts drew since the last call to the renderer.
@@ -1167,7 +1229,7 @@ pub(crate) fn touch_tick(lua: &Lua, time: f64) -> mlua::Result<()> {
 /// The GUI object selected for moving round with a controller (the GUI
 /// service's SelectedObject), if any.
 pub(crate) fn gui_selected(lua: &Lua) -> Option<InstanceId> {
-    let v: Value = layer(lua).and_then(|l| l.get::<Function>("gui_selected")?.call(())).ok()?;
+    let v: Value = every_step(lua).and_then(|l| l.gui_selected.call(())).ok()?;
     crate::bindings::as_instance(&v)
 }
 
@@ -1221,7 +1283,7 @@ pub(crate) fn camera_settings(lua: &Lua) -> (bool, f32, f32) {
 
 /// Whether scripts left the on-screen part `kind`, such as "Chat", on.
 pub(crate) fn core_gui_enabled(lua: &Lua, kind: &str) -> bool {
-    layer(lua).and_then(|l| l.get::<Function>("core_gui_enabled")?.call(kind)).unwrap_or(true)
+    every_step(lua).and_then(|l| l.core_gui_enabled.call(kind)).unwrap_or(true)
 }
 
 /// Whether a script may hold something of the layer's on `id`: an event of
@@ -1236,17 +1298,21 @@ pub(crate) fn mouse_icon(lua: &Lua, detectors: bool) -> Option<String> {
 }
 
 pub(crate) fn mouse_behavior(lua: &Lua) -> (String, bool) {
-    layer(lua)
-        .and_then(|l| l.get::<Function>("mouse_behavior")?.call(()))
-        .unwrap_or_else(|_| ("Default".into(), true))
+    every_step(lua).and_then(|l| l.mouse_behavior.call(())).unwrap_or_else(|_| ("Default".into(), true))
 }
 
 pub(crate) fn run_render_steps(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    layer(lua)?.get::<Function>("run_render_steps")?.call(dt)
+    if !crate::bindings::host(lua).render_steps.get() {
+        return Ok(());
+    }
+    every_step(lua)?.run_render_steps.call(dt)
 }
 
 pub(crate) fn flush_drawn(lua: &Lua) -> mlua::Result<()> {
-    layer(lua)?.get::<Function>("flush_editables")?.call(())
+    if !crate::bindings::host(lua).drawn.replace(false) {
+        return Ok(());
+    }
+    every_step(lua)?.flush_editables.call(())
 }
 
 /// Fires an object's mouse event `key` (such as `MouseButton1Down`) with

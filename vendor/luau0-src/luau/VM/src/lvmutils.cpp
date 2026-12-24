@@ -9,6 +9,7 @@
 #include "ltable.h"
 #include "lvector.h"
 #include "lgc.h"
+#include "ludata.h"
 #include "ldo.h"
 #include "lnumutils.h"
 
@@ -448,6 +449,16 @@ int luaV_lessequal(lua_State* L, const TValue* l, const TValue* r)
     return !res;
 }
 
+// PlayLibre: see lua_setquickaccess
+static LUAU_FORCEINLINE int quickkind(const global_State* g, const LuaTable* mt)
+{
+    if (mt)
+        for (int i = 0; i < LUA_QUICKKINDS; ++i)
+            if (g->quickkinds[i] == mt)
+                return i;
+    return -1;
+}
+
 int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
 {
     const TValue* tm;
@@ -468,6 +479,14 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
         return pvalue(t1) == pvalue(t2) && lightuserdatatag(t1) == lightuserdatatag(t2);
     case LUA_TUSERDATA:
     {
+        // PlayLibre: the host compares its own kinds without a call (see lua_setquickaccess)
+        global_State* g = L->global;
+        if (g->quickequal && uvalue(t1)->metatable == uvalue(t2)->metatable)
+        {
+            if (int kind = quickkind(g, uvalue(t1)->metatable); kind >= 0)
+                return g->quickequal(kind, uvalue(t1)->data, uvalue(t2)->data);
+        }
+
         tm = get_compTM(L, uvalue(t1)->metatable, uvalue(t2)->metatable, TM_EQ);
         if (!tm)
             return uvalue(t1) == uvalue(t2);
@@ -765,6 +784,139 @@ LUAU_NOINLINE void luaV_prepareFORN(lua_State* L, StkId plimit, StkId pstep, Stk
         luaG_forerror(L, plimit, "limit");
     if (!ttisnumber(pstep) && !luaV_tonumber(pstep, pstep))
         luaG_forerror(L, pstep, "step");
+}
+
+// PlayLibre: sets register `res` to what field `key` of the userdata `obj` is, if the host says so. The caller has saved the pc and
+// refreshes its base afterwards.
+bool luaV_quickget(lua_State* L, const TValue* obj, TString* key, int res)
+{
+    global_State* g = L->global;
+    int kind = ttisvector(obj) ? LUA_QUICKVECTOR : quickkind(g, uvalue(obj)->metatable);
+
+    if (kind < 0)
+        return false;
+
+    luaS_updateatom(L, key);
+
+    const void* contents = ttisvector(obj) ? static_cast<const void*>(vvalue(obj)) : uvalue(obj)->data;
+    lua_QuickValue out;
+    int type = g->quickget(g->quickhost, kind, contents, key->atom, getstr(key), key->len, &out);
+
+    switch (type)
+    {
+    case LUA_QUICK_NIL:
+        setnilvalue(&L->base[res]);
+        return true;
+
+    case LUA_QUICK_BOOLEAN:
+        setbvalue(&L->base[res], out.b);
+        return true;
+
+    case LUA_QUICK_NUMBER:
+        setnvalue(&L->base[res], out.n);
+        return true;
+
+    case LUA_QUICK_VECTOR:
+        setvvalue(L, &L->base[res], out.v[0], out.v[1], out.v[2], 0.0f);
+        return true;
+
+    case LUA_QUICK_ITEM:
+    {
+        TValue k;
+        setnvalue(&k, out.n);
+        const TValue* found = luaH_get(g->quickitems, &k);
+
+        if (!ttisuserdata(found))
+            return false;
+
+        setobj2s(L, &L->base[res], found);
+        return true;
+    }
+
+    case LUA_QUICK_FOUND:
+    {
+        Udata* found = luaU_found(L, out.ud);
+        setuvalue(L, &L->base[res], found);
+        return true;
+    }
+
+    case LUA_QUICK_STRING:
+    {
+        TString* s = luaS_newlstr(L, out.s.data, out.s.len);
+        setsvalue(L, &L->base[res], s);
+        luaC_checkGC(L);
+        return true;
+    }
+
+    case LUA_QUICK_NEW:
+    {
+        LUAU_ASSERT(out.size <= LUA_QUICKSIZE);
+        Udata* made = luaU_newudata(L, out.size + sizeof(out.dtor), UTAG_IDTOR);
+        memcpy(made->data, out.data, out.size);
+        memcpy(&made->data[0] + out.size, &out.dtor, sizeof(out.dtor));
+        made->metatable = g->quickkinds[out.kind];
+        setuvalue(L, &L->base[res], made);
+        luaC_checkGC(L);
+        return true;
+    }
+
+    default:
+        return false;
+    }
+}
+
+// PlayLibre: sets field `key` of the userdata `obj` to `val`, if the host takes it.
+bool luaV_quickset(lua_State* L, const TValue* obj, TString* key, const TValue* val)
+{
+    global_State* g = L->global;
+    const Udata* u = uvalue(obj);
+
+    // only the first kind has fields that can be set
+    if (!u->metatable || g->quickkinds[0] != u->metatable)
+        return false;
+
+    luaS_updateatom(L, key);
+
+    lua_QuickValue in;
+    in.kind = -1;
+
+    switch (ttype(val))
+    {
+    case LUA_TNIL:
+        break;
+
+    case LUA_TBOOLEAN:
+        in.b = bvalue(val);
+        break;
+
+    case LUA_TNUMBER:
+        in.n = nvalue(val);
+        break;
+
+    case LUA_TVECTOR:
+    {
+        const LUA_VECTOR_TYPE* v = vvalue(val);
+        in.v[0] = float(v[0]);
+        in.v[1] = float(v[1]);
+        in.v[2] = float(v[2]);
+        break;
+    }
+
+    case LUA_TSTRING:
+        in.s.data = svalue(val);
+        in.s.len = tsvalue(val)->len;
+        break;
+
+    case LUA_TUSERDATA:
+        in.ud = uvalue(val)->data;
+        in.kind = quickkind(g, uvalue(val)->metatable);
+        break;
+
+    default:
+        return false;
+    }
+
+    return g->quickset(g->quickhost, 0, u->data, key->atom, getstr(key), key->len, ttype(val), &in) != 0;
 }
 
 // calls a C function f with no yielding support; optionally save one resulting value to the res register

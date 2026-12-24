@@ -1279,7 +1279,7 @@ impl InstanceTree {
             }
         } else {
             let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
-            if starting_props(class)[slot].kind_name() != value.kind_name() {
+            if !starting_props(class)[slot].same_kind(&value) {
                 return Err(wrong_type(&value));
             }
             let value = match (property, value) {

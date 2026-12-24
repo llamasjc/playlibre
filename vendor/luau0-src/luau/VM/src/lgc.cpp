@@ -340,38 +340,145 @@ static const char* gettablemode(global_State* g, LuaTable* h)
     return NULL;
 }
 
+#define WEAKKEY 1
+#define WEAKVALUE 2
+
+// which sides of a table are weak
+static int weakkind(global_State* g, LuaTable* h)
+{
+    const char* modev = gettablemode(g, h);
+    if (!modev)
+        return 0;
+
+    return (strchr(modev, 'k') ? WEAKKEY : 0) | (strchr(modev, 'v') ? WEAKVALUE : 0);
+}
+
 /*
 ** A table with more slots than this is marked in pieces of this many slots, so that a collection
 ** never holds up the program for as long as it takes to look through all of a huge table.
 **
 ** Between two pieces the table is black, so barriers treat it as fully marked. Slots that move
 ** without a barrier are taken care of by luaC_tablemoved and luaC_tableresized.
+**
+** Weak tables are normally looked through twice in the atomic step: to mark what they do hold, and
+** to clear what turned out to be garbage. For a big one both are done ahead of time instead, in
+** pieces, once everything else is marked (the end of GCSpropagateagain): what it holds is marked,
+** and slots with something not marked yet are written down (`weakslots'). An object that is marked
+** stays so for the rest of the collection, so only those slots are left for the atomic step.
+**
+** After that the table is black, and in GCSpropagateagain barriers mark what scripts put in it, so
+** it holds nothing else that is unmarked. Whatever turns it gray (luaC_barrierback, a resize) has
+** the atomic step do all of it, like any weak table.
 */
 #define GC_TABLEPART 1024
 #define GC_TABLERESTARTS 2
 
+struct global_State::WeakScan* luaC_weakscan(global_State* g, LuaTable* t)
+{
+    for (int i = 0; i < g->weakscanned; i++)
+        if (g->weakscans[i].table == t)
+            return &g->weakscans[i];
+
+    return NULL;
+}
+
+// leaves a big weak table to the atomic step after all
+static void dropweakscan(global_State* g, LuaTable* h)
+{
+    if (g->parttable == h)
+        g->parttable = NULL;
+
+    if (isblack(obj2gco(h)))
+    {
+        black2gray(obj2gco(h));
+        h->gclist = g->grayagain;
+        g->grayagain = obj2gco(h);
+    }
+}
+
+// whether an object only held by a weak table may turn out to be garbage
+static bool maybegarbage(const TValue* o)
+{
+    if (!iscollectable(o))
+        return false;
+
+    if (ttisstring(o))
+    {
+        stringmark(&gcvalue(o)->ts); // strings are `values', so are never weak
+        return false;
+    }
+
+    return iswhite(gcvalue(o));
+}
+
+static bool addweakslot(global_State* g, int slot)
+{
+    if (g->weakslotsused == g->weakslotssize)
+    {
+        // not counted as the program's memory: it is kept between collections
+        int size = g->weakslotssize ? g->weakslotssize * 2 : 1024;
+        void* slots = (*g->frealloc)(g->ud, g->weakslots, g->weakslotssize * sizeof(int), size * sizeof(int));
+        if (!slots)
+            return false;
+
+        g->weakslots = (int*)slots;
+        g->weakslotssize = size;
+    }
+
+    g->weakslots[g->weakslotsused++] = slot;
+    g->weakscans[g->weakscanned - 1].count++;
+    return true;
+}
+
 static size_t marktablepart(global_State* g, int count)
 {
     LuaTable* h = g->parttable;
+    global_State::WeakScan* scan = luaC_weakscan(g, h);
+    int weak = scan ? scan->kind : 0;
     int total = h->sizearray + sizenode(h);
     int from = g->partindex;
     int to = total - from > count ? from + count : total;
 
     for (int i = from; i < to; i++)
     {
+        bool maybe = false;
+
         if (i < h->sizearray)
         {
-            markvalue(g, &h->array[i]);
-            continue;
+            if (weak & WEAKVALUE)
+                maybe = maybegarbage(&h->array[i]);
+            else
+                markvalue(g, &h->array[i]);
         }
-
-        LuaNode* n = gnode(h, i - h->sizearray);
-        if (ttisnil(gval(n)))
-            removeentry(n); // remove empty entries
         else
         {
-            markvalue(g, gkey(n));
-            markvalue(g, gval(n));
+            LuaNode* n = gnode(h, i - h->sizearray);
+            if (ttisnil(gval(n)))
+            {
+                removeentry(n); // remove empty entries
+                continue;
+            }
+
+            if (weak & WEAKKEY)
+            {
+                TValue k = {};
+                k.tt = gkey(n)->tt;
+                k.value = gkey(n)->value;
+                maybe = maybegarbage(&k);
+            }
+            else
+                markvalue(g, gkey(n));
+
+            if (weak & WEAKVALUE)
+                maybe |= maybegarbage(gval(n));
+            else
+                markvalue(g, gval(n));
+        }
+
+        if (maybe && !addweakslot(g, i))
+        {
+            dropweakscan(g, h);
+            return sizeof(LuaNode) * size_t(i - from);
         }
     }
 
@@ -382,12 +489,52 @@ static size_t marktablepart(global_State* g, int count)
     return sizeof(LuaNode) * size_t(to - from);
 }
 
-void luaC_tablemoved(lua_State* L, LuaNode* n)
+// weak tables that are looked through ahead of the atomic step
+static bool canscanweak(global_State* g, LuaTable* h)
+{
+    if (h->sizearray + sizenode(h) <= GC_TABLEPART || g->weakscanned == GC_WEAKSCANS || !weakkind(g, h))
+        return false;
+
+    // (those that get smaller when cleared, or whose metamethods are looked up anew then, are rare)
+    return !strchr(gettablemode(g, h), 's') && !(FFlag::LuauFrozenMetaButterfly && hasmetacache(h));
+}
+
+// starts with the next big weak table, if there is one left
+static bool startweakscan(global_State* g)
+{
+    LUAU_ASSERT(g->gcstate == GCSpropagateagain && !g->parttable);
+
+    for (GCObject** p = &g->weak; *p; p = &gco2h(*p)->gclist)
+    {
+        GCObject* o = *p;
+        LuaTable* h = gco2h(o);
+        if (!canscanweak(g, h))
+            continue;
+
+        *p = h->gclist;
+        gray2black(o);
+
+        global_State::WeakScan* scan = &g->weakscans[g->weakscanned++];
+        scan->table = h;
+        scan->first = g->weakslotsused;
+        scan->count = 0;
+        scan->kind = uint8_t(weakkind(g, h));
+
+        g->parttable = h;
+        g->partindex = 0;
+        g->partrestarts = 0;
+        return true;
+    }
+
+    return false;
+}
+
+void luaC_tablemoved(lua_State* L, LuaTable* t, LuaNode* n)
 {
     global_State* g = L->global;
     LUAU_ASSERT(keepinvariant(g));
 
-    if (ttisnil(gval(n)))
+    if (ttisnil(gval(n)) || (g->parttable != t && !luaC_weakscan(g, t)))
         return;
 
     if (iscollectable(gkey(n)) && iswhite(gcvalue(gkey(n))))
@@ -395,12 +542,19 @@ void luaC_tablemoved(lua_State* L, LuaNode* n)
     markvalue(g, gval(n));
 }
 
-void luaC_tableresized(lua_State* L)
+void luaC_tableresized(lua_State* L, LuaTable* t)
 {
     global_State* g = L->global;
 
-    g->partindex = 0;
-    g->partrestarts++;
+    if (luaC_weakscan(g, t))
+    {
+        dropweakscan(g, t);
+    }
+    else if (g->parttable == t)
+    {
+        g->partindex = 0;
+        g->partrestarts++;
+    }
 }
 
 static int traversetable(global_State* g, LuaTable* h)
@@ -625,6 +779,18 @@ static size_t propagatemark(global_State* g)
             g->partindex = 0;
             g->partrestarts = 0;
             return sizeof(LuaTable) + marktablepart(g, GC_TABLEPART);
+        }
+
+        // big weak tables wait until the rest is marked (see startweakscan)
+        if (g->gcstate != GCSatomic && canscanweak(g, h))
+        {
+            if (h->metatable)
+                markobject(g, cast_to(LuaTable*, h->metatable));
+
+            h->gclist = g->weak;
+            g->weak = o;
+            black2gray(o);
+            return sizeof(LuaTable);
         }
 
         if (traversetable(g, h)) // table is weak?
@@ -853,6 +1019,59 @@ static size_t cleartable(lua_State* L, GCObject* l)
     return work;
 }
 
+// makes sure that tables looked through ahead of the atomic step are still weak as they were
+static void checkweakscans(global_State* g)
+{
+    LUAU_ASSERT(!g->parttable);
+
+    for (int i = 0; i < g->weakscanned; i++)
+    {
+        LuaTable* h = g->weakscans[i].table;
+        if (g->weakscans[i].kind != weakkind(g, h))
+            dropweakscan(g, h);
+    }
+}
+
+// clears collected entries from tables looked through ahead of the atomic step
+static size_t clearweakscans(global_State* g)
+{
+    size_t work = 0;
+    for (int i = 0; i < g->weakscanned; i++)
+    {
+        global_State::WeakScan* scan = &g->weakscans[i];
+        LuaTable* h = scan->table;
+        if (!isblack(obj2gco(h)))
+            continue; // done with the other weak tables
+
+        work += sizeof(LuaTable) + sizeof(LuaNode) * scan->count;
+
+        for (int j = scan->first; j < scan->first + scan->count; j++)
+        {
+            int slot = g->weakslots[j];
+            LUAU_ASSERT(slot < h->sizearray + sizenode(h));
+
+            if (slot < h->sizearray)
+            {
+                TValue* o = &h->array[slot];
+                if (iscleared(o))
+                    setnilvalue(o);
+                continue;
+            }
+
+            LuaNode* n = gnode(h, slot - h->sizearray);
+            if (!ttisnil(gval(n)) && (iscleared(gkey(n)) || iscleared(gval(n))))
+            {
+                setnilvalue(gval(n));
+                removeentry(n);
+            }
+        }
+    }
+
+    g->weakscanned = 0;
+    g->weakslotsused = 0;
+    return work;
+}
+
 static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
 {
     switch (o->gch.tt)
@@ -1008,6 +1227,8 @@ static void markroot(lua_State* L)
     g->grayagain = NULL;
     g->weak = NULL;
     g->parttable = NULL;
+    g->weakscanned = 0;
+    g->weakslotsused = 0;
     markobject(g, g->mainthread);
     // make global table be traversed before main stack
     markobject(g, g->mainthread->gt);
@@ -1097,6 +1318,8 @@ static size_t atomic(lua_State* L)
     double currts = lua_clock();
 #endif
 
+    checkweakscans(g);
+
     // remark occasional upvalues of (maybe) dead threads
     work += remarkupvals(g);
     // traverse objects caught by write barrier and by 'remarkupvals'
@@ -1156,6 +1379,7 @@ static size_t atomic(lua_State* L)
 
     // remove collected objects from weak tables
     work += cleartable(L, g->weak);
+    work += clearweakscans(g);
     g->weak = NULL;
 
 #ifdef LUAI_GCMETRICS
@@ -1260,10 +1484,13 @@ static size_t gcstep(lua_State* L, size_t limit)
     }
     case GCSpropagateagain:
     {
-        while ((g->gray || g->parttable) && cost < limit)
+        do
         {
-            cost += propagatestep(g);
-        }
+            while ((g->gray || g->parttable) && cost < limit)
+            {
+                cost += propagatestep(g);
+            }
+        } while (!g->gray && !g->parttable && startweakscan(g));
 
         if (!g->gray && !g->parttable) // no more `gray' objects
         {
@@ -1476,6 +1703,7 @@ void luaC_fullgc(lua_State* L)
         g->grayagain = NULL;
         g->weak = NULL;
         g->parttable = NULL;
+        g->weakscanned = 0;
         g->gcstate = GCSsweep;
     }
     LUAU_ASSERT(g->gcstate == GCSpause || g->gcstate == GCSsweep);

@@ -327,6 +327,19 @@ void lua_replace(lua_State* L, int idx)
     L->top--;
 }
 
+// Pushes the userdata whose data is at `data`, found by a pointer the program kept without keeping
+// the userdata alive. It must not have been freed (its destructor tells). When the collector found
+// it to be garbage but didn't get to freeing it, it is used again, as `luaS_newlstr` does with
+// strings; its metatable must be one that is always alive.
+void lua_pushfoundudata(lua_State* L, void* data)
+{
+    Udata* u = luaU_found(L, data);
+    luaC_threadbarrier(L);
+    ensure_stack(L, 1);
+    setuvalue(L, L->top, u);
+    api_incr_top(L);
+}
+
 void lua_pushvalue(lua_State* L, int idx)
 {
     luaC_threadbarrier(L);
@@ -2188,6 +2201,25 @@ lua_Alloc lua_getallocf(lua_State* L, void** ud)
     if (ud)
         *ud = L->global->ud;
     return f;
+}
+
+void lua_setquickaccess(lua_State* L, void* host, lua_QuickGet get, lua_QuickSet set, lua_QuickEqual equal)
+{
+    api_checknelems(L, LUA_QUICKKINDS + 1);
+    global_State* g = L->global;
+    StkId base = L->top - (LUA_QUICKKINDS + 1);
+
+    for (int i = 0; i < LUA_QUICKKINDS; ++i)
+        g->quickkinds[i] = ttistable(base + i) ? hvalue(base + i) : NULL;
+
+    LUAU_ASSERT(ttistable(base + LUA_QUICKKINDS));
+    g->quickitems = hvalue(base + LUA_QUICKKINDS);
+
+    g->quickhost = host;
+    g->quickget = get;
+    g->quickset = set;
+    g->quickequal = equal;
+    L->top = base;
 }
 
 void lua_registeruserdatadirectfieldget(lua_State* L, int tag, const char* field, lua_UserdataDirectFieldGet fn)

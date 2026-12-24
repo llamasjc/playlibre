@@ -463,6 +463,15 @@ pub enum PropertyValue {
 }
 
 impl PropertyValue {
+    /// Whether both have the same [`kind_name`](Self::kind_name).
+    #[inline]
+    pub fn same_kind(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PropertyValue::Enum(a), PropertyValue::Enum(b)) => a.kind() == b.kind(),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
     /// A short name for the kind of value, used in error messages.
     pub fn kind_name(&self) -> &'static str {
         match self {

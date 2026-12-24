@@ -777,10 +777,7 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
         }
         DISTRIBUTED_GAME_TIME if class == ClassKind::Workspace => Value::Number(clock(lua)),
         MOVE_DIRECTION if class == ClassKind::Humanoid => {
-            let v = humanoid_velocity(lua, id);
-            let flat = Vec3::new(v.x, 0.0, v.z);
-            let dir = if flat.length() > 0.1 { flat.normalize_or_zero() } else { Vec3::ZERO };
-            crate::bindings::vector_value(dir)
+            crate::bindings::vector_value(move_direction(humanoid_velocity(lua, id)))
         }
         DISPLAY_NAME if class == ClassKind::Humanoid => {
             let host = host(lua);
@@ -793,6 +790,22 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
         }
         _ => return Ok(None),
     }))
+}
+
+/// Where someone moving at `v` walks.
+pub(crate) fn move_direction(v: Vec3) -> Vec3 {
+    let flat = Vec3::new(v.x, 0.0, v.z);
+    if flat.length() > 0.1 { flat.normalize_or_zero() } else { Vec3::ZERO }
+}
+
+/// The server's clock. A client reads it too (each player's own clock can be
+/// seconds off), so a swing the server timed plays at the same moment on
+/// every screen.
+pub(crate) fn server_time_now(host: &crate::bindings::Host) -> f64 {
+    match crate::parallel::readings() {
+        Some(r) => crate::net::local_time() + r.server_ahead,
+        None => host.net.borrow().server_time(),
+    }
 }
 
 fn humanoid_velocity(lua: &Lua, humanoid: InstanceId) -> Vec3 {
@@ -961,13 +974,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
     m.add_method(GET_SERVER_TIME_NOW, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Workspace, GET_SERVER_TIME_NOW)?;
-        // A client reads the server's clock (each player's own clock can be
-        // seconds off), so a swing the server timed plays at the same moment
-        // on every screen.
-        match crate::parallel::readings() {
-            Some(r) => Ok(crate::net::local_time() + r.server_ahead),
-            None => Ok(host(lua).net.borrow().server_time()),
-        }
+        Ok(server_time_now(host(lua)))
     });
 
     m.add_method(GET_MINUTES_AFTER_MIDNIGHT, |lua, this, ()| {
@@ -1998,6 +2005,9 @@ pub(crate) fn bound_character_actions(lua: &Lua) -> mlua::Result<(bool, bool)> {
         return Ok((false, false));
     };
     let (mut moves, mut jumps) = (false, false);
+    if bound.is_empty() {
+        return Ok((moves, jumps));
+    }
     let tostring: Function = lua.globals().get("tostring")?;
     for pair in bound.pairs::<Value, Table>() {
         let (_, entry) = pair?;
