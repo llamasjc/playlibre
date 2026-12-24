@@ -25,7 +25,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use full_moon::ast::{self, Ast};
-use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::Visitor;
 
@@ -66,6 +65,7 @@ pub fn warm(sources: Vec<Arc<str>>) {
     for _ in 0..threads {
         let sources = sources.clone();
         let _ = std::thread::Builder::new().name("shield warm-up".into()).spawn(move || {
+            crate::cores::stay_back();
             loop {
                 let Some(source) = sources.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
                 shield(&source);
@@ -86,7 +86,7 @@ pub fn shield(source: &str) -> (Arc<str>, Shielded) {
     {
         return (out.clone(), *how);
     }
-    let (out, how) = work_out(source);
+    let (out, how) = kept(source).unwrap_or_else(|| work_out(source));
     let out: Arc<str> = out.into();
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
     let (entries, bytes) = &mut *cache;
@@ -99,6 +99,35 @@ pub fn shield(source: &str) -> (Arc<str>, Shielded) {
         *bytes += size;
     }
     (out, how)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn kept(_: &str) -> Option<(String, Shielded)> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn kept(source: &str) -> Option<(String, Shielded)> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let made = crate::kept::find("shield", source, || {
+        let (out, how) = work_out(source);
+        let mark = match how {
+            Shielded::Renamed => 1,
+            Shielded::Stripped => 2,
+            Shielded::AsWritten => 3,
+        };
+        Some([&[mark], out.as_bytes()].concat())
+    })?;
+    let (mark, out) = made.split_first()?;
+    let how = match mark {
+        1 => Shielded::Renamed,
+        2 => Shielded::Stripped,
+        3 => Shielded::AsWritten,
+        _ => return None,
+    };
+    Some((String::from_utf8(out.to_vec()).ok()?, how))
 }
 
 fn work_out(source: &str) -> (String, Shielded) {
@@ -371,15 +400,25 @@ fn gap(out: &mut String, between: &str) {
 /// Where each local's name appears (declared and used), with its new
 /// name; `None` if the code uses something this doesn't follow.
 fn local_names(tree: &Ast) -> Option<HashMap<usize, String>> {
-    let mut taken = HashSet::new();
-    for token in tree.nodes().tokens() {
-        if let TokenType::Identifier { identifier } = token.token_type() {
-            taken.insert(identifier.to_string());
-        }
-    }
+    let mut names = Names::default();
+    names.visit_ast(tree);
+    let taken = names.0;
     let mut scopes = Scopes { taken, ..Scopes::default() };
     scopes.visit_ast(tree);
     (!scopes.unsure).then_some(scopes.renames)
+}
+
+#[derive(Default)]
+struct Names(HashSet<String>);
+
+impl Visitor for Names {
+    fn visit_identifier(&mut self, token: &full_moon::tokenizer::Token) {
+        if let TokenType::Identifier { identifier } = token.token_type()
+            && !self.0.contains(identifier.as_str())
+        {
+            self.0.insert(identifier.to_string());
+        }
+    }
 }
 
 /// Words a local can't be called, even where Luau only sometimes means them.

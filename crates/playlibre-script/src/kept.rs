@@ -20,22 +20,27 @@ fn dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn bytecode(source: &str) -> Option<Vec<u8>> {
-    let dir = dir()?;
-    let key = key(source);
-    let hex = key.to_hex();
-    let file = dir.join(&hex[..2]).join(&hex[2..]);
-    if let Some(code) = read(&file) {
-        return Some(code);
-    }
-    let code = crate::compiler().compile(source).ok()?;
-    write(&file, &code);
-    Some(code)
+    find("", source, || crate::compiler().compile(source).ok())
 }
 
-fn key(source: &str) -> blake3::Hash {
+/// What `make` makes of `source`, kept under `kind`. Never starts with a 0.
+pub(crate) fn find(kind: &str, source: &str, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let dir = dir()?;
+    let hex = key(kind, source).to_hex();
+    let file = dir.join(&hex[..2]).join(&hex[2..]);
+    if let Some(made) = read(&file) {
+        return Some(made);
+    }
+    let made = make()?;
+    write(&file, &made);
+    Some(made)
+}
+
+fn key(kind: &str, source: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     h.update(&FORMAT.to_le_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(kind.as_bytes());
     h.update(&[0]);
     h.update(source.as_bytes());
     h.finalize()
@@ -96,7 +101,7 @@ mod tests {
         set_script_cache(Some(dir.clone()));
         let source = "local x = 1 return x + 1";
         let first = bytecode(source).unwrap();
-        let hex = key(source).to_hex();
+        let hex = key("", source).to_hex();
         let file = dir.join(&hex[..2]).join(&hex[2..]);
         assert!(file.exists());
         assert_eq!(bytecode(source).unwrap(), first);
@@ -114,6 +119,11 @@ mod tests {
         let lua = mlua::Lua::new();
         let n: i64 = lua.load(first.as_slice()).set_mode(mlua::chunk::ChunkMode::Binary).eval().unwrap();
         assert_eq!(n, 2);
+
+        let (hidden, how) = crate::shield::shield("local kept_name = 1 return kept_name");
+        let again = find("shield", "local kept_name = 1 return kept_name", || None).unwrap();
+        assert_eq!((again[0], &again[1..]), (1, hidden.as_bytes()));
+        assert_eq!(how, crate::shield::Shielded::Renamed);
 
         set_script_cache(None);
         let _ = std::fs::remove_dir_all(&dir);
