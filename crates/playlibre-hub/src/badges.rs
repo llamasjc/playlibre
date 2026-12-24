@@ -5,7 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, now, verify};
-use crate::social::{Failure, fresh, internal};
+use crate::failure::{Failure, bad, internal};
+use crate::social::fresh;
 
 pub const MAX_BADGES: i64 = 30;
 pub const MAX_BADGE_NAME: usize = 40;
@@ -261,12 +262,6 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up badges: {e}"))
 }
 
-fn new_id() -> String {
-    let mut bytes = [0u8; 9];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
-}
-
 pub(crate) fn give(db: &Connection, player_id: &str, badge_id: &str) -> bool {
     db.execute(
         "INSERT OR IGNORE INTO earned (player_id, badge_id, time) VALUES (?1, ?2, ?3)",
@@ -401,10 +396,6 @@ pub(crate) async fn game_badges(State(db): State<Db>, UrlPath(id): UrlPath<Strin
     Json(of_game(&db, &id))
 }
 
-fn bad(why: &str) -> Failure {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
 fn words(text: &str, most: usize) -> Result<String, Failure> {
     let text: String = text.trim().chars().take(most).collect();
     crate::filter::clean(&text).ok_or_else(|| bad("pick friendlier words"))
@@ -455,12 +446,12 @@ pub(crate) async fn change_badge(
             .query_row("SELECT COUNT(*) FROM badges WHERE game_id = ?1", params![game_id], |r| r.get(0))
             .map_err(internal)?;
         if have >= MAX_BADGES {
-            return Err(bad(&format!("a game has up to {MAX_BADGES} badges")));
+            return Err(bad(format!("a game has up to {MAX_BADGES} badges")));
         }
         db.execute(
             "INSERT INTO badges (badge_id, game_id, name, description, icon, color, created)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![new_id(), game_id, name, description, icon, color, now()],
+            params![crate::random_id(9), game_id, name, description, icon, color, now()],
         )
         .map_err(internal)?;
     } else {

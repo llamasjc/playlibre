@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, hidden_sql, now, owner, verify};
-use crate::social::now_ms;
-use crate::wallet::{self, Failed, MAX_PRICE, Refused, Sale, Wallet, check};
+use crate::failure::{Failure, bad, internal, on_time};
+use crate::wallet::{self, MAX_PRICE, Refused, Sale, Wallet, check};
 
 pub const MAX_STOCK: u32 = 100_000;
 pub const MAX_SALE_DAYS: i64 = 90;
@@ -14,7 +14,6 @@ pub const RESALE_FEE: u32 = 30;
 pub const TRADE_ITEMS: usize = 4;
 pub const OPEN_TRADES: i64 = 50;
 const DAY: i64 = 24 * 60 * 60;
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -180,11 +179,7 @@ pub struct MakeLimited {
     pub signature: String,
 }
 
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn refused(r: Refused) -> Failed {
+fn refused(r: Refused) -> Failure {
     r.into()
 }
 
@@ -193,7 +188,7 @@ pub(crate) async fn make_limited(
     State(rule): State<owner::OwnerRule>,
     UrlPath(id): UrlPath<String>,
     Json(m): Json<MakeLimited>,
-) -> Result<Json<Limited>, Failed> {
+) -> Result<Json<Limited>, Failure> {
     let db = db.lock().unwrap();
     check(
         &db,
@@ -206,15 +201,14 @@ pub(crate) async fn make_limited(
         return Err((StatusCode::FORBIDDEN, "only PlayLibre makes limited items".into()));
     }
     owner::admin_check(&db, &m.player_id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))?;
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if m.stock.is_none() && m.days.is_none() {
-        return bad("give it a stock, a number of days on sale, or both");
+        return Err(bad("give it a stock, a number of days on sale, or both"));
     }
     if m.stock.is_some_and(|s| s == 0 || s > MAX_STOCK) {
-        return bad(&format!("the stock has to be from 1 to {MAX_STOCK}"));
+        return Err(bad(format!("the stock has to be from 1 to {MAX_STOCK}")));
     }
     if m.days.is_some_and(|d| d == 0 || i64::from(d) > MAX_SALE_DAYS) {
-        return bad(&format!("it can be on sale for 1 to {MAX_SALE_DAYS} days"));
+        return Err(bad(format!("it can be on sale for 1 to {MAX_SALE_DAYS} days")));
     }
     let item: Option<(String, u32)> = db
         .query_row("SELECT creator_id, price FROM items WHERE item_id = ?1", params![id], |r| {
@@ -229,7 +223,7 @@ pub(crate) async fn make_limited(
         return Err((StatusCode::FORBIDDEN, "only its creator can make it limited".into()));
     }
     if price == 0 {
-        return bad("give it a price first");
+        return Err(bad("give it a price first"));
     }
     if row(&db, &id).map_err(internal)?.is_some() {
         return Err((StatusCode::CONFLICT, "it is already limited".into()));
@@ -291,7 +285,7 @@ fn move_serial(
 
 /// The first sale of a limited item: the next serial, the Credits and the
 /// record of it, all at once or not at all.
-pub(crate) fn buy_first(db: &Connection, sale: &Sale) -> Result<u32, Failed> {
+pub(crate) fn buy_first(db: &Connection, sale: &Sale) -> Result<u32, Failure> {
     let spent = u32::try_from(wallet::spent(db, &sale.buyer_id)).unwrap_or(u32::MAX);
     if !crate::family::may_spend(db, &sale.buyer_id, spent, sale.amount) {
         return Err(refused(Refused::Parent));
@@ -419,7 +413,7 @@ fn item_shown(db: &Connection, item_id: &str) -> rusqlite::Result<bool> {
 pub(crate) async fn change_resale(
     State(db): State<Db>,
     Json(c): Json<ResaleChange>,
-) -> Result<Json<Wallet>, Failed> {
+) -> Result<Json<Wallet>, Failure> {
     let db = db.lock().unwrap();
     let message = resale_message(&c.player_id, c.action, &c.item_id, c.serial, c.price, c.time);
     check(&db, &c.player_id, &message, &c.signature, c.time)?;
@@ -436,7 +430,7 @@ pub(crate) async fn change_resale(
                 return Err((StatusCode::FORBIDDEN, "that one isn't yours".into()));
             }
             if c.price == 0 || c.price > MAX_PRICE {
-                return Err((StatusCode::BAD_REQUEST, format!("the price has to be from 1 to {MAX_PRICE}")));
+                return Err(bad(format!("the price has to be from 1 to {MAX_PRICE}")));
             }
             db.execute(
                 "INSERT INTO resale (item_id, serial, seller_id, price, time) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -457,7 +451,7 @@ pub(crate) async fn change_resale(
     Ok(Json(wallet::wallet(&db, &c.player_id)))
 }
 
-fn resell(db: &Connection, c: &ResaleChange, holder: &str) -> Result<(), Failed> {
+fn resell(db: &Connection, c: &ResaleChange, holder: &str) -> Result<(), Failure> {
     if holder == c.player_id {
         return Err((StatusCode::CONFLICT, "that one is already yours".into()));
     }
@@ -532,7 +526,7 @@ pub struct ItemSales {
 pub(crate) async fn item_sales(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<ItemSales>, Failed> {
+) -> Result<Json<ItemSales>, Failure> {
     let db = db.lock().unwrap();
     let shown = item_shown(&db, &id).map_err(internal)?;
     let Some(limited) = summary(&db, &id).filter(|_| shown) else {
@@ -791,13 +785,11 @@ pub(crate) async fn list_trades(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(signed): Query<TradesSigned>,
-) -> Result<Json<Vec<Trade>>, Failed> {
+) -> Result<Json<Vec<Trade>>, Failure> {
     if !verify(&id, &trades_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    if (signed.time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     Ok(Json(trades_of(&db.lock().unwrap(), &id)))
 }
 
@@ -810,22 +802,21 @@ fn all_owned_by(db: &Connection, pieces: &[Piece], player_id: &str) -> rusqlite:
     Ok(true)
 }
 
-fn offer(db: &Connection, c: &TradeChange) -> Result<i64, Failed> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
+fn offer(db: &Connection, c: &TradeChange) -> Result<i64, Failure> {
     if c.to_id == c.player_id {
-        return bad("you can't trade with yourself");
+        return Err(bad("you can't trade with yourself"));
     }
     if c.give.is_empty() && c.get.is_empty() {
-        return bad("a trade needs at least one item");
+        return Err(bad("a trade needs at least one item"));
     }
     if c.give.len() > TRADE_ITEMS || c.get.len() > TRADE_ITEMS {
-        return bad(&format!("each side can put in up to {TRADE_ITEMS} items"));
+        return Err(bad(format!("each side can put in up to {TRADE_ITEMS} items")));
     }
     let mut all: Vec<&Piece> = c.give.iter().chain(&c.get).collect();
     all.sort();
     all.dedup();
     if all.len() != c.give.len() + c.get.len() {
-        return bad("each item can be in a trade once");
+        return Err(bad("each item can be in a trade once"));
     }
     let other = db
         .query_row("SELECT 1 FROM accounts WHERE player_id = ?1", params![c.to_id], |_| Ok(()))
@@ -868,7 +859,7 @@ fn finish(
     to: &str,
     give: &[Piece],
     get: &[Piece],
-) -> Result<bool, Failed> {
+) -> Result<bool, Failure> {
     let tx = db.unchecked_transaction().map_err(internal)?;
     let reference = id.to_string();
     let ok =
@@ -901,7 +892,7 @@ fn finish(
 pub(crate) async fn change_trade(
     State(db): State<Db>,
     Json(c): Json<TradeChange>,
-) -> Result<Json<Trade>, Failed> {
+) -> Result<Json<Trade>, Failure> {
     let db = db.lock().unwrap();
     let message = trade_message(&c.player_id, c.action, c.trade_id, &c.to_id, &c.give, &c.get, c.time);
     check(&db, &c.player_id, &message, &c.signature, c.time)?;

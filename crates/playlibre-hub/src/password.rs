@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use super::limits::{Caller, Limit, Limits, too_many};
 use super::{Db, now, player_id_of, sign, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 
 /// The shortest password a Hub takes.
 pub const MIN_PASSWORD: usize = 10;
@@ -38,9 +39,6 @@ const MIN_PASSES: u32 = 2;
 /// The most, so a Hub can't make a client stretch for ever.
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 const MAX_PASSES: u32 = 10;
-
-/// How old a signed sign-in may be, in milliseconds.
-const SIGN_IN_SLACK_MS: i64 = 10 * 60 * 1000;
 
 /// Setting or changing an account's password, signed with its identity key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -332,21 +330,14 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-type Failure = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 pub(crate) fn check_password_set(set: &PasswordSet) -> Result<(), Failure> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if (set.time - now()).abs() > 24 * 60 * 60 {
-        return bad("this computer's clock is too far off");
+        return Err(bad("this computer's clock is too far off"));
     }
     if !(MIN_MEMORY_KIB..=MAX_MEMORY_KIB).contains(&set.memory_kib)
         || !(MIN_PASSES..=MAX_PASSES).contains(&set.passes)
     {
-        return bad("those password settings are not safe");
+        return Err(bad("those password settings are not safe"));
     }
     let salt_ok =
         data_encoding::HEXLOWER.decode(set.salt.as_bytes()).is_ok_and(|s| (16..=64).contains(&s.len()));
@@ -354,7 +345,7 @@ pub(crate) fn check_password_set(set: &PasswordSet) -> Result<(), Failure> {
     let sealed_ok =
         data_encoding::HEXLOWER.decode(set.sealed.as_bytes()).is_ok_and(|s| s.len() == 12 + 32 + 16);
     if !salt_ok || !sealed_ok || set.login_id.parse::<iroh_base::PublicKey>().is_err() {
-        return bad("that is not a sealed key the Hub can keep");
+        return Err(bad("that is not a sealed key the Hub can keep"));
     }
     Ok(())
 }
@@ -364,7 +355,6 @@ pub(crate) async fn set_password(
     State(mail): State<Arc<crate::Mail>>,
     Json(set): Json<PasswordSet>,
 ) -> Result<StatusCode, Failure> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if !verify(&set.player_id, &password_message(&set), &set.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
@@ -381,7 +371,7 @@ pub(crate) async fn set_password(
         .optional()
         .map_err(internal)?;
     if has_account.is_none() {
-        return bad("claim a name before setting a password");
+        return Err(bad("claim a name before setting a password"));
     }
     let last: Option<i64> = db
         .query_row("SELECT set_at FROM passwords WHERE player_id = ?1", params![set.player_id], |r| r.get(0))
@@ -473,9 +463,7 @@ pub(crate) async fn sign_in(
             "too many wrong passwords for that name; wait 15 minutes and try again".into(),
         ));
     }
-    if (attempt.time - super::social::now_ms()).abs() > SIGN_IN_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(attempt.time)?;
     let db = db.lock().unwrap();
     let wrong = || {
         limits.wrong_password(&attempt.name, &caller.0);

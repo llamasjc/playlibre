@@ -1,43 +1,13 @@
 use playlibre_hub::{
-    AccountUpdate, FriendAction, FriendChange, Heartbeat, HostKind, HubClient, PartyAction, PartyChange,
-    PartyView, PresenceUpdate, account_message, friend_message, party_message, party_view_message,
-    player_id_of, presence_message, sign, start,
+    FriendAction, FriendChange, Heartbeat, HostKind, HubClient, PartyAction, PartyChange, PartyView,
+    PresenceUpdate, friend_message, party_message, party_view_message, presence_message, sign, start,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(hub: &HubClient, seed: u8, name: &str) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        let player = Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) };
-        let time = player.tick() / 1000;
-        let look = serde_json::json!({});
-        hub.update_account(&AccountUpdate {
-            player_id: player.id.clone(),
-            name: name.into(),
-            about: String::new(),
-            look: look.clone(),
-            time,
-            signature: sign(&key, &account_message(&player.id, name, "", &look, time)),
-            work: Some(playlibre_hub::account_work(&player.id, name)),
-            email: None,
-            under_13: false,
-            terms: playlibre_hub::TERMS_VERSION,
-        })
-        .unwrap();
-        player
-    }
-
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
     fn befriend(&self, hub: &HubClient, other: &Player) {
         for (a, b) in [(self, other), (other, self)] {
             let time = a.tick();
@@ -88,7 +58,7 @@ fn friends_party_up_and_follow_the_leader() {
     let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let hub = HubClient::new(&running.url());
     let (alice, ana, bo) =
-        (Player::new(&hub, 1, "Alice"), Player::new(&hub, 2, "Ana"), Player::new(&hub, 3, "Bob"));
+        (Player::claimed(&hub, 1, "Alice"), Player::claimed(&hub, 2, "Ana"), Player::claimed(&hub, 3, "Bob"));
     alice.befriend(&hub, &ana);
 
     assert!(alice.party(&hub, PartyAction::Invite, &bo.id).unwrap_err().contains("only invite friends"));

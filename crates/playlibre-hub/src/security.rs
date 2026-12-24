@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use super::{Db, now, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 
 // ---------------------------------------------------------------------------
 // The bot check
@@ -162,24 +163,23 @@ pub(crate) async fn set_two_step(
     State(db): State<Db>,
     State(mail): State<std::sync::Arc<crate::Mail>>,
     Json(set): Json<TwoStepSet>,
-) -> Result<Json<crate::recovery::RecoveryCodes>, (StatusCode, String)> {
+) -> Result<Json<crate::recovery::RecoveryCodes>, Failure> {
     if !verify(&set.player_id, &two_step_message(&set), &set.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     if (set.time - now()).abs() > 10 * 60 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
+        return Err(bad("this computer's clock is too far off"));
     }
     let db = db.lock().unwrap();
     if crate::owner::is_banned(&db, &set.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     match &set.secret {
         Some(secret) => {
             let secret = secret.trim().to_ascii_uppercase();
             let ok = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()).is_ok_and(|s| s.len() >= 16);
             if !ok {
-                return Err((StatusCode::BAD_REQUEST, "that is not a two-step secret".into()));
+                return Err(bad("that is not a two-step secret"));
             }
             let Some(step) = code_step(&secret, &set.code, now()) else {
                 return Err((
@@ -348,13 +348,11 @@ pub(crate) async fn security(
     State(mail): State<std::sync::Arc<crate::Mail>>,
     UrlPath(id): UrlPath<String>,
     Query(signed): Query<Signed>,
-) -> Result<Json<Security>, (StatusCode, String)> {
+) -> Result<Json<Security>, Failure> {
     if !verify(&id, &security_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    if (signed.time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     if crate::recovery::was_moved(&db, &id) {
         return Err((StatusCode::GONE, crate::recovery::SIGNED_OUT.into()));

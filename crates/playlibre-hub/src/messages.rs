@@ -14,8 +14,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, Limit, Limits, Person, now, too_many, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::Caller;
-use crate::social::{fresh, now_ms};
+use crate::social::fresh;
 
 /// The longest message, in characters.
 pub const MAX_MESSAGE: usize = 500;
@@ -25,9 +26,6 @@ const KEEP: i64 = 500;
 
 /// How many messages one read gives.
 const PAGE: i64 = 100;
-
-/// How old a signed read may be, in milliseconds.
-const READ_SLACK_MS: i64 = 10 * 60 * 1000;
 
 /// A message to send.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -163,12 +161,6 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-type Failure = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 fn friends(db: &Connection, a: &str, b: &str) -> Result<bool, Failure> {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM friends WHERE accepted = 1
@@ -188,12 +180,6 @@ pub(crate) fn blocked(db: &Connection, a: &str, b: &str) -> bool {
         |r| r.get(0),
     )
     .unwrap_or(false)
-}
-
-fn new_id() -> String {
-    let mut bytes = [0u8; 10];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_ascii_lowercase()
 }
 
 fn row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Message> {
@@ -225,13 +211,13 @@ pub(crate) async fn send_message(
     }
     let text = message.text.trim();
     if text.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "write something first".into()));
+        return Err(bad("write something first"));
     }
     if text.chars().count() > MAX_MESSAGE {
-        return Err((StatusCode::BAD_REQUEST, format!("a message is at most {MAX_MESSAGE} characters")));
+        return Err(bad(format!("a message is at most {MAX_MESSAGE} characters")));
     }
     let Some(mut text) = crate::filter::clean(text) else {
-        return Err((StatusCode::BAD_REQUEST, "that message can't be sent".into()));
+        return Err(bad("that message can't be sent"));
     };
     {
         let db = db.lock().unwrap();
@@ -257,13 +243,13 @@ pub(crate) async fn send_message(
         let asked = text.clone();
         let flagged = tokio::task::spawn_blocking(move || moderation.flags(&asked)).await.unwrap_or(false);
         if flagged {
-            return Err((StatusCode::BAD_REQUEST, "that message can't be sent".into()));
+            return Err(bad("that message can't be sent"));
         }
     }
     let db = db.lock().unwrap();
     fresh(&db, &message.from_id, "message", message.time)?;
     let sent = Message {
-        message_id: new_id(),
+        message_id: crate::random_id(10),
         from_id: message.from_id,
         to_id: message.to_id,
         text,
@@ -305,9 +291,7 @@ fn check_read(id: &str, signed: &ReadSigned) -> Result<(), Failure> {
     if !verify(id, &read_messages_message(id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can read your messages".into()));
     }
-    if (signed.time - now_ms()).abs() > READ_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     Ok(())
 }
 
@@ -430,7 +414,7 @@ pub(crate) async fn change_block(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     if c.player_id == c.other_id {
-        return Err((StatusCode::BAD_REQUEST, "you can't block yourself".into()));
+        return Err(bad("you can't block yourself"));
     }
     let db = db.lock().unwrap();
     fresh(&db, &c.player_id, "block", c.time)?;

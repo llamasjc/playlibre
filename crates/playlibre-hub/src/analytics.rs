@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::social::now_ms;
+use crate::failure::{Failure, internal, on_time};
 use crate::{Db, EXPIRES_AFTER_SECS, now, verify};
 
 pub const KEEP_DAYS: i64 = 90;
@@ -13,8 +13,6 @@ pub const KEEP_DAYS: i64 = 90;
 const DAY: i64 = 86_400;
 
 const SESSION_GAP_SECS: i64 = 90;
-
-const SIGNED_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub fn creator_message(player_id: &str, time: i64) -> Vec<u8> {
     format!("playlibre creator\n{player_id}\n{time}").into_bytes()
@@ -163,15 +161,6 @@ pub(crate) fn forget_game(db: &Connection, game_id: &str) {
     }
 }
 
-fn has_table(db: &Connection, name: &str) -> bool {
-    db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(()))
-        .is_ok()
-}
-
-fn count(db: &Connection, sql: &str, args: impl rusqlite::Params) -> u32 {
-    db.query_row(sql, args, |r| r.get::<_, i64>(0)).unwrap_or(0) as u32
-}
-
 fn retention(db: &Connection, game_id: &str, days: i64, today: i64, after: i64) -> Option<f64> {
     let last = today - after;
     let from_day = last - days + 1;
@@ -192,8 +181,8 @@ pub fn creator_stats(db: &Connection, author_id: &str, days: i64, now: i64) -> r
     let today = now.div_euclid(DAY);
     let from_day = today - days + 1;
     let from = from_day * DAY;
-    let votes = has_table(db, "game_votes");
-    let favorites = has_table(db, "game_favorites");
+    let votes = crate::charts::has_table(db, "game_votes");
+    let favorites = crate::charts::has_table(db, "game_favorites");
     let every = ((days * DAY) / 168).max(900);
     let buckets = ((now - from) / every + 1) as usize;
     let mut games: Vec<(String, String)> = {
@@ -233,18 +222,18 @@ pub fn creator_stats(db: &Connection, author_id: &str, days: i64, now: i64) -> r
             }
         }
         stats.average_playtime_secs = if stats.visits > 0 { total_time / stats.visits as u64 } else { 0 };
-        stats.players = count(
+        stats.players = crate::stats::count(
             db,
             "SELECT COUNT(DISTINCT player) FROM play_days WHERE game_id = ?1 AND day >= ?2",
             params![game_id, from_day],
         );
         for d in &mut by_day {
-            d.players = count(
+            d.players = crate::stats::count(
                 db,
                 "SELECT COUNT(*) FROM play_days WHERE game_id = ?1 AND day = ?2",
                 params![game_id, d.day],
             );
-            d.new_players = count(
+            d.new_players = crate::stats::count(
                 db,
                 "SELECT COUNT(*) FROM game_players WHERE game_id = ?1 AND first_day = ?2",
                 params![game_id, d.day],
@@ -256,18 +245,18 @@ pub fn creator_stats(db: &Connection, author_id: &str, days: i64, now: i64) -> r
         stats.day1_retention = retention(db, &game_id, days, today, 1);
         stats.day7_retention = retention(db, &game_id, days, today, 7);
         if votes {
-            stats.likes = count(
+            stats.likes = crate::stats::count(
                 db,
                 "SELECT COUNT(*) FROM game_votes WHERE game_id = ?1 AND vote > 0",
                 params![game_id],
             );
-            stats.dislikes = count(
+            stats.dislikes = crate::stats::count(
                 db,
                 "SELECT COUNT(*) FROM game_votes WHERE game_id = ?1 AND vote < 0",
                 params![game_id],
             );
             for d in &mut by_day {
-                d.likes = count(
+                d.likes = crate::stats::count(
                     db,
                     "SELECT COUNT(*) FROM game_votes WHERE game_id = ?1 AND vote > 0 AND time >= ?2 AND time < ?3",
                     params![game_id, d.day * DAY, (d.day + 1) * DAY],
@@ -275,17 +264,20 @@ pub fn creator_stats(db: &Connection, author_id: &str, days: i64, now: i64) -> r
             }
         }
         if favorites {
-            stats.favorites =
-                count(db, "SELECT COUNT(*) FROM game_favorites WHERE game_id = ?1", params![game_id]);
+            stats.favorites = crate::stats::count(
+                db,
+                "SELECT COUNT(*) FROM game_favorites WHERE game_id = ?1",
+                params![game_id],
+            );
             for d in &mut by_day {
-                d.favorites = count(
+                d.favorites = crate::stats::count(
                     db,
                     "SELECT COUNT(*) FROM game_favorites WHERE game_id = ?1 AND time >= ?2 AND time < ?3",
                     params![game_id, d.day * DAY, (d.day + 1) * DAY],
                 );
             }
         }
-        stats.playing = count(
+        stats.playing = crate::stats::count(
             db,
             "SELECT COUNT(*) FROM play_sessions WHERE game_id = ?1 AND last_seen >= ?2",
             params![game_id, now - EXPIRES_AFTER_SECS],
@@ -310,15 +302,11 @@ pub(crate) async fn creator(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<CreatorQuery>,
-) -> Result<Json<Creator>, (StatusCode, String)> {
+) -> Result<Json<Creator>, Failure> {
     if !verify(&id, &creator_message(&id, query.time), &query.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your games' numbers".into()));
     }
-    if (query.time - now_ms()).abs() > SIGNED_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(query.time)?;
     let db = db.lock().unwrap();
-    creator_stats(&db, &id, query.days.unwrap_or(7), now())
-        .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    creator_stats(&db, &id, query.days.unwrap_or(7), now()).map(Json).map_err(internal)
 }

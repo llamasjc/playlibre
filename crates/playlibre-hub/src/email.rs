@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use super::{Db, now, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
 
 /// How long a code works, in seconds.
@@ -250,11 +251,10 @@ pub(crate) fn keep(
     mail: &Mail,
     player_id: &str,
     email: &str,
-) -> Result<(EmailSent, Option<Outgoing>), (StatusCode, String)> {
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+) -> Result<(EmailSent, Option<Outgoing>), Failure> {
     let email = tidy(email);
     if !valid_email(&email) {
-        return Err((StatusCode::BAD_REQUEST, "that doesn't look like an email address".into()));
+        return Err(bad("that doesn't look like an email address"));
     }
     let now = now();
     let before: Option<(String, bool, Option<i64>)> = db
@@ -303,24 +303,17 @@ pub(crate) async fn post(mail: Arc<Mail>, outgoing: Option<Outgoing>) -> Result<
     tokio::task::spawn_blocking(move || mail.send(&to, &code)).await.map_err(|e| e.to_string())?
 }
 
-fn fresh(time: i64) -> Result<(), (StatusCode, String)> {
-    if (time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
-    Ok(())
-}
-
 pub(crate) async fn set_email(
     State(db): State<Db>,
     State(mail): State<Arc<Mail>>,
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     Json(set): Json<EmailSet>,
-) -> Result<Json<EmailSent>, (StatusCode, String)> {
+) -> Result<Json<EmailSent>, Failure> {
     if !verify(&set.player_id, &email_message(&set.player_id, &set.email, set.time), &set.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(set.time)?;
+    on_time(set.time)?;
     if !limits.take(Limit::Email, &caller.0) {
         return Err(too_many("emails"));
     }
@@ -329,7 +322,7 @@ pub(crate) async fn set_email(
         let known: Option<String> = db
             .query_row("SELECT name FROM accounts WHERE player_id = ?1", params![set.player_id], |r| r.get(0))
             .optional()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(internal)?;
         if known.is_none() {
             return Err((StatusCode::NOT_FOUND, "make the account first".into()));
         }
@@ -356,14 +349,13 @@ pub(crate) async fn set_email(
 pub(crate) async fn verify_email(
     State(db): State<Db>,
     Json(sent): Json<EmailCode>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, Failure> {
     if !verify(&sent.player_id, &email_code_message(&sent.player_id, &sent.code, sent.time), &sent.signature)
     {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(sent.time)?;
+    on_time(sent.time)?;
     let db = db.lock().unwrap();
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let row: Option<(bool, Option<String>, Option<i64>, i64)> = db
         .query_row(
             "SELECT verified, code, code_until, tries FROM emails WHERE player_id = ?1",
@@ -379,15 +371,15 @@ pub(crate) async fn verify_email(
         return Ok(StatusCode::NO_CONTENT);
     }
     let (Some(code), Some(until)) = (code, until) else {
-        return Err((StatusCode::BAD_REQUEST, "no code was sent; ask for one".into()));
+        return Err(bad("no code was sent; ask for one"));
     };
     if until < now() || tries >= MOST_TRIES {
-        return Err((StatusCode::BAD_REQUEST, "that code has run out; ask for a new one".into()));
+        return Err(bad("that code has run out; ask for a new one"));
     }
     if hash(&db, sent.code.trim()) != code {
         db.execute("UPDATE emails SET tries = tries + 1 WHERE player_id = ?1", params![sent.player_id])
             .map_err(internal)?;
-        return Err((StatusCode::BAD_REQUEST, "that's not the code we sent".into()));
+        return Err(bad("that's not the code we sent"));
     }
     db.execute(
         "UPDATE emails SET verified = 1, code = NULL, code_until = NULL WHERE player_id = ?1",

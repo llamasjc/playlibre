@@ -44,7 +44,7 @@ use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::social::{Failure, internal, now_ms};
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::{Db, now, owner, verify};
 
 /// The most server computers one account can link.
@@ -817,11 +817,9 @@ pub(crate) fn link(db: &Connection, c: &HostKeyChange) -> Result<(), Failure> {
     if !verify(&c.host_id, &host_key_message(c), &c.signature) {
         return refuse("the signature does not match that player");
     }
-    if (c.time - now_ms()).abs() > 10 * 60 * 1000 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(c.time)?;
     if c.server_key.parse::<iroh_base::PublicKey>().is_err() {
-        return Err((StatusCode::BAD_REQUEST, "that isn't a server's key".into()));
+        return Err(bad("that isn't a server's key"));
     }
     let linked: Option<String> = db
         .query_row("SELECT host_id FROM host_keys WHERE server_key = ?1", params![c.server_key], |r| r.get(0))
@@ -841,10 +839,10 @@ pub(crate) fn link(db: &Connection, c: &HostKeyChange) -> Result<(), Failure> {
         return refuse("that link code isn't right; copy it again from the server");
     }
     if c.terms < HOST_TERMS_VERSION {
-        return Err((StatusCode::BAD_REQUEST, "agree to the hosting terms first".into()));
+        return Err(bad("agree to the hosting terms first"));
     }
     if c.server_key == c.host_id {
-        return Err((StatusCode::BAD_REQUEST, "that is your own key, not a server's".into()));
+        return Err(bad("that is your own key, not a server's"));
     }
     // An account's own key can't be made someone else's server.
     let is_account: bool = db
@@ -1009,7 +1007,6 @@ pub(crate) fn set_host(
     warned: bool,
     saves: bool,
 ) -> Result<(), Failure> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     let host = owner::resolve(db, who.trim()).map_err(|e| (StatusCode::NOT_FOUND, e))?;
     if !allow {
         db.execute("DELETE FROM host_grants WHERE game_id = ?1 AND host_id = ?2", params![game_id, host])
@@ -1027,12 +1024,12 @@ pub(crate) fn set_host(
         return Ok(());
     }
     if !warned {
-        return bad(
+        return Err(bad(
             "confirm you understand that hosts get a copy of the game's server scripts, which they could pull apart",
-        );
+        ));
     }
     if host == by || makes(db, game_id, &host) {
-        return bad("they can already host it");
+        return Err(bad("they can already host it"));
     }
     if granted(db, game_id, &host) {
         // Already a host: only whether they save changes.
@@ -1044,7 +1041,7 @@ pub(crate) fn set_host(
         return Ok(());
     }
     if owner::is_banned(db, &host) {
-        return bad("that account is banned");
+        return Err(bad("that account is banned"));
     }
     if let Some(why) = host_ban(db, &host) {
         return Err((StatusCode::FORBIDDEN, format!("that account may not host servers: {why}")));
@@ -1062,13 +1059,13 @@ pub(crate) fn set_host(
         .map_err(internal)?
         .is_some();
     if !has_account {
-        return bad("hosts need an account");
+        return Err(bad("hosts need an account"));
     }
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM host_grants WHERE game_id = ?1", params![game_id], |r| r.get(0))
         .map_err(internal)?;
     if count as usize >= MAX_GAME_HOSTS {
-        return bad("that game has as many hosts as it can have");
+        return Err(bad("that game has as many hosts as it can have"));
     }
     db.execute(
         "INSERT OR IGNORE INTO host_grants (game_id, host_id, granted_by, time, saves) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1331,6 +1328,7 @@ pub(crate) async fn list_game_hosts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::social::now_ms;
 
     fn standing(db: &Connection, host_id: &str) -> f64 {
         standing_of(db, host_id).0

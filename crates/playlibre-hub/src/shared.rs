@@ -21,7 +21,7 @@ use playlibre_bus::{Answer, GameBus, Message, Op};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::social::{Failure, now_ms};
+use crate::failure::{Failure, bad, on_time};
 use crate::{Db, verify};
 
 /// One trade carries at most this many messages.
@@ -30,8 +30,6 @@ pub const MAX_SHARED_MESSAGES: usize = 100;
 pub const MAX_SHARED_OPS: usize = 200;
 /// A server listens on at most this many topics.
 pub const MAX_TOPICS: usize = 256;
-/// A trade's time may be at most this far from the Hub's clock.
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 /// How long the Hub remembers that a server may share a game's state.
 const TRUST_FOR: Duration = Duration::from_secs(60);
 /// A game nobody traded for in this long, with nothing kept, is forgotten.
@@ -114,10 +112,6 @@ static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
     Mutex::new(Shared { games: HashMap::new(), trusted: HashMap::new(), swept_at: Instant::now() })
 });
 
-fn bad(why: impl Into<String>) -> Failure {
-    (StatusCode::BAD_REQUEST, why.into())
-}
-
 /// Takes in a trade for `game_id` from a server already known to be
 /// trusted with it.
 pub fn trade(game_id: &str, t: SharedTrade) -> Result<SharedTraded, Failure> {
@@ -167,9 +161,7 @@ pub(crate) async fn trade_shared(
     if !verify(&t.server_id, &message, &t.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    if (t.time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err(bad("this computer's clock is too far off"));
-    }
+    on_time(t.time)?;
     let pair = (t.server_id.clone(), game_id.clone());
     let known = SHARED.lock().unwrap().trusted.get(&pair).is_some_and(|at| at.elapsed() < TRUST_FOR);
     if !known {

@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::earnings::PassAction;
-use crate::wallet::{self, CURRENCY, Failed, Sale};
+use crate::failure::{Failure, bad, internal};
+use crate::wallet::{self, CURRENCY, Sale};
 use crate::{Db, now, verify};
 
 pub const MAX_PRODUCTS: usize = 100;
@@ -162,15 +163,7 @@ pub fn granted_message(server_id: &str, receipt_id: i64) -> Vec<u8> {
     format!("playlibre granted\n{server_id}\n{receipt_id}").into_bytes()
 }
 
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn bad(why: &str) -> Failed {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
-pub fn buy(db: &Connection, b: &BuyProduct) -> Result<Receipt, Failed> {
+pub fn buy(db: &Connection, b: &BuyProduct) -> Result<Receipt, Failure> {
     let found: Option<(String, u32, Option<String>)> = db
         .query_row(
             &format!(
@@ -219,7 +212,7 @@ pub fn buy(db: &Connection, b: &BuyProduct) -> Result<Receipt, Failed> {
 
 /// Marks a receipt granted, when `server_id` may: a server trusted with the
 /// game, or the buyer's own app.
-pub fn grant(db: &Connection, receipt_id: i64, server_id: &str) -> Result<(), Failed> {
+pub fn grant(db: &Connection, receipt_id: i64, server_id: &str) -> Result<(), Failure> {
     let found: Option<(String, String)> = db
         .query_row(
             "SELECT game_id, player_id FROM receipts WHERE receipt_id = ?1",
@@ -245,7 +238,7 @@ pub fn grant(db: &Connection, receipt_id: i64, server_id: &str) -> Result<(), Fa
 pub(crate) async fn list_products(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<Vec<Product>>, Failed> {
+) -> Result<Json<Vec<Product>>, Failure> {
     products(&db.lock().unwrap(), &id).map(Json).map_err(internal)
 }
 
@@ -253,7 +246,7 @@ pub(crate) async fn change_product(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Json(c): Json<ProductChange>,
-) -> Result<Json<Vec<Product>>, Failed> {
+) -> Result<Json<Vec<Product>>, Failure> {
     let db = db.lock().unwrap();
     wallet::check(&db, &c.player_id, &product_message(&game_id, &c), &c.signature, c.time)?;
     let author: Option<Option<String>> = db
@@ -279,7 +272,7 @@ pub(crate) async fn change_product(
             return Err(bad("pick friendlier words"));
         }
         if c.price == 0 || c.price > wallet::MAX_PRICE {
-            return Err(bad(&format!("a product costs 1 to {} {CURRENCY}", wallet::MAX_PRICE)));
+            return Err(bad(format!("a product costs 1 to {} {CURRENCY}", wallet::MAX_PRICE)));
         }
     }
     let changed = match c.action {
@@ -311,7 +304,7 @@ pub(crate) async fn change_product(
 pub(crate) async fn buy_product(
     State(db): State<Db>,
     Json(b): Json<BuyProduct>,
-) -> Result<Json<Receipt>, Failed> {
+) -> Result<Json<Receipt>, Failure> {
     let db = db.lock().unwrap();
     wallet::check(
         &db,
@@ -326,7 +319,7 @@ pub(crate) async fn buy_product(
 pub(crate) async fn list_waiting(
     State(db): State<Db>,
     UrlPath((game_id, player)): UrlPath<(String, String)>,
-) -> Result<Json<Vec<Receipt>>, Failed> {
+) -> Result<Json<Vec<Receipt>>, Failure> {
     waiting(&db.lock().unwrap(), &game_id, &player).map(Json).map_err(internal)
 }
 
@@ -334,7 +327,7 @@ pub(crate) async fn mark_granted(
     State(db): State<Db>,
     UrlPath(receipt_id): UrlPath<i64>,
     Json(g): Json<Granted>,
-) -> Result<Json<()>, Failed> {
+) -> Result<Json<()>, Failure> {
     if !verify(&g.server_id, &granted_message(&g.server_id, receipt_id), &g.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }

@@ -16,8 +16,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
-use crate::social::{Failure, fresh, internal};
+use crate::social::fresh;
 use crate::{Db, MAX_PLACE, fleet, hidden_sql, manage, now, verify};
 
 /// The most places a game can have, its start place included.
@@ -154,10 +155,6 @@ pub fn place_message(player_id: &str, game_id: &str, c: &PlaceChange) -> Vec<u8>
     );
     format!("playlibre place\n{player_id}\n{game_id}\n{}\n{}\n{}\n{what}", c.time, c.place_id, c.name)
         .into_bytes()
-}
-
-fn bad(why: impl Into<String>) -> Failure {
-    (StatusCode::BAD_REQUEST, why.into())
 }
 
 pub(crate) async fn change_place(
@@ -426,25 +423,6 @@ pub fn private_servers_message(player_id: &str, time: i64) -> Vec<u8> {
     format!("playlibre private servers\n{player_id}\n{time}").into_bytes()
 }
 
-fn new_code() -> String {
-    let mut bytes = [0u8; 15];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
-}
-
-/// Whether two players are friends.
-fn friends(db: &Connection, a: &str, b: &str) -> bool {
-    db.query_row(
-        "SELECT 1 FROM friends WHERE accepted = 1 AND ((from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1))",
-        params![a, b],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
-}
-
 /// The owner of a private server, if `code` names one.
 pub(crate) fn private_owner(db: &Connection, code: &str) -> Option<(String, String)> {
     db.query_row("SELECT game_id, owner_id FROM private_servers WHERE code = ?1", params![code], |r| {
@@ -462,7 +440,7 @@ pub(crate) fn may_join(db: &Connection, code: &str, player_id: Option<&str>) -> 
     match private_owner(db, code) {
         None => true,
         Some((_, owner)) => {
-            player_id.is_some_and(|me| me == owner || friends(db, me, &owner))
+            player_id.is_some_and(|me| me == owner || crate::family::are_friends(db, me, &owner))
                 && !crate::owner::is_banned(db, &owner)
         }
     }
@@ -549,7 +527,7 @@ pub(crate) async fn change_private_server(
             }
             db.execute(
                 "INSERT INTO private_servers (code, game_id, owner_id, name, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![new_code(), c.game_id, c.player_id, name, now()],
+                params![crate::random_id(15), c.game_id, c.player_id, name, now()],
             )
             .map_err(internal)?;
         }
@@ -582,9 +560,7 @@ pub(crate) async fn list_private_servers(
     if !verify(&player_id, &private_servers_message(&player_id, q.time), &q.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your private servers".into()));
     }
-    if (q.time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err(bad("this computer's clock is too far off"));
-    }
+    on_time(q.time)?;
     Ok(Json(private_list(&db.lock().unwrap(), &player_id)))
 }
 

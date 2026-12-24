@@ -1,45 +1,13 @@
 use playlibre_hub::{
-    AccountUpdate, DownloadProof, GroupAction, GroupChange, GroupJoin, GroupPermission, GroupRole, HubClient,
-    Publish, account_message, creator_message, group_message, group_wallet, new_secret, player_id_of,
-    publish_message, sign, start,
+    DownloadProof, GroupAction, GroupChange, GroupJoin, GroupPermission, GroupRole, HubClient, Publish,
+    creator_message, group_message, group_wallet, new_secret, publish_message, sign, start,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(seed: u8) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) }
-    }
-
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
-    fn claim(&self, hub: &HubClient, name: &str) {
-        let time = self.tick() / 1000;
-        let look = serde_json::json!({});
-        hub.update_account(&AccountUpdate {
-            player_id: self.id.clone(),
-            name: name.into(),
-            about: String::new(),
-            look: look.clone(),
-            time,
-            signature: sign(&self.key, &account_message(&self.id, name, "", &look, time)),
-            work: Some(playlibre_hub::account_work(&self.id, name)),
-            email: None,
-            under_13: false,
-            terms: playlibre_hub::TERMS_VERSION,
-        })
-        .unwrap();
-    }
-
     fn change(
         &self,
         hub: &HubClient,

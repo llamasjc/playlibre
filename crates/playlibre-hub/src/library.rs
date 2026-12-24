@@ -24,8 +24,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{ASSET_PREFIX, asset_hash};
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
-use crate::social::{Failure, fresh, internal};
+use crate::social::fresh;
 use crate::{Db, hidden_sql, now, owner, verify};
 
 /// The biggest file taken, before it is checked.
@@ -296,10 +297,6 @@ pub fn recent_uploads(db: &Connection, limit: i64) -> Vec<LibraryItem> {
     .unwrap_or_default()
 }
 
-fn bad(why: impl Into<String>) -> Failure {
-    (StatusCode::BAD_REQUEST, why.into())
-}
-
 /// A name or description, trimmed, checked for length and bad words.
 fn clean_text(text: &str, most: usize, what: &str, needed: bool) -> Result<String, Failure> {
     let text = text.trim();
@@ -520,9 +517,7 @@ pub(crate) async fn mine(
     if !verify(&id, &crate::creator_message(&id, s.time), &s.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your whole library".into()));
     }
-    if (s.time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err(bad("this computer's clock is too far off"));
-    }
+    on_time(s.time)?;
     let db = db.lock().unwrap();
     let now = now();
     let found = db

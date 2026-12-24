@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::limits::{Caller, Limit, Limits, too_many};
 use super::social::fresh;
 use super::{Db, GAME_COLUMNS, GAMES, GameInfo, ListQuery, game_row, hidden_sql, new_game_id, now};
+use crate::failure::{Failure, bad, internal, on_time};
 
 pub const MAX_GROUPS: i64 = 30;
 pub const MAX_OWNED: i64 = 5;
@@ -454,16 +455,6 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
         .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-type Failure = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn bad(why: &str) -> Failure {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
 fn clean(text: &str) -> bool {
     crate::filter::clean(text).as_deref() == Some(text)
 }
@@ -654,7 +645,7 @@ fn check_names(
         return Err(bad("a group's name is 3 to 30 letters, digits or spaces"));
     }
     if !valid_group_tag(&tag) {
-        return Err(bad(&format!("a tag is 2 to {MAX_TAG} letters or digits")));
+        return Err(bad(format!("a tag is 2 to {MAX_TAG} letters or digits")));
     }
     if about.chars().count() > 1000 {
         return Err(bad("that is too much to say about the group"));
@@ -733,10 +724,10 @@ pub(crate) async fn change_group(
         if count(&db, "SELECT COUNT(*) FROM group_members WHERE player_id = ?1 AND role = 2", me)?
             >= MAX_OWNED
         {
-            return Err(bad(&format!("you can own up to {MAX_OWNED} groups")));
+            return Err(bad(format!("you can own up to {MAX_OWNED} groups")));
         }
         if count(&db, "SELECT COUNT(*) FROM group_members WHERE player_id = ?1", me)? >= MAX_GROUPS {
-            return Err(bad(&format!("you can be in up to {MAX_GROUPS} groups")));
+            return Err(bad(format!("you can be in up to {MAX_GROUPS} groups")));
         }
         let id = new_game_id();
         db.execute(
@@ -795,7 +786,7 @@ pub(crate) async fn change_group(
                 return done(&group_id);
             }
             if count(&db, "SELECT COUNT(*) FROM group_members WHERE player_id = ?1", me)? >= MAX_GROUPS {
-                return Err(bad(&format!("you can be in up to {MAX_GROUPS} groups")));
+                return Err(bad(format!("you can be in up to {MAX_GROUPS} groups")));
             }
             if count(&db, "SELECT COUNT(*) FROM group_members WHERE group_id = ?1", &group_id)? >= MAX_MEMBERS
             {
@@ -867,7 +858,7 @@ pub(crate) async fn change_group(
                 return Err((StatusCode::NOT_FOUND, "they haven't asked to join".into()));
             }
             if count(&db, "SELECT COUNT(*) FROM group_members WHERE player_id = ?1", them)? >= MAX_GROUPS {
-                return Err(bad(&format!("they are in {MAX_GROUPS} groups already")));
+                return Err(bad(format!("they are in {MAX_GROUPS} groups already")));
             }
             add_member(&db, &group_id, them, now)?;
         }
@@ -960,7 +951,7 @@ pub(crate) async fn change_group(
             };
             let text = text.as_str();
             if text.chars().count() > MAX_POST {
-                return Err(bad(&format!("a post is up to {MAX_POST} letters")));
+                return Err(bad(format!("a post is up to {MAX_POST} letters")));
             }
             let last: Option<i64> = db
                 .query_row("SELECT MAX(time) FROM group_posts WHERE player_id = ?1", params![me], |r| {
@@ -1345,9 +1336,7 @@ pub(crate) async fn group_invites(
     if !crate::verify(&id, &group_invites_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your invites".into()));
     }
-    if (signed.time - crate::social::now_ms()).abs() > VIEW_SLACK_MS {
-        return Err(bad("this computer's clock is too far off"));
-    }
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     let now = now();
     let rows = db

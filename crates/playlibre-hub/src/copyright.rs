@@ -12,15 +12,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::email::Mail;
+use crate::failure::{Failure, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
-use crate::social::now_ms;
 use crate::{Db, now, verify};
-
-type Failure = (StatusCode, String);
 
 pub const STRIKES_TO_BAN: i64 = 3;
 pub const RESTORE_AFTER_DAYS: i64 = 10;
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 const MAX_FIELD: usize = 2000;
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
@@ -394,9 +391,7 @@ pub(crate) async fn mine(
     if !verify(&id, &notices_message(&id, q.time), &q.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    if (q.time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(q.time)?;
     let db = db.lock().unwrap();
     let mut list = notices_against(&db, &id);
     for n in &mut list {
@@ -415,9 +410,7 @@ pub(crate) async fn send_counter(
     if !verify(&c.player_id, &counter_message(id, &c), &c.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    if (c.time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(c.time)?;
     let db = db.lock().unwrap();
     counter(&db, &mail, id, &c).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)

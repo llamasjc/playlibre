@@ -12,15 +12,14 @@ use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::social::{Failure, fresh, internal, now_ms};
+use crate::failure::{Failure, bad, internal, on_time};
+use crate::social::fresh;
 use crate::{Db, now, verify};
 
 /// Notifications kept for each player.
 pub const KEEP: i64 = 200;
 /// The most games and creators a player can follow.
 pub const MAX_FOLLOWS: i64 = 1000;
-/// A signed read is good for this long.
-const READ_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -241,9 +240,7 @@ fn signed_read(player_id: &str, message: &[u8], signature: &str, time: i64) -> R
     if !verify(player_id, message, signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see that".into()));
     }
-    if (time - now_ms()).abs() > READ_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(time)?;
     Ok(())
 }
 
@@ -272,7 +269,7 @@ pub(crate) async fn change_follow(
             return Err((StatusCode::NOT_FOUND, "there is nothing like that to follow".into()));
         }
         if c.kind == FollowKind::Creator && c.target == c.player_id {
-            return Err((StatusCode::BAD_REQUEST, "you can't follow yourself".into()));
+            return Err(bad("you can't follow yourself"));
         }
         let count: i64 = db
             .query_row("SELECT COUNT(*) FROM follows WHERE player_id = ?1", params![c.player_id], |r| {

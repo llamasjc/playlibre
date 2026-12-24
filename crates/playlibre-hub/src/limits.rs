@@ -14,6 +14,8 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::failure::Failure;
+
 /// What is being counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Limit {
@@ -172,7 +174,7 @@ impl Caller {
 }
 
 /// The answer when a limit is reached.
-pub(crate) fn too_many(what: &str) -> (StatusCode, String) {
+pub(crate) fn too_many(what: &str) -> Failure {
     (StatusCode::TOO_MANY_REQUESTS, format!("too many {what} from here; wait a while and try again"))
 }
 

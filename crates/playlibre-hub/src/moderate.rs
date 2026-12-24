@@ -4,18 +4,9 @@ use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
 use crate::{Db, HIDE_AFTER_REPORTS, now, owner, verify};
-
-type Failure = (StatusCode, String);
-
-fn internal(e: impl std::fmt::Display) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn bad(why: &str) -> Failure {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -844,13 +835,6 @@ fn moderator(db: &Connection, id: &str, signed: bool, rule: owner::OwnerRule) ->
     owner::admin_check(db, id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))
 }
 
-fn fresh(time: i64) -> Result<(), Failure> {
-    if (time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err(bad("this computer's clock is too far off"));
-    }
-    Ok(())
-}
-
 pub(crate) async fn get_dashboard(
     State(db): State<Db>,
     State(rule): State<owner::OwnerRule>,
@@ -859,7 +843,7 @@ pub(crate) async fn get_dashboard(
 ) -> Result<Json<Dashboard>, Failure> {
     let db = db.lock().unwrap();
     moderator(&db, &id, verify(&id, &moderation_message(&id, q.time), &q.signature), rule)?;
-    fresh(q.time)?;
+    on_time(q.time)?;
     Ok(Json(dashboard(&db)))
 }
 
@@ -870,7 +854,7 @@ pub(crate) async fn moderate(
 ) -> Result<StatusCode, Failure> {
     let db = db.lock().unwrap();
     moderator(&db, &c.moderator_id, verify(&c.moderator_id, &moderate_message(&c), &c.signature), rule)?;
-    fresh(c.time)?;
+    on_time(c.time)?;
     let last: Option<i64> = db
         .query_row("SELECT MAX(signed) FROM mod_log WHERE moderator_id = ?1", params![c.moderator_id], |r| {
             r.get(0)
@@ -890,7 +874,7 @@ pub(crate) async fn warnings_seen(
     if !verify(&s.player_id, &warnings_seen_message(&s.player_id, s.time), &s.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(s.time)?;
+    on_time(s.time)?;
     let db = db.lock().unwrap();
     db.execute("UPDATE warnings SET seen = 1 WHERE player_id = ?1", params![s.player_id])
         .map_err(internal)?;
@@ -1020,7 +1004,7 @@ pub(crate) async fn appeal(
     if !verify(&ask.player_id, &message, &ask.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(ask.time)?;
+    on_time(ask.time)?;
     let db = db.lock().unwrap();
     file_appeal(&db, &ask).map_err(|e| bad(&e))?;
     Ok(StatusCode::CREATED)

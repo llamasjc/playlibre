@@ -1,43 +1,14 @@
 use playlibre_hub::{
-    AccountUpdate, BadgeAction, BadgeAward, BadgeChange, FriendAction, FriendChange, HubClient,
-    PresenceUpdate, Publish, account_message, award_message, badge_message, friend_message, player_id_of,
-    presence_message, publish_message, sign, start,
+    BadgeAction, BadgeAward, BadgeChange, FriendAction, FriendChange, HubClient, PresenceUpdate, Publish,
+    award_message, badge_message, friend_message, player_id_of, presence_message, publish_message, sign,
+    start,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(hub: &HubClient, seed: u8, name: &str) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        let player = Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) };
-        let time = player.tick() / 1000;
-        let look = serde_json::json!({});
-        hub.update_account(&AccountUpdate {
-            player_id: player.id.clone(),
-            name: name.into(),
-            about: String::new(),
-            look: look.clone(),
-            time,
-            signature: sign(&key, &account_message(&player.id, name, "", &look, time)),
-            work: Some(playlibre_hub::account_work(&player.id, name)),
-            email: None,
-            under_13: false,
-            terms: playlibre_hub::TERMS_VERSION,
-        })
-        .unwrap();
-        player
-    }
-
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
     fn play(&self, hub: &HubClient, title: &str, game_id: &str) {
         let mut update = PresenceUpdate {
             player_id: self.id.clone(),
@@ -114,7 +85,7 @@ fn platform_badges_come_from_what_players_do() {
     let options = playlibre_hub::HubOptions { no_limits: true, ..Default::default() };
     let running = playlibre_hub::start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
     let hub = HubClient::new(&running.url());
-    let ada = Player::new(&hub, 1, "ada");
+    let ada = Player::claimed(&hub, 1, "ada");
     assert_eq!(ada.badges(&hub), vec!["early-adopter"]);
 
     ada.play(&hub, "Kart race", "starter:Kart race");
@@ -124,7 +95,7 @@ fn platform_badges_come_from_what_players_do() {
     }
     assert!(ada.badges(&hub).contains(&"explorer".to_owned()));
 
-    let friends: Vec<Player> = (0..5).map(|n| Player::new(&hub, 10 + n, &format!("pal{n}"))).collect();
+    let friends: Vec<Player> = (0..5).map(|n| Player::claimed(&hub, 10 + n, &format!("pal{n}"))).collect();
     for f in &friends {
         for (a, b) in [(&ada, f), (f, &ada)] {
             let time = a.tick();
@@ -149,7 +120,7 @@ fn platform_badges_come_from_what_players_do() {
 fn chess_master_comes_from_chess() {
     let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let hub = HubClient::new(&running.url());
-    let ada = Player::new(&hub, 1, "ada");
+    let ada = Player::claimed(&hub, 1, "ada");
     assert!(ada.award(&hub, "starter:Chess", "chess-master").is_err(), "not playing");
     ada.play(&hub, "Chess", "starter:Chess");
     assert!(ada.award(&hub, "starter:Kart race", "chess-master").is_err(), "another game");
@@ -166,8 +137,8 @@ fn chess_master_comes_from_chess() {
 fn games_make_and_award_their_own_badges() {
     let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let hub = HubClient::new(&running.url());
-    let ada = Player::new(&hub, 1, "ada");
-    let bo = Player::new(&hub, 2, "bob");
+    let ada = Player::claimed(&hub, 1, "ada");
+    let bo = Player::claimed(&hub, 2, "bob");
     let game = publish(&hub, &ada.key);
 
     assert!(bo.change(&hub, &game, BadgeAction::Create, "", "Top").is_err(), "not their game");

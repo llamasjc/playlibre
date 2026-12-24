@@ -9,12 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::social::now_ms;
+use crate::failure::{Failure, internal, on_time};
 use crate::{Db, now, owner, verify};
-
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
-
-type Failure = (StatusCode, String);
 
 /// The columns that hold players' ids, in every table.
 pub(crate) const PERSON_COLUMNS: &[&str] = &[
@@ -245,9 +241,7 @@ fn check(player_id: &str, message: &[u8], signature: &str, time: i64) -> Result<
     if !verify(player_id, message, signature) {
         return Err((StatusCode::FORBIDDEN, "only you can do this".into()));
     }
-    if (time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(time)?;
     Ok(())
 }
 
@@ -264,7 +258,7 @@ pub(crate) async fn my_data(
 ) -> Result<Json<Value>, Failure> {
     check(&id, &my_data_message(&id, q.time), &q.signature, q.time)?;
     let db = db.lock().unwrap();
-    export(&db, &id).map(Json).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    export(&db, &id).map(Json).map_err(internal)
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]

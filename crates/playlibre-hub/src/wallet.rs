@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, now, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::social::now_ms;
 
 pub const CURRENCY: &str = "Credits";
@@ -16,7 +17,6 @@ pub const CREDIT_CROWN_STOCK: u32 = 100;
 /// earn no one anything.
 pub(crate) const PLATFORM: &str = "playlibre";
 const MONTH_SECS: i64 = 30 * 24 * 60 * 60;
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -275,12 +275,12 @@ impl From<rusqlite::Error> for Refused {
     }
 }
 
-impl From<Refused> for (StatusCode, String) {
+impl From<Refused> for Failure {
     fn from(r: Refused) -> Self {
         match r {
             Refused::Parent => (StatusCode::FORBIDDEN, "a parent turned off spending on this account".into()),
             Refused::Short => (StatusCode::PAYMENT_REQUIRED, format!("you don't have enough {CURRENCY}")),
-            Refused::Failed(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Refused::Failed(e) => internal(e),
         }
     }
 }
@@ -493,25 +493,17 @@ pub struct SetPrice {
     pub signature: String,
 }
 
-pub(crate) type Failed = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 pub(crate) fn check(
     db: &Connection,
     player_id: &str,
     message: &[u8],
     signature: &str,
     time: i64,
-) -> Result<(), Failed> {
+) -> Result<(), Failure> {
     if !verify(player_id, message, signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    if (time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(time)?;
     let has_account = db
         .query_row("SELECT 1 FROM accounts WHERE player_id = ?1", params![player_id], |_| Ok(()))
         .optional()
@@ -543,23 +535,21 @@ pub(crate) async fn get_wallet(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(signed): Query<WalletSigned>,
-) -> Result<Json<Wallet>, Failed> {
+) -> Result<Json<Wallet>, Failure> {
     if !verify(&id, &wallet_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    if (signed.time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     Ok(Json(wallet(&db.lock().unwrap(), &id)))
 }
 
 /// Apps from before still offer free Credits once a day; the Hub no longer
 /// gives them.
-pub(crate) async fn no_daily() -> Failed {
+pub(crate) async fn no_daily() -> Failure {
     (StatusCode::GONE, "PlayLibre no longer gives free Credits".into())
 }
 
-pub(crate) async fn buy_item(State(db): State<Db>, Json(b): Json<Buy>) -> Result<Json<Wallet>, Failed> {
+pub(crate) async fn buy_item(State(db): State<Db>, Json(b): Json<Buy>) -> Result<Json<Wallet>, Failure> {
     let db = db.lock().unwrap();
     check(&db, &b.player_id, &buy_message(&b.player_id, &b.item_id, b.price, b.time), &b.signature, b.time)?;
     let item: Option<(String, u32)> = db
@@ -610,14 +600,14 @@ pub(crate) async fn set_price(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Json(p): Json<SetPrice>,
-) -> Result<StatusCode, Failed> {
+) -> Result<StatusCode, Failure> {
     let db = db.lock().unwrap();
     check(&db, &p.player_id, &price_message(&p.player_id, &id, p.price, p.time), &p.signature, p.time)?;
     if p.price > MAX_PRICE {
-        return Err((StatusCode::BAD_REQUEST, format!("the most an item can cost is {MAX_PRICE}")));
+        return Err(bad(format!("the most an item can cost is {MAX_PRICE}")));
     }
     if p.price == 0 && crate::limited::is_limited(&db, &id) {
-        return Err((StatusCode::BAD_REQUEST, "a limited item can't be free".into()));
+        return Err(bad("a limited item can't be free"));
     }
     let changed = db
         .execute(

@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::social::now_ms;
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::{Db, now, owner, verify};
 
 pub const KEEP_DAYS: i64 = 90;
@@ -15,8 +15,6 @@ const DAY: i64 = 86_400;
 pub const PING_EVERY_SECS: u64 = 300;
 
 const SESSION_GAP_SECS: i64 = 660;
-
-const SIGNED_SLACK_MS: i64 = 10 * 60 * 1000;
 
 const MAX_CRASH: usize = 16 * 1024;
 
@@ -275,7 +273,7 @@ fn prune(db: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn count(db: &Connection, sql: &str, args: impl rusqlite::Params) -> u32 {
+pub(crate) fn count(db: &Connection, sql: &str, args: impl rusqlite::Params) -> u32 {
     db.query_row(sql, args, |r| r.get::<_, i64>(0)).unwrap_or(0) as u32
 }
 
@@ -399,27 +397,21 @@ pub fn usage(db: &Connection, days: i64, now: i64) -> rusqlite::Result<Usage> {
     })
 }
 
-pub(crate) async fn ping(
-    State(db): State<Db>,
-    Json(ping): Json<Ping>,
-) -> Result<StatusCode, (StatusCode, String)> {
+pub(crate) async fn ping(State(db): State<Db>, Json(ping): Json<Ping>) -> Result<StatusCode, Failure> {
     if !valid_install(&ping.install) {
-        return Err((StatusCode::BAD_REQUEST, "bad install".into()));
+        return Err(bad("bad install"));
     }
     let db = db.lock().unwrap();
-    record_ping(&db, &ping, now()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    record_ping(&db, &ping, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn crash(
-    State(db): State<Db>,
-    Json(crash): Json<Crash>,
-) -> Result<StatusCode, (StatusCode, String)> {
+pub(crate) async fn crash(State(db): State<Db>, Json(crash): Json<Crash>) -> Result<StatusCode, Failure> {
     if !valid_install(&crash.install) || crash.text.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "bad crash".into()));
+        return Err(bad("bad crash"));
     }
     let db = db.lock().unwrap();
-    record_crash(&db, &crash, now()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    record_crash(&db, &crash, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -428,16 +420,16 @@ pub(crate) async fn report(
     State(limits): State<std::sync::Arc<crate::limits::Limits>>,
     axum::Extension(caller): axum::Extension<crate::limits::Caller>,
     Json(report): Json<BugReport>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, Failure> {
     if !limits.take(crate::limits::Limit::BugReport, &caller.0) {
         return Err(crate::limits::too_many("reports"));
     }
     let empty = [&report.crash, &report.speed, &report.log].iter().all(|t| t.trim().is_empty());
     if !valid_install(&report.install) || empty {
-        return Err((StatusCode::BAD_REQUEST, "bad report".into()));
+        return Err(bad("bad report"));
     }
     let db = db.lock().unwrap();
-    record_report(&db, &report, now()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    record_report(&db, &report, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -453,16 +445,12 @@ pub(crate) async fn admin(
     State(rule): State<owner::OwnerRule>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<AdminQuery>,
-) -> Result<Json<Usage>, (StatusCode, String)> {
+) -> Result<Json<Usage>, Failure> {
     if !verify(&id, &admin_message(&id, query.time), &query.signature) {
         return Err((StatusCode::FORBIDDEN, "not signed".into()));
     }
-    if (query.time - now_ms()).abs() > SIGNED_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(query.time)?;
     let db = db.lock().unwrap();
     owner::admin_check(&db, &id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))?;
-    usage(&db, query.days.unwrap_or(30), now())
-        .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    usage(&db, query.days.unwrap_or(30), now()).map(Json).map_err(internal)
 }

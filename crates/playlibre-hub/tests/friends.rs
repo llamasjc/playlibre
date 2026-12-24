@@ -1,49 +1,15 @@
 //! Friends, presence and per-game server lists on a Hub on this computer.
 
 use playlibre_hub::{
-    AccountUpdate, FriendAction, FriendChange, FriendState, Heartbeat, HostKind, HubClient, PresenceUpdate,
-    WebPresence, account_message, friend_message, friends_list_message, new_secret, player_id_of,
-    presence_message, sign, start, web_presence_message,
+    FriendAction, FriendChange, FriendState, Heartbeat, HostKind, HubClient, PresenceUpdate, WebPresence,
+    friend_message, friends_list_message, new_secret, presence_message, sign, start, web_presence_message,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(seed: u8) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) }
-    }
-
-    /// A time newer than the last one this player signed.
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
-    fn claim(&self, hub: &HubClient, name: &str) {
-        let time = self.tick() / 1000;
-        let look = serde_json::json!({});
-        let message = account_message(&self.id, name, "", &look, time);
-        hub.update_account(&AccountUpdate {
-            player_id: self.id.clone(),
-            name: name.into(),
-            about: String::new(),
-            look,
-            time,
-            signature: sign(&self.key, &message),
-            work: Some(playlibre_hub::account_work(&self.id, name)),
-            email: None,
-            under_13: false,
-            terms: playlibre_hub::TERMS_VERSION,
-        })
-        .unwrap();
-    }
-
     fn friend(&self, hub: &HubClient, other: &Player, action: FriendAction) -> Result<FriendState, String> {
         let time = self.tick();
         hub.change_friend(&FriendChange {

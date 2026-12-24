@@ -22,7 +22,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::social::{Failure, fresh, internal};
+use crate::failure::{Failure, bad, internal, on_time};
+use crate::social::fresh;
 use crate::{Db, fleet, owner, verify};
 
 /// A saved value can be at most this long once encoded (as in the public
@@ -133,10 +134,6 @@ pub(crate) fn trusted(db: &Connection, server_id: &str, game_id: &str) -> bool {
     .ok()
     .flatten()
     .is_some()
-}
-
-fn bad(why: impl Into<String>) -> Failure {
-    (StatusCode::BAD_REQUEST, why.into())
 }
 
 /// Puts `changes` in and gives back what changed after `since`.
@@ -409,9 +406,7 @@ pub(crate) async fn view_data(
     if !verify(&q.player_id, &crate::creator_message(&q.player_id, q.time), &q.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    if (q.time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(q.time)?;
     let db = db.lock().unwrap();
     may_edit(&db, &game_id, &q.player_id)?;
     view(&db, &game_id, &q).map(Json)
