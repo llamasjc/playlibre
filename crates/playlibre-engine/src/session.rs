@@ -506,6 +506,8 @@ pub struct PlaySession {
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
     pub(crate) camera_moved: bool,
+    #[cfg(feature = "view")]
+    pub(crate) eye: Option<crate::view::Eye>,
     /// The parts joints held last frame.
     pub(crate) held: Vec<InstanceId>,
     /// What scripts saw and moved in the last step.
@@ -596,6 +598,8 @@ impl PlaySession {
             player_answers: Vec::new(),
             place_id: 0,
             camera_moved: false,
+            #[cfg(feature = "view")]
+            eye: None,
             held: Vec::new(),
             scripted: None,
             newest: None,
@@ -1854,6 +1858,14 @@ impl PlaySession {
         self.scripted = scripted;
     }
 
+    #[cfg(not(feature = "view"))]
+    pub(crate) fn look(&mut self, _dt: f32) {}
+
+    #[cfg(feature = "view")]
+    pub(crate) fn shown_elsewhere(&self) -> bool {
+        !std::ptr::eq(self.shown(), self)
+    }
+
     pub fn camera_moved(&self) -> bool {
         self.camera_moved
     }
@@ -2602,6 +2614,7 @@ impl PlaySession {
         let at = web_time::Instant::now();
         self.settle_changes();
         changed += at.elapsed().as_secs_f64();
+        self.look(dt);
         let errors = self.runtime.finish_step(dt as f64);
         self.collect(errors);
         let at = web_time::Instant::now();

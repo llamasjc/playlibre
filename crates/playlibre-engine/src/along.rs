@@ -594,6 +594,75 @@ mod tests {
         assert!(worst.is_empty(), "{worst:#?}");
     }
 
+    const AIM: &str = r#"
+        local cam = workspace.CurrentCamera
+        local gun = Instance.new("Part")
+        gun.Name = "Gun"
+        gun.Anchored, gun.CanCollide = true, false
+        gun.Parent = workspace
+        game:GetService("RunService"):BindToRenderStep("Gun", Enum.RenderPriority.Camera.Value + 1, function()
+            gun.CFrame = cam.CFrame * CFrame.new(1, -1, -3)
+        end)
+    "#;
+
+    #[test]
+    fn what_scripts_put_by_the_camera_turns_with_it() {
+        for every in [1.0 / 15.0, 1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0] {
+            let mut app = walking(every);
+            app.insert_resource(PlayInput::default());
+            let mut host = {
+                let mut engine = app.world_mut().non_send_mut::<EngineState>();
+                let world = engine.tree.borrow().clone();
+                engine.session.take().unwrap().stop();
+                let world = std::rc::Rc::new(std::cell::RefCell::new(world));
+                let host = crate::PlaySession::host(world, 0, None, true).unwrap();
+                let at = format!("127.0.0.1:{}", host.host_address().unwrap().port());
+                let empty = std::rc::Rc::new(std::cell::RefCell::new(InstanceTree::new()));
+                let guest = crate::PlaySession::join(empty, &at, "Bea").unwrap();
+                engine.tree = guest.runtime().tree().clone();
+                engine.session = Some(guest);
+                host
+            };
+            app.add_systems(
+                PreUpdate,
+                move |mut rigs: Query<&mut CameraRig>, mut engine: NonSendMut<EngineState>| {
+                    for mut rig in &mut rigs {
+                        rig.yaw += 4.0 * every;
+                        engine.show_rig(*rig, false);
+                    }
+                },
+            );
+            let began = web_time::Instant::now();
+            let mut steps = 0;
+            while steps < 60 {
+                host.step(every, CharacterInput::default());
+                app.update();
+                std::thread::sleep(Duration::from_millis(1));
+                let engine = app.world().non_send::<EngineState>();
+                steps += usize::from(engine.session.as_ref().unwrap().character().is_some());
+                assert!(began.elapsed() < Duration::from_secs(20), "never joined");
+            }
+            run(&mut app, AIM);
+            let move_dir = V::new(0.0, 0.0, 1.0);
+            app.insert_resource(PlayInput(CharacterInput { move_dir, ..Default::default() }));
+            (0..5).for_each(|_| app.update());
+            for _ in 0..(0.5 / every) as usize {
+                app.update();
+                let gun = {
+                    let engine = app.world().non_send::<EngineState>();
+                    let tree = engine.tree.borrow();
+                    tree.find_first_child(tree.workspace(), "Gun").unwrap().unwrap()
+                };
+                let entity = app.world().resource::<PartEntities>().0[&gun];
+                let gun = app.world().get::<Transform>(entity).unwrap().translation;
+                let world = app.world_mut();
+                let eye = *world.query_filtered::<&Transform, With<CameraRig>>().single(world).unwrap();
+                let gun = eye.rotation.inverse() * (gun - eye.translation);
+                assert!(gun.distance(Vec3::new(1.0, -1.0, -3.0)) < 0.01, "{every} {gun}");
+            }
+        }
+    }
+
     #[test]
     fn a_camera_keeps_the_root_in_place_and_a_still_one_stays() {
         let mut keeps = Keeps::default();

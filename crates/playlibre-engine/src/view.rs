@@ -51,6 +51,14 @@ impl EngineState {
         self.session.is_some()
     }
 
+    /// Hands the camera to the next game step.
+    pub(crate) fn show_rig(&mut self, rig: CameraRig, aside: bool) {
+        if let Some(session) = &mut self.session {
+            let eye = session.eye.get_or_insert_default();
+            (eye.rig, eye.aside) = (rig, aside);
+        }
+    }
+
     /// Once the game in [`rejoining`](Self::rejoining) has its world and
     /// the player in it, shows it instead of the session whose connection
     /// dropped. Returns whether it did.
@@ -4232,7 +4240,7 @@ fn use_mesh_textures(
 
 #[allow(clippy::too_many_arguments)]
 fn camera_controls(
-    engine: NonSend<EngineState>,
+    mut engine: NonSendMut<EngineState>,
     capture: Res<InputCapture>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -4332,6 +4340,7 @@ fn camera_controls(
                 rig.zoom = crate::camera::zoom(rig.zoom, zoom_lines);
             }
         }
+        engine.show_rig(*rig, motion_between.aside);
     }
 }
 
@@ -4914,6 +4923,157 @@ fn set_lens(projection: &mut Projection, lens: &Lens, view: &Camera, quality: Op
     }
 }
 
+/// The workspace camera, which scripts can take over or read, and what it
+/// follows: the player's character, or what scripts point it at.
+fn camera_and_followed(
+    session: &PlaySession,
+    tree: &InstanceTree,
+    aside: bool,
+) -> (Option<InstanceId>, Option<Followed>) {
+    let character = session.character();
+    let camera = session.camera();
+    let subject = camera
+        .and_then(|cam| tree.get_ref(cam, Property::CameraSubject))
+        .and_then(|subject| subject_followed(tree, subject, character.map(|c| c.humanoid)));
+    let own = || {
+        let root = session.focus()?;
+        if tree.is_destroyed(root).unwrap_or(true) {
+            return None;
+        }
+        let offset =
+            character.map_or(Default::default(), |c| crate::character::camera_offset(tree, c.humanoid, root));
+        // (Where the root is drawn, between physics ticks.)
+        let between = if aside { Default::default() } else { session.physics().shown_offset(tree, root) };
+        let position = tree.get_vec3(root, Property::Position)? + offset + between;
+        let yaw =
+            crate::character::upright_yaw(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
+        let driving = character.and_then(|c| {
+            tree.descendants_of_class(tree.workspace(), ClassKind::VehicleSeat)
+                .into_iter()
+                .find(|s| tree.get_ref(*s, Property::Occupant) == Some(c.humanoid))
+                .and_then(|s| tree.get_vec3(s, Property::Orientation))
+                .map(|o| o.y)
+        });
+        Some(Followed { root, model: character.map(|c| c.model), position, yaw, driving })
+    };
+    (camera, subject.or_else(own))
+}
+
+/// The view's camera in the game step, where scripts see it.
+#[derive(Default)]
+pub(crate) struct Eye {
+    rig: CameraRig,
+    aside: bool,
+    asked: Option<f64>,
+    limits: (bool, f32, f32),
+    told: Option<(playlibre_instance::Vec3, playlibre_instance::Vec3)>,
+    /// How far scripts turned the camera before it was placed.
+    turned: std::cell::Cell<Vec2>,
+}
+
+type CameraPose = (playlibre_instance::Vec3, playlibre_instance::Vec3);
+
+fn camera_pose(tree: &InstanceTree, camera: InstanceId) -> CameraPose {
+    let pos = tree.get_vec3(camera, Property::Position).unwrap_or_default();
+    (pos, tree.get_vec3(camera, Property::Orientation).unwrap_or_default())
+}
+
+fn camera_was_set(told: Option<CameraPose>, (pos, orientation): CameraPose) -> bool {
+    told.is_none_or(|(p, o)| {
+        (to_bevy(pos) - to_bevy(p)).length() > 1e-3
+            || (to_bevy(orientation) - to_bevy(o)).abs().max_element() > 1e-2
+    })
+}
+
+/// Turns the rig as far as a script turned the camera.
+fn turn_with_script(rig: &mut CameraRig, told: Option<CameraPose>, orientation: playlibre_instance::Vec3) {
+    if let Some((_, before)) = told {
+        let turn = (orientation.y - before.y + 180.0).rem_euclid(360.0) - 180.0;
+        let tilt = orientation.x - before.x;
+        if turn.is_finite() && tilt.is_finite() {
+            rig.yaw += turn.to_radians();
+            rig.pitch = (rig.pitch + tilt.to_radians()).clamp(-1.4, 1.4);
+        }
+    } else {
+        let (yaw, pitch, _) = crate::physics::orientation_quat(orientation).to_euler(EulerRot::YXZ);
+        if yaw.is_finite() && pitch.is_finite() {
+            rig.yaw = yaw;
+            rig.pitch = pitch.clamp(-1.4, 1.4);
+        }
+    }
+}
+
+/// Tells scripts where the follow camera is.
+fn tell_camera(
+    tree: &mut InstanceTree,
+    camera: InstanceId,
+    at: &Transform,
+    followed: Option<&Followed>,
+) -> CameraPose {
+    let (y, x, z) = at.rotation.to_euler(EulerRot::YXZ);
+    let round = |r: f32| (r.to_degrees() * 1000.0).round() / 1000.0;
+    let t = at.translation;
+    let pos = playlibre_instance::Vec3::new(t.x, t.y, t.z);
+    let orientation = playlibre_instance::Vec3::new(round(x), round(y), round(z));
+    let _ = tree.set(camera, Property::Position, playlibre_instance::PropertyValue::Vec3(pos));
+    let _ = tree.set(camera, Property::Orientation, playlibre_instance::PropertyValue::Vec3(orientation));
+    let focus = followed.map(|f| {
+        let p = f.position;
+        playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(
+            p.x,
+            p.y + crate::camera::FOCUS_HEIGHT,
+            p.z,
+        ))
+    });
+    let _ = tree.set_extra(camera, playlibre_script::names::CAMERA_FOCUS, focus);
+    (pos, orientation)
+}
+
+fn is_scriptable(tree: &InstanceTree, camera: InstanceId) -> bool {
+    tree.get_enum(camera, Property::CameraType)
+        == Some(EnumValue::CameraType(playlibre_instance::CameraType::Scriptable))
+}
+
+impl PlaySession {
+    /// Places the camera on the character once it has moved, before
+    /// RenderStepped.
+    pub(crate) fn look(&mut self, dt: f32) {
+        if self.shown_elsewhere() {
+            return;
+        }
+        let Some(mut eye) = self.eye.take() else { return };
+        self.place_eye(&mut eye, dt);
+        self.eye = Some(eye);
+    }
+
+    fn place_eye(&mut self, eye: &mut Eye, dt: f32) {
+        eye.told = None;
+        eye.turned.set(Vec2::ZERO);
+        let shared = self.runtime().tree().clone();
+        let tree = shared.borrow();
+        let (Some(camera), Some(followed)) = camera_and_followed(self, &tree, eye.aside) else { return };
+        if is_scriptable(&tree, camera) {
+            return;
+        }
+        let told = eye.rig.told;
+        if self.runtime().take_camera_set() {
+            let now = camera_pose(&tree, camera);
+            if camera_was_set(told, now) {
+                let before = Vec2::new(eye.rig.yaw, eye.rig.pitch);
+                turn_with_script(&mut eye.rig, told, now.1);
+                eye.turned.set(Vec2::new(eye.rig.yaw, eye.rig.pitch) - before);
+            }
+        }
+        if asked_again(&mut eye.asked, self.runtime().clock()) {
+            eye.limits = self.runtime().camera_settings();
+        }
+        let mut at = Transform::default();
+        place_follow(&mut eye.rig, &mut at, &tree, &followed, eye.limits, Some(self.physics()), dt);
+        drop(tree);
+        eye.told = Some(tell_camera(&mut shared.borrow_mut(), camera, &at, Some(&followed)));
+    }
+}
+
 /// The furthest a script moves a camera that it only shakes.
 const SHAKE: f32 = 1.5;
 
@@ -4931,47 +5091,11 @@ pub(crate) fn follow_camera(
 ) {
     let dt = time.delta_secs().min(0.1);
     let session = engine.session.as_ref().map(|s| s.shown());
-    let followed = session.and_then(|s| s.focus()).and_then(|root| {
-        let tree = engine.tree.borrow();
-        if tree.is_destroyed(root).unwrap_or(true) {
-            return None;
-        }
-        let character = session.and_then(|s| s.character());
-        let offset = character
-            .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
-        // (Where the root is drawn, between physics ticks.)
-        let between = session
-            .filter(|_| !motion.aside)
-            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
-        let position = tree.get_vec3(root, Property::Position)? + offset + between;
-        let yaw =
-            crate::character::upright_yaw(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
-        let model = character.map(|c| c.model);
-        let driving = character.and_then(|c| {
-            tree.descendants_of_class(tree.workspace(), ClassKind::VehicleSeat)
-                .into_iter()
-                .find(|s| tree.get_ref(*s, Property::Occupant) == Some(c.humanoid))
-                .and_then(|s| tree.get_vec3(s, Property::Orientation))
-                .map(|o| o.y)
-        });
-        Some(Followed { root, model, position, yaw, driving })
-    });
-    // The workspace camera: scripts can take it over, or read where it is.
-    let camera = session.and_then(|s| s.camera());
-    // A script can point the camera at something else to follow.
-    let own_humanoid = session.and_then(|s| s.character()).map(|c| c.humanoid);
-    let followed = camera
-        .and_then(|cam| {
-            let tree = engine.tree.borrow();
-            let subject = tree.get_ref(cam, Property::CameraSubject)?;
-            subject_followed(&tree, subject, own_humanoid)
-        })
-        .or(followed);
+    let (camera, followed) =
+        session.map_or((None, None), |s| camera_and_followed(s, &engine.tree.borrow(), motion.aside));
     let (scripted, lens) = camera.map_or((false, Lens::default()), |cam| {
         let tree = engine.tree.borrow();
-        let scripted = tree.get_enum(cam, Property::CameraType)
-            == Some(EnumValue::CameraType(playlibre_instance::CameraType::Scriptable));
-        (scripted, Lens::of(&tree, cam))
+        (is_scriptable(&tree, cam), Lens::of(&tree, cam))
     });
     let lens = if engine.is_playing() { lens } else { Lens::default() };
     let limits = match session {
@@ -5014,36 +5138,19 @@ pub(crate) fn follow_camera(
             continue;
         };
         let mut tree = engine.tree.borrow_mut();
-        let set = (scripted || session.is_some_and(|s| s.camera_moved())).then(|| {
-            let pos = tree.get_vec3(cam, Property::Position).unwrap_or_default();
-            let orientation = tree.get_vec3(cam, Property::Orientation).unwrap_or_default();
-            (pos, orientation)
-        });
-        let told = if scripted { None } else { rig.told };
-        let changed = set.filter(|(pos, orientation)| {
-            told.is_none_or(|(p, o)| {
-                (to_bevy(*pos) - to_bevy(p)).length() > 1e-3
-                    || (to_bevy(*orientation) - to_bevy(o)).abs().max_element() > 1e-2
-            })
-        });
+        let eye = session.and_then(|s| s.eye.as_ref());
+        if let Some(turned) = eye.map(|e| e.turned.take()) {
+            rig.yaw += turned.x;
+            rig.pitch += turned.y;
+        }
+        let set = (scripted || session.is_some_and(|s| s.camera_moved())).then(|| camera_pose(&tree, cam));
+        let told = if scripted { None } else { eye.and_then(|e| e.told).or(rig.told) };
+        let changed = set.filter(|now| camera_was_set(told, *now));
         let drawn = *transform;
         if let Some((pos, orientation)) = changed {
             transform.translation = to_bevy(pos);
             transform.rotation = crate::physics::orientation_quat(orientation);
-            if let Some((_, before)) = told {
-                let turn = (orientation.y - before.y + 180.0).rem_euclid(360.0) - 180.0;
-                let tilt = orientation.x - before.x;
-                if turn.is_finite() && tilt.is_finite() {
-                    rig.yaw += turn.to_radians();
-                    rig.pitch = (rig.pitch + tilt.to_radians()).clamp(-1.4, 1.4);
-                }
-            } else {
-                let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
-                if yaw.is_finite() && pitch.is_finite() {
-                    rig.yaw = yaw;
-                    rig.pitch = pitch.clamp(-1.4, 1.4);
-                }
-            }
+            turn_with_script(&mut rig, told, orientation);
         }
         if changed.is_some() {
             let own = followed
@@ -5066,24 +5173,7 @@ pub(crate) fn follow_camera(
             *transform = follow;
             motion.follow(camera_entity, &transform, root);
         }
-        // Tell scripts where the camera is.
-        let (y, x, z) = follow.rotation.to_euler(EulerRot::YXZ);
-        let round = |r: f32| (r.to_degrees() * 1000.0).round() / 1000.0;
-        let t = follow.translation;
-        let pos = playlibre_instance::Vec3::new(t.x, t.y, t.z);
-        let orientation = playlibre_instance::Vec3::new(round(x), round(y), round(z));
-        let _ = tree.set(cam, Property::Position, playlibre_instance::PropertyValue::Vec3(pos));
-        let _ = tree.set(cam, Property::Orientation, playlibre_instance::PropertyValue::Vec3(orientation));
-        let focus = followed.as_ref().map(|f| {
-            let p = f.position;
-            playlibre_instance::PropertyValue::Vec3(playlibre_instance::Vec3::new(
-                p.x,
-                p.y + crate::camera::FOCUS_HEIGHT,
-                p.z,
-            ))
-        });
-        let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, focus);
-        rig.told = Some((pos, orientation));
+        rig.told = Some(tell_camera(&mut tree, cam, &follow, followed.as_ref()));
         *told_by = root.map(|r| r.1);
     }
 }

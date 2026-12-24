@@ -6161,6 +6161,7 @@ impl PlaySession {
         let at = Instant::now();
         self.settle_changes();
         change_events += at.elapsed().as_secs_f64();
+        self.look(dt);
         let at = Instant::now();
         let errors = self.runtime.finish_step(dt as f64);
         self.collect(errors);
