@@ -920,11 +920,14 @@ fn follow_screen_reader(
 #[cfg(feature = "app")]
 fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
+    mut quality: ResMut<playlibre_engine::view::GraphicsQuality>,
     mut last: Local<Option<std::time::Instant>>,
 ) {
     let saving = power::saving();
     playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     playlibre_engine::view::SCREEN_PACED.store(vsync(), std::sync::atomic::Ordering::Relaxed);
+    let busy = if vsync() && !MOBILE { profiler::busiest() } else { 0.0 };
+    quality.bypass_change_detection().set_busy(busy);
     let hz = monitors.iter().next().and_then(|m| m.refresh_rate_millihertz).unwrap_or(60_000);
     // A list following a finger or gliding on the menus gets every frame
     // the screen can show.
@@ -953,19 +956,36 @@ fn load_graphics() -> playlibre_engine::view::GraphicsQuality {
     if MOBILE { quality.phone() } else { quality }
 }
 
-/// Whether frames wait for the screen's refresh (VSync), kept in `vsync`
-/// beside the settings. Off unless the player turns it on, so computers
-/// draw as many frames as they can; phones always wait for the screen,
-/// which saves their battery and is all their screens show anyway.
+/// Whether frames wait for the screen's refresh (VSync), as the player
+/// picked it, kept in `vsync` beside the settings.
 #[cfg(feature = "app")]
-static VSYNC: std::sync::LazyLock<std::sync::atomic::AtomicBool> = std::sync::LazyLock::new(|| {
+static VSYNC: std::sync::LazyLock<std::sync::Mutex<Option<bool>>> = std::sync::LazyLock::new(|| {
     let text = std::fs::read_to_string(server::data_dir().join("vsync")).unwrap_or_default();
-    std::sync::atomic::AtomicBool::new(text.trim() == "on")
+    std::sync::Mutex::new(vsync_from(&text))
 });
 
+/// The graphics card is a slow one ([`playlibre_engine::view::slow_card`]).
+#[cfg(feature = "app")]
+pub(crate) static SLOW_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "app")]
+fn vsync_from(text: &str) -> Option<bool> {
+    match text.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Until the player picks, computers draw as many frames as they can, except
+/// with a slow graphics card. That one shares its heat and power with the
+/// processor in a thin laptop: frames the screen never shows only slow both
+/// down, and they come unevenly. Phones always wait for the screen, which
+/// saves their battery and is all their screens show anyway.
 #[cfg(feature = "app")]
 pub(crate) fn vsync() -> bool {
-    MOBILE || VSYNC.load(std::sync::atomic::Ordering::Relaxed)
+    let picked = *VSYNC.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    MOBILE || picked.unwrap_or_else(|| SLOW_CARD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The VSync setting where the player has the choice (not on phones).
@@ -976,7 +996,7 @@ pub(crate) fn vsync_choice() -> Option<bool> {
 
 #[cfg(feature = "app")]
 pub(crate) fn save_vsync(on: bool) {
-    VSYNC.store(on, std::sync::atomic::Ordering::Relaxed);
+    *VSYNC.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on);
     let _ = std::fs::create_dir_all(server::data_dir());
     let _ = std::fs::write(server::data_dir().join("vsync"), if on { "on" } else { "off" });
 }
@@ -1312,5 +1332,15 @@ fn update_title(
         if window.title != title {
             window.title = title.clone();
         }
+    }
+}
+
+#[cfg(all(test, feature = "app"))]
+mod vsync_tests {
+    #[test]
+    fn only_a_pick_is_kept_as_one() {
+        assert_eq!(super::vsync_from("on\n"), Some(true));
+        assert_eq!(super::vsync_from("off"), Some(false));
+        assert_eq!(super::vsync_from(""), None);
     }
 }

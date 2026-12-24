@@ -79,9 +79,14 @@ fn save(pipelines: Res<PipelineCache>, mut disk: ResMut<DiskCache>) {
         return;
     }
     disk.since = None;
-    let Some(data) = disk.cache.get_data() else { return };
-    let file = disk.file.clone();
-    let _ = std::thread::Builder::new().name("shader cache".into()).spawn(move || write(&file, &data));
+    // The driver packs up every shader it has for this, which can take longer
+    // than a frame.
+    let (cache, file) = (disk.cache.clone(), disk.file.clone());
+    let _ = std::thread::Builder::new().name("shader cache".into()).spawn(move || {
+        if let Some(data) = cache.get_data() {
+            write(&file, &data);
+        }
+    });
 }
 
 fn write(file: &Path, data: &[u8]) {

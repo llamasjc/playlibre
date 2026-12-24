@@ -409,6 +409,7 @@ pub fn editor_ui(
             && let Some(q) = quality.as_mut()
         {
             q.weak_card();
+            crate::SLOW_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
             // Handed over now: Home returns before the end.
             asks.quality = quality.clone();
         }
