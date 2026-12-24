@@ -12,6 +12,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
 
 jobs:
   check:
@@ -137,9 +141,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-${{ matrix.name }}
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
@@ -271,9 +277,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-${{ matrix.name }}
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
@@ -287,22 +295,6 @@ jobs:
           path: half/playlibre-${{ matrix.target }}
           if-no-files-found: error
           retention-days: 1
-      # The community server for Macs, here and not in a job of its own:
-      # GitHub has few Macs, and every job more is one more that can be
-      # cancelled waiting for one. A release goes out without it if need be.
-      - name: Build the server
-        id: server
-        continue-on-error: true
-        run: |
-          cargo build --locked --profile dist -p playlibre --no-default-features --bin playlibre --target ${{ matrix.target }}
-          mkdir server && cp target/${{ matrix.target }}/dist/playlibre server/playlibre-server-${{ matrix.name }}
-      - uses: actions/upload-artifact@v4
-        if: steps.server.outcome == 'success'
-        continue-on-error: true
-        with:
-          name: dist-server-${{ matrix.name }}
-          path: server/*
-          if-no-files-found: error
 
   mac:
     name: Package (macOS universal)
@@ -392,9 +384,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-hub
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
@@ -431,7 +425,12 @@ jobs:
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             ext: .exe
-          # The Mac ones are built in mac-half.
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
     env:
       PLAYLIBRE_VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -439,9 +438,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-server-${{ matrix.name }}
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         shell: bash
@@ -495,9 +496,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: dist-android-${{ matrix.abi }}
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Build
@@ -638,9 +641,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-ios
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Import certificate
@@ -727,9 +732,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: dist-web-player
+          cache-targets: false
+          shared-key: cargo
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@v4
         with:
