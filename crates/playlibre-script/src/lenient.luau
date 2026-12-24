@@ -770,12 +770,6 @@ add(getters, "BasePart", {
 	Mass = function(self)
 		return self:GetMass()
 	end,
-	AssemblyRootPart = function(self)
-		return self
-	end,
-	CenterOfMass = function(self)
-		return self.Position
-	end,
 	MeshSize = function(self)
 		return self.Size
 	end,
@@ -819,9 +813,6 @@ add(methods, "BasePart", {
 	end,
 	SetNetworkOwner = function() end,
 	SetNetworkOwnershipAuto = function() end,
-	GetNetworkOwnershipAuto = function()
-		return true
-	end,
 	CanSetNetworkOwnership = function()
 		return true, nil
 	end,
@@ -2637,15 +2628,13 @@ add(props, "AlignOrientation", {
 })
 add(props, "Torque", { RelativeTo = "ActuatorRelativeTo.Attachment0" })
 add(props, "RodConstraint", { LimitsEnabled = false })
-add(getters, "RodConstraint", {
-	CurrentDistance = function(self)
-		local a, b = self.Attachment0, self.Attachment1
-		if a and b then
-			return (a.WorldPosition - b.WorldPosition).Magnitude
-		end
-		return 0
-	end,
-})
+local function length_now(self)
+	local a, b = self.Attachment0, self.Attachment1
+	return a and b and (a.WorldPosition - b.WorldPosition).Magnitude or 0
+end
+add(getters, "RodConstraint", { CurrentDistance = length_now })
+add(getters, "RopeConstraint", { CurrentDistance = length_now })
+add(getters, "SpringConstraint", { CurrentLength = length_now })
 add(props, "CylindricalConstraint", {
 	LimitsEnabled = false, LowerLimit = 0, UpperLimit = 5, AngularActuatorType = NIL, InclinationAngle = 0,
 })
@@ -6690,36 +6679,9 @@ local function assembly(part, recursive)
 	return list
 end
 
-local function volume(p)
-	local s = p.Size
-	return s.X * s.Y * s.Z
-end
-
-local function root_of(part)
-	local best
-	for _, p in ipairs(assembly(part, true)) do
-		if p.Anchored then
-			return p
-		end
-		if not best then
-			best = p
-		else
-			local a, b = p.RootPriority, best.RootPriority
-			if p.Massless ~= best.Massless then
-				a, b = p.Massless and 0 or 1, best.Massless and 0 or 1
-			end
-			local hrp = p.Name == "HumanoidRootPart" and p.Parent and p.Parent:FindFirstChildOfClass("Humanoid")
-			if hrp or a > b or (a == b and volume(p) > volume(best)) then
-				best = p
-			end
-		end
-	end
-	return best or part
-end
-
 add(methods, "BasePart", {
 	GetRootPart = function(self)
-		return root_of(self)
+		return self.AssemblyRootPart
 	end,
 	IsGrounded = function(self)
 		for _, p in ipairs(assembly(self, true)) do
@@ -6770,9 +6732,6 @@ add(methods, "BasePart", {
 	end,
 })
 add(getters, "BasePart", {
-	AssemblyRootPart = function(self)
-		return root_of(self)
-	end,
 	CurrentPhysicalProperties = function(self)
 		local custom = self.CustomPhysicalProperties
 		if custom then
@@ -7910,7 +7869,7 @@ do
 			make_joints({ self })
 		end,
 		GetVelocityAtPosition = function(self, at)
-			local root = root_of(self)
+			local root = self.AssemblyRootPart
 			local w = root.AssemblyAngularVelocity
 			return velocity(root) + w:Cross(at - root.AssemblyCenterOfMass)
 		end,
@@ -7939,19 +7898,6 @@ do
 		) * 2
 	end
 	add(getters, "BasePart", {
-		AssemblyCenterOfMass = function(self)
-			local sum, total = Vector3.zero, 0
-			local root = root_of(self)
-			for _, p in ipairs(assembly(self, true)) do
-				local m = p.Massless and p ~= root and 0 or p:GetMass()
-				sum += p.Position * m
-				total += m
-			end
-			if total <= 0 then
-				return self.Position
-			end
-			return sum / total
-		end,
 		ExtentsSize = function(self)
 			return extents(self.CFrame, self.Size)
 		end,

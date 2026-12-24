@@ -130,7 +130,24 @@ fn walks(tree: &InstanceTree, root: InstanceId) -> bool {
         .is_some_and(|h| tree.get_number(h, Property::Health).is_some_and(|hp| hp > 0.0))
 }
 
-/// Turns an orientation in degrees (Y, then X, then Z) into a rotation.
+/// How much higher than its legs reach a script made the engine's own body
+/// stand, by its humanoid's `HipHeight`. (That body's root part is a box
+/// round all of it, legs too.)
+fn hip_raised(tree: &InstanceTree, root: InstanceId, size: Vec3) -> f32 {
+    let raised = || {
+        let model = tree.parent(root).ok()??;
+        let humanoid = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok()??;
+        let Ok(Some(PropertyValue::Number(hip))) = tree.get_extra(humanoid, "HipHeight") else {
+            return None;
+        };
+        // (A bigger body's hips are as much higher.)
+        let legs = 2.0 * size.y / crate::character::BODY_SIZE.y;
+        let more = (hip as f32).min(64.0) - legs;
+        (more > 0.05 && crate::character::is_body(tree, model)).then_some(more)
+    };
+    raised().unwrap_or(0.0)
+}
+
 /// How far a humanoid's legs reach below its root part: the reference platform's
 /// `HipHeight` for an R15 rig, else the lowest of the rig's other parts.
 fn hip_height(tree: &InstanceTree, root: InstanceId) -> f32 {
@@ -171,6 +188,7 @@ fn hip_height(tree: &InstanceTree, root: InstanceId) -> f32 {
     (bottom - lowest).clamp(0.0, 64.0)
 }
 
+/// Turns an orientation in degrees (Y, then X, then Z) into a rotation.
 pub fn orientation_quat(degrees: Vec3) -> Quat {
     Quat::from_euler(EulerRot::YXZ, degrees.y.to_radians(), degrees.x.to_radians(), degrees.z.to_radians())
 }
@@ -1814,6 +1832,8 @@ impl Physics {
             // collide (the reference platform floats it at its hip height).
             let hip = if character && !anchored && !can_collide && !held {
                 self.hips.get(&id).copied().unwrap_or_else(|| hip_height(tree, id))
+            } else if character && !anchored && !held {
+                hip_raised(tree, id, size)
             } else {
                 0.0
             };
@@ -2539,6 +2559,8 @@ impl Physics {
                     v = v * (1.0 - 3.0 * h).max(0.0);
                 }
             }
+            // How far up a steep slope it gets this tick: as far as it walks.
+            let mut climb = ((v.x * v.x + v.z * v.z).sqrt() + v.y.abs() + gravity * h) * h;
             let mut grounded = false;
             // Standing on a part (not terrain): no keeping to the terrain under it.
             let mut on_part = false;
@@ -2639,6 +2661,7 @@ impl Physics {
                         tilted = true;
                     }
                 }
+                let height = bodies[i].pos.y;
                 if let Some((y, part)) = top {
                     stands_on = Some(part);
                     bodies[i].pos.y = y + bodies[i].half.y;
@@ -2649,6 +2672,8 @@ impl Physics {
                     bodies[i].pos = lowered.pos;
                     v.y = 0.0;
                 }
+                // What it was lowered by here it may climb again.
+                climb += height - bodies[i].pos.y;
             }
 
             // Then push out of tilted and round shapes along the shortest way.
@@ -2692,7 +2717,16 @@ impl Physics {
                         let slope = bodies[i].slope;
                         if n.y > slope {
                             // Standing on a gentle slope: lift straight up so we don't slide.
-                            pos.y += (depth / n.y).min(depth * 2.0);
+                            let lift = (depth / n.y).min(depth * 2.0);
+                            let up = if n.y > GENTLE { lift } else { (depth / n.y).min(climb.max(0.0)) };
+                            pos.y += up;
+                            if n.y <= GENTLE {
+                                // A steep one: only so far up, and what is
+                                // left of the step doesn't happen.
+                                climb -= up;
+                                let out = GVec3::new(n.x, 0.0, n.z);
+                                pos += out * ((depth - up * n.y).max(0.0) / out.length_squared());
+                            }
                             vel.y = vel.y.max(0.0);
                             grounded = true;
                             on_part = true;
@@ -2757,10 +2791,10 @@ impl Physics {
 
 /// How much a part bounces in the simulation, for the reference platform's Elasticity:
 /// up to plastic's 0.5, barely (as parts on the reference platform do), then more and
-/// more, to almost all the way back up at 1.
+/// more, to all the way back up at 1.
 fn bounce(elasticity: f32) -> f32 {
     let e = elasticity.clamp(0.0, 1.0);
-    if e <= 0.5 { e * 0.2 } else { 0.1 + (e - 0.5) * 1.7 }
+    if e <= 0.5 { e * 0.2 } else { 0.1 + (e - 0.5) * 1.8 }
 }
 
 #[cfg(test)]
