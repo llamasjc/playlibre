@@ -1,7 +1,7 @@
-//! The editor's terrain tools: a brush that adds, digs or paints cells
-//! where you click, and a hill maker.
+//! The editor's terrain tools: a brush that adds, digs, paints, smooths or
+//! flattens cells where you click, and a hill maker.
 
-use playlibre_instance::voxels::{CELL, Voxels, cell_at};
+use playlibre_instance::voxels::{CELL, Voxels, cell_at, fits_one_edit, middle_of};
 use playlibre_instance::{Material, Vec3};
 
 /// What the terrain brush does.
@@ -10,6 +10,8 @@ pub enum BrushMode {
     Add,
     Dig,
     Paint,
+    Smooth,
+    Flatten,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,7 +37,104 @@ pub fn apply_brush(voxels: &mut Voxels, brush: Brush, point: Vec3, normal: Vec3)
         BrushMode::Add => voxels.fill_ball(point + normal * (radius * 0.4), radius, Some(brush.material)),
         BrushMode::Dig => voxels.fill_ball(point - normal * (radius * 0.4), radius, None),
         BrushMode::Paint => voxels.paint_ball(point, radius, brush.material),
+        BrushMode::Smooth => smooth(voxels, point, radius),
+        BrushMode::Flatten => flatten(voxels, point, radius, brush.material),
     }
+}
+
+/// Rounds off the ground in a ball: lone bumps go, dents fill in with the
+/// ground round them. Water is left alone.
+pub fn smooth(voxels: &mut Voxels, centre: Vec3, radius: f32) -> usize {
+    let r = Vec3::new(radius, radius, radius);
+    let (min, max) = (cell_at(centre - r), cell_at(centre + r));
+    if !fits_one_edit(min, max) {
+        return 0;
+    }
+    let mut changed = Vec::new();
+    let mut tally: Vec<(Material, u32)> = Vec::with_capacity(4);
+    for y in min.1..=max.1 {
+        for z in min.2..=max.2 {
+            for x in min.0..=max.0 {
+                if (middle_of((x, y, z)) - centre).length() > radius {
+                    continue;
+                }
+                let here = voxels.get(x, y, z);
+                if here == Some(Material::Water) {
+                    continue;
+                }
+                tally.clear();
+                let mut solid = 0;
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            if (dx, dy, dz) == (0, 0, 0) {
+                                continue;
+                            }
+                            let Some(m) =
+                                voxels.get(x + dx, y + dy, z + dz).filter(|m| *m != Material::Water)
+                            else {
+                                continue;
+                            };
+                            solid += 1;
+                            match tally.iter_mut().find(|t| t.0 == m) {
+                                Some(t) => t.1 += 1,
+                                None => tally.push((m, 1)),
+                            }
+                        }
+                    }
+                }
+                if here.is_some() && solid <= 9 {
+                    changed.push(((x, y, z), None));
+                } else if here.is_none() && solid >= 17 {
+                    changed.push(((x, y, z), tally.iter().max_by_key(|t| t.1).map(|t| t.0)));
+                }
+            }
+        }
+    }
+    let n = changed.len();
+    if n > 0 {
+        voxels.set_cells(changed);
+    }
+    n
+}
+
+/// Levels the ground in a round column at the height of `point`, to the
+/// nearest cell: ground above is dug away, and gaps below are filled with
+/// `material`.
+pub fn flatten(voxels: &mut Voxels, point: Vec3, radius: f32, material: Material) -> usize {
+    let level = (point.y / CELL).round() as i32;
+    let reach = (radius / CELL).ceil() as i32;
+    let r = Vec3::new(radius, 0.0, radius);
+    let (low, high) = (cell_at(point - r), cell_at(point + r));
+    let (min, max) = ((low.0, level - reach, low.2), (high.0, level + 2 * reach, high.2));
+    if !fits_one_edit(min, max) {
+        return 0;
+    }
+    let mut changed = Vec::new();
+    for z in min.2..=max.2 {
+        for x in min.0..=max.0 {
+            let m = middle_of((x, level, z));
+            if Vec3::new(m.x - point.x, 0.0, m.z - point.z).length() > radius {
+                continue;
+            }
+            for y in min.1..=max.1 {
+                let here = voxels.get(x, y, z);
+                if here == Some(Material::Water) {
+                    continue;
+                }
+                if y >= level && here.is_some() {
+                    changed.push(((x, y, z), None));
+                } else if y < level && here.is_none() {
+                    changed.push(((x, y, z), Some(material)));
+                }
+            }
+        }
+    }
+    let n = changed.len();
+    if n > 0 {
+        voxels.set_cells(changed);
+    }
+    n
 }
 
 /// A smooth bumpy value from 0 to 1 for a point on the ground.
@@ -160,5 +259,41 @@ mod tests {
         brush.mode = BrushMode::Dig;
         apply_brush(&mut v, brush, Vec3::new(0.0, 12.0, 0.0), up);
         assert!(!v.is_solid(0, 2, 0));
+    }
+
+    #[test]
+    fn smoothing_takes_off_a_spike_and_fills_a_pit() {
+        let mut v = Voxels::new();
+        let mut cells = Vec::new();
+        for z in -6..=6 {
+            for x in -6..=6 {
+                for y in 0..3 {
+                    cells.push(((x, y, z), Some(Material::Rock)));
+                }
+            }
+        }
+        cells.push(((0, 3, 0), Some(Material::Rock)));
+        cells.push(((3, 2, 3), None));
+        v.set_cells(cells);
+        assert!(smooth(&mut v, Vec3::new(6.0, 10.0, 6.0), 24.0) >= 2);
+        assert!(!v.is_solid(0, 3, 0));
+        assert_eq!(v.get(3, 2, 3), Some(Material::Rock));
+        assert!(v.is_solid(0, 2, 0) && v.is_solid(-2, 2, 2));
+    }
+
+    #[test]
+    fn flattening_levels_to_the_point() {
+        let mut v = Voxels::new();
+        hill(&mut v, Vec3::new(0.0, 0.0, 0.0), 40.0, 24.0, 5);
+        assert!(v.is_solid(0, 3, 0));
+        flatten(&mut v, Vec3::new(0.0, 8.1, 0.0), 12.0, Material::Grass);
+        for (x, z) in [(0, 0), (1, 1), (-1, 0), (0, -2)] {
+            assert!(v.is_solid(x, 1, z), "{x} {z}");
+            assert!(!v.is_solid(x, 2, z), "{x} {z}");
+        }
+        let mut v = Voxels::new();
+        flatten(&mut v, Vec3::new(0.0, 8.0, 0.0), 8.0, Material::Sand);
+        assert_eq!(v.get(0, 1, 0), Some(Material::Sand));
+        assert!(!v.is_solid(0, 2, 0) && !v.is_solid(0, -2, 0));
     }
 }
