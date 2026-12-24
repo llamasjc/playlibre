@@ -58,6 +58,9 @@ fn made_pieces(id: &str, depth: u32) -> Option<Solids> {
     })
 }
 
+/// Parts bigger than this many studs, or further apart, aren't joined or cut.
+const FURTHEST: f64 = 1.0e6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Union,
@@ -119,6 +122,11 @@ pub fn relative(from: &Frame, frame: &Frame) -> Frame {
 /// Makes the shape: `operands[0]` is the part asked, the rest the others.
 pub fn make(op: Op, operands: Vec<Operand>) -> Option<Made> {
     if operands.is_empty() || operands.len() > MOST_OPERANDS {
+        return None;
+    }
+    // (A script can make parts of any size, or send them off to NaN.)
+    let sane = |v: V3| [v.x, v.y, v.z].iter().all(|n| n.abs() <= FURTHEST);
+    if !operands.iter().all(|o| sane(o.size) && sane(o.frame.at) && sane(o.frame.x)) {
         return None;
     }
     let drawn = solids(op, &operands, 0)?;
@@ -449,6 +457,26 @@ mod tests {
         assert!((hi - lo - made.size).length() < 1e-4);
         assert!(((lo + hi) * 0.5).length() < 1e-4);
         assert_eq!(pieces(&made.mesh_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn enormous_and_lost_parts_are_not_joined() {
+        for size in [1.0e12, f64::NAN, f64::INFINITY] {
+            assert!(
+                make(
+                    Op::Union,
+                    vec![block(2.0, at(0.0, 0.0, 0.0), false), block(size, at(0.0, 0.0, 0.0), false)]
+                )
+                .is_none()
+            );
+            assert!(
+                make(
+                    Op::Union,
+                    vec![block(2.0, at(0.0, 0.0, 0.0), false), block(2.0, at(size, 0.0, 0.0), false)]
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

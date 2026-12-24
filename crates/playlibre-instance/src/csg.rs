@@ -256,12 +256,12 @@ fn split(
     }
 }
 
-/// A plane that cuts few of `polys` and splits the rest evenly.
-fn choose(polys: &[Polygon]) -> Plane {
+/// Which polygon's plane cuts few of `polys` and splits the rest evenly.
+fn choose(polys: &[Polygon]) -> usize {
     const TRIES: usize = 12;
     let step = (polys.len() / TRIES).max(1);
-    let mut best = (usize::MAX, polys[0].plane);
-    for cand in polys.iter().step_by(step).take(TRIES) {
+    let mut best = (usize::MAX, 0);
+    for (at, cand) in polys.iter().enumerate().step_by(step).take(TRIES) {
         let (mut front, mut back, mut cut) = (0usize, 0usize, 0usize);
         for p in polys {
             let (mut f, mut b) = (false, false);
@@ -279,7 +279,7 @@ fn choose(polys: &[Polygon]) -> Plane {
         }
         let score = cut * 8 + front.abs_diff(back);
         if score < best.0 {
-            best = (score, cand.plane);
+            best = (score, at);
         }
     }
     best.1
@@ -311,10 +311,24 @@ impl Tree {
             if polys.is_empty() {
                 continue;
             }
-            let plane = *self.nodes[n].plane.get_or_insert_with(|| choose(&polys));
+            let (plane, chosen) = match self.nodes[n].plane {
+                Some(plane) => (plane, None),
+                None => {
+                    let chosen = choose(&polys);
+                    (polys[chosen].plane, Some(chosen))
+                }
+            };
+            self.nodes[n].plane = Some(plane);
             let (mut cf, mut cb, mut front, mut back) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for p in polys {
-                split(&plane, p, &mut cf, &mut cb, &mut front, &mut back);
+            for (i, p) in polys.into_iter().enumerate() {
+                // The one the plane is from always stays here. With sizes so
+                // big that rounding puts it to one side of its own plane, it
+                // would go down the tree for ever.
+                if Some(i) == chosen {
+                    cf.push(p);
+                } else {
+                    split(&plane, p, &mut cf, &mut cb, &mut front, &mut back);
+                }
             }
             self.nodes[n].polygons.append(&mut cf);
             self.nodes[n].polygons.append(&mut cb);
@@ -844,6 +858,22 @@ mod tests {
         moved.at = V3::new(1.0, 0.0, 0.0);
         let b = block(V3::new(2.0, 2.0, 2.0), &moved);
         assert!((volume(&subtract_all(a.clone(), std::slice::from_ref(&b))) - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn enormous_blocks_do_not_split_for_ever() {
+        for size in [1.0e7, 1.0e12, 1.0e30] {
+            for turn in 0..12 {
+                let mut frame = Frame::IDENTITY;
+                let (sin, cos) = (f64::from(turn) * 0.37).sin_cos();
+                (frame.x, frame.y) = (V3::new(cos, sin, 0.0), V3::new(-sin, cos, 0.0));
+                frame.at = V3::new(3.3, size / 3.0, -1.7);
+                let big = ball(V3::new(size, size, size), &frame);
+                let small = block(V3::new(2.0, 2.0, 2.0), &Frame::IDENTITY);
+                subtract_all(big.clone(), std::slice::from_ref(&small));
+                subtract_all(small, &[big]);
+            }
+        }
     }
 
     #[test]
