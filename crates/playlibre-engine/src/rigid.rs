@@ -22,6 +22,7 @@ use rapier3d::prelude::*;
 
 /// How far ahead (studs) moving parts look for things they are about to hit.
 const SOFT_CCD: f32 = 6.0;
+const MOST_SOFT_CCD: f32 = 200.0;
 
 /// What a part is in the simulated world.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -355,6 +356,10 @@ fn lq(q: RQuat) -> Quat {
 
 /// Turning weight added to every jointed part (studs squared times mass).
 const JOINT_INERTIA: f32 = 0.3;
+
+const JOINT_SUBSTEPS: usize = 6;
+const UNEVEN_JOINT: f32 = 8.0;
+const UNEVEN_JOINT_SUBSTEPS: usize = 18;
 
 fn pose_of(pos: Vec3, rot: Quat) -> Pose {
     Pose::from_parts(rv(pos), rq(rot))
@@ -1010,7 +1015,21 @@ impl Rigid {
         // frames slower still), sliding kinematic parts along to where they
         // are going.
         self.world.gravity = RVec::new(0.0, -gravity, 0.0);
+        let p = &mut self.world.integration_parameters;
+        let firm = (gravity.abs() / p.length_unit / 9.81).sqrt().clamp(1.0, 3.0);
+        p.contact_softness.natural_frequency =
+            SpringCoefficients::<f32>::contact_defaults().natural_frequency * firm;
+        p.static_contact_softness.natural_frequency =
+            SpringCoefficients::<f32>::contact_static_defaults().natural_frequency * firm;
         let slices = ((dt * 45.0).ceil() as usize).clamp(1, 4);
+        for spec in specs.iter().filter(|s| s.role == Role::Dynamic) {
+            let Some(handle) = self.parts.get(&spec.id).and_then(|e| e.body) else { continue };
+            let Some(body) = self.world.bodies.get_mut(handle) else { continue };
+            let reach = (body.linvel().length() * dt * 1.5).clamp(SOFT_CCD, MOST_SOFT_CCD);
+            if (reach - body.soft_ccd_prediction()).abs() > 1.0 {
+                body.set_soft_ccd_prediction(reach);
+            }
+        }
         self.world.integration_parameters.dt = dt / slices as f32;
         #[cfg(not(target_arch = "wasm32"))]
         self.world.set_thread_pool(threads_for(specs.iter().filter(|s| s.role == Role::Dynamic).count()));
@@ -1145,6 +1164,22 @@ impl Rigid {
                             MassProperties::new(RVec::ZERO, 0.0, RVec::splat(JOINT_INERTIA)),
                             true,
                         );
+                    }
+                }
+                let mass = |b: RigidBodyHandle| {
+                    self.world.bodies.get(b).filter(|b| b.is_dynamic()).map(|b| b.mass())
+                };
+                let ratio = match (mass(b0), mass(b1)) {
+                    (Some(m0), Some(m1)) if m0 > 0.0 && m1 > 0.0 => m0.max(m1) / m0.min(m1),
+                    _ => 1.0,
+                };
+                let extra = if ratio > UNEVEN_JOINT { UNEVEN_JOINT_SUBSTEPS } else { JOINT_SUBSTEPS };
+                for b in [b0, b1] {
+                    if let Some(body) = self.world.bodies.get_mut(b)
+                        && body.is_dynamic()
+                        && body.additional_solver_iterations() < extra
+                    {
+                        body.set_additional_solver_iterations(extra);
                     }
                 }
                 let handle = self.world.insert_impulse_joint(b0, b1, joint);
