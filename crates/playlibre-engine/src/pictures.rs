@@ -810,7 +810,7 @@ pub(crate) fn decode_solid(bytes: &[u8], sampler: ImageSampler) -> Option<(Image
     let image = decode(bytes, ImageSampler::Default)?;
     let (width, height) = (image.width(), image.height());
     let pixels = image.data?;
-    let solid = pixels.chunks_exact(4).all(|p| p[3] == 255);
+    let solid = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     Some((view_from_pixels(pixels, width, height, sampler, false)?, solid))
 }
 
