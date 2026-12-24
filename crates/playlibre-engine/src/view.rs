@@ -709,13 +709,12 @@ fn blend_moving(
         if let Some((s, root)) = session.zip(steered) {
             members.entry(root).or_default().extend(&s.welds.along);
         }
-        for (&id, blend) in physics.blends() {
+        for (id, at, blend) in physics.drawn_between() {
             // Moved since by something else (a script): drawn where it is.
-            if tree.get_vec3(id, Property::Position) != Some(blend.after.0) {
+            if tree.get_vec3(id, Property::Position) != Some(at) {
                 continue;
             }
-            let after = to_bevy(blend.after.0);
-            let blend = &if Some(id) == steered { physics.steered(id).unwrap_or(*blend) } else { *blend };
+            let after = to_bevy(at);
             let (shown, turn) = blend.at(a);
             let shown = to_bevy(shown);
             group.clear();
@@ -741,7 +740,7 @@ fn blend_moving(
                 motion.riders.push(crate::between::Rider {
                     id: part,
                     entity: *entity,
-                    blend: *blend,
+                    blend,
                     offset: pos - after,
                     rotation,
                     placed: pos,
@@ -4819,13 +4818,9 @@ pub(crate) fn follow_camera(
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
         // (Where the root is drawn, between physics ticks.)
-        let between = session.filter(|_| !motion.aside).map_or(Default::default(), |s| {
-            if character.is_some_and(|c| c.root == root) {
-                s.physics().steered_offset(&tree, root)
-            } else {
-                s.physics().shown_offset(&tree, root)
-            }
-        });
+        let between = session
+            .filter(|_| !motion.aside)
+            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);

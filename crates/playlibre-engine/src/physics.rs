@@ -56,6 +56,9 @@ fn ticks_in(seconds: f32) -> u32 {
     (((seconds + TICK_SLACK) / TICK).floor() as u32).min(MOST_TICKS)
 }
 
+/// How much farther than it can get a character's surroundings are looked at.
+const WALK_ROOM: f32 = 3.0;
+
 type Pairs = HashSet<(InstanceId, InstanceId)>;
 
 /// Whether either set has the pair.
@@ -748,6 +751,14 @@ pub struct Physics {
     /// new (parts woken since are still listed, and skipped).
     sleep_grid: SleepGrid,
     ticks: u64,
+    /// The root of the character played here. It walks in every step, for
+    /// the time that step covers, so it answers the keys at once instead of
+    /// at the next tick; see [`walk`](Self::walk).
+    own: Option<InstanceId>,
+    /// `own`, once it has walked in the step being run.
+    walked: Option<InstanceId>,
+    /// Where `own` last walked to.
+    walked_to: Option<(InstanceId, Vec3)>,
     floors: std::cell::RefCell<HashMap<InstanceId, (u64, playlibre_instance::Material)>>,
 }
 
@@ -2001,6 +2012,7 @@ impl Physics {
         let mut result = StepResult::default();
         let mut seen = (HashSet::new(), HashSet::new(), HashSet::new());
         let due = ticks_in(self.behind);
+        self.walk(tree, if dt.is_finite() { dt } else { 0.0 }, due > 0);
         let mut left = due;
         while left > 0 {
             let n = left.min(MOST_JOINED);
@@ -2024,7 +2036,100 @@ impl Physics {
         self.held.clear();
         self.driven.clear();
         self.motions.clear();
+        self.walked = None;
         result
+    }
+
+    /// Sets the root of the character played on this computer (see `own`).
+    pub fn set_own(&mut self, root: Option<InstanceId>) {
+        self.own = root;
+        if self.walked_to.is_some_and(|(id, _)| Some(id) != root) {
+            self.walked_to = None;
+        }
+    }
+
+    /// Walks the character played here on by `dt` seconds, whether or not a
+    /// tick is due. Everything else is where the last tick left it.
+    fn walk(&mut self, tree: &mut InstanceTree, dt: f32, tick: bool) {
+        let Some(id) = self.own else { return };
+        if tree.name(id) != Ok(names::character::ROOT_PART)
+            || tree.get_bool(id, Property::Anchored) != Some(false)
+            || self.held.contains(&id)
+            || self.is_carried(id)
+        {
+            self.walked_to = None;
+            return;
+        }
+        self.walked = Some(id);
+        let v = self.velocity(id);
+        if !tick && v == Vec3::ZERO && self.grounded.contains(&id) {
+            return; // Standing still: ticks see whether the ground is still there.
+        }
+        let gravity = tree.get_number(tree.workspace(), Property::Gravity).map_or(GRAVITY, |g| g as f32);
+        let mut left = dt.min(MOST_TICKS as f32 * TICK);
+        while left > TICK_SLACK {
+            let h = left.min(MOST_JOINED as f32 * TICK);
+            left -= h;
+            self.walk_once(tree, id, h, gravity);
+        }
+        self.walked_to = tree.get_vec3(id, Property::Position).map(|at| (id, at));
+    }
+
+    fn walk_once(&mut self, tree: &mut InstanceTree, id: InstanceId, h: f32, gravity: f32) {
+        let Some(mut own) = self.part_bodies(tree, &[id], None).pop() else { return };
+        if own.hip > 0.0 {
+            self.hips.entry(id).or_insert(own.hip);
+        }
+        if self.water_at(tree, own.pos) {
+            own.water = Some(false);
+        }
+        let v = self.velocity(id);
+        let far = (v.length() + gravity.abs() * h) * h + WALK_ROOM;
+        let (lo, hi) = (own.min() - Vec3::new(far, far, far), own.max() + Vec3::new(far, far, far));
+        let mut parts = {
+            let mut index = self.index.borrow_mut();
+            index.refresh(tree);
+            index.near_boxes_of(&[(lo, hi)], Some(&[(lo, hi)]))
+        };
+        parts.retain(|p| *p != id && tree.get_bool(*p, Property::CanCollide) == Some(true));
+        parts.sort_unstable_by_key(|p| p.to_bits());
+        // (Other characters collide although their roots may not.)
+        let others: Vec<InstanceId> =
+            self.hips.keys().copied().filter(|p| *p != id && tree.exists(*p) && !parts.contains(p)).collect();
+        parts.extend(others);
+        let mut bodies = vec![own];
+        bodies.extend(self.part_bodies(tree, &parts, None));
+        self.add_terrain(tree, &mut bodies, h, gravity, false);
+        // Only this character moves now.
+        for body in &mut bodies[1..] {
+            body.anchored = true;
+        }
+        self.groups.refresh(tree, bodies.iter().map(|b| b.id));
+        let mut near = vec![Vec::new(); bodies.len()];
+        near[0] = (1..bodies.len())
+            .filter(|&i| {
+                let (a, b) = (bodies[i].min(), bodies[i].max());
+                a.x <= hi.x && b.x >= lo.x && a.y <= hi.y && b.y >= lo.y && a.z <= hi.z && b.z >= lo.z
+            })
+            .collect();
+        let ground =
+            tree.terrain().and_then(|t| Some((t, tree.voxels(t).ok()?))).filter(|(_, v)| !v.is_empty());
+        let was_grounded: HashSet<InstanceId> = self.grounded.take(&id).into_iter().collect();
+        if own.water.is_some() {
+            self.wet.insert(id);
+        } else {
+            self.wet.remove(&id);
+        }
+        self.walked = None;
+        self.integrate(&mut bodies, &near, h, h, gravity, ground, &was_grounded);
+        self.walked = Some(id);
+        let own = &bodies[0];
+        let pos = Vec3::new(own.pos.x, own.pos.y + own.hip * 0.5, own.pos.z);
+        if tree.get_vec3(id, Property::Position) != Some(pos) {
+            let _ = tree.set(id, Property::Position, PropertyValue::Vec3(pos));
+        }
+        self.grounds.remove(&id);
+        self.note_grounds(tree);
     }
 
     /// How many seconds the next [`step`](Self::step) of `dt` will simulate.
@@ -2044,32 +2149,40 @@ impl Physics {
         &self.blends
     }
 
-    /// How to draw a walking character `id` the player steers: ahead of
-    /// its last tick by as much as that tick moved it across the ground,
-    /// while still walking that way, so the frames until the next tick show
-    /// where it is going rather than where it was. Up and down, and anything
-    /// not walking, is drawn as [`blends`](Self::blends) has it.
+    /// How to draw the character `id` the player steers. It is where its
+    /// last step left it, and goes on the way it is going until the next.
     pub fn steered(&self, id: InstanceId) -> Option<Blend> {
-        let b = *self.blends.get(&id)?;
-        let moved = Vec3::new(b.after.0.x - b.before.0.x, 0.0, b.after.0.z - b.before.0.z);
+        let Some((_, at)) = self.walked_to.filter(|(own, _)| *own == id) else {
+            return self.blends.get(&id).copied();
+        };
         let v = self.velocity(id);
-        let walking = Vec3::new(v.x, 0.0, v.z);
-        let ahead = if walking.length() > 0.1 && walking.dot(moved) > 0.0 { moved } else { Vec3::ZERO };
-        let at = b.after.0;
-        Some(Blend {
-            before: (Vec3::new(at.x, b.before.0.y, at.z), b.after.1),
-            after: (Vec3::new(at.x + ahead.x, at.y, at.z + ahead.z), b.after.1),
+        let gone = self.behind.clamp(0.0, TICK);
+        (v != Vec3::ZERO).then(|| Blend {
+            before: (at - v * gone, Quat::IDENTITY),
+            after: (at + v * (TICK - gone), Quat::IDENTITY),
         })
     }
 
-    /// [`shown_offset`](Self::shown_offset) for a character the player steers (see [`steered`](Self::steered)).
-    pub fn steered_offset(&self, tree: &InstanceTree, id: InstanceId) -> Vec3 {
-        let (Some(real), Some(b)) = (self.blends.get(&id), self.steered(id)) else { return Vec3::ZERO };
-        if tree.get_vec3(id, Property::Position) != Some(real.after.0) {
-            return Vec3::ZERO;
+    /// Everything to draw between ticks, with where it really is.
+    pub fn drawn_between(&self) -> impl Iterator<Item = (InstanceId, Vec3, Blend)> + '_ {
+        let own = self.walked_to.and_then(|(id, at)| Some((id, at, self.steered(id)?)));
+        let others = self.blends.iter().map(|(id, b)| (*id, b.after.0, *b));
+        others.filter(move |(id, ..)| own.is_none_or(|o| o.0 != *id)).chain(own)
+    }
+
+    /// Draws `rider`, a character sitting on `seat`, along with it between
+    /// ticks. Call once both are where this step leaves them.
+    pub fn ride(&mut self, tree: &InstanceTree, rider: InstanceId, seat: InstanceId) {
+        let root = self.welded.get(&seat).map_or(seat, |(r, _)| *r);
+        let Some(blend) = self.blends.get(&root).copied() else { return };
+        let Some((pos, orientation)) = tree.pose(rider) else { return };
+        let turn = orientation_quat(orientation);
+        if self.blends.get(&rider).is_some_and(|b| b.after == (pos, turn)) {
+            return;
         }
-        let (pos, _) = b.at(self.blend_amount());
-        pos - real.after.0
+        let back = blend.before.1 * blend.after.1.inverse();
+        let before = g(blend.before.0) + back * (g(pos) - g(blend.after.0));
+        self.blends.insert(rider, Blend { before: (l(before), back * turn), after: (pos, turn) });
     }
 
     /// Parts welded to `root`, which go wherever it goes.
@@ -2087,6 +2200,17 @@ impl Physics {
         }
         let (pos, _) = b.at(self.blend_amount());
         pos - b.after.0
+    }
+
+    /// Notes how fast what characters stand on goes along.
+    fn note_grounds(&mut self, tree: &InstanceTree) {
+        for (id, part) in std::mem::take(&mut self.stood_on) {
+            let Some(at) = tree.get_vec3(id, Property::Position) else { continue };
+            let v = self.surface_velocity(tree, part, at);
+            if v.x != 0.0 || v.z != 0.0 {
+                self.grounds.insert(id, v);
+            }
+        }
     }
 
     /// One tick of `dt` seconds.
@@ -2144,6 +2268,7 @@ impl Physics {
             }
         }
         let was_grounded = std::mem::take(&mut self.grounded);
+        self.grounded.extend(self.walked.filter(|w| was_grounded.contains(w)));
         self.wet = bodies.iter().filter(|b| b.water.is_some()).map(|b| b.id).collect();
 
         // Characters first, against the world as it stands.
@@ -2180,7 +2305,8 @@ impl Physics {
                 continue;
             }
             let pos = Vec3::new(body.pos.x, body.pos.y + body.hip * 0.5, body.pos.z);
-            if let Some(was) = tree.get_vec3(body.id, Property::Position)
+            if self.walked != Some(body.id)
+                && let Some(was) = tree.get_vec3(body.id, Property::Position)
                 && was != pos
             {
                 let turn =
@@ -2192,14 +2318,9 @@ impl Physics {
                 result.fell.push(body.id);
             }
         }
-        self.grounds.clear();
-        for (id, part) in std::mem::take(&mut self.stood_on) {
-            let Some(at) = tree.get_vec3(id, Property::Position) else { continue };
-            let v = self.surface_velocity(tree, part, at);
-            if v.x != 0.0 || v.z != 0.0 {
-                self.grounds.insert(id, v);
-            }
-        }
+        let walked = self.walked;
+        self.grounds.retain(|id, _| Some(*id) == walked);
+        self.note_grounds(tree);
         for m in &moved {
             if self.rigid.is_grounded(m.id) {
                 self.grounded.insert(m.id);
@@ -2545,10 +2666,10 @@ impl Physics {
             Some(cut)
         };
         for i in 0..bodies.len() {
-            if bodies[i].anchored || bodies[i].held || bodies[i].sim {
+            let id = bodies[i].id;
+            if bodies[i].anchored || bodies[i].held || bodies[i].sim || self.walked == Some(id) {
                 continue;
             }
-            let id = bodies[i].id;
             let mut v = self.velocity(id);
             let before = v.y;
             match bodies[i].water {
@@ -2880,22 +3001,6 @@ mod tests {
         physics.take_timing();
         physics.step(&mut tree, 1.0);
         assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
-    }
-
-    #[test]
-    fn a_steered_part_is_drawn_ahead_across_the_ground() {
-        let mut tree = InstanceTree::new();
-        let ball = add_part(&mut tree, "Crate", Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
-        let mut physics = Physics::default();
-        physics.step(&mut tree, TICK);
-        physics.set_velocity(ball, Vec3::new(16.0, 0.0, 0.0));
-        physics.step(&mut tree, TICK);
-        physics.step(&mut tree, TICK * 0.5);
-        let ahead = physics.steered_offset(&tree, ball);
-        assert!(ahead.x > 0.05 && ahead.y > 0.0, "{ahead:?}");
-        assert!(physics.shown_offset(&tree, ball).x < 0.0);
-        physics.set_velocity(ball, Vec3::ZERO);
-        assert_eq!(physics.steered_offset(&tree, ball).x, 0.0);
     }
 
     #[test]

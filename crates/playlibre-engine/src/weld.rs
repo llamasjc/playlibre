@@ -67,6 +67,8 @@ pub struct Welds {
     joints: Option<Joints>,
     /// The joints inside one model: our own character's, on a joined computer.
     inside: Option<(InstanceId, Joints)>,
+    /// The assemblies [`carry_within`](Self::carry_within) last saw.
+    within: Option<Rc<[Vec<InstanceId>]>>,
     known: Option<Known>,
     roots_changed: bool,
     /// Parts outside our own character's model that it carries, on a joined computer.
@@ -575,6 +577,28 @@ impl Welds {
         joints.pose(tree, 0.0, ours);
     }
 
+    /// Notes where newly welded parts sit on their roots, before a player's
+    /// move takes a root elsewhere.
+    pub fn note_new(&mut self, tree: &InstanceTree) {
+        if self.joints.as_mut().is_none_or(|j| j.holds(tree)) {
+            return;
+        }
+        let joints = Joints::find(tree, tree.workspace());
+        for parts in joints.groups.iter() {
+            let root = root_of(tree, parts);
+            let Some(root_pose) = pose(tree, root) else { continue };
+            for &part in parts {
+                if part != root
+                    && self.carried.get(&part).is_none_or(|c| c.root != root)
+                    && let Some(now) = pose(tree, part)
+                {
+                    self.carried.insert(part, Carry::new(root, root_pose, now));
+                }
+            }
+        }
+        self.joints = Some(joints);
+    }
+
     /// Works out the assemblies, notes where each carried part sits on its
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.
@@ -729,7 +753,16 @@ impl Welds {
         self.carried = carried;
         self.roots_changed = true;
         self.known = None;
+        self.within = self.joints.as_ref().map(|j| j.groups.clone());
         self.after_physics(tree);
+    }
+
+    /// Whether assemblies changed since [`carry_within`](Self::carry_within).
+    pub fn changed_within(&self) -> bool {
+        match (&self.within, &self.joints) {
+            (Some(seen), Some(joints)) => !Rc::ptr_eq(seen, &joints.groups),
+            _ => true,
+        }
     }
 
     /// The root of each carried part, if any changed since last asked.
@@ -751,6 +784,11 @@ impl Welds {
         let all = self.carried.keys().filter(move |_| group.is_none());
         let parts = group.into_iter().flatten().chain(all).copied();
         parts.filter(move |p| self.carried.get(p).is_some_and(|c| c.root == root))
+    }
+
+    /// Every part that is carried.
+    pub fn all_carried(&self) -> impl Iterator<Item = InstanceId> + '_ {
+        self.carried.keys().copied()
     }
 
     pub fn roots(&self) -> HashSet<InstanceId> {
