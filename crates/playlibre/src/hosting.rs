@@ -25,6 +25,9 @@ use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{HostKeyChange, HubClient};
 use playlibre_net::Identity;
 
+#[cfg(feature = "app")]
+use crate::slot::Slot;
+
 /// The identity of the server the app runs for this player.
 pub fn app_server_key() -> PathBuf {
     crate::server::data_dir().join("host-server.key")
@@ -107,7 +110,6 @@ pub struct HostedServer {
     pub title: String,
     child: Option<Child>,
     lines: Arc<Mutex<Vec<String>>>,
-    started: Instant,
 }
 
 /// How many lines of what the server says the app keeps.
@@ -182,13 +184,7 @@ impl HostedServer {
                 }
             });
         }
-        Ok(Self {
-            game_id: game_id.to_owned(),
-            title: title.to_owned(),
-            child: Some(child),
-            lines,
-            started: Instant::now(),
-        })
+        Ok(Self { game_id: game_id.to_owned(), title: title.to_owned(), child: Some(child), lines })
     }
 
     /// What the server said, oldest first.
@@ -220,10 +216,6 @@ impl HostedServer {
         }
     }
 
-    pub fn uptime(&self) -> Duration {
-        self.started.elapsed()
-    }
-
     /// Stops the server (players are told it is shutting down).
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -243,9 +235,6 @@ impl Drop for HostedServer {
 /// Where the hosting terms are.
 #[cfg(feature = "app")]
 pub const TERMS_URL: &str = "https://playlibre.net/hosting-terms";
-
-#[cfg(feature = "app")]
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// Hosting, as the app keeps it between frames: what this player may host,
 /// and the server they run from the app.

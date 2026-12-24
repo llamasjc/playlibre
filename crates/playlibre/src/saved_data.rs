@@ -8,7 +8,7 @@
 //! before it quits.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use playlibre_engine::PlaySession;
@@ -17,12 +17,12 @@ use playlibre_instance::serde_json::{self, Value};
 use playlibre_net::Identity;
 use playlibre_script::SavedData;
 
+use crate::slot::{SignClock, Slot};
+
 /// How often a running server trades with the Hub.
 pub const TRADE_EVERY: Duration = Duration::from_secs(5);
 /// After the Hub can't be reached, wait this long before trying again.
 const RETRY_AFTER: Duration = Duration::from_secs(15);
-
-type Slot = Arc<Mutex<Option<Result<DataTraded, String>>>>;
 
 /// One game's data kept on the Hub.
 pub struct SavedOnHub {
@@ -34,14 +34,10 @@ pub struct SavedOnHub {
     /// What the Hub holds, as far as this server knows.
     known: SavedData,
     /// The trade on its way: what we sent, what the game held when we sent it.
-    sending: Option<(Vec<DataChange>, SavedData, Slot)>,
+    sending: Option<(Vec<DataChange>, SavedData, Slot<DataTraded>)>,
     /// When the next trade is due.
     next_at: Instant,
-    clock: i64,
-}
-
-fn now_ms() -> i64 {
-    playlibre_hub::hub_now_ms()
+    clock: SignClock,
 }
 
 /// The keys that differ between `old` and `new`.
@@ -117,7 +113,7 @@ impl SavedOnHub {
             known: SavedData::new(),
             sending: None,
             next_at: Instant::now() + TRADE_EVERY,
-            clock: 0,
+            clock: SignClock::default(),
         };
         loop {
             let traded = me.trade_now(Vec::new())?;
@@ -139,11 +135,11 @@ impl SavedOnHub {
     }
 
     fn signed(&mut self, changes: Vec<DataChange>) -> DataTrade {
-        self.clock = now_ms().max(self.clock + 1);
+        let time = self.clock.stamp();
         let server_id = self.identity.player_id();
         let signature =
-            self.identity.sign(&data_message(&server_id, &self.game_id, self.clock, self.seq, &changes));
-        DataTrade { server_id, time: self.clock, since: self.seq, changes, signature }
+            self.identity.sign(&data_message(&server_id, &self.game_id, time, self.seq, &changes));
+        DataTrade { server_id, time, since: self.seq, changes, signature }
     }
 
     fn trade_now(&mut self, changes: Vec<DataChange>) -> Result<DataTraded, String> {
@@ -173,7 +169,7 @@ impl SavedOnHub {
             let mut all = changes(&self.known, &held);
             let sent = first_batch(&mut all);
             let trade = self.signed(sent.clone());
-            let slot: Slot = Arc::default();
+            let slot: Slot<DataTraded> = Arc::default();
             let (hub, game_id, put) = (self.hub.clone(), self.game_id.clone(), slot.clone());
             std::thread::spawn(move || *put.lock().unwrap() = Some(hub.trade_data(&game_id, &trade)));
             self.sending = Some((sent, held, slot));

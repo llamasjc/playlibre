@@ -1,19 +1,10 @@
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy_egui::egui;
 use playlibre_hub::{Checkout, CheckoutUrl, HubClient, Packs};
 
 use crate::i18n::{t, tf};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
-
-fn put<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Slot<T> {
-    let slot: Slot<T> = Arc::default();
-    let put = slot.clone();
-    std::thread::spawn(move || *put.lock().unwrap() = Some(work()));
-    slot
-}
+use crate::slot::{SignClock, Slot, ask};
 
 const WATCH_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -25,7 +16,7 @@ pub struct BuyCredits {
     going: Option<Slot<CheckoutUrl>>,
     error: Option<String>,
     paying_since: Option<Instant>,
-    clock: i64,
+    clock: SignClock,
 }
 
 impl BuyCredits {
@@ -62,7 +53,7 @@ impl BuyCredits {
         }
         if self.packs.is_none() && self.loading.is_none() {
             let hub = hub.clone();
-            self.loading = Some(put(move || hub.credit_packs()));
+            self.loading = Some(ask(move || hub.credit_packs()));
         }
         let mut pick = None;
         let busy = self.going.is_some();
@@ -116,11 +107,9 @@ impl BuyCredits {
             self.open = false;
         }
         if let Some(pack) = pick {
-            let now = playlibre_hub::hub_now_ms();
-            self.clock = now.max(self.clock + 1);
             self.error = None;
-            let (time, hub) = (self.clock, hub.clone());
-            self.going = Some(put(move || {
+            let (time, hub) = (self.clock.stamp(), hub.clone());
+            self.going = Some(ask(move || {
                 let me = crate::identity()?;
                 let player_id = me.player_id();
                 let signature = me.sign(&playlibre_hub::checkout_message(&player_id, pack, time));

@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use bevy_egui::egui::{self, RichText};
 use playlibre_engine::pictures;
@@ -16,9 +15,8 @@ use playlibre_hub::{
 use crate::browse::Platform;
 use crate::file_picker::{Picked, Picker};
 use crate::i18n::{t, tf};
+use crate::slot::Slot;
 use crate::theme::{self, icon};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// The files a creator can put in the library.
 const FILES: crate::file_picker::Filter = (

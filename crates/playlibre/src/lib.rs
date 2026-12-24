@@ -129,6 +129,7 @@ mod server;
 #[cfg(all(feature = "app", not(any(target_os = "android", target_os = "ios"))))]
 mod shader_cache;
 mod shared_on_hub;
+mod slot;
 #[cfg(feature = "app")]
 mod smoke;
 #[cfg(feature = "app")]

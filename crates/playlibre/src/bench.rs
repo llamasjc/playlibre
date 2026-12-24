@@ -20,9 +20,9 @@ use playlibre_engine::FrameTimes;
 use playlibre_engine::between::Between;
 use playlibre_engine::physics::PhysicsTiming;
 use playlibre_engine::view::{self, CameraRig, EngineState, GraphicsQuality};
+use playlibre_hub::Flags;
 
 use crate::Editor;
-use crate::server::Flags;
 
 /// Frames before the game is started, so the window is up.
 const FRAMES_FIRST: u32 = 10;

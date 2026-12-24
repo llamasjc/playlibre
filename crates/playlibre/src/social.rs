@@ -3,7 +3,7 @@
 //! remembering which game the home screen started.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
 
 use playlibre_hub::{
@@ -14,8 +14,7 @@ use playlibre_net::{Network, Pinger};
 
 use crate::browse::Platform;
 use crate::menu::{Game, Pick};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+use crate::slot::{SignClock, Slot};
 
 /// How often the friends list is fetched while the home screen shows it.
 const FRIENDS_EVERY: Duration = Duration::from_secs(8);
@@ -44,7 +43,6 @@ pub fn starter_id(name: &str) -> String {
 /// What a home screen game is, for server lists.
 pub fn game_ref(game: &Game) -> GameRef {
     match game {
-        Game::Starter(name) => GameRef { title: (*name).to_owned(), game_id: Some(starter_id(name)) },
         Game::Blank => GameRef { title: game.label(), game_id: None },
         Game::File(path) if path.parent().is_some_and(|dir| dir.ends_with("official")) => {
             let name = game.label();
@@ -107,7 +105,7 @@ pub struct Social {
     private_pinger: Option<Pinger>,
     pinged: HashMap<String, Instant>,
     /// The last signed time, so every one is newer.
-    clock: i64,
+    clock: SignClock,
     pub charts: playlibre_hub::Charts,
     pub for_you: Option<playlibre_hub::ForYou>,
     picks_slot: Slot<(playlibre_hub::Charts, Option<playlibre_hub::ForYou>)>,
@@ -122,13 +120,6 @@ pub struct Social {
 }
 
 impl Social {
-    /// A time to sign, in milliseconds, newer than the last.
-    fn stamp(&mut self) -> i64 {
-        let now = playlibre_hub::hub_now_ms();
-        self.clock = now.max(self.clock + 1);
-        self.clock
-    }
-
     /// The round trip to a server's host in milliseconds, once measured.
     /// Asks for a new measure when the last one is old. `private` pings
     /// through a relay, as a private join would go.
@@ -260,7 +251,7 @@ impl Platform {
     }
 
     pub fn refresh_picks(&mut self) {
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         self.social.picks_busy = true;
         self.social.picks_at = Some(Instant::now());
         let client = self.client();
@@ -280,7 +271,7 @@ impl Platform {
 
     /// Fetches the friends list again now.
     pub fn refresh_friends(&mut self) {
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         self.social.friends_busy = true;
         self.social.friends_at = Some(Instant::now());
         let client = self.client();
@@ -296,7 +287,7 @@ impl Platform {
     }
 
     pub fn refresh_party(&mut self) {
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         self.social.party_busy = true;
         let client = self.client();
         let out = self.social.party_slot.clone();
@@ -310,7 +301,7 @@ impl Platform {
     }
 
     pub fn change_party(&mut self, action: PartyAction, target: &str, done: String) {
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         self.social.party_status = None;
         let client = self.client();
         let out = self.social.party_changed.clone();
@@ -382,7 +373,7 @@ impl Platform {
         }
         self.social.presence_at = Some(Instant::now());
         self.social.presence_sent = Some(state);
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         let client = self.client();
         std::thread::spawn(move || {
             let Ok(me) = crate::identity() else { return };
@@ -403,7 +394,7 @@ impl Platform {
     /// Sends a friend request (or accepts theirs) with `Add`; unfriends,
     /// declines or takes a request back with `Remove`.
     pub fn change_friend(&mut self, other_id: &str, name: &str, action: FriendAction) {
-        let time = self.social.stamp();
+        let time = self.social.clock.stamp();
         self.social.changing.push(other_id.to_owned());
         self.social.change_status = None;
         let client = self.client();
@@ -480,7 +471,8 @@ mod tests {
 
     #[test]
     fn games_know_their_ids() {
-        assert_eq!(game_ref(&Game::Starter("Kart race")).game_id.as_deref(), Some("starter:Kart race"));
+        let starter = Game::File("/data/official/Kart race.lrx".into());
+        assert_eq!(game_ref(&starter).game_id.as_deref(), Some("starter:Kart race"));
         let downloaded = std::path::PathBuf::from("/data/downloads/Tower of fun (abc123).lrx");
         let got = game_ref(&Game::File(downloaded));
         assert_eq!(got.title, "Tower of fun");

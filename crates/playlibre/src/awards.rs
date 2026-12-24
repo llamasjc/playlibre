@@ -1,4 +1,3 @@
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy_egui::egui::{self, Color32, FontId, RichText, Stroke, pos2, vec2};
@@ -6,9 +5,8 @@ use playlibre_engine::PlaySession;
 use playlibre_hub::{Awarded, Badge, BadgeAward, HubClient};
 
 use crate::browse::Platform;
+use crate::slot::{SignClock, Slot, fill, take};
 use crate::theme::{self, icon};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 const MINE_EVERY: Duration = Duration::from_secs(60);
 const RETRY_AFTER: Duration = Duration::from_secs(15);
@@ -30,16 +28,7 @@ pub struct Awards {
     sending: Option<(String, String, u32)>,
     sent: Slot<Awarded>,
     pub earned: Vec<String>,
-    clock: i64,
-}
-
-fn put<T: Send + 'static>(slot: &Slot<T>, work: impl FnOnce() -> Result<T, String> + Send + 'static) {
-    let slot = slot.clone();
-    std::thread::spawn(move || *slot.lock().unwrap() = Some(work()));
-}
-
-fn take<T>(slot: &Slot<T>) -> Option<Result<T, String>> {
-    slot.lock().unwrap().take()
+    clock: SignClock,
 }
 
 impl Platform {
@@ -66,14 +55,14 @@ impl Platform {
             a.mine_busy = true;
             a.mine_at = Some(Instant::now());
             let client = HubClient::new(&hub);
-            put(&a.mine_slot, move || client.badges(&id));
+            fill(&a.mine_slot, move || client.badges(&id));
         }
         match session {
             Some(session) => {
                 if let Some(id) = game.clone().filter(|_| game != a.game) {
                     a.game = game.clone();
                     let client = HubClient::new(&hub);
-                    put(&a.game_slot, move || client.game_badges(&id));
+                    fill(&a.game_slot, move || client.game_badges(&id));
                 }
                 if let Some(Ok(list)) = take(&a.game_slot) {
                     let owned = list
@@ -121,12 +110,10 @@ impl Platform {
             && let Some(i) = a.pending.iter().position(|p| p.3 <= Instant::now())
         {
             let (game, id, tries, _) = a.pending.remove(i);
-            let now = playlibre_hub::hub_now_ms();
-            a.clock = now.max(a.clock + 1);
-            let time = a.clock;
+            let time = a.clock.stamp();
             a.sending = Some((game.clone(), id.clone(), tries));
             let client = HubClient::new(&hub);
-            put(&a.sent, move || {
+            fill(&a.sent, move || {
                 let me = crate::identity()?;
                 let player_id = me.player_id();
                 let signature = me.sign(&playlibre_hub::award_message(&player_id, &game, &id, time));
@@ -142,7 +129,7 @@ impl Platform {
             a.page = Some(key.to_owned());
             a.page_list.clear();
             let key = key.to_owned();
-            put(&a.page_slot, move || client.game_badges(&key).map(|list| (key, list)));
+            fill(&a.page_slot, move || client.game_badges(&key).map(|list| (key, list)));
         }
         if let Some(Ok((key, list))) = take(&a.page_slot)
             && a.page.as_deref() == Some(key.as_str())

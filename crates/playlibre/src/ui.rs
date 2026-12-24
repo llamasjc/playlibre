@@ -3158,7 +3158,7 @@ fn game_settings(
     use playlibre_script::web::{HTTP_ENABLED, MAX_REQUESTS_PER_MINUTE};
     ui.add_space(10.0);
     ui.label(RichText::new(t("Game settings")).strong());
-    let mut allowed = matches!(tree.get_extra(workspace, HTTP_ENABLED), Ok(Some(PropertyValue::Bool(true))));
+    let mut allowed = tree.extra_bool(workspace, HTTP_ENABLED) == Some(true);
     let changed = ui
         .add_enabled(!playing, egui::Checkbox::new(&mut allowed, t("Allow web requests")))
         .on_hover_text(tf(
@@ -5513,7 +5513,6 @@ fn menu_pick(pick: crate::menu::Pick, engine: &mut EngineState, editor: &mut Edi
     use crate::menu::{Game, Pick};
     let open = |game: &Game, engine: &mut EngineState, editor: &mut Editor| -> bool {
         match game {
-            Game::Starter(name) => apply(Action::OpenStarter(name), engine, editor, now),
             Game::Blank => apply(Action::New, engine, editor, now),
             Game::File(path) => {
                 apply(Action::Open(path.clone()), engine, editor, now);

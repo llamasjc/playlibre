@@ -9,7 +9,7 @@
 //! for a [`PassOffer`] and answers with [`PassOffer::answer`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "app")]
@@ -20,18 +20,9 @@ use playlibre_instance::InstanceId;
 use playlibre_instance::serde_json::{Value, json};
 use playlibre_net::Identity;
 
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
-
-fn put<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Slot<T> {
-    let slot: Slot<T> = Arc::default();
-    let put = slot.clone();
-    std::thread::spawn(move || *put.lock().unwrap() = Some(work()));
-    slot
-}
-
-fn take<T>(slot: &Slot<T>) -> Option<Result<T, String>> {
-    slot.lock().unwrap().take()
-}
+#[cfg(feature = "app")]
+use crate::slot::SignClock;
+use crate::slot::{Slot, ask, take};
 
 /// The host's side: looks up passes and checks purchases.
 pub struct HostPasses {
@@ -73,8 +64,8 @@ impl HostPasses {
         let (client, id) = (hub.clone(), game_id.to_owned());
         let (client2, id2) = (hub.clone(), game_id.to_owned());
         Some(Self {
-            info: Some(put(move || client.passes(&id, None))),
-            product_info: Some(put(move || client2.products(&id2))),
+            info: Some(ask(move || client.passes(&id, None))),
+            product_info: Some(ask(move || client2.products(&id2))),
             hub,
             game_id: game_id.to_owned(),
             passes: Vec::new(),
@@ -142,9 +133,9 @@ impl HostPasses {
             match account {
                 Some(account) => {
                     let (hub, game, who) = (self.hub.clone(), self.game_id.clone(), account.clone());
-                    self.receipt_lookups.push((player, put(move || hub.waiting_receipts(&game, &who))));
+                    self.receipt_lookups.push((player, ask(move || hub.waiting_receipts(&game, &who))));
                     let (hub, game) = (self.hub.clone(), self.game_id.clone());
-                    let slot = put(move || {
+                    let slot = ask(move || {
                         hub.passes(&game, Some(&account))
                             .map(|l| l.into_iter().filter(|p| p.owned).map(|p| p.pass_id).collect())
                     });
@@ -194,7 +185,7 @@ impl HostPasses {
                 match (Self::account(session, player, local_account), receipt.filter(|_| bought)) {
                     (Some(account), Some(receipt)) => {
                         let (hub, game) = (self.hub.clone(), self.game_id.clone());
-                        let slot = put(move || hub.waiting_receipts(&game, &account));
+                        let slot = ask(move || hub.waiting_receipts(&game, &account));
                         self.product_checks.push((player, product, receipt, slot));
                     }
                     _ => session.product_prompt_finished(player, product, false),
@@ -216,7 +207,7 @@ impl HostPasses {
                 // Taken on the player's word only once the Hub agrees.
                 Some(account) => {
                     let hub = self.hub.clone();
-                    self.checks.push((player, pass, put(move || hub.owns_pass(pass, &account))));
+                    self.checks.push((player, pass, ask(move || hub.owns_pass(pass, &account))));
                 }
                 None => session.pass_prompt_finished(player, pass, false),
             }
@@ -316,7 +307,7 @@ impl HostPasses {
                 if w.telling.is_none() && w.next <= now {
                     let Some(identity) = identity.clone() else { return false };
                     let (hub, id) = (hub.clone(), w.receipt.receipt_id);
-                    w.telling = Some(put(move || {
+                    w.telling = Some(ask(move || {
                         let server_id = identity.player_id();
                         let signature = identity.sign(&playlibre_hub::granted_message(&server_id, id));
                         hub.grant_receipt(id, &playlibre_hub::Granted { server_id, signature })
@@ -409,7 +400,7 @@ pub struct Shop {
     buying: Option<Slot<Option<i64>>>,
     /// The host passes when this app hosts a published game itself.
     host: Option<(String, HostPasses)>,
-    clock: i64,
+    clock: SignClock,
 }
 
 #[cfg(feature = "app")]
@@ -511,11 +502,9 @@ impl Shop {
             self.offer = None;
             finish(session, &offer, false);
         } else if buy {
-            let now = playlibre_hub::hub_now_ms();
-            self.clock = now.max(self.clock + 1);
-            let (time, hub, id, price) = (self.clock, hub.clone(), offer.pass_id, offer.price);
+            let (time, hub, id, price) = (self.clock.stamp(), hub.clone(), offer.pass_id, offer.price);
             let (product, item) = (offer.product, offer.item.clone());
-            self.buying = Some(put(move || {
+            self.buying = Some(ask(move || {
                 let me = crate::identity()?;
                 let player_id = me.player_id();
                 if let Some(item_id) = item {

@@ -3,20 +3,20 @@
 //! the Hub for that server, as Play does, and joins it, bringing the
 //! teleport data along for `Player:GetJoinData()` there.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use playlibre_engine::PlaySession;
 use playlibre_hub::{HubClient, PlayRequest};
 use playlibre_instance::serde_json::{Value, json};
 
-type Slot = Arc<Mutex<Option<Result<String, String>>>>;
+use crate::slot::Slot;
 
 /// A teleport on its way.
 struct Going {
     game_id: String,
     join: Value,
-    found: Slot,
+    found: Slot<String>,
 }
 
 #[derive(Default)]
@@ -110,7 +110,7 @@ fn start(hub: &HubClient, game_id: &str, ask: &Value, signed_in: bool) -> Going 
         request.signature = Some(me.sign(&playlibre_hub::play_message(&me.player_id(), &request.ticket)));
         request.player_id = Some(me.player_id());
     }
-    let found: Slot = Arc::default();
+    let found: Slot<String> = Arc::default();
     let (hub, out) = (hub.clone(), found.clone());
     std::thread::spawn(move || {
         let started = Instant::now();

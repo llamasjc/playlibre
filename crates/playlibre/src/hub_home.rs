@@ -239,7 +239,7 @@ pub(crate) fn ago(secs: i64) -> String {
 }
 
 /// A big round number for player counts: 950, 1.2K, 34K.
-fn count(n: u32) -> String {
+pub fn count(n: u32) -> String {
     match n {
         ..1000 => n.to_string(),
         1000..10_000 => format!("{:.1}K", n as f32 / 1000.0),

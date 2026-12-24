@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::server::Flags;
+use playlibre_hub::Flags;
 
 /// Asset delivery for an Open Cloud API key.
 const WITH_KEY: &str = "https://apis.roblox.com/asset-delivery-api/v1/assetId/";

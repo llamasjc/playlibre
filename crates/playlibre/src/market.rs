@@ -1,13 +1,10 @@
-use std::sync::{Arc, Mutex};
-
 use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{Asset, AssetData, AssetKind, BuyAsset, HubClient, NewAsset, Report, Unmarket};
 use playlibre_instance::InstanceId;
 
 use crate::plugins::{self, Plugin, permission_words};
+use crate::slot::{Slot, take};
 use crate::theme;
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -61,10 +58,6 @@ pub struct Market {
     status: Option<Result<String, String>>,
     busy: bool,
     pub form: Option<PublishForm>,
-}
-
-fn take<T>(slot: &Slot<T>) -> Option<Result<T, String>> {
-    slot.lock().unwrap().take()
 }
 
 fn now() -> i64 {

@@ -18,8 +18,6 @@ use playlibre_instance::Color3;
 /// Which game the menu's buttons use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Game {
-    /// One of the starter games, by name.
-    Starter(&'static str),
     Blank,
     File(PathBuf),
 }
@@ -27,7 +25,6 @@ pub enum Game {
 impl Game {
     pub fn label(&self) -> String {
         match self {
-            Game::Starter(name) => t(name).into(),
             Game::Blank => t("New empty world").into(),
             Game::File(path) => path
                 .file_stem()
@@ -35,11 +32,9 @@ impl Game {
         }
     }
 
-    /// What the game's picture is made from: the id the Hub lists a
-    /// starter game under, or the file.
+    /// What the game's picture is made from: the file.
     pub fn id(&self) -> String {
         match self {
-            Game::Starter(name) => crate::social::starter_id(name),
             Game::Blank => "blank".into(),
             Game::File(path) => path.display().to_string(),
         }
