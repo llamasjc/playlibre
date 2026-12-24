@@ -930,8 +930,11 @@ fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut quality: ResMut<playlibre_engine::view::GraphicsQuality>,
     mut last: Local<Option<std::time::Instant>>,
+    mut fits_for: Local<f32>,
+    time: Res<Time>,
 ) {
     let saving = power::saving();
+    follow_card(&quality, profiler::busiest(), time.delta_secs(), &mut fits_for);
     playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     playlibre_engine::view::SCREEN_PACED.store(vsync(), std::sync::atomic::Ordering::Relaxed);
     let busy = if vsync() && !MOBILE { profiler::busiest() } else { 0.0 };
@@ -993,7 +996,32 @@ fn vsync_from(text: &str) -> Option<bool> {
 #[cfg(feature = "app")]
 pub(crate) fn vsync() -> bool {
     let picked = *VSYNC.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    MOBILE || picked.unwrap_or_else(|| SLOW_CARD.load(std::sync::atomic::Ordering::Relaxed))
+    MOBILE
+        || picked.unwrap_or_else(|| {
+            SLOW_CARD.load(std::sync::atomic::Ordering::Relaxed)
+                && !BEHIND.load(std::sync::atomic::Ordering::Relaxed)
+        })
+}
+
+/// A slow card can't keep up with the screen even at the lowest automatic
+/// level. Waiting for the screen would then show every frame a whole refresh
+/// late, at half the frame rate, so frames go out as soon as they are done
+/// until the card has room again.
+#[cfg(feature = "app")]
+static BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "app")]
+fn follow_card(quality: &playlibre_engine::view::GraphicsQuality, busy: f32, dt: f32, fits_for: &mut f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !BEHIND.load(Relaxed) {
+        BEHIND.store(quality.cannot_keep_up(), Relaxed);
+        *fits_for = 0.0;
+        return;
+    }
+    *fits_for = if busy > 0.0 && busy < 0.8 / 60.0 { *fits_for + dt } else { 0.0 };
+    if *fits_for > 10.0 {
+        BEHIND.store(false, Relaxed);
+    }
 }
 
 /// The VSync setting where the player has the choice (not on phones).

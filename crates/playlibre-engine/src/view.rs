@@ -2312,6 +2312,8 @@ impl GraphicsQuality {
 
     const SETTLE: f32 = 3.0;
     const LOOK_FLOOR: u8 = 3;
+    /// The lowest look automatic drops a slow card to: edges stay smooth.
+    const WEAK_LOOK: u8 = 2;
     const LOOK_AT: u8 = 3;
     /// The highest level without corner shading, 4x edge smoothing or the
     /// biggest shadow maps.
@@ -2337,6 +2339,7 @@ impl GraphicsQuality {
     pub fn weak_card(&mut self) {
         self.weak = true;
         self.applied = None;
+        self.target = self.target.min(60.0);
         if self.auto {
             self.level = self.level.min(Self::WEAK_START);
             self.look = self.look.map(|l| l.min(Self::WEAK_START));
@@ -2410,7 +2413,7 @@ impl GraphicsQuality {
 
     /// The frame rate automatic aims for: on a phone the screen's, at most 60.
     pub fn set_target(&mut self, fps: f32) {
-        self.target = fps.clamp(24.0, if self.phone { 60.0 } else { COMPUTER_FPS });
+        self.target = fps.clamp(24.0, if self.phone || self.weak { 60.0 } else { COMPUTER_FPS });
     }
 
     /// How long the busiest of the processor's threads and the graphics card
@@ -2484,8 +2487,9 @@ impl GraphicsQuality {
                 }
             } else {
                 let drawn = self.level.min(self.look());
-                self.level = drawn.saturating_sub(step).clamp(Self::LOOK_FLOOR, Self::LOOK_PLAIN);
-                self.look = self.look.map(|l| l.min(self.level));
+                self.level = drawn.saturating_sub(step).clamp(self.floor(), Self::LOOK_PLAIN);
+                let lowest = if self.weak { Self::WEAK_LOOK } else { Self::LOOK_FLOOR };
+                self.look = Some(self.level.max(lowest));
             }
             self.ceiling = self.level;
             self.since_drop = 0.0;
@@ -2508,7 +2512,13 @@ impl GraphicsQuality {
 
     /// The lowest level automatic drops to.
     fn floor(&self) -> u8 {
-        if self.phone { 1 } else { Self::LOOK_FLOOR }
+        if self.phone || self.weak { 1 } else { Self::LOOK_FLOOR }
+    }
+
+    /// Automatic on a slow card is as low as it goes and frames are still
+    /// slower than the screen.
+    pub fn cannot_keep_up(&self) -> bool {
+        self.auto && self.weak && !self.phone && self.level <= self.floor() && self.slow_for > 2.0
     }
 
     /// How many levels to drop at once, by how slow frames are.
@@ -6630,6 +6640,57 @@ mod tests {
         assert!(level >= 6 && changes == 1, "{level} {changes}");
     }
 
+    /// What a frame takes on a slow card at 60 Hz with VSync: `card` seconds
+    /// for every pixel and the full look.
+    fn on_slow_card(q: &GraphicsQuality, card: f32) -> (f32, f32) {
+        let share = q.render_share();
+        let busy = card * (0.3 + 0.07 * f32::from(q.look())) * (0.3 + 0.7 * share * share);
+        (busy, (busy * 60.0).ceil().max(1.0) / 60.0)
+    }
+
+    #[test]
+    fn slow_cards_draw_fewer_pixels_to_reach_sixty() {
+        let mut q = GraphicsQuality { look: Some(6), ..Default::default() };
+        q.weak_card();
+        q.set_target(60.0);
+        let mut at = 0.0;
+        let mut sixty_at = None;
+        while at < 600.0 {
+            let (busy, dt) = on_slow_card(&q, 0.045);
+            q.set_busy(busy);
+            q.frame(dt);
+            at += dt;
+            if dt < 0.02 {
+                sixty_at.get_or_insert(at);
+            } else if sixty_at.is_some() {
+                panic!("back to {:.0} fps at {at:.0} s", 1.0 / dt);
+            }
+        }
+        assert!(sixty_at.is_some_and(|t| t < 10.0), "{sixty_at:?}");
+        assert!(q.smoothing() && !q.cannot_keep_up());
+        assert!(q.render_share() < 0.8);
+    }
+
+    #[test]
+    fn slow_cards_say_when_even_the_lowest_level_is_too_slow() {
+        let mut q = GraphicsQuality::default();
+        q.weak_card();
+        q.set_target(60.0);
+        for _ in 0..600 {
+            let (busy, dt) = on_slow_card(&q, 0.1);
+            q.set_busy(busy);
+            q.frame(dt);
+        }
+        assert_eq!(q.level, 1);
+        assert!(q.cannot_keep_up());
+        let mut fine = GraphicsQuality::default();
+        fine.set_target(60.0);
+        for _ in 0..600 {
+            fine.frame(1.0 / 30.0);
+        }
+        assert!(!fine.cannot_keep_up());
+    }
+
     #[test]
     fn slow_cards_start_low() {
         assert!(slow_card("NVIDIA GeForce MX330", false));
@@ -6745,10 +6806,10 @@ mod tests {
             }
             q.set_target(COMPUTER_FPS);
             for _ in 0..20_000 {
-                q.frame(1.0 / 120.0);
+                q.frame(if weak { 1.0 / 20.0 } else { 1.0 / 120.0 });
                 assert!(q.smoothing(), "level {}", q.look());
             }
-            assert_eq!(q.look(), 3);
+            assert_eq!(q.look(), if weak { 2 } else { 3 });
         }
     }
 
