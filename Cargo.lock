@@ -7547,6 +7547,7 @@ dependencies = [
  "playlibre-rbx",
  "playlibre-script",
  "serde_json",
+ "stats_alloc",
 ]
 
 [[package]]

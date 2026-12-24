@@ -18,5 +18,9 @@ bevy = { workspace = true, features = ["3d", "audio"] }
 playlibre-rbx.workspace = true
 mimalloc.workspace = true
 
+[dev-dependencies]
+# Counts what is allocated, for `join_cost`.
+stats_alloc = "0.1"
+
 [lints]
 workspace = true

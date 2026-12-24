@@ -413,6 +413,31 @@ struct Parser {
     pending: usize,
 }
 
+/// Has the scripts players' computers run in `ops` compiled on other
+/// threads, so they are ready when the world is and they start.
+fn compile_ahead(ops: &[InOp], compiling: &mut Option<playlibre_script::precompile::Precompiled>) {
+    let sources: Vec<std::sync::Arc<str>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(op.kind, rep::Kind::Create { class: ClassKind::LocalScript | ClassKind::ModuleScript, .. })
+        })
+        .flat_map(|op| &op.props)
+        .filter_map(|(property, field)| match field {
+            rep::Field::Value(PropertyValue::String(source)) if *property == Property::Source => {
+                Some(source.as_str().into())
+            }
+            _ => None,
+        })
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    match compiling {
+        Some(compiling) => compiling.add(sources),
+        None => *compiling = Some(playlibre_script::precompile::precompile(sources)),
+    }
+}
+
 enum Job {
     Parse(Vec<u8>),
     Drop(#[allow(dead_code)] Vec<InOp>),
@@ -423,9 +448,15 @@ impl Parser {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel();
         std::thread::spawn(move || {
+            // Kept until the connection goes, as the machine code it made is.
+            let mut compiling = None;
             for job in inbox {
                 let Job::Parse(line) = job else { continue };
-                if outbox.send(parse_line(&line, limit, typed)).is_err() {
+                let message = parse_line(&line, limit, typed);
+                if let Some(Unpacked::Rep(ops, _)) = &message {
+                    compile_ahead(ops, &mut compiling);
+                }
+                if outbox.send(message).is_err() {
                     break;
                 }
             }
@@ -963,12 +994,13 @@ fn next_message(received: &[u8], limit: usize) -> Option<Option<usize>> {
 /// over it, however many join at once.
 fn worlds_for(
     tree: InstanceTree,
+    code: Code,
     count: usize,
     primed: Option<Sender<Replicator>>,
 ) -> Vec<Receiver<Vec<std::sync::Arc<[u8]>>>> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..count).map(|_| channel()).unzip();
     std::thread::spawn(move || {
-        let mut replicator = Replicator::default();
+        let mut replicator = Replicator::sending(code);
         let ops = replicator.delta(&tree);
         drop(tree);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
@@ -1144,6 +1176,8 @@ pub(crate) struct Hosting {
     /// [`crate::lane`]); `None` when that port's UDP side was taken.
     udp: Option<UdpSocket>,
     peers: Vec<Peer>,
+    /// How scripts' code goes to who joins.
+    code: Code,
     /// `Workspace.StreamingEnabled` when hosting began (it can't change
     /// while the game runs): each player is sent only what's near them.
     /// Only the game turns it on, however big its map: its scripts were
@@ -1290,7 +1324,7 @@ enum Out {
 }
 
 impl Peer {
-    fn new(conn: Conn, from: Option<SocketAddr>, now: Instant) -> Self {
+    fn new(conn: Conn, from: Option<SocketAddr>, code: Code, now: Instant) -> Self {
         Self {
             conn,
             player: None,
@@ -1312,7 +1346,7 @@ impl Peer {
             asks: Vec::new(),
             warned: false,
             waiting: Vec::new(),
-            stream: Replicator { split_motion: true, ..Replicator::default() },
+            stream: Replicator { split_motion: true, ..Replicator::sending(code) },
             stream_requests: Vec::new(),
             reach: 0.0,
             persistent: HashSet::new(),
@@ -1908,6 +1942,22 @@ fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
     })
 }
 
+/// What a [`Replicator`] writes of scripts' code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// What players' computers run, made hard to read (see
+    /// `playlibre_script::shield`). Server scripts' code stays here.
+    #[default]
+    Shielded,
+    /// The same, as it was written: for a game only this computer can
+    /// join, played by whoever has its file.
+    AsWritten,
+    /// All of it, for people editing the game together.
+    Everything,
+    /// None: replays run no scripts.
+    LeftOut,
+}
+
 /// Writes what makes a new instance. One starts with its class's values on
 /// the other side too (`tree.create`), so only what differs from them is
 /// sent; a service is there already.
@@ -1917,7 +1967,7 @@ fn write_new(
     now: &Sent,
     service: bool,
     cells: Option<&str>,
-    edits: bool,
+    code: Code,
 ) -> Option<Op> {
     let class = now.class;
     if service {
@@ -1930,7 +1980,7 @@ fn write_new(
     }
     for (property, value) in &now.props {
         if service || class.starting_value(*property) != Some(value) {
-            w.prop(class, *property, value, edits);
+            w.prop(class, *property, value, code);
         }
     }
     write_map_changes(&mut w.a, None, &now.attributes);
@@ -2045,7 +2095,7 @@ fn write_wire_value(
     class: ClassKind,
     property: Property,
     value: &PropertyValue,
-    edits: bool,
+    code: Code,
 ) {
     match value {
         PropertyValue::Ref(Some(target)) => {
@@ -2055,7 +2105,9 @@ fn write_wire_value(
         }
         PropertyValue::Ref(None) => out.extend_from_slice(b"null"),
         // Server scripts' code stays on the host, except for people editing it.
-        PropertyValue::String(_) if class == ClassKind::Script && property == Property::Source && !edits => {
+        PropertyValue::String(_)
+            if class == ClassKind::Script && property == Property::Source && code != Code::Everything =>
+        {
             out.extend_from_slice(b"\"\"");
         }
         // Code players' computers run goes with no comments, indentation or
@@ -2063,7 +2115,7 @@ fn write_wire_value(
         PropertyValue::String(source)
             if matches!(class, ClassKind::LocalScript | ClassKind::ModuleScript)
                 && property == Property::Source
-                && !edits =>
+                && code == Code::Shielded =>
         {
             place::write_str(out, &playlibre_script::shield::shield(source).0);
         }
@@ -2111,9 +2163,12 @@ impl OpWriter {
         map.push(b':');
     }
 
-    fn prop(&mut self, class: ClassKind, property: Property, value: &PropertyValue, edits: bool) {
+    fn prop(&mut self, class: ClassKind, property: Property, value: &PropertyValue, code: Code) {
+        if code == Code::LeftOut && property == Property::Source {
+            return;
+        }
         Self::entry(&mut self.v, property.file_name());
-        write_wire_value(&mut self.v, class, property, value, edits);
+        write_wire_value(&mut self.v, class, property, value, code);
     }
 
     fn attribute(map: &mut Vec<u8>, name: &str, value: Option<&PropertyValue>) {
@@ -2163,6 +2218,7 @@ pub(crate) struct Replicator {
     /// Whether this shares a game being edited: every service, and the
     /// code of server scripts too.
     edits: bool,
+    code: Code,
     /// Steps sent, for parts further away to be updated less often.
     tick: u64,
     /// Terrain chunks sent, when streamed, and their fingerprints.
@@ -2286,10 +2342,10 @@ fn clock_json(clock: f64) -> f64 {
 fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.start("u", m.id);
     if m.shifted {
-        w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), false);
+        w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), Code::Shielded);
     }
     if m.turned {
-        w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), false);
+        w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), Code::Shielded);
     }
     w.finish()
 }
@@ -2408,7 +2464,11 @@ const IDLE_LOOK: u64 = 30;
 impl Replicator {
     /// A replicator for a game being edited together.
     pub(crate) fn edits() -> Self {
-        Self { edits: true, ..Self::default() }
+        Self { edits: true, code: Code::Everything, ..Self::default() }
+    }
+
+    pub(crate) fn sending(code: Code) -> Self {
+        Self { code, ..Self::default() }
     }
 
     /// What changed since the last call, as operations; updates the record.
@@ -2539,7 +2599,7 @@ impl Replicator {
     /// and how many operations they hold.
     pub(crate) fn picture_part(&mut self, tree: &InstanceTree) -> Option<(Vec<Vec<u8>>, usize)> {
         let number = self.pictures;
-        let edits = self.edits;
+        let code = self.code;
         let picture = self.picture.as_mut()?;
         let mut written = 0;
         for _ in 0..picture.share {
@@ -2555,7 +2615,7 @@ impl Replicator {
                         sent,
                         is_shared_service(tree, id),
                         cells.as_deref(),
-                        edits,
+                        code,
                     )
                 }),
             };
@@ -2589,7 +2649,7 @@ impl Replicator {
         sent.pictured = self.pictures;
         let cells = picture.cells.remove(&id);
         let service = is_shared_service(tree, id);
-        let op = write_new(&mut self.writer, id, sent, service, cells.as_deref(), self.edits);
+        let op = write_new(&mut self.writer, id, sent, service, cells.as_deref(), self.code);
         picture.early.insert(id, op);
     }
 
@@ -3061,14 +3121,14 @@ impl Replicator {
         cells: bool,
     ) -> Option<Op> {
         self.picture_now(tree, id);
-        let edits = self.edits;
+        let code = self.code;
         let w = &mut self.writer;
         let Some(old) = self.sent.get_mut(&id) else {
             let mut now = snapshot(tree, id)?;
             // Not in a picture begun before it came.
             now.pictured = self.pictures;
             let text = (cells && now.voxels != 0).then(|| tree.voxels(id).map(|v| v.encode()).ok()).flatten();
-            let op = write_new(w, id, &now, service, text.as_deref(), edits);
+            let op = write_new(w, id, &now, service, text.as_deref(), code);
             self.sent.insert(id, now);
             return op;
         };
@@ -3092,7 +3152,7 @@ impl Replicator {
                         continue;
                     }
                     if !self.split_motion {
-                        w.prop(class, *property, now, edits);
+                        w.prop(class, *property, now, code);
                     }
                     shifted |= *property == Property::Position;
                     turned |= *property == Property::Orientation;
@@ -3135,7 +3195,7 @@ impl Replicator {
                     shifted |= *property == Property::Position;
                     turned |= *property == Property::Orientation;
                 } else {
-                    w.prop(class, *property, now, edits);
+                    w.prop(class, *property, now, code);
                 }
                 value.clone_from(now);
             }
@@ -3233,7 +3293,7 @@ impl Replicator {
             _ => {
                 for property in [Property::Position, Property::Orientation] {
                     if let Some(now) = tree.peek(id, property) {
-                        self.writer.prop(class, property, now, self.edits);
+                        self.writer.prop(class, property, now, self.code);
                     }
                 }
             }
@@ -4166,13 +4226,13 @@ impl PlaySession {
         saved_data: Option<&str>,
         play_here: bool,
     ) -> Result<Self, String> {
-        Self::host_on("0.0.0.0", tree, port, saved_data, play_here)
+        Self::host_on("0.0.0.0", tree, port, saved_data, play_here, Code::Shielded)
     }
 
     /// [`host`](Self::host) on a free port only this computer can reach,
     /// with no player of its own.
     pub fn host_here_only(tree: SharedTree, saved_data: Option<&str>) -> Result<Self, String> {
-        Self::host_on("127.0.0.1", tree, 0, saved_data, false)
+        Self::host_on("127.0.0.1", tree, 0, saved_data, false, Code::AsWritten)
     }
 
     fn host_on(
@@ -4181,6 +4241,7 @@ impl PlaySession {
         port: u16,
         saved_data: Option<&str>,
         play_here: bool,
+        code: Code,
     ) -> Result<Self, String> {
         let listener =
             TcpListener::bind((ip, port)).map_err(|e| format!("could not host on port {port}: {e}"))?;
@@ -4198,31 +4259,34 @@ impl PlaySession {
             // The code players' computers will get is made hard to read
             // now, on other threads, rather than while the first player
             // joins (see `playlibre_script::shield::warm`).
-            let server_only =
-                [ClassKind::ServerStorage, ClassKind::ServerScriptService].map(|c| t.service(c));
-            let sources = t
-                .children(t.root())
-                .unwrap_or_default()
-                .iter()
-                .filter(|s| !server_only.contains(&Some(**s)))
-                .flat_map(|s| t.descendants(*s).unwrap_or_default())
-                .filter(|id| {
-                    t.class(*id).is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
-                })
-                .filter_map(|id| match t.get(id, Property::Source) {
-                    Ok(PropertyValue::String(source)) if !source.trim().is_empty() => {
-                        Some(source.as_str().into())
-                    }
-                    _ => None,
-                })
-                .collect();
-            playlibre_script::shield::warm(sources);
+            if code == Code::Shielded {
+                let server_only =
+                    [ClassKind::ServerStorage, ClassKind::ServerScriptService].map(|c| t.service(c));
+                let sources = t
+                    .children(t.root())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| !server_only.contains(&Some(**s)))
+                    .flat_map(|s| t.descendants(*s).unwrap_or_default())
+                    .filter(|id| {
+                        t.class(*id).is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
+                    })
+                    .filter_map(|id| match t.get(id, Property::Source) {
+                        Ok(PropertyValue::String(source)) if !source.trim().is_empty() => {
+                            Some(source.as_str().into())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                playlibre_script::shield::warm(sources);
+            }
             t.get_bool(t.workspace(), Property::StreamingEnabled).unwrap_or(false)
         };
         session.link = Link::Host(Box::new(Hosting {
             listener,
             udp,
             peers: Vec::new(),
+            code,
             streaming,
             chunks: Chunks::default(),
             replicator: None,
@@ -4892,7 +4956,7 @@ impl PlaySession {
                 continue;
             }
             if let Ok(conn) = Conn::with_limit(stream, Side::Hosting, MAX_FROM_GUEST) {
-                host.peers.push(Peer::new(conn, Some(from), now));
+                host.peers.push(Peer::new(conn, Some(from), host.code, now));
             }
         }
         // What came on the datagram lane: each datagram names its
@@ -5477,7 +5541,7 @@ impl PlaySession {
             primed = Some(tx);
         }
         if host.replicator.is_none() && host.priming.is_none() && !fresh {
-            host.replicator = Some(Replicator::default());
+            host.replicator = Some(Replicator::sending(host.code));
         }
         if let Some(priming) = &host.priming {
             match priming.try_recv() {
@@ -5507,7 +5571,7 @@ impl PlaySession {
             // The logs are read up to here, in the copy: what changes again
             // from now on must be logged again.
             let _ = (t.touched_len(), t.moved_len());
-            worlds_for(t.clone_to_follow(), joining, primed.take())
+            worlds_for(t.clone_to_follow(), host.code, joining, primed.take())
         } else {
             Vec::new()
         };
