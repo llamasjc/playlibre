@@ -44,6 +44,21 @@ fn mark(what: &str, began: Instant) {
     );
 }
 
+/// How much of what the scripts hold is only waiting to be collected.
+fn garbage(whose: &str, session: &PlaySession) {
+    let scripts = session.runtime();
+    let before = scripts.used_memory();
+    let began = Instant::now();
+    scripts.collect_garbage();
+    let mib = |bytes: usize| bytes as f64 / 1048576.0;
+    println!(
+        "the {whose}'s scripts: {:.1} MiB, {:.1} of it in use (collected in {:.0} ms)",
+        mib(before),
+        mib(scripts.used_memory()),
+        began.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let place = std::path::Path::new(args.get(1).expect("the first argument names a place file"));
@@ -74,6 +89,7 @@ fn main() {
             host.take_log();
             std::thread::sleep(STEP.saturating_sub(step.elapsed()));
         }
+        garbage("host", &host);
     });
     let address = told.recv().expect("the host starts");
     mark("host up", began);
@@ -117,6 +133,8 @@ fn main() {
         std::process::exit(0);
     }
     println!("{} instances, worst guest step {:.0} ms", world.borrow().len(), worst * 1000.0);
+
+    garbage("guest", &guest);
 
     // What each copy of the game holds, as it is let go.
     let before = held();
