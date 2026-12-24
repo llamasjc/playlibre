@@ -114,6 +114,8 @@ fn keep_resources(entries: &[BindGroupEntry]) -> Option<Vec<(u32, KeptResource)>
 #[derive(Resource, Clone)]
 pub struct RenderDevice {
     device: WgpuDevice,
+    features: wgpu::Features,
+    limits: Arc<wgpu::Limits>,
     bind_groups: Arc<WgpuKeptBindGroups>,
 }
 
@@ -126,6 +128,8 @@ impl From<wgpu::Device> for RenderDevice {
 impl RenderDevice {
     pub fn new(device: wgpu::Device) -> Self {
         Self {
+            features: device.features(),
+            limits: Arc::new(device.limits()),
             device: WgpuDevice::new(device),
             bind_groups: Arc::new(WgpuKeptBindGroups::new(Mutex::default())),
         }
@@ -136,15 +140,15 @@ impl RenderDevice {
     /// Functions may panic if you use unsupported features.
     #[inline]
     pub fn features(&self) -> wgpu::Features {
-        self.device.features()
+        self.features
     }
 
     /// List all [`Limits`](wgpu::Limits) that were requested of this device.
     ///
     /// If any of these limits are exceeded, functions may panic.
     #[inline]
-    pub fn limits(&self) -> wgpu::Limits {
-        self.device.limits()
+    pub fn limits(&self) -> &wgpu::Limits {
+        &self.limits
     }
 
     /// Creates a [`ShaderModule`](wgpu::ShaderModule) from either SPIR-V or WGSL source code.

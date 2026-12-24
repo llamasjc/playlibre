@@ -213,7 +213,7 @@ impl FromWorld for EguiPipeline {
             settings,
             render_world.resource::<RenderAdapterInfo>(),
             render_device.features(),
-            render_device.limits(),
+            render_device.limits().clone(),
         );
 
         let transform_bind_group_layout = BindGroupLayoutDescriptor::new(
