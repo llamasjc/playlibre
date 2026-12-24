@@ -1625,6 +1625,10 @@ pub(crate) struct Joined {
     timeline: crate::smooth::Timeline,
     inbox: VecDeque<Incoming>,
     links: Links,
+    /// Sound links whose other end hasn't come yet.
+    unlinked: Vec<(InstanceId, String, u64)>,
+    /// Sounds the host's scripts played.
+    played: Vec<InstanceId>,
     total: usize,
     got: usize,
     wrong_version: bool,
@@ -1865,6 +1869,26 @@ pub(crate) enum ClientSays {
 // ---------------------------------------------------------------------------
 // Replication
 // ---------------------------------------------------------------------------
+
+/// What sounds and audio objects are joined to, sent by the host's ids.
+const SOUND_LINKS: &[&str] = &[
+    "SoundGroup",
+    "SideChain",
+    "SourceInstance",
+    "TargetInstance",
+    "PositionInstance",
+    "playlibre.SourceInstance",
+    "playlibre.TargetInstance",
+    "playlibre.PositionInstance",
+];
+const LINK: &str = "\u{1}playlibre-link:";
+
+fn link_from(name: &str, value: &Option<PropertyValue>) -> Option<u64> {
+    match value {
+        Some(PropertyValue::String(s)) if SOUND_LINKS.contains(&name) => s.strip_prefix(LINK)?.parse().ok(),
+        _ => None,
+    }
+}
 
 /// What was last sent about one instance.
 #[derive(Debug, Clone)]
@@ -2189,6 +2213,9 @@ impl OpWriter {
     fn attribute(map: &mut Vec<u8>, name: &str, value: Option<&PropertyValue>) {
         Self::entry(map, name);
         match value {
+            Some(PropertyValue::Ref(Some(id))) if SOUND_LINKS.contains(&name) => {
+                place::write_str(map, &format!("{LINK}{}", id.to_bits()));
+            }
             Some(value) => place::write_attribute(map, value),
             None => map.extend_from_slice(b"null"),
         }
@@ -3535,6 +3562,7 @@ impl Joined {
                         made.push(*host);
                     }
                     Self::fields(tree, id, op, false, &mut links);
+                    self.note_links(id, op);
                     let _ = tree.set_parent(id, parent.and_then(|p| self.local(p)));
                     continue;
                 }
@@ -3552,6 +3580,16 @@ impl Joined {
                 Kind::Broken => continue,
             };
             let Some(id) = self.local(host) else { continue };
+            self.note_links(id, op);
+            let update = matches!(op.kind, Kind::Update { .. });
+            if update
+                && op.extras.iter().any(|(name, value)| {
+                    name == playlibre_script::names::sound::PLAYED
+                        && matches!(value, Some(PropertyValue::Number(at)) if *at > 0.0)
+                })
+            {
+                self.played.push(id);
+            }
             if let Some(name) = name {
                 let _ = tree.set_name(id, name);
             }
@@ -3605,6 +3643,12 @@ impl Joined {
             let local = target.and_then(|t| self.local(t));
             let _ = tree.set(id, property, PropertyValue::Ref(local));
         }
+        for id in &self.played {
+            if tree.class(*id) == Ok(ClassKind::Sound) {
+                let _ = tree.set(*id, Property::Playing, PropertyValue::Bool(true));
+            }
+        }
+        self.link_sounds(tree);
         // What came now may be what earlier links point at: a seat's
         // occupant whose character wasn't in the world yet, or a weld's
         // part that hadn't streamed in or had been away.
@@ -3616,6 +3660,29 @@ impl Joined {
                 if free && tree.exists(id) {
                     let _ = tree.set(id, property, PropertyValue::Ref(Some(target)));
                 }
+            }
+        }
+    }
+
+    fn note_links(&mut self, id: InstanceId, op: &InOp) {
+        for (name, value) in &op.extras {
+            if SOUND_LINKS.contains(&name.as_str()) {
+                self.unlinked.retain(|(i, n, _)| (i, n) != (&id, name));
+            }
+            if let Some(target) = link_from(name, value) {
+                self.unlinked.push((id, name.clone(), target));
+            }
+        }
+    }
+
+    fn link_sounds(&mut self, tree: &mut InstanceTree) {
+        for (id, name, target) in std::mem::take(&mut self.unlinked) {
+            match self.local(target) {
+                Some(local) => {
+                    let _ = tree.set_extra(id, &name, Some(PropertyValue::Ref(Some(local))));
+                }
+                None if tree.exists(id) => self.unlinked.push((id, name, target)),
+                None => {}
             }
         }
     }
@@ -3656,7 +3723,9 @@ impl Joined {
             let _ = tree.set_attribute(id, name, value.clone());
         }
         for (name, value) in &op.extras {
-            let _ = tree.set_extra(id, name, value.clone());
+            if link_from(name, value).is_none() {
+                let _ = tree.set_extra(id, name, value.clone());
+            }
         }
         if let Some(text) = &op.voxels {
             let _ = tree.edit_voxels(id, |v| *v = playlibre_instance::voxels::Voxels::decode(text));
@@ -4414,6 +4483,8 @@ impl PlaySession {
             timeline: crate::smooth::Timeline::default(),
             inbox: VecDeque::new(),
             links: Links::default(),
+            unlinked: Vec::new(),
+            played: Vec::new(),
             total: 0,
             got: 0,
             wrong_version: false,
@@ -5884,6 +5955,7 @@ impl PlaySession {
                     self.note_writes(true);
                     joined.apply(&mut tree.borrow_mut(), &ops);
                     self.note_writes(false);
+                    self.sound_restarts.append(&mut joined.played);
                     let took = at.elapsed().as_secs_f64();
                     let count = ops.len() as u64;
                     joined.conn.discard_ops(ops);

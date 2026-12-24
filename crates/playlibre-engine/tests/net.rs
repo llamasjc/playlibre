@@ -2301,3 +2301,56 @@ fn a_local_script_makes_an_anchored_part_a_conveyor_for_its_player() {
     }
     assert_eq!(seen, ["carried 5 at 10", "carried 0"]);
 }
+
+#[test]
+fn a_joined_player_hears_the_hosts_sounds_and_groups() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Music",
+        r#"
+        local group = Instance.new("SoundGroup")
+        group.Name = "Quiet"
+        group.Volume = 0.25
+        group.Parent = game:GetService("SoundService")
+        local sound = Instance.new("Sound")
+        sound.Name = "Song"
+        sound.SoundId = "playlibre://chime"
+        sound.Volume = 1
+        sound.SoundGroup = group
+        sound.Parent = workspace
+        workspace.Lamp:GetAttributeChangedSignal("Lit"):Connect(function()
+            sound:Play()
+            task.wait(0.5)
+            sound:Play()
+        end)
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Ann")
+            .unwrap();
+    let mut starts = 0;
+    until(&mut host, &mut guest, CharacterInput::default(), |_, guest| {
+        find(guest, |t| t.workspace(), "Song").is_some()
+    });
+    for _ in 0..600 {
+        host.step(DT, CharacterInput::default());
+        guest.step(DT, CharacterInput::default());
+        starts += guest.take_sound_restarts().len();
+        if starts >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(starts, 2);
+    let song = find(&guest, |t| t.workspace(), "Song").unwrap();
+    let heard = playlibre_engine::sounds::audible_sounds(&guest.runtime().tree().borrow(), None);
+    let (_, state) = heard.iter().find(|(id, _)| *id == song).unwrap();
+    assert!(state.playing);
+    assert!((state.volume - 0.25).abs() < 1e-6, "{}", state.volume);
+}
