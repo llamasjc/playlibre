@@ -121,6 +121,7 @@ struct Calm {
 
 #[derive(Resource, Default)]
 pub(crate) struct Clusters {
+    /// Counted 60 times a second (see [`Beat`](crate::beat::Beat)).
     frame: u32,
     calm: EntityHashMap<Calm>,
     member_of: EntityHashMap<Entity>,
@@ -206,10 +207,11 @@ pub(crate) fn cluster_parts(
     clusters: Query<&Cluster>,
     mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
     ready: Res<crate::ready::MeshesReady>,
+    beat: Res<crate::beat::Beat>,
 ) {
     let _timed = crate::view::TimedSync::merging();
     let state = &mut *state;
-    state.frame = state.frame.wrapping_add(1);
+    state.frame = state.frame.wrapping_add(u32::from(beat.due()));
     let frame = state.frame;
     let mut broken: Vec<Entity> = Vec::new();
     for gone in removed.read() {
@@ -224,11 +226,10 @@ pub(crate) fn cluster_parts(
         let member = state.member_of.get(&entity);
         let calm = state.calm.entry(entity).or_default();
         calm.anchored = anchored;
-        if calm.since == frame {
-            continue; // (In the list twice.)
-        }
+        let again = calm.since == frame; // (In the list twice.)
         calm.since = frame;
         match member {
+            Some(_) if again => {}
             Some(cluster) => {
                 calm.restless += 1;
                 broken.push(*cluster);
@@ -320,14 +321,22 @@ pub(crate) fn cluster_parts(
         }
     }
     let hidden = std::mem::take(&mut state.hidden);
+    let mut parked = Vec::new();
     for (part, at) in hidden {
         if frame < at {
             state.hidden.push((part, at));
         } else if state.member_of.contains_key(&part)
             && parts.get(part).is_ok_and(|item| *item.5 == Visibility::Hidden)
         {
-            commands.entity(part).try_insert(InCluster);
+            parked.push(part);
         }
+    }
+    if !parked.is_empty() {
+        // In one go, which is much quicker than one at a time.
+        commands.queue(move |world: &mut World| {
+            parked.retain(|part| world.get_entity(*part).is_ok());
+            world.insert_batch(parked.into_iter().map(|part| (part, InCluster)));
+        });
     }
     let retired = std::mem::take(&mut state.retired);
     for (old, at) in retired {
@@ -338,6 +347,11 @@ pub(crate) fn cluster_parts(
         }
     }
 
+    // New clusters are looked for at the same pace however fast frames come.
+    if !beat.due() {
+        count(state, &changes);
+        return;
+    }
     if state.look_at >= state.looking.len() {
         let groups = std::mem::take(&mut state.groups);
         state.ready.extend(groups);
@@ -486,6 +500,10 @@ pub(crate) fn cluster_parts(
         state.swaps.push(Swap { cluster, old, stage: Stage::Merging(task, material) });
         CHURN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    count(state, &changes);
+}
+
+fn count(state: &Clusters, changes: &PartChanges) {
     use std::sync::atomic::Ordering::Relaxed;
     COUNTS[0].store(changes.parts, Relaxed);
     COUNTS[1].store(state.member_of.len(), Relaxed);

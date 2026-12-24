@@ -10,6 +10,7 @@ pub mod animate;
 pub mod aside;
 #[cfg(feature = "view")]
 pub mod audio;
+mod beat;
 #[cfg(feature = "view")]
 pub mod between;
 #[cfg(feature = "view")]

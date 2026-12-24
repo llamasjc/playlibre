@@ -35,6 +35,20 @@ pub enum Wanted {
     No,
     /// Only while this says so.
     While(fn(&World) -> bool),
+    /// Not before this says so, and always from then on. It is only asked
+    /// again once there are entities of a new kind (a new
+    /// [`Archetype`](crate::archetype::Archetype)), so it costs nothing.
+    Once(fn(&World) -> bool),
+}
+
+/// A system that may run.
+#[derive(Clone, Copy)]
+struct Step {
+    index: usize,
+    when: Option<fn(&World) -> bool>,
+    /// Whether it, or a set it is in, has conditions.
+    conditions: bool,
+    applies: bool,
 }
 
 /// Runs the schedule using a single thread.
@@ -54,7 +68,11 @@ pub struct SingleThreadedExecutor {
     /// Tells by its [`path`](crate::system::System::path) whether a system runs.
     choose: Option<fn(&'static str) -> Wanted>,
     /// The systems that may run, in order.
-    wanted: Vec<(usize, Option<fn(&World) -> bool>)>,
+    wanted: Vec<Step>,
+    /// The systems that don't run yet (see [`Wanted::Once`]).
+    asleep: Vec<(Step, fn(&World) -> bool)>,
+    /// How many archetypes there were when those were last asked about.
+    archetypes: usize,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -66,11 +84,21 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
         self.wanted.clear();
+        self.asleep.clear();
+        self.archetypes = 0;
         for (index, system) in schedule.systems.iter().enumerate() {
+            let step = |when| Step {
+                index,
+                when,
+                conditions: !schedule.system_conditions[index].is_empty()
+                    || !schedule.sets_with_conditions_of_systems[index].is_clear(),
+                applies: is_apply_deferred(&*system.system),
+            };
             match self.choose.map_or(Wanted::Yes, |choose| choose(system.system.path())) {
-                Wanted::Yes => self.wanted.push((index, None)),
+                Wanted::Yes => self.wanted.push(step(None)),
                 Wanted::No => {}
-                Wanted::While(when) => self.wanted.push((index, Some(when))),
+                Wanted::While(when) => self.wanted.push(step(Some(when))),
+                Wanted::Once(when) => self.asleep.push((step(None), when)),
             }
         }
     }
@@ -96,9 +124,17 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
-        for at in 0..self.wanted.len() {
-            let (system_index, when) = self.wanted[at];
+        self.wake(world, 0);
+
+        let mut next = 0;
+        while let Some(&Step { index: system_index, when, conditions, applies }) =
+            self.wanted.get(next)
+        {
+            next += 1;
             if when.is_some_and(|when| !when(world)) {
+                continue;
+            }
+            if applies && self.unapplied_systems.is_clear() {
                 continue;
             }
             let system = &mut schedule.systems[system_index].system;
@@ -109,39 +145,44 @@ impl SystemExecutor for SingleThreadedExecutor {
             let should_run_span = info_span!("check_conditions", name = name.to_string()).entered();
 
             let mut should_run = !self.completed_systems.contains(system_index);
-            for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
-                if self.evaluated_sets.contains(set_idx) {
-                    continue;
+            if conditions {
+                for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
+                    if self.evaluated_sets.contains(set_idx) {
+                        continue;
+                    }
+
+                    // evaluate system set's conditions
+                    let set_conditions_met = evaluate_and_fold_conditions(
+                        &mut schedule.set_conditions[set_idx],
+                        world,
+                        error_handler,
+                        system,
+                        true,
+                    );
+
+                    if !set_conditions_met {
+                        self.completed_systems
+                            .union_with(&schedule.systems_in_sets_with_conditions[set_idx]);
+                    }
+
+                    should_run &= set_conditions_met;
+                    self.evaluated_sets.insert(set_idx);
                 }
 
-                // evaluate system set's conditions
-                let set_conditions_met = evaluate_and_fold_conditions(
-                    &mut schedule.set_conditions[set_idx],
+                // evaluate system's conditions
+                let system_conditions_met = evaluate_and_fold_conditions(
+                    &mut schedule.system_conditions[system_index],
                     world,
                     error_handler,
                     system,
-                    true,
+                    false,
                 );
 
-                if !set_conditions_met {
-                    self.completed_systems
-                        .union_with(&schedule.systems_in_sets_with_conditions[set_idx]);
-                }
+                should_run &= system_conditions_met;
 
-                should_run &= set_conditions_met;
-                self.evaluated_sets.insert(set_idx);
+                // system has either been skipped or will run
+                self.completed_systems.insert(system_index);
             }
-
-            // evaluate system's conditions
-            let system_conditions_met = evaluate_and_fold_conditions(
-                &mut schedule.system_conditions[system_index],
-                world,
-                error_handler,
-                system,
-                false,
-            );
-
-            should_run &= system_conditions_met;
 
             #[cfg(feature = "trace")]
             should_run_span.exit();
@@ -151,15 +192,13 @@ impl SystemExecutor for SingleThreadedExecutor {
                 system.refresh_hotpatch();
             }
 
-            // system has either been skipped or will run
-            self.completed_systems.insert(system_index);
-
             if !should_run {
                 continue;
             }
 
-            if is_apply_deferred(&**system) {
+            if applies {
                 self.apply_deferred(schedule, world, error_handler);
+                next += self.wake(world, system_index);
                 continue;
             }
 
@@ -217,6 +256,8 @@ impl SingleThreadedExecutor {
             apply_final_deferred: true,
             choose: None,
             wanted: Vec::new(),
+            asleep: Vec::new(),
+            archetypes: 0,
         }
     }
 
@@ -226,6 +267,28 @@ impl SingleThreadedExecutor {
         let mut executor = Self::new();
         executor.choose = Some(choose);
         executor
+    }
+
+    /// Adds the systems of [`Wanted::Once`] whose time has come, in their places. Tells how many
+    /// of those are before the system `now`.
+    fn wake(&mut self, world: &World, now: usize) -> usize {
+        let archetypes = world.archetypes().len();
+        if self.asleep.is_empty() || archetypes == self.archetypes {
+            return 0;
+        }
+        self.archetypes = archetypes;
+        let Self { asleep, wanted, .. } = self;
+        let mut before = 0;
+        asleep.retain(|(step, when)| {
+            let wake = when(world);
+            if wake {
+                let place = wanted.partition_point(|other| other.index < step.index);
+                wanted.insert(place, *step);
+                before += usize::from(step.index < now);
+            }
+            !wake
+        });
+        before
     }
 
     fn apply_deferred(
@@ -359,5 +422,76 @@ fn handle_unwind_in_run_condition(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SingleThreadedExecutor, Wanted};
+    use crate::prelude::*;
+    use alloc::vec::Vec;
+
+    #[derive(Component)]
+    struct Lamp;
+
+    #[derive(Resource, Default)]
+    struct Ran(Vec<&'static str>);
+
+    fn has_lamp(world: &World) -> bool {
+        let kinds = world.archetypes().component_index();
+        world.components().component_id::<Lamp>().is_some_and(|id| kinds.contains_key(&id))
+    }
+
+    fn first(mut ran: ResMut<Ran>) {
+        ran.0.push("first");
+    }
+
+    fn hang(mut commands: Commands, mut hung: Local<bool>, runs: Res<Runs>) {
+        if runs.0 == 2 && !*hung {
+            *hung = true;
+            commands.spawn(Lamp);
+        }
+    }
+
+    fn shine(mut ran: ResMut<Ran>) {
+        ran.0.push("shine");
+    }
+
+    fn last(mut ran: ResMut<Ran>) {
+        ran.0.push("last");
+    }
+
+    #[derive(Resource)]
+    struct Runs(u32);
+
+    #[test]
+    fn a_system_sleeps_until_it_is_wanted_once() {
+        let mut world = World::new();
+        world.init_resource::<Ran>();
+        let mut schedule = Schedule::default();
+        // One before the commands are applied, one after.
+        let choose = |path: &'static str| match path.rsplit("::").next() {
+            Some("first" | "shine") => Wanted::Once(has_lamp),
+            Some("unused") => Wanted::No,
+            _ => Wanted::Yes,
+        };
+        fn unused() {
+            unreachable!();
+        }
+        schedule.set_executor(SingleThreadedExecutor::choosing(choose));
+        schedule.add_systems((first, hang, shine, last, unused).chain());
+        fn run(schedule: &mut Schedule, world: &mut World, runs: u32) -> Vec<&'static str> {
+            world.insert_resource(Runs(runs));
+            schedule.run(world);
+            core::mem::take(&mut world.resource_mut::<Ran>().0)
+        }
+        assert_eq!(run(&mut schedule, &mut world, 1), ["last"]);
+        // Woken by the commands in the middle: what already passed waits for the next run, and
+        // nothing runs twice.
+        assert_eq!(run(&mut schedule, &mut world, 2), ["shine", "last"]);
+        assert_eq!(run(&mut schedule, &mut world, 3), ["first", "shine", "last"]);
+        let lamp = world.query_filtered::<Entity, With<Lamp>>().single(&world).unwrap();
+        world.despawn(lamp);
+        assert_eq!(run(&mut schedule, &mut world, 4), ["first", "shine", "last"]);
     }
 }

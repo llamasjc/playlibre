@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::beat::Beat;
 use crate::part_changes::{self, PartChanges};
 use bevy::app::MainScheduleOrder;
 use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
@@ -15,6 +16,7 @@ use playlibre_instance::{
 };
 use playlibre_script::{MouseLock, SharedTree};
 
+use crate::view_effects::Air;
 use crate::{CharacterInput, LogEntry, PlaySession};
 
 /// The world being shown, plus the play session when one is running.
@@ -272,10 +274,10 @@ const DETAIL_FLOOR: f32 = 600.0;
 
 /// How many parts are brought into view in one frame, nearest first.
 const SPAWN_BUDGET: usize = 1500;
-/// Frames the rolling look takes to go through the whole workspace.
-const ROLL_FRAMES: usize = 30;
-/// Frames the slower look takes, which checks each part against the tree.
-const CHECK_FRAMES: usize = 600;
+/// Sixtieths of a second the rolling look takes to go through the whole workspace.
+const ROLL_BEATS: usize = 30;
+/// Sixtieths of a second the slower look takes, which checks each part against the tree.
+const CHECK_BEATS: usize = 600;
 /// How far the camera moves in a frame, in studs, to count as a jump.
 const JUMP: f32 = 64.0;
 const MOVING_FRAMES: u64 = 60;
@@ -618,11 +620,26 @@ impl Plugin for EnginePlugin {
             .init_resource::<crate::between::Motion>()
             .init_resource::<crate::between::Stepped>()
             .configure_sets(Update, (EngineSet::Input, EngineSet::Simulate, EngineSet::Sync).chain())
+            .init_resource::<crate::beat::Beat>()
+            .add_systems(PreUpdate, crate::beat::count_frame)
+            .init_schedule(Upkeep)
+            .add_systems(First, run_upkeep.after(bevy::time::TimeSystems))
             .add_systems(Update, step_session.in_set(EngineSet::Simulate))
             .add_systems(
                 Update,
                 (sync_parts, blend_moving, crate::between::start_glides).chain().in_set(EngineSet::Sync),
             );
+    }
+}
+
+/// What has to be looked after now and then but not in every frame: it runs 60 times a second at
+/// most, at the start of a frame.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Upkeep;
+
+fn run_upkeep(world: &mut World) {
+    if world.resource::<crate::beat::Beat>().due() {
+        world.run_schedule(Upkeep);
     }
 }
 
@@ -891,6 +908,7 @@ fn sync_parts(
     quality: Option<Res<GraphicsQuality>>,
     mut dress: Dress,
     mut motion: ResMut<crate::between::Motion>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::copying();
     let mut tree = engine.tree.borrow_mut();
@@ -1104,8 +1122,13 @@ fn sync_parts(
     if sync.roll_at >= count {
         sync.roll_at = 0;
     }
-    let looked =
-        if whole { 0..count } else { sync.roll_at..(sync.roll_at + count / ROLL_FRAMES + 1).min(count) };
+    let looked = if whole {
+        0..count
+    } else if beat.due() {
+        sync.roll_at..(sync.roll_at + count / ROLL_BEATS + 1).min(count)
+    } else {
+        sync.roll_at..sync.roll_at
+    };
     sync.roll_at = looked.end;
     let mut fresh: Vec<(f32, InstanceId)> = Vec::new();
     if limited || whole {
@@ -1150,19 +1173,19 @@ fn sync_parts(
 
     // To be sure the logs left nothing out, each part is also held against
     // the tree now and then.
-    if !whole {
+    if !whole && beat.due() {
         if sync.check_at >= count {
             sync.check_at = 0;
             sync.miscounted = tree.descendants_of_class(tree.workspace(), ClassKind::Part).len() != count;
         }
-        let end = (sync.check_at + count / CHECK_FRAMES + 1).min(count);
+        let end = (sync.check_at + count / CHECK_BEATS + 1).min(count);
         for id in &sync.spots.ids[sync.check_at..end] {
             if seen.get(id).is_some_and(|s| s.revision != tree.revision(*id).unwrap_or(0)) {
                 work.push(*id);
             }
         }
         sync.check_at = end;
-    } else {
+    } else if whole {
         sync.miscounted = false;
     }
     sync.arranged_epoch = tree.arranged_epoch();
@@ -1873,7 +1896,7 @@ fn make_sized_texture(size: u32, shade: impl Fn(f32, f32) -> f32) -> Image {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 4,
+        anisotropy_clamp: crate::pictures::slant_samples(),
         ..default()
     });
     image
@@ -2109,7 +2132,18 @@ impl CameraRig {
     }
 }
 
-fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>) {
+fn setup_scene(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    card: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+) {
+    if card.is_some_and(|card| {
+        let kind = format!("{:?}", card.device_type);
+        kind == "Cpu" || slow_card(&card.name, kind == "IntegratedGpu")
+    }) {
+        crate::pictures::use_few_slant_samples();
+    }
     // Parts are unit meshes scaled by their Size.
     commands.insert_resource(PartMeshes {
         block: meshes.add(block_mesh()),
@@ -2157,6 +2191,8 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
             ..default()
         }
         .build(),
+        // Its size carries ShadowSoftness to the shader (see shadows.wesl).
+        bevy::light::SunDisk { angular_size: 0.0, intensity: 0.0 },
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     if !WEBGL {
@@ -2206,8 +2242,6 @@ pub struct GraphicsQuality {
     since_drop: f32,
     since_climb: Option<f32>,
     retry: f32,
-    /// Automatic turned edge smoothing off; it stays off until a manual pick.
-    smoothing_dropped: bool,
     look: Option<u8>,
     applied: Option<(u8, bool)>,
     upscaled: bool,
@@ -2250,7 +2284,6 @@ impl GraphicsQuality {
             since_drop: 0.0,
             since_climb: None,
             retry: Self::RETRY,
-            smoothing_dropped: false,
             look: None,
             applied: None,
             upscaled: false,
@@ -2308,6 +2341,7 @@ impl GraphicsQuality {
     /// most, stay off unless a level of 8 or more is picked.
     pub fn phone(mut self) -> Self {
         self.phone = true;
+        crate::pictures::use_few_slant_samples();
         if self.auto {
             self.level = self.level.min(Self::PHONE_START);
             self.ceiling = Self::PHONE_TOP;
@@ -2501,6 +2535,11 @@ impl GraphicsQuality {
         }
     }
 
+    /// Whether shadow edges can be spread as wide as ShadowSoftness asks.
+    pub fn soft_edges(&self) -> bool {
+        !self.phone && self.look() >= 7
+    }
+
     /// How far the sun's shadows reach, in studs. A phone or tablet draws
     /// every part again into its one shadow map, so it keeps that to the
     /// parts near the player, where shadows show most.
@@ -2541,9 +2580,11 @@ impl GraphicsQuality {
         if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
     }
 
-    /// Whether edges are smoothed (MSAA).
+    /// Whether edges are smoothed. On a computer that goes down to the
+    /// lowest level automatic drops to: it costs far less than what the
+    /// levels above add, and jagged edges show more than any of it.
     pub fn smoothing(&self) -> bool {
-        self.look() >= if self.phone { 8 } else { 4 } && !self.smoothing_dropped
+        self.look() >= if self.phone { 8 } else { Self::LOOK_FLOOR }
     }
 
     fn look(&self) -> u8 {
@@ -2551,9 +2592,10 @@ impl GraphicsQuality {
     }
 
     /// Whether edges are smoothed with MSAA, which draws each pixel four
-    /// times; below level 8 they are smoothed after drawing (FXAA) instead.
+    /// times; otherwise they are smoothed after drawing (see
+    /// [`crate::finish`]).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion() && !self.temporal()
+        self.look() >= 8 && !self.ambient_occlusion() && !self.temporal()
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2736,9 +2778,6 @@ fn auto_quality(
     if quality.applied == Some((look, upscaled)) {
         return;
     }
-    if quality.auto && look < 4 {
-        quality.smoothing_dropped = true;
-    }
     quality.applied = Some((look, upscaled));
     LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let oit = quality.sorted_glass()
@@ -2862,7 +2901,7 @@ const NIGHT_HORIZON: Vec3 = Vec3::new(0.1, 0.15, 0.28);
 /// Moonlight: a cool white. Only a hint of blue: games colour their own
 /// nights (Ambient, colour corrections), and a strong blue here on top of
 /// theirs turned every colour navy or grey.
-const MOONLIGHT: Vec3 = Vec3::new(0.9, 0.94, 1.0);
+pub(crate) const MOONLIGHT: Vec3 = Vec3::new(0.9, 0.94, 1.0);
 /// How bright the full moon lights the world, against the sun's 10,000:
 /// enough to see everything by, still clearly night.
 const MOON_LUX: f32 = 1600.0;
@@ -2937,19 +2976,22 @@ fn sky_reflection(
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_lighting(
     engine: NonSend<EngineState>,
-    mut sun: Query<(&mut DirectionalLight, &mut Transform), (With<Sun>, Without<SkyFill>)>,
+    mut sun: Query<
+        (&mut DirectionalLight, &mut Transform, &mut bevy::light::SunDisk),
+        (With<Sun>, Without<SkyFill>),
+    >,
     mut fill: Query<&mut DirectionalLight, (With<SkyFill>, Without<Sun>)>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut fogs: Query<&mut bevy::pbr::DistanceFog>,
     mut cameras: Query<(Entity, Option<&mut bevy::light::EnvironmentMapLight>), With<CameraRig>>,
-    lenses: Query<&Projection, With<CameraRig>>,
+    lenses: Query<(&Projection, &Transform), (With<CameraRig>, Without<Sun>)>,
     mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
     mut reflected: Local<Reflection>,
     quality: Option<Res<GraphicsQuality>>,
 ) {
-    let (shadows, shift_top, shift_bottom, specular) = {
+    let (shadows, shift_top, shift_bottom, specular, sky_share, softness) = {
         let tree = engine.tree.borrow();
         let lighting = tree.service(ClassKind::Lighting);
         let extra = |name: &str| lighting.and_then(|l| tree.get_extra(l, name).ok().flatten());
@@ -2957,14 +2999,17 @@ fn update_lighting(
             Some(playlibre_instance::PropertyValue::Color3(c)) => Vec3::new(c.r, c.g, c.b),
             _ => Vec3::ZERO,
         };
+        let number = |name: &str| match extra(name) {
+            Some(playlibre_instance::PropertyValue::Number(n)) => Some(n as f32),
+            _ => None,
+        };
         (
             !matches!(extra("GlobalShadows"), Some(playlibre_instance::PropertyValue::Bool(false))),
             shift("ColorShift_Top"),
             shift("ColorShift_Bottom"),
-            match extra("EnvironmentSpecularScale") {
-                Some(playlibre_instance::PropertyValue::Number(n)) => n.clamp(0.0, 1.0) as f32,
-                _ => 1.0,
-            },
+            number("EnvironmentSpecularScale").unwrap_or(1.0).clamp(0.0, 1.0),
+            number("EnvironmentDiffuseScale").unwrap_or(0.0).clamp(0.0, 1.0),
+            number("ShadowSoftness").unwrap_or(USUAL_SOFTNESS),
         )
     };
     let (clock, brightness, tint, exposure, fog, haze, streaming) = {
@@ -2995,23 +3040,24 @@ fn update_lighting(
                 read(Property::FogStart).unwrap_or(0.0),
                 read(Property::FogEnd).unwrap_or(100_000.0),
             ),
-            atmosphere.map(|a| atmosphere_fog(&tree, a)),
+            atmosphere.map(|a| Air::of(&tree, a)),
             f32::INFINITY,
         )
     };
     let edge = lenses
         .iter()
-        .filter_map(|p| match p {
+        .filter_map(|(p, _)| match p {
             Projection::Perspective(p) => Some(p.far),
             _ => None,
         })
         .fold(streaming, f32::min);
     let look = sky_at(clock, brightness);
-    let (dir, sun_colour, sky) = (look.light_dir, look.light_colour, look.horizon);
+    let (dir, sun_colour) = (look.light_dir, look.light_colour);
+    let sky = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight));
     // Exposure brightens (or darkens) everything, a stop at a time.
     let exposure = 2f32.powf(exposure) * SCENE_LIGHT;
     let illuminance = look.illuminance * exposure;
-    let tint = night_ambient(tint.0, tint.1, look.daylight);
+    let tint = with_sky(night_ambient(tint.0, tint.1, look.daylight), &look, sky_share);
     // The ambient colour lights every face the same, as in the reference
     // platform: a game that keeps Ambient bright has bright nights. 0.5 grey
     // is the normal amount; coloured ambient tints the shadows.
@@ -3046,25 +3092,25 @@ fn update_lighting(
     let fog_end = fog_end.max(fog_start + 0.01);
     // An atmosphere in Lighting replaces the fog with haze that thickens
     // with distance.
-    let horizon = look.horizon.to_srgba();
+    let horizon = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight)).to_srgba();
+    let glare = haze.map_or(0.0, |air| air.glow()) * look.daylight;
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dim moonlit
         // grey at night (a bright haze at night washes the world out, a
         // black one hides everything far off).
-        Some((colour, density)) => {
-            let lit = 0.3 + 0.7 * look.daylight;
-            let night = 1.0 - look.daylight;
-            let tone = |c: f32, m: f32| c * lit * (1.0 + (m - 1.0) * night);
+        Some(air) => {
+            // Looking away from the sun, the air takes on the Decay colour.
+            let ahead = lenses.iter().next().map_or(Vec3::NEG_Z, |(_, eye)| *eye.forward());
+            let colour = air.towards(ahead, sun_direction(clock)).lit(look.daylight);
+            // The farther Offset is up, the less of the sky far things take
+            // on, so they stand out against it.
+            let own = 0.5 + 0.5 * air.offset;
             let colour = playlibre_instance::Color3::new(
-                tone(colour.r, MOONLIGHT.x),
-                tone(colour.g, MOONLIGHT.y),
-                tone(colour.b, MOONLIGHT.z),
+                horizon.red + (colour.r - horizon.red) * own,
+                horizon.green + (colour.g - horizon.green) * own,
+                horizon.blue + (colour.b - horizon.blue) * own,
             );
-            let colour = playlibre_instance::Color3::new(
-                (colour.r + horizon.red) * 0.5,
-                (colour.g + horizon.green) * 0.5,
-                (colour.b + horizon.blue) * 0.5,
-            );
+            let density = air.thickness();
             let falloff = if edge.is_finite() && density * edge < EDGE_HAZE {
                 bevy::pbr::FogFalloff::ExponentialSquared { density: EDGE_HAZE.sqrt() / edge }
             } else {
@@ -3103,9 +3149,18 @@ fn update_lighting(
         if f.color != fog_colour {
             f.color = fog_colour;
         }
+        let glare = Color::srgb(1.0, 0.95, 0.85).with_alpha(glare * 0.3);
+        if f.directional_light_color != glare {
+            f.directional_light_color = glare;
+            f.directional_light_exponent = GLARE_WIDTH;
+        }
     }
     let shadows = shadows && quality.as_ref().is_none_or(|q| q.shadows());
-    for (mut light, mut transform) in &mut sun {
+    let edge = if quality.as_ref().is_some_and(|q| q.soft_edges()) { shadow_edge(softness) } else { 0.0 };
+    for (mut light, mut transform, mut disk) in &mut sun {
+        if disk.angular_size != edge {
+            disk.angular_size = edge;
+        }
         if light.shadow_maps_enabled != shadows {
             light.shadow_maps_enabled = shadows;
         }
@@ -3250,6 +3305,42 @@ pub fn night_ambient(
     }
 }
 
+/// The ambient light with the sky's own added: EnvironmentDiffuseScale
+/// (`share`, 0 to 1) says how much, and it follows the sky's colour through
+/// the day.
+pub fn with_sky(
+    ambient: playlibre_instance::Color3,
+    look: &DayLight,
+    share: f32,
+) -> playlibre_instance::Color3 {
+    if share <= 0.0 {
+        return ambient;
+    }
+    let rgb = |c: Color| c.to_srgba().to_vec3();
+    let sky = (rgb(look.zenith) + rgb(look.horizon)) / 2.0;
+    // Half of what reaches a surface has bounced off the ground first, which
+    // takes the blue out of it.
+    let grey = Vec3::splat(sky.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
+    let add = sky.lerp(grey, 0.5) * SKY_AMBIENT * share;
+    playlibre_instance::Color3::new(ambient.r + add.x, ambient.g + add.y, ambient.b + add.z)
+}
+
+/// The most ambient light the sky adds, where 0.5 is a place's usual ambient.
+const SKY_AMBIENT: f32 = 0.4;
+
+/// ShadowSoftness when a place doesn't say.
+const USUAL_SOFTNESS: f32 = 0.2;
+
+/// How far a shadow's edge is spread, in studs, for a ShadowSoftness. Up to
+/// the usual 0.2 it is 0, for the usual filter; near 0 it is below 0, for a
+/// sharp edge.
+pub fn shadow_edge(softness: f32) -> f32 {
+    if softness <= 0.05 { -1.0 } else { (softness.min(1.0) - USUAL_SOFTNESS).max(0.0) * 1.25 }
+}
+
+/// How narrow the glare round the sun is.
+pub(crate) const GLARE_WIDTH: f32 = 8.0;
+
 const EDGE_FADE: f32 = 0.35;
 const EDGE_HAZE: f32 = 3.5;
 
@@ -3262,17 +3353,6 @@ const SKY_FILL: f32 = if WEBGL { 0.0 } else { 0.35 };
 
 /// How much of the outdoor ambient is left at midnight.
 const NIGHT_OUTDOOR: f32 = 0.55;
-
-/// An atmosphere's haze: its colour and how fast it thickens (per stud).
-pub fn atmosphere_fog(tree: &InstanceTree, atmosphere: InstanceId) -> (playlibre_instance::Color3, f32) {
-    let n = |p, d: f64| tree.get_number(atmosphere, p).unwrap_or(d) as f32;
-    let density = n(Property::Density, 0.395).clamp(0.0, 1.0) * 0.004
-        + n(Property::Haze, 0.0).clamp(0.0, 10.0) * 0.0015;
-    let colour = tree
-        .get_color(atmosphere, Property::Color)
-        .unwrap_or(playlibre_instance::Color3::new(0.78, 0.78, 0.78));
-    (colour, density)
-}
 
 const NEON_GLOW: f32 = 3.0;
 
@@ -3622,11 +3702,10 @@ fn model_detail(
     cameras: Query<&GlobalTransform, MainCamera>,
     mut changes: ResMut<PartChanges>,
     mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), crate::clusters::Parts>,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) || files.is_empty() {
+    if !beat.every(10) || files.is_empty() {
         return;
     }
     let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
@@ -3681,11 +3760,10 @@ fn shadow_twins(
     mut changes: ResMut<PartChanges>,
     parts: Query<TwinPart, crate::clusters::Parts>,
     mut twins: Query<&mut Mesh3d, (With<ChildOf>, Without<PartLink>)>,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) {
+    if !beat.every(10) {
         return;
     }
     // (Only parts with a model, or that had one, have or need a twin.)
@@ -3754,11 +3832,10 @@ fn shape_detail(
         DetailedShape,
         (With<PartLink>, Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen),
     >,
-    mut frame: Local<u32>,
+    beat: Res<Beat>,
 ) {
     let _timed = TimedSync::dressing();
-    *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(10) {
+    if !beat.every(10) {
         return;
     }
     let Some((eye, lens)) = cameras.iter().next() else {
@@ -4188,7 +4265,8 @@ fn forward_keys(
     for (name, pressed) in std::mem::take(&mut screen.presses) {
         session.press_touch_button(&name, pressed);
     }
-    screen.buttons = session.touch_buttons();
+    // (Only drawn for fingers.)
+    screen.buttons = if phone || touch.touched { session.touch_buttons() } else { Vec::new() };
     if let Some(strength) = session.take_vibration() {
         *vibrating = strength > 0.0;
         screen.vibration = Some(strength);
@@ -4214,13 +4292,14 @@ fn forward_keys(
     }
     session.touch_tick(now);
     // (Asked in Luau, which takes longer than the rest of this together.)
-    if asked_again(&mut asked.1, now) {
+    let ask = asked_again(&mut asked.1, now);
+    if ask {
         screen.controls_hidden = !session.touch_controls_shown();
     }
     screen.jump_hidden = !session.can_jump();
     // A controller's buttons stand in for the mouse button and keys.
     let pads = || gamepads.iter().map(|(_, p)| p).filter(|_| !in_menu.0);
-    gui_navigation(session, &capture, &keys, pads(), &mut stick_was);
+    gui_navigation(session, &capture, &keys, pads(), &mut stick_was, ask);
     let pad = crate::devices::read_pads(pads());
     for (key, down) in crate::devices::pad_buttons(pads()) {
         if down {
@@ -4315,9 +4394,16 @@ fn gui_navigation<'a>(
     keys: &ButtonInput<KeyCode>,
     gamepads: impl IntoIterator<Item = &'a Gamepad>,
     stick_was: &mut Option<crate::devices::NavDirection>,
+    ask: bool,
 ) {
     let nav = crate::devices::read_nav(gamepads);
     let keyboard = !capture.keyboard;
+    let pushed = nav.step.is_some() || nav.stick.is_some() || nav.press || nav.back || nav.toggle;
+    if !ask && !pushed && keys.get_just_pressed().next().is_none() {
+        // Nothing to move with: what is selected only matters to the arrow keys.
+        *stick_was = None;
+        return;
+    }
     if session.gui_selected().is_some() {
         // The stick moves once each time it's pushed a new way.
         let mut way = nav.step.or(nav.stick.filter(|w| *stick_was != Some(*w)));
@@ -5451,8 +5537,9 @@ struct DecalSync {
     fade: (u32, Option<InstanceId>),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
-    /// Those, and the parts they are on.
-    watched: FastSet<InstanceId>,
+    /// Those and the parts they are on, each with which of `ids` to look at
+    /// again when it changes.
+    watched: FastMap<InstanceId, Vec<u32>>,
     /// The models that clothes are on.
     clothed: FastSet<InstanceId>,
 }
@@ -5475,13 +5562,16 @@ impl DecalSync {
         self.ids.extend(Self::decals(tree));
         self.watched.clear();
         self.clothed.clear();
-        for &id in &self.ids {
-            self.watched.insert(id);
+        for (at, &id) in self.ids.iter().enumerate() {
+            let at = at as u32;
+            self.watched.entry(id).or_default().push(at);
             let Some(on) = tree.parent(id).ok().flatten() else { continue };
-            self.watched.insert(on);
+            self.watched.entry(on).or_default().push(at);
             // (Clothes are drawn on the parts next to them.)
             if crate::clothes::Layer::of(tree, id).is_some() {
-                self.watched.extend(tree.children(on).into_iter().flatten());
+                for beside in tree.children(on).into_iter().flatten() {
+                    self.watched.entry(*beside).or_default().push(at);
+                }
                 self.clothed.insert(on);
             }
         }
@@ -5496,7 +5586,7 @@ impl DecalSync {
         let (epoch, arranged) = tree.arranged_since(self.arranged);
         epoch != self.arranged_epoch
             || arranged.iter().any(|id| {
-                self.watched.contains(id)
+                self.watched.contains_key(id)
                     || tree.parent(*id).ok().flatten().is_some_and(|on| self.clothed.contains(&on))
             })
             || !Self::decals(tree).eq(self.ids.iter().copied())
@@ -5540,17 +5630,23 @@ fn sync_decals(
         || sync.arranged_again(&tree)
         || sync.fade != fade
         || forget != crate::pictures::Forget::Nothing;
-    let mut touched: FastSet<InstanceId> =
-        if full { FastSet::default() } else { tree.touched_since(sync.read).1.iter().copied().collect() };
+    // Which decals to look at.
+    let mut due: Vec<u32> = Vec::new();
     if full {
         pictures.waiting.clear();
-    } else if arrived {
-        touched.extend(pictures.waiting.drain());
+    } else {
+        let (_, touched) = tree.touched_since(sync.read);
+        due.extend(touched.iter().filter_map(|id| sync.watched.get(id)).flatten());
+        if arrived {
+            due.extend(pictures.waiting.drain().filter_map(|id| sync.watched.get(&id)).flatten());
+        }
+        due.sort_unstable();
+        due.dedup();
     }
     sync.read = tree.touched_len();
     sync.arranged = tree.arranged_len();
     sync.structure = tree.workspace_structure();
-    if !full && !touched.iter().any(|id| sync.watched.contains(id)) {
+    if !full && due.is_empty() {
         return;
     }
     if full {
@@ -5559,6 +5655,7 @@ fn sync_decals(
         sync.arranged_epoch = tree.arranged_epoch();
         sync.fade = fade;
         sync.look_for(&tree);
+        due.extend(0..sync.ids.len() as u32);
     }
 
     let see_through = |part: InstanceId| {
@@ -5583,7 +5680,7 @@ fn sync_decals(
     };
     // Each decal looked at, and how it should be drawn (None: not at all).
     let mut wanted: FastMap<(InstanceId, u8), Option<(Transform, DecalLook)>> = FastMap::default();
-    for &id in &sync.ids {
+    for id in due.into_iter().map(|at| sync.ids[at as usize]) {
         let part = tree.parent(id).ok().flatten();
         if let Some(layer) = crate::clothes::Layer::of(&tree, id) {
             // Clothes: their picture cut up over the model's body parts.
@@ -5593,9 +5690,6 @@ fn sync_decals(
                 .filter_map(|l| Some((l, tree.find_first_child(model, l.name()).ok().flatten()?)))
                 .filter(|(_, p)| tree.class(*p).is_ok_and(|c| c.is_physical()))
                 .collect();
-            if !full && !touched.contains(&id) && !limbs.iter().any(|(_, p)| touched.contains(p)) {
-                continue;
-            }
             let picture = layer.picture(&tree, id);
             let tint = crate::clothes::Layer::tint(&tree, id);
             for (limb, p) in limbs {
@@ -5629,9 +5723,6 @@ fn sync_decals(
                 })();
                 wanted.insert((id, limb as u8), look);
             }
-            continue;
-        }
-        if !full && !touched.contains(&id) && !part.is_some_and(|p| touched.contains(&p)) {
             continue;
         }
         let look = (|| {
@@ -6377,7 +6468,25 @@ mod tests {
         assert!(mid.smoothing() && !mid.msaa());
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
-        assert!(!GraphicsQuality::new(false, 3).smoothing());
+        assert!(!GraphicsQuality::new(false, 2).smoothing());
+    }
+
+    /// Automatic settles at level 3 on most computers, aiming as high as it
+    /// does: edges stay smooth there.
+    #[test]
+    fn automatic_never_leaves_edges_jagged_on_a_computer() {
+        for weak in [false, true] {
+            let mut q = GraphicsQuality::default();
+            if weak {
+                q.weak_card();
+            }
+            q.set_target(COMPUTER_FPS);
+            for _ in 0..20_000 {
+                q.frame(1.0 / 120.0);
+                assert!(q.smoothing(), "level {}", q.look());
+            }
+            assert_eq!(q.look(), 3);
+        }
     }
 
     #[test]

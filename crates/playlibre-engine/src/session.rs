@@ -167,8 +167,8 @@ pub struct Blast {
 
 /// How long an explosion's flash lasts, in seconds.
 pub const BLAST_TIME: f32 = 0.6;
-/// Destroyed instances are freed once every this many steps (see
-/// `PlaySession::tidy`).
+/// Destroyed instances are freed once every this many of a 60th of a
+/// second (see `PlaySession::tidy`).
 const TIDY_EVERY: u32 = 300;
 /// How many of those steps share the work of finding them (the first ones),
 /// and how many that of freeing them (the last ones).
@@ -388,6 +388,8 @@ pub struct PlaySession {
     pub(crate) log: Vec<LogEntry>,
     pub(crate) shared_log: Vec<LogEntry>,
     pub(crate) server_log: Vec<LogEntry>,
+    /// Whether a finger was ever on the screen.
+    fingers: bool,
     pub(crate) sees_server_log: bool,
     /// Explosions that have already gone off.
     pub(crate) exploded: std::collections::HashSet<InstanceId>,
@@ -397,6 +399,10 @@ pub struct PlaySession {
     /// destroyed instances were looked for, and those found (see
     /// [`tidy`](Self::tidy)).
     tidy_steps: u32,
+    beat: crate::beat::Beat,
+    /// What scripts want of the mouse, as last asked, and at which beat.
+    mouse_asked: std::cell::Cell<Option<(u32, playlibre_script::MouseBehavior)>>,
+    icon_asked: std::cell::RefCell<Option<(u32, Option<String>)>>,
     tidied_to: usize,
     pub(crate) changes: Vec<playlibre_instance::Change>,
     doomed: Vec<InstanceId>,
@@ -487,9 +493,13 @@ impl PlaySession {
             log: Vec::new(),
             shared_log: Vec::new(),
             server_log: Vec::new(),
+            fingers: false,
             sees_server_log: false,
             exploded: Default::default(),
             died: Default::default(),
+            beat: crate::beat::Beat::default(),
+            mouse_asked: std::cell::Cell::new(None),
+            icon_asked: std::cell::RefCell::new(None),
             tidy_steps: 0,
             tidied_to: 0,
             changes: Vec::new(),
@@ -1752,6 +1762,7 @@ impl PlaySession {
 
     /// Passes a finger on the screen to scripts (see [`playlibre_script::Runtime::touch`]).
     pub fn touch(&mut self, touch: crate::devices::ScreenTouch, time: f64) {
+        self.fingers = true;
         let errors = self.runtime.touch(touch.id, touch.phase, touch.x, touch.y, touch.processed, time);
         self.collect(errors);
     }
@@ -1764,6 +1775,9 @@ impl PlaySession {
 
     /// Lets scripts' long presses see time pass.
     pub fn touch_tick(&mut self, time: f64) {
+        if !self.fingers {
+            return;
+        }
         let errors = self.runtime.touch_tick(time);
         self.collect(errors);
     }
@@ -1986,14 +2000,27 @@ impl PlaySession {
         self.runtime.take_rumble()
     }
 
+    /// (Asked in Luau, which takes a while: 60 times a second is enough.)
     pub fn mouse_behavior(&self) -> playlibre_script::MouseBehavior {
-        self.runtime.mouse_behavior()
+        let now = self.beat.count();
+        if let Some((_, last)) = self.mouse_asked.get().filter(|(at, _)| *at == now) {
+            return last;
+        }
+        let asked = self.runtime.mouse_behavior();
+        self.mouse_asked.set(Some((now, asked)));
+        asked
     }
 
     /// The picture the mouse pointer is drawn as, if a script asked for one
     /// (see [`playlibre_script::ScriptRuntime::mouse_icon`]).
+    /// Asked 60 times a second.
     pub fn mouse_icon(&self) -> Option<String> {
-        self.runtime.mouse_icon()
+        let now = self.beat.count();
+        let mut asked = self.icon_asked.borrow_mut();
+        if asked.as_ref().is_none_or(|(at, _)| *at != now) {
+            *asked = Some((now, self.runtime.mouse_icon()));
+        }
+        asked.as_ref().and_then(|(_, icon)| icon.clone())
     }
 
     /// The GUI object a controller has selected (the GUI service's
@@ -2166,7 +2193,10 @@ impl PlaySession {
     }
 
     fn step_game(&mut self, dt: f32, mut input: CharacterInput) {
-        self.tidy();
+        self.beat.frame(f64::from(dt));
+        if self.beat.due() {
+            self.tidy();
+        }
         // (Scripts see which way the player walks, flat.)
         let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
         let (walk, jump) = self.runtime.player_controls(flat);

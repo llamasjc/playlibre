@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex};
 use bevy_egui::egui;
 use playlibre_hub::{HubClient, MediaRef};
 
-type Fetched = Arc<Mutex<HashMap<String, Option<(egui::Vec2, Vec<u8>)>>>>;
+/// An icon and its copies at half the size, a quarter and so on: one is
+/// drawn near its own size, or it would come out jagged on a small tile.
+type Sizes = Vec<([usize; 2], Vec<u8>)>;
+type Fetched = Arc<Mutex<HashMap<String, Option<Sizes>>>>;
 
 thread_local! {
-    static TEXTURES: std::cell::RefCell<HashMap<String, Option<egui::TextureHandle>>> =
+    static TEXTURES: std::cell::RefCell<HashMap<(String, usize), egui::TextureHandle>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -20,13 +23,13 @@ fn fetched() -> &'static Fetched {
     FETCHED.get_or_init(Fetched::default)
 }
 
-/// The icon for a game, once it has arrived.
-fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef]) -> Option<egui::TextureHandle> {
+/// The halved copies kept of each icon.
+const COPIES: u32 = 4;
+
+/// The icon for a game, once it has arrived, to draw `pixels` high.
+fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef], pixels: f32) -> Option<egui::TextureHandle> {
     let m = media.iter().find(|m| m.slot == 0)?;
     let key = format!("{game_id}/{}", m.version);
-    if let Some(found) = TEXTURES.with(|t| t.borrow().get(&key).cloned()) {
-        return found;
-    }
     let mut all = fetched().lock().unwrap();
     match all.get(&key) {
         // Still on its way.
@@ -46,10 +49,18 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef]) -> Option<egui::
                 if decoded.is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(15));
                 }
+                let sizes = decoded.map(|icon| {
+                    let mut sizes = vec![icon];
+                    for _ in 0..COPIES {
+                        let (size, rgba) = sizes.last().unwrap();
+                        sizes.push(playlibre_engine::pictures::smaller(*size, rgba.clone(), 1));
+                    }
+                    sizes
+                });
                 let mut all = fetched().lock().unwrap();
-                match decoded {
-                    Some((size, rgba)) => {
-                        all.insert(key2, Some((egui::vec2(size[0] as f32, size[1] as f32), rgba)));
+                match sizes {
+                    Some(sizes) => {
+                        all.insert(key2, Some(sizes));
                     }
                     // Asked for again next time it is drawn.
                     None => {
@@ -60,10 +71,18 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef]) -> Option<egui::
             });
             None
         }
-        Some(Some((size, rgba))) => {
-            let image = egui::ColorImage::from_rgba_unmultiplied([size.x as usize, size.y as usize], rgba);
-            let texture = ctx.load_texture(format!("game-icon:{key}"), image, egui::TextureOptions::LINEAR);
-            TEXTURES.with(|t| t.borrow_mut().insert(key, Some(texture.clone())));
+        Some(Some(sizes)) => {
+            // The smallest that isn't blown up by much.
+            let which = sizes.iter().rposition(|(s, _)| s[1] as f32 >= pixels * 0.85).unwrap_or(0);
+            let (size, rgba) = &sizes[which];
+            let texture = TEXTURES.with_borrow_mut(|t| {
+                let made = t.entry((key, which)).or_insert_with_key(|(key, which)| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(*size, rgba);
+                    let label = format!("game-icon:{key}/{which}");
+                    ctx.load_texture(label, image, egui::TextureOptions::LINEAR)
+                });
+                made.clone()
+            });
             Some(texture)
         }
         Some(None) => None,
@@ -73,7 +92,9 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef]) -> Option<egui::
 /// Paints a game's icon over `rect` (cut to fill it), or its blocks when it
 /// has no icon (or it hasn't arrived yet).
 pub fn paint(painter: &egui::Painter, rect: egui::Rect, game_id: &str, media: &[MediaRef]) {
-    let Some(texture) = icon(painter.ctx(), game_id, media) else {
+    // It covers the rect, so it is as high as the longer side.
+    let pixels = rect.width().max(rect.height()) * painter.ctx().pixels_per_point();
+    let Some(texture) = icon(painter.ctx(), game_id, media, pixels) else {
         crate::menu::paint_blocks(painter, rect, game_id);
         return;
     };

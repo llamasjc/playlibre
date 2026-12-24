@@ -1153,7 +1153,7 @@ pub fn early_prepass_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1180,7 +1180,7 @@ pub fn late_prepass_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1204,7 +1204,7 @@ pub fn main_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        &[current_view.into_inner().retained_view_entity],
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1218,7 +1218,7 @@ pub fn main_build_indirect_parameters(
 /// parameters for multi-draw indirect calls.
 pub(crate) fn run_build_indirect_parameters(
     ctx: &mut RenderContext,
-    retained_view_entity: RetainedViewEntity,
+    retained_view_entities: &[RetainedViewEntity],
     build_indirect_params_bind_groups: Option<&BuildIndirectParametersBindGroups>,
     pipeline_cache: &PipelineCache,
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
@@ -1232,11 +1232,13 @@ pub(crate) fn run_build_indirect_parameters(
     let Some(indirect_parameters_buffers) = indirect_parameters_buffers else {
         return;
     };
-    let Some(view_build_indirect_parameters_uniform_indices) =
-        build_indirect_parameters_uniform_indices.get(&retained_view_entity)
-    else {
+    let views: SmallVec<[_; 4]> = retained_view_entities
+        .iter()
+        .filter_map(|view| build_indirect_parameters_uniform_indices.get(view))
+        .collect();
+    if views.is_empty() {
         return;
-    };
+    }
 
     let command_encoder = ctx.command_encoder();
 
@@ -1290,11 +1292,15 @@ pub(crate) fn run_build_indirect_parameters(
         else {
             continue;
         };
-        let Some(build_indirect_parameters_uniform_index) =
-            view_build_indirect_parameters_uniform_indices.get(phase_type_id)
-        else {
+        // The counts of all batch sets are reset at once, so that has to happen
+        // before the first view and not again between views.
+        let phase_views: SmallVec<[_; 4]> = views
+            .iter()
+            .filter_map(|view| view.get(phase_type_id))
+            .collect();
+        if phase_views.is_empty() {
             continue;
-        };
+        }
 
         // Build indexed indirect parameters.
         if let (
@@ -1316,7 +1322,7 @@ pub(crate) fn run_build_indirect_parameters(
             compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
 
             for indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.indexed
+                phase_views.iter().flat_map(|view| &view.indexed)
             {
                 compute_pass.set_bind_group(
                     0,
@@ -1352,7 +1358,7 @@ pub(crate) fn run_build_indirect_parameters(
             compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
 
             for non_indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.non_indexed
+                phase_views.iter().flat_map(|view| &view.non_indexed)
             {
                 compute_pass.set_bind_group(
                     0,

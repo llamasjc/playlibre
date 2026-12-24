@@ -47,13 +47,25 @@ pub fn raycast(
 /// A ray from `origin` along the unit vector `dir` against one part: how
 /// far along it hits, and the outward normal there.
 pub fn ray_part(tree: &InstanceTree, part: InstanceId, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+    ray_part_within(tree, part, origin, dir, f32::INFINITY)
+}
+
+/// [`ray_part`], which may leave out a hit further along than `most`.
+fn ray_part_within(
+    tree: &InstanceTree,
+    part: InstanceId,
+    origin: Vec3,
+    dir: Vec3,
+    most: f32,
+) -> Option<(f32, Vec3)> {
     let pos = tree.get_vec3(part, Property::Position)?;
     let size = tree.get_vec3(part, Property::Size)?;
     // Most parts a ray is tried on are nowhere near it: when it passes the
     // ball round the part, how the part is turned doesn't matter.
     let to = pos - origin;
     let around = size.length() * 0.5 * 1.001 + 0.01 + to.length() * 1e-4;
-    if to.cross(dir).length() > around || to.dot(dir) < -around {
+    let along = to.dot(dir);
+    if along < -around || along - around > most || to.cross(dir).length() > around {
         return None;
     }
     let shape = match tree.get_enum(part, Property::Shape) {
@@ -1351,7 +1363,8 @@ fn nearest_hit(
     if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) {
         return true;
     }
-    let Some((t, normal)) = ray_part(tree, part, origin, dir) else { return true };
+    let most = best.map_or(reach, |b| b.distance.min(reach));
+    let Some((t, normal)) = ray_part_within(tree, part, origin, dir, most) else { return true };
     // (`keep` last: it may walk up the tree, and few parts are hit at all.)
     if t > reach || best.is_some_and(|b| b.distance <= t) || !keep(part) {
         return true;

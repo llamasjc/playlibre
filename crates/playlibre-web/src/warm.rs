@@ -9,6 +9,11 @@ use playlibre_instance::{
 };
 
 const SETTLED: u32 = 10;
+/// Frames with no new pipelines before the next look is shown. The first
+/// drawing with a look can hold the page up for seconds while the graphics
+/// driver gets its shaders ready, so they are shown one at a time: between
+/// two of them the page still answers, and pressing Play skips the rest.
+const NEXT: u32 = 2;
 
 static PIPELINES: AtomicUsize = AtomicUsize::new(0);
 
@@ -48,6 +53,8 @@ pub enum Warm {
     Cold,
     Warming {
         parts: Vec<InstanceId>,
+        /// Where the first look goes, and the step from each to the next.
+        row: (Vec3, Vec3),
         seen: usize,
         still: u32,
     },
@@ -59,10 +66,16 @@ impl Warm {
         match self {
             Self::Cold => {
                 let Some(eye) = eye.filter(|_| PIPELINES.load(Ordering::Relaxed) > 0) else { return };
-                let parts = place(tree, eye);
-                *self = Self::Warming { parts, seen: PIPELINES.load(Ordering::Relaxed), still: 0 };
+                let side = eye.right() * 2.5;
+                let row = (eye.translation() + eye.forward() * 14.0 - side * 4.0, side);
+                *self = Self::Warming {
+                    parts: Vec::new(),
+                    row,
+                    seen: PIPELINES.load(Ordering::Relaxed),
+                    still: 0,
+                };
             }
-            Self::Warming { seen, still, .. } => {
+            Self::Warming { parts, row, seen, still } => {
                 let now = PIPELINES.load(Ordering::Relaxed);
                 if now != *seen || now == usize::MAX {
                     *seen = now;
@@ -70,7 +83,15 @@ impl Warm {
                 } else {
                     *still += 1;
                 }
-                if *still >= SETTLED {
+                if let Some(look) = LOOKS.get(parts.len()) {
+                    if *still >= NEXT {
+                        *still = 0;
+                        match place(tree, look, row.0 + row.1 * parts.len() as f32) {
+                            Some(part) => parts.push(part),
+                            None => self.end(tree),
+                        }
+                    }
+                } else if *still >= SETTLED {
                     self.end(tree);
                 }
             }
@@ -92,29 +113,25 @@ impl Warm {
     }
 }
 
-fn place(tree: &mut InstanceTree, eye: &GlobalTransform) -> Vec<InstanceId> {
+fn place(
+    tree: &mut InstanceTree,
+    &(material, transparency, shape): &(Material, f64, Shape),
+    at: Vec3,
+) -> Option<InstanceId> {
     let ws = tree.workspace();
-    let ahead = eye.translation() + eye.forward() * 14.0;
-    let side = eye.right();
-    let mut parts = Vec::new();
-    for (i, (material, transparency, shape)) in LOOKS.into_iter().enumerate() {
-        let Ok(id) = tree.create(playlibre_instance::ClassKind::Part, "Warm") else { continue };
-        let at = ahead + side * ((i as f32 - 4.0) * 2.5);
-        let values = [
-            (Property::Position, PropertyValue::Vec3(V3::new(at.x, at.y, at.z))),
-            (Property::Size, PropertyValue::Vec3(V3::new(2.0, 2.0, 2.0))),
-            (Property::Color, PropertyValue::Color3(Color3::new(0.6, 0.6, 0.6))),
-            (Property::Material, PropertyValue::Enum(EnumValue::Material(material))),
-            (Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape))),
-            (Property::Transparency, PropertyValue::Number(transparency)),
-            (Property::Anchored, PropertyValue::Bool(true)),
-        ];
-        for (property, value) in values {
-            let _ = tree.set(id, property, value);
-        }
-        if tree.set_parent(id, Some(ws)).is_ok() {
-            parts.push(id);
-        }
+    let id = tree.create(playlibre_instance::ClassKind::Part, "Warm").ok()?;
+    let values = [
+        (Property::Position, PropertyValue::Vec3(V3::new(at.x, at.y, at.z))),
+        (Property::Size, PropertyValue::Vec3(V3::new(2.0, 2.0, 2.0))),
+        (Property::Color, PropertyValue::Color3(Color3::new(0.6, 0.6, 0.6))),
+        (Property::Material, PropertyValue::Enum(EnumValue::Material(material))),
+        (Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape))),
+        (Property::Transparency, PropertyValue::Number(transparency)),
+        (Property::Anchored, PropertyValue::Bool(true)),
+    ];
+    for (property, value) in values {
+        let _ = tree.set(id, property, value);
     }
-    parts
+    tree.set_parent(id, Some(ws)).ok()?;
+    Some(id)
 }

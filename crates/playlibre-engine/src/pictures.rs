@@ -813,6 +813,24 @@ pub fn full_side(width: u32, height: u32) -> u32 {
     side
 }
 
+/// How many samples along a slanted surface (a floor seen from standing
+/// height) a picture may take: with few, floors turn to mush a little way
+/// off. Only slanted surfaces take more than one, so a graphics card hardly
+/// notices 16; phones and slow cards take 4.
+#[cfg(feature = "view")]
+pub fn slant_samples() -> u16 {
+    SLANT.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "view")]
+static SLANT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(16);
+
+/// Pictures loaded from now on take fewer samples (see [`slant_samples`]).
+#[cfg(feature = "view")]
+pub fn use_few_slant_samples() {
+    SLANT.store(4, Ordering::Relaxed);
+}
+
 #[cfg(feature = "view")]
 pub fn sharp_sampler(repeat: bool) -> ImageSampler {
     let mode = if repeat {
@@ -823,7 +841,7 @@ pub fn sharp_sampler(repeat: bool) -> ImageSampler {
     ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
         address_mode_u: mode,
         address_mode_v: mode,
-        anisotropy_clamp: 8,
+        anisotropy_clamp: slant_samples(),
         ..bevy::image::ImageSamplerDescriptor::linear()
     })
 }
@@ -971,6 +989,16 @@ fn from_light(light: f32) -> u8 {
             .collect()
     });
     table[(light.clamp(0.0, 1.0) * 4095.0).round() as usize]
+}
+
+/// RGBA pixels at half the size each way, `times` over.
+#[cfg(feature = "view")]
+pub fn smaller(mut size: [usize; 2], mut pixels: Vec<u8>, times: u32) -> ([usize; 2], Vec<u8>) {
+    for _ in 0..times {
+        let (half, w, h) = halve(&pixels, size[0] as u32, size[1] as u32);
+        (size, pixels) = ([w as usize, h as usize], half);
+    }
+    (size, pixels)
 }
 
 /// RGBA pixels at half the size each way (an odd last row or column is

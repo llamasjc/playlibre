@@ -3,8 +3,9 @@ import package::render::{
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
-        sample_shadow_map, sample_shadow_map_pcss,
-    }
+        sample_shadow_map, sample_shadow_map_hardware, sample_shadow_map_pcss,
+    },
+    utils::interleaved_gradient_noise,
 };
 
 import bevy_render::{
@@ -175,6 +176,77 @@ fn world_to_directional_light_local(
     return vec4(light_local, depth, 1.0);
 }
 
+/// How many looks at the shadow map a wide soft edge takes.
+const SOFT_EDGE_LOOKS: u32 = 16u;
+
+/// The sun's shadow averaged over a round patch of the surface, `radius`
+/// across its middle. The patch lies in the surface, so one that slopes away
+/// from the sun doesn't shade itself.
+@if(!WEBGL2)
+fn sample_soft_edge(
+    clip_from_world: mat4x4<f32>,
+    light_local: vec3<f32>,
+    array_index: i32,
+    surface_normal: vec3<f32>,
+    radius: f32,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    let flat = orthonormalize(normalize(surface_normal));
+    let flip = vec3(0.5, -0.5, 1.0);
+    let across = (clip_from_world * vec4(flat[0] * radius, 0.0)).xyz * flip;
+    let along = (clip_from_world * vec4(flat[1] * radius, 0.0)).xyz * flip;
+    let turn = PI_2 * interleaved_gradient_noise(frag_coord_xy, 0u);
+    var lit = 0.0;
+    for (var i = 0u; i < SOFT_EDGE_LOOKS; i += 1u) {
+        let out = sqrt((f32(i) + 0.5) / f32(SOFT_EDGE_LOOKS));
+        let angle = turn + f32(i) * 2.3999632;
+        let at = light_local + across * (out * cos(angle)) + along * (out * sin(angle));
+        lit += sample_shadow_map_hardware(at.xy, at.z, array_index);
+    }
+    return lit / f32(SOFT_EDGE_LOOKS);
+}
+
+/// Looks at one of the sun's shadow maps. The sun disk's size stands for how
+/// soft shadow edges are, in studs: below 0 they are sharp, and one too small
+/// to see takes the usual filter.
+fn sample_sun_map(
+    light_id: u32,
+    cascade_index: u32,
+    light_local: vec3<f32>,
+    array_index: i32,
+    surface_normal: vec3<f32>,
+    frag_coord_xy: vec2<f32>,
+) -> f32 {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    let cascade = &(*light).cascades[cascade_index];
+    let texel_size = (*cascade).texel_size;
+
+    @if(!WEBGL2) {
+    let softness = (*light).sun_disk_angular_size;
+    if (softness < 0.0) {
+        return sample_shadow_map_hardware(light_local.xy, light_local.z, array_index);
+    }
+    if (softness > 1.7 * texel_size) {
+        return sample_soft_edge(
+            (*cascade).clip_from_world,
+            light_local,
+            array_index,
+            surface_normal,
+            softness,
+            frag_coord_xy,
+        );
+    }
+    }
+
+    return sample_shadow_map(
+        light_local.xy,
+        light_local.z,
+        array_index,
+        frag_coord_xy,
+        texel_size,
+    );
+}
+
 fn sample_directional_cascade(
     light_id: u32,
     cascade_index: u32,
@@ -210,26 +282,30 @@ fn sample_directional_cascade(
         );
     }
 
-    let shadow = sample_shadow_map(
-        light_local.xy,
-        light_local.z,
-        array_index,
-        frag_coord_xy,
-        texel_size,
+    let shadow = sample_sun_map(
+        light_id, cascade_index, light_local.xyz, array_index, surface_normal, frag_coord_xy
     );
 
-    // PlayLibre: what moves has a map of its own.
-    if (shadow <= 0.0 || any(light_local.xy <= unpack2x16unorm((*cascade).moving.x))
-            || any(light_local.xy >= unpack2x16unorm((*cascade).moving.y))) {
+    // PlayLibre: what moves has a map of its own. (A wide soft edge reaches
+    // out past what casts it.)
+    var reach = 0.0;
+    @if(!WEBGL2) {
+    let map_size = f32(textureDimensions(view_bindings::directional_shadow_textures).x);
+    reach = max((*light).sun_disk_angular_size, 0.0) / (texel_size * map_size);
+    }
+    if (shadow <= 0.0 || (*cascade).moving.y == 0u
+            || any(light_local.xy <= unpack2x16unorm((*cascade).moving.x) - reach)
+            || any(light_local.xy >= unpack2x16unorm((*cascade).moving.y) + reach)) {
         return shadow;
     }
     // Something on its way from one map to the other is in both.
-    return min(shadow, sample_shadow_map(
-        light_local.xy,
-        light_local.z,
+    return min(shadow, sample_sun_map(
+        light_id,
+        cascade_index,
+        light_local.xyz,
         array_index + i32((*light).num_cascades),
+        surface_normal,
         frag_coord_xy,
-        texel_size,
     ));
 }
 

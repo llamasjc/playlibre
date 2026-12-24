@@ -61,6 +61,7 @@ mod viewport_frame;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
+use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
@@ -109,7 +110,9 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         join: Some((title, name)),
         ..Default::default()
     };
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    // Bevy's panic handler would take the place of the one above, and the
+    // page would never hear why the player stopped.
+    app.add_plugins(DefaultPlugins.build().disable::<bevy::app::PanicHandlerPlugin>().set(WindowPlugin {
         primary_window: Some(Window {
             title: "PlayLibre".into(),
             canvas: Some("#game".into()),
@@ -124,6 +127,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     wake::setup(&mut app);
     kept_gui::add(&mut app);
     app.add_plugins(EguiPlugin::default())
+        .insert_resource(RenderErrorHandler(on_render_error))
         .insert_resource(load_graphics())
         .init_resource::<render_scale::RenderScale>()
         .add_systems(
@@ -134,7 +138,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         )
         .insert_non_send(engine)
         .insert_non_send(web)
-        .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin))
+        .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin, wake::PacePlugin))
         .add_systems(Startup, setup_ui_camera)
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
         // Before the frame's news of changed images goes out, or letters
@@ -148,6 +152,12 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     ui_screen::build(&mut app);
     app.run();
     Ok(())
+}
+
+/// Bevy's own answer to a graphics error is to quit, which leaves an empty
+/// page here. This way the page says why, and can start again.
+fn on_render_error(error: &RenderError, _: &mut World, _: &mut World) -> RenderErrorPolicy {
+    panic!("The browser's graphics stopped working ({:?}). {}", error.ty, error.description.trim());
 }
 
 /// Joins the game at `socket_url`, a `wss://` address on the Hub.
