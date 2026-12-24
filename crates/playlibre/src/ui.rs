@@ -5733,6 +5733,9 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                             Ok(tunnel) => {
                                 // Players who come through it are known by their keys.
                                 session.set_guest_lookup(Box::new(tunnel.guest_lookup()));
+                                session.set_user_id_lookup(crate::hub_lookups::user_ids(
+                                    playlibre_hub::HubClient::new(&playlibre_hub::hub_address()),
+                                ));
                                 session.set_log_access(crate::server::log_access(
                                     playlibre_hub::hub_address(),
                                     crate::identity().ok().map(|me| me.player_id()),

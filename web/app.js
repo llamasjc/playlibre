@@ -75,12 +75,20 @@ function el(tag, attrs = {}, ...children) {
   for (const [key, value] of Object.entries(attrs)) {
     if (value === undefined || value === null || value === false) continue;
     if (key === 'class') node.className = value;
+    else if (key === 'oninput') own(node, 'input', value);
     else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
     else if (key === 'style') node.style.cssText = value;
     else node.setAttribute(key, value === true ? '' : value);
   }
   add(node, children);
   return node;
+}
+
+// Fields whose words the page's code keeps, so drawing the page again puts them back.
+const owned = new WeakSet();
+function own(field, event, heard) {
+  owned.add(field);
+  field.addEventListener(event, heard);
 }
 
 // Replaces what's in `node`, skipping false, null and undefined like `el`
@@ -148,11 +156,11 @@ function ago(secs) {
   return days === 1 ? '1 day ago' : `${days} days ago`;
 }
 
-/** 950, 1.2K, 34K. */
+/** 950, 1.2K, 34K, 5.6M. */
 function count(n) {
   if (n < 1000) return String(n);
-  if (n < 10000) return `${(n / 1000).toFixed(1)}K`;
-  return `${Math.floor(n / 1000)}K`;
+  const [part, unit] = n < 1000000 ? [n / 1000, 'K'] : [n / 1000000, 'M'];
+  return part < 10 ? `${(Math.floor(part * 10) / 10).toFixed(1)}${unit}` : `${Math.floor(part)}${unit}`;
 }
 
 /**
@@ -242,6 +250,11 @@ function loadSession() {
 }
 
 function saveSession(next, remember) {
+  // What was asked for as someone else (or nobody) holds what only they may see.
+  if (next?.playerId !== session?.playerId) {
+    groupPages.clear();
+    groupInvites = null;
+  }
   session = next;
   try {
     sessionStorage.removeItem(SESSION_KEY);
@@ -436,12 +449,7 @@ function base32(bytes) {
 
 /** This browser was signed out by a reset or by signing out everywhere. */
 function signedOut() {
-  saveSession(null);
-  securityInfo = null;
-  data.friends = null;
-  data.me = null;
-  flash = { text: 'You were signed out.' };
-  goTo('/sign-in');
+  leave('/sign-in', 'You were signed out.');
 }
 
 /** Resets the password of `name` with the mailed code, moving the account to a new key. */
@@ -948,24 +956,46 @@ function tabs() {
   }
 }
 
-function signOut() {
+const SAID_KEY = 'playlibre.said';
+let leaving = false;
+
+/**
+ * Signs out and loads `path` afresh, so nothing of the player who left
+ * (messages, Credits, a parent's PIN) stays behind in the page.
+ */
+function leave(path, said) {
+  leaving = true;
   saveSession(null);
-  data.friends = null;
-  data.forYou = null;
-  data.me = null;
-  chats.list = null;
-  chats.talk = [];
-  flash = { text: 'Signed out. This browser no longer has your key.' };
-  goTo('/');
+  try {
+    sessionStorage.setItem(SAID_KEY, said);
+  } catch {
+    /* nothing said */
+  }
+  location.replace(path);
+}
+
+function signOut() {
+  leave('/', 'Signed out. This browser no longer has your key.');
 }
 
 function goTo(path) {
   if (location.pathname + location.search !== path) {
     history.pushState(null, '', path);
     window.scrollTo(0, 0);
+    tryAgain();
   }
   render();
 }
+
+// What to forget so that things the Hub couldn't be asked for are asked for again.
+const failed = new Set();
+
+function tryAgain() {
+  for (const forget of failed) forget();
+  failed.clear();
+}
+
+const againButton = () => el('button', { class: 'chip', onclick: () => { tryAgain(); render(); } }, icon(ICON.refresh), 'Try again');
 
 function status(text, kind = '') {
   return el('div', { class: `status ${kind}` }, text, kind === 'error' && reportLink(text));
@@ -1010,6 +1040,8 @@ function reportLink(error) {
 }
 
 function crashed(error) {
+  // Answers still on their way when someone signs out find nobody signed in.
+  if (leaving) return;
   const text = String(error?.stack || error?.message || error || 'Error');
   remember(text.split('\n')[0]);
   document.getElementById('crash')?.remove();
@@ -1024,6 +1056,73 @@ function crashed(error) {
 window.addEventListener('error', (e) => crashed(e.error || e.message));
 window.addEventListener('unhandledrejection', (e) => crashed(e.reason));
 
+/** What tells a field apart from the others on the page: its kind and its words. */
+function fieldName(field) {
+  const label = field.closest('label')?.querySelector('span')?.textContent || (field.type === 'checkbox' && field.closest('label')?.textContent) || '';
+  // In a list, who or what the row is about, so words never move to another row.
+  const row = field.closest('.report-card, .person')?.querySelector('a[href]')?.getAttribute('href') || '';
+  return [field.tagName, field.type, field.id, field.placeholder || '', label, row].join('\n');
+}
+
+const FIELDS = 'input:not([type=file]), textarea, select';
+const usual = (field) => (field.type === 'checkbox' ? String(field.defaultChecked)
+  : field.tagName === 'SELECT' ? [...field.options].find((o) => o.defaultSelected)?.value ?? field.options[0]?.value ?? '' : field.defaultValue);
+const now = (field) => (field.type === 'checkbox' ? String(field.checked) : field.value);
+
+/** The page's fields and opened parts, in groups that go by the same name. */
+function formParts() {
+  const groups = new Map();
+  const put = (name, node) => { if (groups.has(name)) groups.get(name).push(node); else groups.set(name, [node]); };
+  for (const field of page.querySelectorAll(FIELDS)) put(fieldName(field), field);
+  for (const part of page.querySelectorAll('details')) put(`DETAILS\n${part.querySelector('summary')?.textContent}`, part);
+  return groups;
+}
+
+let drawn = null;
+let sent = false;
+
+/** The form on the page did its work: draw it empty the next time. */
+const formSent = () => { sent = true; };
+
+/** Remembers what is typed on the page, and gives back what puts it into the page drawn next. */
+function keepTyping() {
+  const before = formParts();
+  const active = page.contains(document.activeElement) ? document.activeElement : null;
+  const log = document.getElementById('chat-log');
+  const talk = log && { id: chats.with, top: log.scrollTop, end: log.scrollHeight - log.scrollTop - log.clientHeight < 40 };
+  let caret = null;
+  try {
+    caret = active && [active.selectionStart, active.selectionEnd];
+  } catch {
+    /* a field without a caret */
+  }
+  const drop = sent;
+  sent = false;
+  return () => {
+    for (const [name, after] of formParts()) {
+      const old = before.get(name);
+      if (old?.length !== after.length) continue;
+      after.forEach((node, i) => {
+        const was = old[i];
+        if (node.tagName === 'DETAILS') {
+          if (!drop && was.open) node.open = true;
+          return;
+        }
+        if (!drop && !owned.has(node) && !node.disabled && now(was) !== usual(was) && usual(was) === usual(node)) {
+          if (node.type === 'checkbox') node.checked = was.checked;
+          else node.value = was.value;
+          node.dispatchEvent(new Event('change'));
+        }
+        if (was !== active) return;
+        node.focus({ preventScroll: true });
+        if (caret?.[0] != null) node.setSelectionRange(Math.min(caret[0], node.value.length), Math.min(caret[1], node.value.length));
+      });
+    }
+    const again = document.getElementById('chat-log');
+    if (again) again.scrollTop = talk && talk.id === chats.with && !talk.end ? talk.top : 1e9;
+  };
+}
+
 function render() {
   route = parseRoute();
   tabs();
@@ -1034,6 +1133,7 @@ function render() {
   const view = session?.mustChange ? passwordPage : needsBirthday ? birthdayPage : views[route.name] || home;
   const nodes = [];
   if (flash) {
+    if (!flash.kind) formSent();
     nodes.push(status(flash.text, flash.kind || ''));
     flash = null;
   }
@@ -1044,7 +1144,13 @@ function render() {
   if (session && securityInfo?.warnings?.length) nodes.push(warningsBar());
   const banned = session && bannedBar();
   if (banned) nodes.push(banned);
-  page.replaceChildren(...nodes, ...[view()].flat(Infinity).filter(Boolean));
+  const next = [view()].flat(Infinity).filter(Boolean);
+  const where = `${session?.playerId || ''} ${location.pathname}`;
+  const putBack = drawn === where ? keepTyping() : null;
+  if (!putBack) sent = false;
+  drawn = where;
+  page.replaceChildren(...nodes, ...next);
+  putBack?.();
   document.title = route.name === 'home' ? 'PlayLibre: play games people make' : `${titleFor(route)} · PlayLibre`;
   const description = DESCRIPTIONS[route.name] || DESCRIPTIONS.home;
   document.querySelector('meta[name="description"]')?.setAttribute('content', description);
@@ -1220,6 +1326,9 @@ const isGamePage = (r) => r.name === 'game' || r.name === 'games';
 // address asked for: undefined while asking, null when the Hub has none.
 const lookedUp = new Map();
 
+/** Whether the Hub said there is no such thing, rather than not answering. */
+const missing = (e) => e.status === 404 || e.status === 410;
+
 /** The game a page's address is for: /games/<number>/… or /game/<id>. */
 function gameFor(r) {
   const asked = r.name === 'games' ? r.number : r.key;
@@ -1235,7 +1344,7 @@ function gameFor(r) {
         key: g.game_id, number: g.number, title: g.title, by: g.author, byId: g.author_id, about: g.description,
         symbol: ICON.globe, source: 'published', game: g, servers: [], playing: 0,
       }))
-      .catch(() => lookedUp.set(asked, null))
+      .catch((e) => lookedUp.set(asked, missing(e) ? null : { error: e.message }))
       .then(() => { if (isGamePage(route)) render(); });
   }
   return lookedUp.get(asked);
@@ -1246,6 +1355,10 @@ function game() {
   const back = el('a', { class: 'back', href: '/' }, icon(ICON.left), 'Home');
   if (!entry) {
     return [back, entry === undefined ? el('p', { class: 'soft' }, 'Loading…') : el('div', { class: 'empty' }, "That game isn't here (any more).")];
+  }
+  if (entry.error) {
+    failed.add(() => lookedUp.clear());
+    return [back, status(entry.error, 'error'), againButton()];
   }
   // One address per game: a bare number, a wrong or old name, or an old
   // link by id all move to /games/<number>/<name>.
@@ -1302,7 +1415,7 @@ function game() {
   if (entry.game) out.push(passesPanel(entry), privateServersPanel(entry));
 
   const hide = el('input', { type: 'checkbox', checked: view.hideFull });
-  hide.addEventListener('change', () => { view.hideFull = hide.checked; render(); });
+  own(hide, 'change', () => { view.hideFull = hide.checked; render(); });
   out.push(el('div', { class: 'servers-head' },
     el('h2', {}, 'Servers'),
     el('label', {}, hide, 'Hide full'),
@@ -1377,17 +1490,18 @@ async function postComment(key) {
   const text = rated.text.trim();
   if (!text) return;
   const time = signedTime();
-  const signature = signText(secretKey(), `playlibre comment\n${session.playerId}\n${key}\n${rated.text}\n${time}`);
-  rated.busy = true;
+  const signature = signText(secretKey(), `playlibre comment\n${session.playerId}\n${key}\n${text}\n${time}`);
+  const here = rated;
+  here.busy = true;
   render();
   try {
-    const said = await api(`/games/${encodeURIComponent(key)}/comments`, { method: 'POST', body: { player_id: session.playerId, text: rated.text, time, signature } });
-    rated.comments = [said, ...(rated.comments || [])];
-    rated.text = '';
+    const said = await api(`/games/${encodeURIComponent(key)}/comments`, { method: 'POST', body: { player_id: session.playerId, text, time, signature } });
+    here.comments = [said, ...(here.comments || [])];
+    if (here.text.trim() === text) here.text = '';
   } catch (e) {
     flash = { text: e.message, kind: 'error' };
   }
-  rated.busy = false;
+  here.busy = false;
   render();
 }
 
@@ -1434,9 +1548,9 @@ function reportPanel(kind, target) {
   const r = reporting;
   if (!r || r.kind !== kind || r.target !== target) return null;
   const reason = el('select', {}, REPORT_REASONS.map((x) => el('option', { value: x, selected: x === r.reason }, x)));
-  reason.addEventListener('change', () => { r.reason = reason.value; });
+  own(reason, 'change', () => { r.reason = reason.value; });
   const note = el('textarea', { rows: 3, maxlength: 2000, placeholder: 'What happened (optional)' }, r.note);
-  note.addEventListener('input', () => { r.note = note.value; });
+  own(note, 'input', () => { r.note = note.value; });
   return el('div', { class: 'report-card' },
     el('b', {}, `Report ${r.name}`),
     reason, note,
@@ -1465,7 +1579,7 @@ function commentsPanel(entry) {
   if (session) {
     const box = el('textarea', { rows: 2, maxlength: 300, placeholder: 'Say something about this game' });
     box.value = rated.text;
-    box.addEventListener('input', () => { rated.text = box.value; });
+    own(box, 'input', () => { rated.text = box.value; });
     box.addEventListener('keydown', (e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), postComment(entry.key)));
     out.push(el('div', { class: 'comment-box' }, box, el('button', { class: 'btn small', disabled: rated.busy, onclick: () => postComment(entry.key) }, 'Post')));
   } else {
@@ -1590,10 +1704,10 @@ function searchPage() {
       tagged = { key, games: null, error: null };
       api('/games', { query: { tag, genre } })
         .then((games) => { if (tagged.key === key) tagged.games = games; })
-        .catch((e) => { if (tagged.key === key) tagged.error = e.message; })
+        .catch((e) => { if (tagged.key === key) tagged.error = e.message; failed.add(() => { tagged.key = null; }); })
         .finally(() => { if (route.name === 'search') render(); });
     }
-    const shown = (tagged.games || []).map((g) => byKey(g.game_id) || { key: g.game_id, title: g.title, by: g.author, servers: [], playing: g.playing, game: g, number: g.number, symbol: 'cube' });
+    const shown = (tagged.games || []).map((g) => byKey(g.game_id) || { key: g.game_id, title: g.title, by: g.author, servers: [], playing: g.playing, game: g, number: g.number, symbol: ICON.globe });
     return [
       el('a', { class: 'back', href: '/search' }, icon(ICON.left), 'Search'),
       el('h1', { class: 'title' }, tag ? `#${tag}` : genre),
@@ -1742,32 +1856,34 @@ function readSigned() {
   return { time, signature: signText(secretKey(), `playlibre messages\n${session.playerId}\n${time}`) };
 }
 
+/** Asks for the player's messages; says whether anything on the page changed. */
 async function loadChats() {
-  if (!session) return;
+  if (!session) return false;
+  const [me, other] = [session.playerId, chats.with];
+  const shown = () => JSON.stringify([chats.list, chats.blocked, chats.talk, chats.error]);
+  const before = shown();
   chats.at = Date.now();
   try {
-    chats.list = await api(`/messages/${session.playerId}`, { query: readSigned() });
-    if (route.name === 'messages') chats.blocked = await api(`/blocks/${session.playerId}`, { query: readSigned() });
-    if (chats.with) chats.talk = await api(`/messages/${session.playerId}/${chats.with}`, { query: readSigned() });
-    chats.error = null;
+    const list = await api(`/messages/${me}`, { query: readSigned() });
+    const blocked = route.name === 'messages' ? await api(`/blocks/${me}`, { query: readSigned() }) : chats.blocked;
+    const talk = other ? await api(`/messages/${me}/${other}`, { query: readSigned() }) : [];
+    if (session?.playerId !== me) return false;
+    chats.list = list;
+    chats.blocked = blocked;
+    // Another conversation may have been opened meanwhile.
+    if (chats.with === other) {
+      chats.talk = talk;
+      chats.error = null;
+    }
   } catch (e) {
-    chats.error = e.message;
+    if (chats.with === other) chats.error = e.message;
   }
+  return shown() !== before;
 }
 
 function redrawChats() {
-  if (route.name !== 'messages') {
-    tabs();
-    return;
-  }
-  const box = document.getElementById('chat-box');
-  const typing = box && document.activeElement === box;
-  render();
-  const again = document.getElementById('chat-box');
-  if (typing && again) {
-    again.focus();
-    again.setSelectionRange(again.value.length, again.value.length);
-  }
+  if (route.name === 'messages') render();
+  else tabs();
 }
 
 async function sendChat() {
@@ -1780,7 +1896,8 @@ async function sendChat() {
   chats.busy = true;
   try {
     await api('/messages', { method: 'POST', body: { from_id: session.playerId, to_id: to, text, time, signature } });
-    chats.draft = '';
+    // More may have been typed, or another conversation opened, while it was sent.
+    if (chats.with === to && chats.draft.trim() === text) chats.draft = '';
     chats.error = null;
   } catch (e) {
     chats.error = e.message;
@@ -1788,16 +1905,16 @@ async function sendChat() {
   chats.busy = false;
   const error = chats.error;
   await loadChats();
-  chats.error = chats.error || error;
+  if (chats.with === to) chats.error = chats.error || error;
   redrawChats();
 }
 
 async function reportChat(message) {
-  const time = hubNow();
+  const time = nowSecs();
   const reason = 'message';
   const signature = signText(secretKey(), `playlibre report\n${session.playerId}\nmessage\n${message.message_id}\n${reason}\n${time}`);
   try {
-    await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'message', target: message.message_id, reason, time, signature } });
+    await api('/reports', { method: 'POST', body: { reporter_id: session.playerId, kind: 'message', target: String(message.message_id), reason, time, signature } });
     flash = { text: 'Reported.' };
   } catch (e) {
     flash = { text: e.message, kind: 'error' };
@@ -1894,11 +2011,11 @@ function messagesPage() {
     }
     right.push(log);
     const box = el('input', { type: 'text', id: 'chat-box', maxlength: MAX_MESSAGE, placeholder: 'Message', value: chats.draft, autocomplete: 'off' });
-    box.addEventListener('input', () => { chats.draft = box.value; });
+    own(box, 'input', () => { chats.draft = box.value; });
     box.addEventListener('keydown', (e) => e.key === 'Enter' && sendChat());
     right.push(el('div', { class: 'search' }, box, el('button', { class: 'btn go small', disabled: chats.busy, onclick: sendChat }, icon(ICON.send), 'Send')));
     if (chats.error) right.push(status(chats.error, 'error'));
-    requestAnimationFrame(() => document.getElementById('chat-log')?.scrollTo(0, 1e9));
+    if (drawn !== `${session.playerId} ${location.pathname}`) requestAnimationFrame(() => document.getElementById('chat-log')?.scrollTo(0, 1e9));
   }
   return [el('h1', { class: 'title' }, 'Messages'), el('div', { class: 'columns chats' }, el('div', {}, left), el('div', {}, right))];
 }
@@ -1912,11 +2029,16 @@ function user() {
   const back = el('a', { class: 'back', href: '/' }, icon(ICON.left), 'Home');
   const known = profiles.get(id);
   if (!known) {
+    profiles.set(id, { loading: true });
     api(`/accounts/${encodeURIComponent(id)}`)
       .then((p) => profiles.set(id, p))
-      .catch(() => profiles.set(id, { missing: true }))
+      .catch((e) => profiles.set(id, missing(e) ? { missing: true } : { error: e.message }))
       .finally(() => route.name === 'user' && route.id === id && render());
-    return [back, el('p', { class: 'soft' }, 'Loading…')];
+  }
+  if (!known || known.loading) return [back, el('p', { class: 'soft' }, 'Loading…')];
+  if (known.error) {
+    failed.add(() => profiles.delete(id));
+    return [back, status(known.error, 'error'), againButton()];
   }
   if (known.missing) return [back, el('div', { class: 'empty' }, 'There is nobody with that id.')];
   const p = known;
@@ -1926,7 +2048,10 @@ function user() {
   if (session && !isMe && f) {
     if (f.friends.some((x) => x.player_id === p.player_id)) action = el('span', { class: 'soft' }, icon(ICON.check), ' Friends ', el('a', { class: 'chip', href: `/messages/${p.player_id}` }, icon(ICON.chat), 'Message'));
     else if (f.outgoing.some((x) => x.player_id === p.player_id)) action = el('span', { style: 'color:var(--link)' }, 'Request sent');
-    else action = el('button', { class: 'btn go small', onclick: () => changeFriend(p.player_id, 'add', `Friend request sent to ${p.name}.`).then(() => profiles.delete(id)) }, icon(ICON.userPlus), 'Add friend');
+    else {
+      const asking = f.incoming.some((x) => x.player_id === p.player_id);
+      action = el('button', { class: 'btn go small', onclick: () => changeFriend(p.player_id, 'add', asking ? `You and ${p.name} are friends now.` : `Friend request sent to ${p.name}.`).then(() => profiles.delete(id)) }, icon(ICON.userPlus), asking ? 'Accept friend request' : 'Add friend');
+    }
   }
   const days = Math.floor(p.joined_secs_ago / 86400);
   return [
@@ -1962,8 +2087,8 @@ function loadBadges(path) {
     badgeLists.set(path, null);
     api(path)
       .then((list) => badgeLists.set(path, list))
-      .catch(() => badgeLists.set(path, []))
-      .finally(() => render());
+      .catch(() => { badgeLists.set(path, []); failed.add(() => badgeLists.delete(path)); })
+      .finally(() => (isGamePage(route) || route.name === 'user' || route.name === 'creator' || route.name === 'profile') && render());
   }
   return badgeLists.get(path);
 }
@@ -2039,8 +2164,12 @@ async function changeGroup(action, groupId, fields, done) {
   try {
     answer = await api('/groups', { method: 'POST', body: c });
     if (done) flash = { text: done };
+    formSent();
   } catch (e) {
+    // What was typed stays, to change and send again.
     flash = { text: e.message, kind: 'error' };
+    render();
+    return null;
   }
   groupPages.delete(groupId);
   groupList.results = null;
@@ -2058,12 +2187,18 @@ function groupRow(g) {
 }
 
 function groupsPage() {
-  if (!groupList.results) {
-    const text = groupList.text;
-    groupList.results = [];
-    api('/groups', { query: { q: text } })
-      .then((r) => { if (groupList.text === text) groupList.results = r; })
-      .catch((e) => { flash = { text: e.message, kind: 'error' }; })
+  if (!groupList.results && !groupList.loading) {
+    const asked = groupList;
+    asked.loading = true;
+    asked.error = null;
+    api('/groups', { query: { q: asked.text } })
+      .then((r) => { asked.results = r; })
+      .catch((e) => {
+        asked.results = [];
+        asked.error = e.message;
+        failed.add(() => { asked.results = null; });
+      })
+      .finally(() => { asked.loading = false; })
       .finally(() => route.name === 'groups' && render());
   }
   const box = el('input', { type: 'search', placeholder: 'A group name or tag', value: groupList.text });
@@ -2071,7 +2206,7 @@ function groupsPage() {
   box.addEventListener('keydown', (e) => e.key === 'Enter' && find());
   const left = [
     el('div', { class: 'search' }, box, el('button', { class: 'chip', onclick: find }, icon(ICON.search), 'Find')),
-    groupList.results.length ? groupList.results.map(groupRow) : el('p', { class: 'soft' }, groupList.text ? `No groups called “${groupList.text}”.` : 'No groups yet.'),
+    !groupList.results ? el('p', { class: 'soft' }, 'Loading…') : groupList.error ? [status(groupList.error, 'error'), againButton()] : groupList.results.length ? groupList.results.map(groupRow) : el('p', { class: 'soft' }, groupList.text ? `No groups called “${groupList.text}”.` : 'No groups yet.'),
   ];
   const right = [];
   if (session && groupInvites === null) {
@@ -2119,6 +2254,8 @@ function groupPage() {
   const back = el('a', { class: 'back', href: '/groups' }, icon(ICON.left), 'Groups');
   const known = groupPages.get(id);
   if (!known) {
+    const loading = { loading: true };
+    groupPages.set(id, loading);
     let query;
     if (session) {
       const time = Math.max(hubNow(), lastSigned.group + 1);
@@ -2126,10 +2263,14 @@ function groupPage() {
       query = { viewer: session.playerId, time, signature: signText(secretKey(), `playlibre group view\n${session.playerId}\n${id}\n${time}`) };
     }
     api(`/groups/${encodeURIComponent(id)}`, { query })
-      .then((g) => groupPages.set(id, g))
-      .catch(() => groupPages.set(id, { missing: true }))
+      .then((g) => groupPages.get(id) === loading && groupPages.set(id, g))
+      .catch((e) => groupPages.get(id) === loading && groupPages.set(id, missing(e) ? { missing: true } : { error: e.message }))
       .finally(() => route.name === 'group' && route.id === id && render());
-    return [back, el('p', { class: 'soft' }, 'Loading…')];
+  }
+  if (!known || known.loading) return [back, el('p', { class: 'soft' }, 'Loading…')];
+  if (known.error) {
+    failed.add(() => groupPages.delete(id));
+    return [back, status(known.error, 'error'), againButton()];
   }
   if (known.missing) return [back, el('div', { class: 'empty' }, "That group isn't here (any more).")];
   const { group, members, posts, games, requests = [], invites = [] } = known;
@@ -2224,7 +2365,7 @@ function groupPage() {
     const controls = [];
     if (role === 'owner' && m.role !== 'owner') {
       const pick = el('select', {}, ['member', 'admin', 'owner'].map((r) => el('option', { value: r, selected: r === m.role }, ROLE_NAMES[r])));
-      pick.addEventListener('change', () => changeGroup('role', id, { other_id: m.player_id, role: pick.value }, `${m.name} is ${ROLE_NAMES[pick.value].toLowerCase()} now.`));
+      own(pick, 'change', () => changeGroup('role', id, { other_id: m.player_id, role: pick.value }, `${m.name} is ${ROLE_NAMES[pick.value].toLowerCase()} now.`));
       controls.push(pick);
       const boxes = PERMISSIONS.map(([p, label]) => {
         const box = el('input', { type: 'checkbox', checked: (m.can || []).includes(p), disabled: m.role === 'admin' && p !== 'funds' });
@@ -2274,7 +2415,7 @@ function groupPage() {
     for (const h of f.history) {
       funds.push(el('div', { class: 'person' },
         el('div', { class: 'what' }, el('b', {}, said(h)), el('small', { class: 'soft' }, [h.by && `${h.by} · `, ago(h.secs_ago)])),
-        el('div', {}, `${h.amount > 0 ? '+' : ''}${count(h.amount)}`)));
+        el('div', {}, `${h.amount > 0 ? '+' : ''}${exact(h.amount)}`)));
     }
   }
   return [...out, ...gameList, ...funds, el('div', { class: 'columns' }, el('div', {}, wall), el('div', {}, side))];
@@ -2319,7 +2460,7 @@ function loadUsage() {
   const signature = signText(secretKey(), `playlibre admin\n${session.playerId}\n${time}`);
   api(`/admin/${session.playerId}`, { query: { time, signature, days: usage.days } })
     .then((r) => { usage.result = r; usage.error = null; })
-    .catch((e) => { usage.error = e.message; })
+    .catch((e) => { usage.error = e.message; failed.add(() => { usage.for = null; }); })
     .finally(() => { usage.loading = false; usage.for = key; if (route.name === 'stats') render(); });
 }
 
@@ -2600,7 +2741,7 @@ function appealRow(kind, warningId, label, appeals) {
   const row = [el('div', {}, label, ' ', tail)];
   if (!sent && appealing.key === key) {
     const box = el('textarea', { rows: 3, maxlength: 1000, placeholder: 'Why should it be lifted?' }, appealing.text);
-    box.addEventListener('input', () => { appealing.text = box.value; });
+    own(box, 'input', () => { appealing.text = box.value; });
     row.push(box, el('div', { class: 'buttons' },
       el('button', { class: 'btn small', disabled: appealing.busy, onclick: () => sendAppeal(kind, warningId) }, 'Send'),
       el('button', { class: 'chip', onclick: () => { appealing.key = null; render(); } }, 'Cancel')));
@@ -2658,7 +2799,7 @@ function loadWallet() {
   const signature = signText(secretKey(), `playlibre wallet\n${session.playerId}\n${time}`);
   api(`/wallet/${session.playerId}`, { query: { time, signature } })
     .then((w) => { walletInfo = { for: session.playerId, ...w }; })
-    .catch((e) => { walletInfo = { for: session.playerId, error: e.message }; })
+    .catch((e) => { walletInfo = { for: session.playerId, error: e.message }; failed.add(() => { walletInfo = null; }); })
     .finally(() => render());
 }
 
@@ -2683,7 +2824,11 @@ const buyItem = (item) => walletPost('/shop/buy', { item_id: item.item_id, price
 async function priceItem(item, price) {
   const ok = await walletPost(`/catalog/${encodeURIComponent(item.item_id)}/price`, { price },
     (t) => `playlibre price\n${session.playerId}\n${item.item_id}\n${price}\n${t}`);
-  if (ok) { shop.key = null; shop.item = null; walletInfo = null; }
+  if (!ok) return;
+  shop.key = null;
+  shop.item = null;
+  flash = { text: 'Saved.' };
+  render();
 }
 
 const limitedText = (l) => [
@@ -2732,10 +2877,11 @@ async function makeLimited(item, stock, days) {
     await api(`/catalog/${encodeURIComponent(item.item_id)}/limited`, { method: 'POST', body: { player_id: session.playerId, stock: s, days: d, time, signature } });
     shop.key = null;
     shop.item = null;
+    flash = { text: `${item.name} is limited now.` };
   } catch (e) {
     flash = { text: e.message, kind: 'error' };
-    render();
   }
+  render();
 }
 
 const resale = (action, itemId, serial, price) => walletPost('/resale', { action, item_id: itemId, serial, price },
@@ -2798,7 +2944,7 @@ function limitedPanel() {
   const key = (o) => `${o.item_id}\n${o.serial}`;
   const tick = (set, o) => {
     const box = el('input', { type: 'checkbox', checked: set.has(key(o)) });
-    box.addEventListener('change', () => { if (box.checked) set.add(key(o)); else set.delete(key(o)); render(); });
+    own(box, 'change', () => { if (box.checked) set.add(key(o)); else set.delete(key(o)); render(); });
     return el('label', { class: 'chip' }, box, `${o.name} #${o.serial}`);
   };
   const owned = mine.map((o) => {
@@ -2826,7 +2972,7 @@ function limitedPanel() {
         act(t, 'cancel')));
   });
   const to = el('input', { value: trading.to, placeholder: 'Name' });
-  to.addEventListener('input', () => { trading.to = to.value; });
+  own(to, 'input', () => { trading.to = to.value; });
   const theirs = trading.theirs;
   return [
     el('h2', { class: 'section' }, 'Limited'),
@@ -2934,7 +3080,7 @@ function avatar() {
   const changed = () => { draft.message = null; draft.touched = true; render(); };
   const swatches = (key, choices) => {
     const pick = el('input', { type: 'color', class: 'swatch pick', value: `#${look[key].map((v) => v.toString(16).padStart(2, '0')).join('')}` });
-    pick.addEventListener('change', () => { look[key] = pick.value.match(/[0-9a-f]{2}/gi).map((h) => parseInt(h, 16)); changed(); });
+    own(pick, 'change', () => { look[key] = pick.value.match(/[0-9a-f]{2}/gi).map((h) => parseInt(h, 16)); changed(); });
     return el('div', { class: 'swatches' }, choices.map((c) => el('button', {
       class: `swatch${look[key].join() === c.join() ? ' on' : ''}`, style: `--c:${c.join(', ')}`, title: rgb(c),
       onclick: () => { look[key] = c; changed(); },
@@ -2988,7 +3134,7 @@ function profile() {
   if (!data.me) return [el('h1', { class: 'title' }, 'Profile'), el('p', { class: 'soft' }, data.loaded ? 'Your account could not be loaded.' : 'Loading…')];
   startDraft();
   const about = el('textarea', { rows: 3, maxlength: 2000 }, draft.about);
-  about.addEventListener('input', () => { draft.about = about.value; draft.touched = true; });
+  own(about, 'input', () => { draft.about = about.value; draft.touched = true; });
   const save = el('button', { class: 'btn go', onclick: () => saveAccount(save) }, icon(ICON.check), 'Save');
   return [
     el('div', { class: 'hello' },
@@ -3048,6 +3194,7 @@ function loadSecurity() {
     .catch((e) => {
       if (e.status === 410) return signedOut();
       securityInfo = { for: session.playerId, error: e.message };
+      failed.add(() => { securityInfo = null; });
       render();
     });
 }
@@ -3063,6 +3210,7 @@ async function changeTwoStep(secret, code) {
     const done = await api('/accounts/two-step', { method: 'POST', body: { player_id: session.playerId, secret, code, time, signature } });
     twoStep.secret = null;
     twoStep.codes = done.codes.length ? done.codes : null;
+    formSent();
     twoStep.message = { text: secret ? 'Two-step sign-in is on.' : 'Two-step sign-in is off.' };
     securityInfo = null;
   } catch (e) {
@@ -3135,6 +3283,7 @@ function devicesPanel() {
       go.disabled = true;
       try {
         await signOutEverywhere(password.value, code?.value.trim());
+        formSent();
         devicesMessage = { text: 'Signed out everywhere else.' };
         securityInfo = null;
       } catch (e) {
@@ -3176,9 +3325,7 @@ async function closeAccount() {
     await api('/accounts/close', { method: 'POST', body: { player_id: session.playerId, time, signature } });
     closing.name = '';
     closing.busy = false;
-    signOut();
-    flash = { text: 'Account closed.' };
-    render();
+    leave('/', 'Account closed.');
   } catch (e) {
     closing.busy = false;
     closing.message = { text: e.message, kind: 'error' };
@@ -3189,7 +3336,7 @@ async function closeAccount() {
 function dataPanel() {
   const name = el('input', { type: 'text', placeholder: data.me.name, value: closing.name, style: 'max-width:180px' });
   const close = el('button', { class: 'chip', disabled: closing.busy || closing.name !== data.me.name, onclick: closeAccount }, 'Close account');
-  name.addEventListener('input', () => { closing.name = name.value; close.disabled = closing.busy || name.value !== data.me.name; });
+  own(name, 'input', () => { closing.name = name.value; close.disabled = closing.busy || name.value !== data.me.name; });
   const out = [el('h2', { class: 'section' }, 'Your data'),
     el('div', { class: 'search' }, el('button', { class: 'chip', onclick: downloadMyData }, 'Download my data')),
     el('p', { class: 'soft' }, 'Type your name to close your account.'),
@@ -3222,6 +3369,7 @@ async function sendEmailCode(address) {
   const signature = signText(secretKey(), `playlibre email\n${session.playerId}\n${email}\n${time}`);
   try {
     const sent = await api('/accounts/email', { method: 'POST', body: { player_id: session.playerId, email, time, signature } });
+    formSent();
     emailMessage = { text: sent.verified ? `${email} is already proved.` : sent.sent ? `We sent a code to ${email}. Type it below.` : `Saved ${email}. (The Hub can't send mail yet, so there's no code.)` };
     securityInfo = null;
   } catch (e) {
@@ -3235,6 +3383,7 @@ async function proveEmail(code) {
   const signature = signText(secretKey(), `playlibre email code\n${session.playerId}\n${code.trim()}\n${time}`);
   try {
     await api('/accounts/email/verify', { method: 'POST', body: { player_id: session.playerId, code: code.trim(), time, signature } });
+    formSent();
     emailMessage = { text: 'Your email is proved. Thanks!' };
     securityInfo = null;
   } catch (e) {
@@ -3296,7 +3445,7 @@ function loadCreator() {
   const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/creator/${session.playerId}`, { query: { time, signature, days: creator.days } })
     .then((r) => { creator.result = r; creator.error = null; })
-    .catch((e) => { creator.error = e.message; })
+    .catch((e) => { creator.error = e.message; failed.add(() => { creator.for = null; }); })
     .finally(() => { creator.loading = false; creator.for = key; if (route.name === 'creator') render(); });
 }
 
@@ -3310,7 +3459,7 @@ function loadMine(again) {
   const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/creator/${session.playerId}/games`, { query: { time, signature } })
     .then((r) => { mine.list = r; mine.error = null; })
-    .catch((e) => { mine.error = e.message; })
+    .catch((e) => { mine.error = e.message; failed.add(() => { mine.for = null; }); })
     .finally(() => { mine.loading = false; mine.for = session.playerId; if (route.name === 'creator') render(); });
 }
 
@@ -3321,7 +3470,7 @@ function loadVersions(id, again) {
   const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/games/${encodeURIComponent(id)}/versions`, { query: { player_id: session.playerId, time, signature } })
     .then((list) => { mine.versions[id] = { list }; })
-    .catch((e) => { mine.versions[id] = { error: e.message }; })
+    .catch((e) => { mine.versions[id] = { error: e.message }; failed.add(() => { delete mine.versions[id]; }); })
     .finally(() => { if (route.name === 'creator') render(); });
 }
 
@@ -3408,7 +3557,7 @@ function loadHosts(gameId, again) {
   hostLists.set(gameId, null);
   api(`/games/${encodeURIComponent(gameId)}/hosts`)
     .then((list) => { hostLists.set(gameId, list); })
-    .catch((e) => { hostLists.set(gameId, { error: e.message }); })
+    .catch((e) => { hostLists.set(gameId, { error: e.message }); failed.add(() => hostLists.delete(gameId)); })
     .finally(() => { if (route.name === 'creator') render(); });
   return null;
 }
@@ -3434,7 +3583,7 @@ function hostsTab(g) {
       if (h.uptime?.dropped) bits.push(`${h.uptime.dropped} dropped`);
       bits.push(`since ${ago(h.since_secs_ago)}`);
       const saves = el('input', { type: 'checkbox', checked: h.saves, disabled: mine.busy, title: SAVES_WARNING });
-      saves.addEventListener('change', () => setHost(g, h.player_id, true, saves.checked, saves.checked ? `${who} can save now.` : `${who} can no longer save.`));
+      own(saves, 'change', () => setHost(g, h.player_id, true, saves.checked, saves.checked ? `${who} can save now.` : `${who} can no longer save.`));
       return el('div', {},
         el('div', { class: 'person' },
           el('div', { class: 'what' }, el('b', {}, who), el('small', { class: 'soft' }, bits.join(' · '))),
@@ -3450,10 +3599,10 @@ function hostsTab(g) {
     })));
   }
   const name = el('input', { type: 'text', maxlength: 40, value: hostForm.name, placeholder: 'Account name' });
-  name.addEventListener('input', () => { hostForm.name = name.value; });
+  own(name, 'input', () => { hostForm.name = name.value; });
   const check = (key, text) => {
     const box = el('input', { type: 'checkbox', checked: hostForm[key] });
-    box.addEventListener('change', () => { hostForm[key] = box.checked; render(); });
+    own(box, 'change', () => { hostForm[key] = box.checked; render(); });
     return el('label', { class: 'check' }, box, ' ', text);
   };
   const add = () => {
@@ -3484,7 +3633,9 @@ const placeLists = new Map();
 function loadPlaces(gameId) {
   if (placeLists.has(gameId)) return placeLists.get(gameId);
   placeLists.set(gameId, null);
-  api(`/games/${encodeURIComponent(gameId)}/places`).then((list) => { placeLists.set(gameId, list); render(); }).catch(() => placeLists.set(gameId, []));
+  api(`/games/${encodeURIComponent(gameId)}/places`).then((list) => { placeLists.set(gameId, list); })
+    .catch(() => { placeLists.set(gameId, []); failed.add(() => placeLists.delete(gameId)); })
+    .finally(() => { if (route.name === 'creator') render(); });
   return null;
 }
 
@@ -3611,12 +3762,14 @@ function versionsTab(g) {
       : el('button', { class: 'chip', disabled: mine.busy, onclick: () => manageGame(g.game_id, { do: 'restore', version: x.version }, `Version ${x.version} is live again.`) }, icon(ICON.refresh), 'Restore')))));
 }
 
-const saved = { game: null, store: '', prefix: '', view: null, error: null, loading: false, editing: null, text: '', adding: false, busy: false };
+const saved = { game: null, store: '', prefix: '', view: null, error: null, loading: false, shown: null, editing: null, text: '', adding: false, busy: false };
 
 function loadSaved(id, again) {
-  if (saved.loading || (!again && saved.game === id && saved.view)) return;
-  if (saved.game !== id) Object.assign(saved, { game: id, store: '', prefix: '', view: null, error: null, editing: null, adding: false });
-  saved.loading = true;
+  if (saved.game !== id) Object.assign(saved, { game: id, store: '', prefix: '', view: null, error: null, shown: null, editing: null, adding: false });
+  const asked = `${id}\n${saved.store}\n${saved.prefix}`;
+  if (saved.loading === asked || (!again && (saved.view || saved.error))) return;
+  if (saved.error) saved.error = null;
+  saved.loading = asked;
   const time = hubNow();
   const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   const query = { player_id: session.playerId, time, signature };
@@ -3624,15 +3777,22 @@ function loadSaved(id, again) {
   if (saved.store && saved.prefix) query.prefix = saved.prefix;
   api(`/games/${encodeURIComponent(id)}/data`, { query })
     .then((v) => {
+      if (saved.loading !== asked) return;
       const text = JSON.stringify(v);
-      const changed = text !== saved.shown || saved.error;
+      const changed = text !== saved.shown;
       saved.shown = text;
       saved.view = v;
       saved.error = null;
       if (changed && route.name === 'creator' && route.tab === 'data') render();
     })
-    .catch((e) => { saved.error = e.message; if (route.name === 'creator') render(); })
-    .finally(() => { saved.loading = false; });
+    .catch((e) => {
+      if (saved.loading !== asked) return;
+      saved.error = e.message;
+      saved.shown = null;
+      failed.add(() => { saved.error = null; });
+      if (route.name === 'creator') render();
+    })
+    .finally(() => { if (saved.loading === asked) saved.loading = false; });
 }
 
 async function editSaved(id, store, key, value, said) {
@@ -3663,7 +3823,7 @@ function dataTab(id) {
   if (!v) return el('p', { class: 'soft' }, 'Loading…');
   const out = [el('p', { class: 'soft' }, `${size(v.used)} of ${size(v.limit)} used`)];
   if (!v.stores.length && !saved.store) return [...out, el('div', { class: 'empty' }, 'No saved data yet.')];
-  const pickStore = (name) => { Object.assign(saved, { store: name, prefix: '', editing: null, adding: false }); loadSaved(id, true); render(); };
+  const pickStore = (name) => { Object.assign(saved, { store: name, prefix: '', view: { ...v, keys: null, more: false }, shown: null, editing: null, adding: false }); loadSaved(id, true); render(); };
   out.push(el('div', { class: 'hats' }, v.stores.map((st) =>
     el('button', { class: `chip${saved.store === st.name ? ' on' : ''}`, onclick: () => pickStore(st.name) }, `${st.name} (${count(st.keys)})`))));
   if (!saved.store) return out;
@@ -3687,6 +3847,7 @@ function dataTab(id) {
         el('button', { class: 'chip', onclick: () => { Object.assign(saved, { editing: null, adding: false }); render(); } }, 'Cancel')));
   };
   if (saved.adding) out.push(editor('', true));
+  if (!v.keys) return [...out, saved.error ? status(saved.error, 'error') : el('p', { class: 'soft' }, 'Loading…')];
   const rows = v.keys.map((k) => {
     const shown = k.value === null || k.value === undefined ? `Too big to show (${size(k.size)})` : JSON.stringify(k.value);
     const row = el('div', { class: 'person' },
@@ -3736,7 +3897,7 @@ function badgesTab(g) {
   const name = el('input', { type: 'text', value: f.name, maxlength: 40, oninput: (e) => { f.name = e.target.value; } });
   const about = el('input', { type: 'text', value: f.description, maxlength: 200, oninput: (e) => { f.description = e.target.value; } });
   const color = colorPick(f.color);
-  color.addEventListener('change', () => { f.color = color.value; render(); });
+  own(color, 'change', () => { f.color = color.value; render(); });
   const icons = el('div', { class: 'badge-icons' }, Object.keys(BADGE_GLYPHS).map((i) =>
     el('button', { class: `chip${f.icon === i ? ' on' : ''}`, title: i, onclick: () => { f.icon = i; render(); } }, icon(BADGE_GLYPHS[i]))));
   const save = () => {
@@ -3833,7 +3994,8 @@ function chart(points, { bars = false, label }) {
   return add(box, [area, tip]);
 }
 
-const credits = (n) => `${count(n)} Credits`;
+const exact = (n) => Number(n).toLocaleString('en-US');
+const credits = (n) => `${exact(n)} Credits`;
 const money = (cents) => `$${(cents / 100).toFixed(2)}`;
 
 const passList = { key: null, who: null, list: null, busy: false };
@@ -3842,10 +4004,14 @@ function loadPasses(key, again) {
   if (!again && passList.key === key && passList.who === (session?.playerId || null)) return;
   passList.key = key;
   passList.who = session?.playerId || null;
+  if (!again) passList.list = null;
   const query = session ? { player: session.playerId } : undefined;
   api(`/games/${encodeURIComponent(key)}/passes`, { query })
     .then((list) => { if (passList.key === key) passList.list = list; })
-    .catch(() => { passList.list = []; })
+    .catch(() => {
+      if (passList.key === key) passList.list = [];
+      failed.add(() => { passList.key = null; });
+    })
     .finally(() => render());
 }
 
@@ -3893,7 +4059,7 @@ function loadPrivateServers() {
   const signature = signText(secretKey(), `playlibre private servers\n${session.playerId}\n${time}`);
   api(`/private-servers/${session.playerId}`, { query: { time, signature } })
     .then((list) => { privates.list = list; render(); })
-    .catch(() => { privates.list = []; });
+    .catch(() => { privates.list = []; failed.add(() => { privates.who = null; }); });
   return null;
 }
 
@@ -3985,7 +4151,10 @@ function loadProducts(key, again) {
   productList.list = null;
   api(`/games/${encodeURIComponent(key)}/products`)
     .then((list) => { if (productList.key === key) productList.list = list; })
-    .catch(() => { productList.list = []; })
+    .catch(() => {
+      if (productList.key === key) productList.list = [];
+      failed.add(() => { productList.key = null; });
+    })
     .finally(() => render());
 }
 
@@ -4040,7 +4209,7 @@ function loadEarnings(again) {
   const signature = signText(secretKey(), `playlibre earnings\n${session.playerId}\n${time}`);
   api(`/earnings/${session.playerId}`, { query: { time, signature } })
     .then((r) => { earned.result = r; earned.error = null; })
-    .catch((e) => { earned.error = e.message; })
+    .catch((e) => { earned.error = e.message; failed.add(() => { earned.for = null; }); })
     .finally(() => { earned.loading = false; earned.for = session.playerId; if (route.name === 'creator') render(); });
 }
 
@@ -4158,8 +4327,8 @@ function loadMarket() {
   if (market.kind) query.kind = market.kind;
   if (market.sort) query.sort = market.sort;
   api('/market', { query })
-    .then((list) => { market.list = list; market.error = null; })
-    .catch((e) => { market.error = e.message; })
+    .then((list) => { if (market.key === key) { market.list = list; market.error = null; } })
+    .catch((e) => { if (market.key === key) market.error = e.message; failed.add(() => { market.key = null; }); })
     .finally(() => route.name === 'market' && render());
 }
 
@@ -4168,7 +4337,7 @@ function loadMarketItem(id) {
   market.item = { loading: id };
   api(`/market/${encodeURIComponent(id)}`)
     .then((item) => { market.item = item; })
-    .catch((e) => { market.item = { asset_id: id, error: e.message }; })
+    .catch((e) => { market.item = { asset_id: id, error: e.message }; failed.add(() => { market.item = null; }); })
     .finally(() => route.name === 'market' && render());
 }
 
@@ -4222,7 +4391,7 @@ function loadShop() {
   for (const k of ['kind', 'price', 'sort']) if (shop[k]) query[k] = shop[k];
   api('/catalog', { query })
     .then((list) => { if (shop.key === key) { shop.list = list; shop.error = null; } })
-    .catch((e) => { shop.error = e.message; })
+    .catch((e) => { if (shop.key === key) shop.error = e.message; failed.add(() => { shop.key = null; }); })
     .finally(() => route.name === 'market' && render());
 }
 
@@ -4231,11 +4400,11 @@ function loadShopItem(id) {
   shop.item = { loading: id };
   api(`/catalog/${encodeURIComponent(id)}`)
     .then((item) => { shop.item = item; })
-    .catch((e) => { shop.item = { item_id: id, error: e.message }; })
+    .catch((e) => { shop.item = { item_id: id, error: e.message }; failed.add(() => { shop.item = null; }); })
     .finally(() => route.name === 'item' && render());
 }
 
-const priceTag = (item) => el('div', { class: 'price' }, item.price ? [icon(BADGE_GLYPHS.coin), count(item.price)] : 'Free');
+const priceTag = (item) => el('div', { class: 'price' }, item.price ? [icon(BADGE_GLYPHS.coin), exact(item.price)] : 'Free');
 const creatorLink = (item) => (item.creator_id === 'playlibre' ? item.creator : el('a', { href: `/user/${item.creator_id}` }, item.creator));
 
 function itemCard(item) {
@@ -4284,8 +4453,9 @@ function itemPage() {
 function itemList() {
   loadShop();
   if (session) loadWallet();
-  const box = el('input', { type: 'search', placeholder: 'Search', value: shop.q });
-  box.addEventListener('change', () => { shop.q = box.value.trim(); render(); });
+  const box = el('input', { type: 'search', placeholder: 'Search', value: shop.typed ?? shop.q });
+  own(box, 'input', () => { shop.typed = box.value; });
+  own(box, 'change', () => { shop.q = box.value.trim(); shop.typed = null; render(); });
   const chips = (list, key) => el('div', { class: 'hats' }, list.map(([value, label]) =>
     el('button', { class: `chip${shop[key] === value ? ' on' : ''}`, onclick: () => { shop[key] = value; render(); } }, label)));
   const out = [box,
@@ -4302,8 +4472,9 @@ function itemList() {
 
 function assetList() {
   loadMarket();
-  const box = el('input', { type: 'search', placeholder: 'Search', value: market.q });
-  box.addEventListener('change', () => { market.q = box.value.trim(); render(); });
+  const box = el('input', { type: 'search', placeholder: 'Search', value: market.typed ?? market.q });
+  own(box, 'input', () => { market.typed = box.value; });
+  own(box, 'change', () => { market.q = box.value.trim(); market.typed = null; render(); });
   const out = [box, el('div', { class: 'hats' }, [['', 'Most used'], ['new', 'New'], ['updated', 'Updated']].map(([value, label]) =>
     el('button', { class: `chip${market.sort === value ? ' on' : ''}`, onclick: () => { market.sort = value; render(); } }, label)))];
   if (market.error) return [...out, status(market.error, 'error')];
@@ -4370,7 +4541,7 @@ function loadMyLibrary(again) {
   const signature = signText(secretKey(), `playlibre creator\n${session.playerId}\n${time}`);
   api(`/creator/${session.playerId}/library`, { query: { time, signature } })
     .then((r) => { lib.mine = r; lib.error = null; })
-    .catch((e) => { lib.error = e.message; })
+    .catch((e) => { lib.error = e.message; failed.add(() => { lib.for = null; }); })
     .finally(() => { lib.loading = false; lib.for = session.playerId; if (route.name === 'creator') render(); });
 }
 
@@ -4429,11 +4600,11 @@ async function changeLibrary(item, fields, remove, said) {
 
 function libraryFields(f) {
   const name = el('input', { type: 'text', maxlength: 50, value: f.name, placeholder: 'Name' });
-  name.addEventListener('input', () => { f.name = name.value; });
+  own(name, 'input', () => { f.name = name.value; });
   const about = el('textarea', { rows: 2, maxlength: 1000, placeholder: 'Description (optional)' }, f.about);
-  about.addEventListener('input', () => { f.about = about.value; });
+  own(about, 'input', () => { f.about = about.value; });
   const listed = el('input', { type: 'checkbox', checked: f.listed });
-  listed.addEventListener('change', () => { f.listed = listed.checked; });
+  own(listed, 'change', () => { f.listed = listed.checked; });
   return [name, about, el('label', { class: 'check' }, listed, ' Listed: others can find it when they look through the library')];
 }
 
@@ -4499,8 +4670,13 @@ function loadLibraryBrowse() {
   if (lib.browseFor === key) return;
   lib.browseFor = key;
   api('/library', { query: { q: lib.query, kind: lib.kind } })
-    .then((r) => { lib.browse = r; })
-    .catch((e) => { lib.browse = []; flash = { text: e.message, kind: 'error' }; })
+    .then((r) => { if (lib.browseFor === key) lib.browse = r; })
+    .catch((e) => {
+      if (lib.browseFor !== key) return;
+      lib.browse = [];
+      flash = { text: e.message, kind: 'error' };
+      failed.add(() => { lib.browseFor = null; });
+    })
     .finally(() => route.name === 'library' && render());
 }
 
@@ -4509,7 +4685,7 @@ function loadLibraryItem(number) {
   lib.item[number] = { loading: true };
   api(`/library/${encodeURIComponent(number)}`)
     .then((r) => { lib.item[number] = { item: r }; })
-    .catch((e) => { lib.item[number] = { error: e.status === 404 ? 'There is no library file with that number.' : e.message }; })
+    .catch((e) => { lib.item[number] = { error: e.status === 404 ? 'There is no library file with that number.' : e.message }; failed.add(() => { delete lib.item[number]; }); })
     .finally(() => route.name === 'library' && render());
 }
 
@@ -4666,7 +4842,7 @@ function loadFamily() {
   const signature = signText(secretKey(), `playlibre family read\n${session.playerId}\n${time}`);
   api(`/accounts/${session.playerId}/family`, { query: { time, signature } })
     .then((f) => { familyInfo = { for: session.playerId, ...f }; })
-    .catch((e) => { familyInfo = { for: session.playerId, error: e.message }; })
+    .catch((e) => { familyInfo = { for: session.playerId, error: e.message }; failed.add(() => { familyInfo = null; }); })
     .finally(() => render());
 }
 
@@ -4691,6 +4867,7 @@ async function familyCall(work, done, after) {
     const f = await work();
     if (f) familyInfo = { for: session.playerId, ...f };
     else familyInfo = null;
+    formSent();
     familyMessage = done ? { text: done } : null;
     after?.();
   } catch (e) {
@@ -4871,7 +5048,7 @@ function passwordPage() {
     forced && status(`Your password is too easy to guess: ${forced.charAt(0).toLowerCase()}${forced.slice(1)} Set a new one to keep going.`, 'error'),
     el('p', { class: 'note' }, 'A few unrelated words work well. Your password never leaves this computer: it is turned into a key here, the same way the app does it.'),
     form,
-    forced && el('p', {}, el('button', { class: 'link', type: 'button', onclick: () => { saveSession(null); data.friends = null; data.me = null; goTo('/sign-in'); } }, 'Sign out instead')),
+    forced && el('p', {}, el('button', { class: 'link', type: 'button', onclick: () => leave('/sign-in', 'Signed out.') }, 'Sign out instead')),
   ];
 }
 
@@ -4881,7 +5058,7 @@ function signedInAlready(next) {
     el('p', {}, `You are signed in as ${session.name}.`),
     el('div', { class: 'form-actions' },
       el('button', {
-        class: 'btn go', onclick: () => { saveSession(null); data.friends = null; data.me = null; render(); },
+        class: 'btn go', onclick: () => leave(location.pathname, 'Signed out.'),
       }, icon(ICON.signOut), next === 'create' ? 'Sign out and make another account' : 'Sign out and sign in as someone else'),
       el('a', { href: '/' }, 'Go home')),
   ];
@@ -4902,7 +5079,7 @@ function signInPage() {
   const name = el('input', { type: 'text', autocomplete: 'username', maxlength: 20, value: pending?.name || carry?.name || '' });
   const password = el('input', { type: 'password', autocomplete: 'current-password' });
   const code = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 12, placeholder: '123456' });
-  const remember = el('input', { type: 'checkbox', checked: true });
+  const remember = el('input', { type: 'checkbox', checked: pending?.remember ?? true });
   const message = el('div');
   const go = el('button', { class: 'btn go', type: 'submit' }, icon(ICON.signIn), 'Sign in');
   const needsCode = Boolean(pending?.keys);
@@ -4913,7 +5090,7 @@ function signInPage() {
     needsCode && el('p', {}, `Signing in as ${pending.name}. `, el('button', { class: 'link', type: 'button', onclick: () => { pending = null; render(); } }, 'Not you?')),
     needsCode && el('label', { class: 'field' }, el('span', {}, 'The code from your authenticator app'), code),
     el('label', { class: 'check' }, remember, 'Keep me signed in on this computer'),
-    el('div', { class: 'form-actions' }, go),
+    el('div', { class: 'form-actions' }, go, needsCode && el('button', { class: 'link', type: 'button', onclick: () => { pending = null; render(); } }, 'Use another account')),
     message);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -4928,7 +5105,7 @@ function signInPage() {
         await loadCommonPasswords();
         // Checked again on every sign-in: an easy password has to be changed before going on.
         const weak = passwordProblem(password.value, n);
-        pending = { name: n, keys: await stretchFor(n, password.value), weak };
+        pending = { name: n, keys: await stretchFor(n, password.value), weak, remember: remember.checked };
       } else say('Signing in…');
       const signed = await signIn(pending.name, pending.keys, needsCode ? code.value.trim() : null);
       const who = (await accountNamed(pending.name).catch(() => null))?.name || pending.name;
@@ -4943,7 +5120,8 @@ function signInPage() {
         render();
         return;
       }
-      if (err.status === 404 || (err.status === 403 && !needsCode)) pending = null;
+      // Only a code can be asked for with the same password; anything else starts over.
+      if (!needsCode) pending = null;
       go.disabled = false;
       if (err.status !== 404) return fail(err.message);
       // No password under that name: either there's no such account yet, or it was made in the app without one.
@@ -4994,7 +5172,7 @@ function resetForm(nameNow) {
   const form = el('form', { class: 'narrow' },
     el('h3', {}, 'Reset your password'),
     el('label', { class: 'field' }, el('span', {}, 'Name'), name),
-    el('div', { class: 'form-actions' }, send, el('button', { class: 'link', type: 'button', onclick: () => { reset.open = false; reset.sent = false; render(); } }, 'Cancel')),
+    el('div', { class: 'form-actions' }, send, el('button', { class: 'link', type: 'button', onclick: () => { Object.assign(reset, { open: false, sent: false, needsCode: false, name: null }); render(); } }, 'Cancel')),
     reset.sent && el('label', { class: 'field' }, el('span', {}, 'Code from the email'), code),
     reset.sent && twoStepField,
     reset.sent && el('label', { class: 'field' }, el('span', {}, 'New password'), password),
@@ -5264,8 +5442,8 @@ function loadPacks() {
   buying.packs = { loading: true };
   api('/credits/packs')
     .then((p) => { buying.packs = p; })
-    .catch((e) => { buying.packs = { error: e.message }; })
-    .finally(() => render());
+    .catch((e) => { buying.packs = { error: e.message }; failed.add(() => { buying.packs = null; }); })
+    .finally(() => { if (route.name === 'credits') render(); });
 }
 
 async function checkout(pack) {
@@ -5406,6 +5584,7 @@ async function sendNotice(f) {
   render();
   try {
     const id = await api('/copyright', { method: 'POST', body: { ...target, contact: contactOf(f), work: f.work.value.trim(), good_faith: f.faith.checked, accurate: f.accurate.checked, signed_name: f.signed.value.trim() } });
+    formSent();
     notice.message = { text: `Sent. Notice ${id}.` };
   } catch (e) {
     notice.message = { text: e.message, kind: 'error' };
@@ -5433,6 +5612,7 @@ async function sendCounter(id, f) {
   body.signature = signText(secretKey(), `playlibre counter notice\n${id}\n${body.player_id}\n${c.name}\n${c.email}\n${c.address}\n${c.phone}\n${body.reason}\n${body.consent}\n${body.signed_name}\n${body.time}`);
   try {
     await api(`/copyright/${id}/counter`, { method: 'POST', body });
+    formSent();
     notice.message = { text: 'Counter notice sent.' };
     notice.open = null;
     notice.for = null;
@@ -5608,8 +5788,16 @@ document.addEventListener('click', (e) => {
   if (!path.startsWith('/') || /^\/(downloads|play|player)\//.test(path)) return;
   e.preventDefault();
   goTo(a.pathname + a.search);
+  if (a.hash) document.getElementById(a.hash.slice(1))?.scrollIntoView();
 });
-window.addEventListener('popstate', render);
+window.addEventListener('popstate', () => { tryAgain(); render(); });
+// Back from paying: the page can come back as it was left, with its buttons off.
+window.addEventListener('pageshow', (e) => {
+  if (!e.persisted) return;
+  buying.busy = false;
+  walletInfo = null;
+  render();
+});
 function sayOnline() {
   if (!session || document.hidden) return;
   const time = hubNow();
@@ -5617,11 +5805,22 @@ function sayOnline() {
   api('/presence/web', { method: 'POST', body: { player_id: session.playerId, time, signature } }).catch(() => {});
 }
 
-render();
-refresh().then(render);
+let said = null;
+try {
+  said = sessionStorage.getItem(SAID_KEY);
+  sessionStorage.removeItem(SAID_KEY);
+} catch {
+  /* nothing said */
+}
+const sayAndRender = () => {
+  if (said && !flash) flash = { text: said };
+  render();
+};
+sayAndRender();
+refresh().then(sayAndRender);
 loadChats().then(redrawChats);
 setInterval(() => {
-  if (session && !document.hidden && (route.name === 'messages' || Date.now() - chats.at > 15000)) loadChats().then(redrawChats);
+  if (session && !document.hidden && (route.name === 'messages' || Date.now() - chats.at > 15000)) loadChats().then((changed) => changed && redrawChats());
 }, 4000);
 sayOnline();
 setInterval(sayOnline, 15000);

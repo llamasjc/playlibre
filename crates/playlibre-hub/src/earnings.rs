@@ -146,7 +146,11 @@ fn settle_sales(db: &Connection, now: i64) -> rusqlite::Result<()> {
             continue;
         }
         let bought: i64 = db.query_row(
-            "SELECT COALESCE(SUM(amount), 0) FROM ledger WHERE player_id = ?1 AND reason = 'bought' AND time <= ?2",
+            // Credits whose payment was taken back were never paid for.
+            "SELECT COALESCE(SUM(amount), 0) FROM ledger l
+             WHERE player_id = ?1 AND reason = 'bought' AND time <= ?2
+               AND NOT EXISTS (SELECT 1 FROM checkouts c
+                   WHERE c.session_id = l.reference AND c.state = 'refunded')",
             params![buyer, time],
             |r| r.get(0),
         )?;
@@ -909,6 +913,23 @@ mod tests {
         assert_eq!(payable(&db, "maker"), 70);
         let e = earnings(&db, "maker", now()).unwrap();
         assert_eq!((e.total, e.pending, e.games[0].passes), (70, 0, 70));
+    }
+
+    #[test]
+    fn credits_whose_payment_was_taken_back_pay_nobody() {
+        let db = crate::open_db(None).unwrap();
+        game(&db, "g", "maker");
+        db.execute(
+            "INSERT INTO checkouts (session_id, player_id, credits, cents, state, time)
+             VALUES ('cs_1', 'fan', 100, 99, 'open', 0)",
+            [],
+        )
+        .unwrap();
+        crate::payments::paid(&db, "cs_1", "pi_1").unwrap();
+        sell(&db, "fan", "maker", 100);
+        assert!(crate::payments::refunded(&db, "pi_1").unwrap());
+        settle(&db, now() + HOLD_DAYS * DAY + 1).unwrap();
+        assert_eq!(wallet::balance(&db, "maker"), 0);
     }
 
     #[test]

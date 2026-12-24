@@ -498,6 +498,38 @@ fn a_removed_player_with_a_proved_id_cant_come_back_under_another_name() {
 }
 
 #[test]
+fn players_wait_for_the_user_id_their_account_keeps() {
+    use playlibre_engine::net::KnownUserId;
+    let joined_as = |answer: KnownUserId| {
+        let mut host = PlaySession::host(Rc::new(RefCell::new(game())), 0, None, true).unwrap();
+        host.set_guest_lookup(Box::new(|_| Some("moved-key".to_owned())));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        host.set_user_id_lookup(Box::new(move |account| {
+            assert_eq!(account, "moved-key");
+            let before = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if before < 20 { KnownUserId::Asking } else { answer }
+        }));
+        let port = host.host_address().unwrap().port();
+        let mut guest = PlaySession::join(
+            Rc::new(RefCell::new(InstanceTree::new())),
+            &format!("127.0.0.1:{port}"),
+            "Bea",
+        )
+        .unwrap();
+        until(&mut host, &mut guest, CharacterInput::default(), |h, g| {
+            h.joined_players().len() == 1 && g.local_player().is_some()
+        });
+        let (player, name) = host.joined_players()[0].clone();
+        assert_eq!(name, "Bea");
+        assert_eq!(host.account_of(player).as_deref(), Some("moved-key"));
+        host.user_id_of(player).unwrap()
+    };
+    assert_eq!(joined_as(KnownUserId::Is(1_234_567_890)), 1_234_567_890);
+    // A key its account moved away from doesn't get that account's number.
+    assert!(joined_as(KnownUserId::Nobody) < 1_000_000_000);
+}
+
+#[test]
 fn only_players_let_in_see_the_host_log() {
     let log_for = |key: &'static str| {
         let tree = Rc::new(RefCell::new(game()));

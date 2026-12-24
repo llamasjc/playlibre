@@ -161,6 +161,9 @@ pub(crate) fn forget(db: &Connection, game_id: &str) {
     crate::media::forget(db, game_id);
     crate::places::forget(db, game_id);
     let _ = db.execute("DELETE FROM follows WHERE kind = 'game' AND target = ?1", params![game_id]);
+    for table in ["group_games", "game_votes", "game_favorites", "game_comments"] {
+        let _ = db.execute(&format!("DELETE FROM {table} WHERE game_id = ?1"), params![game_id]);
+    }
     analytics::forget_game(db, game_id);
 }
 

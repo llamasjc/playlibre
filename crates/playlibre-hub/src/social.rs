@@ -279,6 +279,18 @@ pub(crate) async fn change_friend(
             if friends {
                 return Ok(Json(FriendState::Friends));
             }
+            // Requests from others that wait for an answer don't count, or
+            // strangers could fill someone's list for them.
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM friends WHERE from_id = ?1 OR (to_id = ?1 AND accepted = 1)",
+                    params![me],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if count >= MAX_FRIENDS {
+                return Err((StatusCode::BAD_REQUEST, format!("you can have up to {MAX_FRIENDS} friends")));
+            }
             if they_asked {
                 db.execute(
                     "UPDATE friends SET accepted = 1, since = ?3 WHERE from_id = ?1 AND to_id = ?2",
@@ -286,16 +298,6 @@ pub(crate) async fn change_friend(
                 )
                 .map_err(internal)?;
                 return Ok(Json(FriendState::Friends));
-            }
-            let count: i64 = db
-                .query_row(
-                    "SELECT COUNT(*) FROM friends WHERE from_id = ?1 OR to_id = ?1",
-                    params![me],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if count >= MAX_FRIENDS {
-                return Err((StatusCode::BAD_REQUEST, format!("you can have up to {MAX_FRIENDS} friends")));
             }
             let asked = db
                 .execute(

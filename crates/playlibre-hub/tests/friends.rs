@@ -216,3 +216,30 @@ fn published_games_count_their_players() {
     let game = &hub.games("").unwrap()[0];
     assert_eq!((game.playing, game.servers), (7, 2));
 }
+
+#[test]
+fn strangers_cannot_fill_a_friends_list() {
+    let path = std::env::temp_dir().join(format!("playlibre-friends-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let running = start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let hub = HubClient::new(&running.url());
+    let (alice, bob, cat) = (Player::new(51), Player::new(52), Player::new(53));
+    alice.claim(&hub, "Alice");
+    bob.claim(&hub, "Bob");
+    cat.claim(&hub, "Cat");
+    let db = playlibre_hub::open_db(Some(&path)).unwrap();
+    for n in 0..200 {
+        db.execute(
+            "INSERT INTO friends (from_id, to_id, accepted, since) VALUES (?1, ?2, 0, 0)",
+            [format!("stranger-{n}"), alice.id.clone()],
+        )
+        .unwrap();
+    }
+    assert_eq!(alice.friend(&hub, &bob, FriendAction::Add).unwrap(), FriendState::Requested);
+    // Real friends do count, also when saying yes to someone.
+    cat.friend(&hub, &alice, FriendAction::Add).unwrap();
+    db.execute("UPDATE friends SET accepted = 1 WHERE from_id LIKE 'stranger-%'", []).unwrap();
+    assert!(alice.friend(&hub, &cat, FriendAction::Add).unwrap_err().contains("up to"));
+    drop(running);
+    let _ = std::fs::remove_file(&path);
+}

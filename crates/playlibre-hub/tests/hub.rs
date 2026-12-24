@@ -411,3 +411,51 @@ fn the_hub_tells_apps_about_its_relay() {
         Some("https://hub.example.net")
     );
 }
+
+#[test]
+fn a_server_id_with_stray_spaces_takes_nobodys_listing() {
+    let hub = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let client = HubClient::new(&hub.url());
+    let secret = new_secret();
+    client.heartbeat(&beat("player", &secret, HostKind::Player, 2)).unwrap();
+    for id in [" player", "player ", "player\n"] {
+        let mut theft = beat(id, &new_secret(), HostKind::Player, 9);
+        theft.code = "lrx1thief".into();
+        assert!(client.heartbeat(&theft).is_err(), "{id:?}");
+    }
+    let list = client.servers("").unwrap();
+    assert_eq!((list.len(), list[0].code.as_str(), list[0].players), (1, "lrx1player", 2));
+    client.heartbeat(&beat("player", &secret, HostKind::Player, 3)).unwrap();
+}
+
+#[test]
+fn an_unsigned_update_leaves_a_game_with_its_author() {
+    use playlibre_hub::{Publish, player_id_of, publish_message, sign};
+    let path = std::env::temp_dir().join(format!("playlibre-unsigned-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let hub = start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let client = HubClient::new(&hub.url());
+    let (secret, key) = (new_secret(), [4u8; 32]);
+    let me = player_id_of(&key);
+    let mut game = Publish {
+        game_id: None,
+        secret: secret.clone(),
+        title: "Tower".into(),
+        author: "Ann".into(),
+        description: String::new(),
+        place: "{}".into(),
+        author_id: Some(me.clone()),
+        author_signature: Some(sign(&key, &publish_message(&secret))),
+        host_place: None,
+    };
+    let id = client.publish(&game).unwrap().game_id;
+    (game.game_id, game.author_id, game.author_signature) = (Some(id.clone()), None, None);
+    assert_eq!(client.publish(&game).unwrap().version, 2);
+    assert_eq!(client.game(&id).unwrap().author_id, Some(me.clone()));
+    // Nor does leaving the name off get a banned player's game back up.
+    let db = playlibre_hub::open_db(Some(&path)).unwrap();
+    db.execute("INSERT INTO banned (player_id, reason, since) VALUES (?1, 'x', 0)", [&me]).unwrap();
+    assert!(client.publish(&game).unwrap_err().contains("banned"));
+    drop(hub);
+    let _ = std::fs::remove_file(&path);
+}
