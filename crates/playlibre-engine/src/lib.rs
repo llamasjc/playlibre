@@ -74,6 +74,8 @@ pub mod physics;
 pub mod picture_stream;
 pub mod pictures;
 #[cfg(feature = "view")]
+pub mod pipelines;
+#[cfg(feature = "view")]
 mod ready;
 mod rep;
 pub mod replay;

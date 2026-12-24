@@ -1,9 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use bevy::prelude::*;
-use bevy::render::render_resource::{CachedPipelineState, PipelineCache};
-use bevy::render::renderer::RenderQueue;
-use bevy::render::{Render, RenderApp, RenderSystems};
+use playlibre_engine::pipelines;
 use playlibre_instance::{
     Color3, EnumValue, InstanceId, InstanceTree, Material, PartShape as Shape, Property, PropertyValue,
     Vec3 as V3,
@@ -15,9 +11,6 @@ const SETTLED: u32 = 10;
 /// driver gets its shaders ready, so they are shown one at a time: between
 /// two of them the page still answers, and pressing Play skips the rest.
 const NEXT: u32 = 2;
-
-static PIPELINES: AtomicUsize = AtomicUsize::new(0);
-static UNDRAWN: AtomicUsize = AtomicUsize::new(0);
 
 const LOOKS: [(Material, f64, Shape); 9] = [
     (Material::Plastic, 0.0, Shape::Block),
@@ -31,36 +24,6 @@ const LOOKS: [(Material, f64, Shape); 9] = [
     (Material::ForceField, 0.0, Shape::Ball),
 ];
 
-pub struct WarmPlugin;
-
-impl Plugin for WarmPlugin {
-    fn build(&self, _: &mut App) {}
-
-    fn finish(&self, app: &mut App) {
-        if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            render.add_systems(Render, count.in_set(RenderSystems::Cleanup));
-        }
-    }
-}
-
-fn count(pipelines: Res<PipelineCache>, queue: Res<RenderQueue>, mut seen: Local<usize>) {
-    let built = pipelines.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Ok(_))).count();
-    let waiting = pipelines.waiting_pipelines().next().is_some();
-    if built != *seen {
-        *seen = built;
-        UNDRAWN.fetch_add(1, Ordering::Relaxed);
-        queue.on_submitted_work_done(|| {
-            UNDRAWN.fetch_sub(1, Ordering::Relaxed);
-        });
-    }
-    let waiting = waiting || UNDRAWN.load(Ordering::Relaxed) > 0;
-    PIPELINES.store(if waiting { usize::MAX } else { built }, Ordering::Relaxed);
-}
-
-pub fn building() -> bool {
-    PIPELINES.load(Ordering::Relaxed) == usize::MAX
-}
-
 #[derive(Default)]
 pub enum Warm {
     #[default]
@@ -69,7 +32,7 @@ pub enum Warm {
         parts: Vec<InstanceId>,
         /// Where the first look goes, and the step from each to the next.
         row: (Vec3, Vec3),
-        seen: usize,
+        seen: Option<usize>,
         still: u32,
     },
     Done,
@@ -79,19 +42,14 @@ impl Warm {
     pub fn step(&mut self, tree: &mut InstanceTree, eye: Option<&GlobalTransform>) {
         match self {
             Self::Cold => {
-                let Some(eye) = eye.filter(|_| PIPELINES.load(Ordering::Relaxed) > 0) else { return };
+                let Some(eye) = eye.filter(|_| pipelines::built() != Some(0)) else { return };
                 let side = eye.right() * 2.5;
                 let row = (eye.translation() + eye.forward() * 14.0 - side * 4.0, side);
-                *self = Self::Warming {
-                    parts: Vec::new(),
-                    row,
-                    seen: PIPELINES.load(Ordering::Relaxed),
-                    still: 0,
-                };
+                *self = Self::Warming { parts: Vec::new(), row, seen: pipelines::built(), still: 0 };
             }
             Self::Warming { parts, row, seen, still } => {
-                let now = PIPELINES.load(Ordering::Relaxed);
-                if now != *seen || now == usize::MAX {
+                let now = pipelines::built();
+                if now != *seen || now.is_none() {
                     *seen = now;
                     *still = 0;
                 } else {

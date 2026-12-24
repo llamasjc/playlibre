@@ -193,7 +193,7 @@ pub fn play_ui(
         let idle = web.url.is_none() && web.warm.done();
         crate::wake::idle(idle);
         playlibre_engine::view::VIEW_COVERED.store(idle, std::sync::atomic::Ordering::Relaxed);
-        let ready = !crate::warm::building() || crate::wake::now() - web.asked > LONGEST_WARM;
+        let ready = !playlibre_engine::pipelines::building() || crate::wake::now() - web.asked > LONGEST_WARM;
         if web.frames > 3.max(web.join_at)
             && ready
             && let Some(url) = web.url.take()
@@ -396,7 +396,7 @@ pub fn play_ui(
     // The loading screen, until the world is in.
     if web.loading.active() {
         let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed)
-            || crate::warm::building();
+            || playlibre_engine::pipelines::building();
         // (A dropped connection has a page of its own here, see above.)
         let trouble = session
             .host_quiet()

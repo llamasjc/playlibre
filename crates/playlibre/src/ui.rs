@@ -1051,7 +1051,8 @@ pub fn editor_ui(
     }
     match engine.session.as_mut() {
         Some(session) if editor.loading.active() => {
-            let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
+            let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed)
+                || playlibre_engine::pipelines::building();
             let view = full_bleed(central, ctx.content_rect(), ctx.viewport_rect());
             let line = trouble.as_ref().map(NetTrouble::loading_line);
             if editor.loading.show(&ctx, view, now, progress, filling, line) {

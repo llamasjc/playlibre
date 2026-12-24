@@ -143,7 +143,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         )
         .insert_non_send(engine)
         .insert_non_send(web)
-        .add_plugins((EnginePlugin, RenderPlugin, warm::WarmPlugin, wake::PacePlugin))
+        .add_plugins((EnginePlugin, RenderPlugin, wake::PacePlugin))
         .add_systems(Startup, setup_ui_camera)
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
         // Before the frame's news of changed images goes out, or letters
