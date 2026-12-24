@@ -17,6 +17,8 @@ const SLACK: f32 = 0.25;
 const MOST: usize = 4000;
 /// How far from the root a part is looked at, in studs.
 const REACH: f32 = 64.0;
+/// Frames before a part that went its own way is looked at again.
+const AGAIN: u32 = 90;
 
 /// The own character's root in the frame being drawn.
 #[derive(Clone, Copy, Debug)]
@@ -41,9 +43,18 @@ impl Root {
 pub(crate) struct Keeps {
     last: Option<((Vec3, Quat), (Vec3, Quat))>,
     turns: bool,
+    /// How far it went from the root last time, and the last time it kept by it.
+    drift: [Option<Vec3>; 2],
+    /// How far the root went, and it from the root, when last looked at
+    /// for its pace.
+    pace: Option<(Vec3, Vec3)>,
+    /// It drifted the same while the root changed pace.
+    drifts: bool,
     streak: u8,
     /// The root hasn't moved since it was first looked at.
     new: bool,
+    /// Moves of the root it was looked at for.
+    looks: u8,
 }
 
 impl Keeps {
@@ -55,13 +66,31 @@ impl Keeps {
             self.new = true;
             return false;
         };
-        let gone = seen.0.distance(was.0);
+        let change = offset - last;
+        let drift = self.drift[0].replace(change);
+        let went = seen.0 - was.0;
+        let gone = went.length();
         if gone < 1e-3 && seen.1.angle_between(was.1) < 1e-3 {
+            self.pace = Some((went, change));
             return self.streak >= SURE;
         }
         self.new = false;
+        self.looks = self.looks.saturating_add(1);
         let slack = gone * SLACK + 0.01;
-        let straight = offset.distance(last) <= slack;
+        let even = |d: Option<Vec3>| d.is_some_and(|d| change.distance(d) <= slack);
+        match self.pace {
+            Some((before, then)) if before.distance(went) > slack * 2.0 => {
+                self.drifts = change.distance(then) <= slack;
+                self.pace = Some((went, change));
+            }
+            None => self.pace = Some((went, change)),
+            _ => {}
+        }
+        let drifts = !aims && self.drifts && (even(drift) || even(self.drift[1]));
+        if drifts {
+            self.drift[1] = Some(change);
+        }
+        let straight = change.length() <= slack || drifts;
         let turning = (seen.1.inverse() * offset).distance(was.1.inverse() * last) <= slack;
         let ahead = |turn: Quat, offset: Vec3| turn.inverse() * offset.normalize_or_zero();
         let aimed = aims && ahead(at.1, offset).distance(ahead(turned, last)) * offset.length() <= slack;
@@ -87,6 +116,9 @@ struct Item {
 pub(crate) struct Along {
     parts: HashMap<Entity, Item>,
     leads: HashMap<InstanceId, bool>,
+    loose: HashMap<Entity, u32>,
+    fresh: Vec<(f32, Entity, InstanceId, (Vec3, Quat))>,
+    frame: u32,
 }
 
 type Parts<'w, 's> = Query<'w, 's, &'static mut Transform, crate::clusters::Parts>;
@@ -114,7 +146,12 @@ pub(crate) fn go_along(
     mut froms: Local<HashMap<Entity, (Vec3, Quat)>>,
 ) {
     motion.root = None;
-    let Along { parts: items, leads } = &mut *along;
+    let Along { parts: items, leads, loose, fresh, frame } = &mut *along;
+    *frame = frame.wrapping_add(1);
+    let frame = *frame;
+    if frame.is_multiple_of(AGAIN) {
+        loose.retain(|_, until| *until > frame);
+    }
     let tree = engine.tree.borrow();
     let session = engine.session.as_ref().map(|s| s.shown());
     let found = session.and_then(|s| {
@@ -138,20 +175,44 @@ pub(crate) fn go_along(
     let count = scripted.to.saturating_sub(scripted.from);
     if epoch == scripted.epoch && count <= touched.len() {
         let (by_scripts, after) = touched.split_at(count);
-        if !by_scripts.is_empty() && by_scripts.len() + items.len() <= MOST {
+        if !by_scripts.is_empty() {
             later.clear();
             later.extend(after);
+            fresh.clear();
             for id in by_scripts {
                 let Some(&entity) = entities.0.get(id) else { continue };
                 let Ok(t) = parts.get(entity) else { continue };
-                if t.translation.distance_squared(root.seen.0) > REACH * REACH
+                let far = t.translation.distance_squared(root.seen.0);
+                if far > REACH * REACH
                     || items.contains_key(&entity)
+                    || loose.get(&entity).is_some_and(|until| *until > frame)
                     || later.contains(id)
                     || tree.is_descendant_of(*id, character.model).unwrap_or(false)
                 {
                     continue;
                 }
-                items.insert(entity, Item::new(*id, None, (t.translation, t.rotation)));
+                fresh.push((far, entity, *id, (t.translation, t.rotation)));
+            }
+            let room = MOST.saturating_sub(items.len());
+            if fresh.len() > room {
+                fresh.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut farthest: Vec<_> = items
+                    .iter()
+                    .filter(|(_, i)| i.lead.is_none() && i.keeps.streak < SURE)
+                    .map(|(e, i)| (i.real.0.distance_squared(root.seen.0), *e))
+                    .collect();
+                farthest.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let mut farthest = farthest.into_iter();
+                let mut taken = room;
+                for (far, ..) in &fresh[room..] {
+                    let Some((_, out)) = farthest.next().filter(|(f, _)| f > far) else { break };
+                    items.remove(&out);
+                    taken += 1;
+                }
+                fresh.truncate(taken);
+            }
+            for (_, entity, id, real) in fresh.drain(..) {
+                items.insert(entity, Item::new(id, None, real));
             }
         }
     }
@@ -204,7 +265,13 @@ pub(crate) fn go_along(
         {
             (t.translation, t.rotation) = to;
         }
-        turns.is_some() || item.lead.is_none() && (item.keeps.streak > 0 || item.keeps.new)
+        let keep = turns.is_some()
+            || item.lead.is_none()
+                && (item.keeps.streak > 0 || item.keeps.new || item.keeps.drifts || item.keeps.looks < LONG);
+        if !keep && item.lead.is_none() {
+            loose.insert(*entity, frame + AGAIN);
+        }
+        keep
     });
     motion.start_from(&mut froms);
 }
@@ -259,6 +326,56 @@ mod tests {
         game:GetService("RunService"):BindToRenderStep("Shake", 300, function()
             on = not on
             cam.CFrame *= CFrame.new(0, 0, if on then 0.02 else 0.04)
+        end)
+    "#;
+
+    const GUIDE: &str = r#"
+        local run = game:GetService("RunService")
+        local me = game.Players.LocalPlayer
+        local char = me.Character or me.CharacterAdded:Wait()
+        local root = char:WaitForChild("HumanoidRootPart")
+        char:WaitForChild("Humanoid").WalkSpeed = SPEED
+        local goal = Vector3.new(300, 0, 0)
+        local dashes = {}
+        for i = 1, 40 do
+            local d = Instance.new("Part")
+            d.Name = "Dash" .. i
+            d.Anchored, d.CanCollide = true, false
+            d.Size = Vector3.new(0.6, 0.2, 1.6)
+            d.Parent = workspace
+            dashes[i] = d
+        end
+        local moved = {}
+        for i = 1, 5000 do
+            local p = Instance.new("Part")
+            p.Anchored, p.CanCollide = true, false
+            p.Name = "Belt"
+            p.Size = Vector3.new(0.5, 0.5, 0.5)
+            p.Parent = workspace
+            moved[i] = p
+        end
+        local flow, belt = 0, 0
+        run.Heartbeat:Connect(function(dt)
+            belt += dt * 4
+            for i, p in moved do
+                p.Position = Vector3.new(i % 50 - 25, 1, (i // 50 + belt) % 100 - 50)
+            end
+        end)
+        local cam = workspace.CurrentCamera
+        cam.CameraType = Enum.CameraType.Scriptable
+        run:BindToRenderStep("TopDown", Enum.RenderPriority.Camera.Value, function()
+            local at = root.Position
+            cam.CFrame = CFrame.lookAt(at + Vector3.new(0, 40, 0), at + Vector3.new(0.08, 0, 0))
+        end)
+        run.RenderStepped:Connect(function(dt)
+            flow += dt * 6
+            local from = root.Position
+            local dir = Vector3.new(goal.X - from.X, 0, goal.Z - from.Z).Unit
+            for i, d in dashes do
+                local t = (i - 1) * 3 + flow % 3
+                local p = Vector3.new(from.X + dir.X * t, from.Y - 2.5, from.Z + dir.Z * t)
+                d.CFrame = CFrame.lookAt(p, p + dir)
+            end
         end)
     "#;
 
@@ -373,6 +490,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_guide_line_and_a_camera_above_go_with_the_character() {
+        let mut worst = Vec::new();
+        let rates = [1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0, 1.0 / 240.0].map(|e| (e, None));
+        for speed in [16, 60] {
+            for (every, gone) in rates.into_iter().chain([(1.0 / 30.0, Some(0.3)), (1.0 / 30.0, Some(1.0))]) {
+                let mut app = walking(every);
+                if let Some(gone) = gone {
+                    app.add_systems(PreUpdate, move |mut motion: ResMut<Motion>| {
+                        motion.pretend(every, gone);
+                    });
+                }
+                app.insert_resource(PlayInput::default());
+                run(&mut app, &GUIDE.replace("SPEED", &speed.to_string()));
+                (0..(0.2 / every) as usize).for_each(|_| app.update());
+                let input = CharacterInput { move_dir: V::new(0.0, 0.0, 1.0), ..Default::default() };
+                app.insert_resource(PlayInput(input));
+                (0..(0.5 / every) as usize).for_each(|_| app.update());
+                let (ids, belt) = {
+                    let engine = app.world().non_send::<EngineState>();
+                    let tree = engine.tree.borrow();
+                    let ws = tree.workspace();
+                    let named = |n: &str| tree.find_first_child(ws, n).unwrap().unwrap();
+                    ((1..=6).map(|i| named(&format!("Dash{i}"))).collect::<Vec<_>>(), named("Belt"))
+                };
+                let (mut off, mut far) = (0.0f32, Vec::new());
+                for _ in 0..(0.5 / every) as usize {
+                    app.update();
+                    let root = drawn(&mut app)[3];
+                    let entities = app.world().resource::<PartEntities>();
+                    let across = (Vec3::new(300.0, 0.0, 0.0) - root).with_y(0.0).normalize().cross(Vec3::Y);
+                    for id in &ids {
+                        let p = app.world().get::<Transform>(entities.0[id]).unwrap().translation;
+                        off = off.max((p - root).with_y(0.0).dot(across).abs());
+                    }
+                    let real = {
+                        let engine = app.world().non_send::<EngineState>();
+                        to_bevy(engine.tree.borrow().get_vec3(belt, Property::Position).unwrap())
+                    };
+                    let shown = app.world().get::<Transform>(entities.0[&belt]).unwrap().translation;
+                    assert!(shown.distance(real) < 1e-3, "{speed} {every} {gone:?}: belt {shown} {real}");
+                    let world = app.world_mut();
+                    let at = *world.query_filtered::<&Transform, With<CameraRig>>().single(world).unwrap();
+                    far.push((at.translation - root).with_y(0.0));
+                }
+                let sway = far.windows(2).map(|p| p[0].distance(p[1])).fold(0.0, f32::max);
+                println!("{speed} speed, {every:.4} {gone:?}: line off by {off:.3}, camera sways {sway:.3}");
+                let step = speed as f32 * every;
+                if off > step * 0.07 || sway > step * 0.02 + 0.005 {
+                    worst
+                        .push(format!("{speed} speed, {every:.4} {gone:?}: line {off:.3}, camera {sway:.3}"));
+                }
+            }
+        }
+        assert!(worst.is_empty(), "{worst:#?}");
     }
 
     #[test]
