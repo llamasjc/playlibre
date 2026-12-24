@@ -1104,7 +1104,7 @@ impl PlaySession {
             let _ = tree.set(character.root, Property::Orientation, facing);
         }
         // Arms and legs swing with the walking speed.
-        let v = self.physics.velocity(character.root);
+        let v = self.physics.velocity(character.root) - self.physics.ground_velocity(character.root);
         let speed = (v.x * v.x + v.z * v.z).sqrt();
         let moved = if sitting { 0.0 } else { speed * dt };
         avatar.stride = crate::character::stride_after(avatar.stride, moved, dt);
@@ -2465,10 +2465,18 @@ impl PlaySession {
                 }
             }
             self.physics.set_collision_rules(self.runtime.collision_rules());
-            for (id, request) in self.runtime.take_velocity_requests() {
+            let mut asked = Vec::new();
+            for (part, request) in self.runtime.take_velocity_requests() {
+                let id = self.moved_by(&tree, part);
                 if tree.get_bool(id, Property::Anchored) != Some(false) {
+                    match request {
+                        VelocityRequest::Set(v) => self.physics.set_belt(&mut tree, id, names::BELT, v),
+                        VelocityRequest::Spin(v) => self.physics.set_belt(&mut tree, id, names::BELT_SPIN, v),
+                        VelocityRequest::Add(_) => {}
+                    }
                     continue;
                 }
+                asked.push((part, id));
                 if self.owners.owned.contains_key(&id) {
                     self.owners.pushed.insert(id);
                 }
@@ -2476,8 +2484,7 @@ impl PlaySession {
                     VelocityRequest::Set(v) => v,
                     VelocityRequest::Add(dv) => self.physics.velocity(id) + dv,
                     VelocityRequest::Spin(spin) => {
-                        let root = self.welds.root_for(id);
-                        self.physics.set_angular_velocity(root, spin);
+                        self.physics.set_angular_velocity(id, spin);
                         continue;
                     }
                 };
@@ -2499,7 +2506,19 @@ impl PlaySession {
             crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
             let (_, on_heads, groups) = self.welds.pose_joints(&mut tree, dt, &|_| true);
             self.physics.set_on_heads(on_heads);
+            let pushed: Vec<_> = asked
+                .into_iter()
+                .map(|(part, id)| (part, id, self.physics.velocity(id), self.physics.angular_velocity(id)))
+                .collect();
             self.welds.before_physics_with(&tree, &mut self.physics, &groups);
+            // Welded since the last step: the push goes to what it moves with now.
+            for (part, id, v, spin) in pushed {
+                let root = self.moved_by(&tree, part);
+                if root != id {
+                    self.physics.set_velocity(root, v);
+                    self.physics.set_angular_velocity(root, spin);
+                }
+            }
             let goals = self.runtime.drag_goals();
             let due = self.physics.due(dt);
             let ticks = due > 0.0;
@@ -2583,6 +2602,7 @@ impl PlaySession {
             }
             self.fire_died(humanoid);
         }
+        self.share_roots();
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
         self.runtime.set_angular_velocities(
             self.physics.angular_velocities().iter().map(|(k, v)| (*k, *v)).collect(),
@@ -2617,7 +2637,19 @@ impl PlaySession {
             }
         }
         for id in result.fell {
-            let _ = tree.borrow_mut().destroy(id);
+            let mut t = tree.borrow_mut();
+            let mut model = t.parent(id).ok().flatten();
+            let _ = t.destroy(id);
+            // The last part of a model takes the model with it.
+            while let Some(m) = model.filter(|m| t.class(*m) == Ok(ClassKind::Model)) {
+                let mut parts = false;
+                let _ = t.visit_descendants(m, |d| parts |= t.class(d).is_ok_and(|c| c.is_physical()));
+                if parts {
+                    break;
+                }
+                model = t.parent(m).ok().flatten();
+                let _ = t.destroy(m);
+            }
         }
 
         for index in 0..self.avatars.len() {
@@ -2629,6 +2661,20 @@ impl PlaySession {
         t.scripts += scripted - changed;
         t.physics += physics_time;
         t.other += began.elapsed().as_secs_f64() - scripted - physics_time;
+    }
+
+    /// The part physics moves for `part`: its assembly's root, or its body's.
+    pub(crate) fn moved_by(&self, tree: &InstanceTree, part: InstanceId) -> InstanceId {
+        let root = self.welds.root_for(part);
+        crate::character::body_root(tree, root).unwrap_or(root)
+    }
+
+    /// Tells scripts which part each welded part moves with.
+    pub(crate) fn share_roots(&mut self) {
+        if let Some(roots) = self.welds.changed_roots() {
+            self.runtime.set_roots(roots);
+        }
+        self.runtime.set_grounds(self.physics.ground_velocities().iter().map(|(k, v)| (*k, *v)).collect());
     }
 
     /// Where frame time went since the last call, and resets the sums.

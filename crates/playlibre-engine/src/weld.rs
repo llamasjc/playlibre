@@ -14,7 +14,6 @@ use bevy::platform::collections::{HashMap, HashSet};
 use playlibre_instance::{
     CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3,
 };
-use playlibre_script::names;
 
 use std::rc::Rc;
 
@@ -49,6 +48,7 @@ pub struct Welds {
     /// The joints inside one model: our own character's, on a joined computer.
     inside: Option<(InstanceId, Joints)>,
     known: Option<Known>,
+    roots_changed: bool,
 }
 
 /// The assemblies `carried` was worked out from, kept while they hold.
@@ -516,23 +516,7 @@ fn assemblies_with(
 
 /// The part of an assembly that physics moves.
 pub fn root_of(tree: &InstanceTree, parts: &[InstanceId]) -> InstanceId {
-    let volume = |p: InstanceId| {
-        let s = tree.get_vec3(p, Property::Size).unwrap_or_default();
-        s.x * s.y * s.z
-    };
-    let rank = |p: InstanceId| {
-        let named_root = tree.name(p) == Ok(names::character::ROOT_PART);
-        let anchored = tree.get_bool(p, Property::Anchored) == Some(true);
-        (named_root, anchored)
-    };
-    let mut best = parts[0];
-    for &p in &parts[1..] {
-        let (rp, rb) = (rank(p), rank(best));
-        if rp > rb || (rp == rb && volume(p) > volume(best)) {
-            best = p;
-        }
-    }
-    best
+    playlibre_script::assembly_root(tree, parts)
 }
 
 impl Welds {
@@ -624,6 +608,7 @@ impl Welds {
             physics.keep_assemblies();
             return;
         }
+        self.roots_changed = true;
         let welded = self.carried.iter().map(|(&part, c)| (part, (c.root, (c.offset.pos, c.turn)))).collect();
         physics.set_welds(welded);
         let together = groups.iter().flat_map(|parts| {
@@ -698,8 +683,17 @@ impl Welds {
             }
         }
         self.carried = carried;
+        self.roots_changed = true;
         self.known = None;
         self.after_physics(tree);
+    }
+
+    /// The root of each carried part, if any changed since last asked.
+    pub(crate) fn changed_roots(
+        &mut self,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<InstanceId, InstanceId>>> {
+        std::mem::take(&mut self.roots_changed)
+            .then(|| std::sync::Arc::new(self.carried.iter().map(|(&part, c)| (part, c.root)).collect()))
     }
 
     /// The part physics moves for `part`: its assembly's root, or itself.

@@ -2,16 +2,17 @@
 //! scripts reach through the tree but that the engine owns.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use mlua::{Lua, MetaMethod, MultiValue, UserData, UserDataFields, UserDataMethods, Value};
-use playlibre_instance::{ClassKind, InstanceId, Property, PropertyValue, Vec2, Vec3};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec2, Vec3};
 
 use crate::ScriptError;
 use crate::bindings::{
     Host, LuaInstance, LuaVector3, SignalKind, as_vector3, fire, host, part_cframe, push_instance,
     require_class, take_errors, tree_err,
 };
-use crate::names::{extras, methods};
+use crate::names::{self, extras, methods};
 use crate::types::LuaVector2;
 
 /// A change to a part's velocity that a script asked for.
@@ -48,6 +49,9 @@ pub(crate) struct WorldState {
     /// How fast every spinning part spins, as of the last physics step.
     spins: HashMap<InstanceId, Vec3>,
     requests: Vec<(InstanceId, VelocityRequest)>,
+    /// The part each welded part moves with, as of the last physics step.
+    roots: Arc<HashMap<InstanceId, InstanceId>>,
+    grounds: HashMap<InstanceId, Vec3>,
     /// What each DragDetector being dragged with a Physical response wants.
     pub(crate) drag_goals: HashMap<InstanceId, DragGoal>,
     owners: HashMap<InstanceId, InstanceId>,
@@ -107,6 +111,12 @@ pub(crate) struct WorldState {
     pub(crate) lookups: Lookups,
     /// Web requests waiting for the app, and their answers.
     pub(crate) web: crate::web::WebQueue,
+}
+
+impl WorldState {
+    fn root_for(&self, id: InstanceId) -> InstanceId {
+        self.roots.get(&id).copied().unwrap_or(id)
+    }
 }
 
 /// Which game, place and server this is: `game.GameId`, `game.PlaceId`,
@@ -248,15 +258,28 @@ fn mass(lua: &Lua, id: InstanceId) -> f32 {
 }
 
 fn velocity(lua: &Lua, id: InstanceId) -> Vec3 {
-    velocity_in(host(lua), id)
+    let host = host(lua);
+    velocity_in(host, &host.tree.borrow(), id)
 }
 
-pub(crate) fn velocity_in(host: &Host, id: InstanceId) -> Vec3 {
+/// The velocity an anchored part was given: what touches it is carried
+/// along at it.
+fn belt(tree: &InstanceTree, root: InstanceId, name: &str) -> Vec3 {
+    if tree.get_bool(root, Property::Anchored) == Some(true)
+        && let Ok(Some(PropertyValue::Vec3(v))) = tree.get_extra(root, name)
+    {
+        return v;
+    }
+    Vec3::ZERO
+}
+
+pub(crate) fn velocity_in(host: &Host, tree: &InstanceTree, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
-    let mut v = world.velocities.get(&id).copied().unwrap_or_default();
+    let root = world.root_for(id);
+    let mut v = world.velocities.get(&root).copied().unwrap_or_else(|| belt(tree, root, names::BELT));
     // Requests not yet applied are already visible to scripts.
     for (target, request) in &world.requests {
-        if *target == id {
+        if world.root_for(*target) == root {
             match request {
                 VelocityRequest::Set(set) => v = *set,
                 VelocityRequest::Add(add) => v = v + *add,
@@ -268,14 +291,16 @@ pub(crate) fn velocity_in(host: &Host, id: InstanceId) -> Vec3 {
 }
 
 fn spin(lua: &Lua, id: InstanceId) -> Vec3 {
-    spin_in(host(lua), id)
+    let host = host(lua);
+    spin_in(host, &host.tree.borrow(), id)
 }
 
-pub(crate) fn spin_in(host: &Host, id: InstanceId) -> Vec3 {
+pub(crate) fn spin_in(host: &Host, tree: &InstanceTree, id: InstanceId) -> Vec3 {
     let world = host.world.borrow();
-    let mut spin = world.spins.get(&id).copied().unwrap_or_default();
+    let root = world.root_for(id);
+    let mut spin = world.spins.get(&root).copied().unwrap_or_else(|| belt(tree, root, names::BELT_SPIN));
     for (target, request) in &world.requests {
-        if let (true, VelocityRequest::Spin(s)) = (*target == id, request) {
+        if let (true, VelocityRequest::Spin(s)) = (world.root_for(*target) == root, request) {
             spin = *s;
         }
     }
@@ -592,7 +617,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     m.add_method(methods::APPLY_IMPULSE, |lua, this, impulse: Value| {
         require_class(lua, this.0, ClassKind::Part, methods::APPLY_IMPULSE)?;
         let impulse = as_vector3(&impulse).ok_or_else(|| runtime_err("ApplyImpulse expects a Vector3"))?;
-        let m = mass(lua, this.0);
+        let m = crate::compat::assembly_of(lua, this.0).mass;
         request(lua, this.0, VelocityRequest::Add(impulse / m));
         Ok(())
     });
@@ -601,14 +626,9 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         let impulse =
             as_vector3(&impulse).ok_or_else(|| runtime_err("ApplyImpulseAtPosition expects a Vector3"))?;
         let at = as_vector3(&at).ok_or_else(|| runtime_err("ApplyImpulseAtPosition expects a position"))?;
-        let m = mass(lua, this.0);
-        request(lua, this.0, VelocityRequest::Add(impulse / m));
-        // Off-centre pushes spin the part too (as if it were a solid ball).
-        let centre = part_cframe(lua, this.0)?.pos;
-        let size = host(lua).tree.borrow().get_vec3(this.0, Property::Size).unwrap_or(Vec3::ONE);
-        let radius = (size.length() * 0.5).max(0.1);
-        let inertia = 0.4 * m * radius * radius;
-        let spin = spin(lua, this.0) + (at - centre).cross(impulse) / inertia;
+        let whole = crate::compat::assembly_of(lua, this.0);
+        request(lua, this.0, VelocityRequest::Add(impulse / whole.mass));
+        let spin = spin(lua, this.0) + whole.spin_from((at - whole.middle).cross(impulse));
         request(lua, this.0, VelocityRequest::Spin(spin));
         Ok(())
     });
@@ -993,6 +1013,19 @@ pub(crate) fn set_viewport(lua: &Lua, size: Vec2) {
     }
 }
 
+pub(crate) fn set_roots(lua: &Lua, roots: Arc<HashMap<InstanceId, InstanceId>>) {
+    host(lua).world.borrow_mut().roots = roots;
+}
+
+pub(crate) fn set_grounds(lua: &Lua, grounds: HashMap<InstanceId, Vec3>) {
+    host(lua).world.borrow_mut().grounds = grounds;
+}
+
+/// How fast what `part` stands on carries it along.
+pub(crate) fn ground_of(lua: &Lua, part: InstanceId) -> Vec3 {
+    host(lua).world.borrow().grounds.get(&part).copied().unwrap_or_default()
+}
+
 pub(crate) fn set_velocities(lua: &Lua, velocities: HashMap<InstanceId, Vec3>) {
     host(lua).world.borrow_mut().velocities = velocities;
 }
@@ -1005,18 +1038,21 @@ pub(crate) fn set_network_owners(lua: &Lua, owners: HashMap<InstanceId, Instance
     host(lua).world.borrow_mut().owners = owners;
 }
 
-pub(crate) fn network_owner(lua: &Lua, part: InstanceId) -> Option<InstanceId> {
-    host(lua).world.borrow().owners.get(&part).copied()
+pub(crate) fn network_owner(lua: &Lua, parts: &[InstanceId]) -> Option<InstanceId> {
+    let world = host(lua).world.borrow();
+    parts.iter().find_map(|p| world.owners.get(p).copied())
 }
 
-pub(crate) fn request_owner(lua: &Lua, part: InstanceId, owner: Option<Option<InstanceId>>) {
+pub(crate) fn request_owner(lua: &Lua, parts: Vec<InstanceId>, owner: Option<Option<InstanceId>>) {
     let mut world = host(lua).world.borrow_mut();
-    if let Some(Some(player)) = owner {
-        world.owners.insert(part, player);
-    } else {
-        world.owners.remove(&part);
+    for part in parts {
+        if let Some(Some(player)) = owner {
+            world.owners.insert(part, player);
+        } else {
+            world.owners.remove(&part);
+        }
+        world.owner_requests.push((part, owner));
     }
-    world.owner_requests.push((part, owner));
 }
 
 pub(crate) fn take_owner_requests(lua: &Lua) -> Vec<(InstanceId, Option<Option<InstanceId>>)> {

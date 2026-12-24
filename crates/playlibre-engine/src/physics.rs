@@ -31,7 +31,7 @@ pub use crate::rigid::{JointKind, JointSpec};
 /// Downward acceleration, in studs per second squared.
 pub const GRAVITY: f32 = 196.2;
 /// Unanchored parts that fall below this height are destroyed.
-pub const FALLEN_PARTS_HEIGHT: f32 = -100.0;
+pub const FALLEN_PARTS_HEIGHT: f32 = -500.0;
 
 /// The height below which loose parts are destroyed: the workspace's
 /// FallenPartsDestroyHeight, or [`FALLEN_PARTS_HEIGHT`].
@@ -107,6 +107,8 @@ const SHOVE_REACH: f32 = 0.15;
 /// The cosine of the steepest slope a character stands on unless its
 /// humanoid's MaxSlopeAngle says otherwise.
 const GENTLE: f32 = 0.7;
+/// The steepest slope anyone's legs reach the ground on, in degrees.
+const STEEPEST: f32 = 65.0;
 
 fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
     let Some(model) = tree.parent(root).ok().flatten() else { return GENTLE };
@@ -114,8 +116,8 @@ fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
         return GENTLE;
     };
     match tree.get_extra(humanoid, "MaxSlopeAngle") {
-        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(0.0, 89.9).to_radians().cos(),
-        _ => GENTLE,
+        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(0.0, STEEPEST).to_radians().cos(),
+        _ => STEEPEST.to_radians().cos(),
     }
 }
 
@@ -653,6 +655,12 @@ pub struct Physics {
     /// How fast moving parts spin, in radians per second about each world axis.
     spins: HashMap<InstanceId, Vec3>,
     grounded: HashSet<InstanceId>,
+    /// What each walking character stands on.
+    stood_on: Vec<(InstanceId, InstanceId)>,
+    /// How fast what each of them stands on carries them along.
+    grounds: HashMap<InstanceId, Vec3>,
+    /// Anchored parts whose velocity a script just changed.
+    stirred: Vec<InstanceId>,
     /// Moving parts that were in water last step.
     wet: HashSet<InstanceId>,
     /// Characters holding on to something they climb: gravity leaves them be.
@@ -945,6 +953,58 @@ impl Physics {
         } else {
             self.spins.insert(id, spin);
         }
+    }
+
+    /// How fast what `id` stands on carries it along.
+    pub fn ground_velocity(&self, id: InstanceId) -> Vec3 {
+        self.grounds.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Every character something carries along, and how fast.
+    pub fn ground_velocities(&self) -> &HashMap<InstanceId, Vec3> {
+        &self.grounds
+    }
+
+    /// Gives an anchored part a velocity or a spin: what touches it is
+    /// carried along.
+    pub fn set_belt(&mut self, tree: &mut InstanceTree, id: InstanceId, name: &str, v: Vec3) {
+        let v = (v != Vec3::ZERO).then_some(PropertyValue::Vec3(v));
+        if tree.get_extra(id, name).ok().flatten() == v {
+            return;
+        }
+        let _ = tree.set_extra(id, name, v);
+        self.stirred.push(id);
+        self.stirred.extend(self.welded.iter().filter(|(_, (root, _))| *root == id).map(|(part, _)| *part));
+    }
+
+    /// How an anchored part moves what touches it, if it does.
+    fn belt_of(&self, tree: &InstanceTree, id: InstanceId) -> Option<rigid::Belt> {
+        let root = self.welded.get(&id).map_or(id, |(root, _)| *root);
+        let extras = tree.extras(root).ok()?;
+        let read = |name: &str| match extras.get(name) {
+            Some(PropertyValue::Vec3(v)) => Some(*v),
+            _ => None,
+        };
+        let (v, spin) = (read(names::BELT), read(names::BELT_SPIN));
+        if v.is_none() && spin.is_none() || tree.get_bool(root, Property::Anchored) != Some(true) {
+            return None;
+        }
+        Some((v.unwrap_or_default(), spin.unwrap_or_default(), tree.get_vec3(root, Property::Position)?))
+    }
+
+    /// How fast `part`'s surface moves at `at`.
+    fn surface_velocity(&self, tree: &InstanceTree, part: InstanceId, at: Vec3) -> Vec3 {
+        if let Some((v, spin, middle)) = self.belt_of(tree, part) {
+            return v + spin.cross(at - middle);
+        }
+        let root = self.welded.get(&part).map_or(part, |(root, _)| *root);
+        if tree.get_bool(root, Property::Anchored) != Some(false)
+            || tree.name(root) == Ok(names::character::ROOT_PART)
+        {
+            return Vec3::ZERO;
+        }
+        let middle = tree.get_vec3(root, Property::Position).unwrap_or_default();
+        self.velocity(root) + self.angular_velocity(root).cross(at - middle)
     }
 
     /// Spins `id` on behalf of something that keeps turning it (a spinner),
@@ -1327,6 +1387,7 @@ impl Physics {
         // A few each step, in turn, so they don't all wake at once.
         self.since_wake_all = (self.since_wake_all + 1) % WAKE_ALL_STEPS;
         let (epoch, moved) = tree.moved_since(self.moved_read.1);
+        let stirred = std::mem::take(&mut self.stirred);
         // Parts that touch nothing (belt items, effects) wake nothing however
         // many move: thousands of them each frame woke every sleeping part.
         let sleepers = self.rest.values().filter(|r| r.still >= SLEEP_STEPS).count();
@@ -1334,6 +1395,7 @@ impl Physics {
         let (turns, turn) = wake_turn(sleepers, self.since_wake_all);
         let moved: Vec<InstanceId> = moved
             .iter()
+            .chain(&stirred)
             .take(if asleep { usize::MAX } else { 0 })
             .copied()
             .filter(|id| match self.rest.get(id) {
@@ -1835,6 +1897,12 @@ impl Physics {
             } else {
                 playlibre_instance::physical::of_part(tree, id)
             };
+            let weightless = matches!(role, rigid::Role::Member { .. })
+                && playlibre_instance::physical::massless(tree, id);
+            let belt = matches!(role, rigid::Role::Fixed | rigid::Role::Kinematic)
+                .then(|| self.belt_of(tree, id))
+                .flatten()
+                .filter(|_| !character && !body.asleep);
             let made_of = playlibre_instance::physical::Physical {
                 elasticity: if character { 0.1 } else { bounce(made_of.elasticity) },
                 ..made_of
@@ -1872,12 +1940,14 @@ impl Physics {
                 mesh: if character { None } else { mesh_shape(tree, id) },
                 can_collide: body.can_collide,
                 floats: body.water,
-                density: made_of.density,
+                density: if weightless { 0.0 } else { made_of.density },
                 friction: {
                     let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
-                    if self.driven.contains(&root) { 0.0 } else { made_of.friction }
+                    if self.driven.contains(&root) { rigid::GLIDES } else { made_of.friction }
                 },
                 elasticity: made_of.elasticity,
+                weights: (made_of.friction_weight, made_of.elasticity_weight),
+                belt,
                 sail: !character && is_sail(tree, id),
                 fluid: fluid
                     && !character
@@ -2034,6 +2104,22 @@ impl Physics {
         for body in bodies.iter().filter(|b| b.hip > 0.0) {
             self.hips.entry(body.id).or_insert(body.hip);
         }
+        // An anchored part let go of keeps the velocity it was given.
+        for body in bodies.iter().filter(|b| b.sim) {
+            if self.velocities.contains_key(&body.id) {
+                continue;
+            }
+            for (name, spin) in [(names::BELT, false), (names::BELT_SPIN, true)] {
+                if let Ok(Some(PropertyValue::Vec3(v))) = tree.get_extra(body.id, name) {
+                    let _ = tree.set_extra(body.id, name, None);
+                    if spin {
+                        self.spins.insert(body.id, v)
+                    } else {
+                        self.velocities.insert(body.id, v)
+                    };
+                }
+            }
+        }
         let was_grounded = std::mem::take(&mut self.grounded);
         self.wet = bodies.iter().filter(|b| b.water.is_some()).map(|b| b.id).collect();
 
@@ -2083,6 +2169,14 @@ impl Physics {
                 result.fell.push(body.id);
             }
         }
+        self.grounds.clear();
+        for (id, part) in std::mem::take(&mut self.stood_on) {
+            let Some(at) = tree.get_vec3(id, Property::Position) else { continue };
+            let v = self.surface_velocity(tree, part, at);
+            if v.x != 0.0 || v.z != 0.0 {
+                self.grounds.insert(id, v);
+            }
+        }
         for m in &moved {
             if self.rigid.is_grounded(m.id) {
                 self.grounded.insert(m.id);
@@ -2106,13 +2200,37 @@ impl Physics {
         // Touch detection, where everything is now: only pairs where something can move.
         lap();
         let heard = |id: InstanceId| self.heard.as_ref().is_none_or(|h| h.contains(&id));
-        let bodies = if self.heard.as_ref().is_some_and(|h| h.is_empty()) {
+        let mut bodies = if self.heard.as_ref().is_some_and(|h| h.is_empty()) {
             let mut bodies = bodies;
             bodies.retain(|b| !b.anchored);
             bodies
         } else {
             self.recollect_bodies(tree, bodies, dt, gravity)
         };
+        // Welded parts move with their root, so they touch things too.
+        for body in bodies.iter_mut().filter(|b| b.anchored && !b.asleep) {
+            if heard(body.id)
+                && let Some((root, _)) = self.welded.get(&body.id)
+                && tree.get_bool(*root, Property::Anchored) == Some(false)
+                && !self.asleep(*root)
+            {
+                (body.anchored, body.held) = (false, true);
+            }
+        }
+        let own_body = |a: InstanceId, b: InstanceId| {
+            [(a, b), (b, a)].into_iter().any(|(rider, part)| {
+                self.welded.get(&rider).is_some_and(|(root, _)| {
+                    tree.name(*root) == Ok(names::character::ROOT_PART)
+                        && tree.parent(*root).is_ok_and(|model| {
+                            model.is_some_and(|m| tree.is_descendant_of(part, m).unwrap_or(false))
+                        })
+                })
+            })
+        };
+        let by_group = matches!(
+            tree.get_extra(tree.workspace(), "TouchesUseCollisionGroups"),
+            Ok(Some(PropertyValue::Bool(true)))
+        );
         gather += lap();
         let mut current = std::mem::take(&mut self.spare_contacts);
         current.clear();
@@ -2126,10 +2244,15 @@ impl Physics {
                 let a_heard = heard(a.id);
                 for &j in &near[i] {
                     let b = &bodies[j];
-                    if (j < i && !b.anchored) || !(a_heard || heard(b.id)) || self.ignores(a.id, b.id) {
+                    if (j < i && !b.anchored) || !(a_heard || heard(b.id)) {
                         continue; // a moving pair is checked once, from the lower index
                     }
-                    if touching(a, b) {
+                    if together(&self.ignored, &self.passing, a.id, b.id)
+                        || (by_group && self.groups.apart(a.id, b.id))
+                    {
+                        continue;
+                    }
+                    if touching(a, b) && !own_body(a.id, b.id) {
                         current.insert(ordered(a.id, b.id));
                     }
                 }
@@ -2404,6 +2527,7 @@ impl Physics {
             }
             let id = bodies[i].id;
             let mut v = self.velocity(id);
+            let before = v.y;
             match bodies[i].water {
                 None if self.climbing.contains(&id) => {}
                 None => v.y -= gravity * h,
@@ -2418,14 +2542,22 @@ impl Physics {
             let mut grounded = false;
             // Standing on a part (not terrain): no keeping to the terrain under it.
             let mut on_part = false;
+            let mut stands_on = None;
 
             // Move one axis at a time (Y first, so standing on the floor
             // never blocks walking), pushing out of anything solid.
             for ax in [1, 0, 2] {
+                // Rising and falling keep to the exact curve, so a jump
+                // gets as high as it should.
+                let mut speed = if ax == 1 && before != 0.0 && bodies[i].water.is_none() {
+                    (before + v.y) * 0.5
+                } else {
+                    axis(v, ax)
+                };
                 let reach = (axis(bodies[i].half, ax) * 1.8).max(0.25);
-                let pieces = ((axis(v, ax) * h).abs() / reach).ceil().clamp(1.0, 32.0) as usize;
+                let pieces = ((speed * h).abs() / reach).ceil().clamp(1.0, 32.0) as usize;
                 for _ in 0..pieces {
-                    let delta = axis(v, ax) * h / pieces as f32;
+                    let delta = speed * h / pieces as f32;
                     if delta == 0.0 {
                         break;
                     }
@@ -2466,10 +2598,12 @@ impl Physics {
                             if ax == 1 {
                                 grounded = true;
                                 on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
+                                stands_on = Some(other.id);
                             }
                         }
                         bodies[i].pos = pos;
                         set_axis(&mut v, ax, 0.0);
+                        speed = 0.0;
                     }
                 }
             }
@@ -2484,7 +2618,7 @@ impl Physics {
                 let reach = Vec3::new(v.x, 0.0, v.z).length() * h * 1.5 + 0.05;
                 let mut lowered = bodies[i];
                 lowered.pos.y -= reach;
-                let mut top: Option<f32> = None;
+                let mut top: Option<(f32, InstanceId)> = None;
                 let mut tilted = false;
                 for &j in &near[i] {
                     let other = bodies[j];
@@ -2498,14 +2632,15 @@ impl Physics {
                     }
                     if other.collider == Collider::Aabb {
                         let y = other.max().y;
-                        if y <= bodies[i].min().y + EPS {
-                            top = Some(top.map_or(y, |t: f32| t.max(y)));
+                        if y <= bodies[i].min().y + EPS && top.is_none_or(|(t, _)| y > t) {
+                            top = Some((y, other.id));
                         }
                     } else if penetration(&lowered, &other, 0.0).is_some_and(|(n, _)| n.y > bodies[i].slope) {
                         tilted = true;
                     }
                 }
-                if let Some(y) = top {
+                if let Some((y, part)) = top {
+                    stands_on = Some(part);
                     bodies[i].pos.y = y + bodies[i].half.y;
                     v.y = 0.0;
                     grounded = true;
@@ -2550,6 +2685,7 @@ impl Physics {
                                 v = l(vel);
                                 grounded = true;
                                 on_part = true;
+                                stands_on = Some(other.id);
                                 continue;
                             }
                         }
@@ -2560,6 +2696,7 @@ impl Physics {
                             vel.y = vel.y.max(0.0);
                             grounded = true;
                             on_part = true;
+                            stands_on = Some(other.id);
                         } else {
                             pos += n * depth;
                             let into = vel.dot(n);
@@ -2606,6 +2743,7 @@ impl Physics {
             if grounded {
                 self.grounded.insert(id);
             }
+            self.stood_on.extend(stands_on.map(|part| (id, part)));
             if grounded && !bodies[i].walks {
                 // Ground friction, once a frame so it's the same at any frame rate.
                 let damp = (1.0 - 8.0 * slowing).max(0.0);

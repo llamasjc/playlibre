@@ -65,7 +65,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 13: vehicle seats have `ThrottleFloat` and `SteerFloat`.
 /// 14: the sound service (and the sounds and sound groups in it) is shared.
 /// 15: spot lights have `Face`; surface lights have their own settings.
-pub const PROTOCOL: u64 = 15;
+/// 16: parts fall to -500 by default, and anchored parts can be conveyors.
+pub const PROTOCOL: u64 = 16;
 /// Messages longer than this many bytes are sent compressed.
 pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -5398,6 +5399,7 @@ impl PlaySession {
             physics += at.elapsed().as_secs_f64();
         }
         joined.report_parts(&tree.borrow(), &self.physics, Instant::now());
+        self.share_roots();
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
         self.runtime.set_angular_velocities(
             self.physics.angular_velocities().iter().map(|(k, v)| (*k, *v)).collect(),
@@ -5884,6 +5886,7 @@ impl PlaySession {
             let ours = !joined.back.contains_key(&id)
                 || joined.back.get(&id).is_some_and(|b| joined.owned.contains(b))
                 || own.is_some_and(|m| t.is_descendant_of(id, m).unwrap_or(false));
+            let id = self.moved_by(t, id);
             if !ours || t.get_bool(id, Property::Anchored) != Some(false) {
                 continue;
             }
@@ -6560,7 +6563,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (15, 14810639228309813543),
+            (16, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

@@ -522,10 +522,10 @@ fn worked_out(
             Some(Read::CFrame(CFrame::new(tree.get_vec3(id, pos).unwrap_or_default(), turn)))
         }
         b"AssemblyLinearVelocity" if class.is_physical() => {
-            Some(Read::Vector(crate::world::velocity_in(host, id)))
+            Some(Read::Vector(crate::world::velocity_in(host, tree, id)))
         }
         b"AssemblyAngularVelocity" if class.is_physical() => {
-            Some(Read::Vector(crate::world::spin_in(host, id)))
+            Some(Read::Vector(crate::world::spin_in(host, tree, id)))
         }
         b"WorldPosition"
             if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>

@@ -76,6 +76,7 @@ pub use kept::set_script_cache;
 pub fn animation_key(id: &str) -> String {
     keyframes::id_key(id)
 }
+pub use compat::assembly_root;
 pub use mlua;
 #[cfg(target_os = "android")]
 pub use parallel::worker_tids;
@@ -1338,6 +1339,16 @@ impl ScriptRuntime {
         velocities: std::collections::HashMap<InstanceId, playlibre_instance::Vec3>,
     ) {
         world::set_velocities(&self.lua, velocities)
+    }
+
+    /// Tells scripts which part each welded part moves with.
+    pub fn set_roots(&self, roots: std::sync::Arc<std::collections::HashMap<InstanceId, InstanceId>>) {
+        world::set_roots(&self.lua, roots)
+    }
+
+    /// Tells scripts how fast the ground carries each character.
+    pub fn set_grounds(&self, grounds: std::collections::HashMap<InstanceId, playlibre_instance::Vec3>) {
+        world::set_grounds(&self.lua, grounds)
     }
 
     /// Tells scripts how fast each part spins (`AssemblyAngularVelocity`).

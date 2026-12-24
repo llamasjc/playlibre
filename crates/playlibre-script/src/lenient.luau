@@ -6595,6 +6595,9 @@ local function root_of(part)
 			best = p
 		else
 			local a, b = p.RootPriority, best.RootPriority
+			if p.Massless ~= best.Massless then
+				a, b = p.Massless and 0 or 1, best.Massless and 0 or 1
+			end
 			local hrp = p.Name == "HumanoidRootPart" and p.Parent and p.Parent:FindFirstChildOfClass("Humanoid")
 			if hrp or a > b or (a == b and volume(p) > volume(best)) then
 				best = p
@@ -7799,7 +7802,7 @@ do
 		GetVelocityAtPosition = function(self, at)
 			local root = root_of(self)
 			local w = root.AssemblyAngularVelocity
-			return velocity(root) + w:Cross(at - root.Position)
+			return velocity(root) + w:Cross(at - root.AssemblyCenterOfMass)
 		end,
 	})
 	add(methods, "Model", {
@@ -7828,8 +7831,9 @@ do
 	add(getters, "BasePart", {
 		AssemblyCenterOfMass = function(self)
 			local sum, total = Vector3.zero, 0
+			local root = root_of(self)
 			for _, p in ipairs(assembly(self, true)) do
-				local m = p:GetMass()
+				local m = p.Massless and p ~= root and 0 or p:GetMass()
 				sum += p.Position * m
 				total += m
 			end

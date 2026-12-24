@@ -686,3 +686,27 @@ fn web_request_setting_comes_across() {
         assert_eq!(kept, allowed.filter(|on| *on).map(PropertyValue::Bool), "{allowed:?}");
     }
 }
+
+#[test]
+fn conveyor_speeds_and_root_priorities_open() {
+    let part = |anchored: bool| {
+        InstanceBuilder::new("Part")
+            .with_name(if anchored { "Belt" } else { "Loose" })
+            .with_property("Anchored", anchored)
+            .with_property("Velocity", Vector3::new(10.0, 0.0, 0.0))
+            .with_property("RootPriority", if anchored { 0 } else { 5 })
+    };
+    let dom = WeakDom::new(
+        InstanceBuilder::new("DataModel")
+            .with_child(InstanceBuilder::new("Workspace").with_children([part(true), part(false)])),
+    );
+    let path = std::env::temp_dir().join(format!("playlibre-belt-{}.rbxl", std::process::id()));
+    rbx_binary::to_writer(std::fs::File::create(&path).unwrap(), &dom, dom.root().children()).unwrap();
+    let (tree, _) = playlibre_rbx::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let belt = |name: &str| tree.get_extra(find(&tree, name), playlibre_script::names::BELT).unwrap();
+    assert_eq!(belt("Belt"), Some(PropertyValue::Vec3(playlibre_instance::Vec3::new(10.0, 0.0, 0.0))));
+    assert_eq!(belt("Loose"), None);
+    let priority = |name: &str| playlibre_instance::physical::root_priority(&tree, find(&tree, name));
+    assert_eq!((priority("Belt"), priority("Loose")), (0, 5));
+}

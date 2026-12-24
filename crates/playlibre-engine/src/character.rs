@@ -427,6 +427,28 @@ pub(crate) fn is_body(tree: &InstanceTree, model: InstanceId) -> bool {
         })
 }
 
+/// The root part that moves `part`, when it is a limb or the head of a body.
+pub fn body_root(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
+    use part_names::*;
+    let limb = [HEAD, TORSO, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG];
+    if !limb.contains(&tree.name(part).ok()?) {
+        return None;
+    }
+    let model = tree.parent(part).ok()??;
+    find_rig(tree, model)?;
+    let root = tree.find_first_child(model, names::ROOT_PART).ok()??;
+    (tree.get_bool(root, Property::Anchored) == Some(false)).then_some(root)
+}
+
+/// The head and limbs that move with `root`, when it is the root of a body.
+pub fn body_parts(tree: &InstanceTree, root: InstanceId) -> Option<[InstanceId; 6]> {
+    if tree.name(root) != Ok(names::ROOT_PART) {
+        return None;
+    }
+    let (head, limbs) = find_rig(tree, tree.parent(root).ok()??)?;
+    Some([head, limbs.torso, limbs.left_arm, limbs.right_arm, limbs.left_leg, limbs.right_leg])
+}
+
 fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
     Some(CFrame::new(
         tree.get_vec3(part, Property::Position)?,
@@ -1359,7 +1381,8 @@ pub fn drive(
             physics.set_velocity(root, v);
             return;
         }
-        let (want_x, want_z) = (dir.x * walk, dir.z * walk);
+        let ground = physics.ground_velocity(root);
+        let (want_x, want_z) = (dir.x * walk + ground.x, dir.z * walk + ground.z);
         let flung = (v.x * v.x + v.z * v.z).sqrt() > walk + 1.0;
         if flung && !physics.is_grounded(root) {
             // Thrown by something (a launch pad, an explosion): keep the
