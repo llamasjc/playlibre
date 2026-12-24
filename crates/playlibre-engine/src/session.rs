@@ -250,13 +250,6 @@ pub(crate) struct Avatar {
     /// While the character waits for that look: seconds before it stops
     /// waiting (see [`APPEARANCE_WAIT`]).
     pub(crate) appearance_wait: Option<f32>,
-    /// For a player on another computer: how much further it may say its
-    /// character went.
-    pub(crate) travel: Option<crate::net::Allowance>,
-    /// How many more moves its own scripts may make that skip those checks.
-    pub(crate) warps: Option<crate::net::Allowance>,
-    pub(crate) air: Option<(web_time::Instant, f32, bool)>,
-    pub(crate) ground: Option<playlibre_instance::Vec3>,
     pub(crate) held_prompts: Vec<InstanceId>,
 }
 
@@ -289,10 +282,6 @@ impl Avatar {
             teleports: 0,
             look: None,
             appearance_wait: None,
-            travel: None,
-            warps: None,
-            air: None,
-            ground: None,
             held_prompts: Vec::new(),
         }
     }
@@ -463,6 +452,8 @@ pub struct PlaySession {
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
     pub(crate) camera_moved: bool,
+    /// The parts joints held last frame.
+    pub(crate) held: Vec<InstanceId>,
     /// What scripts saw and moved in the last step.
     pub(crate) scripted: Option<Scripted>,
     /// What the player does by now, while a step runs on its own thread.
@@ -549,6 +540,7 @@ impl PlaySession {
             player_answers: Vec::new(),
             place_id: 0,
             camera_moved: false,
+            held: Vec::new(),
             scripted: None,
             newest: None,
             controls: (true, true),
@@ -1140,7 +1132,9 @@ impl PlaySession {
             && crate::character::auto_rotates(&tree, character.humanoid)
         {
             // Turn smoothly, the short way round, rather than snapping.
-            let now = tree.get_vec3(character.root, Property::Orientation).unwrap_or_default().y;
+            let now = crate::character::upright_yaw(
+                tree.get_vec3(character.root, Property::Orientation).unwrap_or_default(),
+            );
             let yaw = crate::character::turn_toward(now, crate::character::yaw_of(dir), dt);
             let facing = PropertyValue::Vec3(Vec3::new(0.0, yaw, 0.0));
             let _ = tree.set(character.root, Property::Orientation, facing);

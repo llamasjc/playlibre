@@ -742,7 +742,7 @@ pub fn pose_body(
     limbs: &Limbs,
     pose: Pose,
 ) {
-    let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
+    let yaw = upright_yaw(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
     if let Some(plan) = plan_body(tree, body, root, yaw, head, limbs, pose) {
         apply_body(tree, body, root, limbs, plan);
     }
@@ -947,6 +947,8 @@ pub fn walk_pose(swing: f32, sitting: bool) -> playlibre_instance::animation::Po
 
 /// Radians of stride per stud walked.
 pub const STRIDE_PER_STUD: f32 = 0.9;
+/// The most radians of stride a second: faster, the legs flicker.
+const MOST_STRIDE_RATE: f32 = 30.0;
 
 /// How far the legs swing from straight down, `phase` radians into a stride.
 pub fn swing_for(phase: f32) -> f32 {
@@ -958,7 +960,7 @@ pub fn swing_for(phase: f32) -> f32 {
 pub fn stride_after(stride: f32, moved: f32, dt: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     if moved > 0.5 * dt {
-        return (stride + moved * STRIDE_PER_STUD) % TAU;
+        return (stride + (moved * STRIDE_PER_STUD).min(MOST_STRIDE_RATE * dt)) % TAU;
     }
     let rest = (stride / PI).round() * PI;
     let eased = stride + (rest - stride) * (1.0 - (-12.0 * dt).exp());
@@ -1185,8 +1187,23 @@ impl Character {
     /// Keeps the body on the root, as it was last posed. Call after
     /// [`Physics::step`]; the session poses it properly later in the frame.
     pub fn follow(&self, tree: &mut InstanceTree, body: &mut Body) {
+        self.stand_up(tree);
         let pose = Pose { settle: true, ..body.pose(self.root) };
         self.pose_with(tree, body, pose);
+    }
+
+    /// Turns a tipped root (a script's CFrame, say) back upright, facing
+    /// the way it faced, unless the humanoid stands on its platform.
+    pub fn stand_up(&self, tree: &mut InstanceTree) {
+        let Some(o) = tree.get_vec3(self.root, Property::Orientation) else { return };
+        if (o.x == 0.0 && o.z == 0.0) || platform_standing(tree, self.humanoid) {
+            return;
+        }
+        let _ = tree.set(
+            self.root,
+            Property::Orientation,
+            PropertyValue::Vec3(Vec3::new(0.0, upright_yaw(o), 0.0)),
+        );
     }
 }
 
@@ -1246,6 +1263,21 @@ pub fn turn_toward(from: f32, to: f32, dt: f32) -> f32 {
 /// The yaw (in degrees) that faces along `dir`.
 pub fn yaw_of(dir: Vec3) -> f32 {
     (-dir.x).atan2(-dir.z).to_degrees()
+}
+
+/// The way something turned to `orientation` faces along the ground, even
+/// tipped over or looking straight up or down.
+pub fn upright_yaw(orientation: Vec3) -> f32 {
+    if orientation.x == 0.0 && orientation.z == 0.0 {
+        return orientation.y;
+    }
+    let turn = Rotation::from_orientation(orientation);
+    let look = turn.apply(Vec3::new(0.0, 0.0, -1.0));
+    if look.x * look.x + look.z * look.z > 1e-4 {
+        return yaw_of(look);
+    }
+    let up = turn.apply(Vec3::new(0.0, 1.0, 0.0));
+    yaw_of(if look.y > 0.0 { Vec3::new(-up.x, 0.0, -up.z) } else { up })
 }
 
 /// A humanoid setting playlibre keeps by its script name (one scripts set,
@@ -1600,6 +1632,34 @@ fn stick(tree: &mut InstanceTree, head: InstanceId, stuck: &[InstanceId]) {
 mod tests {
     use super::*;
     use playlibre_instance::PartShape;
+
+    #[test]
+    fn a_tipped_root_still_faces_its_way_and_stands_up() {
+        for yaw in [-170.0f32, -90.0, 0.0, 45.0, 135.0, 180.0] {
+            for tilt in [0.0f32, 30.0, 89.999, 90.0, -90.0, -89.99, 170.0] {
+                let o = Rotation::about_y(yaw.to_radians()) * Rotation::about_x(tilt.to_radians());
+                let got = upright_yaw(o.to_orientation());
+                let off = (got - yaw + 180.0).rem_euclid(360.0) - 180.0;
+                let off = if tilt.abs() > 90.0 { (off.abs() - 180.0).abs() } else { off.abs() };
+                assert!(off < 0.5, "yaw {yaw} tilt {tilt}: {got}");
+            }
+        }
+        let mut tree = InstanceTree::new();
+        let c = Character::spawn_wearing(&mut tree, "P", None, Look::for_player(1));
+        let tipped = Rotation::about_y(0.5) * Rotation::about_x(90f32.to_radians()) * Rotation::about_z(1.0);
+        tree.set(c.root, Property::Orientation, PropertyValue::Vec3(tipped.to_orientation())).unwrap();
+        c.follow(&mut tree, &mut Body::default());
+        let o = tree.get_vec3(c.root, Property::Orientation).unwrap();
+        assert!(o.x == 0.0 && o.z == 0.0, "{o:?}");
+    }
+
+    #[test]
+    fn legs_never_swing_faster_than_they_can_be_seen() {
+        let fast = stride_after(0.0, 200.0 / 30.0, 1.0 / 30.0);
+        assert!(fast <= MOST_STRIDE_RATE / 30.0 + 1e-4, "{fast}");
+        let walk = stride_after(0.0, 16.0 / 60.0, 1.0 / 60.0);
+        assert!((walk - 16.0 / 60.0 * STRIDE_PER_STUD).abs() < 1e-4);
+    }
 
     #[test]
     fn a_thrown_character_keeps_as_much_speed_at_any_frame_rate() {

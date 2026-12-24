@@ -36,6 +36,12 @@ const FALL_FADE: f32 = 0.3;
 const FALL_AFTER: f32 = 0.2;
 /// Walking speed at which a walk plays at its own speed.
 const WALK_RATE: f32 = 14.5;
+/// The fastest a walk plays: faster, its steps blur into a flicker.
+const MOST_WALK_SPEED: f32 = 3.0;
+/// Walking speeds that start and stop a walk: apart, so a speed that
+/// wobbles around one doesn't flick between walking and standing.
+const WALK_FROM: f32 = 0.5;
+const WALK_UNTIL: f32 = 0.1;
 const CLIMB_RATE: f32 = 12.0;
 
 fn make(tree: &mut InstanceTree, class: ClassKind, name: &str, parent: InstanceId) -> Option<InstanceId> {
@@ -132,7 +138,7 @@ impl Moves {
             Move::Jump
         } else if !f.grounded && (self.air > FALL_AFTER || self.now == Move::Jump || self.now == Move::Fall) {
             Move::Fall
-        } else if f.speed > 0.5 {
+        } else if f.speed > if self.now == Move::Walk { WALK_UNTIL } else { WALK_FROM } {
             Move::Walk
         } else {
             Move::Idle
@@ -160,7 +166,7 @@ impl Moves {
         }
         self.faded += f.dt;
         let rate = match self.now {
-            Move::Walk => f.speed / WALK_RATE,
+            Move::Walk => (f.speed / WALK_RATE).min(MOST_WALK_SPEED),
             Move::Climb => f.rise / CLIMB_RATE,
             _ => 1.0,
         };

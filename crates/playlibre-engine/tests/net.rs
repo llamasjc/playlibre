@@ -662,47 +662,7 @@ fn host_sees(host: &PlaySession) -> Option<Vec3> {
 }
 
 #[test]
-fn a_joined_computer_cannot_teleport_its_character_across_the_map() {
-    let tree = Rc::new(RefCell::new(game()));
-    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
-    let port = host.host_address().unwrap().port();
-    let mut guest =
-        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
-            .unwrap();
-    until(&mut host, &mut guest, CharacterInput::default(), |h, g| {
-        g.character().is_some() && host_sees(h).is_some()
-    });
-    // Let the character land.
-    for _ in 0..60 {
-        host.step(DT, CharacterInput::default());
-        guest.step(DT, CharacterInput::default());
-    }
-    let start = host_sees(&host).unwrap();
-
-    // A changed copy of the app moves its character 5000 studs in one go.
-    let root = guest.character().unwrap().root;
-    let far = Vec3::new(start.x + 5000.0, start.y, start.z);
-    guest.runtime().tree().borrow_mut().set(root, Property::Position, PropertyValue::Vec3(far)).unwrap();
-    for _ in 0..30 {
-        host.step(DT, CharacterInput::default());
-        guest.step(DT, CharacterInput::default());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    let on_host = host_sees(&host).unwrap();
-    assert!((on_host - start).length() < 20.0, "the host kept them where they were: {on_host:?}");
-    // And their own computer is put back too.
-    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
-        let at = g.runtime().tree().borrow().get_vec3(root, Property::Position).unwrap();
-        (at - start).length() < 20.0
-    });
-
-    // Walking normally still works afterwards.
-    let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..CharacterInput::default() };
-    until(&mut host, &mut guest, walk, |h, _| host_sees(h).is_some_and(|p| p.x > start.x + 5.0));
-}
-
-#[test]
-fn a_joined_computer_cannot_fly() {
+fn a_joined_player_keeps_moving_while_the_host_is_stuck_and_is_never_pulled_back() {
     let tree = Rc::new(RefCell::new(game()));
     let mut host = PlaySession::host(tree, 0, None, true).unwrap();
     let port = host.host_address().unwrap().port();
@@ -716,42 +676,32 @@ fn a_joined_computer_cannot_fly() {
         host.step(DT, CharacterInput::default());
         guest.step(DT, CharacterInput::default());
     }
-    let mine = host.character().unwrap().root;
-    host.runtime()
+    let c = guest.character().unwrap();
+    let start = guest.runtime().tree().borrow().get_vec3(c.root, Property::Position).unwrap();
+    let humanoid = c.humanoid;
+    guest
+        .runtime()
         .tree()
         .borrow_mut()
-        .set(mine, Property::Position, PropertyValue::Vec3(Vec3::new(60.0, 3.0, 0.0)))
+        .set(humanoid, Property::WalkSpeed, PropertyValue::Number(40.0))
         .unwrap();
+    let walk = CharacterInput { move_dir: Vec3::new(-1.0, 0.0, 0.0), ..CharacterInput::default() };
     for _ in 0..30 {
-        host.step(DT, CharacterInput::default());
-        guest.step(DT, CharacterInput::default());
+        guest.step(DT, walk);
     }
-    let start = host_sees(&host).unwrap();
-
-    let root = guest.character().unwrap().root;
-    let began = std::time::Instant::now();
-    let mut highest = 0.0f32;
-    let mut put_down = false;
-    while began.elapsed().as_secs_f32() < 6.0 {
-        let rise = (began.elapsed().as_secs_f32() * 20.0).min(40.0);
-        let up = Vec3::new(start.x, start.y + rise, start.z);
-        guest.runtime().tree().borrow_mut().set(root, Property::Position, PropertyValue::Vec3(up)).unwrap();
-        guest.physics_mut().set_velocity(root, Vec3::ZERO);
+    let moved = guest.runtime().tree().borrow().get_vec3(c.root, Property::Position).unwrap();
+    assert!(moved.x < start.x - 10.0, "walked with no word from the host: {moved:?}");
+    let mut farthest = moved.x;
+    for _ in 0..90 {
         host.step(DT, CharacterInput::default());
-        guest.step(DT, CharacterInput::default());
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let y = host_sees(&host).unwrap().y;
-        highest = highest.max(y);
-        if began.elapsed().as_secs_f32() > 3.0 && highest > start.y + 30.0 && y < start.y + 8.0 {
-            put_down = true;
-            break;
-        }
+        guest.step(DT, walk);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let x = guest.runtime().tree().borrow().get_vec3(c.root, Property::Position).unwrap().x;
+        assert!(x <= farthest + 0.5, "pulled back from {farthest} to {x}");
+        farthest = farthest.min(x);
     }
-    assert!(highest > start.y + 30.0, "rising a little at first is let through: {highest}");
-    assert!(put_down, "the host put them back on the ground");
-
-    let walk = CharacterInput { move_dir: Vec3::new(1.0, 0.0, 0.0), ..CharacterInput::default() };
-    until(&mut host, &mut guest, walk, |h, _| host_sees(h).is_some_and(|p| p.x > start.x + 5.0));
+    let on_host = host_sees(&host).unwrap();
+    assert!(on_host.x < moved.x, "the host took the fast moves: {on_host:?}");
 }
 
 #[test]

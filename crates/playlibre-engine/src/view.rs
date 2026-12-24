@@ -4753,7 +4753,7 @@ fn subject_followed(
     }
     let offset = humanoid.map_or(Default::default(), |h| crate::character::camera_offset(tree, h, root));
     let position = tree.get_vec3(root, Property::Position)? + offset;
-    let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
+    let yaw = crate::character::upright_yaw(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
     Some(Followed { root, model, position, yaw, driving: None })
 }
 
@@ -4848,7 +4848,8 @@ pub(crate) fn follow_camera(
             .filter(|_| !motion.aside)
             .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
-        let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
+        let yaw =
+            crate::character::upright_yaw(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
         let model = character.map(|c| c.model);
         let driving = character.and_then(|c| {
             tree.descendants_of_class(tree.workspace(), ClassKind::VehicleSeat)

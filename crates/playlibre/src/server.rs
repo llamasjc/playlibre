@@ -631,7 +631,7 @@ pub fn run(
         // A crash inside one step ends this server tidily (its listing is
         // taken down and the reason said), not with a bare panic.
         let now = Instant::now();
-        let dt = now.duration_since(last).as_secs_f32().min(0.1);
+        let dt = now.duration_since(last).as_secs_f32().min(0.25);
         last = now;
         let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.step(dt, CharacterInput::default())

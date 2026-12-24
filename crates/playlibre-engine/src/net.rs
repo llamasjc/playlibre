@@ -17,8 +17,8 @@
 //! has just joined gets everything as creations. Instances are named by the
 //! host's ids; the joined computer keeps a map to its own.
 //!
-//! Characters move on the host, so a joined player sees their own
-//! character's moves once the host has made them.
+//! Each joined computer moves its own character itself, with or without
+//! word from the host, and the host takes where it says.
 
 use std::collections::VecDeque;
 
@@ -34,7 +34,7 @@ use web_time::Instant;
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
     ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property, PropertyValue,
-    Rotation, StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
+    StreamOutBehavior, Vec3, place,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
@@ -137,11 +137,7 @@ const GUEST_ACTION_BURST: f32 = 240.0;
 const MAX_WAITING: usize = 16;
 const MAX_WAITING_PER_IP: usize = 4;
 pub(crate) const MAX_PLAYERS: usize = 100;
-const WARPS_PER_SECOND: f32 = 1.0;
-const WARP_BURST: f32 = 4.0;
 const MAX_COORD: f32 = 1_000_000.0;
-const AIR_GRACE: f32 = 1.0;
-const AIR_SLACK: f32 = 10.0;
 const VOICE_PER_SECOND: f32 = 30.0;
 const VOICE_BURST: f32 = 60.0;
 const FILES_PER_SECOND: f32 = 200.0;
@@ -4067,114 +4063,6 @@ fn move_json(input: CharacterInput) -> Json {
     })
 }
 
-/// Whether a solid wall stands between where a character was and where its
-/// computer says it went: a cheat walking through walls ("noclip"). Two
-/// rays, at the middle of the character and a stud higher, must both be
-/// stopped, so steps, slopes and low ledges never count. Terrain and parts
-/// that don't collide don't count either.
-pub(crate) fn walls_between(tree: &InstanceTree, model: InstanceId, from: Vec3, to: Vec3) -> bool {
-    let step = Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z);
-    let length = step.length();
-    if !length.is_finite() || length < 0.25 {
-        return false;
-    }
-    let solid = |part: InstanceId| {
-        tree.class(part).is_ok_and(|c| c != ClassKind::Terrain)
-            && tree.get_bool(part, Property::CanCollide) != Some(false)
-            && !tree.is_descendant_of(part, model).unwrap_or(false)
-    };
-    [0.0, 1.0].iter().all(|up| {
-        let start = Vec3::new(from.x, from.y + up, from.z);
-        playlibre_instance::geometry::raycast(tree, start, step, solid)
-            .is_some_and(|hit| hit.distance < length - 0.1)
-    })
-}
-
-/// How far a joined computer may say its character went. Generous, so
-/// lag, knocks and launch pads still get through, but nowhere near what a
-/// teleport or a speed hack needs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct MoveLimits {
-    /// Studs a second, sideways and up, kept up for as long as they like.
-    pub(crate) speed: f32,
-    /// Studs that may be saved up, for a burst after a lag spike.
-    pub(crate) burst: f32,
-}
-
-impl MoveLimits {
-    pub(crate) fn for_character(walk_speed: f32, jump_power: f32) -> Self {
-        let fastest = walk_speed.max(16.0).max(jump_power.max(50.0) * 0.5);
-        let speed = fastest * 4.0 + 100.0;
-        Self { speed, burst: speed * 2.0 + 20.0 }
-    }
-
-    pub(crate) fn allowance(self, now: Instant) -> Allowance {
-        Allowance::new(self.speed, self.burst, now)
-    }
-
-    /// How much of the allowance a move uses: falling is free, so a
-    /// long fall never counts against anyone.
-    pub(crate) fn distance(self, from: Vec3, to: Vec3) -> f32 {
-        let sideways = Vec3::new(to.x - from.x, 0.0, to.z - from.z).length();
-        let up = (to.y - from.y).max(0.0);
-        let d = sideways + up;
-        if d.is_finite() { d } else { f32::INFINITY }
-    }
-
-    /// A reported velocity, no faster than allowed (falling as fast as anything falls).
-    pub(crate) fn clamp_velocity(self, v: Vec3) -> Vec3 {
-        let sideways = Vec3::new(v.x, 0.0, v.z);
-        let sideways =
-            if sideways.length() > self.speed { sideways.normalize_or_zero() * self.speed } else { sideways };
-        Vec3::new(sideways.x, v.y.clamp(-1000.0, self.speed), sideways.z)
-    }
-}
-
-pub(crate) fn held_up(tree: &InstanceTree, model: InstanceId, pos: Vec3) -> bool {
-    let lo = pos - Vec3::new(2.5, 6.0, 2.5);
-    let hi = pos + Vec3::new(2.5, 2.0, 2.5);
-    let region = Region::Box { center: (lo + hi) * 0.5, rot: Rotation::IDENTITY, half: (hi - lo) * 0.5 };
-    let parts = tree.parts_near_box(lo, hi).into_iter().any(|part| {
-        tree.get_bool(part, Property::CanCollide) != Some(false)
-            && !tree.is_descendant_of(part, model).unwrap_or(false)
-            && Region::of_part(tree, part).is_some_and(|r| r.overlaps(region))
-    });
-    parts
-        || tree.terrain().and_then(|t| tree.voxels(t).ok()).is_some_and(|v| {
-            let (a, b) = (cell_at(lo), cell_at(hi));
-            (a.0..=b.0).any(|x| (a.1..=b.1).any(|y| (a.2..=b.2).any(|z| v.get(x, y, z).is_some())))
-        })
-}
-
-fn pushed(tree: &InstanceTree, model: InstanceId, root: InstanceId) -> bool {
-    tree.get_bool(root, Property::Anchored) == Some(true)
-        || tree.descendants(model).unwrap_or_default().iter().any(|d| {
-            tree.class(*d).is_ok_and(|c| {
-                matches!(
-                    c,
-                    ClassKind::BodyVelocity
-                        | ClassKind::BodyForce
-                        | ClassKind::BodyPosition
-                        | ClassKind::LinearVelocity
-                        | ClassKind::VectorForce
-                        | ClassKind::AlignPosition
-                        | ClassKind::RopeConstraint
-                        | ClassKind::SpringConstraint
-                        | ClassKind::RodConstraint
-                )
-            })
-        })
-}
-
-pub(crate) fn highest_in_air(climb: f32, gravity: f32, rose_from: f32, seconds: f32) -> f32 {
-    if gravity <= 0.0 {
-        return f32::INFINITY;
-    }
-    let peak = climb / gravity;
-    let t = seconds.min((seconds - AIR_GRACE).max(peak));
-    rose_from + AIR_SLACK + climb * t - 0.5 * gravity * t * t
-}
-
 fn vec3_from(json: Option<&Json>) -> Option<Vec3> {
     let items = json?.as_array().filter(|a| a.len() == 3)?;
     let f = |i: usize| items[i].as_f64().map(|v| v as f32).filter(|v| v.is_finite());
@@ -5207,9 +5095,7 @@ impl PlaySession {
                             peer.warps = peer.warps.max(warps);
                         }
                         self.welds.note_new(&tree.borrow());
-                        if let Some(back) = self.remote_move(index, &message, now) {
-                            host.teleports.push(back);
-                        }
+                        self.remote_move(index, &message);
                     }
                     "pm" => {
                         if let Some(n) = message.get("n").and_then(Json::as_u64) {
@@ -6003,6 +5889,24 @@ impl PlaySession {
         self.adopt_player(&mut joined);
         self.note_writes(true);
         joined.glide(&mut tree.borrow_mut());
+        // Our own character moves before the scripts run, so they see it
+        // this frame where it is drawn.
+        let ticks = self.physics.tick_due(dt);
+        if ticks {
+            self.physics.set_collision_rules(self.runtime.collision_rules());
+        }
+        let input = self.newest_input(input);
+        let mut physics = 0.0;
+        let own = self.avatars.iter().position(|a| !a.remote);
+        if let Some(index) = own {
+            self.advance_hold(index, dt);
+            let at = Instant::now();
+            let held = std::mem::take(&mut self.held);
+            self.move_own_character(&mut joined, index, input, dt, &held);
+            self.held = held;
+            physics = at.elapsed().as_secs_f64();
+            self.refresh_hotbar(index);
+        }
         self.note_writes(false);
         let before_scripts = self.touched_now();
 
@@ -6036,21 +5940,13 @@ impl PlaySession {
         let (held, on_heads, _) =
             self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
         self.physics.set_on_heads(on_heads);
-        // What only a physics tick uses is worked out when there is one.
-        let ticks = self.physics.tick_due(dt);
-        if ticks {
-            self.physics.set_collision_rules(self.runtime.collision_rules());
-        }
         joined.movers_wait += dt;
-        let input = self.newest_input(input);
-        let mut physics = 0.0;
-        let own = self.avatars.iter().position(|a| !a.remote);
-        if let Some(index) = own {
-            self.advance_hold(index, dt);
-            let at = Instant::now();
-            self.move_own_character(&mut joined, index, input, dt, &held);
-            physics = at.elapsed().as_secs_f64();
-            self.refresh_hotbar(index);
+        if let Some(model) = joined.own_model.filter(|_| own.is_some()) {
+            let mut t = tree.borrow_mut();
+            self.welds.pose_joints_within(&mut t, model, &|id| !joined.back.contains_key(&id));
+            if joined.owning {
+                self.welds.carry_within(&mut t, model, &|id| joined.heard.get(&id).copied());
+            }
         }
         if own.is_none() || !joined.owning {
             let at = Instant::now();
@@ -6065,6 +5961,7 @@ impl PlaySession {
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
         }
+        self.held = held;
         self.note_writes(false);
         joined.report_parts(&tree.borrow(), &self.physics, Instant::now());
         self.share_roots();
@@ -6224,90 +6121,30 @@ impl PlaySession {
     /// A joined computer saying where its character went. A move further
     /// than the character could have gone is refused: the character stays,
     /// and the teleport returned puts it back on that computer too.
-    fn remote_move(
-        &mut self,
-        index: usize,
-        message: &Json,
-        now: Instant,
-    ) -> Option<(InstanceId, u64, Vec3, f32)> {
+    fn remote_move(&mut self, index: usize, message: &Json) {
         let tree = self.runtime.tree().clone();
         let avatar = &self.avatars[index];
-        let c = avatar.character?;
+        let Some(c) = avatar.character else { return };
         let current = message.get("m").and_then(Json::as_u64) == Some(c.model.to_bits());
         let seq = message.get("seq").and_then(Json::as_u64).unwrap_or(0);
         if !current || seq != avatar.teleports || !avatar.moves_itself(&tree.borrow()) {
-            return None;
+            return;
         }
-        let pos = vec3_from(message.get("pos"))?;
-        let vel = vec3_from(message.get("vel"));
-        let yaw = message.get("yaw").and_then(Json::as_f64).filter(|y| y.is_finite()).unwrap_or(0.0) as f32;
-        let (from, limits) = {
-            let t = tree.borrow();
-            let from = t.get_vec3(c.root, Property::Position).unwrap_or(pos);
-            let walk = t.get_number(c.humanoid, Property::WalkSpeed).unwrap_or(16.0) as f32;
-            let jump = t.get_number(c.humanoid, Property::JumpPower).unwrap_or(50.0) as f32;
-            (from, MoveLimits::for_character(walk, jump))
+        let Some(pos) =
+            vec3_from(message.get("pos")).filter(|p| [p.x, p.y, p.z].iter().all(|v| v.abs() <= MAX_COORD))
+        else {
+            return;
         };
-        if [pos.x, pos.y, pos.z].iter().any(|v| v.abs() > MAX_COORD) {
-            return None;
-        }
-        let avatar = &mut self.avatars[index];
-        let warp = message.get("warp").and_then(Json::as_bool) == Some(true)
-            && avatar
-                .warps
-                .get_or_insert_with(|| Allowance::new(WARPS_PER_SECOND, WARP_BURST, now))
-                .spend(1.0, now);
-        let through_wall = !warp && walls_between(&tree.borrow(), c.model, from, pos);
-        let travel = avatar.travel.get_or_insert_with(|| limits.allowance(now));
-        travel.per_second = limits.speed;
-        travel.most = limits.burst;
-        let mut back = from;
-        let mut refused = (!warp && !travel.spend(limits.distance(from, pos), now)) || through_wall;
-        if !refused {
-            let t = tree.borrow();
-            let gravity =
-                t.get_number(t.workspace(), Property::Gravity).map_or(crate::physics::GRAVITY, |g| g as f32);
-            if held_up(&t, c.model, pos) || pushed(&t, c.model, c.root) {
-                avatar.air = None;
-                avatar.ground = Some(pos);
-            } else if warp {
-                avatar.air = match avatar.air {
-                    None => Some((now, pos.y, false)),
-                    Some((_, _, false)) => Some((now, pos.y, true)),
-                    Some((since, _, true)) => {
-                        let seconds = now.saturating_duration_since(since).as_secs_f32();
-                        let drop = highest_in_air(limits.speed, gravity, 0.0, seconds) - AIR_SLACK;
-                        Some((since, pos.y - drop.min(0.0), true))
-                    }
-                };
-            } else {
-                let (since, rose_from, _) = *avatar.air.get_or_insert((now, from.y, false));
-                let seconds = now.saturating_duration_since(since).as_secs_f32();
-                if pos.y > highest_in_air(limits.speed, gravity, rose_from, seconds) {
-                    refused = true;
-                    back = avatar.ground.unwrap_or(from);
-                    avatar.air = None;
-                }
-            }
-        }
-        if refused {
-            avatar.teleports += 1;
-            avatar.moved_to = Some(back);
-            let facing = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
-            if back != from {
-                let _ = tree.borrow_mut().set(c.root, Property::Position, PropertyValue::Vec3(back));
-            }
-            self.physics.set_velocity(c.root, Vec3::ZERO);
-            return Some((avatar.player, avatar.teleports, back, facing));
-        }
+        let vel =
+            vec3_from(message.get("vel")).filter(|v| [v.x, v.y, v.z].iter().all(|v| v.abs() <= MAX_COORD));
+        let yaw = message.get("yaw").and_then(Json::as_f64).filter(|y| y.is_finite()).unwrap_or(0.0) as f32;
         {
             let mut t = tree.borrow_mut();
             let _ = t.set(c.root, Property::Position, PropertyValue::Vec3(pos));
             let _ = t.set(c.root, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, yaw, 0.0)));
         }
-        self.physics.set_velocity(c.root, limits.clamp_velocity(vel.unwrap_or_default()));
+        self.physics.set_velocity(c.root, vel.unwrap_or_default());
         self.avatars[index].moved_to = Some(pos);
-        None
     }
 
     /// On the host: joined players' characters that something here moved
@@ -6321,8 +6158,6 @@ impl PlaySession {
         for avatar in &mut self.avatars {
             if !avatar.moves_itself(&t) {
                 avatar.moved_to = None;
-                avatar.air = None;
-                avatar.ground = None;
                 continue;
             }
             let Some(c) = avatar.character else { continue };
@@ -6331,16 +6166,13 @@ impl PlaySession {
                 Some(at) if (at - pos).length() > 0.05 => {
                     avatar.teleports += 1;
                     avatar.moved_to = Some(pos);
-                    avatar.air = None;
-                    avatar.ground = Some(pos);
-                    let yaw = t.get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
+                    let yaw = crate::character::upright_yaw(
+                        t.get_vec3(c.root, Property::Orientation).unwrap_or_default(),
+                    );
                     found.push((avatar.player, avatar.teleports, pos, yaw));
                 }
                 Some(_) => {}
-                None => {
-                    avatar.moved_to = Some(pos);
-                    avatar.ground = Some(pos);
-                }
+                None => avatar.moved_to = Some(pos),
             }
         }
         found
@@ -6693,7 +6525,9 @@ impl PlaySession {
         if !warped && !fast && !joined.move_due(now) {
             return;
         }
-        let yaw = tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
+        let yaw = crate::character::upright_yaw(
+            tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default(),
+        );
         let v = self.physics.velocity(c.root);
         let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z];
         if !warped
@@ -7366,26 +7200,6 @@ mod tests {
     }
 
     #[test]
-    fn walking_through_a_wall_is_caught_but_not_walking_past_one() {
-        let mut tree = InstanceTree::new();
-        let ws = tree.workspace();
-        let wall = tree.create(ClassKind::Part, "Wall").unwrap();
-        tree.set_parent(wall, Some(ws)).unwrap();
-        tree.set(wall, Property::Size, PropertyValue::Vec3(Vec3::new(1.0, 10.0, 20.0))).unwrap();
-        tree.set(wall, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 5.0, 0.0))).unwrap();
-        tree.set(wall, Property::Anchored, PropertyValue::Bool(true)).unwrap();
-        let model = tree.create(ClassKind::Model, "Sam").unwrap();
-        tree.set_parent(model, Some(ws)).unwrap();
-        let at = |x: f32, z: f32| Vec3::new(x, 3.0, z);
-        assert!(walls_between(&tree, model, at(-2.0, 0.0), at(2.0, 0.0)), "straight through");
-        assert!(!walls_between(&tree, model, at(-2.0, 0.0), at(-0.8, 0.0)), "up to it");
-        assert!(!walls_between(&tree, model, at(-2.0, 15.0), at(2.0, 15.0)), "round the end");
-        // A wall players walk through on purpose.
-        tree.set(wall, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
-        assert!(!walls_between(&tree, model, at(-2.0, 0.0), at(2.0, 0.0)));
-    }
-
-    #[test]
     fn guests_can_only_name_what_they_were_sent() {
         let mut tree = InstanceTree::new();
         let ws = tree.workspace();
@@ -7623,67 +7437,6 @@ mod tests {
         // Waiting a long time saves up no more than the most.
         assert!(!a.spend(21.0, start + Duration::from_secs(60)));
         assert!(a.spend(20.0, start + Duration::from_secs(60)));
-    }
-
-    #[test]
-    fn walking_and_falling_are_fine_but_teleports_and_speed_hacks_are_not() {
-        let limits = MoveLimits::for_character(16.0, 50.0);
-        let start = Instant::now();
-        let mut travel = limits.allowance(start);
-        let mut at = Vec3::new(0.0, 3.0, 0.0);
-        // A minute of running at full speed, 60 moves a second.
-        for frame in 1..=3600 {
-            let next = at + Vec3::new(16.0 / 60.0, 0.0, 0.0);
-            let now = start + Duration::from_secs_f32(frame as f32 / 60.0);
-            assert!(travel.spend(limits.distance(at, next), now), "frame {frame}");
-            at = next;
-        }
-        // A long fall costs nothing.
-        assert_eq!(limits.distance(at, at - Vec3::new(0.0, 500.0, 0.0)), 0.0);
-        // Half a second of lag, then everything at once, still gets through.
-        let later = start + Duration::from_secs_f32(60.5);
-        assert!(travel.spend(limits.distance(at, at + Vec3::new(8.0, 0.0, 0.0)), later));
-
-        // A jump across the map is refused.
-        let mut travel = limits.allowance(start);
-        assert!(!travel.spend(limits.distance(at, at + Vec3::new(2000.0, 0.0, 0.0)), start));
-        // So is running ten times too fast for long.
-        let mut travel = limits.allowance(start);
-        let mut refused = false;
-        for frame in 1..=600 {
-            let now = start + Duration::from_secs_f32(frame as f32 / 60.0);
-            if !travel.spend(160.0 * 10.0 / 60.0, now) {
-                refused = true;
-                break;
-            }
-        }
-        assert!(refused);
-        // Numbers that aren't numbers never pass.
-        assert!(!limits.allowance(start).spend(limits.distance(at, Vec3::new(f32::NAN, 0.0, 0.0)), start));
-    }
-
-    #[test]
-    fn jumps_and_falls_stay_under_the_air_limit_but_hovering_does_not() {
-        let limits = MoveLimits::for_character(16.0, 50.0);
-        let g = crate::physics::GRAVITY;
-        for frame in 0..600 {
-            let t = frame as f32 / 60.0;
-            let jump = 50.0 * t - 0.5 * g * t * t;
-            assert!(jump < highest_in_air(limits.speed, g, 0.0, t), "frame {frame}");
-            let launched = limits.speed * t - 0.5 * g * t * t;
-            assert!(launched < highest_in_air(limits.speed, g, 0.0, t + 0.5), "frame {frame}");
-        }
-        assert!(highest_in_air(limits.speed, g, 0.0, 4.0) < 0.0);
-        assert!(highest_in_air(limits.speed, 0.0, 0.0, 100.0).is_infinite());
-    }
-
-    #[test]
-    fn faster_characters_may_move_faster() {
-        let slow = MoveLimits::for_character(16.0, 50.0);
-        let fast = MoveLimits::for_character(100.0, 50.0);
-        assert!(fast.speed > slow.speed && fast.speed >= 400.0);
-        let v = slow.clamp_velocity(Vec3::new(1e6, -1e6, 0.0));
-        assert!((v.x - slow.speed).abs() < 0.01 && v.y == -1000.0);
     }
 
     #[test]

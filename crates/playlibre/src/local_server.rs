@@ -81,7 +81,7 @@ fn run(session: &mut PlaySession, stop: &AtomicBool, log: &mpsc::Sender<LogEntry
     let mut kept = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let dt = now.duration_since(last).as_secs_f32().min(0.1);
+        let dt = now.duration_since(last).as_secs_f32().min(0.25);
         last = now;
         let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.step(dt, CharacterInput::default())
