@@ -38,6 +38,8 @@ const BAND: f32 = 256.0;
 const BAND_MARGIN: f32 = 128.0;
 /// The most tiles kept for one agent.
 const MOST_TILES: usize = 4096;
+/// The most steps remembered for one agent.
+const MOST_STEPS: usize = 1 << 20;
 /// The most agent shapes kept.
 const MOST_AGENTS: usize = 16;
 const STRAIGHT: u32 = 1000;
@@ -248,7 +250,17 @@ struct Tile {
     lo: Vec3,
     hi: Vec3,
     world: World,
-    steps: HashMap<(Node, i32, i32), Landing>,
+    /// The height each step lands at, and whether it's a jump.
+    steps: HashMap<u64, Option<(i32, bool)>>,
+    /// The search that last came through.
+    used: u64,
+}
+
+/// A step's key within its tile.
+fn step_key(node: Node, dx: i32, dz: i32) -> u64 {
+    let (x, z) = (node.0.rem_euclid(TILE) as u64, node.1.rem_euclid(TILE) as u64);
+    let (dx, dz) = ((dx + 3) as u64, (dz + 3) as u64);
+    u64::from(node.2 as u32) | x << 32 | z << 36 | dx << 40 | dz << 43
 }
 
 impl Tile {
@@ -271,15 +283,16 @@ impl Tile {
             (key.2 + 1) as f32 * BAND + BAND_MARGIN,
             (key.1 + 1) as f32 * span + edge,
         );
-        Self { lo, hi, world: World::new(tree, near, lo, hi, keep), steps: HashMap::new() }
+        Self { lo, hi, world: World::new(tree, near, lo, hi, keep), steps: HashMap::new(), used: 0 }
     }
 
     fn step(&mut self, ground: &Ground, agent: &Agent, node: Node, dx: i32, dz: i32) -> Landing {
-        if let Some(landing) = self.steps.get(&(node, dx, dz)) {
-            return *landing;
+        let key = step_key(node, dx, dz);
+        if let Some(landing) = self.steps.get(&key) {
+            return landing.map(|(level, jump)| ((node.0 + dx, node.1 + dz, level), jump));
         }
         let landing = self.work_out(ground, agent, node, dx, dz);
-        self.steps.insert((node, dx, dz), landing);
+        self.steps.insert(key, landing.map(|(to, jump)| (to.2, jump)));
         landing
     }
 
@@ -323,9 +336,31 @@ struct Mesh {
     tiles: HashMap<TileKey, Tile>,
     /// The parts in its tiles, and where they were when baked.
     baked: HashMap<InstanceId, (Vec3, Vec3)>,
+    searches: u64,
 }
 
 impl Mesh {
+    /// Drops the tiles gone longest without a search until at most half of
+    /// `most` steps are left, if there are more than `most`.
+    fn trim(&mut self, most: usize) {
+        let mut left: usize = self.tiles.values().map(|t| t.steps.len()).sum();
+        if left <= most {
+            return;
+        }
+        let mut tiles: Vec<_> = self.tiles.iter().map(|(key, t)| (t.used, *key, t.steps.len())).collect();
+        tiles.sort_unstable();
+        for (_, key, steps) in tiles {
+            if left <= most / 2 {
+                break;
+            }
+            self.tiles.remove(&key);
+            left -= steps;
+        }
+        let kept: std::collections::HashSet<InstanceId> =
+            self.tiles.values().flat_map(|t| t.world.parts.iter().map(|p| p.0)).collect();
+        self.baked.retain(|id, _| kept.contains(id));
+    }
+
     fn tile(
         &mut self,
         tree: &InstanceTree,
@@ -345,7 +380,9 @@ impl Mesh {
             }
             self.tiles.insert(key, tile);
         }
-        self.tiles.get_mut(&key).expect("the tile was just baked")
+        let tile = self.tiles.get_mut(&key).expect("the tile was just baked");
+        tile.used = self.searches;
+        tile
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -391,6 +428,8 @@ impl Mesh {
         if ![start.x, start.y, start.z, goal.x, goal.y, goal.z].iter().all(|v| v.abs() < FARTHEST) {
             return None;
         }
+        self.trim(MOST_STEPS);
+        self.searches += 1;
         let ground = Ground::of(tree, keep);
         let (sx, sz, gx, gz) = (cell(start.x), cell(start.z), cell(goal.x), cell(goal.z));
         let (min_x, max_x) = (sx.min(gx) - MARGIN, sx.max(gx) + MARGIN);
@@ -1082,6 +1121,29 @@ mod tests {
         block(&mut tree, [10.0, 5.0, -4.0], [1.0, 10.0, 30.0]);
         let round = tree.find_path(from, to, Agent::default()).unwrap();
         assert!(round.iter().any(|w| w.position.z > 10.0), "{round:?}");
+    }
+
+    #[test]
+    fn old_steps_are_let_go_and_paths_stay_the_same() {
+        let mut tree = floor();
+        block(&mut tree, [10.0, 5.0, -4.0], [1.0, 10.0, 30.0]);
+        let near = |lo, hi| tree.parts_near_box(lo, hi);
+        let mut mesh = Mesh::default();
+        let find = |mesh: &mut Mesh, from: Vec3, to: Vec3| {
+            mesh.search(&tree, &near, from, to, Agent::default(), &|_| true).unwrap()
+        };
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        let (old, new) = (Vec3::new(-40.0, 2.0, 40.0), Vec3::new(-36.0, 2.0, 40.0));
+        let first = find(&mut mesh, from, to);
+        assert_eq!(find(&mut mesh, from, to), first);
+        let wide: usize = mesh.tiles.values().map(|t| t.steps.len()).sum();
+        find(&mut mesh, old, new);
+        let last = tile_of(cell(old.x), cell(old.z), 0.0);
+        mesh.trim(wide);
+        let left: usize = mesh.tiles.values().map(|t| t.steps.len()).sum();
+        assert!(left <= wide / 2, "{left} {wide}");
+        assert!(mesh.tiles.contains_key(&last));
+        assert_eq!(find(&mut mesh, from, to), first);
     }
 
     #[test]
