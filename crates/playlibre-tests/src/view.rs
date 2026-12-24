@@ -160,15 +160,30 @@ struct Size(UVec2);
 /// An app playing `tree` at graphics `level`, drawing `size` pictures off
 /// screen, with `riders` moved every frame.
 pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
-    make(tree, riders, size, level, std::env::var_os("PP_SERIAL").is_some())
+    make(tree, riders, size, level, std::env::var_os("PP_SERIAL").is_some(), None)
+}
+
+/// The same, with what is in view looked for on other threads as in the real
+/// app, and with what `add` adds before the renderer gets its own thread. None
+/// on a computer without a core to spare.
+pub fn app_beside(tree: InstanceTree, size: UVec2, level: u8, add: &dyn Fn(&mut App)) -> Option<App> {
+    let app = make(tree, Riders::default(), size, level, false, Some(add));
+    app.get_schedule(playlibre_engine::seen::Beside).is_some().then_some(app)
 }
 
 /// The same, but a frame is drawn when its update returns.
 pub fn app_in_order(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
-    make(tree, riders, size, level, true)
+    make(tree, riders, size, level, true, None)
 }
 
-fn make(tree: InstanceTree, riders: Riders, size: UVec2, level: u8, in_order: bool) -> App {
+fn make(
+    tree: InstanceTree,
+    riders: Riders,
+    size: UVec2,
+    level: u8,
+    in_order: bool,
+    beside: Option<&dyn Fn(&mut App)>,
+) -> App {
     let mut engine = EngineState::new(InstanceTree::new());
     *engine.tree.borrow_mut() = tree;
     let mut session =
@@ -182,6 +197,9 @@ fn make(tree: InstanceTree, riders: Riders, size: UVec2, level: u8, in_order: bo
         plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
     }
     let mut app = App::new();
+    if beside.is_some() {
+        playlibre_engine::seen::add_beside(&mut app);
+    }
     app.add_plugins(
         plugins
             .disable::<bevy::winit::WinitPlugin>()
@@ -203,6 +221,9 @@ fn make(tree: InstanceTree, riders: Riders, size: UVec2, level: u8, in_order: bo
     .add_systems(Update, aim_off_screen);
     if std::env::var_os("VC_PASSES").is_some() {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
+    if let Some(add) = beside {
+        add(&mut app);
     }
     app.finish();
     app.cleanup();

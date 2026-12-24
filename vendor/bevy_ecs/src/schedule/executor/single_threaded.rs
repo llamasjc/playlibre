@@ -41,6 +41,19 @@ pub enum Wanted {
     Once(fn(&World) -> bool),
 }
 
+/// Lets a schedule stop at certain systems (see [`SingleThreadedExecutor::holding`]).
+/// The next run of that schedule goes on from there.
+#[derive(crate::resource::Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Holding {
+    /// Every run goes to the end.
+    #[default]
+    Off,
+    /// The next run stops before the first such system.
+    On,
+    /// One stopped there.
+    Held,
+}
+
 /// A system that may run.
 #[derive(Clone, Copy)]
 struct Step {
@@ -49,6 +62,8 @@ struct Step {
     /// Whether it, or a set it is in, has conditions.
     conditions: bool,
     applies: bool,
+    /// Whether a run can stop before it.
+    holds: bool,
 }
 
 /// Runs the schedule using a single thread.
@@ -67,6 +82,10 @@ pub struct SingleThreadedExecutor {
     apply_final_deferred: bool,
     /// Tells by its [`path`](crate::system::System::path) whether a system runs.
     choose: Option<fn(&'static str) -> Wanted>,
+    /// Tells by its path whether a run can stop before a system.
+    holds: Option<fn(&'static str) -> bool>,
+    /// Where in `wanted` a run stopped, for the next one to go on.
+    held: Option<usize>,
     /// The systems that may run, in order.
     wanted: Vec<Step>,
     /// The systems that don't run yet (see [`Wanted::Once`]).
@@ -86,6 +105,7 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.wanted.clear();
         self.asleep.clear();
         self.archetypes = 0;
+        self.held = None;
         for (index, system) in schedule.systems.iter().enumerate() {
             let step = |when| Step {
                 index,
@@ -93,6 +113,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 conditions: !schedule.system_conditions[index].is_empty()
                     || !schedule.sets_with_conditions_of_systems[index].is_clear(),
                 applies: is_apply_deferred(&*system.system),
+                holds: self.holds.is_some_and(|holds| holds(system.system.path())),
             };
             match self.choose.map_or(Wanted::Yes, |choose| choose(system.system.path())) {
                 Wanted::Yes => self.wanted.push(step(None)),
@@ -124,12 +145,23 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
-        self.wake(world, 0);
-
-        let mut next = 0;
-        while let Some(&Step { index: system_index, when, conditions, applies }) =
+        let held = self.held.take();
+        if held.is_none() {
+            self.wake(world, 0);
+        }
+        let mut next = held.unwrap_or(0);
+        while let Some(&Step { index: system_index, when, conditions, applies, holds }) =
             self.wanted.get(next)
         {
+            if holds
+                && held != Some(next)
+                && let Some(mut holding) = world.get_resource_mut::<Holding>()
+                && *holding == Holding::On
+            {
+                *holding = Holding::Held;
+                self.held = Some(next);
+                return;
+            }
             next += 1;
             if when.is_some_and(|when| !when(world)) {
                 continue;
@@ -255,6 +287,8 @@ impl SingleThreadedExecutor {
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
             choose: None,
+            holds: None,
+            held: None,
             wanted: Vec::new(),
             asleep: Vec::new(),
             archetypes: 0,
@@ -267,6 +301,14 @@ impl SingleThreadedExecutor {
         let mut executor = Self::new();
         executor.choose = Some(choose);
         executor
+    }
+
+    /// Lets a run stop before the systems that `holds` picks by their path,
+    /// when [`Holding`] asks for it. What the systems before it queued is
+    /// applied when it would have been without the stop.
+    pub const fn holding(mut self, holds: fn(&'static str) -> bool) -> Self {
+        self.holds = Some(holds);
+        self
     }
 
     /// Adds the systems of [`Wanted::Once`] whose time has come, in their places. Tells how many
@@ -427,7 +469,7 @@ fn handle_unwind_in_run_condition(
 
 #[cfg(test)]
 mod tests {
-    use super::{SingleThreadedExecutor, Wanted};
+    use super::{Holding, SingleThreadedExecutor, Wanted};
     use crate::prelude::*;
     use alloc::vec::Vec;
 
@@ -463,6 +505,33 @@ mod tests {
 
     #[derive(Resource)]
     struct Runs(u32);
+
+    #[test]
+    fn a_run_stops_and_goes_on() {
+        let mut world = World::new();
+        world.init_resource::<Ran>();
+        fn spawn(mut commands: Commands) {
+            commands.spawn(Lamp);
+        }
+        fn count(lamps: Query<&Lamp>, mut ran: ResMut<Ran>) {
+            ran.0.push(["none", "one", "two"][lamps.iter().len()]);
+        }
+        let holds = |path: &'static str| path.ends_with("::shine");
+        let mut schedule = Schedule::default();
+        schedule.set_executor(SingleThreadedExecutor::new().holding(holds));
+        schedule.add_systems((first, spawn, shine, count).chain());
+        let mut run = |world: &mut World, holding: Holding| {
+            world.insert_resource(holding);
+            schedule.run(world);
+            (core::mem::take(&mut world.resource_mut::<Ran>().0), *world.resource::<Holding>())
+        };
+        assert_eq!(run(&mut world, Holding::Off), (alloc::vec!["first", "shine", "one"], Holding::Off));
+        assert_eq!(run(&mut world, Holding::On), (alloc::vec!["first"], Holding::Held));
+        // Goes on, whether or not it could stop again.
+        assert_eq!(run(&mut world, Holding::On), (alloc::vec!["shine", "two"], Holding::On));
+        assert_eq!(run(&mut world, Holding::On).1, Holding::Held);
+        assert_eq!(run(&mut world, Holding::Off).0.first(), Some(&"shine"));
+    }
 
     #[test]
     fn a_system_sleeps_until_it_is_wanted_once() {

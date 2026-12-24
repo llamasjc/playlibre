@@ -26,6 +26,11 @@ pub struct RenderExtractApp;
 #[derive(Resource, Default)]
 pub struct DrawOnMainThread(pub bool);
 
+/// PlayLibre: while this is true, a frame isn't handed over at the end of an
+/// update. Whoever sets it calls [`hand_over`] when it is time.
+#[derive(Resource, Default)]
+pub struct HandOverLater(pub bool);
+
 /// Channels used by the main app to send and receive the render app.
 #[derive(Resource)]
 pub struct RenderAppChannels {
@@ -225,6 +230,14 @@ impl Plugin for PipelinedRenderingPlugin {
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    if !app_world.get_resource::<HandOverLater>().is_some_and(|later| later.0) {
+        hand_over(app_world);
+    }
+}
+
+/// Hands the frame over to the rendering thread, once that is done with the
+/// last one.
+pub fn hand_over(app_world: &mut World) {
     HoldBack::main_done(app_world);
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
@@ -242,6 +255,13 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .unwrap()
             });
             if let Some(mut render_app) = render_app {
+                // PlayLibre: a frame can hand over two pictures or none, and
+                // there is room for the times of two.
+                if let Some(times) = world.get_resource::<bevy_time::TimeReceiver>() {
+                    while times.0.len() > 1 {
+                        let _ = times.0.try_recv();
+                    }
+                }
                 let moved = world.get_resource::<MovedOnly>().copied().unwrap_or_default();
                 render_app.world_mut().insert_resource(moved);
                 let before = HoldBack::hand_over(world);

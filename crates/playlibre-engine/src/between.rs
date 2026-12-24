@@ -4,7 +4,6 @@
 //!
 //! Off (see [`BETWEEN`]): the game runs once in every frame drawn.
 
-use bevy::app::Main;
 use bevy::ecs::message::MessageCursor;
 use bevy::ecs::schedule::{ScheduleLabel, SingleThreadedExecutor};
 use bevy::input::keyboard::KeyboardInput;
@@ -93,9 +92,10 @@ impl Rider {
 }
 
 /// Whether drawing frames between makes for more frames than drawing only
-/// game frames: found by trying the other way now and then.
-struct Choice {
-    on: bool,
+/// game frames: found by trying the other way now and then. (The same tells
+/// `overlap.rs` whether its frames come sooner.)
+pub(crate) struct Choice {
+    pub on: bool,
     trying: bool,
     /// Seconds since a try began or ended, and game frames.
     since: f32,
@@ -107,11 +107,20 @@ struct Choice {
     usual: f32,
     /// Seconds to the next try.
     wait: f32,
+    /// How much less time a frame has to take the other way.
+    worth: f32,
 }
 
 impl Default for Choice {
     fn default() -> Self {
+        Self::new(WORTH)
+    }
+}
+
+impl Choice {
+    pub fn new(worth: f32) -> Self {
         Self {
+            worth,
             on: false,
             trying: false,
             since: 0.0,
@@ -122,11 +131,9 @@ impl Default for Choice {
             wait: LOOK_AGAIN.0,
         }
     }
-}
 
-impl Choice {
     /// A game frame and the frames between after it took `took` seconds.
-    fn note(&mut self, took: f32, frames: u32) {
+    pub fn note(&mut self, took: f32, frames: u32) {
         self.since += took;
         self.games += 1;
         if self.trying {
@@ -137,7 +144,7 @@ impl Choice {
             if self.since > TRY && self.frames > 0.0 {
                 self.trying = false;
                 let (usual, tried) = (self.usual, self.took / self.frames);
-                if tried < usual * (1.0 - WORTH) {
+                if tried < usual * (1.0 - self.worth) {
                     self.usual = tried;
                     self.wait = LOOK_AGAIN.0;
                 } else {
@@ -273,6 +280,8 @@ pub(crate) struct BetweenTime(pub Option<f32>);
 
 pub(crate) fn build(app: &mut App) {
     let windows = app.world_mut().query_filtered();
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::overlap::build(app);
     app.init_resource::<Motion>()
         .init_resource::<BetweenTime>()
         .insert_resource(Pace {
@@ -469,7 +478,13 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
         }
         pace.stepped_to = now;
     }
-    world.run_schedule(Main);
+    #[cfg(target_arch = "wasm32")]
+    world.run_schedule(bevy::app::Main);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let may = world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace);
+        crate::overlap::run(world, pace.period, since, may);
+    }
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
     pace.step_cost += (took.min(0.1) - pace.step_cost) * 0.1;
