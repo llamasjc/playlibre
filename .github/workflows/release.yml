@@ -140,6 +140,20 @@ jobs:
           cache: dist-${{ matrix.name }}
           targets: ${{ matrix.target }}
 
+      - name: Rust version
+        id: rust
+        if: matrix.name == 'linux-x86_64'
+        run: echo "version=$(rustc -vV | sha256sum | head -c 16)" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the recording of play
+        # Made by the nightly workflow (record-play). It only fits the same
+        # version of Rust. Without one the build is an ordinary one.
+        if: matrix.name == 'linux-x86_64'
+        uses: actions/cache/restore@v4
+        with:
+          path: play.profdata
+          key: play-${{ steps.rust.outputs.version }}-${{ github.run_id }}
+          restore-keys: play-${{ steps.rust.outputs.version }}-
 
       - name: Build
         shell: bash
@@ -151,6 +165,12 @@ jobs:
           # in functions marked as built for size, so this costs next to nothing.
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
         run: |
+          if [[ -f play.profdata ]]; then
+            # (sccache would keep a copy of the recording with every crate.)
+            RUSTC_WRAPPER="" RUSTFLAGS="-C profile-use=$PWD/play.profdata" \
+              cargo build --locked --profile dist -p playlibre --target ${{ matrix.target }} && exit
+            echo "::warning::The build tuned to the recording of play failed, so this is an ordinary one."
+          fi
           cargo build --locked --profile dist -p playlibre --target ${{ matrix.target }}
 
       - name: Build AppImage and .deb
