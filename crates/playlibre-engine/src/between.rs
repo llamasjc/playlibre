@@ -36,6 +36,10 @@ const MOST_GLIDES: usize = 4000;
 /// than the second.
 const SLOW_STEP: f32 = 0.002;
 const QUICK_STEP: f32 = 0.0012;
+/// So do games with a step this slow now and then, and how many seconds
+/// one is remembered for.
+const SPIKE: f32 = 0.008;
+const REMEMBER: f32 = 3.0;
 /// How much longer than the usual time between game frames glides last.
 const SPARE: f32 = 1.2;
 /// How much less time a frame has to take the other way to change to it.
@@ -50,6 +54,9 @@ const SLOW_SCREEN: f32 = 0.012;
 /// How long to wait for a step when nothing moves before looking for input
 /// and drawing again.
 const STILL: Duration = Duration::from_millis(4);
+/// The least time from one frame to the next while the step shares its core
+/// with drawing.
+const CROWDED: Duration = Duration::from_millis(4);
 
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 struct Frame;
@@ -222,6 +229,8 @@ struct Pace {
     drawn: u32,
     period: f32,
     step_cost: f32,
+    /// The slowest step of late, fading.
+    step_peak: f32,
     /// How far in real time the game has been stepped.
     stepped_to: Instant,
     away: Option<Away>,
@@ -267,6 +276,7 @@ pub(crate) fn build(app: &mut App) {
             drawn: 0,
             period: 0.0,
             step_cost: 0.0,
+            step_peak: 0.0,
             stepped_to: Instant::now(),
             away: None,
             window: None,
@@ -320,9 +330,10 @@ fn gap(extra: f32) -> f32 {
 }
 
 fn frame(world: &mut World) {
-    let now = Instant::now();
+    let mut now = Instant::now();
     world.resource_scope(|world, mut pace: Mut<Pace>| {
-        if let Some(last) = pace.frame.replace(now) {
+        let last = pace.frame.replace(now);
+        if let Some(last) = last {
             let took = (now - last).as_secs_f32();
             let own = (took - std::mem::take(&mut pace.waited)).clamp(0.0, 0.1);
             let cost = if pace.was_between { &mut pace.between_cost } else { &mut pace.game_cost };
@@ -332,12 +343,22 @@ fn frame(world: &mut World) {
             shown.worst = shown.worst.max(took);
             shown.slow += u32::from(took > 1.0 / 30.0);
         }
-        let since = (now - pace.game).as_secs_f32();
+        let mut since = (now - pace.game).as_secs_f32();
         let pace = &mut *pace;
         if let Some(mut away) = pace.away.take() {
             let back = away.take(Some(Duration::ZERO)).or_else(|| {
                 if !visible(world, pace) {
                     return away.take(None);
+                }
+                if crate::aside::crowded()
+                    && let Some(rest) = last.and_then(|last| CROWDED.checked_sub(now - last))
+                {
+                    let back = away.take(Some(rest));
+                    pace.waited = now.elapsed().as_secs_f32();
+                    since += pace.waited;
+                    if back.is_some() {
+                        return back;
+                    }
                 }
                 if advance(world, &pace.motion, since) {
                     return None;
@@ -355,6 +376,10 @@ fn frame(world: &mut World) {
             };
             world.insert_non_send(engine);
             world.resource_mut::<Stepped>().took = Some(took);
+            if pace.waited > 0.0 {
+                now = Instant::now();
+                since = (now - pace.game).as_secs_f32();
+            }
         }
         if allowed(world, pace)
             && world.resource::<Motion>().on
@@ -404,7 +429,8 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let allowed_now = allowed(world, pace);
     let was_aside = world.resource::<Motion>().aside;
     let limit = if was_aside { QUICK_STEP } else { SLOW_STEP };
-    let aside = allowed_now && pace.step_cost > limit && crate::aside::possible();
+    let slow = pace.step_cost > limit || pace.step_peak > SPIKE;
+    let aside = allowed_now && slow && crate::aside::possible();
     {
         if allowed_now && !aside && !was_aside && since < 0.1 {
             pace.choice.note(since, drawn + 1);
@@ -433,6 +459,7 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
     pace.step_cost += (took.min(0.1) - pace.step_cost) * 0.1;
+    pace.step_peak = took.min(0.1).max(pace.step_peak * (-since_game / REMEMBER).exp());
     pace.window = window_size(world, &mut pace.windows);
     if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
         pace.motion.clear(messages);
@@ -488,6 +515,7 @@ fn visible(world: &World, pace: &mut Pace) -> bool {
     // Waiting for the screen already spaces the frames out, unless the game
     // can't keep up with it.
     pace.step_cost > SLOW_SCREEN
+        || (pace.step_peak > SLOW_SCREEN && crate::aside::possible())
         || pace.windows.iter(world).all(|w| {
             matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
         })
