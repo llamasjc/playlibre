@@ -6930,7 +6930,13 @@ mod tests {
             0 => homes[random(3)],
             _ => made.get(random(made.len().max(1))).copied().unwrap_or(homes[0]),
         };
-        match random(8) {
+        match random(9) {
+            8 if !made.is_empty() => {
+                // (Often of something that changed in this same step.)
+                let copy = tree.clone_subtree(made[random(made.len())]).unwrap();
+                let _ = tree.set_parent(copy, Some(some(made, random)));
+                made.push(copy);
+            }
             0..3 => {
                 let class = [ClassKind::Folder, ClassKind::Part, ClassKind::PlayerGui][random(12).min(2) % 3];
                 let id = tree.create(class, format!("New{}", random(1000))).unwrap();

@@ -641,7 +641,12 @@ impl Rigid {
             && *centres == seen.1
             && let Some(changed) = voxels.changed_since(*mark)
         {
-            for key in changed.filter(|key| self.terrain_chunks.contains_key(key)).collect::<Vec<_>>() {
+            // (Near a very big part only the chunks there were are known, so
+            // one that is new is looked up.)
+            let near = |key: &Chunk| centres.iter().any(|centre| within(centre, *key));
+            let changed: Vec<_> =
+                changed.filter(|key| self.terrain_chunks.contains_key(key) || near(key)).collect();
+            for key in changed {
                 self.sync_terrain_chunk(voxels, key);
             }
             self.terrain_seen = Some(seen);
@@ -649,6 +654,17 @@ impl Rigid {
         }
         let mut wanted: HashSet<(i32, i32, i32)> = HashSet::new();
         for &((cx, cy, cz), reach) in &seen.1 {
+            // Round a part thousands of studs long there are far more places
+            // for chunks than chunks.
+            if let Some(voxels) = voxels
+                && reach > REACH
+            {
+                wanted.extend(voxels.chunks_between(
+                    (cx - reach, cy - reach, cz - reach),
+                    (cx + reach, cy + reach, cz + reach),
+                ));
+                continue;
+            }
             for x in cx - reach..=cx + reach {
                 for y in cy - reach..=cy + reach {
                     for z in cz - reach..=cz + reach {
@@ -802,7 +818,12 @@ impl Rigid {
             let (lo, hi) = (spec.pos - Vec3::new(r, r, r) * 0.5, spec.pos + Vec3::new(r, r, r) * 0.5);
             let (x0, x1, y0, y1, z0, z1) =
                 (chunk(lo.x), chunk(hi.x), chunk(lo.y), chunk(hi.y), chunk(lo.z), chunk(hi.z));
-            if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64 {
+            let many = |lo: i32, hi: i32| hi - lo >= 64;
+            if many(x0, x1)
+                || many(y0, y1)
+                || many(z0, z1)
+                || (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64
+            {
                 return true; // huge: just look
             }
             (x0..=x1).any(|x| (y0..=y1).any(|y| (z0..=z1).any(|z| chunks.contains(&(x, y, z)))))
@@ -1406,4 +1427,9 @@ impl Rigid {
     pub(crate) fn is_grounded(&self, id: InstanceId) -> bool {
         self.grounded.contains(&id)
     }
+}
+
+/// Whether a terrain chunk is within reach (counted in chunks) of a centre.
+fn within(&(centre, reach): &(Chunk, i32), key: Chunk) -> bool {
+    centre.0.abs_diff(key.0).max(centre.1.abs_diff(key.1)).max(centre.2.abs_diff(key.2)) <= reach as u32
 }

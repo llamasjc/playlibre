@@ -619,7 +619,12 @@ impl ImpulseJointSet {
                     }
                 };
                 joint.solver_body_ids = [solver_id(rb1), solver_id(rb2)];
-                out.push(i);
+                // A body that only just became one that moves isn't in the active set yet, and
+                // a joint with neither side in it has nothing to solve (the solver panics on
+                // one). The active set's epoch changes once the body is in it.
+                if joint.solver_body_ids != [u32::MAX; 2] {
+                    out.push(i);
+                }
             }
         }
     }

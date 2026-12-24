@@ -1387,13 +1387,16 @@ impl Physics {
         let Some(voxels) = voxels.filter(|v| !v.is_empty()) else { return 0 };
         let below = playlibre_instance::voxels::CELL;
         let (lo, hi) = (cell_at(pos - Vec3::new(r, r + below, r)), cell_at(pos + Vec3::new(r, r, r)));
+        let chunk =
+            |c: (i32, i32, i32)| (c.0.div_euclid(CHUNK), c.1.div_euclid(CHUNK), c.2.div_euclid(CHUNK));
+        // Added up, as the chunks come in any order.
         let mut print = 0u64;
-        for x in lo.0.div_euclid(CHUNK)..=hi.0.div_euclid(CHUNK) {
-            for y in lo.1.div_euclid(CHUNK)..=hi.1.div_euclid(CHUNK) {
-                for z in lo.2.div_euclid(CHUNK)..=hi.2.div_euclid(CHUNK) {
-                    print = print.rotate_left(7) ^ voxels.chunk_fingerprint((x, y, z));
-                }
-            }
+        for key in voxels.chunks_between(chunk(lo), chunk(hi)) {
+            let place = [key.0, key.1, key.2]
+                .into_iter()
+                .fold(1u64, |h, v| (h ^ u64::from(v as u32)).wrapping_mul(0x100_0000_01b3));
+            print = print
+                .wrapping_add((voxels.chunk_fingerprint(key) ^ place).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
         print
     }
