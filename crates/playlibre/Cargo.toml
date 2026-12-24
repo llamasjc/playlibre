@@ -44,6 +44,7 @@ playlibre-rbx.workspace = true
 playlibre-hub.workspace = true
 playlibre-analyze = { workspace = true, optional = true }
 bevy = { workspace = true, features = ["3d", "audio"], optional = true }
+wgpu = { version = "30", default-features = false, optional = true }
 bevy_egui = { version = "0.43", default-features = false, features = ["render", "default_fonts"], optional = true }
 transform-gizmo-egui = { version = "0.11", optional = true }
 egui-phosphor = { version = "0.14", default-features = false, features = ["bold"] }
@@ -64,7 +65,6 @@ mimalloc.workspace = true
 # it hasn't been tried there.
 bevy_egui = { version = "0.43", default-features = false, features = ["manage_clipboard", "accesskit"], optional = true }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"], optional = true }
-wgpu = { version = "30", default-features = false, optional = true }
 
 # Linux screen readers listen over D-Bus (AT-SPI).
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
