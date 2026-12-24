@@ -35,6 +35,14 @@ if (window.AudioContext) {
   };
 }
 
+for (const type of ['pointerdown', 'keydown']) {
+  addEventListener(type, () => {
+    for (const sound of sounds) {
+      if (sound.state !== 'running' && sound.state !== 'closed') sound.resume().catch(() => {});
+    }
+  }, true);
+}
+
 const $ = (id) => document.getElementById(id);
 const utf8 = (text) => new TextEncoder().encode(text);
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -84,10 +92,58 @@ function browserCanPlay() {
   return typeof WebAssembly === 'object' && ('gpu' in navigator || !!canvas.getContext('webgl2')) && 'WebSocket' in window;
 }
 
+const NO_GPU = 'playlibre.webgl';
+const REJOIN = 'playlibre.rejoin';
+const REJOIN_REST = 60_000;
+let onGpu = false;
+let joined = false;
+let leaving = false;
+
+function useWebGL() {
+  try {
+    sessionStorage.setItem(NO_GPU, '1');
+    if (sessionStorage.getItem(NO_GPU) !== '1') return false;
+  } catch {
+    return false;
+  }
+  leaving = true;
+  location.reload();
+  return true;
+}
+
+function rejoin() {
+  try {
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    if (last && Date.now() - last.at < REJOIN_REST) return false;
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: Date.now(), join: joined }));
+    if (!sessionStorage.getItem(REJOIN)) return false;
+  } catch {
+    return false;
+  }
+  leaving = true;
+  const reload = () => document.hidden || location.reload();
+  document.addEventListener('visibilitychange', reload);
+  reload();
+  return true;
+}
+
+function rejoining() {
+  try {
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    if (!last?.join) return false;
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: last.at }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function webgpu() {
   try {
-    if (sessionStorage.getItem('playlibre.webgl')) return false;
-    return !!(await navigator.gpu?.requestAdapter());
+    if (sessionStorage.getItem(NO_GPU)) return false;
+  } catch {}
+  try {
+    return !!(await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]));
   } catch {
     return false;
   }
@@ -176,10 +232,21 @@ const playerVersion = (async () => {
   return String(Date.now());
 })();
 
-async function fetchPlayer(name) {
+async function fetchPlayer(name, tries = 3) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fetchOnce(name, i ? `&try=${i}` : '');
+    } catch (e) {
+      if (i + 1 >= tries) throw e;
+      await sleep(1000);
+    }
+  }
+}
+
+async function fetchOnce(name, again) {
   loaded = 0;
   const v = encodeURIComponent(await playerVersion);
-  const url = `/player/${name}.js?v=${v}`;
+  const url = `/player/${name}.js?v=${v}${again}`;
   const js = import(url);
   const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
@@ -204,6 +271,7 @@ async function init(gpu) {
       const [web, wasm, url] = await fetchPlayer('playlibre_web_webgpu');
       await web.default({ module_or_path: wasm });
       startWorker(url, wasm);
+      onGpu = true;
       return web;
     } catch {
       /* WebGL 2 below */
@@ -249,9 +317,21 @@ window.playlibreReport = (json) => {
   return hub('/stats/report', { body: report });
 };
 
+window.playlibreGraphicsLost = (json) => {
+  if (leaving || (joined && rejoin()) || (onGpu && useWebGL())) return;
+  window.playlibreCrashed(json);
+};
+
+$('game').addEventListener('webglcontextlost', () => {
+  if (!leaving && !rejoin()) window.playlibreCrashed(JSON.stringify({ crash: 'WebGL context lost' }));
+});
+
 window.playlibreCrashed = (json) => {
+  if (leaving || (onGpu && !joined && useWebGL())) return;
+  leaving = true;
   $('start').hidden = false;
-  $('go').hidden = true;
+  $('go').disabled = false;
+  $('go').onclick = () => location.reload();
   say(JSON.parse(json).crash, true);
   const send = $('send');
   send.hidden = false;
@@ -307,6 +387,7 @@ async function main() {
   started.catch(() => {});
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
+    if (leaving) return;
     $('go').disabled = true;
     for (const sound of sounds) sound.resume().catch(() => {});
     try {
@@ -320,6 +401,7 @@ async function main() {
       say('Starting…');
       $('game').focus();
       web.join(url);
+      joined = true;
     } catch (e) {
       waiting = false;
       if (panicked) return;
@@ -336,6 +418,7 @@ async function main() {
         : why, true);
     }
   });
+  if (rejoining()) $('go').click();
 }
 
 main();
