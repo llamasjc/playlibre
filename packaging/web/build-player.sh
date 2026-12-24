@@ -109,6 +109,8 @@ quick="${WEB_PLAYER_QUICK:-}"
 if [ -n "$quick" ]; then
     export CARGO_PROFILE_WEB_LTO=false CARGO_PROFILE_WEB_CODEGEN_UNITS=16
 fi
+features=(--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
+    --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling)
 compress() {
     local pids=() pid
     for f in "$@"; do
@@ -120,9 +122,7 @@ compress() {
 }
 finish() {
     local name="$1" wasm="$out/$1_bg.wasm"
-    "$binaryen/bin/wasm-opt" -O4 --low-memory-unused --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-        --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
-        "$wasm" -o "$wasm.opt"
+    "$binaryen/bin/wasm-opt" -O3 --low-memory-unused "${features[@]}" "$wasm" -o "$wasm.opt"
     mv "$wasm.opt" "$wasm"
     echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
     compress "$wasm" "$out/$name.js"
@@ -132,7 +132,9 @@ build() {
     local name="$1"
     shift
     cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
-    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/playlibre_web.wasm"
+    local built="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/playlibre_web"
+    "$binaryen/bin/wasm-opt" "${features[@]}" --translate-to-exnref "$built.wasm" -o "$built.exnref.wasm"
+    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "$built.exnref.wasm"
     local wasm="$out/${name}_bg.wasm"
     if [ -n "$quick" ]; then
         echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
