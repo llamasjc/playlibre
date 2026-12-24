@@ -195,14 +195,13 @@ fn kept_effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
 }
 
 const FULL_BLUR: f32 = 32.0;
-const VIEW_HEIGHT: f32 = 1080.0;
-const SENSOR_HEIGHT: f32 = 0.01866;
-const FOCAL_LENGTH: f32 = 0.5 * SENSOR_HEIGHT / 0.7;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlurLook {
-    pub focus: f32,
-    pub f_stops: f32,
+    pub from: f32,
+    pub to: f32,
+    pub near: f32,
+    pub far: f32,
     pub widest: f32,
 }
 
@@ -212,30 +211,27 @@ pub fn blur_look(tree: &InstanceTree) -> Option<BlurLook> {
         .map(|id| kept_number(tree, *id, "Size", 24.0).clamp(0.0, 56.0))
         .fold(0.0, f32::max);
     if blur >= 0.5 {
-        return Some(BlurLook { focus: 0.0, f_stops: 0.01, widest: blur });
+        return Some(BlurLook { from: 0.0, to: 0.0, near: 0.0, far: blur * 100.0, widest: blur });
     }
     let id = *kept_effects(tree, ClassKind::DepthOfFieldEffect).first()?;
     let focus = kept_number(tree, id, "FocusDistance", 0.05).clamp(0.0, 200.0);
     let radius = kept_number(tree, id, "InFocusRadius", 10.0).clamp(0.0, 50.0);
-    let far = kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
-    let near = kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0);
-    let widest = FULL_BLUR * far.max(near);
+    let far = FULL_BLUR * kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
+    let near = FULL_BLUR * kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0);
+    let widest = far.max(near);
     if widest < 0.5 {
         return None;
     }
-    let focus = (focus + radius * 0.5).max(1.0);
-    let far_blur = (FULL_BLUR * far).max(0.25);
-    let f_stops =
-        VIEW_HEIGHT * FOCAL_LENGTH * FOCAL_LENGTH / (SENSOR_HEIGHT * far_blur * (focus - FOCAL_LENGTH));
-    Some(BlurLook { focus, f_stops: f_stops.max(0.01), widest })
+    Some(BlurLook { from: (focus - radius).max(0.0), to: focus + radius, near, far, widest })
 }
 
 fn depth_of_field(look: BlurLook) -> DepthOfField {
     DepthOfField {
         mode: DepthOfFieldMode::Gaussian,
-        focal_distance: look.focus,
-        sensor_height: SENSOR_HEIGHT,
-        aperture_f_stops: look.f_stops,
+        sharp_from: look.from,
+        sharp_to: look.to,
+        near_blur: look.near,
+        far_blur: look.far,
         max_circle_of_confusion_diameter: look.widest,
         max_depth: f32::INFINITY,
     }
