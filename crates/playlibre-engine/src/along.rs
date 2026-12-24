@@ -94,11 +94,18 @@ impl Keeps {
         let turning = (seen.1.inverse() * offset).distance(was.1.inverse() * last) <= slack;
         let ahead = |turn: Quat, offset: Vec3| turn.inverse() * offset.normalize_or_zero();
         let aimed = aims && ahead(at.1, offset).distance(ahead(turned, last)) * offset.length() <= slack;
-        if straight != turning {
+        let mut moved = at.0.distance(was.0 + last);
+        if aims {
+            moved += at.1.angle_between(turned) * offset.length();
+        }
+        self.streak = match straight || turning || aimed {
+            true if moved <= slack => self.streak,
+            true => (self.streak + 1).min(LONG),
+            false => self.streak / 2,
+        };
+        if straight != turning && moved > slack {
             self.turns = turning;
         }
-        self.streak =
-            if straight || turning || aimed { (self.streak + 1).min(LONG) } else { self.streak / 2 };
         self.streak >= SURE
     }
 }
@@ -321,6 +328,14 @@ mod tests {
         end)
     "#;
 
+    const TURN: &str = r#"
+        local at = 0
+        game:GetService("RunService").RenderStepped:Connect(function(dt)
+            at += dt
+            workspace.Still.CFrame = CFrame.new(30, 5, 0) * CFrame.Angles(at, 0, 0)
+        end)
+    "#;
+
     const SHAKE: &str = r#"
         local cam, on = workspace.CurrentCamera, false
         game:GetService("RunService"):BindToRenderStep("Shake", 300, function()
@@ -464,6 +479,25 @@ mod tests {
     }
 
     #[test]
+    fn what_scripts_keep_in_place_stays_as_the_character_starts_and_turns() {
+        for every in [1.0 / 60.0, 1.0 / 144.0, 1.0 / 400.0] {
+            let mut app = walking(every);
+            run(&mut app, TURN);
+            for i in 0..12 {
+                let (x, z) =
+                    [(1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, 0.0), (0.0, -1.0)][i % 6];
+                let move_dir = V::new(x, 0.0, z);
+                app.insert_resource(PlayInput(CharacterInput { move_dir, ..Default::default() }));
+                for _ in 0..(0.2 / every) as usize {
+                    app.update();
+                    let at = drawn(&mut app)[2];
+                    assert!(at.distance(Vec3::new(30.0, 5.0, 0.0)) < 1e-4, "{every} {i} {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn heavy_games_draw_it_with_the_character_too() {
         for gone in [0.3, 0.8, 1.0] {
             let every = 1.0 / 30.0;
@@ -572,5 +606,21 @@ mod tests {
         let mut keeps = Keeps::default();
         let still = (Vec3::new(0.0, 5.0, 20.0), Quat::IDENTITY);
         assert!(!(0..20).any(|i| keeps.look(root(i), still, true)));
+    }
+
+    #[test]
+    fn what_stands_still_stays_while_the_character_turns_or_creeps() {
+        for aims in [false, true] {
+            let mut keeps = Keeps::default();
+            let still = (Vec3::new(4.0, 2.0, 0.0), Quat::IDENTITY);
+            let turned = |i: i32| (Vec3::ZERO, Quat::from_rotation_y(i as f32 * 0.1));
+            let creeping = |i: i32| (Vec3::X * i as f32 * 0.005, Quat::IDENTITY);
+            assert!(!(0..20).any(|i| keeps.look(turned(i), still, aims)));
+            assert!(!(0..20).any(|i| keeps.look(creeping(i), still, aims)));
+        }
+        let mut keeps = Keeps::default();
+        let turned = |i: i32| (Vec3::ZERO, Quat::from_rotation_y(i as f32 * 0.1));
+        let held = |i: i32| (turned(i).1 * Vec3::Z * 3.0, turned(i).1);
+        assert!((0..6).map(|i| keeps.look(turned(i), held(i), false)).last().unwrap());
     }
 }
