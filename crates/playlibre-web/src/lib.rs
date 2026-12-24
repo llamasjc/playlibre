@@ -66,8 +66,9 @@ use bevy::camera::{CameraOutputMode, ClearColorConfig};
 use bevy::prelude::*;
 use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::render_resource::BlendState;
+use bevy::render::renderer::RenderAdapterInfo;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
-use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
+use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, slow_card};
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
@@ -194,16 +195,21 @@ fn load_graphics() -> GraphicsQuality {
 }
 
 fn check_card(
-    adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+    card: Option<Res<RenderAdapterInfo>>,
     mut quality: ResMut<GraphicsQuality>,
     mut done: Local<bool>,
 ) {
-    let Some(info) = adapter.filter(|_| !*done) else { return };
+    let Some(card) = card.filter(|_| !*done) else { return };
     *done = true;
-    let kind = format!("{:?}", info.device_type);
+    let intel = || {
+        let vendor = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"playlibreCard".into()).ok());
+        vendor.and_then(|v| v.as_string()).is_some_and(|v| v == "intel")
+    };
+    let kind = format!("{:?}", card.device_type);
+    let slow = slow_card(&card.name, kind == "IntegratedGpu") || card.name.is_empty() && intel();
     if kind == "Cpu" {
         quality.software();
-    } else if !quality.is_phone() && playlibre_engine::view::slow_card(&info.name, kind == "IntegratedGpu") {
+    } else if slow && !quality.is_phone() {
         quality.weak_card();
     }
 }

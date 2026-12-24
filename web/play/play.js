@@ -172,7 +172,9 @@ async function webgpu() {
     if (sessionStorage.getItem(NO_GPU)) return false;
   } catch {}
   try {
-    return !!(await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]));
+    const adapter = await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]);
+    window.playlibreCard = adapter?.info?.vendor;
+    return !!adapter;
   } catch {
     return false;
   }

@@ -6907,6 +6907,7 @@ mod tests {
         assert!(!slow_card("NVIDIA GeForce RTX 3070 Ti", false));
         assert!(!slow_card("NVIDIA GeForce GTX 1650", false));
         assert!(!slow_card("Apple M2", true));
+        assert!(!slow_card("ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)", true));
         let mut q = GraphicsQuality::default();
         q.set_target(COMPUTER_FPS);
         q.look = Some(6);
