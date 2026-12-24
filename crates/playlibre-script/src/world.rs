@@ -985,6 +985,7 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
         host.gui_layout.borrow_mut().forget();
     }
     // Scripts that lay things out by hand listen for these.
+    let any = gone || !moved.is_empty();
     for (id, before, r) in moved {
         if !crate::lenient::has_kept(lua, id) {
             continue;
@@ -997,6 +998,7 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
             let _ = crate::lenient::fire_changed(lua, id, "AbsolutePosition");
         }
     }
+    crate::lenient::sizes_changed(lua, any);
 }
 
 /// The 3D view's size in pixels.

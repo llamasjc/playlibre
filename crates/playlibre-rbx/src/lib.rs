@@ -1021,7 +1021,9 @@ impl<'a> Importer<'a> {
                 }
                 None => renamed(name),
             };
-            let Some(property) = names::property_from_name(class, name) else {
+            let made = tree.extras(id).ok().and_then(|e| e.get(names::STAND_IN));
+            let Some(property) = names::property_from_name(class, name).filter(|p| !names::differs(*p, made))
+            else {
                 if !ignored(name) && !self.is_default(file_class, name, value) {
                     self.keep(tree, id, file_class, name, value);
                 }

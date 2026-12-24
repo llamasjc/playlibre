@@ -285,3 +285,104 @@ fn fonts_and_slices_scripts_set_reach_the_screen() {
     );
     assert!(matches!(tree.get_extra(image, "SliceCenter").unwrap(), Some(PropertyValue::String(_))));
 }
+
+#[test]
+fn layouts_tell_how_much_room_they_take() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer and nil or workspace)
+        local box = Instance.new("Frame", gui)
+        box.Size = UDim2.fromOffset(300, 200)
+        local list = Instance.new("UIListLayout", box)
+        list.FillDirection = Enum.FillDirection.Horizontal
+        list.Padding = UDim.new(0, 10)
+        for i = 1, 5 do
+            local f = Instance.new("Frame", box)
+            f.Name = "F" .. i
+            f.Size = UDim2.fromOffset(90, 10 * i)
+        end
+        print(list.AbsoluteContentSize)
+        list.Wraps = true
+        print(list.AbsoluteContentSize)
+        list.Parent = nil
+        local grid = Instance.new("UIGridLayout", box)
+        grid.CellSize = UDim2.new(0.25, 0, 0, 40)
+        grid.CellPadding = UDim2.new()
+        print(grid.AbsoluteContentSize, grid.AbsoluteCellCount, grid.AbsoluteCellSize)
+        grid.FillDirectionMaxCells = 2
+        print(grid.AbsoluteContentSize, grid.AbsoluteCellCount)
+
+        local scroll = Instance.new("ScrollingFrame", gui)
+        scroll.Size = UDim2.fromOffset(200, 100)
+        scroll.CanvasSize = UDim2.fromOffset(0, 400)
+        scroll.ScrollBarThickness = 8
+        print(scroll.AbsoluteCanvasSize, scroll.AbsoluteWindowSize)
+
+        local stroke = Instance.new("UIStroke", box)
+        stroke.BorderOffset = UDim.new(0, 4)
+        stroke.StrokeSizingMode = Enum.StrokeSizingMode.ScaledSize
+        stroke.LineJoinMode = Enum.LineJoinMode.Miter
+        stroke.ZIndex = 3
+        local tab = Instance.new("UITableLayout", scroll)
+        tab.Padding = UDim2.fromOffset(4, 5)
+        tab.FillEmptySpaceColumns = true
+        tab.MajorAxis = Enum.TableMajorAxis.ColumnMajor
+        "#,
+    );
+    assert_eq!(
+        printed(&rt),
+        vec!["490, 50", "290, 90", "300, 80 4, 2 75, 40", "150, 120 2, 3", "200, 400 192, 100"]
+    );
+    let tree = rt.tree().borrow();
+    let find = |class: ClassKind| {
+        tree.descendants(tree.root()).unwrap().into_iter().find(|d| tree.class(*d) == Ok(class)).unwrap()
+    };
+    let has = |id, name: &str, v: PropertyValue| {
+        assert_eq!(tree.get_extra(id, name).unwrap(), Some(v), "{name}");
+    };
+    let stroke = find(ClassKind::UIStroke);
+    has(stroke, "BorderOffset", PropertyValue::UDim(UDim::new(0.0, 4.0)));
+    has(stroke, "StrokeSizingMode", PropertyValue::Number(1.0));
+    has(stroke, "LineJoinMode", PropertyValue::Number(2.0));
+    has(stroke, "ZIndex", PropertyValue::Number(3.0));
+    let table = find(ClassKind::UIListLayout);
+    has(table, "ClassName", PropertyValue::String("UITableLayout".into()));
+    has(table, "Padding", PropertyValue::UDim2(UDim2::new(0.0, 4.0, 0.0, 5.0)));
+    has(table, "FillEmptySpaceColumns", PropertyValue::Bool(true));
+    has(table, "MajorAxis", PropertyValue::Number(1.0));
+}
+
+#[test]
+fn a_list_that_grows_says_so() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui", workspace)
+        local box = Instance.new("Frame", gui)
+        box.Name = "Box"
+        box.Size = UDim2.fromOffset(300, 200)
+        local list = Instance.new("UIListLayout", box)
+        local label = Instance.new("TextLabel", box)
+        label.Name = "Label"
+        label.Size = UDim2.fromOffset(100, 0)
+        label.AutomaticSize = Enum.AutomaticSize.Y
+        list:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+            print("list", list.AbsoluteContentSize)
+        end)
+        label:GetPropertyChangedSignal("TextBounds"):Connect(function() print("bounds") end)
+        "#,
+    );
+    let label = {
+        let tree = rt.tree().borrow();
+        tree.descendants(tree.root()).unwrap().into_iter().find(|d| tree.name(*d) == Ok("Label")).unwrap()
+    };
+    rt.set_gui_rects(vec![(label, [0.0, 0.0, 100.0, 30.0])]);
+    rt.set_gui_rects(vec![(label, [0.0, 0.0, 100.0, 30.0])]);
+    assert_eq!(printed(&rt), vec!["list 100, 30"]);
+    run(&rt, "workspace.ScreenGui.Box.Label.Text = 'much longer than it was'");
+    rt.set_gui_rects(vec![(label, [0.0, 0.0, 100.0, 45.0])]);
+    assert_eq!(printed(&rt), vec!["list 100, 45", "bounds"]);
+}

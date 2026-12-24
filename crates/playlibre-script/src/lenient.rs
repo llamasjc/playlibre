@@ -1169,7 +1169,61 @@ pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Resu
         crate::bindings::host(lua).fast.fade_heard.set(true);
     }
     crate::bindings::host(lua).fast.heard.borrow_mut().insert(id);
+    if WORKED_SIZES.contains(&key) {
+        let now = worked_size(lua, id, key);
+        let mut heard = crate::bindings::host(lua).sizes_heard.borrow_mut();
+        if !heard.iter().any(|(i, k, _)| *i == id && *k == key) {
+            heard.push((id, key.to_owned(), now));
+        }
+    }
     layer(lua)?.get::<Function>("changed_signal")?.call((instance_key(lua, id), key))
+}
+
+/// An object, the size of it that is listened to and what that last was.
+pub(crate) type Heard = (InstanceId, String, Option<[f32; 2]>);
+
+/// Sizes worked out from what's in a GUI object rather than kept.
+const WORKED_SIZES: [&str; 7] = [
+    "AbsoluteContentSize",
+    "AbsoluteCanvasSize",
+    "AbsoluteWindowSize",
+    "AbsoluteCellSize",
+    "AbsoluteCellCount",
+    "TextBounds",
+    "TextFits",
+];
+
+fn worked_size(lua: &Lua, id: InstanceId, key: &str) -> Option<[f32; 2]> {
+    let object = crate::bindings::push_instance(lua, id).ok()?;
+    let value = mlua::ObjectLike::get::<Value>(&object, key).ok()?;
+    match value {
+        Value::Boolean(b) => Some([f32::from(b), 0.0]),
+        v => crate::types::as_vector2(&v).map(|v| [v.x, v.y]),
+    }
+}
+
+/// Fires the change events of worked out sizes scripts listen to. `moved`
+/// is whether anything was drawn elsewhere or in another size than before.
+pub(crate) fn sizes_changed(lua: &Lua, moved: bool) {
+    let host = crate::bindings::host(lua);
+    if host.sizes_heard.borrow().is_empty() {
+        return;
+    }
+    host.sizes_heard.borrow_mut().retain(|(id, _, _)| host.tree.borrow().class(*id).is_ok());
+    let heard = host.sizes_heard.borrow().clone();
+    for (id, key, before) in heard {
+        if !moved && !key.starts_with("Text") {
+            continue;
+        }
+        let now = worked_size(lua, id, &key);
+        if now == before {
+            continue;
+        }
+        if let Some(h) = host.sizes_heard.borrow_mut().iter_mut().find(|h| h.0 == id && h.1 == key) {
+            h.2 = now;
+        }
+        let _ = fire_changed(lua, id, &key);
+    }
 }
 
 /// Fires [`changed_signal`] for `key`, if a script asked for it.

@@ -526,6 +526,9 @@ pub(crate) struct Host {
     pub(crate) render_steps: Cell<bool>,
     /// Whether a script drew on a picture since they were last sent.
     pub(crate) drawn: Cell<bool>,
+    /// Worked out sizes with a change event, and what they last were (see
+    /// `lenient::sizes_changed`).
+    pub(crate) sizes_heard: RefCell<Vec<crate::lenient::Heard>>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
@@ -1606,6 +1609,16 @@ fn class_arg(name: &str) -> mlua::Result<ClassKind> {
         .ok_or_else(|| mlua::Error::runtime(format!("Unable to create an Instance of type \"{name}\"")))
 }
 
+fn own_property(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> Option<Property> {
+    let property = names::property_from_name(class, key)?;
+    if property != Property::Padding {
+        return Some(property);
+    }
+    let tree = host(lua).tree.borrow();
+    let made = tree.extras(id).ok().and_then(|e| e.get(names::STAND_IN));
+    (!names::differs(property, made)).then_some(property)
+}
+
 pub(crate) fn class_of(lua: &Lua, id: InstanceId) -> mlua::Result<ClassKind> {
     host(lua).tree.borrow().class(id).map_err(tree_err)
 }
@@ -2112,7 +2125,7 @@ impl UserData for LuaInstance {
             if let Some(signal) = instance_event(class, id, key) {
                 return Ok(Value::UserData(lua.create_userdata(Signal(signal))?));
             }
-            if let Some(property) = names::property_from_name(class, key) {
+            if let Some(property) = own_property(lua, id, class, key) {
                 // A game's scripts can't read code, as on the reference
                 // platform: a careless RemoteFunction that hands back
                 // `thing.Source` would give any player the server's code.
@@ -2201,7 +2214,7 @@ impl UserData for LuaInstance {
             if crate::calls::new_index(lua, id, class, key, &value)? {
                 return Ok(());
             }
-            let Some(property) = names::property_from_name(class, key) else {
+            let Some(property) = own_property(lua, id, class, key) else {
                 let set =
                     |value| crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value);
                 let known = match key {
@@ -3432,6 +3445,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         every_step: std::cell::OnceCell::new(),
         render_steps: Cell::new(false),
         drawn: Cell::new(false),
+        sizes_heard: RefCell::new(Vec::new()),
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),

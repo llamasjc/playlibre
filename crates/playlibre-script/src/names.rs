@@ -1734,6 +1734,13 @@ pub fn property_from_name(class: ClassKind, name: &str) -> Option<Property> {
     }
 }
 
+/// Whether `class`'s `property` is another kind in the class `made` it
+/// stands in for, and is kept by name (a table's Padding is a UDim2).
+pub fn differs(property: Property, made: Option<&playlibre_instance::PropertyValue>) -> bool {
+    property == Property::Padding
+        && matches!(made, Some(playlibre_instance::PropertyValue::String(name)) if name == "UITableLayout")
+}
+
 /// The name scripts see for a kind of property value.
 pub fn value_kind_name(kind: &str) -> &str {
     if let Some(e) = EnumKind::ALL.iter().find(|e| e.kind_name() == kind) {

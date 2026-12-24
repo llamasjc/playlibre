@@ -746,6 +746,9 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         let name = std::str::from_utf8(key).ok()?;
         return tree.find_first_child(id, name).ok()?.map(Read::Instance);
     };
+    if property == Property::Padding && names::differs(property, tree.extras(id).ok()?.get(names::STAND_IN)) {
+        return None;
+    }
     Some(match tree.get(id, property).ok()? {
         PropertyValue::Bool(b) => Read::Bool(b),
         PropertyValue::Number(n) => Read::Number(n),

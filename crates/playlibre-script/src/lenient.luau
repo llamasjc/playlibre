@@ -1128,6 +1128,9 @@ add(signals, "Humanoid", {
 -- GUI ------------------------------------------------------------------------
 
 local ENTITIES = { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" }
+function L.font_text(font)
+	return font.Weight.Name .. " " .. font.Style.Name .. " " .. tostring(font.Family)
+end
 -- What rich text shows: the text without its tags.
 local function plain_text(text)
 	text = string.gsub(text, "<br%s*/?>", "\n")
@@ -1138,6 +1141,34 @@ local function plain_text(text)
 end
 L.plain_text = plain_text
 
+-- An object's size as drawn when something besides its Size decides it.
+local function real_size(obj, held)
+	if
+		held
+		or obj.AutomaticSize ~= Enum.AutomaticSize.None
+		or obj:FindFirstChildOfClass("UISizeConstraint")
+		or obj:FindFirstChildOfClass("UIAspectRatioConstraint")
+	then
+		return L.drawn_size(obj)
+	end
+	return abs_size(obj)
+end
+
+-- The size inside an object's padding, and that padding.
+local function inner_size(obj)
+	local size = obj:IsA("GuiObject") and real_size(obj) or L.drawn_size(obj)
+	local pad = obj:FindFirstChildOfClass("UIPadding")
+	if not pad then
+		return size, Vector2.zero
+	end
+	local k = ui_scale(obj)
+	local pads = Vector2.new(
+		(pad.PaddingLeft.Scale + pad.PaddingRight.Scale) * size.X + (pad.PaddingLeft.Offset + pad.PaddingRight.Offset) * k,
+		(pad.PaddingTop.Scale + pad.PaddingBottom.Scale) * size.Y + (pad.PaddingTop.Offset + pad.PaddingBottom.Offset) * k
+	)
+	return Vector2.new(math.max(size.X - pads.X, 0), math.max(size.Y - pads.Y, 0)), pads
+end
+
 local function text_bounds(self)
 	local ok, text = pcall(function()
 		return self.ContentText
@@ -1146,18 +1177,27 @@ local function text_bounds(self)
 		return Vector2.zero
 	end
 	local size = self.TextSize or 14
-	local width = math.huge
-	if self.TextWrapped then
-		width = abs_size(self).X
+	local font = L.font_text(self.FontFace)
+	local measure = service("TextService")
+	local function at(size, width)
+		return measure:GetTextSize(text, size, font, Vector2.new(width, math.huge))
 	end
-	local font = self.Font
-	local ok2, bounds = pcall(function()
-		return service("TextService"):GetTextSize(text, size, font, Vector2.new(width, math.huge))
-	end)
-	if ok2 and typeof(bounds) == "Vector2" then
-		return bounds
+	if self.TextScaled then
+		local room = inner_size(self)
+		local limit = self:FindFirstChildOfClass("UITextSizeConstraint")
+		local least, most = limit and limit.MinTextSize or 1, limit and limit.MaxTextSize or 100
+		while most > least do
+			local mid = math.ceil((least + most) / 2)
+			local bounds = at(mid, room.X)
+			if bounds.X <= room.X + 0.5 and bounds.Y <= room.Y + 0.5 then
+				least = mid
+			else
+				most = mid - 1
+			end
+		end
+		return at(least, room.X)
 	end
-	return Vector2.new(#text * size * 0.5, size)
+	return at(size, self.TextWrapped and inner_size(self).X or math.huge)
 end
 
 add(props, "GuiObject", {
@@ -1215,7 +1255,7 @@ add(props, "GuiObject", {
 })
 local function keep_face(self, f)
 	if type(f) == "table" and f.Weight and f.Style then
-		L.keep(self, "playlibre.face", f.Weight.Name .. " " .. f.Style.Name .. " " .. tostring(f.Family))
+		L.keep(self, "playlibre.face", L.font_text(f))
 	end
 end
 add(setters, "GuiObject", {
@@ -1255,9 +1295,6 @@ add(getters, "GuiObject", {
 			at = at.Parent
 		end
 		return r
-	end,
-	AbsoluteWindowSize = function(self)
-		return abs_size(self)
 	end,
 	FontFace = function(self, s)
 		return stored(s, "FontFace", nil) or Font.fromEnum(stored(s, "Font", Enum.Font.SourceSans))
@@ -1347,70 +1384,179 @@ local layout = {
 	StartCorner = "StartCorner.TopLeft",
 	FillDirectionMaxCells = 0,
 }
+local function in_layout(self)
+	local list = {}
+	for _, child in self.Parent:GetChildren() do
+		if child:IsA("GuiObject") and child.Visible then
+			table.insert(list, child)
+		end
+	end
+	return list
+end
+
+-- A grid's cell and gap sizes, and how many columns and rows it has.
+local function grid_cells(self)
+	local within = inner_size(self.Parent)
+	local k = ui_scale(self.Parent)
+	local function pixels(u)
+		return Vector2.new(u.X.Scale * within.X + u.X.Offset * k, u.Y.Scale * within.Y + u.Y.Offset * k)
+	end
+	local cell, gap = pixels(self.CellSize), pixels(self.CellPadding)
+	local down = self.FillDirection == Enum.FillDirection.Vertical
+	local span, size, space = within.X, cell.X, gap.X
+	if down then
+		span, size, space = within.Y, cell.Y, gap.Y
+	end
+	local n = #in_layout(self)
+	local line = math.max(math.floor((span + space) / math.max(size + space, 1) + 1e-3), 1)
+	if self.FillDirectionMaxCells > 0 then
+		line = math.min(line, self.FillDirectionMaxCells)
+	end
+	local lines = math.ceil(n / line)
+	line = math.min(line, n)
+	return cell, gap, down and Vector2.new(lines, line) or Vector2.new(line, lines)
+end
+
+local function grid_size(self)
+	if not self.Parent then
+		return Vector2.zero
+	end
+	local cell, gap, count = grid_cells(self)
+	return Vector2.new(
+		math.max(count.X * (cell.X + gap.X) - gap.X, 0),
+		math.max(count.Y * (cell.Y + gap.Y) - gap.Y, 0)
+	)
+end
+
 local function content_size(self)
 	local parent = self.Parent
 	if not parent then
 		return Vector2.zero
 	end
-	local w, h = 0, 0
-	local vertical = tostring(self.FillDirection) ~= "Enum.FillDirection.Horizontal"
-	local pad = 0
-	pcall(function()
-		local p = abs_size(parent)
-		pad = self.Padding.Scale * (vertical and p.Y or p.X) + self.Padding.Offset * ui_scale(parent)
-	end)
-	local n = 0
-	for _, child in ipairs(parent:GetChildren()) do
-		if child:IsA("GuiObject") and child.Visible then
-			local size = abs_size(child)
-			n += 1
-			if vertical then
-				w, h = math.max(w, size.X), h + size.Y
-			else
-				w, h = w + size.X, math.max(h, size.Y)
+	local down = self.FillDirection ~= Enum.FillDirection.Horizontal
+	local list = in_layout(self)
+	local within = inner_size(parent)
+	local gap, held = 0, false
+	if self.ClassName == "UITableLayout" then
+		held = true
+		down = self.MajorAxis ~= Enum.TableMajorAxis.ColumnMajor
+		local pad = down and self.Padding.Y or self.Padding.X
+		gap = pad.Scale * (down and within.Y or within.X) + pad.Offset * ui_scale(parent)
+	else
+		gap = self.Padding.Scale * (down and within.Y or within.X) + self.Padding.Offset * ui_scale(parent)
+		held = self.HorizontalFlex ~= Enum.UIFlexAlignment.None
+			or self.VerticalFlex ~= Enum.UIFlexAlignment.None
+			or self.ItemLineAlignment ~= Enum.ItemLineAlignment.Automatic
+	end
+	local room = math.huge
+	if self.Wraps then
+		room = down and within.Y or within.X
+		if self.SortOrder == Enum.SortOrder.Name then
+			table.sort(list, function(a, b)
+				return a.Name < b.Name
+			end)
+		else
+			local place = {}
+			for i, child in list do
+				place[child] = i
 			end
+			table.sort(list, function(a, b)
+				if a.LayoutOrder ~= b.LayoutOrder then
+					return a.LayoutOrder < b.LayoutOrder
+				end
+				return place[a] < place[b]
+			end)
 		end
 	end
-	local gaps = math.max(n - 1, 0) * pad
-	return vertical and Vector2.new(w, h + gaps) or Vector2.new(w + gaps, h)
+	local longest, total, long, wide, count = 0, 0, 0, 0, 0
+	for _, child in list do
+		local size = real_size(child, held or child:FindFirstChildOfClass("UIFlexItem") ~= nil)
+		local along, across = size.X, size.Y
+		if down then
+			along, across = across, along
+		end
+		if count > 0 and long + gap + along > room + 0.01 then
+			longest = math.max(longest, long)
+			total += wide + gap
+			long, wide, count = 0, 0, 0
+		end
+		long += along + (count > 0 and gap or 0)
+		wide = math.max(wide, across)
+		count += 1
+	end
+	longest = math.max(longest, long)
+	total += wide
+	return down and Vector2.new(total, longest) or Vector2.new(longest, total)
 end
 add(props, "UIListLayout", layout)
 add(props, "UIGridLayout", layout)
 add(getters, "UIListLayout", { AbsoluteContentSize = content_size })
-add(getters, "UIGridLayout", { AbsoluteContentSize = content_size })
+add(getters, "UIGridLayout", {
+	AbsoluteContentSize = grid_size,
+	AbsoluteCellSize = function(self)
+		return self.Parent and (grid_cells(self)) or Vector2.zero
+	end,
+	AbsoluteCellCount = function(self)
+		return self.Parent and select(3, grid_cells(self)) or Vector2.zero
+	end,
+})
+add(props, "UITableLayout", {
+	Padding = UDim2.new(),
+	FillEmptySpaceColumns = false,
+	FillEmptySpaceRows = false,
+	MajorAxis = "TableMajorAxis.RowMajor",
+})
 -- A scrolling frame's canvas in pixels: its CanvasSize, grown to hold what's
 -- in it along the axes AutomaticCanvasSize names, and never smaller than
 -- the frame (as the renderer draws it).
-add(getters, "ScrollingFrame", {
-	AbsoluteCanvasSize = function(self)
-		local frame = abs_size(self)
-		local canvas = self.CanvasSize
-		local w = canvas.X.Scale * frame.X + canvas.X.Offset
-		local h = canvas.Y.Scale * frame.Y + canvas.Y.Offset
-		local auto = tostring(self.AutomaticCanvasSize)
-		if auto ~= "Enum.AutomaticSize.None" then
-			local layout = self:FindFirstChildOfClass("UIListLayout") or self:FindFirstChildOfClass("UIGridLayout")
-			local extent = layout and layout.AbsoluteContentSize or Vector2.zero
-			if not layout then
-				for _, child in ipairs(self:GetChildren()) do
-					if child:IsA("GuiObject") and child.Visible then
-						local size = abs_size(child)
-						local at = child.Position
-						extent = Vector2.new(
-							math.max(extent.X, at.X.Scale * frame.X + at.X.Offset + size.X),
-							math.max(extent.Y, at.Y.Scale * frame.Y + at.Y.Offset + size.Y)
-						)
-					end
+local function scroll_canvas(self)
+	local frame = real_size(self)
+	local k = ui_scale(self)
+	local canvas = self.CanvasSize
+	local w = canvas.X.Scale * frame.X + canvas.X.Offset * k
+	local h = canvas.Y.Scale * frame.Y + canvas.Y.Offset * k
+	local auto = self.AutomaticCanvasSize
+	if auto ~= Enum.AutomaticSize.None then
+		local layout = self:FindFirstChildOfClass("UIListLayout") or self:FindFirstChildOfClass("UIGridLayout")
+		local within, pads = inner_size(self)
+		local extent = layout and layout.AbsoluteContentSize or Vector2.zero
+		if not layout then
+			for _, child in self:GetChildren() do
+				if child:IsA("GuiObject") and child.Visible then
+					local size, at, anchor = real_size(child), child.Position, child.AnchorPoint
+					extent = Vector2.new(
+						math.max(extent.X, at.X.Scale * within.X + at.X.Offset * k + size.X * (1 - anchor.X)),
+						math.max(extent.Y, at.Y.Scale * within.Y + at.Y.Offset * k + size.Y * (1 - anchor.Y))
+					)
 				end
 			end
-			if auto == "Enum.AutomaticSize.X" or auto == "Enum.AutomaticSize.XY" then
-				w = math.max(w, extent.X)
-			end
-			if auto == "Enum.AutomaticSize.Y" or auto == "Enum.AutomaticSize.XY" then
-				h = math.max(h, extent.Y)
-			end
 		end
-		return Vector2.new(math.max(w, frame.X), math.max(h, frame.Y))
+		extent += pads
+		if auto ~= Enum.AutomaticSize.Y then
+			w = math.max(w, extent.X)
+		end
+		if auto ~= Enum.AutomaticSize.X then
+			h = math.max(h, extent.Y)
+		end
+	end
+	return Vector2.new(math.max(w, frame.X), math.max(h, frame.Y)), frame, k
+end
+add(getters, "ScrollingFrame", {
+	AbsoluteCanvasSize = function(self)
+		return (scroll_canvas(self))
+	end,
+	AbsoluteWindowSize = function(self)
+		local canvas, frame, k = scroll_canvas(self)
+		if not self.ScrollingEnabled then
+			return frame
+		end
+		local bar, way = self.ScrollBarThickness * k, self.ScrollingDirection
+		local upright = canvas.Y > frame.Y + 0.5 and way ~= Enum.ScrollingDirection.X
+		local sideways = canvas.X > frame.X + 0.5 and way ~= Enum.ScrollingDirection.Y
+		return Vector2.new(
+			math.max(frame.X - (upright and bar or 0), 0),
+			math.max(frame.Y - (sideways and bar or 0), 0)
+		)
 	end,
 })
 add(methods, "UIListLayout", { ApplyLayout = function() end })
@@ -7612,7 +7758,13 @@ SERVICE_EXTRAS.TextService.methods.GetTextBoundsAsync = function(self, params)
 	if not width or width <= 0 then
 		width = math.huge
 	end
-	return self:GetTextSize(params.Text or "", params.Size or 14, Enum.Font.SourceSans, Vector2.new(width, math.huge))
+	local font = params.Font
+	font = font and L.font_text(font)
+	local text = params.Text or ""
+	if params.RichText then
+		text = L.plain_text(text)
+	end
+	return self:GetTextSize(text, params.Size or 14, font, Vector2.new(width, math.huge))
 end
 SERVICE_EXTRAS.PhysicsService = {
 	methods = {
@@ -8414,38 +8566,6 @@ do
 		end,
 		JumpToIndex = function(self, index)
 			show_page(self, CURRENT, index + 1)
-		end,
-	})
-
-	add(getters, "UIGridLayout", {
-		AbsoluteCellSize = function(self)
-			local parent = self.Parent
-			local within = parent and parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
-			local cell = self.CellSize
-			return Vector2.new(cell.X.Scale * within.X + cell.X.Offset, cell.Y.Scale * within.Y + cell.Y.Offset)
-		end,
-		AbsoluteCellCount = function(self)
-			local parent = self.Parent
-			if not parent then
-				return Vector2.zero
-			end
-			local n = 0
-			for _, c in ipairs(parent:GetChildren()) do
-				if c:IsA("GuiObject") and c.Visible then
-					n += 1
-				end
-			end
-			local within = parent:IsA("GuiObject") and abs_size(parent) or Vector2.zero
-			local cell = self.AbsoluteCellSize
-			local pad = self.CellPadding
-			local gap = pad.X.Scale * within.X + pad.X.Offset
-			local columns = math.max(1, math.floor((within.X + gap) / math.max(cell.X + gap, 1)))
-			local most = self.FillDirectionMaxCells
-			if most and most > 0 then
-				columns = math.min(columns, most)
-			end
-			columns = math.min(columns, math.max(n, 1))
-			return Vector2.new(columns, math.ceil(n / columns))
 		end,
 	})
 end
