@@ -493,7 +493,7 @@ pub(crate) async fn list_friends(
         };
         let online = in_app || on_web;
         let server = match (&server_id, in_app) {
-            (Some(server_id), true) => db
+            (Some(server_id), true) if crate::places::may_see(&db, server_id, &id) => db
                 .query_row(
                     &format!("SELECT {SERVER_COLUMNS} FROM servers WHERE server_id = ?1 AND last_seen >= ?2"),
                     params![server_id, alive],

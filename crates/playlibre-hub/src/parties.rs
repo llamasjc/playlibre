@@ -359,7 +359,7 @@ fn view(db: &Connection, me: &str) -> Result<PartyView, Failure> {
     for (player_id, number, name, look, online, game, server_id, app_seen, web_seen) in rows {
         let in_app = online == Some(true) && app_seen.is_some_and(|t| t >= alive);
         let server = match (&server_id, in_app) {
-            (Some(server_id), true) => db
+            (Some(server_id), true) if crate::places::may_see(db, server_id, me) => db
                 .query_row(
                     &format!("SELECT {SERVER_COLUMNS} FROM servers WHERE server_id = ?1 AND last_seen >= ?2"),
                     params![server_id, alive],

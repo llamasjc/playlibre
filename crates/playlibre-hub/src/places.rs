@@ -446,6 +446,20 @@ pub(crate) fn may_join(db: &Connection, code: &str, player_id: Option<&str>) -> 
     }
 }
 
+/// Whether `player_id` may be told where `server_id` is. A server of its own
+/// is only shown to those who may join it as a private server.
+pub(crate) fn may_see(db: &Connection, server_id: &str, player_id: &str) -> bool {
+    let target: Option<String> = db
+        .query_row("SELECT game_id FROM fleet WHERE server_id = ?1", params![server_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    match target.as_deref().and_then(|t| t.split_once('@')) {
+        None => true,
+        Some((_, code)) => private_owner(db, code).is_some() && may_join(db, code, Some(player_id)),
+    }
+}
+
 fn private_list(db: &Connection, player_id: &str) -> Vec<PrivateServer> {
     db.prepare(&format!(
         "SELECT ps.code, ps.game_id, g.title, ps.owner_id, COALESCE(a.name, 'Someone'), ps.name,
@@ -568,4 +582,29 @@ pub(crate) async fn list_private_servers(
 pub(crate) fn forget(db: &Connection, game_id: &str) {
     let _ = db.execute("DELETE FROM places WHERE game_id = ?1", params![game_id]);
     let _ = db.execute("DELETE FROM private_servers WHERE game_id = ?1", params![game_id]);
+}
+
+#[cfg(test)]
+mod see_tests {
+    use super::*;
+
+    #[test]
+    fn private_servers_show_only_to_the_owner_and_their_friends() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE fleet (server_id TEXT, game_id TEXT);
+             CREATE TABLE private_servers (code TEXT, game_id TEXT, owner_id TEXT);
+             CREATE TABLE friends (from_id TEXT, to_id TEXT, accepted INTEGER);
+             CREATE TABLE banned (player_id TEXT);
+             INSERT INTO fleet VALUES ('open', 'g'), ('private', 'g#p2@code1234'), ('reserved', 'g@other123');
+             INSERT INTO private_servers VALUES ('code1234', 'g', 'ana');
+             INSERT INTO friends VALUES ('ana', 'bo', 1), ('bo', 'cy', 1), ('cy', 'ana', 0);",
+        )
+        .unwrap();
+        let sees = |server| ["ana", "bo", "cy"].map(|who| may_see(&db, server, who));
+        assert_eq!(sees("open"), [true, true, true]);
+        assert_eq!(sees("elsewhere"), [true, true, true]);
+        assert_eq!(sees("private"), [true, true, false]);
+        assert_eq!(sees("reserved"), [false, false, false]);
+    }
 }
