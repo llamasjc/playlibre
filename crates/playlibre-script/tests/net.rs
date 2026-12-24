@@ -137,8 +137,8 @@ fn server_time_follows_the_servers_clock_on_a_client() {
     let server_now = server.server_time_now();
     // Readings late by 0.3 s and 0.05 s (how long each took to arrive):
     // the fresher of the two counts. The server's clock runs 90 s ahead.
-    client.hear_server_clock(server_now + 90.0 - 0.3);
-    client.hear_server_clock(server_now + 90.0 - 0.05);
+    client.hear_server_clock(server_now + 90.0 - 0.3, None);
+    client.hear_server_clock(server_now + 90.0 - 0.05, None);
     run(&client, "print(workspace:GetServerTimeNow() - os.time())");
     let ahead: f64 = printed(&client)[0].parse().unwrap();
     assert!((ahead - 90.0).abs() < 1.2, "client read the server clock {ahead} s ahead, not 90");
@@ -148,6 +148,37 @@ fn server_time_follows_the_servers_clock_on_a_client() {
     client.forget_server_clock();
     run(&client, "print(math.abs(workspace:GetServerTimeNow() - os.time()) < 1.1)");
     assert_eq!(printed(&client), vec!["true"]);
+}
+
+/// Readings alone are late by the trip. Answers to what this computer asked
+/// tell how long that is, so the time is the server's, not the server's as
+/// it was one trip ago.
+#[test]
+fn server_time_on_a_client_makes_up_for_the_trip() {
+    let (_, client, _, _) = pair();
+    let now = playlibre_script::ScriptRuntime::local_clock();
+    let off = || client.server_time_now() - playlibre_script::ScriptRuntime::local_clock() - 90.0;
+    // The server is 90 s ahead and 0.2 s away: what it says now it said 0.2 s ago.
+    client.hear_server_clock(now + 90.0 - 0.2, None);
+    assert!((off() + 0.2).abs() < 0.02, "{}", off());
+    client.hear_server_clock(now + 90.0 - 0.2, Some(now - 0.4));
+    assert!(off().abs() < 0.02, "{}", off());
+    // A trip that took longer one way tells less than the one before.
+    client.hear_server_clock(now + 90.0 - 0.9, Some(now - 1.1));
+    assert!(off().abs() < 0.02, "{}", off());
+    // Settled, it goes to a better guess gradually and never backwards.
+    for _ in 0..5 {
+        client.hear_server_clock(now + 90.0 - 0.2, Some(now - 0.4));
+    }
+    let mut last = client.server_time_now();
+    client.hear_server_clock(now + 90.0 - 0.2, Some(now - 0.2));
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let at = client.server_time_now();
+        assert!(at > last, "time went back {} s", last - at);
+        last = at;
+    }
+    assert!(off() < 0.0 && off() > -0.05, "{}", off());
 }
 
 /// Everyone's player scripts reach a joined computer, and they can arrive

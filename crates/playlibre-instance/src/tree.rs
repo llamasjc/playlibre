@@ -2312,6 +2312,10 @@ impl InstanceTree {
     pub fn set_name(&mut self, id: InstanceId, name: impl Into<String>) -> Result<()> {
         self.set(id, Property::Name, PropertyValue::String(name.into()))
     }
+    /// What changed since the changes were last taken.
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
 
     /// Takes every change recorded since the last call.
     pub fn drain_changes(&mut self) -> Vec<Change> {

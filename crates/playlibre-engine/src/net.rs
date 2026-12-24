@@ -154,6 +154,12 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// How often the host tells joined computers what its clock reads, for
 /// `workspace:GetServerTimeNow()` there.
 const CLOCK_EVERY: Duration = Duration::from_secs(1);
+/// How often a joined computer asks the host what its clock reads (the
+/// answer tells how long the trip there and back takes), and how often at
+/// first, until it has asked [`CLOCK_ASKS`] times.
+const CLOCK_ASK_EVERY: Duration = Duration::from_secs(2);
+const CLOCK_ASK_FIRST: Duration = Duration::from_millis(200);
+const CLOCK_ASKS: u32 = 10;
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
@@ -1620,6 +1626,8 @@ pub(crate) struct Joined {
     moves_heard: bool,
     move_sent: Option<Instant>,
     fast_move: Option<(Instant, [f32; 7])>,
+    /// How often the host was asked what its clock reads, and when last.
+    clock_asks: (u32, Option<Instant>),
 }
 
 /// Leaving (Leave, closing the app, joining elsewhere) tells the host
@@ -1828,6 +1836,45 @@ pub struct SharedInstance {
     pub props: Vec<(Property, SharedValue)>,
     pub attributes: NamedValues,
     pub tags: Vec<String>,
+    /// Which of `props` a script on this computer set last, not the host:
+    /// a player's scripts may show them something else than the others see
+    /// (known after [`PlaySession::watch_script_writes`]).
+    pub scripted: Vec<Property>,
+    /// The same for `attributes`, by name.
+    pub scripted_attributes: Vec<String>,
+}
+
+/// What scripts on this computer set last, for tests that compare worlds.
+#[derive(Default)]
+pub(crate) struct ScriptWrites {
+    props: HashSet<(InstanceId, Property)>,
+    attributes: HashSet<(InstanceId, String)>,
+    /// How many of the tree's waiting changes were looked at already.
+    pub(crate) seen: usize,
+}
+
+impl ScriptWrites {
+    fn note(&mut self, changes: &[playlibre_instance::Change], scripts: bool) {
+        use playlibre_instance::Change;
+        for change in &changes[self.seen.min(changes.len())..] {
+            match (change, scripts) {
+                (Change::PropertyChanged { id, property }, true) => {
+                    self.props.insert((*id, *property));
+                }
+                (Change::PropertyChanged { id, property }, false) => {
+                    self.props.remove(&(*id, *property));
+                }
+                (Change::AttributeChanged { id, name }, true) => {
+                    self.attributes.insert((*id, name.clone()));
+                }
+                (Change::AttributeChanged { id, name }, false) => {
+                    self.attributes.remove(&(*id, name.clone()));
+                }
+                _ => {}
+            }
+        }
+        self.seen = changes.len();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3621,6 +3668,18 @@ impl Joined {
         Some(snapshot.step)
     }
 
+    /// Whether to ask the host now what its clock reads (then it counts as
+    /// asked).
+    fn clock_ask_due(&mut self, now: Instant) -> bool {
+        let (asks, last) = self.clock_asks;
+        let every = if asks < CLOCK_ASKS { CLOCK_ASK_FIRST } else { CLOCK_ASK_EVERY };
+        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= every);
+        if due {
+            self.clock_asks = (asks.saturating_add(1), Some(now));
+        }
+        due
+    }
+
     fn send_acks(&mut self, now: Instant) {
         if self.acks.is_empty() {
             return;
@@ -4298,6 +4357,7 @@ impl PlaySession {
             moves_heard: false,
             move_sent: None,
             fast_move: None,
+            clock_asks: (0, None),
         }));
         if watching {
             return Ok(session);
@@ -4497,6 +4557,21 @@ impl PlaySession {
                     continue;
                 }
                 let Some(sent) = snapshot(&t, id) else { continue };
+                let scripted = sent
+                    .props
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .filter(|p| self.script_writes.as_ref().is_some_and(|w| w.props.contains(&(id, *p))))
+                    .collect();
+                let scripted_attributes = self
+                    .script_writes
+                    .iter()
+                    .flat_map(|w| {
+                        t.attributes(id).into_iter().flat_map(|a| a.iter()).map(move |(name, _)| (w, name))
+                    })
+                    .filter(|(w, name)| w.attributes.contains(&(id, name.to_string())))
+                    .map(|(_, name)| name.to_string())
+                    .collect();
                 let props = sent
                     .props
                     .into_iter()
@@ -4515,11 +4590,34 @@ impl PlaySession {
                         props,
                         attributes: sent.attributes,
                         tags: sent.tags,
+                        scripted,
+                        scripted_attributes,
                     },
                 );
             }
         }
         world
+    }
+
+    /// Keeps track from now on of what this computer's scripts change, for
+    /// [`shared_world`](Self::shared_world) to say (for tests).
+    pub fn watch_script_writes(&mut self) {
+        self.script_writes.get_or_insert_default();
+    }
+
+    /// Notes what changed since the last call as put there by scripts, or not
+    /// (the host's word, physics), when anyone wants to know.
+    pub(crate) fn note_writes(&mut self, scripts: bool) {
+        let Some(writes) = &mut self.script_writes else { return };
+        writes.note(self.runtime.tree().borrow().changes(), scripts);
+    }
+
+    /// Takes the tree's changes, for their events.
+    pub(crate) fn take_changes(&mut self, into: &mut Vec<playlibre_instance::Change>) {
+        self.runtime.tree().borrow_mut().take_changes(into);
+        if let Some(writes) = &mut self.script_writes {
+            writes.seen = 0;
+        }
     }
 
     /// Removes `player` from the game, telling them `why`: a joined
@@ -4997,6 +5095,17 @@ impl PlaySession {
                 if kind == "bye" {
                     peer.conn.closed = true;
                     break;
+                }
+                // What does the host's clock read? The question goes back
+                // with the answer, so whoever asked knows when that was.
+                if kind == "clock" {
+                    let asked = message.get("c").and_then(Json::as_f64).unwrap_or(0.0);
+                    // (Behind a world still on its way it would say nothing.)
+                    if peer.conn.unsent_len() < SEND_AHEAD {
+                        let clock = self.runtime.server_time_now();
+                        peer.conn.send(&json!({ "t": "time", "s": clock, "c": asked }));
+                    }
+                    continue;
                 }
                 if kind == "got" {
                     peer.took(message.get("s").and_then(Json::as_u64).unwrap_or(0), now);
@@ -5551,6 +5660,7 @@ impl PlaySession {
     /// scripts, and send our input and what our scripts sent.
     pub(crate) fn client_step(&mut self, dt: f32, input: CharacterInput) {
         let Link::Client(mut joined) = std::mem::take(&mut self.link) else { return };
+        self.note_writes(true);
         let tree = self.runtime.tree().clone();
         let started = Instant::now();
         let read_before = joined.conn.bytes_read;
@@ -5578,9 +5688,11 @@ impl PlaySession {
                 Incoming::Rep(ops) => (Json::Null, Some(ops)),
                 Incoming::Moves(body) => {
                     let at = Instant::now();
+                    self.note_writes(true);
                     if let Some(step) = joined.take_moves(&mut tree.borrow_mut(), &body, false) {
                         joined.taken.0 = joined.taken.0.max(step);
                     }
+                    self.note_writes(false);
                     applying += at.elapsed().as_secs_f64();
                     continue;
                 }
@@ -5593,7 +5705,8 @@ impl PlaySession {
                 // What the host's clock read when it sent this.
                 "time" => {
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
-                        self.runtime.hear_server_clock(s);
+                        let asked = message.get("c").and_then(Json::as_f64);
+                        self.runtime.hear_server_clock(s, asked);
                     }
                 }
                 "mv" => {
@@ -5625,7 +5738,7 @@ impl PlaySession {
                     joined.conn.keeps_alive |= message.get("ka").and_then(Json::as_bool) == Some(true);
                     self.runtime.forget_server_clock();
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
-                        self.runtime.hear_server_clock(s);
+                        self.runtime.hear_server_clock(s, None);
                     }
                     joined.total = message.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
                     joined.got = 0;
@@ -5664,7 +5777,9 @@ impl PlaySession {
                         joined.got += ops.len();
                     }
                     let at = Instant::now();
+                    self.note_writes(true);
                     joined.apply(&mut tree.borrow_mut(), &ops);
+                    self.note_writes(false);
                     let took = at.elapsed().as_secs_f64();
                     let count = ops.len() as u64;
                     joined.conn.discard_ops(ops);
@@ -5825,12 +5940,14 @@ impl PlaySession {
         }
 
         self.adopt_player(&mut joined);
+        self.note_writes(true);
         joined.glide(&mut tree.borrow_mut());
+        self.note_writes(false);
         let before_scripts = self.touched_now();
 
         let at = Instant::now();
         let mut changes = std::mem::take(&mut self.changes);
-        tree.borrow_mut().take_changes(&mut changes);
+        self.take_changes(&mut changes);
         let errors = self.runtime.fire_changes(&changes);
         self.collect(errors);
         self.changes = changes;
@@ -5883,6 +6000,7 @@ impl PlaySession {
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
         }
+        self.note_writes(false);
         joined.report_parts(&tree.borrow(), &self.physics, Instant::now());
         self.share_roots();
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
@@ -5943,7 +6061,9 @@ impl PlaySession {
         let now = Instant::now();
         for body in joined.receive_fast(now) {
             if body.first() == Some(&snap::MARK) {
+                self.note_writes(true);
                 joined.take_moves(&mut tree.borrow_mut(), &body, true);
+                self.note_writes(false);
                 continue;
             }
             let Ok(message) = serde_json::from_slice::<Json>(&body) else { continue };
@@ -6024,7 +6144,11 @@ impl PlaySession {
                 joined.conn.send(&json!({ "t": "chat", "s": s }));
             }
         }
-        if joined.conn.due_keep_alive(Instant::now()) {
+        let now = Instant::now();
+        if joined.clock.welcomed && joined.clock_ask_due(now) {
+            joined.conn.send(&json!({ "t": "clock", "c": playlibre_script::ScriptRuntime::local_clock() }));
+        }
+        if joined.conn.due_keep_alive(now) {
             joined.conn.send(&json!({ "t": "ka" }));
         }
         joined.conn.flush();
