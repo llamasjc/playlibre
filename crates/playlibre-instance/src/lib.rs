@@ -19,6 +19,7 @@ pub mod csg;
 pub mod curves;
 mod enums;
 pub mod geometry;
+mod kept;
 pub mod lens;
 mod math;
 mod named;
@@ -132,6 +133,7 @@ fn names_default_group() -> String {
     DEFAULT_COLLISION_GROUP.to_owned()
 }
 
+pub use kept::Kept;
 pub use math::{CFrame, Color3, Rotation, UDim, UDim2, Vec2, Vec3, floor_i32};
 pub use named::NamedValues;
 pub use property::{Property, PropertyValue};

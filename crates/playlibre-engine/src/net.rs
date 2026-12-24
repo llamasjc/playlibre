@@ -33,8 +33,8 @@ use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
-    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, NamedValues, Property, PropertyValue, Rotation,
-    StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
+    ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property, PropertyValue,
+    Rotation, StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
@@ -154,6 +154,12 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// How often the host tells joined computers what its clock reads, for
 /// `workspace:GetServerTimeNow()` there.
 const CLOCK_EVERY: Duration = Duration::from_secs(1);
+/// How often a joined computer asks the host what its clock reads (the
+/// answer tells how long the trip there and back takes), and how often at
+/// first, until it has asked [`CLOCK_ASKS`] times.
+const CLOCK_ASK_EVERY: Duration = Duration::from_secs(2);
+const CLOCK_ASK_FIRST: Duration = Duration::from_millis(200);
+const CLOCK_ASKS: u32 = 10;
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
@@ -407,6 +413,34 @@ struct Parser {
     pending: usize,
 }
 
+/// Has the scripts players' computers run in `ops` compiled on other
+/// threads, so they are ready when the world is and they start.
+fn compile_ahead(ops: &[InOp], compiling: &mut Option<playlibre_script::precompile::Precompiled>) {
+    let sources: Vec<std::sync::Arc<str>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.kind,
+                rep::Kind::Create { class: ClassKind::LocalScript | ClassKind::ModuleScript, .. }
+            )
+        })
+        .flat_map(|op| &op.props)
+        .filter_map(|(property, field)| match field {
+            rep::Field::Value(PropertyValue::String(source)) if *property == Property::Source => {
+                Some(source.as_str().into())
+            }
+            _ => None,
+        })
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    match compiling {
+        Some(compiling) => compiling.add(sources),
+        None => *compiling = Some(playlibre_script::precompile::precompile(sources)),
+    }
+}
+
 enum Job {
     Parse(Vec<u8>),
     Drop(#[allow(dead_code)] Vec<InOp>),
@@ -417,9 +451,15 @@ impl Parser {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel();
         std::thread::spawn(move || {
+            // Kept until the connection goes, as the machine code it made is.
+            let mut compiling = None;
             for job in inbox {
                 let Job::Parse(line) = job else { continue };
-                if outbox.send(parse_line(&line, limit, typed)).is_err() {
+                let message = parse_line(&line, limit, typed);
+                if let Some(Unpacked::Rep(ops, _)) = &message {
+                    compile_ahead(ops, &mut compiling);
+                }
+                if outbox.send(message).is_err() {
                     break;
                 }
             }
@@ -957,12 +997,13 @@ fn next_message(received: &[u8], limit: usize) -> Option<Option<usize>> {
 /// over it, however many join at once.
 fn worlds_for(
     tree: InstanceTree,
+    code: Code,
     count: usize,
     primed: Option<Sender<Replicator>>,
 ) -> Vec<Receiver<Vec<std::sync::Arc<[u8]>>>> {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..count).map(|_| channel()).unzip();
     std::thread::spawn(move || {
-        let mut replicator = Replicator::default();
+        let mut replicator = Replicator::sending(code);
         let ops = replicator.delta(&tree);
         drop(tree);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
@@ -1138,6 +1179,8 @@ pub(crate) struct Hosting {
     /// [`crate::lane`]); `None` when that port's UDP side was taken.
     udp: Option<UdpSocket>,
     peers: Vec<Peer>,
+    /// How scripts' code goes to who joins.
+    code: Code,
     /// `Workspace.StreamingEnabled` when hosting began (it can't change
     /// while the game runs): each player is sent only what's near them.
     /// Only the game turns it on, however big its map: its scripts were
@@ -1284,7 +1327,7 @@ enum Out {
 }
 
 impl Peer {
-    fn new(conn: Conn, from: Option<SocketAddr>, now: Instant) -> Self {
+    fn new(conn: Conn, from: Option<SocketAddr>, code: Code, now: Instant) -> Self {
         Self {
             conn,
             player: None,
@@ -1306,7 +1349,7 @@ impl Peer {
             asks: Vec::new(),
             warned: false,
             waiting: Vec::new(),
-            stream: Replicator { split_motion: true, ..Replicator::default() },
+            stream: Replicator { split_motion: true, ..Replicator::sending(code) },
             stream_requests: Vec::new(),
             reach: 0.0,
             persistent: HashSet::new(),
@@ -1620,6 +1663,8 @@ pub(crate) struct Joined {
     moves_heard: bool,
     move_sent: Option<Instant>,
     fast_move: Option<(Instant, [f32; 7])>,
+    /// How often the host was asked what its clock reads, and when last.
+    clock_asks: (u32, Option<Instant>),
 }
 
 /// Leaving (Leave, closing the app, joining elsewhere) tells the host
@@ -1800,14 +1845,10 @@ pub(crate) enum ClientSays {
 /// What was last sent about one instance.
 #[derive(Debug, Clone)]
 pub(crate) struct Sent {
-    class: ClassKind,
+    /// Shared with the tree until it changes there.
+    kept: Kept,
     revision: u64,
     parent: Option<InstanceId>,
-    name: String,
-    props: Vec<(Property, PropertyValue)>,
-    attributes: NamedValues,
-    extras: NamedValues,
-    tags: Vec<String>,
     /// The terrain cells' version (0 for anything without cells).
     voxels: u64,
     /// [`InstanceTree::still_revision`] when sent.
@@ -1828,6 +1869,45 @@ pub struct SharedInstance {
     pub props: Vec<(Property, SharedValue)>,
     pub attributes: NamedValues,
     pub tags: Vec<String>,
+    /// Which of `props` a script on this computer set last, not the host:
+    /// a player's scripts may show them something else than the others see
+    /// (known after [`PlaySession::watch_script_writes`]).
+    pub scripted: Vec<Property>,
+    /// The same for `attributes`, by name.
+    pub scripted_attributes: Vec<String>,
+}
+
+/// What scripts on this computer set last, for tests that compare worlds.
+#[derive(Default)]
+pub(crate) struct ScriptWrites {
+    props: HashSet<(InstanceId, Property)>,
+    attributes: HashSet<(InstanceId, String)>,
+    /// How many of the tree's waiting changes were looked at already.
+    pub(crate) seen: usize,
+}
+
+impl ScriptWrites {
+    fn note(&mut self, changes: &[playlibre_instance::Change], scripts: bool) {
+        use playlibre_instance::Change;
+        for change in &changes[self.seen.min(changes.len())..] {
+            match (change, scripts) {
+                (Change::PropertyChanged { id, property }, true) => {
+                    self.props.insert((*id, *property));
+                }
+                (Change::PropertyChanged { id, property }, false) => {
+                    self.props.remove(&(*id, *property));
+                }
+                (Change::AttributeChanged { id, name }, true) => {
+                    self.attributes.insert((*id, name.clone()));
+                }
+                (Change::AttributeChanged { id, name }, false) => {
+                    self.attributes.remove(&(*id, name.clone()));
+                }
+                _ => {}
+            }
+        }
+        self.seen = changes.len();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1838,27 +1918,31 @@ pub enum SharedValue {
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
-    let class = tree.class(id).ok()?;
-    let props = class
-        .properties()
-        .iter()
-        .filter(|p| **p != Property::Name)
-        .filter_map(|p| Some((*p, tree.peek(id, *p)?.clone())))
-        .collect();
     Some(Sent {
-        class,
+        kept: tree.keep(id)?,
         revision: tree.revision(id).ok()?,
         parent: tree.parent(id).ok()?,
-        name: tree.name(id).ok()?.to_owned(),
-        props,
-        attributes: tree.attributes(id).ok()?.clone(),
-        extras: tree.extras(id).ok()?.clone(),
-        tags: tree.tags(id).ok()?.to_vec(),
         voxels: tree.voxels(id).ok()?.version(),
         still: tree.still_revision(id).ok()?,
         pass: 0,
         pictured: 0,
     })
+}
+
+/// What a [`Replicator`] writes of scripts' code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// What players' computers run, made hard to read (see
+    /// `playlibre_script::shield`). Server scripts' code stays here.
+    #[default]
+    Shielded,
+    /// The same, as it was written: for a game only this computer can
+    /// join, played by whoever has its file.
+    AsWritten,
+    /// All of it, for people editing the game together.
+    Everything,
+    /// None: replays run no scripts.
+    LeftOut,
 }
 
 /// Writes what makes a new instance. One starts with its class's values on
@@ -1870,26 +1954,30 @@ fn write_new(
     now: &Sent,
     service: bool,
     cells: Option<&str>,
-    edits: bool,
+    code: Code,
 ) -> Option<Op> {
-    let class = now.class;
+    let class = now.kept.class();
     if service {
         w.start("u", id);
     } else {
         w.start("c", id);
         place::write_str(w.key("k"), class.file_name());
-        place::write_str(w.key("n"), &now.name);
+        place::write_str(w.key("n"), now.kept.name());
         write_parent(w.key("p"), now.parent);
     }
-    for (property, value) in &now.props {
-        if service || class.starting_value(*property) != Some(value) {
-            w.prop(class, *property, value, edits);
+    if service {
+        for (property, value) in now.kept.properties() {
+            w.prop(class, property, value, code);
+        }
+    } else {
+        for (property, value) in now.kept.own_properties() {
+            w.prop(class, property, value, code);
         }
     }
-    write_map_changes(&mut w.a, None, &now.attributes);
-    write_map_changes(&mut w.e, None, &now.extras);
-    if !now.tags.is_empty() {
-        let _ = serde_json::to_writer(w.key("g"), &now.tags);
+    write_map_changes(&mut w.a, None, now.kept.attributes());
+    write_map_changes(&mut w.e, None, now.kept.extras());
+    if !now.kept.tags().is_empty() {
+        let _ = serde_json::to_writer(w.key("g"), now.kept.tags());
     }
     if let Some(text) = cells {
         place::write_str(w.key("x"), text);
@@ -1998,7 +2086,7 @@ fn write_wire_value(
     class: ClassKind,
     property: Property,
     value: &PropertyValue,
-    edits: bool,
+    code: Code,
 ) {
     match value {
         PropertyValue::Ref(Some(target)) => {
@@ -2008,7 +2096,9 @@ fn write_wire_value(
         }
         PropertyValue::Ref(None) => out.extend_from_slice(b"null"),
         // Server scripts' code stays on the host, except for people editing it.
-        PropertyValue::String(_) if class == ClassKind::Script && property == Property::Source && !edits => {
+        PropertyValue::String(_)
+            if class == ClassKind::Script && property == Property::Source && code != Code::Everything =>
+        {
             out.extend_from_slice(b"\"\"");
         }
         // Code players' computers run goes with no comments, indentation or
@@ -2016,7 +2106,7 @@ fn write_wire_value(
         PropertyValue::String(source)
             if matches!(class, ClassKind::LocalScript | ClassKind::ModuleScript)
                 && property == Property::Source
-                && !edits =>
+                && code == Code::Shielded =>
         {
             place::write_str(out, &playlibre_script::shield::shield(source).0);
         }
@@ -2064,9 +2154,12 @@ impl OpWriter {
         map.push(b':');
     }
 
-    fn prop(&mut self, class: ClassKind, property: Property, value: &PropertyValue, edits: bool) {
+    fn prop(&mut self, class: ClassKind, property: Property, value: &PropertyValue, code: Code) {
+        if code == Code::LeftOut && property == Property::Source {
+            return;
+        }
         Self::entry(&mut self.v, property.file_name());
-        write_wire_value(&mut self.v, class, property, value, edits);
+        write_wire_value(&mut self.v, class, property, value, code);
     }
 
     fn attribute(map: &mut Vec<u8>, name: &str, value: Option<&PropertyValue>) {
@@ -2116,6 +2209,7 @@ pub(crate) struct Replicator {
     /// Whether this shares a game being edited: every service, and the
     /// code of server scripts too.
     edits: bool,
+    code: Code,
     /// Steps sent, for parts further away to be updated less often.
     tick: u64,
     /// Terrain chunks sent, when streamed, and their fingerprints.
@@ -2239,10 +2333,10 @@ fn clock_json(clock: f64) -> f64 {
 fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.start("u", m.id);
     if m.shifted {
-        w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), false);
+        w.prop(m.class, Property::Position, &PropertyValue::Vec3(m.position), Code::Shielded);
     }
     if m.turned {
-        w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), false);
+        w.prop(m.class, Property::Orientation, &PropertyValue::Vec3(m.orientation), Code::Shielded);
     }
     w.finish()
 }
@@ -2361,7 +2455,11 @@ const IDLE_LOOK: u64 = 30;
 impl Replicator {
     /// A replicator for a game being edited together.
     pub(crate) fn edits() -> Self {
-        Self { edits: true, ..Self::default() }
+        Self { edits: true, code: Code::Everything, ..Self::default() }
+    }
+
+    pub(crate) fn sending(code: Code) -> Self {
+        Self { code, ..Self::default() }
     }
 
     /// What changed since the last call, as operations; updates the record.
@@ -2492,7 +2590,7 @@ impl Replicator {
     /// and how many operations they hold.
     pub(crate) fn picture_part(&mut self, tree: &InstanceTree) -> Option<(Vec<Vec<u8>>, usize)> {
         let number = self.pictures;
-        let edits = self.edits;
+        let code = self.code;
         let picture = self.picture.as_mut()?;
         let mut written = 0;
         for _ in 0..picture.share {
@@ -2502,14 +2600,7 @@ impl Replicator {
                 None => self.sent.get_mut(&id).and_then(|sent| {
                     sent.pictured = number;
                     let cells = picture.cells.remove(&id);
-                    write_new(
-                        &mut self.writer,
-                        id,
-                        sent,
-                        is_shared_service(tree, id),
-                        cells.as_deref(),
-                        edits,
-                    )
+                    write_new(&mut self.writer, id, sent, is_shared_service(tree, id), cells.as_deref(), code)
                 }),
             };
             if let Some(op) = op {
@@ -2542,7 +2633,7 @@ impl Replicator {
         sent.pictured = self.pictures;
         let cells = picture.cells.remove(&id);
         let service = is_shared_service(tree, id);
-        let op = write_new(&mut self.writer, id, sent, service, cells.as_deref(), self.edits);
+        let op = write_new(&mut self.writer, id, sent, service, cells.as_deref(), self.code);
         picture.early.insert(id, op);
     }
 
@@ -2574,11 +2665,9 @@ impl Replicator {
                 self.moving.remove(&id);
             }
             let Some(sent) = self.sent.get(&id) else { continue };
-            let find = |property| {
-                sent.props.iter().find_map(|(p, v)| match v {
-                    PropertyValue::Vec3(v) if *p == property => Some(*v),
-                    _ => None,
-                })
+            let find = |property| match sent.kept.get(property) {
+                Some(PropertyValue::Vec3(v)) => Some(*v),
+                _ => None,
             };
             let (Some(position), Some(orientation)) = (find(Property::Position), find(Property::Orientation))
             else {
@@ -2586,7 +2675,7 @@ impl Replicator {
             };
             let stop = Motion {
                 id,
-                class: sent.class,
+                class: sent.kept.class(),
                 position,
                 orientation,
                 shifted: true,
@@ -3014,14 +3103,14 @@ impl Replicator {
         cells: bool,
     ) -> Option<Op> {
         self.picture_now(tree, id);
-        let edits = self.edits;
+        let code = self.code;
         let w = &mut self.writer;
         let Some(old) = self.sent.get_mut(&id) else {
             let mut now = snapshot(tree, id)?;
             // Not in a picture begun before it came.
             now.pictured = self.pictures;
             let text = (cells && now.voxels != 0).then(|| tree.voxels(id).map(|v| v.encode()).ok()).flatten();
-            let op = write_new(w, id, &now, service, text.as_deref(), edits);
+            let op = write_new(w, id, &now, service, text.as_deref(), code);
             self.sent.insert(id, now);
             return op;
         };
@@ -3033,25 +3122,19 @@ impl Replicator {
         let parent = tree.parent(id).ok()?;
         if old.still == still && old.parent == parent {
             let (mut shifted, mut turned) = (false, false);
-            for (property, value) in &mut old.props {
-                if !matches!(property, Property::Position | Property::Orientation) {
-                    continue;
+            let split = self.split_motion;
+            old.kept.follow_place(tree, id, |property, now| {
+                if hold {
+                    held = true;
+                    return false;
                 }
-                if let Some(now) = tree.peek(id, *property)
-                    && now != value
-                {
-                    if hold {
-                        held = true;
-                        continue;
-                    }
-                    if !self.split_motion {
-                        w.prop(class, *property, now, edits);
-                    }
-                    shifted |= *property == Property::Position;
-                    turned |= *property == Property::Orientation;
-                    value.clone_from(now);
+                if !split {
+                    w.prop(class, property, now, code);
                 }
-            }
+                shifted |= property == Property::Position;
+                turned |= property == Property::Orientation;
+                true
+            });
             if held {
                 old.revision = 0;
                 self.hold(id);
@@ -3063,11 +3146,11 @@ impl Replicator {
         }
         old.still = still;
         let name = tree.name(id).ok()?;
-        if old.name != name {
+        if old.kept.name() != name {
             if !service {
                 place::write_str(w.key("n"), name);
             }
-            name.clone_into(&mut old.name);
+            old.kept.set_name(name);
         }
         if old.parent != parent {
             if !service {
@@ -3076,23 +3159,20 @@ impl Replicator {
             old.parent = parent;
         }
         let (mut shifted, mut turned) = (false, false);
-        for (property, value) in &mut old.props {
-            if let Some(now) = tree.peek(id, *property)
-                && now != value
-            {
-                if self.split_motion && matches!(property, Property::Position | Property::Orientation) {
-                    if hold {
-                        held = true;
-                        continue;
-                    }
-                    shifted |= *property == Property::Position;
-                    turned |= *property == Property::Orientation;
-                } else {
-                    w.prop(class, *property, now, edits);
+        let split = self.split_motion;
+        old.kept.follow(tree, id, |property, now| {
+            if split && matches!(property, Property::Position | Property::Orientation) {
+                if hold {
+                    held = true;
+                    return false;
                 }
-                value.clone_from(now);
+                shifted |= property == Property::Position;
+                turned |= property == Property::Orientation;
+            } else {
+                w.prop(class, property, now, code);
             }
-        }
+            true
+        });
         if held {
             old.revision = 0;
             self.hold(id);
@@ -3102,20 +3182,17 @@ impl Replicator {
         }
         let w = &mut self.writer;
         let old = self.sent.get_mut(&id)?;
-        let attributes = tree.attributes(id).ok()?;
-        if *attributes != old.attributes {
-            write_map_changes(&mut w.a, Some(&old.attributes), attributes);
-            old.attributes.clone_from(attributes);
-        }
-        let extras = tree.extras(id).ok()?;
-        if *extras != old.extras {
-            write_map_changes(&mut w.e, Some(&old.extras), extras);
-            old.extras.clone_from(extras);
-        }
-        let tags = tree.tags(id).ok()?;
-        if *tags != *old.tags {
-            let _ = serde_json::to_writer(w.key("g"), tags);
-            old.tags = tags.to_vec();
+        if let Some(was) = old.kept.follow_named(tree, id) {
+            let now = &old.kept;
+            if was.attributes() != now.attributes() {
+                write_map_changes(&mut w.a, Some(was.attributes()), now.attributes());
+            }
+            if was.extras() != now.extras() {
+                write_map_changes(&mut w.e, Some(was.extras()), now.extras());
+            }
+            if was.tags() != now.tags() {
+                let _ = serde_json::to_writer(w.key("g"), now.tags());
+            }
         }
         let voxels = tree.voxels(id).ok()?;
         if voxels.version() != old.voxels {
@@ -3186,7 +3263,7 @@ impl Replicator {
             _ => {
                 for property in [Property::Position, Property::Orientation] {
                     if let Some(now) = tree.peek(id, property) {
-                        self.writer.prop(class, property, now, self.edits);
+                        self.writer.prop(class, property, now, self.code);
                     }
                 }
             }
@@ -3619,6 +3696,18 @@ impl Joined {
             self.take_move(tree, snapshot.step, stamp, bits, v);
         }
         Some(snapshot.step)
+    }
+
+    /// Whether to ask the host now what its clock reads (then it counts as
+    /// asked).
+    fn clock_ask_due(&mut self, now: Instant) -> bool {
+        let (asks, last) = self.clock_asks;
+        let every = if asks < CLOCK_ASKS { CLOCK_ASK_FIRST } else { CLOCK_ASK_EVERY };
+        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= every);
+        if due {
+            self.clock_asks = (asks.saturating_add(1), Some(now));
+        }
+        due
     }
 
     fn send_acks(&mut self, now: Instant) {
@@ -4107,13 +4196,13 @@ impl PlaySession {
         saved_data: Option<&str>,
         play_here: bool,
     ) -> Result<Self, String> {
-        Self::host_on("0.0.0.0", tree, port, saved_data, play_here)
+        Self::host_on("0.0.0.0", tree, port, saved_data, play_here, Code::Shielded)
     }
 
     /// [`host`](Self::host) on a free port only this computer can reach,
     /// with no player of its own.
     pub fn host_here_only(tree: SharedTree, saved_data: Option<&str>) -> Result<Self, String> {
-        Self::host_on("127.0.0.1", tree, 0, saved_data, false)
+        Self::host_on("127.0.0.1", tree, 0, saved_data, false, Code::AsWritten)
     }
 
     fn host_on(
@@ -4122,6 +4211,7 @@ impl PlaySession {
         port: u16,
         saved_data: Option<&str>,
         play_here: bool,
+        code: Code,
     ) -> Result<Self, String> {
         let listener =
             TcpListener::bind((ip, port)).map_err(|e| format!("could not host on port {port}: {e}"))?;
@@ -4139,31 +4229,35 @@ impl PlaySession {
             // The code players' computers will get is made hard to read
             // now, on other threads, rather than while the first player
             // joins (see `playlibre_script::shield::warm`).
-            let server_only =
-                [ClassKind::ServerStorage, ClassKind::ServerScriptService].map(|c| t.service(c));
-            let sources = t
-                .children(t.root())
-                .unwrap_or_default()
-                .iter()
-                .filter(|s| !server_only.contains(&Some(**s)))
-                .flat_map(|s| t.descendants(*s).unwrap_or_default())
-                .filter(|id| {
-                    t.class(*id).is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
-                })
-                .filter_map(|id| match t.get(id, Property::Source) {
-                    Ok(PropertyValue::String(source)) if !source.trim().is_empty() => {
-                        Some(source.as_str().into())
-                    }
-                    _ => None,
-                })
-                .collect();
-            playlibre_script::shield::warm(sources);
+            if code == Code::Shielded {
+                let server_only =
+                    [ClassKind::ServerStorage, ClassKind::ServerScriptService].map(|c| t.service(c));
+                let sources = t
+                    .children(t.root())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| !server_only.contains(&Some(**s)))
+                    .flat_map(|s| t.descendants(*s).unwrap_or_default())
+                    .filter(|id| {
+                        t.class(*id)
+                            .is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
+                    })
+                    .filter_map(|id| match t.get(id, Property::Source) {
+                        Ok(PropertyValue::String(source)) if !source.trim().is_empty() => {
+                            Some(source.as_str().into())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                playlibre_script::shield::warm(sources);
+            }
             t.get_bool(t.workspace(), Property::StreamingEnabled).unwrap_or(false)
         };
         session.link = Link::Host(Box::new(Hosting {
             listener,
             udp,
             peers: Vec::new(),
+            code,
             streaming,
             chunks: Chunks::default(),
             replicator: None,
@@ -4298,6 +4392,7 @@ impl PlaySession {
             moves_heard: false,
             move_sent: None,
             fast_move: None,
+            clock_asks: (0, None),
         }));
         if watching {
             return Ok(session);
@@ -4497,29 +4592,67 @@ impl PlaySession {
                     continue;
                 }
                 let Some(sent) = snapshot(&t, id) else { continue };
+                let scripted = sent
+                    .kept
+                    .properties()
+                    .map(|(p, _)| p)
+                    .filter(|p| self.script_writes.as_ref().is_some_and(|w| w.props.contains(&(id, *p))))
+                    .collect();
+                let scripted_attributes = self
+                    .script_writes
+                    .iter()
+                    .flat_map(|w| {
+                        t.attributes(id).into_iter().flat_map(|a| a.iter()).map(move |(name, _)| (w, name))
+                    })
+                    .filter(|(w, name)| w.attributes.contains(&(id, name.to_string())))
+                    .map(|(_, name)| name.to_string())
+                    .collect();
                 let props = sent
-                    .props
-                    .into_iter()
+                    .kept
+                    .properties()
                     .filter(|(p, _)| *p != Property::Source)
                     .map(|(p, v)| match v {
                         PropertyValue::Ref(target) => (p, SharedValue::Instance(target.and_then(host_id))),
-                        other => (p, SharedValue::Plain(other)),
+                        other => (p, SharedValue::Plain(other.clone())),
                     })
                     .collect();
                 world.insert(
                     key,
                     SharedInstance {
-                        class: sent.class,
-                        name: sent.name,
+                        class: sent.kept.class(),
+                        name: sent.kept.name().to_owned(),
                         parent: sent.parent.and_then(host_id),
                         props,
-                        attributes: sent.attributes,
-                        tags: sent.tags,
+                        attributes: sent.kept.attributes().clone(),
+                        tags: sent.kept.tags().to_vec(),
+                        scripted,
+                        scripted_attributes,
                     },
                 );
             }
         }
         world
+    }
+
+    /// Keeps track from now on of what this computer's scripts change, for
+    /// [`shared_world`](Self::shared_world) to say (for tests).
+    pub fn watch_script_writes(&mut self) {
+        self.script_writes.get_or_insert_default();
+    }
+
+    /// Notes what changed since the last call as put there by scripts, or not
+    /// (the host's word, physics), when anyone wants to know.
+    pub(crate) fn note_writes(&mut self, scripts: bool) {
+        let Some(writes) = &mut self.script_writes else { return };
+        writes.note(self.runtime.tree().borrow().changes(), scripts);
+    }
+
+    /// Takes the tree's changes, for their events.
+    pub(crate) fn take_changes(&mut self, into: &mut Vec<playlibre_instance::Change>) {
+        self.runtime.tree().borrow_mut().take_changes(into);
+        if let Some(writes) = &mut self.script_writes {
+            writes.seen = 0;
+        }
     }
 
     /// Removes `player` from the game, telling them `why`: a joined
@@ -4794,7 +4927,7 @@ impl PlaySession {
                 continue;
             }
             if let Ok(conn) = Conn::with_limit(stream, Side::Hosting, MAX_FROM_GUEST) {
-                host.peers.push(Peer::new(conn, Some(from), now));
+                host.peers.push(Peer::new(conn, Some(from), host.code, now));
             }
         }
         // What came on the datagram lane: each datagram names its
@@ -4997,6 +5130,17 @@ impl PlaySession {
                 if kind == "bye" {
                     peer.conn.closed = true;
                     break;
+                }
+                // What does the host's clock read? The question goes back
+                // with the answer, so whoever asked knows when that was.
+                if kind == "clock" {
+                    let asked = message.get("c").and_then(Json::as_f64).unwrap_or(0.0);
+                    // (Behind a world still on its way it would say nothing.)
+                    if peer.conn.unsent_len() < SEND_AHEAD {
+                        let clock = self.runtime.server_time_now();
+                        peer.conn.send(&json!({ "t": "time", "s": clock, "c": asked }));
+                    }
+                    continue;
                 }
                 if kind == "got" {
                     peer.took(message.get("s").and_then(Json::as_u64).unwrap_or(0), now);
@@ -5368,7 +5512,7 @@ impl PlaySession {
             primed = Some(tx);
         }
         if host.replicator.is_none() && host.priming.is_none() && !fresh {
-            host.replicator = Some(Replicator::default());
+            host.replicator = Some(Replicator::sending(host.code));
         }
         if let Some(priming) = &host.priming {
             match priming.try_recv() {
@@ -5398,7 +5542,7 @@ impl PlaySession {
             // The logs are read up to here, in the copy: what changes again
             // from now on must be logged again.
             let _ = (t.touched_len(), t.moved_len());
-            worlds_for(t.clone_to_follow(), joining, primed.take())
+            worlds_for(t.clone_to_follow(), host.code, joining, primed.take())
         } else {
             Vec::new()
         };
@@ -5551,6 +5695,7 @@ impl PlaySession {
     /// scripts, and send our input and what our scripts sent.
     pub(crate) fn client_step(&mut self, dt: f32, input: CharacterInput) {
         let Link::Client(mut joined) = std::mem::take(&mut self.link) else { return };
+        self.note_writes(true);
         let tree = self.runtime.tree().clone();
         let started = Instant::now();
         let read_before = joined.conn.bytes_read;
@@ -5578,9 +5723,11 @@ impl PlaySession {
                 Incoming::Rep(ops) => (Json::Null, Some(ops)),
                 Incoming::Moves(body) => {
                     let at = Instant::now();
+                    self.note_writes(true);
                     if let Some(step) = joined.take_moves(&mut tree.borrow_mut(), &body, false) {
                         joined.taken.0 = joined.taken.0.max(step);
                     }
+                    self.note_writes(false);
                     applying += at.elapsed().as_secs_f64();
                     continue;
                 }
@@ -5593,7 +5740,8 @@ impl PlaySession {
                 // What the host's clock read when it sent this.
                 "time" => {
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
-                        self.runtime.hear_server_clock(s);
+                        let asked = message.get("c").and_then(Json::as_f64);
+                        self.runtime.hear_server_clock(s, asked);
                     }
                 }
                 "mv" => {
@@ -5625,7 +5773,7 @@ impl PlaySession {
                     joined.conn.keeps_alive |= message.get("ka").and_then(Json::as_bool) == Some(true);
                     self.runtime.forget_server_clock();
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
-                        self.runtime.hear_server_clock(s);
+                        self.runtime.hear_server_clock(s, None);
                     }
                     joined.total = message.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
                     joined.got = 0;
@@ -5664,7 +5812,9 @@ impl PlaySession {
                         joined.got += ops.len();
                     }
                     let at = Instant::now();
+                    self.note_writes(true);
                     joined.apply(&mut tree.borrow_mut(), &ops);
+                    self.note_writes(false);
                     let took = at.elapsed().as_secs_f64();
                     let count = ops.len() as u64;
                     joined.conn.discard_ops(ops);
@@ -5825,12 +5975,14 @@ impl PlaySession {
         }
 
         self.adopt_player(&mut joined);
+        self.note_writes(true);
         joined.glide(&mut tree.borrow_mut());
+        self.note_writes(false);
         let before_scripts = self.touched_now();
 
         let at = Instant::now();
         let mut changes = std::mem::take(&mut self.changes);
-        tree.borrow_mut().take_changes(&mut changes);
+        self.take_changes(&mut changes);
         let errors = self.runtime.fire_changes(&changes);
         self.collect(errors);
         self.changes = changes;
@@ -5883,6 +6035,7 @@ impl PlaySession {
             self.physics.step(&mut t, dt);
             physics += at.elapsed().as_secs_f64();
         }
+        self.note_writes(false);
         joined.report_parts(&tree.borrow(), &self.physics, Instant::now());
         self.share_roots();
         self.runtime.set_velocities(self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect());
@@ -5943,7 +6096,9 @@ impl PlaySession {
         let now = Instant::now();
         for body in joined.receive_fast(now) {
             if body.first() == Some(&snap::MARK) {
+                self.note_writes(true);
                 joined.take_moves(&mut tree.borrow_mut(), &body, true);
+                self.note_writes(false);
                 continue;
             }
             let Ok(message) = serde_json::from_slice::<Json>(&body) else { continue };
@@ -6024,7 +6179,11 @@ impl PlaySession {
                 joined.conn.send(&json!({ "t": "chat", "s": s }));
             }
         }
-        if joined.conn.due_keep_alive(Instant::now()) {
+        let now = Instant::now();
+        if joined.clock.welcomed && joined.clock_ask_due(now) {
+            joined.conn.send(&json!({ "t": "clock", "c": playlibre_script::ScriptRuntime::local_clock() }));
+        }
+        if joined.conn.due_keep_alive(now) {
             joined.conn.send(&json!({ "t": "ka" }));
         }
         joined.conn.flush();
@@ -6832,7 +6991,8 @@ mod tests {
                 for (id, now) in &fresh.sent {
                     let had = &replicator.sent[id];
                     assert_eq!((had.revision, had.parent), (now.revision, now.parent));
-                    assert_eq!((&had.props, &had.attributes), (&now.props, &now.attributes));
+                    assert!(had.kept.properties().eq(now.kept.properties()));
+                    assert_eq!(had.kept.attributes(), now.kept.attributes());
                     let parent = mirror[&id.to_bits()];
                     assert!(parent == 0 || Some(parent) == now.parent.map(InstanceId::to_bits));
                 }

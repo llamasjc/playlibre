@@ -9,7 +9,7 @@
 //! memory that keeps growing.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -31,6 +31,10 @@ const STAND: Duration = Duration::from_millis(2500);
 const GLANCE: Duration = Duration::from_millis(400);
 /// Longer than this without the player's character on the host counts as stuck.
 const STUCK_AFTER: Duration = Duration::from_secs(12);
+
+/// How far (seconds) a player's reading of the host's clock may be off: on
+/// the worst network here a trip takes 150 ms more or less than the next.
+const CLOCK_OFF: f64 = 0.08;
 
 pub struct Options {
     pub players: usize,
@@ -58,6 +62,9 @@ struct Look {
     world: Option<World>,
     me: Option<Vec3>,
     memory: Memory,
+    /// How far `workspace:GetServerTimeNow()` there is ahead of the host's
+    /// clock, in seconds.
+    clock: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,6 +87,10 @@ fn memory_of(session: &PlaySession) -> Memory {
 struct Found {
     problems: BTreeMap<String, u32>,
     errors: BTreeMap<String, u32>,
+    /// The furthest a player's `GetServerTimeNow()` was from the host's clock.
+    worst_clock: f64,
+    /// What players' own scripts show them otherwise than the host has it.
+    scripted: BTreeSet<String>,
     /// The game gives players no character of its own accord (a board game).
     no_characters: bool,
 }
@@ -448,12 +459,20 @@ impl Bot {
             world: settled.then(|| self.session.shared_world()),
             me: me.filter(|_| settled),
             memory: memory_of(&self.session),
+            clock: settled.then(|| self.session.runtime().server_time_now() - wall_clock()),
         }
     }
 }
 
+/// This computer's clock: the host's too, since everyone here plays on it.
+fn wall_clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
 fn join(proxy: &Proxy, name: &str) -> Result<PlaySession, String> {
-    PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &proxy.address(), name)
+    let mut session = PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &proxy.address(), name)?;
+    session.watch_script_writes();
+    Ok(session)
 }
 
 /// Waits for the next step's turn; one that is very late isn't caught up on.
@@ -583,6 +602,15 @@ pub fn run(tree: InstanceTree, options: &Options) -> Result<bool, String> {
                     let mut now_wrong = HashMap::new();
                     let mut lines = Vec::new();
                     for look in looks.try_iter() {
+                        if let Some(off) = look.clock {
+                            found.worst_clock = found.worst_clock.max(off.abs());
+                            if off.abs() > CLOCK_OFF {
+                                found.problem_with(
+                                    "GetServerTimeNow() on a player's computer isn't the host's time".into(),
+                                    &format!("{}: {:.0} ms off", look.who, off * 1e3),
+                                );
+                            }
+                        }
                         lines.push(format!(
                             "{} {}/{}/{}M",
                             look.who,
@@ -592,7 +620,15 @@ pub fn run(tree: InstanceTree, options: &Options) -> Result<bool, String> {
                         ));
                         if let Some(world) = &look.world {
                             compared += 1;
-                            compare(&look, world, &before, &after, streaming, &mut now_wrong);
+                            compare(
+                                &look,
+                                world,
+                                &before,
+                                &after,
+                                streaming,
+                                &mut now_wrong,
+                                &mut found.scripted,
+                            );
                         }
                     }
                     // Out of step twice running, not just late.
@@ -664,8 +700,18 @@ pub fn run(tree: InstanceTree, options: &Options) -> Result<bool, String> {
     host.stop();
     let found = found.lock().unwrap();
     println!("compared {compared} worlds");
+    println!("players read the host's clock at most {:.0} ms off", found.worst_clock * 1e3);
     for (text, count) in &found.errors {
         println!("script error {count} x {text}");
+    }
+    if !found.scripted.is_empty() {
+        println!(
+            "{} values are different for players because the game's own LocalScripts set them, such as",
+            found.scripted.len()
+        );
+        for what in found.scripted.iter().take(8) {
+            println!("  {what}");
+        }
     }
     for (text, count) in &found.problems {
         println!("FAIL {count} x {text}");
@@ -693,6 +739,7 @@ fn compare(
     after: &World,
     streaming: bool,
     wrong: &mut HashMap<String, (String, String)>,
+    scripted: &mut BTreeSet<String>,
 ) {
     let who = look.who;
     let path = |id: &u64| {
@@ -754,7 +801,10 @@ fn compare(
         }
         // (A player's own scripts may set more of them there.)
         if was.attributes == now.attributes
-            && now.attributes.iter().any(|(name, value)| theirs.attributes.get(name) != Some(value))
+            && now.attributes.iter().any(|(name, value)| {
+                theirs.attributes.get(name) != Some(value)
+                    && !theirs.scripted_attributes.iter().any(|n| **n == **name)
+            })
         {
             differs("Attributes", format!("{:?}", now.attributes), format!("{:?}", theirs.attributes));
         }
@@ -786,6 +836,12 @@ fn compare(
                 continue;
             }
             if there.as_ref().is_none_or(|t| !same(*p, t, value)) {
+                // The player's own scripts put it so: the game means them to
+                // see something else (a ship each player moves by themselves).
+                if theirs.scripted.contains(p) {
+                    scripted.insert(format!("{}.{}", path(id), p.file_name()));
+                    continue;
+                }
                 differs(p.file_name(), format!("{value:?}"), format!("{there:?}"));
             }
         }

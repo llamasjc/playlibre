@@ -92,13 +92,8 @@ pub(crate) struct NetState {
     next_call: u64,
     /// Answers to this client's calls that have arrived.
     results: HashMap<u64, (bool, Json)>,
-    /// The server's clock readings heard lately, as how far it is ahead of
-    /// this computer's clock (seconds), with when each came.
-    clock_heard: Vec<(web_time::Instant, f64)>,
+    clock: ServerClock,
 }
-
-/// How long a reading of the server's clock counts for.
-const CLOCK_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Seconds since 1970 by this computer's clock.
 pub(crate) fn local_time() -> f64 {
@@ -107,23 +102,15 @@ pub(crate) fn local_time() -> f64 {
 
 impl NetState {
     /// Notes that the server's clock read `server` (seconds since 1970)
-    /// when it sent the message that just came.
-    pub(crate) fn hear_clock(&mut self, server: f64) {
-        let now = web_time::Instant::now();
-        self.clock_heard.retain(|(at, _)| now.duration_since(*at) < CLOCK_WINDOW);
-        self.clock_heard.push((now, server - local_time()));
+    /// when it sent the message that just came, which answers one sent when
+    /// this computer's clock read `asked`, if it answers any.
+    pub(crate) fn hear_clock(&mut self, server: f64, asked: Option<f64>) {
+        self.clock.hear(web_time::Instant::now(), local_time(), server, asked);
     }
 
     /// Forgets the readings (a new server).
     pub(crate) fn forget_clock(&mut self) {
-        self.clock_heard.clear();
-    }
-
-    /// How far the server's clock is ahead of this computer's, in seconds.
-    /// Each reading is late by however long its message took to arrive, so
-    /// the largest recent one is the closest.
-    pub(crate) fn clock_ahead(&self) -> f64 {
-        self.clock_heard.iter().map(|(_, d)| *d).reduce(f64::max).unwrap_or(0.0)
+        self.clock = ServerClock::default();
     }
 
     /// `workspace:GetServerTimeNow()`: the server's clock, read from here.
@@ -133,7 +120,70 @@ impl NetState {
 
     /// How far [`Self::server_time`] is ahead of this computer's clock.
     pub(crate) fn server_ahead(&self) -> f64 {
-        if self.role == NetRole::Client { self.clock_ahead() } else { 0.0 }
+        if self.role == NetRole::Client { self.clock.ahead(web_time::Instant::now()) } else { 0.0 }
+    }
+}
+
+/// How far the server's clock is ahead of this computer's, worked out
+/// from the messages that carry its readings.
+///
+/// A reading is late by however long its message took to come, which can't
+/// be known, but the server's clock is at least as far ahead as every
+/// reading says. A question sent there and answered tells the other half:
+/// the clock can't have read more than the answer says when the question
+/// left. The truth lies between the highest of the first and the lowest of
+/// the second, and the middle is off by half the difference between the
+/// quickest trips there and back, whatever the delay itself.
+///
+/// Going by the readings alone, every player's clock ran late by their
+/// delay, and whatever a game places by the time (a boss, bullets) stood
+/// somewhere else on each player's screen.
+#[derive(Debug, Default)]
+struct ServerClock {
+    /// The readings heard lately: when each came, and the least and (for
+    /// an answer) the most the server's clock can be ahead by it.
+    heard: Vec<(web_time::Instant, f64, Option<f64>)>,
+    /// How many questions were answered so far.
+    answers: u32,
+    /// How far ahead scripts were told it is, and when that was so.
+    told: Option<(web_time::Instant, f64)>,
+    /// How far ahead it is by what was heard.
+    goal: f64,
+}
+
+impl ServerClock {
+    /// How long a reading counts for.
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+    /// After this many answers the clock scripts read no longer jumps to
+    /// what a new one says, but goes there gradually.
+    const SETTLED: u32 = 5;
+    /// How much faster or slower than real time it then runs at most.
+    const MOST_SKEW: f64 = 0.05;
+    /// Further out than this (seconds) it jumps all the same.
+    const RESYNC: f64 = 1.0;
+
+    fn hear(&mut self, now: web_time::Instant, local: f64, server: f64, asked: Option<f64>) {
+        if !server.is_finite() {
+            return;
+        }
+        let least = server - local;
+        // (An answer to something not asked yet is no answer.)
+        let most = asked.map(|a| server - a).filter(|m| m.is_finite() && *m >= least);
+        self.heard.retain(|(at, ..)| now.saturating_duration_since(*at) < Self::WINDOW);
+        self.heard.push((now, least, most));
+        let told = self.ahead(now);
+        let least = self.heard.iter().map(|(_, l, _)| *l).fold(f64::NEG_INFINITY, f64::max);
+        let most = self.heard.iter().filter_map(|(.., m)| *m).reduce(f64::min);
+        self.goal = most.map_or(least, |most| (least + most) / 2.0);
+        let jump = self.answers < Self::SETTLED || (self.goal - told).abs() > Self::RESYNC;
+        self.answers += u32::from(asked.is_some());
+        self.told = Some((now, if jump { self.goal } else { told }));
+    }
+
+    fn ahead(&self, now: web_time::Instant) -> f64 {
+        let Some((at, told)) = self.told else { return 0.0 };
+        let most = now.saturating_duration_since(at).as_secs_f64() * Self::MOST_SKEW;
+        told + (self.goal - told).clamp(-most, most)
     }
 }
 

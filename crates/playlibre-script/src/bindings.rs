@@ -441,6 +441,8 @@ pub(crate) struct Host {
     /// How much memory must be in use before garbage is collected early
     /// again, and before it is all collected at once (see `keep_in_limit`).
     collect_at: Cell<Option<(usize, usize)>>,
+    /// See `clear_leftovers`.
+    leftovers: Cell<Leftovers>,
     /// Where each instance's one userdata is.
     pub(crate) objects: Rc<Objects>,
     pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
@@ -3323,6 +3325,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         playback_states: RefCell::default(),
         memory_limit: Cell::new(crate::device_memory_limit()),
         collect_at: Cell::new(None),
+        leftovers: Cell::default(),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
         next_tween: Cell::new(1),
         inputs_down: shares.inputs_down,
@@ -4167,8 +4170,69 @@ fn keep_in_limit(lua: &Lua) {
     host.collect_at.set(Some((left + room / 4, (left + room / 8 * 5).max(first.1))));
 }
 
+/// Where [`clear_leftovers`] is.
+#[derive(Clone, Copy, Default)]
+struct Leftovers {
+    /// The least in use since it last finished.
+    least: usize,
+    /// When it may start again, by the game's clock.
+    next: f64,
+    /// What was in use when it started, while it runs.
+    from: Option<usize>,
+    /// Whether to look again even if memory hasn't grown: things let go
+    /// during the last look, or just after it, are still there.
+    again: bool,
+}
+
+/// Scripts that use less than this are left alone.
+const LEFTOVERS_LEAST: usize = 64 * 1024 * 1024;
+
+/// How long a frame may spend clearing up leftovers.
+const LEFTOVERS_BUDGET: Duration = Duration::from_micros(250);
+
+/// How long to wait after clearing up, in seconds: before a second look,
+/// and after that.
+const LEFTOVERS_SOON: f64 = 10.0;
+const LEFTOVERS_LATER: f64 = 60.0;
+
+/// Building a world leaves a lot of garbage, and the collector would only
+/// come round to it once scripts have made as much again, which can take
+/// many minutes of play. So once memory has grown by a quarter it is
+/// collected here, a little each frame.
+fn clear_leftovers(lua: &Lua) {
+    let host = host(lua);
+    let used = lua.used_memory();
+    let mut state = host.leftovers.get();
+    state.least = state.least.min(used);
+    let from = match state.from {
+        Some(from) => from,
+        None if used < LEFTOVERS_LEAST
+            || (!state.again && used < state.least / 4 * 5)
+            || host.clock.get() < state.next =>
+        {
+            host.leftovers.set(state);
+            return;
+        }
+        None => used,
+    };
+    state.from = Some(from);
+    let started = Instant::now();
+    while started.elapsed() < LEFTOVERS_BUDGET {
+        if !matches!(lua.gc_step(), Ok(false)) {
+            let left = lua.used_memory();
+            // Until a second look finds little.
+            let again = !state.again || left < from / 4 * 3;
+            let wait = if again { LEFTOVERS_SOON } else { LEFTOVERS_LATER };
+            state = Leftovers { least: left, next: host.clock.get() + wait, from: None, again };
+            break;
+        }
+    }
+    host.leftovers.set(state);
+}
+
 pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     keep_in_limit(lua);
+    clear_leftovers(lua);
     {
         let host = host(lua);
         let tree = host.tree.borrow();

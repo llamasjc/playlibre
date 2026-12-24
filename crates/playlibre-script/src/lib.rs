@@ -1568,8 +1568,16 @@ impl ScriptRuntime {
     /// Notes the server's clock reading (seconds since 1970) carried by a
     /// message that just came from it, so `workspace:GetServerTimeNow()` on
     /// this client follows the server's clock rather than this computer's.
-    pub fn hear_server_clock(&self, server: f64) {
-        bindings::host(&self.lua).net.borrow_mut().hear_clock(server);
+    /// `asked` is what [`Self::local_clock`] read when the question the
+    /// message answers was sent, if it answers one: only those tell how
+    /// long messages take, and so how late a reading is.
+    pub fn hear_server_clock(&self, server: f64, asked: Option<f64>) {
+        bindings::host(&self.lua).net.borrow_mut().hear_clock(server, asked);
+    }
+
+    /// This computer's own clock, in seconds since 1970.
+    pub fn local_clock() -> f64 {
+        net::local_time()
     }
 
     /// Forgets the server clock readings heard (joining another server).

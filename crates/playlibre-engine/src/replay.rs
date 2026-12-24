@@ -183,7 +183,7 @@ impl Packer {
 impl Recorder {
     pub(crate) fn new() -> Self {
         Self {
-            replicator: Replicator::default(),
+            replicator: Replicator::sending(net::Code::LeftOut),
             clock: 0.0,
             frames: VecDeque::new(),
             last: f64::NEG_INFINITY,

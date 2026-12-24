@@ -1081,6 +1081,10 @@ enum SlabGrowthResult {
     CantGrow,
 }
 
+/// How many objects one slab holds at most. The allocator keeps 32 bytes for
+/// each from the start, so its own default (128k) costs 4 MiB per slab.
+const MAX_SLAB_ALLOCATIONS: u32 = 32 * 1024;
+
 impl<I> GeneralSlab<I>
 where
     I: SlabItem,
@@ -1102,7 +1106,7 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            allocator: Allocator::with_max_allocs(max_slab_slot_capacity, MAX_SLAB_ALLOCATIONS),
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),

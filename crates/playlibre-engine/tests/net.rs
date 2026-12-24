@@ -1527,6 +1527,66 @@ fn a_joined_computer_reads_the_hosts_clock() {
     assert!(ahead.abs() < 0.25, "{ahead}");
 }
 
+/// A game that places things by the shared clock (a boss, bullets) shows
+/// them in the same place to everyone, however far each is from the host:
+/// the clock makes up for the trip.
+#[test]
+fn far_and_near_players_see_what_moves_by_the_clock_in_the_same_place() {
+    use playlibre_engine::weather::{Proxy, Weather};
+    let mut tree = game();
+    let boss = tree.create(ClassKind::Part, "Boss").unwrap();
+    tree.set(boss, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    let ws = tree.workspace();
+    tree.set_parent(boss, Some(ws)).unwrap();
+    let scripts = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        scripts,
+        "MoveBoss",
+        r#"
+        local boss = workspace:WaitForChild("Boss")
+        game:GetService("RunService").Heartbeat:Connect(function()
+            boss.Position = Vector3.new(workspace:GetServerTimeNow() % 100 * 100, 50, 0)
+        end)
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut players: Vec<_> = ["0", "150/20"]
+        .into_iter()
+        .map(|weather| {
+            let proxy = Proxy::start(([127, 0, 0, 1], port).into(), Weather::parse(weather).unwrap(), 7);
+            let tree = Rc::new(RefCell::new(InstanceTree::new()));
+            (PlaySession::join(tree, &proxy.address(), weather).unwrap(), proxy)
+        })
+        .collect();
+    let x = |s: &PlaySession| {
+        let tree = s.runtime().tree().borrow();
+        let boss = tree.find_first_child(tree.workspace(), "Boss").ok()??;
+        tree.get_vec3(boss, Property::Position).map(|p| p.x)
+    };
+    let began = std::time::Instant::now();
+    let mut apart = Vec::new();
+    while began.elapsed().as_secs_f32() < 6.0 {
+        host.step(DT, CharacterInput::default());
+        for (player, _) in &mut players {
+            player.step(DT, CharacterInput::default());
+        }
+        if began.elapsed().as_secs_f32() > 4.0
+            && let (Some(near), Some(far)) = (x(&players[0].0), x(&players[1].0))
+        {
+            apart.push((near - far).abs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // It moves 100 studs a second: a clock late by the trip had it 15 off.
+    // (The middle one: a busy computer can be late now and then.)
+    apart.sort_by(f32::total_cmp);
+    let usual = apart[apart.len() / 2];
+    assert!(usual < 6.0, "the boss is {usual} studs apart");
+}
+
 #[test]
 fn a_local_copy_held_by_its_joints_stays_up_on_a_joined_computer() {
     let mut tree = game();

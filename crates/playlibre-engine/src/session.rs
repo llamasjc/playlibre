@@ -417,6 +417,9 @@ pub struct PlaySession {
     icon_asked: std::cell::RefCell<Option<(u32, Option<String>)>>,
     tidied_to: usize,
     pub(crate) changes: Vec<playlibre_instance::Change>,
+    /// What scripts here set last, when a test keeps track of it (see
+    /// `watch_script_writes`).
+    pub(crate) script_writes: Option<crate::net::ScriptWrites>,
     doomed: Vec<InstanceId>,
     /// What scripts took out of the game and may have lost (see
     /// [`crate::lost`]).
@@ -521,6 +524,7 @@ impl PlaySession {
             tidy_steps: 0,
             tidied_to: 0,
             changes: Vec::new(),
+            script_writes: None,
             doomed: Vec::new(),
             lost: Default::default(),
             graphics_level: None,
@@ -2398,7 +2402,8 @@ impl PlaySession {
     pub(crate) fn settle_changes(&mut self) {
         let mut changes = std::mem::take(&mut self.changes);
         for _ in 0..4 {
-            self.runtime.tree().borrow_mut().take_changes(&mut changes);
+            self.note_writes(true);
+            self.take_changes(&mut changes);
             if changes.is_empty() {
                 break;
             }
