@@ -21,6 +21,8 @@ use bevy::render::renderer::RecordInOrder;
 use bevy::render::{Extract, ExtractSchedule, MovedOnly, Render, RenderApp};
 use bevy::time::run_fixed_main_schedule;
 
+use crate::view::GraphicsQuality;
+
 /// Parts of Bevy that nothing here uses. Each of their systems found that out
 /// again in every frame, and there are over a hundred of them.
 const UNUSED: &[&str] = &[
@@ -45,7 +47,7 @@ const UNUSED: &[&str] = &[
     "bevy_post_process::motion_blur::",
 ];
 
-/// Finds what lamps cast shadows of, and none here do.
+/// Finds what lamps cast shadows of.
 const LAMP_SHADOWS: &str = "bevy_light::check_point_light_mesh_visibility";
 
 /// Of those, the ones that others count on.
@@ -186,11 +188,17 @@ const MAIN_UNUSED: &[&str] = &[
 
 fn choose_main(path: &'static str) -> Wanted {
     let fixed_gizmos = path.starts_with("bevy_gizmos::") && path.ends_with("bevy_time::fixed::Fixed>");
-    if fixed_gizmos || path == LAMP_SHADOWS || MAIN_UNUSED.iter().any(|part| path.contains(part)) {
+    if fixed_gizmos || MAIN_UNUSED.iter().any(|part| path.contains(part)) {
         Wanted::No
+    } else if path == LAMP_SHADOWS {
+        Wanted::While(lamps_cast_shadows)
     } else {
         Wanted::Yes
     }
+}
+
+fn lamps_cast_shadows(world: &World) -> bool {
+    world.get_resource::<GraphicsQuality>().is_none_or(|q| q.light_shadows() > 0)
 }
 
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {

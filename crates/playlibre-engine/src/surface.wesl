@@ -75,7 +75,7 @@ fn shine(L: vec3<f32>, strength: f32, on: Lit) -> vec3<f32> {
     return (on.diffuse * burley + F * (1.0 + on.F0 * on.scatter) * (k * k * 0.5 / smith)) * (NdotL * strength / PI);
 }
 
-// Lamps here have no size, no shadows and no pictures.
+// Lamps here have no size and no pictures.
 fn lamp(id: u32, spot: bool, P: vec3<f32>, on: Lit) -> vec3<f32> {
     let light = &view_bindings::clustered_lights.data[id];
     let to_light = (*light).position_radius.xyz - P;
@@ -362,7 +362,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let ranges = clustering::unpack_clusterable_object_index_ranges(cluster);
             let spots = ranges.first_spot_light_index_offset;
             for (var i = ranges.first_point_light_index_offset; i < ranges.first_rect_light_index_offset; i += 1u) {
-                light += lamp(clustering::get_clusterable_object_id(i), i >= spots, in.world_position.xyz, on);
+                let id = clustering::get_clusterable_object_id(i);
+                var lit = lamp(id, i >= spots, in.world_position.xyz, on);
+@if(SHADOW_FILTER_METHOD_GAUSSIAN) {
+                let source = &view_bindings::clustered_lights.data[id];
+                if (flags & SURFACE_SHADOWED) != 0u
+                    && ((*source).flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u
+                    && any(lit > vec3(0.0)) {
+                    if i < spots {
+                        lit *= shadows::fetch_point_shadow(id, in.world_position, world_normal, in.position.xy);
+                    } else {
+                        lit *= shadows::fetch_spot_shadow(
+                            id, in.world_position, world_normal, (*source).shadow_map_near_z, in.position.xy
+                        );
+                    }
+                }
+}
+                light += lit;
             }
         }
 

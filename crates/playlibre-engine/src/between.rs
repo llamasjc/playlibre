@@ -1066,6 +1066,7 @@ mod tests {
                         local l = Instance.new("PointLight")
                         l.Range = 20
                         l.Brightness = 4
+                        l.Shadows = true
                         l.Parent = p
                     end
                     moving[i] = p
