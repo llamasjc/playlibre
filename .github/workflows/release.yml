@@ -144,6 +144,13 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          # For ARM, LLVM looks for repeated machine code to share between
+          # functions, and to do so it keeps the machine code of the whole
+          # program in memory at once. With fat LTO that ran the runner out of
+          # memory and it was shut down (exit code 143). It only shares code
+          # in functions marked as built for size, so this costs next to nothing.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
         run: |
           cargo build --locked --profile dist -p playlibre --target ${{ matrix.target }}
 
@@ -473,7 +480,8 @@ jobs:
       - name: Make room for the LTO build
         # The fat LTO link of each Android library needs more memory than the
         # runner has: the armv7 link ran it out and the runner was shut down
-        # (v0.1.13 and v0.1.14). Swap and the disk freed for it cover that.
+        # (v0.1.13 and v0.1.14). Swap and the disk freed for it cover that. The
+        # build also leaves out the same LLVM step as the ARM Linux one above.
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo swapoff -a
@@ -504,7 +512,7 @@ jobs:
           export "CC_$env=$ndk/bin/${{ matrix.clang }}26-clang" "CXX_$env=$ndk/bin/${{ matrix.clang }}26-clang++" "AR_$env=$ndk/bin/llvm-ar"
           export "CARGO_TARGET_${env^^}_LINKER=$ndk/bin/${{ matrix.clang }}26-clang"
           cargo rustc --locked --profile dist -p playlibre --lib --crate-type cdylib --target ${{ matrix.target }} \
-            -- -C link-arg=-Wl,-z,max-page-size=16384
+            -- -C link-arg=-Wl,-z,max-page-size=16384 -C llvm-args=-enable-machine-outliner=never
           packaging/ci/check-android-lib.sh target/${{ matrix.target }}/dist/libplaylibre.so \
             ${{ matrix.machine }} ${{ matrix.class }} ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
