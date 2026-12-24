@@ -1131,6 +1131,16 @@ impl ClassKind {
             Property::Color,
             Property::Range,
             Property::Angle,
+            Property::Face,
+        ];
+        const SURFACE_LIGHT: &[Property] = &[
+            Property::Name,
+            Property::Enabled,
+            Property::Brightness,
+            Property::Color,
+            Property::Range,
+            Property::Angle,
+            Property::Face,
         ];
         const CORNER: &[Property] = &[Property::Name, Property::CornerRadius];
         const LIST: &[Property] = &[Property::Name, Property::FillDirection, Property::Padding];
@@ -1193,6 +1203,7 @@ impl ClassKind {
             ClassKind::Camera => CAMERA,
             ClassKind::PointLight => POINT_LIGHT,
             ClassKind::SpotLight => SPOT_LIGHT,
+            ClassKind::SurfaceLight => SURFACE_LIGHT,
             ClassKind::UICorner => CORNER,
             ClassKind::UIListLayout => LIST,
             ClassKind::Explosion => EXPLOSION,
@@ -1331,7 +1342,7 @@ impl ClassKind {
             Property::FieldOfView => PropertyValue::Number(70.0),
             Property::CameraType => PropertyValue::Enum(EnumValue::CameraType(CameraType::Custom)),
             Property::Range => PropertyValue::Number(match self {
-                ClassKind::SpotLight => 16.0,
+                ClassKind::SpotLight | ClassKind::SurfaceLight => 16.0,
                 _ => 8.0,
             }),
             Property::Angle => PropertyValue::Number(90.0),
@@ -1534,7 +1545,7 @@ impl ClassKind {
             Property::Size => PropertyValue::Vec3(Vec3::new(4.0, 1.0, 2.0)),
             Property::Color => PropertyValue::Color3(match self {
                 ClassKind::SpawnLocation => Color3::new(0.3, 0.55, 0.95),
-                ClassKind::PointLight | ClassKind::SpotLight => Color3::WHITE,
+                ClassKind::PointLight | ClassKind::SpotLight | ClassKind::SurfaceLight => Color3::WHITE,
                 ClassKind::RopeConstraint => Color3::from_rgb8(120, 90, 60),
                 ClassKind::ParticleEmitter => Color3::WHITE,
                 ClassKind::Fire => Color3::from_rgb8(236, 139, 70),
