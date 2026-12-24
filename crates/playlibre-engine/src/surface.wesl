@@ -357,8 +357,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if suns > 0u && shadow > 0.0 {
             light += shine((*sun).direction_to_light, shadow, on) * (*sun).color.rgb;
         }
+@if(!WEBGL2)
         if suns > 1u {
-            let fill = &view_bindings::lights.directional_lights[min(1u, u32(constants::MAX_DIRECTIONAL_LIGHTS) - 1u)];
+            let fill = &view_bindings::lights.directional_lights[1];
             light += shine((*fill).direction_to_light, 1.0, on) * (*fill).color.rgb;
         }
 
