@@ -830,6 +830,22 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
             let root = assembly_root(&tree, &parts);
             Value::Number(physical::Assembly::of(&tree, root, parts).mass as f64)
         }
+        "AssemblyRootPart" if class.is_physical() => {
+            let root = assembly_root(&host(lua).tree.borrow(), &connected(lua, id));
+            Value::UserData(push_instance(lua, root)?)
+        }
+        "AssemblyCenterOfMass" if class.is_physical() => {
+            let parts = connected(lua, id);
+            let tree = host(lua).tree.borrow();
+            let root = assembly_root(&tree, &parts);
+            // Nothing moves an anchored one: its middle is the anchored part's.
+            let still = tree.get_bool(root, Property::Anchored) == Some(true);
+            let parts = if still { Vec::new() } else { parts };
+            crate::bindings::vector_value(physical::Assembly::of(&tree, root, parts).middle)
+        }
+        "CenterOfMass" if class.is_physical() => {
+            crate::bindings::vector_value(physical::centre_of_mass(&host(lua).tree.borrow(), id))
+        }
         DISTRIBUTED_GAME_TIME if class == ClassKind::Workspace => Value::Number(clock(lua)),
         MOVE_DIRECTION if class == ClassKind::Humanoid => {
             let v = humanoid_velocity(lua, id) - ground_under(lua, id);
@@ -951,6 +967,10 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         owner_call(lua, this.0)?;
         crate::world::request_owner(lua, connected(lua, this.0), None);
         Ok(())
+    });
+    m.add_method("GetNetworkOwnershipAuto", |lua, this, ()| {
+        owner_call(lua, this.0)?;
+        Ok(!crate::world::owner_chosen(lua, &connected(lua, this.0)))
     });
     m.add_method(GET_NETWORK_OWNER, |lua, this, ()| {
         owner_call(lua, this.0)?;

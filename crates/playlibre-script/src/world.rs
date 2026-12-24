@@ -55,6 +55,8 @@ pub(crate) struct WorldState {
     /// What each DragDetector being dragged with a Physical response wants.
     pub(crate) drag_goals: HashMap<InstanceId, DragGoal>,
     owners: HashMap<InstanceId, InstanceId>,
+    /// Parts a script chose the network owner of.
+    owners_chosen: std::collections::HashSet<InstanceId>,
     owner_requests: Vec<(InstanceId, Option<Option<InstanceId>>)>,
     /// The text box the player is typing into.
     focused: Option<InstanceId>,
@@ -1043,9 +1045,20 @@ pub(crate) fn network_owner(lua: &Lua, parts: &[InstanceId]) -> Option<InstanceI
     parts.iter().find_map(|p| world.owners.get(p).copied())
 }
 
+/// Whether a script chose who owns `parts`.
+pub(crate) fn owner_chosen(lua: &Lua, parts: &[InstanceId]) -> bool {
+    let world = host(lua).world.borrow();
+    parts.iter().any(|p| world.owners_chosen.contains(p))
+}
+
 pub(crate) fn request_owner(lua: &Lua, parts: Vec<InstanceId>, owner: Option<Option<InstanceId>>) {
     let mut world = host(lua).world.borrow_mut();
     for part in parts {
+        if owner.is_some() {
+            world.owners_chosen.insert(part);
+        } else {
+            world.owners_chosen.remove(&part);
+        }
         if let Some(Some(player)) = owner {
             world.owners.insert(part, player);
         } else {

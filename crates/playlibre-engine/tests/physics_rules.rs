@@ -739,3 +739,98 @@ fn the_last_part_to_fall_takes_its_model_along() {
         (r#"same("gone", workspace:FindFirstChild("Crate"), nil)"#, 1),
     ]);
 }
+
+#[test]
+fn scripts_can_ask_where_the_middle_and_the_root_are() {
+    person(
+        CharacterInput::default(),
+        &[(
+            &hero(
+                r#"
+            local wedge = part("Wedge", Vector3.new(0, 50, 0), Vector3.new(6, 6, 6), true)
+            near("a box's middle", wedge.CenterOfMass, Vector3.zero, 1e-3)
+            wedge.Shape = Enum.PartType.Wedge
+            near("a wedge's", wedge.CenterOfMass, Vector3.new(0, -1, 1), 1e-3)
+            wedge.CFrame *= CFrame.Angles(0, math.pi / 2, 0)
+            near("turned", wedge.AssemblyCenterOfMass, Vector3.new(1, 49, 0), 1e-3)
+            local still = part("Still", Vector3.new(0, 80, 0), nil, true)
+            local held = part("Held", Vector3.new(4, 80, 0))
+            weld(still, held)
+            near("anchored", held.AssemblyCenterOfMass, still.Position, 1e-3)
+            same("a head's root", hero.Head.AssemblyRootPart, root)
+            same("and by its method", hero.Head:GetRootPart(), root)
+            local loose = part("Loose", Vector3.new(0, 60, 0))
+            same("nobody chose an owner", loose:GetNetworkOwnershipAuto(), true)
+            loose:SetNetworkOwner(nil)
+            same("a script did", loose:GetNetworkOwnershipAuto(), false)
+            loose:SetNetworkOwnershipAuto()
+            same("nobody again", loose:GetNetworkOwnershipAuto(), true)
+            local spring = make("SpringConstraint", { Attachment0 = attach(still), Attachment1 = attach(loose) }, still)
+            near("a spring's length", spring.CurrentLength, 20, 1e-3)
+            local rope = make("RopeConstraint", { Attachment0 = attach(still), Attachment1 = attach(loose), Length = 30 }, still)
+            near("a rope's", rope.CurrentDistance, 20, 1e-3)
+            "#,
+            ),
+            1,
+        )],
+    );
+}
+
+#[test]
+fn a_part_of_full_elasticity_comes_all_the_way_back() {
+    world(&[
+        (
+            r#"
+        floor()
+        local ball = part("Ball", Vector3.new(0, 21, 0))
+        ball.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0.3, 1, 1, 100)
+        G.top, G.start = 0, ball.Position.Y
+        task.spawn(function()
+            local last = 0
+            while true do
+                task.wait()
+                local y, v = ball.Position.Y, ball.AssemblyLinearVelocity.Y
+                if last > 0 and v <= 0 then G.top = math.max(G.top, y) end
+                last = v
+            end
+        end)
+        "#,
+            90,
+        ),
+        ("near('back up', G.top, G.start, 2)", 1),
+    ]);
+}
+
+#[test]
+fn hip_height_raises_a_person() {
+    person(
+        CharacterInput::default(),
+        &[
+            (&hero("floor()\nhero:PivotTo(CFrame.new(0, 4, 0))"), 60),
+            (&hero("G.y = root.Position.Y\nhum.HipHeight += 2"), 60),
+            (&hero("near('higher', root.Position.Y - G.y, 2, 0.05)"), 1),
+        ],
+    );
+}
+
+#[test]
+fn people_get_up_a_steep_slope_no_faster_than_they_walk() {
+    for degrees in [50, 60] {
+        let ramp = format!(
+            r#"
+            floor()
+            local ramp = part("Ramp", Vector3.new(0, 0, 0), Vector3.new(160, 2, 40), true)
+            ramp.CFrame = CFrame.new(5, 0, 0) * CFrame.Angles(0, 0, math.rad({degrees})) * CFrame.new(80, -1, 0)
+            "#
+        );
+        person(
+            CharacterInput { move_dir: playlibre_instance::Vec3::new(1.0, 0.0, 0.0), ..Default::default() },
+            &[
+                (&ramp, 1),
+                (&hero("hero:PivotTo(CFrame.new(0, 3, 0))"), 60),
+                (&hero("G.y = root.Position.Y"), 60),
+                (&hero("near('a second up', root.Position.Y - G.y, hum.WalkSpeed, 5)"), 1),
+            ],
+        );
+    }
+}

@@ -1907,3 +1907,67 @@ fn what_the_host_welds_to_a_walking_player_stays_with_them() {
         from_root(g, "Pet").zip(y).is_some_and(|(p, at)| (p + at - Vec3::new(0.0, 50.0, 0.0)).length() < 0.1)
     });
 }
+
+#[test]
+fn a_joined_player_rides_conveyors_and_the_hosts_platforms() {
+    for (name, make) in [
+        (
+            "belt",
+            "local b = workspace.Ball b.Anchored = true b.Size = Vector3.new(180, 1, 20)
+            b.CFrame = CFrame.new(0, 0.5, 0) b.AssemblyLinearVelocity = Vector3.new(6, 0, 0)",
+        ),
+        (
+            "platform",
+            "local b = workspace.Ball b.Size = Vector3.new(20, 1, 20) b.CFrame = CFrame.new(0, 2, 0)
+            b.Massless = false b:SetNetworkOwner(nil)
+            local a = Instance.new('Attachment', b)
+            local v = Instance.new('LinearVelocity') v.Attachment0 = a v.MaxForce = 1e9
+            v.VectorVelocity = Vector3.new(0, 0, 0) v.Parent = b
+            local o = Instance.new('AlignOrientation') o.Attachment0 = a o.RigidityEnabled = true
+            o.Mode = Enum.OrientationAlignmentMode.OneAttachment o.Parent = b
+            task.wait(1.5) v.VectorVelocity = Vector3.new(6, 0, 0)",
+        ),
+    ] {
+        let script = format!(
+            "game.Players.PlayerAdded:Connect(function(p)
+                if p.Name ~= 'Bea' then return end
+                p.CharacterAdded:Connect(function(c)
+                    {make}
+                end)
+            end)"
+        );
+        let mut tree = ball_game(&script);
+        let spawn = tree.find_first_child(tree.workspace(), "Spawn").unwrap().unwrap();
+        tree.set(spawn, Property::Size, PropertyValue::Vec3(Vec3::new(2.0, 0.2, 2.0))).unwrap();
+        tree.set(spawn, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 6.0, 0.0))).unwrap();
+        tree.set(spawn, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+        let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+        let port = host.host_address().unwrap().port();
+        let mut guest = PlaySession::join(
+            Rc::new(RefCell::new(InstanceTree::new())),
+            &format!("127.0.0.1:{port}"),
+            "Bea",
+        )
+        .unwrap();
+        let x = |s: &PlaySession| {
+            let c = s.character()?;
+            Some(s.runtime().tree().borrow().get_vec3(c.root, Property::Position)?.x)
+        };
+        until(&mut host, &mut guest, CharacterInput::default(), |_, g| x(g).is_some_and(|x| x > 6.0));
+        let from = x(&guest).unwrap();
+        for _ in 0..60 {
+            host.step(DT, CharacterInput::default());
+            guest.step(DT, CharacterInput::default());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let went = x(&guest).unwrap() - from;
+        assert!((4.5..7.5).contains(&went), "{name}: {went}");
+        let on_host = {
+            let t = host.runtime().tree().borrow();
+            let model = t.get_ref(host.players()[0], Property::Character).unwrap();
+            let root = t.find_first_child(model, "HumanoidRootPart").unwrap().unwrap();
+            t.get_vec3(root, Property::Position).unwrap().x
+        };
+        assert!((on_host - x(&guest).unwrap()).abs() < 3.0, "{name}: the host has them at {on_host}");
+    }
+}

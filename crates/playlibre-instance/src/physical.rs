@@ -150,6 +150,11 @@ pub fn mass(tree: &InstanceTree, id: InstanceId) -> f32 {
     (volume(s, shape_of(tree, id)) * of_part(tree, id).density).max(0.01)
 }
 
+/// The middle of a part's mass, in the part's own space.
+pub fn centre_of_mass(tree: &InstanceTree, id: InstanceId) -> Vec3 {
+    spread(tree.get_vec3(id, Property::Size).unwrap_or_default(), shape_of(tree, id)).0
+}
+
 /// Whether a part weighs nothing in an assembly whose root is another part.
 pub fn massless(tree: &InstanceTree, id: InstanceId) -> bool {
     tree.get_bool(id, Property::Massless) == Some(true)
