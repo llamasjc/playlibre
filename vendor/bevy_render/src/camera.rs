@@ -340,6 +340,30 @@ pub enum MissingRenderTargetInfoError {
     },
 }
 
+/// Whether a camera drawing to a window was set up for another size than the
+/// window has now. A size set on the [`Window`] itself sends no [`WindowResized`]
+/// when the window manager doesn't go along with it, or when the window had that
+/// size already. Cameras on one window share a main texture made in the size of
+/// one of them, so a camera left at the old size gets a depth texture that
+/// doesn't fit it, an error that ends the app.
+fn window_size_differs(
+    target: &NormalizedRenderTarget,
+    camera: &Camera,
+    windows: &Query<(Entity, &Window)>,
+) -> bool {
+    let NormalizedRenderTarget::Window(window_ref) = target else {
+        return false;
+    };
+    let Ok((_, window)) = windows.get(window_ref.entity()) else {
+        return false;
+    };
+    camera
+        .computed
+        .target_info
+        .as_ref()
+        .is_some_and(|info| info.physical_size != window.physical_size())
+}
+
 /// System in charge of updating a [`Camera`] when its window or projection changes.
 ///
 /// The system detects window creation, resize, and scale factor change events to update the camera
@@ -390,6 +414,7 @@ pub fn camera_system(
 
         if let Some(normalized_target) = render_target.normalize(primary_window)
             && (normalized_target.is_changed(&changed_window_ids, &changed_image_handles)
+                || window_size_differs(&normalized_target, &camera, &windows)
                 || camera.is_added()
                 || camera_projection.is_changed()
                 || camera.computed.old_viewport_size != viewport_size
