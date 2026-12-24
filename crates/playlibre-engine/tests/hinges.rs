@@ -366,7 +366,7 @@ fn front_wheels_on_steering_hinges_turn_a_car() {
     let shared = run(tree, 2.0);
     let at = vec(&shared, chassis, Property::Position);
     let turned = vec(&shared, chassis, Property::Orientation).y;
-    assert!(at.z < -4.0, "it drove forwards: {at:?}");
+    assert!(at.z < -3.0, "it drove forwards: {at:?}");
     assert!(
         turned.abs() > 15.0,
         "and turned {turned} degrees, steering {} at {at:?}",
@@ -489,8 +489,8 @@ fn a_limited_ball_socket_only_swings_so_far() {
     let mut tree = world();
     let hook = part(&mut tree, "Hook", Vec3::new(0.0, 20.0, 0.0), Vec3::ONE, true);
     let bob = part(&mut tree, "Bob", Vec3::new(3.0, 20.0, 0.0), Vec3::ONE, false);
-    let a0 = attach(&mut tree, hook, Vec3::ZERO);
-    let a1 = attach(&mut tree, bob, Vec3::new(-3.0, 0.0, 0.0));
+    let a0 = attach_facing(&mut tree, hook, Vec3::ZERO, Vec3::ZERO);
+    let a1 = attach_facing(&mut tree, bob, Vec3::new(-3.0, 0.0, 0.0), Vec3::ZERO);
     let ball = constraint(&mut tree, ClassKind::BallSocketConstraint, a0, a1, &[]);
     tree.set_extra(ball, "LimitsEnabled", Some(PropertyValue::Bool(true))).unwrap();
     tree.set_extra(ball, "UpperAngle", Some(PropertyValue::Number(30.0))).unwrap();

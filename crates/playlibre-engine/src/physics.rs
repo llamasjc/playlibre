@@ -2394,51 +2394,97 @@ impl Physics {
             // Move one axis at a time (Y first, so standing on the floor
             // never blocks walking), pushing out of anything solid.
             for ax in [1, 0, 2] {
-                let delta = axis(v, ax) * h;
-                if delta == 0.0 {
-                    continue;
-                }
-                let mut pos = bodies[i].pos;
-                let moved = axis(pos, ax) + delta;
-                set_axis(&mut pos, ax, moved);
-                bodies[i].pos = pos;
-                if !bodies[i].can_collide {
-                    continue;
-                }
-                let under = ground_under(&bodies[i]);
-                for &j in &near[i] {
-                    if i == j || !bodies[j].can_collide || bodies[j].collider != Collider::Aabb {
+                let reach = (axis(bodies[i].half, ax) * 1.8).max(0.25);
+                let pieces = ((axis(v, ax) * h).abs() / reach).ceil().clamp(1.0, 32.0) as usize;
+                for _ in 0..pieces {
+                    let delta = axis(v, ax) * h / pieces as f32;
+                    if delta == 0.0 {
+                        break;
+                    }
+                    let mut pos = bodies[i].pos;
+                    let moved = axis(pos, ax) + delta;
+                    set_axis(&mut pos, ax, moved);
+                    bodies[i].pos = pos;
+                    if !bodies[i].can_collide {
                         continue;
                     }
-                    let Some(other) = terrain_box(bodies[j], under) else { continue };
-                    if !overlaps(&bodies[i], &other, -EPS) || self.ignores(bodies[i].id, other.id) {
-                        continue;
-                    }
-                    // Walk up small ledges (like the top of a ramp) instead of stopping.
-                    let rise = other.max().y - bodies[i].min().y;
-                    if ax != 1 && rise > 0.0 && rise <= other.climb {
-                        let mut lifted = bodies[i];
-                        lifted.pos.y += rise + EPS;
-                        if !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t)) {
-                            bodies[i].pos = lifted.pos;
+                    let under = ground_under(&bodies[i]);
+                    for &j in &near[i] {
+                        if i == j || !bodies[j].can_collide || bodies[j].collider != Collider::Aabb {
                             continue;
                         }
-                    }
-                    let half = axis(bodies[i].half, ax);
-                    let mut pos = bodies[i].pos;
-                    if delta > 0.0 {
-                        let edge = axis(other.min(), ax) - half;
-                        set_axis(&mut pos, ax, edge);
-                    } else {
-                        let edge = axis(other.max(), ax) + half;
-                        set_axis(&mut pos, ax, edge);
-                        if ax == 1 {
-                            grounded = true;
-                            on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
+                        let Some(other) = terrain_box(bodies[j], under) else { continue };
+                        if !overlaps(&bodies[i], &other, -EPS) || self.ignores(bodies[i].id, other.id) {
+                            continue;
                         }
+                        // Walk up small ledges (like the top of a ramp) instead of stopping.
+                        let rise = other.max().y - bodies[i].min().y;
+                        if ax != 1 && rise > 0.0 && rise <= other.climb {
+                            let mut lifted = bodies[i];
+                            lifted.pos.y += rise + EPS;
+                            if !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t)) {
+                                bodies[i].pos = lifted.pos;
+                                continue;
+                            }
+                        }
+                        let half = axis(bodies[i].half, ax);
+                        let mut pos = bodies[i].pos;
+                        if delta > 0.0 {
+                            let edge = axis(other.min(), ax) - half;
+                            set_axis(&mut pos, ax, edge);
+                        } else {
+                            let edge = axis(other.max(), ax) + half;
+                            set_axis(&mut pos, ax, edge);
+                            if ax == 1 {
+                                grounded = true;
+                                on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
+                            }
+                        }
+                        bodies[i].pos = pos;
+                        set_axis(&mut v, ax, 0.0);
                     }
-                    bodies[i].pos = pos;
-                    set_axis(&mut v, ax, 0.0);
+                }
+            }
+
+            if !grounded
+                && bodies[i].walks
+                && bodies[i].can_collide
+                && v.y <= 0.0
+                && was_grounded.contains(&id)
+                && !self.climbing.contains(&id)
+            {
+                let reach = Vec3::new(v.x, 0.0, v.z).length() * h * 1.5 + 0.05;
+                let mut lowered = bodies[i];
+                lowered.pos.y -= reach;
+                let mut top: Option<f32> = None;
+                let mut tilted = false;
+                for &j in &near[i] {
+                    let other = bodies[j];
+                    if i == j
+                        || !other.can_collide
+                        || !overlaps(&lowered, &other, -EPS)
+                        || self.ignores(id, other.id)
+                        || ground.is_some_and(|(terrain, _)| other.id == terrain)
+                    {
+                        continue;
+                    }
+                    if other.collider == Collider::Aabb {
+                        let y = other.max().y;
+                        if y <= bodies[i].min().y + EPS {
+                            top = Some(top.map_or(y, |t: f32| t.max(y)));
+                        }
+                    } else if penetration(&lowered, &other, 0.0).is_some_and(|(n, _)| n.y > bodies[i].slope) {
+                        tilted = true;
+                    }
+                }
+                if let Some(y) = top {
+                    bodies[i].pos.y = y + bodies[i].half.y;
+                    v.y = 0.0;
+                    grounded = true;
+                    on_part = true;
+                } else if tilted {
+                    bodies[i].pos = lowered.pos;
+                    v.y = 0.0;
                 }
             }
 
