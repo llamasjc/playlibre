@@ -144,6 +144,11 @@ pub const BELT: &str = "playlibre.belt";
 pub const BELT_SPIN: &str = "playlibre.belt_spin";
 pub const CAMERA_FOCUS: &str = "playlibre.focus";
 
+/// A UI corner's radius at each corner, where it isn't its CornerRadius:
+/// clockwise from the top left.
+pub const CORNER_RADII: [&str; 4] =
+    ["TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"];
+
 /// The picture an input action label shows, kept on it for drawing.
 pub const ACTION_LABEL_IMAGE: &str = "ResolvedImageContent";
 
@@ -337,6 +342,9 @@ pub mod methods {
     pub const FIRE: &str = "Fire";
     /// Workspace: the first part a ray hits.
     pub const RAYCAST: &str = "Raycast";
+    pub const BLOCKCAST: &str = "Blockcast";
+    pub const SPHERECAST: &str = "Spherecast";
+    pub const SHAPECAST: &str = "Shapecast";
     /// Workspace: the parts in a box, a ball, or another part's space.
     pub const GET_PART_BOUNDS_IN_BOX: &str = "GetPartBoundsInBox";
     pub const GET_PART_BOUNDS_IN_RADIUS: &str = "GetPartBoundsInRadius";

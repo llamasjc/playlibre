@@ -470,47 +470,6 @@ local function screen_ray(camera, x, y, depth)
 	return Ray.new(cf.Position + dir * (depth or 0), dir)
 end
 
--- Sweeps a shape by stepping it along the direction and checking for
--- overlaps (or, for a sphere, by casting a few rays around it).
-local function sweep(cf, size, direction, params)
-	local length = direction.Magnitude
-	if length < 1e-6 then
-		return nil
-	end
-	local unit = direction / length
-	local hit = workspace:Raycast(cf.Position, direction, params)
-	local steps = math.clamp(math.ceil(length / math.max(math.min(size.X, size.Y, size.Z), 0.5)), 1, 64)
-	for i = 1, steps do
-		local at = cf + unit * (length * i / steps)
-		local parts = workspace:GetPartBoundsInBox(at, size, nil)
-		local filter = params and params.FilterDescendantsInstances or {}
-		local exclude = not params or params.FilterType == Enum.RaycastFilterType.Exclude
-		for _, part in ipairs(parts) do
-			local listed = false
-			for _, f in ipairs(filter) do
-				if part == f or part:IsDescendantOf(f) then
-					listed = true
-					break
-				end
-			end
-			if listed ~= exclude then
-				local distance = length * i / steps
-				if hit and hit.Distance <= distance then
-					return hit
-				end
-				return {
-					Instance = part,
-					Position = at.Position,
-					Normal = -unit,
-					Distance = distance,
-					Material = part.Material,
-				}
-			end
-		end
-	end
-	return hit
-end
-
 ------------------------------------------------------------------------------
 -- Humanoid states
 ------------------------------------------------------------------------------
@@ -904,15 +863,6 @@ add(props, "Workspace", {
 	SignalBehavior = NIL,
 })
 add(methods, "Workspace", {
-	Blockcast = function(_, cf, size, direction, params)
-		return sweep(cf, size, direction, params)
-	end,
-	Spherecast = function(_, position, radius, direction, params)
-		return sweep(CFrame.new(position), Vector3.one * (radius * 2), direction, params)
-	end,
-	Shapecast = function(_, part, direction, params)
-		return sweep(part.CFrame, part.Size, direction, params)
-	end,
 	GetServerTimeNow = function()
 		return tick()
 	end,
@@ -1286,25 +1236,33 @@ add(setters, "GuiObject", {
 			s.values.Font = item
 		end
 	end,
-	-- A picture by address, or one a script draws (an EditableImage).
-	ImageContent = function(self, v, s)
-		s.values.ImageContent = v
-		local key = type(v) == "table" and v.Object and editable_keys[v.Object]
-		if key then
-			self.Image = "editable://" .. key
-		else
-			self.Image = type(v) == "table" and v.Uri or ""
-		end
-	end,
 })
-add(getters, "GuiObject", {
-	ImageContent = function(self, s)
-		local v = s.values.ImageContent
-		if v ~= nil then
-			return v
+do
+	-- A picture by address, or one a script draws (an EditableImage).
+	local set, get = {}, {}
+	for _, name in { "Image", "HoverImage", "PressedImage" } do
+		local content = name .. "Content"
+		set[content] = function(self, v, s)
+			s.values[content] = v
+			local key = type(v) == "table" and v.Object and editable_keys[v.Object]
+			if key then
+				self[name] = "editable://" .. key
+			else
+				self[name] = type(v) == "table" and v.Uri or ""
+			end
 		end
-		return { SourceType = "Uri", Uri = self.Image }
-	end,
+		get[content] = function(self, s)
+			local v = s.values[content]
+			if v ~= nil then
+				return v
+			end
+			return { SourceType = "Uri", Uri = self[name] }
+		end
+	end
+	add(setters, "GuiObject", set)
+	add(getters, "GuiObject", get)
+end
+add(getters, "GuiObject", {
 	AbsoluteSize = function(self)
 		return L.drawn_size(self)
 	end,
@@ -8256,41 +8214,9 @@ do
 		return out
 	end
 
-	local function world_sweep(model, cf, size, dir, params)
-		local length = dir.Magnitude
-		if length < 1e-6 then
-			return nil
-		end
-		local unit = dir / length
-		local steps = math.clamp(math.ceil(length / math.max(math.min(size.X, size.Y, size.Z), 0.5)), 1, 64)
-		for i = 1, steps do
-			local at = cf + unit * (length * i / steps)
-			local hit = world_overlap(model, at, size, params)[1]
-			if hit then
-				return {
-					Instance = hit,
-					Position = at.Position,
-					Normal = -unit,
-					Distance = length * i / steps,
-					Material = hit.Material,
-				}
-			end
-		end
-		return nil
-	end
-
 	add(methods, "WorldModel", {
 		Raycast = function(self, origin, dir, params)
 			return world_raycast(self, origin, dir, params)
-		end,
-		Blockcast = function(self, cf, size, dir, params)
-			return world_sweep(self, cf, size, dir, params)
-		end,
-		Spherecast = function(self, at, radius, dir, params)
-			return world_sweep(self, CFrame.new(at), Vector3.one * (radius * 2), dir, params)
-		end,
-		Shapecast = function(self, part, dir, params)
-			return world_sweep(self, part.CFrame, part.Size, dir, params)
 		end,
 		GetPartBoundsInBox = function(self, cf, size, params)
 			return world_overlap(self, cf, size, params)

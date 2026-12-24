@@ -37,6 +37,8 @@ pub(crate) enum SignalKind {
     Died(InstanceId),
     Changed(InstanceId),
     PropertyChanged(InstanceId, Property),
+    /// The position or the turn of something with a CFrame changed.
+    CFrameChanged(InstanceId),
     ChildAdded(InstanceId),
     ButtonClicked(InstanceId),
     ButtonActivated(InstanceId),
@@ -96,6 +98,7 @@ impl SignalKind {
         match self {
             SignalKind::Changed(id)
             | SignalKind::PropertyChanged(id, _)
+            | SignalKind::CFrameChanged(id)
             | SignalKind::ChildAdded(id)
             | SignalKind::ChildRemoved(id)
             | SignalKind::DescendantAdded(id)
@@ -1862,10 +1865,15 @@ impl UserData for LuaInstance {
         });
         methods.add_method(names::methods::GET_PROPERTY_CHANGED_SIGNAL, |lua, this, name: String| {
             let class = class_of(lua, this.0)?;
-            if let Some(property) = names::property_from_name(class, &name) {
-                return Ok(Value::UserData(
-                    lua.create_userdata(Signal(SignalKind::PropertyChanged(this.0, property)))?,
-                ));
+            let turns = class.has_property(Property::Orientation);
+            let signal = match name.as_str() {
+                "CFrame" if turns => Some(SignalKind::CFrameChanged(this.0)),
+                "Rotation" if turns => Some(SignalKind::PropertyChanged(this.0, Property::Orientation)),
+                _ => names::property_from_name(class, &name)
+                    .map(|property| SignalKind::PropertyChanged(this.0, property)),
+            };
+            if let Some(signal) = signal {
+                return Ok(Value::UserData(lua.create_userdata(Signal(signal))?));
             }
             // Members kept beyond the saved properties (CurrentCamera,
             // ViewportSize, AbsoluteSize, values the class database knows):
@@ -3379,7 +3387,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             let id = {
                 let host = host(lua);
                 let mut tree = host.tree.borrow_mut();
-                let name = if other || shape.is_none() && names::stand_in(&api_name).is_some() {
+                let name = if let Some(name) = crate::starts::name(&api_name) {
+                    name
+                } else if other || shape.is_none() && names::stand_in(&api_name).is_some() {
                     api_name.as_str()
                 } else {
                     names::class_name(class)
@@ -3397,6 +3407,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                 if let Some(shape) = shape {
                     let _ = tree.set(id, Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape)));
                 }
+                crate::starts::apply(&mut tree, id, class);
                 if parent.is_some() {
                     tree.set_parent(id, parent).map_err(tree_err)?;
                 }
@@ -4538,6 +4549,19 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                 fire_change(lua, at.get(), SignalKind::PropertyChanged(*id, *property), || {
                     Ok(MultiValue::new())
                 });
+                // A new CFrame is a new position and a new turn, one after
+                // the other: one event for both.
+                let turned_too = *property == Property::Orientation
+                    && i.checked_sub(1).is_some_and(|before| {
+                        changes[before] == Change::PropertyChanged { id: *id, property: Property::Position }
+                    });
+                let moved = matches!(property, Property::Position | Property::Orientation);
+                if moved && !turned_too && class.is_some_and(|c| c.has_property(Property::Orientation)) {
+                    fire_change(lua, at.get(), SignalKind::Changed(*id), || {
+                        Ok(std::iter::once(Value::String(lua.create_string("CFrame")?)).collect())
+                    });
+                    fire_change(lua, at.get(), SignalKind::CFrameChanged(*id), || Ok(MultiValue::new()));
+                }
                 if *property == Property::Health {
                     let health = host.tree.borrow().get_number(*id, Property::Health);
                     if let Some(health) = health {

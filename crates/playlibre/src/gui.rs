@@ -420,12 +420,41 @@ fn size_in(tree: &InstanceTree, id: InstanceId, parent: Vec2, k: f32) -> Vec2 {
     res2(udim2(tree, id, Property::GuiSize), base, k)
 }
 
-/// How round a GUI object's corners are, in pixels, from a UI corner inside it.
-fn rounding(tree: &InstanceTree, id: InstanceId, rect: Rect, k: f32) -> f32 {
-    child_of_class(tree, id, ClassKind::UICorner).map_or(0.0, |corner| {
-        let short = rect.width().min(rect.height());
-        res1(udim(tree, corner, Property::CornerRadius), short, k).clamp(0.0, short / 2.0)
-    })
+/// How round each corner of a box is, in pixels: top left, top right,
+/// bottom right and bottom left.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Round([f32; 4]);
+
+impl Round {
+    fn most(self) -> f32 {
+        self.0.into_iter().fold(0.0, f32::max)
+    }
+
+    fn shrunk(self, by: f32) -> Self {
+        Self(self.0.map(|r| (r - by).max(0.0)))
+    }
+}
+
+impl From<Round> for egui::CornerRadius {
+    fn from(Round(r): Round) -> Self {
+        let [nw, ne, se, sw] = r.map(|r| r.round().clamp(0.0, 255.0) as u8);
+        Self { nw, ne, sw, se }
+    }
+}
+
+/// How round a GUI object's corners are, in pixels, from a UI corner inside
+/// it: its CornerRadius, but for corners with a radius of their own.
+fn rounding(tree: &InstanceTree, id: InstanceId, rect: Rect, k: f32) -> Round {
+    let Some(corner) = child_of_class(tree, id, ClassKind::UICorner) else { return Round::default() };
+    let short = rect.width().min(rect.height());
+    let all = udim(tree, corner, Property::CornerRadius);
+    Round(playlibre_script::names::CORNER_RADII.map(|name| {
+        let own = match extra(tree, corner, name) {
+            Some(&PropertyValue::UDim(u)) => u,
+            _ => all,
+        };
+        res1(own, short, k).clamp(0.0, short / 2.0)
+    }))
 }
 
 /// The space inside `rect` left after a UI padding in `id`.
@@ -1687,7 +1716,8 @@ fn draw_text(
     text: String,
     size: f32,
     colour: Color32,
-    stroke: Option<(Color32, f32)>,
+    gradient: Option<&Gradient>,
+    stroke: Option<&Outline>,
     scale: f32,
 ) {
     use playlibre_instance::{EnumValue, TextXAlignment, TextYAlignment};
@@ -1822,7 +1852,7 @@ fn draw_text(
     // keeps the clip of what's around it: every change of clip starts a
     // new batch for the graphics card, and a screen of labels each with
     // its own was a draw call per label.
-    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |(_, w)| w.max(slack)));
+    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |s| s.width.max(slack)));
     let clipped;
     let painter = if bounds_rect.contains_rect(ink) {
         painter
@@ -1830,8 +1860,9 @@ fn draw_text(
         clipped = painter.with_clip_rect(bounds_rect.intersect(painter.clip_rect()));
         &clipped
     };
-    if let Some((stroke_colour, width)) = stroke {
-        let w = width.max(slack);
+    if let Some(stroke) = stroke {
+        let w = stroke.width.max(slack);
+        let start = next_shape(painter);
         for (dx, dy) in [
             (-1.0, 0.0),
             (1.0, 0.0),
@@ -1845,11 +1876,18 @@ fn draw_text(
             painter.galley_with_override_text_color(
                 pos + egui::vec2(dx * w, dy * w),
                 galley.clone(),
-                stroke_colour,
+                stroke.colour,
             );
         }
+        if let Some(g) = &stroke.gradient {
+            gradient_since(painter, start, bounds_rect, g);
+        }
     }
+    let start = next_shape(painter);
     painter.galley(pos, galley, colour);
+    if let Some(g) = gradient {
+        gradient_since(painter, start, bounds_rect, g);
+    }
 }
 
 /// Which side of the edge a stroke or border is drawn on (0 outside,
@@ -1873,15 +1911,40 @@ fn stroke_mode(tree: &InstanceTree, id: InstanceId) -> (bool, StrokeKind) {
     )
 }
 
-/// A UI stroke inside `id`, if it has an enabled one: its colour and thickness.
-fn stroke_of(tree: &InstanceTree, id: InstanceId) -> Option<(Color32, f32)> {
+/// The line a UI stroke draws round a box or its text.
+#[derive(Debug, Clone, PartialEq)]
+struct Outline {
+    colour: Color32,
+    width: f32,
+    /// How far out from the box's edge it's moved (BorderOffset).
+    offset: f32,
+    /// It turns corners with a round outside (LineJoinMode).
+    rounded: bool,
+    gradient: Option<Gradient>,
+}
+
+/// A UI stroke inside `id`, if it has an enabled one, for a box at `r`.
+fn stroke_of(tree: &InstanceTree, id: InstanceId, r: Rect, k: f32) -> Option<Outline> {
     let s = child_of_class(tree, id, ClassKind::UIStroke)?;
     if tree.get_bool(s, Property::Enabled) == Some(false) {
         return None;
     }
     let alpha = 1.0 - tree.get_number(s, Property::Transparency).unwrap_or(0.0) as f32;
     let c = tree.get_color(s, Property::Color).unwrap_or(Color3::new(0.0, 0.0, 0.0));
-    Some((color(c, alpha), tree.get_number(s, Property::Thickness).unwrap_or(1.0).max(0.0) as f32))
+    let short = r.width().min(r.height());
+    let thickness = tree.get_number(s, Property::Thickness).unwrap_or(1.0).max(0.0) as f32;
+    // ScaledSize thicknesses are parts of the box's shorter side.
+    let unit = if extra_enum(tree, s, "StrokeSizingMode") == Some(1) { short } else { k };
+    Some(Outline {
+        colour: color(c, alpha),
+        width: thickness * unit,
+        offset: match extra(tree, s, "BorderOffset") {
+            Some(&PropertyValue::UDim(u)) => res1(u, short, k),
+            _ => 0.0,
+        },
+        rounded: extra_enum(tree, s, "LineJoinMode").unwrap_or(0) == 0,
+        gradient: gradient_of(tree, s),
+    })
 }
 
 /// An image label's or button's picture, tinted and scaled as it says.
@@ -1892,8 +1955,7 @@ fn draw_image(
     tree: &InstanceTree,
     id: InstanceId,
     rect: Rect,
-    round: f32,
-    darker: bool,
+    round: Round,
     hovered: bool,
     k: f32,
 ) {
@@ -1901,12 +1963,20 @@ fn draw_image(
         Some(image) => image,
         None => tree.get_string(id, Property::Image).unwrap_or_default().to_owned(),
     };
-    // A button shows its HoverImage, when it has one, while pointed at.
-    if hovered
-        && let Some(PropertyValue::String(hover)) = extra(tree, id, "HoverImage")
-        && !hover.is_empty()
-    {
-        name = hover.clone();
+    // A button shows its HoverImage, when it has one, while pointed at, and
+    // its PressedImage while held down.
+    let mut darker = hovered && auto_colour(tree, id);
+    if hovered {
+        let own = |name| match extra(tree, id, name) {
+            Some(PropertyValue::String(own)) if !own.is_empty() => Some(own.clone()),
+            _ => None,
+        };
+        let pressed = painter.ctx().input(|i| i.pointer.primary_down());
+        let other = pressed.then(|| own("PressedImage")).flatten().or_else(|| own("HoverImage"));
+        if let Some(other) = other {
+            name = other;
+            darker = false;
+        }
     }
     use crate::images::Sampled;
     let pixelated = extra_enum(tree, id, "ResampleMode") == Some(1);
@@ -1915,14 +1985,15 @@ fn draw_image(
         crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, whole, None));
         return;
     };
+    use playlibre_instance::ScaleType;
     let scale = match tree.get_enum(id, Property::ScaleType) {
         Some(playlibre_instance::EnumValue::ScaleType(s)) => s,
-        _ => playlibre_instance::ScaleType::Stretch,
+        _ => ScaleType::Stretch,
     };
     let (shown, size) = image_rect(tree, id, picture);
     // (Sliced pictures keep their corners at their own size.)
     let tile = match scale {
-        playlibre_instance::ScaleType::Tile => {
+        ScaleType::Tile => {
             let part = match extra(tree, id, "TileSize") {
                 Some(PropertyValue::UDim2(u)) => *u,
                 _ => UDim2::new(1.0, 0.0, 1.0, 0.0),
@@ -1933,8 +2004,8 @@ fn draw_image(
     };
     let (at, uv) = crate::images::placement(rect, size, scale);
     let drawn = match scale {
-        playlibre_instance::ScaleType::Slice => size * uv.size(),
-        playlibre_instance::ScaleType::Tile => egui::vec2(tile.x, tile.y),
+        ScaleType::Slice => size * uv.size(),
+        ScaleType::Tile => egui::vec2(tile.x, tile.y),
         _ => at.size(),
     } * painter.ctx().pixels_per_point();
     let copy = if pixelated {
@@ -1958,63 +2029,83 @@ fn draw_image(
         return;
     }
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    match scale {
-        playlibre_instance::ScaleType::Slice => {
+    let tint = color(tint, alpha);
+    let quads = match scale {
+        ScaleType::Slice => {
             let centre =
                 extra(tree, id, "SliceCenter").and_then(|v| playlibre_instance::rich_numbers(v, "Rect"));
             let slice_scale = extra_number(tree, id, "SliceScale").unwrap_or(1.0);
-            let quads = sliced(rect, shown, size, centre.as_deref(), slice_scale * k);
-            painter.add(quads_mesh(texture, &quads, color(tint, alpha)));
-            return;
+            // Never said, or nothing: stretched whole.
+            let centre = centre.filter(|c| c.iter().any(|n| *n != 0.0));
+            sliced(rect, shown, size, centre.as_deref(), slice_scale * k)
         }
-        playlibre_instance::ScaleType::Tile => {
-            let quads = tiled(rect, shown, egui::vec2(tile.x, tile.y));
-            painter.add(quads_mesh(texture, &quads, color(tint, alpha)));
-            return;
+        ScaleType::Tile => tiled(rect, shown, egui::vec2(tile.x, tile.y)),
+        _ => {
+            let uv = Rect::from_min_max(
+                shown.min + uv.min.to_vec2() * shown.size(),
+                shown.min + uv.max.to_vec2() * shown.size(),
+            );
+            vec![(at, uv)]
         }
-        _ => {}
-    }
-    let uv = Rect::from_min_max(
-        shown.min + uv.min.to_vec2() * shown.size(),
-        shown.min + uv.max.to_vec2() * shown.size(),
-    );
-    if round <= 0.0 {
-        painter.image(texture, at, uv, color(tint, alpha));
+    };
+    if round.most() <= 0.0 {
+        match quads[..] {
+            [(at, uv)] => painter.image(texture, at, uv, tint),
+            _ => painter.add(quads_mesh(texture, &quads, tint)),
+        };
         return;
     }
-    // The outline (corners rounded), each point with its place in the picture.
-    let shape = at.intersect(rect);
-    let r = round.min(shape.width() / 2.0).min(shape.height() / 2.0).max(0.0);
-    let mut outline = Vec::new();
-    let steps = if r > 0.0 { 10 } else { 1 };
-    let corners = [
-        (Pos2::new(shape.max.x - r, shape.min.y + r), -90.0_f32),
-        (Pos2::new(shape.max.x - r, shape.max.y - r), 0.0),
-        (Pos2::new(shape.min.x + r, shape.max.y - r), 90.0),
-        (Pos2::new(shape.min.x + r, shape.min.y + r), 180.0),
-    ];
-    for (centre, start) in corners {
-        for i in 0..=steps {
-            let a = (start + 90.0 * i as f32 / steps as f32).to_radians();
-            outline.push(centre + egui::vec2(a.cos(), a.sin()) * r);
-        }
-    }
-    let uv_of = |p: Pos2| {
-        let f = (p - at.min) / at.size();
-        egui::pos2(uv.min.x + f.x * uv.width(), uv.min.y + f.y * uv.height())
-    };
-    let tint = color(tint, alpha);
+    let outline = rounded_outline(if let [(at, _)] = quads[..] { at.intersect(rect) } else { rect }, round);
     let mut mesh = egui::Mesh::with_texture(texture);
-    let centre = shape.center();
-    mesh.vertices.push(egui::epaint::Vertex { pos: centre, uv: uv_of(centre), color: tint });
-    for p in &outline {
-        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: uv_of(*p), color: tint });
+    for (at, uv) in quads {
+        add_picture(&mut mesh, &cut_to(&outline, at), at, uv, tint);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Fills `outline` (with no dents) with the picture that spans `at`.
+fn add_picture(mesh: &mut egui::Mesh, outline: &[Pos2], at: Rect, uv: Rect, tint: Color32) {
+    if outline.len() < 3 {
+        return;
+    }
+    let first = mesh.vertices.len() as u32;
+    let middle = outline.iter().fold(egui::Vec2::ZERO, |sum, p| sum + p.to_vec2()) / outline.len() as f32;
+    for pos in std::iter::once(middle.to_pos2()).chain(outline.iter().copied()) {
+        let f = (pos - at.min) / at.size();
+        let uv = egui::pos2(uv.min.x + f.x * uv.width(), uv.min.y + f.y * uv.height());
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: tint });
     }
     let n = outline.len() as u32;
     for i in 0..n {
-        mesh.indices.extend([0, 1 + i, 1 + (i + 1) % n]);
+        mesh.indices.extend([first, first + 1 + i, first + 1 + (i + 1) % n]);
     }
-    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// The part of `outline` (with no dents) inside `rect`.
+fn cut_to(outline: &[Pos2], rect: Rect) -> Vec<Pos2> {
+    let mut left = outline.to_vec();
+    let edges: [fn(Pos2, Rect) -> f32; 4] =
+        [|p, r| p.x - r.min.x, |p, r| r.max.x - p.x, |p, r| p.y - r.min.y, |p, r| r.max.y - p.y];
+    for edge in edges {
+        let mut kept = Vec::with_capacity(left.len() + 2);
+        for (i, &p) in left.iter().enumerate() {
+            let q = left[(i + 1) % left.len()];
+            let (a, b) = (edge(p, rect), edge(q, rect));
+            if a >= 0.0 {
+                kept.push(p);
+            }
+            if (a >= 0.0) != (b >= 0.0) {
+                kept.push(p + (q - p) * (a / (a - b)));
+            }
+        }
+        left = kept;
+    }
+    left
+}
+
+/// Whether a button darkens by itself when pointed at (AutoButtonColor).
+fn auto_colour(tree: &InstanceTree, id: InstanceId) -> bool {
+    extra_bool(tree, id, "AutoButtonColor", true)
 }
 
 fn sliced(
@@ -2230,13 +2321,13 @@ fn draw_child(
         }
         None => painter,
     };
-    let first_shape = group.map(|_| painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx()));
+    let first_shape = group.map(|_| next_shape(painter));
     let rotation = match extra(tree, child, "Rotation") {
         Some(&PropertyValue::Number(n)) if n != 0.0 => n as f32,
         _ => 0.0,
     };
     let turn = (rotation != 0.0).then(|| {
-        let start = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+        let start = next_shape(painter);
         (start, painter.clip_rect())
     });
     // What's in it is turned or tinted as a whole once it's all drawn.
@@ -2261,13 +2352,13 @@ fn draw_child(
     }
 
     let border = tree.get_number(child, Property::BorderSizePixel).unwrap_or(0.0) as f32 * k;
-    let stroke = stroke_of(tree, child).map(|(c, w)| (c, w * k));
+    let stroke = stroke_of(tree, child, r, k);
     let turned = turn.is_some();
     let shadows = shadows_of(tree, child, r, k);
     let mut reach = if turned {
         Rect::from_center_size(r.center(), egui::Vec2::splat(r.size().length()))
     } else {
-        r.expand(border.max(0.0) + stroke.map_or(0.0, |s| s.1.max(0.0)) + 2.0)
+        r.expand(border.max(0.0) + stroke.as_ref().map_or(0.0, |s| (s.width + s.offset).max(0.0)) + 2.0)
     };
     for shadow in &shadows {
         reach = reach.union(shadow.rect.expand(shadow.blur));
@@ -2280,7 +2371,6 @@ fn draw_child(
         add(None, &mut reaches);
         let round = rounding(tree, child, r, k);
         let gradient = gradient_of(tree, child);
-        let next_shape = || painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
         let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
         // A solid frame over the whole screen hides the 3D view (see `COVER`).
         if alpha >= 0.999
@@ -2292,14 +2382,14 @@ fn draw_child(
             cover();
         }
         let mut background = tree.get_color(child, Property::BackgroundColor).unwrap_or(Color3::WHITE);
-        if class.is_button() && hovered {
+        if class.is_button() && hovered && auto_colour(tree, child) {
             background = background.lerp(Color3::new(0.0, 0.0, 0.0), 0.15);
         }
         for shadow in shadows.iter().filter(|s| s.shape && !s.inset) {
-            shadow.draw_behind(painter, r, round);
+            shadow.draw_behind(painter, r, round.most());
         }
         if alpha > 0.0 {
-            let start = gradient.as_ref().map(|_| next_shape());
+            let start = gradient.as_ref().map(|_| next_shape(painter));
             painter.rect_filled(r, round, color(background, alpha));
             if let Some((g, start)) = gradient.as_ref().zip(start) {
                 gradient_since(painter, start, r, g);
@@ -2315,12 +2405,23 @@ fn draw_child(
         }
         let (boxed, side) = stroke_mode(tree, child);
         let on_text = is_text(class) && !boxed;
-        if let Some((c, width)) = stroke.filter(|_| !on_text) {
-            let over = child_of_class(tree, child, ClassKind::UIStroke).and_then(|s| gradient_of(tree, s));
-            let start = over.as_ref().map(|_| next_shape());
-            painter.rect_stroke(r, round, Stroke::new(width, c), side);
-            if let Some((g, start)) = over.as_ref().zip(start) {
-                gradient_since(painter, start, r, g);
+        if let Some(s) = stroke.as_ref().filter(|_| !on_text) {
+            let start = s.gradient.as_ref().map(|_| next_shape(painter));
+            let around = r.expand(s.offset);
+            let round = if s.offset > 0.0 { Round(round.0.map(|r| r + s.offset)) } else { round };
+            if side == StrokeKind::Outside && round.most() <= 0.0 && s.rounded {
+                // A line this thick turns a sharp corner with a round outside.
+                painter.rect_stroke(
+                    around.expand(s.width),
+                    s.width,
+                    Stroke::new(s.width, s.colour),
+                    StrokeKind::Inside,
+                );
+            } else {
+                painter.rect_stroke(around, round, Stroke::new(s.width, s.colour), side);
+            }
+            if let Some((g, start)) = s.gradient.as_ref().zip(start) {
+                gradient_since(painter, start, around.expand(s.width), g);
             }
         }
         if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
@@ -2330,9 +2431,9 @@ fn draw_child(
             crate::gui_pieces::note_moving();
             crate::video_frame::draw(painter, tree, child, r);
         }
-        let content = gradient.as_ref().map(|_| next_shape());
         let action_image = class == ClassKind::TextLabel && action_image(tree, child).is_some();
         if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) || action_image {
+            let start = next_shape(painter);
             draw_image(
                 painter,
                 tree,
@@ -2340,9 +2441,11 @@ fn draw_child(
                 padded(tree, child, r, k),
                 round,
                 class == ClassKind::ImageButton && hovered,
-                class == ClassKind::ImageButton && hovered,
                 k,
             );
+            if let Some(g) = &gradient {
+                gradient_since(painter, start, r, g);
+            }
         }
         let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
         let mut text_color =
@@ -2363,7 +2466,8 @@ fn draw_child(
         let inner = padded(tree, child, r, k);
         if !text.is_empty() && text_alpha > 0.0 && !action_image {
             let outline = stroke.filter(|_| on_text).or_else(|| {
-                text_stroke(tree, child, text_alpha).filter(|_| is_text(class)).map(|(c, w)| (c, w * k))
+                let (colour, w) = text_stroke(tree, child, text_alpha).filter(|_| is_text(class))?;
+                Some(Outline { colour, width: w * k, offset: 0.0, rounded: true, gradient: None })
             });
             for shadow in shadows.iter().filter(|s| !s.shape) {
                 // A text shadow is the text again, moved and in the shadow's colour.
@@ -2380,24 +2484,29 @@ fn draw_child(
                     size,
                     colour,
                     None,
+                    None,
                     k,
                 );
             }
-            draw_text(painter, r, tree, child, inner, text, size, color(text_color, text_alpha), outline, k);
-        }
-        if let Some((g, start)) = gradient.as_ref().zip(content) {
-            gradient_since(painter, start, r, g);
+            let colour = color(text_color, text_alpha);
+            let over = gradient.as_ref();
+            draw_text(painter, r, tree, child, inner, text, size, colour, over, outline.as_ref(), k);
         }
         if boxes.navigated == Some(child) {
             // A light ring with a dark edge, seen on any background.
             let ring = r.expand(2.0 * k.max(0.5));
             painter.rect_stroke(
                 ring,
-                round + 2.0,
+                round.most() + 2.0,
                 Stroke::new(4.0, Color32::from_rgb(20, 24, 32)),
                 StrokeKind::Outside,
             );
-            painter.rect_stroke(ring, round + 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
+            painter.rect_stroke(
+                ring,
+                round.most() + 2.0,
+                Stroke::new(2.5, Color32::WHITE),
+                StrokeKind::Outside,
+            );
         }
         if selected == Some(child) {
             painter.rect_stroke(
@@ -2722,7 +2831,7 @@ impl Shadow {
     /// shaded, and so is any strip Offset leaves between it and the
     /// object's side; from the edge inwards the shade fades over BlurRadius.
     /// Drawn as rings of a mesh, so it stays inside rounded corners.
-    fn draw_inside(&self, painter: &egui::Painter, r: Rect, round: f32) {
+    fn draw_inside(&self, painter: &egui::Painter, r: Rect, round: Round) {
         let [cr, cg, cb, ca] = self.colour.to_srgba_unmultiplied();
         let shade = |k: f32| Color32::from_rgba_unmultiplied(cr, cg, cb, (ca as f32 * k).round() as u8);
         let mut rings = vec![(rounded_outline(r, round), shade(1.0))];
@@ -2733,10 +2842,7 @@ impl Shadow {
             let d = (self.blur * t).min(most.max(0.0));
             let ring = self.rect.shrink(d);
             let left = (1.0 - t) * (1.0 - t);
-            rings.push((
-                rounded_outline(ring, (round - d).max(0.0)),
-                shade(if steps == 0 { 1.0 } else { left }),
-            ));
+            rings.push((rounded_outline(ring, round.shrunk(d)), shade(if steps == 0 { 1.0 } else { left })));
         }
         if steps == 0 {
             // A hard edge: nothing inside it.
@@ -2780,17 +2886,17 @@ pub fn draw_cursor(ctx: &egui::Context, icon: &str, at: Pos2) -> bool {
 
 /// Points round a rectangle with corners rounded by `radius`, clockwise
 /// from the top right corner, always the same number of them.
-fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+fn rounded_outline(rect: Rect, radius: Round) -> Vec<Pos2> {
     const STEPS: usize = 8;
-    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let [nw, ne, se, sw] = radius.0.map(|r| r.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0));
     let corners = [
-        (Pos2::new(rect.max.x - r, rect.min.y + r), -90.0_f32),
-        (Pos2::new(rect.max.x - r, rect.max.y - r), 0.0),
-        (Pos2::new(rect.min.x + r, rect.max.y - r), 90.0),
-        (Pos2::new(rect.min.x + r, rect.min.y + r), 180.0),
+        (Pos2::new(rect.max.x - ne, rect.min.y + ne), -90.0_f32, ne),
+        (Pos2::new(rect.max.x - se, rect.max.y - se), 0.0, se),
+        (Pos2::new(rect.min.x + sw, rect.max.y - sw), 90.0, sw),
+        (Pos2::new(rect.min.x + nw, rect.min.y + nw), 180.0, nw),
     ];
     let mut out = Vec::with_capacity(4 * (STEPS + 1));
-    for (centre, start) in corners {
+    for (centre, start, r) in corners {
         for i in 0..=STEPS {
             let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
             out.push(centre + egui::vec2(a.cos(), a.sin()) * r);
@@ -2864,6 +2970,11 @@ impl Gradient {
         let transparency = curves::number_at(&self.transparency, t);
         (curves::colour_at(&self.colours, t), (1.0 - transparency).clamp(0.0, 1.0))
     }
+}
+
+/// Where the next thing drawn on `painter`'s layer goes.
+fn next_shape(painter: &egui::Painter) -> egui::layers::ShapeIdx {
+    painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx())
 }
 
 /// Tints everything drawn on `painter`'s layer since `start` by a gradient
@@ -3173,7 +3284,12 @@ pub fn billboards(
         else {
             continue;
         };
-        let per_stud = (beside - centre).length();
+        // Past these distances it's drawn as if it were no nearer or farther.
+        let limit = |name| extra_number(tree, board, name).filter(|n| *n > 0.0);
+        let counted = distance
+            .min(limit("DistanceUpperLimit").unwrap_or(f32::INFINITY))
+            .max(limit("DistanceLowerLimit").unwrap_or(0.0));
+        let per_stud = (beside - centre).length() * distance / counted.max(1e-3);
         let px = gui_px(ui.ctx());
         let size = udim2(tree, board, Property::GuiSize);
         let size = egui::vec2(
@@ -4217,6 +4333,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_cut_to_its_rounded_box() {
+        let whole = Rect::from_min_size(Pos2::ZERO, egui::vec2(40.0, 40.0));
+        let outline = rounded_outline(whole, Round([10.0, 0.0, 10.0, 10.0]));
+        let corner = cut_to(&outline, Rect::from_min_size(Pos2::ZERO, egui::vec2(10.0, 10.0)));
+        assert!(corner.len() > 4 && corner.iter().all(|p| p.x + p.y > 5.0), "{corner:?}");
+        // The top right corner isn't round.
+        assert!(outline.iter().any(|p| p.distance(Pos2::new(40.0, 0.0)) < 1e-3));
+        assert!(cut_to(&outline, whole.translate(egui::vec2(50.0, 0.0))).is_empty());
+    }
+
+    #[test]
     fn a_surface_gui_covers_its_face_at_pixels_per_stud() {
         use playlibre_instance::{EnumValue, NormalId};
         let mut tree = InstanceTree::new();
@@ -5184,6 +5311,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Draws a menu made by a script (sliced and tiled pictures, gradients
+    /// with three colours over a box, text and strokes, corners of their
+    /// own) and saves it as raw RGBA (900x560) to MENU_SHOT.
+    #[test]
+    #[ignore]
+    fn menu_picture() {
+        use bevy::image::Image;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let Some(out) = std::env::var_os("MENU_SHOT") else { return };
+        let dir = std::env::temp_dir().join(format!("playlibre-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = |name: &str, side: usize, pixel: &dyn Fn(i32, i32) -> [u8; 4]| {
+            let pixels: Vec<u8> =
+                (0..side * side).flat_map(|i| pixel((i % side) as i32, (i / side) as i32)).collect();
+            let image = Image::new(
+                Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 },
+                TextureDimension::D2,
+                pixels,
+                TextureFormat::Rgba8UnormSrgb,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD,
+            );
+            image.try_into_dynamic().unwrap().save(dir.join(name)).unwrap();
+        };
+        // A panel with round, bordered corners; a chequered tile; a face of 8 by 8 pixels.
+        picture("panel.png", 48, &|x, y| {
+            let far = |v: i32| (12 - v).max(v - 35).max(0) as f32;
+            match far(x).hypot(far(y)) {
+                d if d > 12.0 => [0; 4],
+                d if d > 8.0 => [255, 196, 60, 255],
+                _ => [44, 52, 84, 255],
+            }
+        });
+        picture("tile.png", 16, &|x, y| {
+            if (x / 8 + y / 8) % 2 == 0 { [70, 84, 130, 255] } else { [54, 64, 102, 255] }
+        });
+        picture("face.png", 8, &|x, y| match (x, y) {
+            (2, 2) | (5, 2) | (1, 5) | (6, 5) | (2..=5, 6) => [30, 30, 30, 255],
+            _ => [255, 220, 70, 255],
+        });
+        playlibre_engine::pictures::set_folders(vec![dir.clone()]);
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run("menu", include_str!("menu_picture.luau")).unwrap();
+        let tree = rt.tree().borrow();
+        let root = tree.find_first_child(tree.workspace(), "Screens").unwrap().unwrap();
+        let ctx = egui::Context::default();
+        let (w, h) = (900usize, 560usize);
+        let mut textures = std::collections::HashMap::new();
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let mut boxes = TextBoxes::default();
+                draw(ui, &tree, root, ui.max_rect(), None, &mut boxes);
+            });
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    if delta.pos.is_none() {
+                        textures.insert(*id, (**img).clone());
+                    }
+                }
+            }
+            last = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+        let px = paint(&last, &textures, w, h);
+        let bytes: Vec<u8> =
+            px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        std::fs::write(out, bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Draws the shop through a few frames of scrolling, a ticking clock

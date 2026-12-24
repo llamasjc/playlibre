@@ -710,3 +710,42 @@ fn conveyor_speeds_and_root_priorities_open() {
     let priority = |name: &str| playlibre_instance::physical::root_priority(&tree, find(&tree, name));
     assert_eq!((priority("Belt"), priority("Loose")), (0, 5));
 }
+
+#[test]
+fn gradients_corners_and_hinges_come_across_whole() {
+    use playlibre_instance::{Color3, curves};
+    let xml = r#"<roblox version="4">
+        <Item class="Folder" referent="A"><Properties><string name="Name">Looks</string></Properties>
+        <Item class="UIGradient" referent="B"><Properties>
+            <string name="Name">G</string>
+            <ColorSequence name="Color">0 1 0 0 0 0.5 0 1 0 0 1 0 0 1 0 </ColorSequence>
+            <NumberSequence name="Transparency">0 1 0 0.5 0 0 1 1 0 </NumberSequence>
+        </Properties></Item>
+        <Item class="Part" referent="P"><Properties>
+            <string name="Name">Door</string>
+            <CoordinateFrame name="PivotOffset"><X>-2</X><Y>0</Y><Z>0</Z>
+                <R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12>
+                <R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        </Properties></Item>
+        <Item class="UICorner" referent="D"><Properties>
+            <string name="Name">K</string>
+            <UDim name="TopLeftRadius"><S>0</S><O>12</O></UDim>
+            <UDim name="TopRightRadius"><S>0</S><O>12</O></UDim>
+            <UDim name="BottomLeftRadius"><S>0</S><O>0</O></UDim>
+            <UDim name="BottomRightRadius"><S>0</S><O>12</O></UDim>
+        </Properties></Item>
+        </Item></roblox>"#;
+    let path = std::env::temp_dir().join(format!("playlibre-curves-{}.rbxmx", std::process::id()));
+    std::fs::write(&path, xml).unwrap();
+    let (tree, report) = playlibre_rbx::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let gradient = find(&tree, "G");
+    let colours = curves::colour_sequence(&tree, gradient, "Color").unwrap();
+    assert_eq!(curves::colour_at(&colours, 0.5), Color3::new(0.0, 1.0, 0.0), "{report:?}");
+    // A door hinged at its edge.
+    let hinge = tree.get_extra(find(&tree, "Door"), "PivotOffset").unwrap().unwrap();
+    assert_eq!(playlibre_instance::rich_cframe(&hinge).unwrap().pos.x, -2.0);
+    let corner = find(&tree, "K");
+    let own = playlibre_script::names::CORNER_RADII.map(|n| tree.get_extra(corner, n).unwrap().is_some());
+    assert_eq!(own, [false, false, false, true]);
+}
