@@ -40,6 +40,11 @@ const BAND_MARGIN: f32 = 128.0;
 const MOST_TILES: usize = 4096;
 /// The most agent shapes kept.
 const MOST_AGENTS: usize = 16;
+const STRAIGHT: u32 = 1000;
+const DIAGONAL: u32 = 1414;
+const CLIMB: u32 = 250;
+const JUMP: u32 = 2000;
+const SAMPLE: f32 = 0.5;
 
 /// What is walking: how wide and tall it is, and how high it can get up.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,13 +56,14 @@ pub struct Agent {
     pub step: f32,
     /// The highest it can jump up, or 0 if it can't.
     pub jump: f32,
+    pub spacing: f32,
 }
 
 impl Default for Agent {
     /// A character's size: two studs wide, five tall, stepping 0.6 and
     /// jumping about 4.5 studs up.
     fn default() -> Self {
-        Self { radius: 1.0, height: 5.0, step: 0.6, jump: 4.5 }
+        Self { radius: 1.0, height: 5.0, step: 0.6, jump: 4.5, spacing: f32::INFINITY }
     }
 }
 
@@ -106,8 +112,8 @@ impl World {
             }
             let index = parts.len();
             parts.push((part, region, low, high));
-            let (x0, z0) = bucket_of(low.x, low.z);
-            let (x1, z1) = bucket_of(high.x, high.z);
+            let (x0, z0) = bucket_of(low.x.max(lo.x), low.z.max(lo.z));
+            let (x1, z1) = bucket_of(high.x.min(hi.x), high.z.min(hi.z));
             // A part over more than a few thousand patches (a map-sized
             // floor) is checked everywhere instead.
             let patches =
@@ -342,6 +348,33 @@ impl Mesh {
         self.tiles.get_mut(&key).expect("the tile was just baked")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn tile_round(
+        &mut self,
+        tree: &InstanceTree,
+        near: Near,
+        last: &mut TileKey,
+        x: f32,
+        y: f32,
+        z: f32,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+    ) -> &World {
+        let side = agent.radius + 0.1;
+        let covers = |t: &Tile| {
+            x - side >= t.lo.x
+                && x + side <= t.hi.x
+                && z - side >= t.lo.z
+                && z + side <= t.hi.z
+                && y - MAX_DROP >= t.lo.y
+                && y + agent.height + agent.jump <= t.hi.y
+        };
+        if !self.tiles.get(last).is_some_and(covers) {
+            *last = tile_of(cell(x), cell(z), y);
+        }
+        &self.tile(tree, near, *last, agent, keep).world
+    }
+
     fn forget(&mut self, area: (Vec3, Vec3)) {
         self.tiles.retain(|_, tile| !overlaps((tile.lo, tile.hi), area));
     }
@@ -378,22 +411,24 @@ impl Mesh {
         }
 
         let first: Node = (sx, sz, level(start_ground));
-        // The length of the way there over open ground: straight and diagonal
-        // steps, as the search takes them.
+        let goal_level = level(goal_ground);
         let guess = |n: Node| {
-            let (dx, dz) = (((n.0 - gx).abs()) as f32 * CELL, ((n.1 - gz).abs()) as f32 * CELL);
-            dx.max(dz)
-                + (std::f32::consts::SQRT_2 - 1.0) * dx.min(dz)
-                + (n.2 as f32 / 4.0 - goal_ground).abs()
+            let (dx, dz) = ((n.0 - gx).unsigned_abs(), (n.1 - gz).unsigned_abs());
+            dx.max(dz) * STRAIGHT
+                + dx.min(dz) * (DIAGONAL - STRAIGHT)
+                + (goal_level - n.2).max(0) as u32 * CLIMB
         };
         let mut open = BinaryHeap::new();
-        let mut cost: HashMap<Node, f32> = HashMap::new();
+        let mut cost: HashMap<Node, u32> = HashMap::new();
         let mut came: HashMap<Node, (Node, bool)> = HashMap::new();
-        cost.insert(first, 0.0);
-        open.push(Open { guess: guess(first), cost: 0.0, node: first });
+        cost.insert(first, 0);
+        open.push(Open { guess: guess(first), cost: 0, node: first });
         let mut visits = 0;
         let mut end = None;
-        while let Some(Open { node, .. }) = open.pop() {
+        while let Some(Open { node, cost: here, .. }) = open.pop() {
+            if cost.get(&node).is_some_and(|c| *c < here) {
+                continue;
+            }
             if node.0 == gx && node.1 == gz && (node.2 as f32 / 4.0 - goal_ground).abs() <= agent.step + 0.3 {
                 end = Some(node);
                 break;
@@ -402,7 +437,6 @@ impl Mesh {
             if visits > MAX_VISITS {
                 return None;
             }
-            let here = cost[&node];
             let tile = self.tile(tree, near, tile_of(node.0, node.1, node.2 as f32 / 4.0), &agent, keep);
             let mut step_to = |dx: i32, dz: i32| -> Landing {
                 let (nx, nz) = (node.0 + dx, node.1 + dz);
@@ -411,28 +445,36 @@ impl Mesh {
                 }
                 tile.step(&ground, &agent, node, dx, dz)
             };
+            let sides = [step_to(1, 0), step_to(-1, 0), step_to(0, 1), step_to(0, -1)];
+            let side = |dx: i32, dz: i32| match (dx, dz) {
+                (1, 0) => sides[0],
+                (-1, 0) => sides[1],
+                (0, 1) => sides[2],
+                _ => sides[3],
+            };
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let diagonal = dx != 0 && dz != 0;
                 // No cutting corners: a diagonal needs both sides clear.
-                if dx != 0 && dz != 0 && (step_to(dx, 0).is_none() || step_to(0, dz).is_none()) {
+                if diagonal && (side(dx, 0).is_none() || side(0, dz).is_none()) {
                     continue;
                 }
                 // Next to a ledge there's no room to stand right under its
                 // edge, so a jump up it can start a cell or two back.
-                let mut found = step_to(dx, dz);
-                let mut leap = 1;
-                if found.is_none() && (dx == 0 || dz == 0) {
+                let mut found = if diagonal { step_to(dx, dz) } else { side(dx, dz) };
+                let mut leap: u32 = 1;
+                if found.is_none() && !diagonal {
                     for k in 2..=3 {
                         found = step_to(dx * k, dz * k);
                         if found.is_some() {
-                            leap = k;
+                            leap = k as u32;
                             break;
                         }
                     }
                 }
                 let Some((next, jump)) = found else { continue };
-                let length = if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { leap as f32 } * CELL;
-                let climb = (next.2 - node.2).max(0) as f32 / 4.0;
-                let total = here + length + climb + if jump { 2.0 } else { 0.0 };
+                let length = if diagonal { DIAGONAL } else { leap * STRAIGHT };
+                let climb = (next.2 - node.2).max(0) as u32 * CLIMB;
+                let total = here + length + climb + if jump { JUMP } else { 0 };
                 if cost.get(&next).is_none_or(|c| total < *c) {
                     cost.insert(next, total);
                     came.insert(next, (node, jump));
@@ -451,8 +493,7 @@ impl Mesh {
         }
         nodes.reverse();
         let point = |n: Node| Vec3::new(middle(n.0), n.2 as f32 / 4.0, middle(n.1));
-        let mut waypoints =
-            vec![Waypoint { position: Vec3::new(start.x, start_ground, start.z), jump: false }];
+        let mut corners = vec![Waypoint { position: Vec3::new(start.x, start_ground, start.z), jump: false }];
         for i in 1..nodes.len() {
             let (node, jump) = nodes[i];
             let last = i + 1 == nodes.len();
@@ -461,21 +502,127 @@ impl Mesh {
                 (b.0 - a.0, b.1 - a.1) != (c.0 - b.0, c.1 - b.1) || nodes[i + 1].1 || (c.2 != b.2)
             };
             if last {
-                waypoints.push(Waypoint { position: Vec3::new(goal.x, goal_ground, goal.z), jump });
+                corners.push(Waypoint { position: Vec3::new(goal.x, goal_ground, goal.z), jump });
             } else if jump || turns {
-                waypoints.push(Waypoint { position: point(node), jump });
+                corners.push(Waypoint { position: point(node), jump });
             }
         }
-        Some(waypoints)
+        let corners = self.straighten(tree, near, &ground, &agent, keep, &corners);
+        Some(self.spread(tree, near, &ground, &agent, keep, &corners))
+    }
+
+    fn straighten(
+        &mut self,
+        tree: &InstanceTree,
+        near: Near,
+        ground: &Ground,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+        corners: &[Waypoint],
+    ) -> Vec<Waypoint> {
+        let mut out = vec![corners[0]];
+        let mut from = 0;
+        let mut i = 1;
+        while i < corners.len() {
+            let mut to = i;
+            if !corners[i].jump {
+                for j in i + 1..corners.len() {
+                    if corners[j].jump
+                        || !self.walkable(
+                            tree,
+                            near,
+                            ground,
+                            agent,
+                            keep,
+                            corners[from].position,
+                            corners[j].position,
+                        )
+                    {
+                        break;
+                    }
+                    to = j;
+                }
+            }
+            out.push(corners[to]);
+            from = to;
+            i = to + 1;
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walkable(
+        &mut self,
+        tree: &InstanceTree,
+        near: Near,
+        ground: &Ground,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+        from: Vec3,
+        to: Vec3,
+    ) -> bool {
+        let (dx, dz) = (to.x - from.x, to.z - from.z);
+        let samples = ((dx * dx + dz * dz).sqrt() / SAMPLE).ceil().max(1.0) as usize;
+        let mut y = from.y;
+        let mut last = tile_of(cell(from.x), cell(from.z), y);
+        for i in 1..=samples {
+            let t = i as f32 / samples as f32;
+            let (x, z) = (from.x + dx * t, from.z + dz * t);
+            let world = self.tile_round(tree, near, &mut last, x, y, z, agent, keep);
+            let Some(floor) = world.ground(ground, x, z, y + agent.step + 0.05, 2.0 * agent.step + 0.1)
+            else {
+                return false;
+            };
+            if !world.room(ground, x, floor, z, agent) {
+                return false;
+            }
+            y = floor;
+        }
+        (y - to.y).abs() <= agent.step + 0.05
+    }
+
+    fn spread(
+        &mut self,
+        tree: &InstanceTree,
+        near: Near,
+        ground: &Ground,
+        agent: &Agent,
+        keep: &dyn Fn(InstanceId) -> bool,
+        corners: &[Waypoint],
+    ) -> Vec<Waypoint> {
+        if !(agent.spacing > 0.0 && agent.spacing.is_finite()) {
+            return corners.to_vec();
+        }
+        let mut out = vec![corners[0]];
+        for pair in corners.windows(2) {
+            let (a, b) = (pair[0].position, pair[1].position);
+            let (dx, dz) = (b.x - a.x, b.z - a.z);
+            let parts = ((dx * dx + dz * dz).sqrt() / agent.spacing).ceil() as usize;
+            if !pair[1].jump && parts > 1 {
+                let mut y = a.y;
+                let mut last = tile_of(cell(a.x), cell(a.z), y);
+                for i in 1..parts {
+                    let t = i as f32 / parts as f32;
+                    let (x, z) = (a.x + dx * t, a.z + dz * t);
+                    let world = self.tile_round(tree, near, &mut last, x, y, z, agent, keep);
+                    y = world
+                        .ground(ground, x, z, y + agent.step + 0.05, 2.0 * agent.step + 0.1)
+                        .unwrap_or(a.y + (b.y - a.y) * t);
+                    out.push(Waypoint { position: Vec3::new(x, y, z), jump: false });
+                }
+            }
+            out.push(pair[1]);
+        }
+        out
     }
 }
 
 #[derive(PartialEq)]
 struct Open {
-    guess: f32,
+    guess: u32,
     /// The cost so far: of equal guesses, the one furthest along goes first
     /// (on open ground that heads straight for the goal).
-    cost: f32,
+    cost: u32,
     node: Node,
 }
 
@@ -483,7 +630,7 @@ impl Eq for Open {}
 
 impl Ord for Open {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.guess.total_cmp(&self.guess).then(self.cost.total_cmp(&other.cost))
+        other.guess.cmp(&self.guess).then(self.cost.cmp(&other.cost))
     }
 }
 
@@ -782,6 +929,35 @@ mod tests {
         let mut tree = floor();
         block(&mut tree, [0.0, -5.0, 0.0], [1.0e30, 1.0, 1.0e30]);
         assert!(path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).is_some());
+    }
+
+    #[test]
+    fn walks_straight_at_any_angle() {
+        let tree = floor();
+        let way = path(&tree, [-30.0, 2.0, -20.0], [35.0, 2.0, 7.0]).unwrap();
+        assert_eq!(way.len(), 2, "{way:?}");
+    }
+
+    #[test]
+    fn spacing_adds_waypoints_along_the_way() {
+        let tree = floor();
+        let agent = Agent { spacing: 4.0, ..Agent::default() };
+        let way =
+            find_path(&tree, Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0), agent, |_| true).unwrap();
+        assert_eq!(way.len(), 6, "{way:?}");
+        for pair in way.windows(2) {
+            assert!((pair[1].position - pair[0].position).length() <= 4.01, "{way:?}");
+            assert!(pair[1].position.y.abs() < 0.01, "{way:?}");
+        }
+    }
+
+    #[test]
+    fn corners_are_cut_only_where_there_is_room() {
+        let mut tree = floor();
+        block(&mut tree, [10.0, 5.0, -4.0], [1.0, 10.0, 30.0]);
+        let way = path(&tree, [0.0, 2.0, 0.0], [20.0, 2.0, 0.0]).unwrap();
+        assert_eq!(way.len(), 4, "{way:?}");
+        assert!(way[1..3].iter().all(|w| w.position.z > 11.5 && w.position.z < 13.0), "{way:?}");
     }
 
     #[test]

@@ -632,6 +632,7 @@ pub mod pathfinding {
     pub const AGENT_RADIUS: &str = "AgentRadius";
     pub const AGENT_HEIGHT: &str = "AgentHeight";
     pub const AGENT_CAN_JUMP: &str = "AgentCanJump";
+    pub const WAYPOINT_SPACING: &str = "WaypointSpacing";
     pub const PATH_TYPE_NAME: &str = "Path";
     pub const STATUS: &str = "Status";
     pub const COMPUTE_ASYNC: &str = "ComputeAsync";

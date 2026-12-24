@@ -222,18 +222,20 @@ fn boxes_overlap(ca: Vec3, ra: Rotation, ha: Vec3, cb: Vec3, rb: Rotation, hb: V
     let b = [rb.x, rb.y, rb.z];
     let (ea, eb) = ([ha.x, ha.y, ha.z], [hb.x, hb.y, hb.z]);
     let gap = cb - ca;
-    let separates = |axis: Vec3| {
-        let length = axis.length();
-        if length < 1e-6 {
-            return false;
-        }
-        let axis = axis / length;
-        let reach =
-            |axes: &[Vec3; 3], e: &[f32; 3]| (0..3).map(|i| e[i] * axes[i].dot(axis).abs()).sum::<f32>();
+    let apart = |axis: Vec3| {
+        let reach = |axes: &[Vec3; 3], e: &[f32; 3]| {
+            e[0] * axes[0].dot(axis).abs() + e[1] * axes[1].dot(axis).abs() + e[2] * axes[2].dot(axis).abs()
+        };
         gap.dot(axis).abs() > reach(&a, &ea) + reach(&b, &eb) + 1e-4
     };
-    let crossed = a.into_iter().flat_map(|i| b.into_iter().map(move |j| i.cross(j)));
-    !a.into_iter().chain(b).chain(crossed).any(separates)
+    let separates = |axis: Vec3| {
+        let length = axis.length();
+        length >= 1e-6 && apart(axis / length)
+    };
+    if a.into_iter().chain(b).any(apart) {
+        return false;
+    }
+    ra == rb || !a.into_iter().flat_map(|i| b.into_iter().map(move |j| i.cross(j))).any(separates)
 }
 
 /// Every part in the workspace that `keep` accepts and that overlaps
@@ -1203,17 +1205,27 @@ impl PartIndex {
 
     /// The parts that might be in the box from `lo` to `hi`.
     pub fn near_box(&self, lo: Vec3, hi: Vec3) -> Vec<InstanceId> {
+        let (mut out, huge) = self.gather(lo, hi);
+        if index_cell(lo) != index_cell(hi) {
+            out[huge..].sort_unstable_by_key(|id| id.to_bits());
+            out.dedup();
+        }
+        out
+    }
+
+    fn gather(&self, lo: Vec3, hi: Vec3) -> (Vec<InstanceId>, usize) {
         let (a, b) = (index_cell(lo), index_cell(hi));
         let count = (i64::from(b.0) - i64::from(a.0) + 1)
             .saturating_mul(i64::from(b.1) - i64::from(a.1) + 1)
             .saturating_mul(i64::from(b.2) - i64::from(a.2) + 1);
         let mut out: Vec<InstanceId> = self.huge.iter().copied().collect();
+        let huge = out.len();
         if count > 4096 {
             // A very big box: every part is a candidate.
             out.extend(self.placed.in_cells());
-            return out;
+            let all = out.len();
+            return (out, all);
         }
-        let huge = out.len();
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
                 for z in a.2..=b.2 {
@@ -1223,11 +1235,7 @@ impl PartIndex {
                 }
             }
         }
-        if a != b {
-            out[huge..].sort_unstable_by_key(|id| id.to_bits());
-            out.dedup();
-        }
-        out
+        (out, huge)
     }
 
     /// The parts that might be in any of the boxes (each `(lo, hi)`), each
@@ -1493,10 +1501,10 @@ pub fn raycast_indexed(
     best
 }
 
-/// [`raycast_indexed`] for a script's ray: `quick` is asked before anything
-/// else, so parts no ray can hit cost next to nothing, and `keep`, which may
-/// look through everything a part is in, only about a part that would be the
-/// nearest hit.
+/// [`raycast_indexed`] for a script's ray, with an index that is up to
+/// date: `quick` is asked before anything else, so parts no ray can hit cost
+/// next to nothing, and `keep`, which may look through everything a part is
+/// in, only about a part that would be the nearest hit.
 pub fn raycast_filtered(
     tree: &InstanceTree,
     index: &PartIndex,
@@ -1511,19 +1519,11 @@ pub fn raycast_filtered(
     }
     let dir = direction / reach;
     let mut best: Option<RayHit> = None;
-    index.visit_ray(origin, dir, reach, |part, entered| {
+    index.visit_ray_close(origin, dir, reach, |part, entered| {
         if best.is_some_and(|b| b.distance < entered) {
             return false;
         }
         if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) || !quick(part) {
-            return true;
-        }
-        let (Some(middle), Some(size)) =
-            (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Size))
-        else {
-            return true;
-        };
-        if misses_ball(middle - origin, size.dot(size) * 0.25, dir) {
             return true;
         }
         let Some((t, normal)) = ray_part(tree, part, origin, dir) else { return true };
@@ -1542,13 +1542,8 @@ pub fn raycast_filtered(
 }
 
 /// Whether a part, however it is turned, might reach `region` (with bounds `lo` to `hi`).
-fn near_region(tree: &InstanceTree, part: InstanceId, region: Region, lo: Vec3, hi: Vec3) -> bool {
-    let (Some(pos), Some(size)) =
-        (tree.get_vec3(part, Property::Position), tree.get_vec3(part, Property::Size))
-    else {
-        return false;
-    };
-    let radius = size.length() * 0.5;
+fn near_region(spot: &Spot, region: Region, lo: Vec3, hi: Vec3) -> bool {
+    let (pos, radius) = (spot.middle, spot.reach);
     let gap = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
     let (gap, reach) = match region {
         Region::Ball { center, radius: ball } => ((pos - center).length(), radius + ball),
@@ -1561,7 +1556,7 @@ fn near_region(tree: &InstanceTree, part: InstanceId, region: Region, lo: Vec3, 
     !apart
 }
 
-/// [`parts_in`] with an index of where the parts are.
+/// [`parts_in`] with an index of where the parts are, up to date.
 pub fn parts_in_indexed(
     tree: &InstanceTree,
     index: &PartIndex,
@@ -1570,10 +1565,10 @@ pub fn parts_in_indexed(
     keep: impl Fn(InstanceId) -> bool,
 ) -> Vec<InstanceId> {
     let (lo, hi) = region.bounds();
-    let mut candidates = index.near_box(lo, hi);
-    candidates.retain(|part| near_region(tree, *part, region, lo, hi));
+    let (mut candidates, _) = index.gather(lo, hi);
+    candidates.retain(|part| index.placed.get(*part).is_some_and(|spot| near_region(spot, region, lo, hi)));
     // In the tree's order, as without the index.
-    candidates.sort_unstable_by_key(|id| (id.to_bits() as u32, id.to_bits()));
+    candidates.sort_unstable_by_key(|id| id.to_bits() as u32);
     candidates.dedup();
     let mut found = Vec::new();
     for part in candidates {

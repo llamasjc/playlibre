@@ -12,6 +12,8 @@ fn runtime_err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(message.into())
 }
 
+const SPACING: f32 = 4.0;
+
 pub(crate) struct PathfindingService;
 
 impl UserData for PathfindingService {
@@ -22,7 +24,7 @@ impl UserData for PathfindingService {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "PathfindingService");
         methods.add_method(names::CREATE_PATH, |_, _, params: Option<Table>| {
-            let mut agent = Agent::default();
+            let mut agent = Agent { spacing: SPACING, ..Agent::default() };
             if let Some(params) = params {
                 if let Some(r) = params.get::<Option<f32>>(names::AGENT_RADIUS)? {
                     agent.radius = r.clamp(0.25, 20.0);
@@ -32,6 +34,9 @@ impl UserData for PathfindingService {
                 }
                 if params.get::<Option<bool>>(names::AGENT_CAN_JUMP)? == Some(false) {
                     agent.jump = 0.0;
+                }
+                if let Some(s) = params.get::<Option<f32>>(names::WAYPOINT_SPACING)? {
+                    agent.spacing = if s > 0.0 { s.max(0.5) } else { SPACING };
                 }
             }
             Ok(Path { agent, status: PathStatus::NoPath, waypoints: Vec::new() })

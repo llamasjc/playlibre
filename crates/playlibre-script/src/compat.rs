@@ -204,7 +204,7 @@ fn find_part_on_ray(lua: &Lua, ray: &Value, listed: Vec<InstanceId>, only: bool)
         let inside = |part: InstanceId| {
             listed.iter().any(|f| *f == part || tree.is_descendant_of(part, *f).unwrap_or(false))
         };
-        geometry::raycast_indexed(
+        geometry::raycast_close(
             &tree,
             &crate::bindings::part_index(host, &tree),
             ray.origin,

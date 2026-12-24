@@ -450,7 +450,7 @@ fn mouse_hit(lua: &Lua) -> Option<(crate::MouseRay, Vec3, Option<InstanceId>)> {
     let character = local_character(lua);
     let host = host(lua);
     let tree = host.tree.borrow();
-    let hit = geometry::raycast_indexed(
+    let hit = geometry::raycast_close(
         &tree,
         &crate::bindings::part_index(host, &tree),
         ray.origin,
