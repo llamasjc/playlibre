@@ -66,11 +66,12 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 14: the sound service (and the sounds and sound groups in it) is shared.
 /// 15: spot lights have `Face`; surface lights have their own settings.
 /// 16: parts fall to -500 by default, and anchored parts can be conveyors.
-pub const PROTOCOL: u64 = 16;
+pub const PROTOCOL: u64 = 17;
 /// Messages longer than this many bytes are sent compressed.
 pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
 const QUICK: flate2::Compression = flate2::Compression::new(2);
+const WORLD: flate2::Compression = flate2::Compression::new(6);
 /// The first byte of a compressed message, followed by the deflated
 /// message's length (four bytes, little-endian) and the deflated message.
 const PACKED: u8 = 0x01;
@@ -1037,9 +1038,13 @@ fn encode(message: &Json) -> Option<std::sync::Arc<[u8]>> {
 
 /// A message already written out, as it goes on the wire.
 pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
-    match (line.len() > COMPRESS_OVER).then(|| pack(&line)).flatten() {
-        Some(packed) => packed.into(),
-        None => line.into(),
+    encode_with(line, QUICK)
+}
+
+fn encode_with(line: Vec<u8>, level: flate2::Compression) -> std::sync::Arc<[u8]> {
+    match (line.len() > COMPRESS_OVER).then(|| deflate_with(&line, level)).flatten() {
+        Some(packed) if packed.len() < line.len() => packed.into(),
+        _ => line.into(),
     }
 }
 
@@ -1050,10 +1055,14 @@ pub(crate) fn pack(line: &[u8]) -> Option<Vec<u8>> {
 
 /// `line` deflated behind a [`PACKED`] head.
 fn deflate(line: &[u8]) -> Option<Vec<u8>> {
+    deflate_with(line, QUICK)
+}
+
+fn deflate_with(line: &[u8], level: flate2::Compression) -> Option<Vec<u8>> {
     use flate2::write::DeflateEncoder;
     let mut packed = Vec::with_capacity(line.len() / 4);
     packed.extend_from_slice(&[PACKED, 0, 0, 0, 0]);
-    let mut encoder = DeflateEncoder::new(packed, QUICK);
+    let mut encoder = DeflateEncoder::new(packed, level);
     encoder.write_all(line).ok()?;
     let mut packed = encoder.finish().ok()?;
     let length = u32::try_from(packed.len() - PACKED_HEAD).ok()?;
@@ -2057,7 +2066,7 @@ pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
 }
 
 pub(crate) fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
-    let line = |ops: &[Op]| encode_line(rep_line(ops, ""));
+    let line = |ops: &[Op]| encode_with(rep_line(ops, ""), WORLD);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
     if threads < 2 || ops.len() <= share {
@@ -7330,7 +7339,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (16, 16103249109964775563),
+            (17, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

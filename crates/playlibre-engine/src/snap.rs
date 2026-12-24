@@ -10,6 +10,8 @@ const HALF_TURN: i64 = 18_000;
 const REACH: u64 = 64;
 const KEEP: u64 = 2 * REACH;
 const SENT: usize = 256;
+const NEW_GENERATION: u8 = 1 << 6;
+const NEW_BACK: u8 = 1 << 7;
 
 pub(crate) type Values = [i64; 6];
 type Part = (u64, Vec<(u64, Values)>);
@@ -84,6 +86,43 @@ fn undiff(d: [i64; 6], base: Values) -> Values {
     })
 }
 
+#[derive(Default, Clone, Copy)]
+struct Last {
+    index: u64,
+    generation: u64,
+    back: u64,
+}
+
+impl Last {
+    fn write(&self, out: &mut Vec<u8>, bits: u64, back: u64, d: [i64; 6]) {
+        out.clear();
+        let (index, generation) = (bits & 0xFFFF_FFFF, bits >> 32);
+        write_varint(out, index - self.index);
+        let mut flags = 0;
+        for (i, d) in d.iter().enumerate() {
+            if *d != 0 {
+                flags |= 1 << i;
+            }
+        }
+        if generation != self.generation {
+            flags |= NEW_GENERATION;
+        }
+        if back != self.back {
+            flags |= NEW_BACK;
+        }
+        out.push(flags);
+        if generation != self.generation {
+            write_varint(out, generation);
+        }
+        if back != self.back {
+            write_varint(out, back);
+        }
+        for d in d.into_iter().filter(|d| *d != 0) {
+            write_varint(out, zigzag(d));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Snapshots {
     acked: HashMap<u64, (u64, u64, Values)>,
@@ -106,27 +145,19 @@ impl Snapshots {
         room: Option<usize>,
     ) -> Written {
         let mut written = Written { bodies: Vec::new(), step, parts: Vec::new() };
+        let mut order: Vec<&(u64, [f32; 6])> = moves.iter().collect();
+        order.sort_unstable_by_key(|(bits, _)| bits & 0xFFFF_FFFF);
         let mut entry = Vec::with_capacity(48);
+        let mut last = Last::default();
         let mut seq = self.seq;
-        for (bits, v) in moves {
+        for (bits, v) in order {
             let Some(q) = quantize(*v) else { continue };
-            entry.clear();
-            write_varint(&mut entry, bits & 0xFFFF_FFFF);
-            write_varint(&mut entry, bits >> 32);
             let base = self.acked.get(bits).filter(|(_, at, _)| *at < step && step - at < REACH);
-            let d = match base {
-                Some((_, at, base)) => {
-                    write_varint(&mut entry, step - at);
-                    diff(q, *base)
-                }
-                None => {
-                    write_varint(&mut entry, 0);
-                    q
-                }
+            let (back, d) = match base {
+                Some((_, at, base)) => (step - at, diff(q, *base)),
+                None => (0, q),
             };
-            for d in d {
-                write_varint(&mut entry, zigzag(d));
-            }
+            last.write(&mut entry, *bits, back, d);
             let full =
                 written.bodies.last().is_none_or(|b| room.is_some_and(|room| b.len() + entry.len() > room));
             if full {
@@ -137,11 +168,14 @@ impl Snapshots {
                 body.extend_from_slice(&clock.to_le_bytes());
                 written.bodies.push(body);
                 written.parts.push((seq, Vec::new()));
+                last = Last::default();
+                last.write(&mut entry, *bits, back, d);
             }
             if let (Some(body), Some(part)) = (written.bodies.last_mut(), written.parts.last_mut()) {
                 body.extend_from_slice(&entry);
                 part.1.push((*bits, q));
             }
+            last = Last { index: bits & 0xFFFF_FFFF, generation: bits >> 32, back };
         }
         written
     }
@@ -212,15 +246,22 @@ impl Bases {
         let clock = f64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
         rest = &rest[8..];
         let mut snapshot = Snapshot { seq, step, clock, moves: Vec::new(), whole: true };
+        let mut last = Last::default();
         while !rest.is_empty() {
-            let index = read_varint(&mut rest)?;
-            let generation = read_varint(&mut rest)?;
-            let back = read_varint(&mut rest)?;
+            let index = last.index.checked_add(read_varint(&mut rest)?).filter(|i| *i <= 0xFFFF_FFFF)?;
+            let (&flags, more) = rest.split_first()?;
+            rest = more;
+            let generation =
+                if flags & NEW_GENERATION != 0 { read_varint(&mut rest)? } else { last.generation };
+            let back = if flags & NEW_BACK != 0 { read_varint(&mut rest)? } else { last.back };
             let mut d = [0i64; 6];
-            for d in &mut d {
-                *d = unzigzag(read_varint(&mut rest)?);
+            for (i, d) in d.iter_mut().enumerate() {
+                if flags & (1 << i) != 0 {
+                    *d = unzigzag(read_varint(&mut rest)?);
+                }
             }
-            let bits = (generation << 32) | (index & 0xFFFF_FFFF);
+            last = Last { index, generation, back };
+            let bits = (generation << 32) | index;
             let q = if back == 0 {
                 std::array::from_fn(|i| if i < 3 { d[i] } else { wrap(d[i]) })
             } else {
@@ -439,9 +480,9 @@ mod tests {
             write_varint(&mut huge, step);
             write_varint(&mut huge, step);
             huge.extend_from_slice(&1.0f64.to_le_bytes());
-            for n in [7, 0, back] {
-                write_varint(&mut huge, n);
-            }
+            write_varint(&mut huge, 7);
+            huge.push(0x3F | NEW_BACK);
+            write_varint(&mut huge, back);
             for _ in 0..6 {
                 write_varint(&mut huge, u64::MAX - 1);
             }
