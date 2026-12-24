@@ -769,7 +769,7 @@ fn open(args: Vec<String>) {
                     // while playing, and swipes in from an edge reach the game
                     // first (a second swipe still goes home), as in other games.
                     present_mode: present_mode(vsync()),
-                    desired_maximum_frame_latency: frame_latency(vsync()),
+                    desired_maximum_frame_latency: frame_latency(vsync(), false),
                     prefers_status_bar_hidden: MOBILE,
                     prefers_home_indicator_hidden: MOBILE,
                     preferred_screen_edges_deferring_system_gestures: if MOBILE {
@@ -1001,17 +1001,26 @@ fn present_mode(vsync: bool) -> bevy::window::PresentMode {
 /// card is still drawing the third, so each frame would have to wait for the
 /// card to finish the one before. A fourth lets the two work side by side.
 #[cfg(feature = "app")]
-fn frame_latency(vsync: bool) -> Option<std::num::NonZero<u32>> {
-    if vsync { None } else { std::num::NonZero::new(3) }
+fn frame_latency(vsync: bool, slow: bool) -> Option<std::num::NonZero<u32>> {
+    if vsync || slow { None } else { std::num::NonZero::new(3) }
 }
 
 #[cfg(feature = "app")]
-fn apply_vsync(mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>) {
+fn apply_vsync(
+    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    adapter: Option<Res<bevy::render::renderer::RenderAdapterInfo>>,
+) {
     let mode = present_mode(vsync());
+    let slow = adapter.is_some_and(|info| {
+        playlibre_engine::view::slow_card(&info.name, format!("{:?}", info.device_type) == "IntegratedGpu")
+    });
+    let latency = frame_latency(vsync(), slow);
     for mut window in &mut windows {
         if window.present_mode != mode {
             window.present_mode = mode;
-            window.desired_maximum_frame_latency = frame_latency(vsync());
+        }
+        if window.desired_maximum_frame_latency != latency {
+            window.desired_maximum_frame_latency = latency;
         }
     }
 }
