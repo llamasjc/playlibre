@@ -751,29 +751,12 @@ fn head_mesh(size: Vec3, k: f32, face: &[(usize, [f32; 3])], hats: &[Hat], near:
     let r = if near { Role::Head.bevel() * k } else { 0.0 };
     rounded_box(&mut b, size, r, &unit, &|_, _| [0.0, 0.0], &color);
 
-    let front = -size.z * 0.5;
-    let rest = Vec3::new(EYE_AT.x - HEAD_AT.x, EYE_AT.y - HEAD_AT.y, 0.0);
     for (i, c) in face {
         let side = if *i == 0 { -1.0 } else { 1.0 };
-        let middle = Vec3::new(rest.x * side, rest.y, 0.0) * k;
-        let radius = Vec2::new(EYE_SIZE.x * 0.5, EYE_SIZE.y * 0.5) * k;
-        let sides = if near { 20 } else { 6 };
-        disc(&mut b, &unit, middle, radius, front - 0.006 * k, sides, [c[0], c[1], c[2], 1.0]);
-        if near {
-            let spark = middle + Vec3::new(0.035, 0.07, 0.0) * k;
-            disc(
-                &mut b,
-                &unit,
-                spark,
-                Vec2::splat(0.042 * k),
-                front - 0.011 * k,
-                10,
-                [0.92, 0.92, 0.92, 1.0],
-            );
-        }
-    }
-    if near && let Some((_, c)) = face.first() {
-        smile(&mut b, &unit, k, front - 0.006 * k, [c[0], c[1], c[2], 1.0]);
+        let at = Vec3::new(EYE_AT.x * side, EYE_AT.y, EYE_AT.z) - Vec3::new(HEAD_AT.x, HEAD_AT.y, HEAD_AT.z);
+        let eye = Vec3::new(EYE_SIZE.x, EYE_SIZE.y, EYE_SIZE.z) * k;
+        let place = |p: Vec3, n: Vec3| unit(at * k + p, n);
+        rounded_box(&mut b, eye, 0.0, &place, &|_, _| [0.0, 0.0], &|_, _| [c[0], c[1], c[2], 1.0]);
     }
 
     for hat in hats {
@@ -794,51 +777,6 @@ fn head_mesh(size: Vec3, k: f32, face: &[(usize, [f32; 3])], hats: &[Hat], near:
         }
     }
     b.mesh()
-}
-
-fn disc(
-    b: &mut Build,
-    unit: &dyn Fn(Vec3, Vec3) -> (Vec3, Vec3),
-    at: Vec3,
-    radius: Vec2,
-    z: f32,
-    n: u32,
-    c: [f32; 4],
-) {
-    let count = n;
-    let out = Vec3::NEG_Z;
-    let (p, n) = unit(Vec3::new(at.x, at.y, z), out);
-    let middle = b.vertex(p, n, [0.0, 0.0], c);
-    for i in 0..count {
-        let a = std::f32::consts::TAU * i as f32 / count as f32;
-        let (p, n) = unit(Vec3::new(at.x + radius.x * a.cos(), at.y + radius.y * a.sin(), z), out);
-        b.vertex(p, n, [0.0, 0.0], c);
-    }
-    for i in 0..count {
-        b.triangle(middle, middle + 1 + i, middle + 1 + (i + 1) % count, n);
-    }
-}
-
-fn smile(b: &mut Build, unit: &dyn Fn(Vec3, Vec3) -> (Vec3, Vec3), k: f32, z: f32, c: [f32; 4]) {
-    const N: u32 = 12;
-    let (centre, radius, width) = (Vec2::new(0.0, -0.04) * k, 0.2 * k, 0.028 * k);
-    let first = b.pos.len() as u32;
-    for i in 0..=N {
-        let a = (-145.0 + 110.0 * i as f32 / N as f32).to_radians();
-        let dir = Vec2::new(a.cos(), a.sin());
-        let taper = 1.0 - 0.5 * ((i as f32 / N as f32) * 2.0 - 1.0).powi(2).sqrt();
-        for r in [radius - width * taper, radius + width * taper] {
-            let p = centre + dir * r;
-            let (p, n) = unit(Vec3::new(p.x, p.y, z), Vec3::NEG_Z);
-            b.vertex(p, n, [0.0, 0.0], c);
-        }
-    }
-    let out = unit(Vec3::ZERO, Vec3::NEG_Z).1;
-    for i in 0..N {
-        let at = first + i * 2;
-        b.triangle(at, at + 1, at + 3, out);
-        b.triangle(at, at + 3, at + 2, out);
-    }
 }
 
 fn sphere(
