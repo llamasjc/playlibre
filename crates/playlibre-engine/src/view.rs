@@ -2761,10 +2761,10 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether automatic draws every pixel: on a computer with a graphics
-    /// card that isn't slow.
+    /// Whether automatic draws every pixel: always, on a computer with a
+    /// graphics card.
     fn every_pixel(&self) -> bool {
-        self.auto && !self.phone && !self.software && !self.weak && !self.browser
+        self.auto && !self.phone && !self.software && !self.browser
     }
 
     /// On a phone or tablet, how many pixels the 3D view draws for each
@@ -6546,7 +6546,7 @@ mod tests {
         }
         let mut weak = GraphicsQuality::default();
         weak.weak_card();
-        assert_eq!(weak.render_share(), 0.8);
+        assert_eq!(weak.render_share(), 1.0);
         assert_eq!(GraphicsQuality::new(false, 1).render_share(), 0.5);
         let mut cpu = GraphicsQuality::default();
         cpu.software();
@@ -6768,14 +6768,14 @@ mod tests {
     }
 
     #[test]
-    fn slow_cards_draw_fewer_pixels_to_reach_sixty() {
+    fn slow_cards_lower_the_look_to_reach_sixty() {
         let mut q = GraphicsQuality { look: Some(6), ..Default::default() };
         q.weak_card();
         q.set_target(60.0);
         let mut at = 0.0;
         let mut sixty_at = None;
         while at < 600.0 {
-            let (busy, dt) = on_slow_card(&q, 0.045);
+            let (busy, dt) = on_slow_card(&q, 0.035);
             q.set_busy(busy);
             q.frame(dt);
             at += dt;
@@ -6787,7 +6787,7 @@ mod tests {
         }
         assert!(sixty_at.is_some_and(|t| t < 10.0), "{sixty_at:?}");
         assert!(q.smoothing() && !q.cannot_keep_up());
-        assert!(q.render_share() < 0.8);
+        assert_eq!(q.render_share(), 1.0);
     }
 
     #[test]
