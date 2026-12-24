@@ -3232,6 +3232,13 @@ impl Replicator {
             }
             true
         });
+        for (property, value) in tree.turned_for_others(id) {
+            let value = PropertyValue::Vec3(value);
+            if old.kept.get(property) != Some(&value) {
+                w.prop(class, property, &value, code);
+                old.kept.put(property, value);
+            }
+        }
         if held {
             old.revision = 0;
             self.hold(id);

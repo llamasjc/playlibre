@@ -234,11 +234,7 @@ impl Kept {
         for ((pos, turn), shared) in JOINT_HALVES.into_iter().zip(turned.shared) {
             let Some(shared) = shared else { continue };
             for (property, value) in [(pos, shared.0), (turn, shared.1)] {
-                let slot = crate::tree::prop_slot(self.class, property);
-                if let Some((slot, start)) = slot.and_then(|s| Some((s, starting_props(self.class).get(s)?)))
-                {
-                    self.values.store(slot, PropertyValue::Vec3(value), start);
-                }
+                self.put(property, PropertyValue::Vec3(value));
             }
         }
         if turned.transform {
@@ -248,6 +244,13 @@ impl Kept {
             }
         }
         self
+    }
+
+    pub fn put(&mut self, property: Property, value: PropertyValue) {
+        let slot = crate::tree::prop_slot(self.class, property);
+        if let Some((slot, start)) = slot.and_then(|s| Some((s, starting_props(self.class).get(s)?))) {
+            self.values.store(slot, value, start);
+        }
     }
 
     pub fn attributes(&self) -> &NamedValues {

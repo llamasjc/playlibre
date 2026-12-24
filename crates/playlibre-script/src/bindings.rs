@@ -901,7 +901,7 @@ pub(crate) fn turns_here(
     if host.net.borrow().role != crate::net::NetRole::Server {
         return None;
     }
-    let here = side_of(host, tree)? == Side::Client;
+    let here = side_of(host, tree) == Some(Side::Client);
     let mut over = tree.parent(joint).ok()?;
     while let Some(id) = over {
         if tree.find_first_child_of_class(id, ClassKind::Humanoid).ok()?.is_some() {

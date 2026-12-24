@@ -1477,6 +1477,17 @@ impl InstanceTree {
             .any(|((pos, turn), shared)| shared.is_some() && (property == *pos || property == *turn))
     }
 
+    /// What the others are to have where that is so.
+    pub fn turned_for_others(&self, id: InstanceId) -> impl Iterator<Item = (Property, Vec3)> {
+        let turned = self.data(id).ok().and_then(|data| data.rare().turned.as_ref());
+        let shared = turned.map_or([None; 2], |t| t.shared);
+        crate::kept::JOINT_HALVES
+            .into_iter()
+            .zip(shared)
+            .filter_map(|((pos, turn), shared)| shared.map(|s| [(pos, s.0), (turn, s.1)]))
+            .flatten()
+    }
+
     /// Whether the same goes for its `Transform`.
     pub fn transformed_here(&self, id: InstanceId) -> bool {
         self.data(id).is_ok_and(|data| data.rare().turned.as_ref().is_some_and(|t| t.transform))

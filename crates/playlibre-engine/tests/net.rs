@@ -1416,6 +1416,73 @@ fn a_tool_a_joined_players_script_welds_into_the_hand_shows_there() {
     assert!((head - handle).length() < 1.4, "the head is at {head:?}, the handle at {handle:?}");
 }
 
+/// Every computer's own script leans every player: the host's lean isn't
+/// added to the joined player's, but what the server sets still arrives.
+#[test]
+fn local_poses_do_not_add_up_across_computers() {
+    let mut tree = InstanceTree::new();
+    block(&mut tree, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(100.0, 1.0, 100.0));
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let source = r#"
+        local Players, t, base, set = game:GetService("Players"), 0, {}, {}
+        game:GetService("RunService").Stepped:Connect(function(_, dt)
+            t += dt
+            for _, p in Players:GetPlayers() do
+                local root = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                local j = root and root:FindFirstChild("RootJoint")
+                if not j then continue end
+                local now = j.C0
+                if not set[j] or not now:FuzzyEq(set[j], 1e-4) then base[j] = now end
+                set[j] = base[j] * CFrame.Angles(math.rad(30 + 5 * math.sin(t * 7)), 0, 0)
+                j.C0 = set[j]
+            end
+        end)
+    "#;
+    code(&mut tree, ClassKind::LocalScript, starter, "Lean", source);
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| g.character().is_some());
+    let leans = |s: &PlaySession| -> Vec<f32> {
+        let tree = s.runtime().tree().borrow();
+        let players = tree.service(ClassKind::Players).unwrap();
+        tree.children(players)
+            .unwrap()
+            .iter()
+            .filter_map(|p| tree.get_ref(*p, Property::Character))
+            .filter_map(|model| tree.find_first_child(model, "Torso").ok().flatten())
+            .map(|torso| {
+                let turn = tree.get_vec3(torso, Property::Orientation).unwrap();
+                playlibre_instance::Rotation::from_orientation(turn).y.y.acos().to_degrees()
+            })
+            .collect()
+    };
+    let watch = |host: &mut PlaySession, guest: &mut PlaySession, least: f32, most: f32| {
+        for i in 0..120 {
+            host.step(DT, CharacterInput::default());
+            guest.step(DT, CharacterInput::default());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if i < 60 {
+                continue;
+            }
+            for s in [&*host, &*guest] {
+                let leans = leans(s);
+                assert_eq!(leans.len(), 2);
+                assert!(leans.iter().all(|l| (least..most).contains(l)), "{leans:?}");
+            }
+        }
+    };
+    watch(&mut host, &mut guest, 24.0, 36.0);
+    let turn = "for _, p in game.Players:GetPlayers() do
+        local j = p.Character.HumanoidRootPart.RootJoint
+        j.C0 = CFrame.new(j.C0.Position) * CFrame.Angles(math.rad(-70), 0, math.rad(180))
+    end";
+    host.runtime().run("Server", turn).unwrap();
+    watch(&mut host, &mut guest, 0.0, 16.0);
+}
+
 /// A joined player's script swings the arm holding a welded pickaxe: the
 /// pickaxe stays in the hand on every frame, not a frame behind it.
 #[test]
