@@ -2913,7 +2913,7 @@ fn split_mesh(mesh: &mut egui::Mesh, side: impl Fn(Pos2) -> f32) {
     let crosses = |a: f32, b: f32| a.min(b) < -1e-4 && a.max(b) > 1e-4;
     let whole = std::mem::take(&mut mesh.indices);
     let mut indices = Vec::with_capacity(whole.len());
-    for t in whole.chunks_exact(3) {
+    for t in whole.as_chunks::<3>().0 {
         let s = [0, 1, 2].map(|i| sides[t[i] as usize]);
         if !(crosses(s[0], s[1]) || crosses(s[1], s[2]) || crosses(s[2], s[0])) {
             indices.extend_from_slice(t);
@@ -3868,13 +3868,15 @@ mod tests {
         let mut mesh = egui::Mesh::default();
         mesh.add_colored_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(10.0, 10.0)), egui::Color32::WHITE);
         split_mesh(&mut mesh, |p| p.x - 4.0);
-        for t in mesh.indices.chunks_exact(3) {
+        for t in mesh.indices.as_chunks::<3>().0 {
             let xs = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize].pos.x);
             assert!(xs.iter().all(|x| *x <= 4.001) || xs.iter().all(|x| *x >= 3.999), "{xs:?}");
         }
         let area: f32 = mesh
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|t| {
                 let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize].pos);
                 ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() / 2.0

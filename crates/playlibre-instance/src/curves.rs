@@ -21,7 +21,7 @@ fn kept_points<const N: usize>(tree: &InstanceTree, id: InstanceId, key: &str, k
         return Vec::new();
     };
     let numbers: Vec<f32> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
-    let mut points: Vec<[f32; N]> = numbers.chunks_exact(N).filter_map(|c| c.try_into().ok()).collect();
+    let mut points: Vec<[f32; N]> = numbers.as_chunks::<N>().0.to_vec();
     if points.len() < 2 || points.iter().flatten().any(|n| !n.is_finite()) {
         return Vec::new();
     }

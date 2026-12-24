@@ -61,14 +61,14 @@ pub fn sequence_key(name: &str) -> String {
 /// A NumberSequence kept as text: its (time, value) points.
 pub fn number_sequence(value: &PropertyValue) -> Option<Vec<(f32, f32)>> {
     let n = rich_numbers(value, "NumberSequence")?;
-    let points: Vec<_> = n.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let points: Vec<_> = n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
     (!points.is_empty() && n.iter().all(|v| v.is_finite())).then_some(points)
 }
 
 /// A ColorSequence kept as text: its (time, colour) points.
 pub fn color_sequence(value: &PropertyValue) -> Option<Vec<(f32, Color3)>> {
     let n = rich_numbers(value, "ColorSequence")?;
-    let points: Vec<_> = n.chunks_exact(4).map(|p| (p[0], Color3::new(p[1], p[2], p[3]))).collect();
+    let points: Vec<_> = n.as_chunks::<4>().0.iter().map(|p| (p[0], Color3::new(p[1], p[2], p[3]))).collect();
     (!points.is_empty() && n.iter().all(|v| v.is_finite())).then_some(points)
 }
 

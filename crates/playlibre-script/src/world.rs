@@ -1023,7 +1023,7 @@ pub(crate) fn set_grounds(lua: &Lua, grounds: HashMap<InstanceId, Vec3>) {
 
 /// How fast what `part` stands on carries it along.
 pub(crate) fn ground_of(lua: &Lua, part: InstanceId) -> Vec3 {
-    ground_in(&host(lua), part)
+    ground_in(host(lua), part)
 }
 
 pub(crate) fn ground_in(host: &Host, part: InstanceId) -> Vec3 {
