@@ -124,7 +124,7 @@ impl Paint {
 }
 
 #[derive(Resource, Default)]
-struct Sprites {
+pub(crate) struct Sprites {
     texels: Vec<Texel>,
     data: Handle<Image>,
     rows: u32,
@@ -153,7 +153,7 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(Render, upload.in_set(RenderSystems::PrepareResources));
 }
 
-fn start(mut sprites: ResMut<Sprites>) {
+pub(crate) fn start(mut sprites: ResMut<Sprites>) {
     let sprites = &mut *sprites;
     sprites.texels.clear();
     sprites.fresh = true;

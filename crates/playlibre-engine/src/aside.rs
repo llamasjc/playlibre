@@ -6,8 +6,9 @@
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, channel};
+
+use web_time::{Duration, Instant};
 
 use bevy::platform::cell::SyncCell;
 
@@ -51,6 +52,24 @@ pub fn set_setup(make: fn() -> Setup) {
     let _ = SETUP.set(make);
 }
 
+/// How long a thread stays awake for what it waits for.
+const AWAKE: Duration = Duration::from_millis(1);
+
+/// Waits for the next message. Falling asleep and being woken again takes a
+/// good part of a millisecond on some computers, longer than most waits here,
+/// so at first this only lets other threads go ahead.
+fn receive<T>(from: &Receiver<T>) -> Result<T, RecvError> {
+    let began = Instant::now();
+    loop {
+        match from.try_recv() {
+            Ok(it) => return Ok(it),
+            Err(TryRecvError::Disconnected) => return Err(RecvError),
+            Err(TryRecvError::Empty) if began.elapsed() > AWAKE => return from.recv(),
+            Err(TryRecvError::Empty) => std::thread::yield_now(),
+        }
+    }
+}
+
 fn thread() -> Option<&'static Sender<Job>> {
     static THREAD: OnceLock<Option<Sender<Job>>> = OnceLock::new();
     THREAD
@@ -60,7 +79,7 @@ fn thread() -> Option<&'static Sender<Job>> {
                 .name("game step".into())
                 .stack_size(STACK)
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    while let Ok(job) = receive(&rx) {
                         run(job);
                     }
                 })
@@ -136,7 +155,7 @@ impl Away {
     pub fn take(&mut self, wait: Option<Duration>) -> Option<(EngineState, f32)> {
         let done = self.done.get().as_ref()?;
         let done = match wait {
-            None => done.recv().expect("the game step thread"),
+            None => receive(done).expect("the game step thread"),
             Some(wait) => match done.recv_timeout(wait) {
                 Ok(done) => done,
                 Err(RecvTimeoutError::Timeout) => return None,

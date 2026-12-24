@@ -66,6 +66,8 @@ pub mod npc;
 pub mod occlusion;
 #[cfg(feature = "view")]
 pub mod offload;
+#[cfg(all(feature = "view", not(target_arch = "wasm32")))]
+pub mod overlap;
 mod own;
 #[cfg(feature = "view")]
 mod part_changes;

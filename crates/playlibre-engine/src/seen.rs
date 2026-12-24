@@ -504,6 +504,13 @@ pub fn add_beside(app: &mut App) -> bool {
     true
 }
 
+fn look_beside_ui(world: &mut World) {
+    world.run_schedule(Beside);
+}
+
+/// Where a frame can stop: the UI is drawn (see `overlap.rs`).
+fn ui_is_drawn(_: &mut World) {}
+
 fn look_beside(app: &mut App) {
     let _ = app.remove_systems_in_set(PostUpdate, crate::occlusion::cull, RemoveSystemsOnly);
     app.add_systems(
@@ -519,7 +526,8 @@ fn look_beside(app: &mut App) {
     )
     .add_systems(
         PostUpdate,
-        (|world: &mut World| world.run_schedule(Beside))
+        (look_beside_ui, ui_is_drawn)
+            .chain()
             .in_set(VisibilitySystems::CheckVisibility)
             .after(check_visibility_ranges)
             .after(SimulationLightSystems::UpdateDirectionalLightCascades)

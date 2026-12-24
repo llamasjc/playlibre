@@ -1244,9 +1244,11 @@ fn remember_window(
 #[cfg(feature = "app")]
 fn stop_on_exit(
     mut exits: MessageReader<AppExit>,
-    mut engine: NonSendMut<EngineState>,
+    engine: Option<NonSendMut<EngineState>>,
     mut editor: NonSendMut<Editor>,
 ) {
+    // (Asked again before the app is gone if the game is just being stepped.)
+    let Some(mut engine) = engine else { return };
     if exits.read().next().is_some() {
         ui::keep_work_on_exit(&engine, &editor);
         ui::end_session(&mut engine, &mut editor);

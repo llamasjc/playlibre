@@ -396,7 +396,7 @@ pub fn add(app: &mut App) {
         held: false,
     })
     .add_systems(PreUpdate, (turn, press.after(bevy::input::InputSystems)))
-    .add_systems(Last, run);
+    .add_systems(First, run);
     time_stages(app);
 }
 

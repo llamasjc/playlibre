@@ -32,6 +32,8 @@ pub struct HoldBack {
     /// How long the main world took over the frame.
     took: Option<Duration>,
     in_line: bool,
+    /// How long the last frame was held back.
+    pub waited: Duration,
 }
 
 #[derive(Clone, Default)]
@@ -152,6 +154,7 @@ impl HoldBack {
             hold.in_line = times.ready > times.card * share;
         }
         let number = before.saturating_sub(u64::from(hold.in_line));
+        hold.waited = Duration::ZERO;
         if !backlog.done(number) {
             let device = world.resource::<RenderDevice>();
             let asked = Instant::now();
@@ -162,6 +165,7 @@ impl HoldBack {
             {
                 std::thread::sleep(NAP);
             }
+            hold.waited = asked.elapsed();
         }
         hold.began = Some(Instant::now());
         world.insert_resource(hold);

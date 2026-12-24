@@ -297,6 +297,10 @@ fn fits(path: &str, pattern: &str) -> bool {
 fn choose_main(path: &'static str) -> Wanted {
     let has = |patterns: &[&str]| patterns.iter().any(|pattern| fits(path, pattern));
     let find = |list: &[(&str, When)]| list.iter().find(|(part, _)| fits(path, part)).map(|(_, when)| *when);
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::overlap::waits(path) {
+        return Wanted::While(crate::overlap::finished);
+    }
     if has(UNUSED_MAIN) {
         Wanted::No
     } else if path == LAMP_SHADOWS {
@@ -422,7 +426,10 @@ fn lamps_cast_shadows(world: &World) -> bool {
 
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
     app.edit_schedule(label, |schedule: &mut Schedule| {
-        schedule.set_executor(SingleThreadedExecutor::choosing(choose_main));
+        let executor = SingleThreadedExecutor::choosing(choose_main);
+        #[cfg(not(target_arch = "wasm32"))]
+        let executor = executor.holding(crate::overlap::holds);
+        schedule.set_executor(executor);
     });
 }
 
@@ -531,8 +538,12 @@ mod tests {
                     ..default()
                 }),
         )
-        .insert_non_send(EngineState::new(InstanceTree::new()))
-        .add_plugins((EnginePlugin, RenderPlugin, RenderDiagnosticsPlugin));
+        .insert_non_send(EngineState::new(InstanceTree::new()));
+        // (As the app does. One system for it is only there with a core to spare.)
+        let mut beside = Schedule::new(crate::seen::Beside);
+        beside.set_executor(bevy::ecs::schedule::MultiThreadedExecutor::new());
+        app.add_schedule(beside);
+        app.add_plugins((EnginePlugin, RenderPlugin, RenderDiagnosticsPlugin));
         app.finish();
         assert!(
             app.get_schedule(RunFixedMainLoop)
@@ -588,6 +599,9 @@ mod tests {
         let when = ONCE.iter().chain(WAITING).map(|(part, _)| part);
         let mut gone = UNUSED_MAIN.iter().chain(NOW_AND_THEN).chain(when).collect::<Vec<_>>();
         gone.retain(|part| !paths.iter().any(|path| fits(path, part)) && !in_vendored(part));
+        assert!(gone.is_empty(), "no systems of {gone:?}");
+        let mut gone = crate::overlap::named().collect::<Vec<_>>();
+        gone.retain(|name| !paths.contains(name));
         assert!(gone.is_empty(), "no systems of {gone:?}");
     }
 
