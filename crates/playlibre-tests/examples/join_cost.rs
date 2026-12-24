@@ -94,7 +94,11 @@ fn main() {
         let took = step.elapsed().as_secs_f64();
         worst = worst.max(took);
         if took > 0.1 {
-            println!("  a step of {:.0} ms, {:.2} s after joining", took * 1000.0, joining.elapsed().as_secs_f64());
+            println!(
+                "  a step of {:.0} ms, {:.2} s after joining",
+                took * 1000.0,
+                joining.elapsed().as_secs_f64()
+            );
         }
         if came.is_none() && guest.joining().is_none() {
             came = Some(());

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::kept::{Rare, SharedRare, Values};
 use crate::{ClassKind, Color3, EnumValue, Property, PropertyValue, Vec3};
 
 /// A generational handle to an instance.
@@ -119,16 +120,13 @@ struct InstanceData {
     destroyed: bool,
     /// Whether it stands in for another class (see [`STAND_IN`]).
     stands_in: bool,
-    /// Which properties differ from the class's starting value: bit `n` is
-    /// the property in slot `n` (see [`prop_slot`]).
-    set: u32,
-    /// The values of the properties in `set`, in slot order. The others read
-    /// the class's shared starting values, so a part that only has its
-    /// place, size and colour set holds three values, not nineteen.
-    props: Box<[PropertyValue]>,
-    /// What most instances have none of, kept apart so they don't each
-    /// carry room for it (a big map has tens of thousands of parts).
-    rare: Option<Box<Rare>>,
+    /// The properties that differ from the class's starting values, and what
+    /// most instances have none of. Both shared with copies of the tree
+    /// until one of them writes (see [`crate::kept`]).
+    values: Values,
+    rare: SharedRare,
+    /// A terrain's cells (none for everything else).
+    voxels: Option<Box<crate::voxels::Voxels>>,
     /// Changes whenever a property does (see [`InstanceTree::revision`]).
     revision: u64,
     /// The same, but not for `Position` and `Orientation`.
@@ -140,22 +138,6 @@ struct InstanceData {
 /// The extra naming the class an instance was made as, when it stands in for
 /// one with no kind here.
 pub const STAND_IN: &str = "ClassName";
-
-#[derive(Debug, Clone, Default)]
-struct Rare {
-    /// Values scripts and the editor attach by name.
-    attributes: crate::NamedValues,
-    /// Properties of the API-style class that playlibre has no setting
-    /// for, kept by their script name so files and scripts don't lose them.
-    extras: crate::NamedValues,
-    /// Labels for grouping instances, kept sorted.
-    tags: Vec<String>,
-    /// A terrain's cells (empty for everything else).
-    voxels: Option<Box<crate::voxels::Voxels>>,
-}
-
-/// What an instance without any of [`Rare`] reads.
-static NONE_RARE: std::sync::LazyLock<Rare> = std::sync::LazyLock::new(Rare::default);
 
 /// What anything but a terrain reads as its cells.
 static NO_VOXELS: std::sync::LazyLock<crate::voxels::Voxels> = std::sync::LazyLock::new(Default::default);
@@ -198,9 +180,9 @@ impl InstanceData {
             parent_locked: false,
             stands_in: false,
             destroyed: false,
-            set: 0,
-            props: Box::default(),
-            rare: None,
+            values: Values::default(),
+            rare: SharedRare::default(),
+            voxels: None,
             revision,
             still: revision,
             logged: [u64::MAX; 3],
@@ -211,80 +193,28 @@ impl InstanceData {
     fn prop(&self, property: Property) -> Option<&PropertyValue> {
         let layouts = layouts();
         let slot = layouts.slot(self.class, property)?;
-        let bit = 1u32 << slot;
-        if self.set & bit == 0 {
-            return layouts.starting(self.class).get(slot);
-        }
-        self.props.get((self.set & (bit - 1)).count_ones() as usize)
-    }
-
-    /// [`store`](Self::store) for a Vector3, written in place where the
-    /// instance already has a value of its own.
-    #[inline]
-    fn store_vec3(&mut self, slot: usize, value: Vec3, start: Vec3) -> bool {
-        let bit = 1u32 << slot;
-        if self.set & bit != 0
-            && value != start
-            && let at = (self.set & (bit - 1)).count_ones() as usize
-            && let Some(PropertyValue::Vec3(now)) = self.props.get_mut(at)
-        {
-            let changed = *now != value;
-            *now = value;
-            return changed;
-        }
-        self.store(slot, PropertyValue::Vec3(value))
+        self.values.get(slot).or_else(|| layouts.starting(self.class).get(slot))
     }
 
     /// Writes the property in `slot`, returning whether its value changed.
-    /// A value equal to the class's starting one is not kept.
     fn store(&mut self, slot: usize, value: PropertyValue) -> bool {
-        let bit = 1u32 << slot;
-        let at = (self.set & (bit - 1)).count_ones() as usize;
-        let start = &starting_props(self.class)[slot];
-        if self.set & bit != 0 {
-            if self.props[at] == value {
-                return false;
-            }
-            if value == *start {
-                let mut props = std::mem::take(&mut self.props).into_vec();
-                props.remove(at);
-                self.props = props.into_boxed_slice();
-                self.set &= !bit;
-            } else {
-                self.props[at] = value;
-            }
-            true
-        } else {
-            if value == *start {
-                return false;
-            }
-            let mut props = std::mem::take(&mut self.props).into_vec();
-            props.reserve_exact(1);
-            props.insert(at, value);
-            self.props = props.into_boxed_slice();
-            self.set |= bit;
-            true
-        }
+        self.values.store(slot, value, &starting_props(self.class)[slot])
     }
 
     #[inline]
     fn rare(&self) -> &Rare {
-        self.rare.as_deref().unwrap_or(&NONE_RARE)
-    }
-
-    fn rare_mut(&mut self) -> &mut Rare {
-        self.rare.get_or_insert_default()
+        self.rare.get()
     }
 }
 
 /// Where each class keeps its properties: a slot number for each property
-/// it has (bit `n` of [`InstanceData::set`] is slot `n`), and the value
-/// each slot starts with.
+/// it has, the property in each slot, and the value each slot starts with.
 struct Layouts {
     /// One row of slot numbers a class, `stride` wide ([`NO_SLOT`] for a
     /// property the class doesn't have).
     stride: usize,
     slots: Vec<u8>,
+    properties: Vec<Box<[Property]>>,
     starting: Vec<Box<[PropertyValue]>>,
 }
 
@@ -297,6 +227,7 @@ fn layouts() -> &'static Layouts {
         let stride = classes.clone().flat_map(|c| c.properties()).map(|p| *p as usize + 1).max().unwrap_or(0);
         let rows = classes.clone().map(|c| *c as usize + 1).max().unwrap_or(0);
         let mut slots = vec![NO_SLOT; rows * stride];
+        let mut properties: Vec<Box<[Property]>> = vec![Box::default(); rows];
         let mut starting: Vec<Box<[PropertyValue]>> = vec![Box::default(); rows];
         for &class in classes {
             let present: Vec<(Property, PropertyValue)> = class
@@ -310,9 +241,10 @@ fn layouts() -> &'static Layouts {
             for (i, (p, _)) in present.iter().enumerate() {
                 slots[class as usize * stride + *p as usize] = i as u8;
             }
+            properties[class as usize] = present.iter().map(|(p, _)| *p).collect();
             starting[class as usize] = present.into_iter().map(|(_, v)| v).collect();
         }
-        Layouts { stride, slots, starting }
+        Layouts { stride, slots, properties, starting }
     })
 }
 
@@ -334,7 +266,7 @@ impl Layouts {
 }
 
 /// The values every instance of `class` starts with, one a slot.
-fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
+pub(crate) fn starting_props(class: ClassKind) -> &'static [PropertyValue] {
     layouts().starting(class)
 }
 
@@ -345,9 +277,15 @@ impl ClassKind {
     }
 }
 
+/// The property in `slot` of instances of `class`.
+#[inline]
+pub(crate) fn slot_property(class: ClassKind, slot: usize) -> Option<Property> {
+    layouts().properties.get(class as usize)?.get(slot).copied()
+}
+
 /// `property`'s slot in instances of `class`.
 #[inline]
-fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
+pub(crate) fn prop_slot(class: ClassKind, property: Property) -> Option<usize> {
     layouts().slot(class, property)
 }
 
@@ -959,7 +897,7 @@ impl InstanceTree {
     /// The same for its properties' values.
     #[inline]
     pub fn place_of_values(&self, id: InstanceId) -> *const u8 {
-        self.data(id).map_or(std::ptr::null(), |data| data.props.as_ptr().cast())
+        self.data(id).map_or(std::ptr::null(), |data| data.values.place())
     }
 
     #[inline]
@@ -1146,9 +1084,7 @@ impl InstanceTree {
             let mut moved = vec![id];
             moved.extend(self.descendants(id).unwrap_or_default());
             if !self.tag_index.is_empty()
-                && moved
-                    .iter()
-                    .any(|m| self.data(*m).is_ok_and(|d| d.rare.as_ref().is_some_and(|r| !r.tags.is_empty())))
+                && moved.iter().any(|m| self.data(*m).is_ok_and(|d| !d.rare().tags.is_empty()))
             {
                 self.tag_changes += 1;
                 if (from == Place::Nowhere) != (to == Place::Nowhere) {
@@ -1268,7 +1204,7 @@ impl InstanceTree {
         for (slot, index) in self.slots[start..end].iter().zip(start..) {
             let Some(data) = slot.data.as_ref() else { continue };
             let extras = data.rare().extras.iter().map(|(_, value)| value);
-            for value in data.props.iter().chain(extras) {
+            for value in data.values.list().iter().chain(extras) {
                 if let PropertyValue::Ref(Some(target)) = value {
                     visit(InstanceId { index: index as u32, generation: slot.generation }, *target);
                 }
@@ -1485,6 +1421,20 @@ impl InstanceTree {
         Ok(self.data(id)?.still)
     }
 
+    pub(crate) fn values(&self, id: InstanceId) -> Option<&Values> {
+        self.data(id).ok().map(|data| &data.values)
+    }
+
+    pub(crate) fn rare(&self, id: InstanceId) -> Option<&SharedRare> {
+        self.data(id).ok().map(|data| &data.rare)
+    }
+
+    /// `id` as it is now, to compare with later (see [`crate::Kept`]).
+    pub fn keep(&self, id: InstanceId) -> Option<crate::Kept> {
+        let data = self.data(id).ok()?;
+        Some(crate::Kept::new(data.class, data.name.clone(), data.values.clone(), data.rare.clone()))
+    }
+
     /// Every attribute on `id`, sorted by name.
     pub fn attributes(&self, id: InstanceId) -> Result<&crate::NamedValues> {
         Ok(&self.data(id)?.rare().attributes)
@@ -1507,8 +1457,11 @@ impl InstanceTree {
         }
         let data = self.data_mut(id)?;
         let changed = match value {
-            Some(v) => data.rare_mut().attributes.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
-            None => data.rare.as_mut().is_some_and(|r| r.attributes.remove(name).is_some()),
+            Some(v) => data.rare.make().attributes.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
+            None if data.rare().attributes.contains_key(name) => {
+                data.rare.make().attributes.remove(name).is_some()
+            }
+            None => false,
         };
         if changed {
             let data = self.data_mut(id)?;
@@ -1539,8 +1492,9 @@ impl InstanceTree {
         }
         let data = self.data_mut(id)?;
         let changed = match value {
-            Some(v) => data.rare_mut().extras.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
-            None => data.rare.as_mut().is_some_and(|r| r.extras.remove(name).is_some()),
+            Some(v) => data.rare.make().extras.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
+            None if data.rare().extras.contains_key(name) => data.rare.make().extras.remove(name).is_some(),
+            None => false,
         };
         if changed {
             data.revision = next_revision();
@@ -1564,7 +1518,7 @@ impl InstanceTree {
 
     /// A terrain's cells.
     pub fn voxels(&self, id: InstanceId) -> Result<&crate::voxels::Voxels> {
-        Ok(self.data(id)?.rare().voxels.as_deref().unwrap_or(&NO_VOXELS))
+        Ok(self.data(id)?.voxels.as_deref().unwrap_or(&NO_VOXELS))
     }
 
     /// Changes a terrain's cells. Anything but a terrain is left alone.
@@ -1577,7 +1531,7 @@ impl InstanceTree {
         if data.class != ClassKind::Terrain {
             return Ok(None);
         }
-        let voxels = data.rare_mut().voxels.get_or_insert_default();
+        let voxels = data.voxels.get_or_insert_default();
         let before = voxels.version();
         let out = edit(voxels);
         if voxels.version() != before {
@@ -1619,9 +1573,9 @@ impl InstanceTree {
     }
 
     pub fn add_tag(&mut self, id: InstanceId, tag: &str) -> Result<()> {
-        let tags = &mut self.data_mut(id)?.rare_mut().tags;
-        if let Err(at) = tags.binary_search_by(|t| t.as_str().cmp(tag)) {
-            tags.insert(at, tag.to_owned());
+        let data = self.data_mut(id)?;
+        if let Err(at) = data.rare().tags.binary_search_by(|t| t.as_str().cmp(tag)) {
+            data.rare.make().tags.insert(at, tag.to_owned());
             self.tag_index.entry(tag.to_owned()).or_default().insert(id);
             self.tag_changes += 1;
             let data = self.data_mut(id)?;
@@ -1637,10 +1591,9 @@ impl InstanceTree {
     }
 
     pub fn remove_tag(&mut self, id: InstanceId, tag: &str) -> Result<()> {
-        let Some(rare) = self.data_mut(id)?.rare.as_mut() else { return Ok(()) };
-        let tags = &mut rare.tags;
-        if let Ok(at) = tags.binary_search_by(|t| t.as_str().cmp(tag)) {
-            tags.remove(at);
+        let data = self.data_mut(id)?;
+        if let Ok(at) = data.rare().tags.binary_search_by(|t| t.as_str().cmp(tag)) {
+            data.rare.make().tags.remove(at);
             if let Some(set) = self.tag_index.get_mut(tag) {
                 set.remove(&id);
             }
@@ -1756,10 +1709,10 @@ impl InstanceTree {
         {
             let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
             let start = &starting_props(class)[slot];
-            let PropertyValue::Vec3(start) = start else {
+            if !matches!(start, PropertyValue::Vec3(_)) {
                 return Err(TreeError::WrongType { property, expected: "Vec3", got: start.kind_name() });
-            };
-            changed[at] = data.store_vec3(slot, v, *start);
+            }
+            changed[at] = data.values.store_vec3(slot, v, start);
         }
         if changed == [false; 2] {
             return Ok(());
@@ -1864,11 +1817,15 @@ impl InstanceTree {
         let new_id = self.clone_inner(id, &mut copies)?;
         for &copy in copies.values() {
             let data = self.data_mut(copy)?;
-            for value in data.props.iter_mut() {
-                if let PropertyValue::Ref(Some(target)) = value
-                    && let Some(mapped) = copies.get(target)
-                {
-                    *target = *mapped;
+            let moved = |v: &PropertyValue| match v {
+                PropertyValue::Ref(Some(target)) => copies.get(target).copied(),
+                _ => None,
+            };
+            if data.values.list().iter().any(|v| moved(v).is_some()) {
+                for value in data.values.list_mut() {
+                    if let Some(copy) = moved(value) {
+                        *value = PropertyValue::Ref(Some(copy));
+                    }
                 }
             }
         }

@@ -33,8 +33,8 @@ use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
-    ClassKind, InstanceId, InstanceTree, ModelStreamingMode, NamedValues, Property, PropertyValue, Rotation,
-    StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
+    ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property, PropertyValue,
+    Rotation, StreamOutBehavior, Vec3, geometry::Region, place, voxels::cell_at,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
@@ -419,7 +419,10 @@ fn compile_ahead(ops: &[InOp], compiling: &mut Option<playlibre_script::precompi
     let sources: Vec<std::sync::Arc<str>> = ops
         .iter()
         .filter(|op| {
-            matches!(op.kind, rep::Kind::Create { class: ClassKind::LocalScript | ClassKind::ModuleScript, .. })
+            matches!(
+                op.kind,
+                rep::Kind::Create { class: ClassKind::LocalScript | ClassKind::ModuleScript, .. }
+            )
         })
         .flat_map(|op| &op.props)
         .filter_map(|(property, field)| match field {
@@ -1842,14 +1845,10 @@ pub(crate) enum ClientSays {
 /// What was last sent about one instance.
 #[derive(Debug, Clone)]
 pub(crate) struct Sent {
-    class: ClassKind,
+    /// Shared with the tree until it changes there.
+    kept: Kept,
     revision: u64,
     parent: Option<InstanceId>,
-    name: String,
-    props: Vec<(Property, PropertyValue)>,
-    attributes: NamedValues,
-    extras: NamedValues,
-    tags: Vec<String>,
     /// The terrain cells' version (0 for anything without cells).
     voxels: u64,
     /// [`InstanceTree::still_revision`] when sent.
@@ -1919,22 +1918,10 @@ pub enum SharedValue {
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
-    let class = tree.class(id).ok()?;
-    let props = class
-        .properties()
-        .iter()
-        .filter(|p| **p != Property::Name)
-        .filter_map(|p| Some((*p, tree.peek(id, *p)?.clone())))
-        .collect();
     Some(Sent {
-        class,
+        kept: tree.keep(id)?,
         revision: tree.revision(id).ok()?,
         parent: tree.parent(id).ok()?,
-        name: tree.name(id).ok()?.to_owned(),
-        props,
-        attributes: tree.attributes(id).ok()?.clone(),
-        extras: tree.extras(id).ok()?.clone(),
-        tags: tree.tags(id).ok()?.to_vec(),
         voxels: tree.voxels(id).ok()?.version(),
         still: tree.still_revision(id).ok()?,
         pass: 0,
@@ -1969,24 +1956,28 @@ fn write_new(
     cells: Option<&str>,
     code: Code,
 ) -> Option<Op> {
-    let class = now.class;
+    let class = now.kept.class();
     if service {
         w.start("u", id);
     } else {
         w.start("c", id);
         place::write_str(w.key("k"), class.file_name());
-        place::write_str(w.key("n"), &now.name);
+        place::write_str(w.key("n"), now.kept.name());
         write_parent(w.key("p"), now.parent);
     }
-    for (property, value) in &now.props {
-        if service || class.starting_value(*property) != Some(value) {
-            w.prop(class, *property, value, code);
+    if service {
+        for (property, value) in now.kept.properties() {
+            w.prop(class, property, value, code);
+        }
+    } else {
+        for (property, value) in now.kept.own_properties() {
+            w.prop(class, property, value, code);
         }
     }
-    write_map_changes(&mut w.a, None, &now.attributes);
-    write_map_changes(&mut w.e, None, &now.extras);
-    if !now.tags.is_empty() {
-        let _ = serde_json::to_writer(w.key("g"), &now.tags);
+    write_map_changes(&mut w.a, None, now.kept.attributes());
+    write_map_changes(&mut w.e, None, now.kept.extras());
+    if !now.kept.tags().is_empty() {
+        let _ = serde_json::to_writer(w.key("g"), now.kept.tags());
     }
     if let Some(text) = cells {
         place::write_str(w.key("x"), text);
@@ -2609,14 +2600,7 @@ impl Replicator {
                 None => self.sent.get_mut(&id).and_then(|sent| {
                     sent.pictured = number;
                     let cells = picture.cells.remove(&id);
-                    write_new(
-                        &mut self.writer,
-                        id,
-                        sent,
-                        is_shared_service(tree, id),
-                        cells.as_deref(),
-                        code,
-                    )
+                    write_new(&mut self.writer, id, sent, is_shared_service(tree, id), cells.as_deref(), code)
                 }),
             };
             if let Some(op) = op {
@@ -2681,11 +2665,9 @@ impl Replicator {
                 self.moving.remove(&id);
             }
             let Some(sent) = self.sent.get(&id) else { continue };
-            let find = |property| {
-                sent.props.iter().find_map(|(p, v)| match v {
-                    PropertyValue::Vec3(v) if *p == property => Some(*v),
-                    _ => None,
-                })
+            let find = |property| match sent.kept.get(property) {
+                Some(PropertyValue::Vec3(v)) => Some(*v),
+                _ => None,
             };
             let (Some(position), Some(orientation)) = (find(Property::Position), find(Property::Orientation))
             else {
@@ -2693,7 +2675,7 @@ impl Replicator {
             };
             let stop = Motion {
                 id,
-                class: sent.class,
+                class: sent.kept.class(),
                 position,
                 orientation,
                 shifted: true,
@@ -3140,25 +3122,19 @@ impl Replicator {
         let parent = tree.parent(id).ok()?;
         if old.still == still && old.parent == parent {
             let (mut shifted, mut turned) = (false, false);
-            for (property, value) in &mut old.props {
-                if !matches!(property, Property::Position | Property::Orientation) {
-                    continue;
+            let split = self.split_motion;
+            old.kept.follow_place(tree, id, |property, now| {
+                if hold {
+                    held = true;
+                    return false;
                 }
-                if let Some(now) = tree.peek(id, *property)
-                    && now != value
-                {
-                    if hold {
-                        held = true;
-                        continue;
-                    }
-                    if !self.split_motion {
-                        w.prop(class, *property, now, code);
-                    }
-                    shifted |= *property == Property::Position;
-                    turned |= *property == Property::Orientation;
-                    value.clone_from(now);
+                if !split {
+                    w.prop(class, property, now, code);
                 }
-            }
+                shifted |= property == Property::Position;
+                turned |= property == Property::Orientation;
+                true
+            });
             if held {
                 old.revision = 0;
                 self.hold(id);
@@ -3170,11 +3146,11 @@ impl Replicator {
         }
         old.still = still;
         let name = tree.name(id).ok()?;
-        if old.name != name {
+        if old.kept.name() != name {
             if !service {
                 place::write_str(w.key("n"), name);
             }
-            name.clone_into(&mut old.name);
+            old.kept.set_name(name);
         }
         if old.parent != parent {
             if !service {
@@ -3183,23 +3159,20 @@ impl Replicator {
             old.parent = parent;
         }
         let (mut shifted, mut turned) = (false, false);
-        for (property, value) in &mut old.props {
-            if let Some(now) = tree.peek(id, *property)
-                && now != value
-            {
-                if self.split_motion && matches!(property, Property::Position | Property::Orientation) {
-                    if hold {
-                        held = true;
-                        continue;
-                    }
-                    shifted |= *property == Property::Position;
-                    turned |= *property == Property::Orientation;
-                } else {
-                    w.prop(class, *property, now, code);
+        let split = self.split_motion;
+        old.kept.follow(tree, id, |property, now| {
+            if split && matches!(property, Property::Position | Property::Orientation) {
+                if hold {
+                    held = true;
+                    return false;
                 }
-                value.clone_from(now);
+                shifted |= property == Property::Position;
+                turned |= property == Property::Orientation;
+            } else {
+                w.prop(class, property, now, code);
             }
-        }
+            true
+        });
         if held {
             old.revision = 0;
             self.hold(id);
@@ -3209,20 +3182,17 @@ impl Replicator {
         }
         let w = &mut self.writer;
         let old = self.sent.get_mut(&id)?;
-        let attributes = tree.attributes(id).ok()?;
-        if *attributes != old.attributes {
-            write_map_changes(&mut w.a, Some(&old.attributes), attributes);
-            old.attributes.clone_from(attributes);
-        }
-        let extras = tree.extras(id).ok()?;
-        if *extras != old.extras {
-            write_map_changes(&mut w.e, Some(&old.extras), extras);
-            old.extras.clone_from(extras);
-        }
-        let tags = tree.tags(id).ok()?;
-        if *tags != *old.tags {
-            let _ = serde_json::to_writer(w.key("g"), tags);
-            old.tags = tags.to_vec();
+        if let Some(was) = old.kept.follow_named(tree, id) {
+            let now = &old.kept;
+            if was.attributes() != now.attributes() {
+                write_map_changes(&mut w.a, Some(was.attributes()), now.attributes());
+            }
+            if was.extras() != now.extras() {
+                write_map_changes(&mut w.e, Some(was.extras()), now.extras());
+            }
+            if was.tags() != now.tags() {
+                let _ = serde_json::to_writer(w.key("g"), now.tags());
+            }
         }
         let voxels = tree.voxels(id).ok()?;
         if voxels.version() != old.voxels {
@@ -4269,7 +4239,8 @@ impl PlaySession {
                     .filter(|s| !server_only.contains(&Some(**s)))
                     .flat_map(|s| t.descendants(*s).unwrap_or_default())
                     .filter(|id| {
-                        t.class(*id).is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
+                        t.class(*id)
+                            .is_ok_and(|c| matches!(c, ClassKind::LocalScript | ClassKind::ModuleScript))
                     })
                     .filter_map(|id| match t.get(id, Property::Source) {
                         Ok(PropertyValue::String(source)) if !source.trim().is_empty() => {
@@ -4622,9 +4593,9 @@ impl PlaySession {
                 }
                 let Some(sent) = snapshot(&t, id) else { continue };
                 let scripted = sent
-                    .props
-                    .iter()
-                    .map(|(p, _)| *p)
+                    .kept
+                    .properties()
+                    .map(|(p, _)| p)
                     .filter(|p| self.script_writes.as_ref().is_some_and(|w| w.props.contains(&(id, *p))))
                     .collect();
                 let scripted_attributes = self
@@ -4637,23 +4608,23 @@ impl PlaySession {
                     .map(|(_, name)| name.to_string())
                     .collect();
                 let props = sent
-                    .props
-                    .into_iter()
+                    .kept
+                    .properties()
                     .filter(|(p, _)| *p != Property::Source)
                     .map(|(p, v)| match v {
                         PropertyValue::Ref(target) => (p, SharedValue::Instance(target.and_then(host_id))),
-                        other => (p, SharedValue::Plain(other)),
+                        other => (p, SharedValue::Plain(other.clone())),
                     })
                     .collect();
                 world.insert(
                     key,
                     SharedInstance {
-                        class: sent.class,
-                        name: sent.name,
+                        class: sent.kept.class(),
+                        name: sent.kept.name().to_owned(),
                         parent: sent.parent.and_then(host_id),
                         props,
-                        attributes: sent.attributes,
-                        tags: sent.tags,
+                        attributes: sent.kept.attributes().clone(),
+                        tags: sent.kept.tags().to_vec(),
                         scripted,
                         scripted_attributes,
                     },
@@ -7020,7 +6991,8 @@ mod tests {
                 for (id, now) in &fresh.sent {
                     let had = &replicator.sent[id];
                     assert_eq!((had.revision, had.parent), (now.revision, now.parent));
-                    assert_eq!((&had.props, &had.attributes), (&now.props, &now.attributes));
+                    assert!(had.kept.properties().eq(now.kept.properties()));
+                    assert_eq!(had.kept.attributes(), now.kept.attributes());
                     let parent = mirror[&id.to_bits()];
                     assert!(parent == 0 || Some(parent) == now.parent.map(InstanceId::to_bits));
                 }
