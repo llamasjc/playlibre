@@ -22,6 +22,7 @@ const CHAT_FADE: f64 = 20.0;
 const SHOWN_OPEN: usize = 12;
 const SHOWN_CLOSED: usize = 6;
 const BAR: f32 = 36.0;
+const LONGEST_WARM: f64 = 15_000.0;
 
 thread_local! {
     static URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -102,6 +103,7 @@ pub struct Web {
     pub join: Option<(String, String)>,
     pub(crate) url: Option<String>,
     pub(crate) join_at: u32,
+    pub(crate) asked: f64,
     pub(crate) warm: crate::warm::Warm,
     pub(crate) frames: u32,
     pub(crate) sending: crate::game_menu::Sending,
@@ -183,6 +185,7 @@ pub fn play_ui(
             if web.url.is_some() {
                 web.warm.end(&mut engine.tree.borrow_mut());
                 web.join_at = web.frames + 2;
+                web.asked = crate::wake::now();
             } else if web.frames > 3 {
                 web.warm.step(&mut engine.tree.borrow_mut(), cameras.single().ok().map(|(_, gt)| gt));
             }
@@ -190,7 +193,9 @@ pub fn play_ui(
         let idle = web.url.is_none() && web.warm.done();
         crate::wake::idle(idle);
         playlibre_engine::view::VIEW_COVERED.store(idle, std::sync::atomic::Ordering::Relaxed);
+        let ready = !crate::warm::building() || crate::wake::now() - web.asked > LONGEST_WARM;
         if web.frames > 3.max(web.join_at)
+            && ready
             && let Some(url) = web.url.take()
         {
             web.join = None;
@@ -390,7 +395,8 @@ pub fn play_ui(
 
     // The loading screen, until the world is in.
     if web.loading.active() {
-        let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
+        let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::warm::building();
         if web.loading.show(&ctx, central, now, session.joining(), filling) {
             web.loading.stop();
         }

@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{CachedPipelineState, PipelineCache};
+use bevy::render::renderer::RenderQueue;
 use bevy::render::{Render, RenderApp, RenderSystems};
 use playlibre_instance::{
     Color3, EnumValue, InstanceId, InstanceTree, Material, PartShape as Shape, Property, PropertyValue,
@@ -11,6 +12,7 @@ use playlibre_instance::{
 const SETTLED: u32 = 10;
 
 static PIPELINES: AtomicUsize = AtomicUsize::new(0);
+static UNDRAWN: AtomicUsize = AtomicUsize::new(0);
 
 const LOOKS: [(Material, f64, Shape); 9] = [
     (Material::Plastic, 0.0, Shape::Block),
@@ -36,10 +38,22 @@ impl Plugin for WarmPlugin {
     }
 }
 
-fn count(pipelines: Res<PipelineCache>) {
+fn count(pipelines: Res<PipelineCache>, queue: Res<RenderQueue>, mut seen: Local<usize>) {
     let built = pipelines.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Ok(_))).count();
     let waiting = pipelines.waiting_pipelines().next().is_some();
+    if built != *seen {
+        *seen = built;
+        UNDRAWN.fetch_add(1, Ordering::Relaxed);
+        queue.on_submitted_work_done(|| {
+            UNDRAWN.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    let waiting = waiting || UNDRAWN.load(Ordering::Relaxed) > 0;
     PIPELINES.store(if waiting { usize::MAX } else { built }, Ordering::Relaxed);
+}
+
+pub fn building() -> bool {
+    PIPELINES.load(Ordering::Relaxed) == usize::MAX
 }
 
 #[derive(Default)]
