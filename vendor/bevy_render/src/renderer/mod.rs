@@ -140,7 +140,9 @@ pub fn render_system(
         .leave_for_later(aside);
 
     world.run_schedule(RenderGraph);
-    world.resource::<RenderDevice>().drop_unused_bind_groups();
+    if !world.get_resource::<crate::SameScene>().is_some_and(|same| same.0) {
+        world.resource::<RenderDevice>().drop_unused_bind_groups();
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     let drawn = {

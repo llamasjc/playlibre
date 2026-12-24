@@ -1262,7 +1262,14 @@ where
 /// The caller makes sure it is a `T` (by its metatable).
 #[doc(hidden)]
 pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index: std::os::raw::c_int) -> Option<*const T> {
-    let ud = crate::ffi::lua_touserdata(state, index) as *const UserDataStorage<T>;
+    userdata_in(crate::ffi::lua_touserdata(state, index))
+}
+
+/// [`userdata_ptr`] for the contents of a userdata.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn userdata_in<T: 'static>(contents: *const std::os::raw::c_void) -> Option<*const T> {
+    let ud = contents as *const UserDataStorage<T>;
     if ud.is_null() {
         return None;
     }
@@ -1272,36 +1279,20 @@ pub unsafe fn userdata_ptr<T: 'static>(state: *mut crate::ffi::lua_State, index:
     }
 }
 
-/// A userdata's value with a number next to it. The value comes first, so
-/// that everything else finds it where it always is.
-#[repr(C)]
-pub(crate) struct Numbered<T> {
-    pub(crate) data: UserDataStorage<T>,
-    pub(crate) number: u64,
-}
-
-/// The number of a userdata made with one.
+/// Writes what a new userdata with `value` in it contains to `place`, and
+/// says how large that is and what drops it.
 #[doc(hidden)]
-#[inline(always)]
-pub unsafe fn userdata_number<T: 'static>(data: *const std::os::raw::c_void) -> u64 {
-    (*data.cast::<Numbered<T>>()).number
-}
-
-#[doc(hidden)]
-pub unsafe fn push_numbered_userdata<T: 'static>(
-    state: *mut crate::ffi::lua_State,
+#[inline]
+pub unsafe fn write_owned_userdata<T: 'static>(
+    place: *mut std::os::raw::c_void,
+    room: usize,
     value: T,
-    number: u64,
-    metatable: std::os::raw::c_int,
-) {
-    let ud = crate::ffi::lua_newuserdatadtor(
-        state,
-        std::mem::size_of::<Numbered<T>>(),
-        collect_userdata::<Numbered<T>>,
-    ) as *mut Numbered<T>;
-    std::ptr::write(ud, Numbered { data: UserDataStorage::new(value), number });
-    crate::ffi::lua_pushvalue(state, metatable);
-    crate::ffi::lua_setmetatable(state, -2);
+) -> (usize, crate::ffi::lua_Destructor) {
+    const { assert!(std::mem::align_of::<UserDataStorage<T>>() <= 8) };
+    let size = std::mem::size_of::<UserDataStorage<T>>();
+    assert!(size <= room);
+    std::ptr::write(place as *mut UserDataStorage<T>, UserDataStorage::new(value));
+    (size, collect_userdata::<UserDataStorage<T>>)
 }
 
 #[doc(hidden)]
@@ -1318,6 +1309,31 @@ pub unsafe fn push_owned_userdata<T: 'static>(
     std::ptr::write(ud, UserDataStorage::new(value));
     crate::ffi::lua_pushvalue(state, metatable);
     crate::ffi::lua_setmetatable(state, -2);
+}
+
+unsafe extern "C-unwind" {
+    /// Pushes the userdata whose data is at `data`; see `Lua::found_userdata`
+    /// (it is only in our copy of Luau).
+    #[doc(hidden)]
+    pub fn lua_pushfoundudata(state: *mut crate::ffi::lua_State, data: *mut std::os::raw::c_void);
+}
+
+impl crate::Lua {
+    /// The userdata whose data is at `data`, found by a pointer the program
+    /// kept without keeping the userdata itself.
+    ///
+    /// Luau must not have freed it yet. It may have found it to be garbage,
+    /// and then changes its mind, so its metatable has to be one that is
+    /// always in use.
+    #[doc(hidden)]
+    pub unsafe fn found_userdata(&self, data: *mut std::os::raw::c_void) -> crate::Result<AnyUserData> {
+        let lua = self.lock();
+        let state = lua.state();
+        let _sg = crate::util::StackGuard::new(state);
+        crate::util::check_stack(state, 1)?;
+        lua_pushfoundudata(state, data);
+        Ok(AnyUserData(lua.try_pop_ref()?))
+    }
 }
 
 mod cell;

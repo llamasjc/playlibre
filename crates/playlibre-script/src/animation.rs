@@ -147,6 +147,16 @@ struct ByHumanoid {
 }
 
 impl Tracks {
+    /// The instances kept here by id: animations and characters of loaded
+    /// tracks, registered sequences, and those read from files.
+    pub(crate) fn named(&self) -> impl Iterator<Item = InstanceId> + '_ {
+        self.tracks
+            .iter()
+            .flat_map(|t| [t.humanoid, t.animation])
+            .chain(self.sequences.values().filter_map(|(sequence, _)| *sequence))
+            .chain(self.files.holder())
+    }
+
     fn of(&self, humanoid: InstanceId, mut visit: impl FnMut(&Track)) {
         let mut index = self.by_humanoid.borrow_mut();
         // Tracks are only ever added at the end (with a new id) or taken

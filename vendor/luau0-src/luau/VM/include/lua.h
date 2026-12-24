@@ -142,6 +142,7 @@ LUA_API int lua_absindex(lua_State* L, int idx);
 LUA_API int lua_gettop(lua_State* L);
 LUA_API void lua_settop(lua_State* L, int idx);
 LUA_API void lua_pushvalue(lua_State* L, int idx);
+LUA_API void lua_pushfoundudata(lua_State* L, void* data);
 LUA_API void lua_remove(lua_State* L, int idx);
 LUA_API void lua_insert(lua_State* L, int idx);
 LUA_API void lua_replace(lua_State* L, int idx);
@@ -446,6 +447,60 @@ LUA_API int lua_registeruserdatadirectaccess(
 );
 
 /*
+** PlayLibre: quick access to the fields of a few kinds of userdata, told apart by metatable.
+** `object.name` and `object.name = value` in scripts ask the host here before __index and __newindex are called,
+** without a call frame. The host may refuse (false), and then those are called as usual.
+** The host must not call into Luau from here, nor raise errors.
+*/
+#define LUA_QUICKKINDS 7
+#define LUA_QUICKSIZE 32
+// (what `get` is told for a vector, whose contents are its numbers)
+#define LUA_QUICKVECTOR LUA_QUICKKINDS
+
+enum lua_QuickAnswer
+{
+    LUA_QUICK_NONE = 0,
+    LUA_QUICK_NIL,
+    LUA_QUICK_BOOLEAN, // b
+    LUA_QUICK_NUMBER,  // n
+    LUA_QUICK_VECTOR,  // v
+    LUA_QUICK_STRING,  // s
+    LUA_QUICK_ITEM,    // n: a key of the table of items
+    LUA_QUICK_FOUND,   // ud: a userdata the host has kept a pointer to (see lua_pushfoundudata)
+    LUA_QUICK_NEW,     // a new userdata of `kind` with `data` as its contents, which `dtor` drops
+};
+
+typedef struct lua_QuickValue
+{
+    union
+    {
+        int b;
+        double n;
+        float v[3];
+        struct
+        {
+            const char* data;
+            size_t len;
+        } s;
+        // what is in a userdata (in lua_QuickSet, one of `kind`)
+        const void* ud;
+        char data[LUA_QUICKSIZE];
+    };
+    lua_Destructor dtor;
+    size_t size;
+    int kind; // -1: none of the kinds
+} lua_QuickValue;
+
+typedef int (*lua_QuickGet)(void* host, int kind, const void* ud, int atom, const char* key, size_t len, lua_QuickValue* out);
+// two userdata of the same kind
+typedef int (*lua_QuickEqual)(int kind, const void* a, const void* b);
+typedef int (*lua_QuickSet)(void* host, int kind, const void* ud, int atom, const char* key, size_t len, int type, const lua_QuickValue* value);
+
+// The metatables of the kinds and the table of items are on the stack: LUA_QUICKKINDS metatables (or nil), then the table.
+// All of them must be kept alive by the host. Pops them.
+LUA_API void lua_setquickaccess(lua_State* L, void* host, lua_QuickGet get, lua_QuickSet set, lua_QuickEqual equal);
+
+/*
 ** Direct field API
 **
 ** lua_registeruserdatadirectfieldget registers a per-field, per-userdata-type
@@ -608,29 +663,6 @@ LUA_API void lua_getcounters(lua_State* L, int funcindex, void* context, lua_Cou
  *
  * Note: interrupt is safe to set from an arbitrary thread but all other callbacks
  * can only be changed when the VM is not running any code */
-/*
-** playlibre: properties of one kind of userdata, answered without calling its __index
-*/
-#define LUA_QUICKNONE 0
-#define LUA_QUICKNIL 1
-#define LUA_QUICKBOOLEAN 2
-#define LUA_QUICKNUMBER 3
-#define LUA_QUICKVECTOR 4
-#define LUA_QUICKSTRING 5
-#define LUA_QUICKOBJECT 6 // the userdata kept under this number in the cache
-
-typedef struct lua_QuickValue
-{
-    double number;
-    const char* text;
-    size_t length;
-    float vector[3];
-} lua_QuickValue;
-
-typedef int (*lua_QuickIndex)(const void* data, const void* userdata, int atom, lua_QuickValue* value);
-
-LUA_API void lua_setquickindex(lua_State* L, int metatable, int cache, const void* data, lua_QuickIndex index);
-
 struct lua_Callbacks
 {
     void* userdata; // arbitrary userdata pointer that is never overwritten by Luau

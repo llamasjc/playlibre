@@ -1,5 +1,10 @@
 //! Skips drawing parts, clusters and terrain wholly hidden behind big blocks
 //! or hills.
+//!
+//! What is hidden stays so while the camera is in the [`Room`] it was looked
+//! from, as the blocks are drawn a little smaller than they are: whatever is
+//! behind those from the middle of the room is behind the real ones from all
+//! over it. Until the camera leaves the room only what moved is looked at.
 
 use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +18,7 @@ use playlibre_instance::{Material, PartShape};
 
 use crate::clusters::{Cluster, Clusters};
 use crate::hills::Hills;
+use crate::seen::{Room, Seen};
 use crate::terrain_view::{TerrainLevel, TerrainWater};
 use crate::view::{
     CameraRig, GraphicsQuality, PartAppearance, PartGeometry, PartLink, PartMeshFile, PartSurface,
@@ -22,14 +28,9 @@ use crate::view::{
 const MIN_SIDE: f32 = 4.0;
 /// How often the blocks that might hide things are looked for, in frames.
 const GATHER_EVERY: u32 = 60;
-/// How often the ones worth drawing from where the camera is are picked, in
-/// frames. In between, the ones picked last are drawn where they are now, so
-/// at worst a fast turn hides a little less for a moment.
-const RANK_EVERY: u32 = 4;
-/// Something in plain view is looked at again only one frame in this many:
-/// at worst it is drawn a few frames longer than it had to be. What is
-/// hidden is looked at every frame, so it never shows late.
-const TURNS: u32 = 4;
+/// What came into view or went behind something is drawn for this many frames
+/// at most before everything is looked at again.
+const LOOK_EVERY: u32 = 30;
 /// How many frames culling rests for after hiding next to nothing.
 const REST: u32 = 8;
 /// Next to nothing: fewer than one in this many of the things in view.
@@ -57,27 +58,33 @@ pub struct Occlusion {
     above: Vec<f32>,
     below: Vec<f32>,
     candidates: Vec<Candidate>,
-    /// The best candidates, best first.
-    ranked: Vec<Entity>,
     /// The score of the last one that was picked.
     cut: f32,
     /// The view and the blocks `levels` was drawn from.
     drawn: (Eye, Vec<Affine3A>),
-    /// Which of those showed when they were ranked. Many are behind others,
-    /// and are left out until the next time.
-    showed: Vec<bool>,
     /// The blocks to draw this frame.
     blocks: Vec<Affine3A>,
     /// What was hidden last frame, sorted.
     hidden: Vec<Entity>,
-    /// Scratch: the places in the list of what is looked at this frame.
-    due: Vec<(usize, Entity)>,
+    /// The blocks `drawn` has, to see whether they are still there.
+    walls: Vec<(Entity, Affine3A)>,
+    /// What the hidden things were looked at from.
+    from: From,
     frame: u32,
     /// The frames when blocks are next gathered and ranked, and when culling
     /// is next done at all.
     gather_at: u32,
-    rank_at: u32,
     cull_at: u32,
+    look_at: u32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct From {
+    eye: Eye,
+    /// [`View::looks`] and [`Hills::version`] then.
+    looks: Option<(Entity, u32)>,
+    hills: u32,
+    hilly: bool,
 }
 
 impl Default for Occlusion {
@@ -92,17 +99,16 @@ impl Default for Occlusion {
             above: Vec::new(),
             below: Vec::new(),
             candidates: Vec::new(),
-            ranked: Vec::new(),
             cut: 0.0,
             drawn: (Eye::default(), Vec::new()),
-            showed: Vec::new(),
             blocks: Vec::new(),
             hidden: Vec::new(),
-            due: Vec::new(),
+            walls: Vec::new(),
+            from: From::default(),
             frame: 0,
             gather_at: 0,
-            rank_at: 0,
             cull_at: 0,
+            look_at: 0,
         }
     }
 }
@@ -219,8 +225,7 @@ impl Occlusion {
         }
     }
 
-    /// Whether any of it is nearer than what was drawn before.
-    fn draw(&mut self, eye: &Eye, world: &Affine3A) -> bool {
+    fn draw(&mut self, eye: &Eye, world: &Affine3A) {
         let m = eye.view * *world;
         let c = m.translation;
         let mut units = [Vec3A::ZERO; 3];
@@ -229,14 +234,14 @@ impl Occlusion {
         for (k, axis) in [m.matrix3.x_axis, m.matrix3.y_axis, m.matrix3.z_axis].into_iter().enumerate() {
             let length = axis.length();
             if length < 1e-4 {
-                return false;
+                return;
             }
             units[k] = axis / length;
             half[k] = length * 0.5;
             from[k] = -c.dot(units[k]);
         }
         if (0..3).all(|k| from[k].abs() < half[k]) {
-            return false;
+            return;
         }
         let (w, h) = (self.width, self.height);
         let (i0, j0, i1, j1) = match eye.rect(world, Vec3A::ZERO, Vec3A::splat(0.5)) {
@@ -253,7 +258,7 @@ impl Occlusion {
             None => (0, 0, w, h),
         };
         if i0 >= i1 || j0 >= j1 {
-            return false;
+            return;
         }
         // How far along each of the block's axes the view ray through the
         // corner of a cell goes for each step into the view.
@@ -281,7 +286,6 @@ impl Occlusion {
             }
         }
         let closest = 1.0 / eye.near;
-        let mut showed = false;
         let (enter, exit) = (&mut self.enter[i0..=i1], &mut self.exit[i0..=i1]);
         let (mut above, mut below) = (&mut self.above[i0..=i1], &mut self.below[i0..=i1]);
         // Plain loops over whole rows, so the compiler can do several
@@ -313,13 +317,11 @@ impl Occlusion {
                     let ab = if a < b { *a } else { *b };
                     let cd = if c < d { *c } else { *d };
                     let far = if ab < cd { ab } else { cd };
-                    showed |= far > *px;
                     *px = if far > *px { far } else { *px };
                 }
             }
             std::mem::swap(&mut above, &mut below);
         }
-        showed
     }
 
     fn shrink(&mut self) {
@@ -338,6 +340,24 @@ impl Occlusion {
                 }
             }
         }
+    }
+
+    /// Whether it is wholly behind the blocks or the hills last looked at.
+    fn hides(&self, hills: &Hills, shapes: &Query<(&GlobalTransform, &Aabb), Shown>, entity: Entity) -> bool {
+        let Ok((transform, aabb)) = shapes.get(entity) else { return false };
+        let world = transform.affine();
+        let center = world.transform_point3a(aabb.center);
+        if self.from.hilly && hills.hide(center, world.matrix3.abs() * aabb.half_extents) {
+            return true;
+        }
+        let eye = &self.from.eye;
+        let radius = transform.radius_vec3a(aabb.half_extents);
+        let Some((r, nearest)) = eye.sphere_rect(center, radius) else { return false };
+        self.behind(r, nearest)
+            || radius >= 8.0
+                && eye
+                    .rect(&world, aabb.center, aabb.half_extents)
+                    .is_some_and(|(r, nearest)| self.behind(r, nearest))
     }
 
     fn behind(&self, r: [f32; 4], nearest: f32) -> bool {
@@ -367,35 +387,154 @@ impl Occlusion {
     }
 }
 
+/// `block` as something that hides, from wherever the eye is within `slack`
+/// of `from`, whatever it hides from there.
+fn inset(block: &Affine3A, from: Vec3A, slack: f32) -> Option<Affine3A> {
+    if slack <= 0.0 {
+        return Some(*block);
+    }
+    let axes = [block.matrix3.x_axis, block.matrix3.y_axis, block.matrix3.z_axis];
+    let half = axes.map(|axis| axis.length() * 0.5);
+    if half.iter().any(|h| *h < 1e-4) {
+        return None;
+    }
+    let units: [Vec3A; 3] = std::array::from_fn(|k| axes[k] / (half[k] * 2.0));
+    let away = from - block.translation;
+    let along = units.map(|n| n.dot(away));
+    // (Nothing hides what is behind it from in there.)
+    if !(0..3).any(|k| along[k].abs() - half[k] > slack * 1.01) {
+        return None;
+    }
+    // A line from the eye to something behind it goes through a thick block at
+    // most `slack` from where it went before.
+    if half.iter().all(|h| *h > slack * 4.0) {
+        let axes: [Vec3A; 3] = std::array::from_fn(|k| units[k] * (half[k] - slack) * 2.0);
+        let matrix3 = bevy::math::Mat3A::from_cols(axes[0], axes[1], axes[2]);
+        return Some(Affine3A { matrix3, translation: block.translation });
+    }
+    // Of a thin one only the face turned to the eye is taken. The line crosses
+    // that further away the more it slants.
+    let mut best: Option<(f32, usize, [f32; 3])> = None;
+    for k in 0..3 {
+        let height = along[k].abs() - half[k];
+        if height <= slack * 1.01 {
+            continue;
+        }
+        let sides = [(k + 1) % 3, (k + 2) % 3];
+        let far = sides.map(|i| along[i].abs() + half[i]);
+        let less = slack * (1.0 + far[0].hypot(far[1]) / height);
+        let mut left = half;
+        for i in sides {
+            left[i] -= less;
+        }
+        if sides.iter().any(|i| left[*i] <= 0.0) {
+            continue;
+        }
+        left[k] = 0.001;
+        let worth = left[sides[0]] * left[sides[1]] * height;
+        if best.is_none_or(|b| b.0 < worth) {
+            best = Some((worth, k, left));
+        }
+    }
+    let (_, k, left) = best?;
+    let axes: [Vec3A; 3] = std::array::from_fn(|i| units[i] * left[i] * 2.0);
+    let face = units[k] * half[k].copysign(along[k]);
+    let matrix3 = bevy::math::Mat3A::from_cols(axes[0], axes[1], axes[2]);
+    Some(Affine3A { matrix3, translation: block.translation + face })
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct Blockers<'w, 's> {
+    parts: Query<'w, 's, Blocker, crate::clusters::Parts>,
+    clusters: Res<'w, Clusters>,
+}
+
+impl Blockers<'_, '_> {
+    /// Where the block is, if it still hides what is behind it.
+    fn at(&self, entity: Entity) -> Option<Affine3A> {
+        let (transform, look, inherited, geometry, file, surface) = self.parts.get(entity).ok()?;
+        let hides =
+            opaque_block(geometry, file, surface, look) && (inherited.get() || self.clusters.merged(entity));
+        hides.then(|| transform.affine())
+    }
+}
+
+type Rig = (Entity, &'static Camera, &'static GlobalTransform, &'static mut VisibleEntities);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cull(
     mut state: ResMut<Occlusion>,
     mut hills: ResMut<Hills>,
+    seen: Option<Res<Seen>>,
     quality: Option<Res<GraphicsQuality>>,
-    clusters: Res<Clusters>,
-    mut cameras: Query<(&Camera, &GlobalTransform, &mut VisibleEntities), With<CameraRig>>,
+    mut cameras: Query<Rig, With<CameraRig>>,
     parts: Query<(Entity, &PartGeometry, &PartMeshFile, &GlobalTransform), crate::clusters::Parts>,
-    blockers: Query<Blocker, crate::clusters::Parts>,
+    blockers: Blockers,
     shapes: Query<(&GlobalTransform, &Aabb), Shown>,
 ) {
     let _timed = crate::view::TimedSync::hiding();
     let state = &mut *state;
-    let Some((camera, at, mut visible)) = cameras.iter_mut().find(|c| c.0.is_active) else {
+    let Some((camera_id, camera, at, mut visible)) = cameras.iter_mut().find(|c| c.1.is_active) else {
         return;
+    };
+    let view = seen.as_ref().and_then(|seen| seen.view(camera_id));
+    let mesh = TypeId::of::<Mesh3d>();
+    // (Showing everything is always right.)
+    let show_all = |state: &mut Occlusion, visible: &mut Mut<VisibleEntities>| {
+        if !state.hidden.is_empty()
+            && let Some(view) = view
+            && !view.changed()
+        {
+            let list = visible.get_mut(mesh);
+            list.clear();
+            list.extend_from_slice(view.meshes());
+        }
+        state.hidden.clear();
+        state.from = From::default();
+        HIDDEN.store(0, Ordering::Relaxed);
     };
     let p = camera.clip_from_view();
     if !state.on || p.w_axis.w != 0.0 || p.z_axis.x.abs() > 1e-4 || p.z_axis.y.abs() > 1e-4 {
-        state.hidden.clear();
-        HIDDEN.store(0, Ordering::Relaxed);
+        show_all(state, &mut visible);
         return;
     }
-    // Showing everything is always right, so while there is next to nothing
-    // to hide it is only looked into now and then.
+    // While there is next to nothing to hide it is only looked into now and then.
     state.frame += 1;
     if state.frame < state.cull_at {
         return;
     }
-    let eye = Eye { view: at.affine().inverse(), sx: p.x_axis.x, sy: p.y_axis.y, near: p.w_axis.z.max(0.01) };
+    let room = view.and_then(|view| view.room());
+    let near = p.w_axis.z.max(0.01);
+    let (eye, middle, slack) = match room {
+        Some(Room { at, reach, slack, .. }) => {
+            (Eye { view: at.inverse(), sx: 1.0 / reach.x, sy: 1.0 / reach.y, near }, *at, *slack)
+        }
+        None => {
+            let at = at.affine();
+            (Eye { view: at.inverse(), sx: p.x_axis.x, sy: p.y_axis.y, near }, at, 0.0)
+        }
+    };
+    let looks = view.map(|view| (camera_id, view.looks()));
+    let resting = looks.is_some()
+        && state.frame < state.look_at
+        && state.from == From { eye, looks, hills: hills.version(), hilly: state.from.hilly }
+        && !(state.from.hilly && hills.inside(at.translation_vec3a()))
+        && state.walls.iter().all(|(entity, was)| blockers.at(*entity) == Some(*was));
+    if let Some(view) = view.filter(|_| resting) {
+        let before = state.hidden.len();
+        for &entity in seen.iter().flat_map(|seen| seen.stirred()) {
+            if let Ok(n) = state.hidden.binary_search(&entity)
+                && !state.hides(&hills, &shapes, entity)
+            {
+                state.hidden.remove(n);
+            }
+        }
+        if view.changed() || state.hidden.len() != before {
+            leave_out(view.meshes(), &mut state.hidden, visible.get_mut(mesh));
+            HIDDEN.store(state.hidden.len(), Ordering::Relaxed);
+        }
+        return;
+    }
     let small = cfg!(target_arch = "wasm32") || quality.as_ref().is_some_and(|q| q.is_phone());
     // Coarse on purpose: drawing the blocks into it is most of this
     // system's time, and it grows with the number of cells.
@@ -426,160 +565,134 @@ pub(crate) fn cull(
     // Rank every candidate from what was gathered (cheap), then look up only
     // the best ones until enough are found that can still hide things.
     let most = if small { 24 } else { 48 };
-    let ranking = state.frame >= state.rank_at;
-    if ranking {
-        state.rank_at = state.frame + RANK_EVERY;
-        let eye_at = at.translation_vec3a();
-        let take = most * 3;
-        let mut ranked: Vec<(f32, Entity)> = Vec::with_capacity(take * 4);
-        // Most score far below the ones picked last time, which is quicker
-        // to see than whether they are in view.
-        let mut cut = state.cut * 0.5;
-        loop {
-            for c in &state.candidates {
-                let score = c.area / (c.center - eye_at).length_squared().max(1.0);
-                if score < cut {
-                    continue;
-                }
-                let z = -eye.view.transform_point3a(c.center).z;
-                if z + c.radius <= eye.near {
-                    continue;
-                }
-                if let Some((r, _)) = eye.sphere_rect(c.center, c.radius)
-                    && (r[2] < -1.0 || r[0] > 1.0 || r[3] < -1.0 || r[1] > 1.0)
-                {
-                    continue;
-                }
-                ranked.push((score, c.entity));
+    let take = most * 3;
+    let mut ranked: Vec<(f32, Entity)> = Vec::with_capacity(take * 4);
+    // Most score far below the ones picked last time, which is quicker
+    // to see than whether they are in view.
+    let mut cut = state.cut * 0.5;
+    loop {
+        for c in &state.candidates {
+            let score = c.area / (c.center - middle.translation).length_squared().max(1.0);
+            if score < cut {
+                continue;
             }
-            if ranked.len() >= take || cut == 0.0 {
-                break;
+            let z = -eye.view.transform_point3a(c.center).z;
+            if z + c.radius <= eye.near {
+                continue;
             }
-            // The view changed a lot: look over them all.
-            ranked.clear();
-            cut = 0.0;
+            if let Some((r, _)) = eye.sphere_rect(c.center, c.radius)
+                && (r[2] < -1.0 || r[0] > 1.0 || r[3] < -1.0 || r[1] > 1.0)
+            {
+                continue;
+            }
+            ranked.push((score, c.entity));
         }
-        if ranked.len() > take {
-            ranked.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0));
-            state.cut = ranked[take].0;
-            ranked.truncate(take);
-        } else {
-            state.cut = 0.0;
+        if ranked.len() >= take || cut == 0.0 {
+            break;
         }
-        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        state.ranked.clear();
-        state.ranked.extend(ranked.into_iter().map(|r| r.1));
+        // The view changed a lot: look over them all.
+        ranked.clear();
+        cut = 0.0;
     }
+    if ranked.len() > take {
+        ranked.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0));
+        state.cut = ranked[take].0;
+        ranked.truncate(take);
+    } else {
+        state.cut = 0.0;
+    }
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     state.blocks.clear();
-    for &entity in &state.ranked {
+    state.walls.clear();
+    for (_, entity) in ranked {
         if state.blocks.len() >= most {
             break;
         }
-        let Ok((transform, look, inherited, geometry, file, surface)) = blockers.get(entity) else {
-            continue;
-        };
-        if !opaque_block(geometry, file, surface, look) || !(inherited.get() || clusters.merged(entity)) {
-            continue;
-        }
-        let center = transform.translation_vec3a();
-        let radius = transform.radius_vec3a(Vec3A::splat(0.5));
-        if -eye.view.transform_point3a(center).z + radius <= eye.near {
+        let Some(block) = blockers.at(entity) else { continue };
+        let Some(shape) = inset(&block, middle.translation, slack) else { continue };
+        let radius = shape.matrix3.mul_vec3a(Vec3A::splat(0.5)).length();
+        if -eye.view.transform_point3a(shape.translation).z + radius <= eye.near {
             continue;
         }
-        state.blocks.push(transform.affine());
+        state.blocks.push(shape);
+        state.walls.push((entity, block));
     }
     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-        .map(|(x, y)| at.affine().transform_vector3a(Vec3A::new(x / eye.sx, y / eye.sy, -1.0)));
+        .map(|(x, y)| middle.transform_vector3a(Vec3A::new(x / eye.sx, y / eye.sy, -1.0)));
     let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
-    let hilly = hills.look(at.translation_vec3a(), corners, ranges);
+    let hilly = hills.look(middle.translation, slack, corners, ranges);
+    state.look_at = state.frame + LOOK_EVERY;
+    state.from = From { eye, looks, hills: hills.version(), hilly };
     if state.blocks.is_empty() && !hilly {
-        state.hidden.clear();
         state.cull_at = state.frame + REST;
-        HIDDEN.store(0, Ordering::Relaxed);
+        show_all(state, &mut visible);
         return;
     }
     // The same blocks from the same place look the same.
     if state.drawn.0 != eye || state.drawn.1 != state.blocks {
         state.levels[0].2.fill(0.0);
         let blocks = std::mem::take(&mut state.blocks);
-        if ranking || state.showed.len() != blocks.len() {
-            state.showed = blocks.iter().map(|block| state.draw(&eye, block)).collect();
-        } else {
-            for (at, block) in blocks.iter().enumerate() {
-                if state.showed[at] {
-                    state.draw(&eye, block);
-                }
-            }
+        for block in &blocks {
+            state.draw(&eye, block);
         }
         state.shrink();
         state.blocks = std::mem::replace(&mut state.drawn.1, blocks);
         state.drawn.0 = eye;
     }
 
-    let list = visible.get_mut(TypeId::of::<Mesh3d>());
-    let mut due = std::mem::take(&mut state.due);
     let mut hidden = std::mem::take(&mut state.hidden);
-    // After a rest nothing is known yet, so everything is looked at.
-    let (all, turn) = (hidden.is_empty(), state.frame % TURNS);
-    let mut was = hidden.iter().peekable();
-    due.clear();
-    due.extend(list.iter().copied().enumerate().filter(|(_, entity)| {
-        while was.next_if(|w| *w < entity).is_some() {}
-        all || was.next_if_eq(&entity).is_some() || entity.index_u32() % TURNS == turn
-    }));
+    let all = view.map_or_else(|| visible.get(mesh), |view| view.meshes());
     let (state_ref, hills) = (&*state, &*hills);
-    let behind = |entity: Entity| {
-        let Ok((transform, aabb)) = shapes.get(entity) else {
-            return false;
-        };
-        let world = transform.affine();
-        let center = world.transform_point3a(aabb.center);
-        if hilly && hills.hide(center, world.matrix3.abs() * aabb.half_extents) {
-            return true;
-        }
-        let radius = transform.radius_vec3a(aabb.half_extents);
-        let Some((r, nearest)) = eye.sphere_rect(center, radius) else {
-            return false;
-        };
-        if state_ref.behind(r, nearest) {
-            return true;
-        }
-        radius >= 8.0
-            && eye
-                .rect(&world, aabb.center, aabb.half_extents)
-                .is_some_and(|(r, nearest)| state_ref.behind(r, nearest))
-    };
+    let behind = |entity: &Entity| state_ref.hides(hills, &shapes, *entity);
+    let before = std::mem::take(&mut hidden);
     // Short lists are quicker here than handed to the other threads, which
     // are often busy with other systems.
-    if due.len() < 4096 {
-        due.retain(|d| behind(d.1));
+    if all.len() < 4096 {
+        hidden.extend(all.iter().copied().filter(behind));
     } else {
-        due = due
+        hidden = all
             .par_chunk_map(ComputeTaskPool::get(), 1024, |_, chunk| {
-                chunk.iter().copied().filter(|d| behind(d.1)).collect::<Vec<_>>()
+                chunk.iter().copied().filter(behind).collect::<Vec<_>>()
             })
             .concat();
     }
-    hidden.clear();
-    if due.len() * WORTH <= list.len() {
+    if hidden.len() * WORTH <= all.len() {
         state.cull_at = state.frame + REST;
-        due.clear();
+        hidden.clear();
     }
-    if !due.is_empty() {
-        hidden.extend(due.iter().map(|d| d.1));
-        let (mut at, mut gone) = (0, due.iter().peekable());
-        list.retain(|_| {
-            at += 1;
-            gone.next_if(|g| g.0 == at - 1).is_none()
-        });
+    if hidden != before || view.is_none_or(|view| view.changed()) {
+        let mut kept = Vec::with_capacity(all.len());
+        leave_out(all, &mut hidden, &mut kept);
+        *visible.get_mut(mesh) = kept;
     }
     HIDDEN.store(hidden.len(), Ordering::Relaxed);
-    (state.due, state.hidden) = (due, hidden);
+    state.hidden = hidden;
+}
+
+/// Puts what is in `all` but not in `hidden` into `out`, and leaves only what
+/// is in `all` in `hidden`. (Both are sorted.)
+fn leave_out(all: &[Entity], hidden: &mut Vec<Entity>, out: &mut Vec<Entity>) {
+    out.clear();
+    let (mut n, mut kept) = (0, 0);
+    for entity in all {
+        while n < hidden.len() && hidden[n] < *entity {
+            n += 1;
+        }
+        if n < hidden.len() && hidden[n] == *entity {
+            hidden[kept] = *entity;
+            (n, kept) = (n + 1, kept + 1);
+        } else {
+            out.push(*entity);
+        }
+    }
+    hidden.truncate(kept);
 }
 
 #[cfg(test)]
 mod tests {
     use bevy::camera::CameraProjection;
+    use bevy::camera::primitives::Frustum;
+    use bevy::camera::visibility::VisibilityClass;
 
     use super::*;
 
@@ -739,6 +852,10 @@ mod tests {
         assert!(!hides(&o, &e, wall(-40.0, Vec3::splat(3.0))));
     }
 
+    fn lens() -> PerspectiveProjection {
+        PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, near: 0.1, far: 1000.0, ..default() }
+    }
+
     fn world() -> App {
         let mut app = App::new();
         app.init_resource::<Occlusion>()
@@ -746,14 +863,13 @@ mod tests {
             .init_resource::<Clusters>()
             .add_systems(Update, cull);
         let mut camera = Camera::default();
-        camera.computed.clip_from_view =
-            PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, near: 0.1, ..default() }
-                .get_clip_from_view();
+        camera.computed.clip_from_view = lens().get_clip_from_view();
         app.world_mut().spawn((
             camera,
             CameraRig::default(),
             GlobalTransform::IDENTITY,
             VisibleEntities::default(),
+            Frustum::default(),
         ));
         app
     }
@@ -776,6 +892,9 @@ mod tests {
                 PartMeshFile::default(),
                 GlobalTransform::from(at),
                 InheritedVisibility::VISIBLE,
+                ViewVisibility::default(),
+                VisibilityClass([TypeId::of::<Mesh3d>()].into_iter().collect()),
+                Mesh3d::default(),
                 Aabb { center: Vec3A::ZERO, half_extents: Vec3A::splat(0.5) },
             ))
             .id()
@@ -808,7 +927,7 @@ mod tests {
         let wall =
             block(&mut app, Transform::from_xyz(0.0, 0.0, -20.0).with_scale(Vec3::new(30.0, 30.0, 1.0)));
         all.push(wall);
-        for _ in 0..GATHER_EVERY + REST + TURNS {
+        for _ in 0..GATHER_EVERY + REST {
             frame(&mut app, Transform::IDENTITY, &all);
         }
         for _ in 0..2 * GATHER_EVERY {
@@ -820,14 +939,14 @@ mod tests {
         *app.world_mut().get_mut(all[3]).unwrap() = GlobalTransform::from(out);
         assert!(frame(&mut app, Transform::IDENTITY, &all).contains(&all[3]));
         *app.world_mut().get_mut(all[3]).unwrap() = was;
-        for _ in 0..TURNS {
+        for _ in 0..LOOK_EVERY {
             frame(&mut app, Transform::IDENTITY, &all);
         }
         assert_eq!(frame(&mut app, Transform::IDENTITY, &all), [wall]);
         // The camera steps past the wall, and back.
         let beside = Transform::from_xyz(60.0, 0.0, 0.0).looking_at(Vec3::new(0.0, 0.0, -60.0), Vec3::Y);
         assert_eq!(frame(&mut app, beside, &all).len(), all.len());
-        for _ in 0..REST + TURNS {
+        for _ in 0..REST + LOOK_EVERY {
             frame(&mut app, Transform::IDENTITY, &all);
         }
         assert_eq!(frame(&mut app, Transform::IDENTITY, &all), [wall]);
@@ -841,7 +960,21 @@ mod tests {
     /// blocks where some move.
     #[test]
     fn nothing_in_plain_view_is_left_out() {
-        let mut app = world();
+        fly(world(), 1.0);
+    }
+
+    /// The same when only what may have changed is looked at.
+    #[test]
+    fn nothing_in_plain_view_is_left_out_with_room() {
+        for speed in [1.0, 0.1] {
+            let mut app = world();
+            app.init_resource::<Seen>().add_systems(Update, crate::seen::look_from_cameras.before(cull));
+            fly(app, speed);
+        }
+    }
+
+    fn fly(mut app: App, speed: f32) {
+        let room = app.world().contains_resource::<Seen>();
         let mut seed = 7u32;
         let mut random = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -861,19 +994,35 @@ mod tests {
             all.push(block(&mut app, place));
             places.push(place);
         }
-        let mut left_out = 0;
+        let (mut left_out, mut rested) = (0, 0);
         for f in 0..400 {
-            let t = f as f32 * 0.01;
+            let t = f as f32 * 0.01 * speed;
             // Standing still for part of the way.
             let t = if (1.0..2.0).contains(&t) { 1.0 } else { t };
             let eye = Vec3::new(110.0 * (t * 1.3).cos(), 6.0 * t.sin(), 110.0 * (t * 0.9).sin());
             let camera =
                 Transform::from_translation(eye).looking_at(Vec3::new(0.0, 0.0, 20.0 * t.cos()), Vec3::Y);
-            for n in (0..all.len()).step_by(9) {
+            // (With the blocks that hide the others among them now and then.)
+            let first = if room && f / 50 % 2 == 0 { 63 } else { 0 };
+            for n in (first..all.len()).step_by(9) {
                 places[n].translation.x += (f as f32 * 0.1 + n as f32).sin();
                 *app.world_mut().get_mut(all[n]).unwrap() = GlobalTransform::from(places[n]);
             }
-            let drawn = frame(&mut app, camera, &all);
+            let drawn = if room {
+                let before = app.world_mut().change_tick();
+                let mut cameras = app.world_mut().query::<(&mut GlobalTransform, &mut Frustum)>();
+                let (mut at, mut frustum) = cameras.single_mut(app.world_mut()).unwrap();
+                *at = camera.into();
+                *frustum = lens().compute_frustum(&camera.into());
+                app.update();
+                let mut cameras = app.world_mut().query::<Ref<VisibleEntities>>();
+                let visible = cameras.single(app.world()).unwrap();
+                let now = app.world().read_change_tick();
+                rested += usize::from(!visible.last_changed().is_newer_than(before, now));
+                visible.get(TypeId::of::<Mesh3d>()).to_vec()
+            } else {
+                frame(&mut app, camera, &all)
+            };
             for (n, entity) in all.iter().enumerate() {
                 if drawn.binary_search(entity).is_ok() {
                     continue;
@@ -903,5 +1052,6 @@ mod tests {
             }
         }
         assert!(left_out > 2000, "only {left_out} left out: this tests nothing");
+        assert!(!room || speed == 1.0 || rested > 20, "the list was another one in all but {rested} frames");
     }
 }

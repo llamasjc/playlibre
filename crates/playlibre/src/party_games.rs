@@ -131,7 +131,7 @@ pub fn tag() -> InstanceTree {
     }
     // A raised platform in the middle with ramps up two sides.
     let deck = block(&mut tree, play, "Deck", [0.0, 3.5, 0.0], [22.0, 1.0, 22.0], [200, 170, 120]);
-    material(&mut tree, deck, Material::Wood);
+    material(&mut tree, deck, Material::WoodPlanks);
     for (x, z) in [(-9.0, -9.0), (9.0, -9.0), (-9.0, 9.0), (9.0, 9.0)] {
         block(&mut tree, play, "Leg", [x, 1.5, z], [1.5, 3.0, 1.5], [150, 120, 80]);
     }
@@ -142,7 +142,7 @@ pub fn tag() -> InstanceTree {
         set(&mut tree, ramp, Property::Position, PropertyValue::Vec3(Vec3::new(at[0], 2.0, at[1])));
         set(&mut tree, ramp, Property::Color, PropertyValue::Color3(Color3::from_rgb8(200, 170, 120)));
         set(&mut tree, ramp, Property::Anchored, PropertyValue::Bool(true));
-        material(&mut tree, ramp, Material::Wood);
+        material(&mut tree, ramp, Material::WoodPlanks);
         orient(&mut tree, ramp, [0.0, yaw, 0.0]);
     }
     // Two tunnels: a roof on two walls.
@@ -199,7 +199,7 @@ fn house(
     let model = add(tree, parent, ClassKind::Model, "House");
     let floor = block(tree, model, "Floor", [x, 0.05, z], [20.0, 0.1, 16.0], [190, 160, 120]);
     paint(tree, floor);
-    material(tree, floor, Material::Wood);
+    material(tree, floor, Material::WoodPlanks);
     // Back and side walls.
     block(tree, model, "Wall", [x, 4.0, z - 8.0 * door], [20.0, 8.0, 1.0], colour);
     block(tree, model, "Wall", [x - 10.0, 4.0, z], [1.0, 8.0, 16.0], colour);

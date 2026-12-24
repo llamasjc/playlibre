@@ -172,9 +172,13 @@ pub struct ChangedMeshes {
     pub(crate) moved: Vec<Entity>,
     /// How many times `changed` was filled.
     changed_frame: u32,
+    /// For some of them it was more than their place, size or tag.
+    remade: bool,
     /// They came into view or left it.
     pub(crate) seen: Vec<Entity>,
     seen_frame: u32,
+    /// How many times `seen` was looked for.
+    looks: u32,
 }
 
 /// The frame of the [`ChangedMeshes`] that a system read last.
@@ -182,14 +186,30 @@ pub struct ChangedMeshes {
 pub struct LastRead(Option<u32>);
 
 impl ChangedMeshes {
+    pub fn kinds(&self) -> (&[Entity], bool) { (&self.seen, self.remade) }
+    /// Whether nothing came into view or left it, and no mesh was swapped or
+    /// is drawn in another way. (Some may have moved or got another colour.)
+    pub fn same_shapes(&self) -> bool {
+        self.seen.is_empty() && !self.remade
+    }
+
     /// For a frame that only moved things.
     pub fn only_moved(&mut self, moved: impl IntoIterator<Item = Entity>) {
         self.changed.clear();
         self.moved.clear();
         self.moved.extend(moved);
+        self.remade = false;
         self.changed_frame = self.changed_frame.wrapping_add(1);
         self.seen.clear();
         self.seen_frame = self.seen_frame.wrapping_add(1);
+    }
+
+    /// Like [`Self::follows`], for who is not asked in frames that only moved
+    /// things.
+    pub(crate) fn follows_look(&self, last: &mut LastRead) -> bool {
+        let before = last.0.replace(self.looks);
+        self.changed_frame == self.seen_frame
+            && before.is_some_and(|before| self.looks.wrapping_sub(before) <= 1)
     }
 
     /// Whether the lists have everything that changed since `last`, which
@@ -210,6 +230,7 @@ pub(crate) fn find_changed_meshes(
 ) {
     let found = &mut *found;
     found.changed.clear();
+    found.remade = false;
     found.moved.clear();
     found.changed_frame = found.changed_frame.wrapping_add(1);
     for (
@@ -240,10 +261,10 @@ pub(crate) fn find_changed_meshes(
             let moved =
                 shown & (newer(&transform, start) | newer_if_any(&previous_transform, start));
             let changed = shown
+                & (newer_if_any(&aabb, start) | newer_if_any(&tag, start));
+            let remade = shown
                 & (newer(&mesh, start)
                     | newer_if_any(&lightmap, start)
-                    | newer_if_any(&aabb, start)
-                    | newer_if_any(&tag, start)
                     | newer_if_any(&visibility_range, start)
                     | newer_if_any(&skin, start)
                     | newer_if_any(&render_layers, start)
@@ -253,6 +274,8 @@ pub(crate) fn find_changed_meshes(
                     | newer_if_any(&not_shadow_caster, start)
                     | newer_if_any(&no_automatic_batching, start)
                     | newer_if_any(&no_cpu_culling, start));
+            found.remade |= remade != 0;
+            let changed = changed | remade;
             found
                 .changed
                 .extend(bits(changed).map(|at| entities[start + at]));
@@ -271,6 +294,7 @@ pub(crate) fn find_newly_seen_meshes(
     let found = &mut *found;
     found.seen.clear();
     found.seen_frame = found.seen_frame.wrapping_add(1);
+    found.looks = found.looks.wrapping_add(1);
     for (entities, visibilities) in meshes.contiguous_iter().into_iter().flatten() {
         for start in (0..entities.len()).step_by(RUN) {
             let changed = newer(&visibilities, start);

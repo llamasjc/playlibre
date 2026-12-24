@@ -141,8 +141,12 @@ const FILES_BURST: f32 = 4000.0;
 const MAX_SHARED_FILE: usize = 8 * 1024 * 1024;
 const MAX_ASKS: usize = 32;
 const MOST_ACCEPTS: usize = 64;
-/// How long a computer may stay connected without saying hello.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a computer may stay connected without saying hello. Its hello
+/// comes right after the key exchange, which a weak connection can hold up
+/// for most of [`HANDSHAKE_TIMEOUT`]; at ten seconds, players on poor Wi-Fi
+/// were hung up on before they could say it. [`MAX_WAITING`] still bounds
+/// how many may wait.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(35);
 /// Each side says something at least this often (a `ka`, "keep alive",
 /// when it has nothing else to say), so the other can tell a quiet game
 /// from a connection that went away without hanging up.
@@ -153,7 +157,7 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
-pub const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) const LOG_BACKLOG: usize = 5_000;
 const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
@@ -238,8 +242,11 @@ const MAGIC: &[u8; 4] = b"LRXE";
 /// The most a Noise message may carry, and so each frame's plain part.
 const NOISE_MAX: usize = 65535;
 const FRAME_PLAIN: usize = NOISE_MAX - 16;
-/// How long the key exchange may take before giving up.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the key exchange may take before giving up. Weak Wi-Fi and
+/// phone signal lose and resend packets for many seconds, and a join code
+/// has to find the host first, so this is generous: running out of time is
+/// a network that was too slow, never a sign of a different version.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A byte stream that never blocks, other than a TCP socket: reads and
 /// writes that can't go ahead yet fail with [`ErrorKind::WouldBlock`], as a
@@ -312,6 +319,9 @@ pub(crate) struct Conn {
     /// Bytes from the wire not yet decrypted.
     wire_in: Vec<u8>,
     read_buf: Vec<u8>,
+    /// Joining: the host answered in plain JSON, as copies of PlayLibre
+    /// from before encryption do (see [`disagreed`](Self::disagreed)).
+    answered_plain: bool,
     /// Decrypted bytes not yet split into messages.
     received: Vec<u8>,
     /// Messages waiting to be encrypted (until the keys are agreed).
@@ -332,6 +342,8 @@ pub(crate) struct Conn {
     /// When something last came in, and when something last went out.
     heard: Instant,
     said: Instant,
+    /// When whole messages last came out of what had arrived.
+    progressed: Instant,
     /// Whether the other side sends keep-alives, so its silence means
     /// something.
     keeps_alive: bool,
@@ -467,6 +479,7 @@ impl Conn {
             magic_seen: false,
             wire_in: Vec::new(),
             read_buf: Vec::new(),
+            answered_plain: false,
             received: Vec::new(),
             plain_out: Vec::new(),
             unsent: Vec::new(),
@@ -478,6 +491,7 @@ impl Conn {
             safety: None,
             heard: Instant::now(),
             said: Instant::now(),
+            progressed: Instant::now(),
             keeps_alive: false,
             typed: false,
             lane: None,
@@ -494,6 +508,14 @@ impl Conn {
         matches!(self.noise, Noise::Ready(_))
     }
 
+    /// Whether the other side answered but keys could not be agreed: a
+    /// copy of PlayLibre too old or too new to talk to (one from before
+    /// encryption answers in plain JSON). A key exchange that just never
+    /// finished, because the network was too slow or dropped, is not this.
+    fn disagreed(&self) -> bool {
+        matches!(self.noise, Noise::Failed) || self.answered_plain
+    }
+
     /// Eight digits both ends of this connection see alike, once the keys
     /// are agreed. Someone listening in the middle makes them differ.
     pub(crate) fn safety_code(&self) -> Option<&str> {
@@ -501,13 +523,15 @@ impl Conn {
     }
 
     /// How long the other side has said nothing, counting only from when
-    /// everything it sent has been taken in (a computer busy with a big
-    /// world isn't reading, but the host isn't quiet).
+    /// this side last got through what it sent (a computer busy with a big
+    /// world isn't reading, but the host isn't quiet). Half a message left
+    /// over from a computer that went away mid-message doesn't count as
+    /// busy: nothing more of it is coming.
     fn silent_for(&self, now: Instant) -> Duration {
-        let busy = !self.wire_in.is_empty()
-            || !self.received.is_empty()
-            || self.parser.as_ref().is_some_and(|p| p.pending > 0);
-        if busy { Duration::ZERO } else { now.saturating_duration_since(self.heard) }
+        if self.parser.as_ref().is_some_and(|p| p.pending > 0) {
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(self.heard.max(self.progressed))
     }
 
     /// Whether the other side keeps alive and has been quiet for longer than `limit`.
@@ -870,6 +894,9 @@ impl Conn {
                 _ => {}
             }
         }
+        if start > 0 || !messages.is_empty() {
+            self.progressed = Instant::now();
+        }
         self.received.drain(..start);
         if self.closed {
             self.take_parsed(&mut messages);
@@ -878,6 +905,9 @@ impl Conn {
             self.closed = true;
         }
         if self.closed {
+            if !self.ready() && self.side == Side::Joining && self.wire_in.first() == Some(&b'{') {
+                self.answered_plain = true;
+            }
             self.received = Vec::new();
             self.wire_in = Vec::new();
         }
@@ -1125,6 +1155,8 @@ pub(crate) struct Hosting {
     /// Who a connection really is, for connections through an internet
     /// tunnel (see [`PlaySession::set_guest_lookup`]).
     who: Option<GuestLookup>,
+    /// See [`PlaySession::set_user_id_lookup`].
+    user_ids: Option<UserIdLookup>,
     /// Whether computers on the network may join by address while there is
     /// a tunnel (see [`PlaySession::allow_network_joins`]).
     network_joins: bool,
@@ -1157,6 +1189,24 @@ impl Drop for Hosting {
 /// the address it connects from), when something can vouch for it.
 pub type GuestLookup = Box<dyn Fn(SocketAddr) -> Option<String> + Send + Sync>;
 
+/// How many messages a player may send while their `UserId` is asked for.
+const MAX_BEFORE_IN: usize = 2000;
+
+/// The `UserId` of a proved player, as a [`UserIdLookup`] knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownUserId {
+    /// Still being asked for: the player waits a moment to come in.
+    Asking,
+    Is(i64),
+    /// The key belongs to nobody any more (their account moved to another
+    /// one), so the player gets a number as an unknown one does.
+    Nobody,
+}
+
+/// Says the `UserId` of the player with a proved id. Asked every step while
+/// they wait to come in, so it must not block.
+pub type UserIdLookup = Box<dyn Fn(&str) -> KnownUserId + Send + Sync>;
+
 pub type LogAccess = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Someone removed from a hosted game.
@@ -1180,6 +1230,8 @@ struct Peer {
     /// Where they connected from, and their player id when it was proved.
     from: Option<SocketAddr>,
     account: Option<String>,
+    /// Their hello and what came after it, while their `UserId` is asked for.
+    waiting: Vec<(Json, bool)>,
     queue: VecDeque<Out>,
     /// Events and answers kept back while the connection is behind.
     held: Vec<Out>,
@@ -1253,6 +1305,7 @@ impl Peer {
             files: Allowance::new(FILES_PER_SECOND, FILES_BURST, now),
             asks: Vec::new(),
             warned: false,
+            waiting: Vec::new(),
             stream: Replicator { split_motion: true, ..Replicator::default() },
             stream_requests: Vec::new(),
             reach: 0.0,
@@ -1420,6 +1473,65 @@ impl Peer {
     }
 }
 
+/// What the host said each property that names an instance (a weld's
+/// parts, a seat's occupant, an `ObjectValue`'s value) points at, by the
+/// host's ids. What one points at may come after it, or go and come back
+/// (streamed out and in, or out of the workspace for a while) as a new
+/// instance here, and the host doesn't say again where it points.
+#[derive(Default)]
+struct Links {
+    from: HashMap<InstanceId, Vec<(Property, u64)>>,
+    to: HashMap<u64, HashSet<(InstanceId, Property)>>,
+}
+
+impl Links {
+    fn say(&mut self, id: InstanceId, property: Property, target: Option<u64>) {
+        let said = self.from.entry(id).or_default();
+        if let Some(at) = said.iter().position(|(p, _)| *p == property) {
+            let (_, old) = said.swap_remove(at);
+            Self::drop_to(&mut self.to, old, (id, property));
+        }
+        if let Some(target) = target {
+            said.push((property, target));
+            self.to.entry(target).or_default().insert((id, property));
+        } else if said.is_empty() {
+            self.from.remove(&id);
+        }
+    }
+
+    fn drop_to(
+        to: &mut HashMap<u64, HashSet<(InstanceId, Property)>>,
+        target: u64,
+        from: (InstanceId, Property),
+    ) {
+        if let Some(set) = to.get_mut(&target) {
+            set.remove(&from);
+            if set.is_empty() {
+                to.remove(&target);
+            }
+        }
+    }
+
+    /// `id` is gone, with what it pointed at.
+    fn forget(&mut self, id: InstanceId) {
+        for (property, target) in self.from.remove(&id).unwrap_or_default() {
+            Self::drop_to(&mut self.to, target, (id, property));
+        }
+    }
+
+    fn wants(&self, target: u64) -> bool {
+        self.to.contains_key(&target)
+    }
+
+    fn to(&self, target: u64) -> Vec<(InstanceId, Property)> {
+        self.to.get(&target).map(|set| set.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn len(&self) -> usize {
+        self.from.len() + self.to.len()
+    }
+}
+
 /// A joined game: the connection and how the host's ids map to ours.
 pub(crate) struct Joined {
     conn: Conn,
@@ -1456,7 +1568,7 @@ pub(crate) struct Joined {
     /// The host's clock as seen from here, and the moment drawn.
     timeline: crate::smooth::Timeline,
     inbox: VecDeque<Incoming>,
-    waiting: Vec<(InstanceId, Property, u64)>,
+    links: Links,
     total: usize,
     got: usize,
     wrong_version: bool,
@@ -1508,6 +1620,18 @@ pub(crate) struct Joined {
     moves_heard: bool,
     move_sent: Option<Instant>,
     fast_move: Option<(Instant, [f32; 7])>,
+}
+
+/// Leaving (Leave, closing the app, joining elsewhere) tells the host
+/// straight away, so the player doesn't stand in the game until their
+/// silence runs out.
+impl Drop for Joined {
+    fn drop(&mut self) {
+        if self.conn.ready() && !self.conn.closed {
+            self.conn.send(&json!({ "t": "bye" }));
+            self.conn.flush();
+        }
+    }
 }
 
 /// The unanchored parts in the workspace, kept up from the tree's log of
@@ -1692,6 +1816,25 @@ pub(crate) struct Sent {
     pass: u64,
     /// The last [`Picture`] it was written in.
     pictured: u64,
+}
+
+/// One instance as [`PlaySession::shared_world`] shows it.
+#[derive(Debug, Clone)]
+pub struct SharedInstance {
+    pub class: ClassKind,
+    pub name: String,
+    /// By the host's id.
+    pub parent: Option<u64>,
+    pub props: Vec<(Property, SharedValue)>,
+    pub attributes: NamedValues,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SharedValue {
+    Plain(PropertyValue),
+    /// An instance by the host's id.
+    Instance(Option<u64>),
 }
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
@@ -3268,6 +3411,7 @@ impl Joined {
     /// Applies the host's operations to our tree.
     fn apply(&mut self, tree: &mut InstanceTree, ops: &[InOp]) {
         let mut links: Vec<(InstanceId, Property, Option<u64>)> = Vec::new();
+        let mut made = Vec::new();
         for op in ops {
             let (host, name, parent) = match &op.kind {
                 Kind::Create { host, class, name, parent } if !self.ids.contains_key(host) => {
@@ -3277,6 +3421,9 @@ impl Joined {
                     let Ok(id) = tree.create(*class, name.as_str()) else { continue };
                     self.ids.insert(*host, id);
                     self.back.insert(id, *host);
+                    if self.links.wants(*host) {
+                        made.push(*host);
+                    }
                     Self::fields(tree, id, op, false, &mut links);
                     let _ = tree.set_parent(id, parent.and_then(|p| self.local(p)));
                     continue;
@@ -3287,6 +3434,7 @@ impl Joined {
                     if let Some(id) = self.ids.remove(host) {
                         self.back.remove(&id);
                         self.motion_at.remove(&id);
+                        self.links.forget(id);
                         let _ = tree.destroy(id);
                     }
                     continue;
@@ -3340,33 +3488,20 @@ impl Joined {
         }
         // Links last: they may point at instances made later in the batch.
         for (id, property, target) in links {
-            match target.map(|t| (t, self.local(t))) {
-                Some((t, None)) if self.me.is_none() => self.waiting.push((id, property, t)),
-                Some((_, local)) => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(local));
-                }
-                None => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(None));
-                }
-            }
+            self.links.say(id, property, target);
+            let local = target.and_then(|t| self.local(t));
+            let _ = tree.set(id, property, PropertyValue::Ref(local));
         }
-        self.link_waiting(tree);
-    }
-
-    fn link_waiting(&mut self, tree: &mut InstanceTree) {
-        if self.waiting.is_empty() {
-            return;
-        }
-        let done = self.me.is_some();
-        let waiting = std::mem::take(&mut self.waiting);
-        for (id, property, target) in waiting {
-            match self.local(target) {
-                Some(local) => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(Some(local)));
-                }
-                None if !done && tree.exists(id) => self.waiting.push((id, property, target)),
-                None => {
-                    let _ = tree.set(id, property, PropertyValue::Ref(None));
+        // What came now may be what earlier links point at: a seat's
+        // occupant whose character wasn't in the world yet, or a weld's
+        // part that hadn't streamed in or had been away.
+        for host in made {
+            let Some(target) = self.local(host) else { continue };
+            for (id, property) in self.links.to(host) {
+                // Anything else there now, a script here put.
+                let free = tree.get_ref(id, property).is_none_or(|t| tree.is_destroyed(t).unwrap_or(true));
+                if free && tree.exists(id) {
+                    let _ = tree.set(id, property, PropertyValue::Ref(Some(target)));
                 }
             }
         }
@@ -4036,6 +4171,7 @@ impl PlaySession {
             teleports: Vec::new(),
             banned: Vec::new(),
             who: None,
+            user_ids: None,
             network_joins: true,
             silence: SILENCE_LIMIT,
             log_access: None,
@@ -4129,7 +4265,7 @@ impl PlaySession {
             glide: HashMap::new(),
             timeline: crate::smooth::Timeline::default(),
             inbox: VecDeque::new(),
-            waiting: Vec::new(),
+            links: Links::default(),
             total: 0,
             got: 0,
             wrong_version: false,
@@ -4224,6 +4360,12 @@ impl PlaySession {
         }
     }
 
+    /// Whether `id` is the host's, here in a joined game: the host may
+    /// still change it or put it back, whatever scripts here did with it.
+    pub(crate) fn is_the_hosts(&self, id: InstanceId) -> bool {
+        matches!(&self.link, Link::Client(joined) if joined.back.contains_key(&id))
+    }
+
     /// Lets go of what the network side remembers about instances freed
     /// since (see [`tidy`](Self::tidy)).
     pub(crate) fn tidy_link(&mut self, freed: &[InstanceId]) {
@@ -4278,6 +4420,50 @@ impl PlaySession {
         Ok(())
     }
 
+    /// Starts joining the same game again after the connection was lost
+    /// (see [`can_reconnect`](Self::can_reconnect)), as the same name and
+    /// look, but into a world of its own: this session keeps showing what
+    /// it had meanwhile. Step both; once the new one has
+    /// [`arrived`](Self::arrived), show it in place of this one (see
+    /// [`EngineState::take_over_rejoin`](crate::view::EngineState)). If it
+    /// loses its connection before then, drop it and try again later.
+    ///
+    /// On a weak connection the world can take a long while to come again;
+    /// [`reconnect`](Self::reconnect) empties the world first, so players
+    /// stared at an empty sky all that time.
+    pub fn rejoin(&self) -> Result<Self, String> {
+        let Link::Client(joined) = &self.link else { return Err("not a joined game".to_owned()) };
+        let tree: SharedTree = std::rc::Rc::new(std::cell::RefCell::new(InstanceTree::new()));
+        let mut again = Self::join(tree, &joined.address, &joined.name)?;
+        if let Link::Client(fresh) = &mut again.link {
+            fresh.silence = joined.silence;
+            if let Some(look) = joined.look.clone() {
+                fresh.conn.send(&json!({ "t": "look", "look": look }));
+                fresh.look = Some(look);
+            }
+        }
+        Ok(again)
+    }
+
+    /// Whether this joined game has its whole world and the player in it,
+    /// and is still connected: a [`rejoin`](Self::rejoin) ready to be shown.
+    pub fn arrived(&self) -> bool {
+        matches!(&self.link, Link::Client(j) if !j.conn.closed && j.me.is_some())
+    }
+
+    /// How long the host of this joined game has said nothing (it sends
+    /// something at least every second while all is well), or `None` when
+    /// not joined or no longer connected. A few seconds means the network
+    /// between is struggling.
+    pub fn host_quiet(&self) -> Option<Duration> {
+        match &self.link {
+            Link::Client(j) if !j.conn.closed && j.conn.keeps_alive && j.conn.ready() => {
+                Some(j.conn.silent_for(Instant::now()))
+            }
+            _ => None,
+        }
+    }
+
     /// How many instances the session keeps records about besides the
     /// world itself (what was sent, ids matched up, effects seen): for
     /// checking that a long game doesn't keep growing.
@@ -4289,8 +4475,51 @@ impl PlaySession {
                 host.replicator.as_ref().map_or(0, |r| r.sent.len() + r.later.len())
                     + host.peers.iter().map(|p| p.stream.sent.len() + p.stream.later.len()).sum::<usize>()
             }
-            Link::Client(j) => j.ids.len() + j.back.len() + j.glide.len() + j.started.len() + j.waiting.len(),
+            Link::Client(j) => j.ids.len() + j.back.len() + j.glide.len() + j.started.len() + j.links.len(),
         }
+    }
+
+    /// What this side holds of the world every computer shares, by the
+    /// host's ids: for a host everything players are sent, for a joined
+    /// computer everything it was sent (not what its own scripts made).
+    /// Comparing the two finds what went out of step.
+    pub fn shared_world(&self) -> std::collections::HashMap<u64, SharedInstance> {
+        let t = self.runtime.tree().borrow();
+        let host_id = |id: InstanceId| match &self.link {
+            Link::Client(j) => j.back.get(&id).copied(),
+            _ => Some(id.to_bits()),
+        };
+        let mut world = std::collections::HashMap::new();
+        for service in SHARED.iter().filter_map(|c| t.service(*c)) {
+            for id in t.descendants(service).unwrap_or_default() {
+                let Some(key) = host_id(id) else { continue };
+                if !shared_with_guests(&t, id) {
+                    continue;
+                }
+                let Some(sent) = snapshot(&t, id) else { continue };
+                let props = sent
+                    .props
+                    .into_iter()
+                    .filter(|(p, _)| *p != Property::Source)
+                    .map(|(p, v)| match v {
+                        PropertyValue::Ref(target) => (p, SharedValue::Instance(target.and_then(host_id))),
+                        other => (p, SharedValue::Plain(other)),
+                    })
+                    .collect();
+                world.insert(
+                    key,
+                    SharedInstance {
+                        class: sent.class,
+                        name: sent.name,
+                        parent: sent.parent.and_then(host_id),
+                        props,
+                        attributes: sent.attributes,
+                        tags: sent.tags,
+                    },
+                );
+            }
+        }
+        world
     }
 
     /// Removes `player` from the game, telling them `why`: a joined
@@ -4389,6 +4618,14 @@ impl PlaySession {
         if let Link::Host(host) = &mut self.link {
             host.who = Some(lookup);
             host.network_joins = false;
+        }
+    }
+
+    /// While hosting: how to find the `UserId` of a player whose id is
+    /// proved. Without it, it comes from their key alone.
+    pub fn set_user_id_lookup(&mut self, lookup: UserIdLookup) {
+        if let Link::Host(host) = &mut self.link {
+            host.user_ids = Some(lookup);
         }
     }
 
@@ -4626,12 +4863,29 @@ impl PlaySession {
         };
         let mut playing = host.peers.iter().filter(|p| p.player.is_some() && !p.conn.closed).count();
         for peer in &mut host.peers {
-            let mut arrived: Vec<(Json, bool)> =
-                peer.conn.receive().into_iter().map(|m| (m, false)).collect();
+            let mut arrived = std::mem::take(&mut peer.waiting);
+            arrived.extend(peer.conn.receive().into_iter().map(|m| (m, false)));
             arrived.extend(std::mem::take(&mut peer.fast_in).into_iter().map(|m| (m, true)));
             let mut moved = false;
-            for (message, by_datagram) in arrived {
+            let mut arrived = arrived.into_iter();
+            while let Some((message, by_datagram)) = arrived.next() {
                 let kind = message.get("t").and_then(Json::as_str).unwrap_or("");
+                let mut known = None;
+                if peer.player.is_none()
+                    && kind == "hello"
+                    && let Some(user_ids) = &host.user_ids
+                    && let Some(account) = peer.from.and_then(|from| host.who.as_ref()?(from))
+                {
+                    known = Some(user_ids(&account));
+                    if known == Some(KnownUserId::Asking) {
+                        peer.waiting.push((message, by_datagram));
+                        peer.waiting.extend(arrived);
+                        if peer.waiting.len() > MAX_BEFORE_IN {
+                            peer.conn.closed = true;
+                        }
+                        break;
+                    }
+                }
                 // Only moves and unreliable events come by datagram (and
                 // hellos, which only say the lane works).
                 if by_datagram && (peer.player.is_none() || !matches!(kind, "move" | "fire" | "pm")) {
@@ -4712,9 +4966,10 @@ impl PlaySession {
                         peer.asked = name.clone();
                         peer.conn.keeps_alive = message.get("ka").and_then(Json::as_bool) == Some(true);
                         // Players with a proved key keep their UserId from server to server.
-                        let user_id = match &peer.account {
-                            Some(account) => crate::session::user_id_for_key(account),
-                            None => self.next_user_id(),
+                        let user_id = match (known, &peer.account) {
+                            (Some(KnownUserId::Is(user_id)), _) => user_id,
+                            (None, Some(account)) => crate::session::user_id_for_key(account),
+                            _ => self.next_user_id(),
                         };
                         if let Some(join) = message.get("join").filter(|j| j.to_string().len() <= 80 * 1024) {
                             self.runtime.set_join_data(user_id, crate::session::join_data_of(join));
@@ -4736,6 +4991,12 @@ impl PlaySession {
                 if kind == "ka" {
                     peer.conn.keeps_alive = true;
                     continue;
+                }
+                // The player closed the game or the app: they leave now,
+                // not when their silence runs out.
+                if kind == "bye" {
+                    peer.conn.closed = true;
+                    break;
                 }
                 if kind == "got" {
                     peer.took(message.get("s").and_then(Json::as_u64).unwrap_or(0), now);
@@ -5137,7 +5398,7 @@ impl PlaySession {
             // The logs are read up to here, in the copy: what changes again
             // from now on must be logged again.
             let _ = (t.touched_len(), t.moved_len());
-            worlds_for(t.clone(), joining, primed.take())
+            worlds_for(t.clone_to_follow(), joining, primed.take())
         } else {
             Vec::new()
         };
@@ -5417,7 +5678,6 @@ impl PlaySession {
                 }
                 "you" => {
                     joined.me = message.get("player").and_then(Json::as_u64);
-                    joined.link_waiting(&mut tree.borrow_mut());
                     if !joined.clock.done {
                         joined.clock.done = true;
                         // What this frame has spent so far counts too.
@@ -5542,7 +5802,7 @@ impl PlaySession {
                 self.info(mark);
             }
         }
-        if joined.conn.closed && !joined.conn.ready() && joined.conn.bytes_read > 0 {
+        if joined.conn.closed && !joined.conn.ready() && joined.conn.disagreed() {
             joined.wrong_version = true;
         }
         if !joined.conn.closed && joined.conn.gone_quiet(joined.silence, Instant::now()) {

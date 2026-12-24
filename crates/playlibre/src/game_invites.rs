@@ -46,10 +46,11 @@ pub fn join_link(text: &str) -> Option<String> {
 pub struct Invites {
     /// The prompt is showing.
     open: bool,
-    /// Friends invited from the prompt that is showing, by account id.
-    invited: Vec<String>,
-    /// Invites on their way: account id, and the Hub's answer.
-    sending: Vec<(String, Slot<()>)>,
+    /// Friends invited from the prompt that is showing: account id, and
+    /// their `UserId` in games.
+    invited: Vec<(String, i64)>,
+    /// Invites on their way: account id, and their `UserId` once sent.
+    sending: Vec<(String, Slot<i64>)>,
     error: Option<String>,
     clock: i64,
 }
@@ -83,7 +84,7 @@ impl Invites {
         });
         for (id, result) in done {
             match result {
-                Ok(()) => self.invited.push(id),
+                Ok(user_id) => self.invited.push((id, user_id)),
                 Err(e) => self.error = Some(e),
             }
         }
@@ -130,7 +131,7 @@ impl Invites {
                         ui.label(&friend.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let id = friend.player_id.as_str();
-                            if self.invited.iter().any(|i| i == id) {
+                            if self.invited.iter().any(|(i, _)| i == id) {
                                 ui.weak(t("Invited"));
                             } else if self.sending.iter().any(|(i, _)| i == id) {
                                 ui.weak(t("Sending…"));
@@ -153,13 +154,15 @@ impl Invites {
             self.clock = now.max(self.clock + 1);
             let (time, hub, text) = (self.clock, hub.clone(), invite_text(game, code));
             let id = to.clone();
-            let slot: Slot<()> = Arc::default();
+            let slot: Slot<i64> = Arc::default();
             let out = slot.clone();
             std::thread::spawn(move || {
                 let result = crate::identity().and_then(|me| {
                     let from_id = me.player_id();
                     let signature = me.sign(&playlibre_hub::message_message(&from_id, &to, &text, time));
-                    hub.send_message(&NewMessage { from_id, to_id: to, text, time, signature }).map(|_| ())
+                    let user_id = hub.user_id_or_first(&to);
+                    hub.send_message(&NewMessage { from_id, to_id: to, text, time, signature })
+                        .map(|_| user_id)
                 });
                 *out.lock().unwrap() = Some(result);
             });
@@ -172,9 +175,7 @@ impl Invites {
 
     fn close(&mut self, session: &mut PlaySession) {
         self.open = false;
-        // Players' user ids in games come from their account ids.
-        let invited: Vec<i64> =
-            self.invited.drain(..).map(|id| playlibre_engine::session::user_id_for_key(&id)).collect();
+        let invited: Vec<i64> = self.invited.drain(..).map(|(_, user_id)| user_id).collect();
         session.invite_prompt_closed(&invited);
     }
 }

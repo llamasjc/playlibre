@@ -985,6 +985,16 @@ fn from_light(light: f32) -> u8 {
     table[(light.clamp(0.0, 1.0) * 4095.0).round() as usize]
 }
 
+/// RGBA pixels at half the size each way, `times` over.
+#[cfg(feature = "view")]
+pub fn smaller(mut size: [usize; 2], mut pixels: Vec<u8>, times: u32) -> ([usize; 2], Vec<u8>) {
+    for _ in 0..times {
+        let (half, w, h) = halve(&pixels, size[0] as u32, size[1] as u32);
+        (size, pixels) = ([w as usize, h as usize], half);
+    }
+    (size, pixels)
+}
+
 /// RGBA pixels at half the size each way (an odd last row or column is
 /// folded into the one before), each the average of the up to four it covers.
 #[cfg(feature = "view")]

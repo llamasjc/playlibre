@@ -283,6 +283,10 @@ impl Plugin for MeshRenderPlugin {
                             gpu_preprocessing::write_batched_instance_buffers::<MeshPipeline>
                                 .in_set(RenderSystems::PrepareResourcesFlush)
                                 .after(write_mesh_culling_data_buffer),
+                            gpu_preprocessing::write_instance_input_buffers::<MeshPipeline>
+                                .in_set(RenderSystems::PrepareResourcesFlush)
+                                .after(gpu_preprocessing::write_batched_instance_buffers::<MeshPipeline>)
+                                .run_if(resource_exists_and_equals(bevy_render::SameScene(true))),
                             gpu_preprocessing::delete_old_work_item_buffers::<MeshPipeline>
                                 .in_set(RenderSystems::PrepareResources),
                             collect_meshes_for_gpu_building
@@ -3048,7 +3052,8 @@ impl GetBatchData for MeshPipeline {
         SRes<MorphIndices>,
     );
     type BatchSetCompareData = MeshBatchSetCompareData;
-    type BatchCompareData = AssetId<Mesh>;
+    /// The mesh, and the material's place in its bind group.
+    type BatchCompareData = (AssetId<Mesh>, MaterialBindGroupSlot);
 
     type BufferData = MeshUniform;
 
@@ -3102,7 +3107,7 @@ impl GetBatchData for MeshPipeline {
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
-                mesh_instance.mesh_asset_id(),
+                (mesh_instance.mesh_asset_id(), material_bind_group_index.slot),
             )),
         ))
     }
@@ -3110,6 +3115,12 @@ impl GetBatchData for MeshPipeline {
 
 impl GetFullBatchData for MeshPipeline {
     type BufferInputData = MeshInputUniform;
+
+    /// Things that blend with what is behind them, and look different, have to
+    /// be drawn in the order of the phase.
+    fn same_batch(a: &Self::BatchCompareData, b: &Self::BatchCompareData, direct: bool) -> bool {
+        a.0 == b.0 && (direct || a.1 == b.1)
+    }
 
     fn get_index_and_compare_data(
         (mesh_instances, lightmaps, mesh_allocator, _, _): &SystemParamItem<Self::Param>,
@@ -3140,7 +3151,7 @@ impl GetFullBatchData for MeshPipeline {
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
-                mesh_instance.mesh_asset_id(),
+                (mesh_instance.mesh_asset_id(), material_bind_group_index.slot),
             )),
         ))
     }
@@ -4162,7 +4173,7 @@ pub fn prepare_mesh_bind_groups(
     render_lightmaps: Res<RenderLightmaps>,
     metadata_fallback_buffer: Res<MeshMetadataFallbackBuffer>,
     mut mesh_bind_groups: Option<ResMut<MeshBindGroups>>,
-    mut made_for: bevy_ecs::system::Local<Option<MeshBindGroupsKey>>,
+    mut made_for: Local<Option<MeshBindGroupsKey>>,
 ) {
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
@@ -4285,7 +4296,7 @@ pub fn prepare_mesh_bind_groups(
 #[derive(PartialEq)]
 pub struct MeshBindGroupsKey {
     model: (wgpu::Buffer, u64, Option<core::num::NonZero<u64>>),
-    metadata: Vec<(nonmax::NonMaxU32, BufferId)>,
+    metadata: Vec<(NonMaxU32, BufferId)>,
     skins: (BufferId, BufferId),
 }
 

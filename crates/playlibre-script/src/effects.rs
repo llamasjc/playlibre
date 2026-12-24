@@ -190,6 +190,11 @@ pub(crate) fn gradient_index(
     Ok(Some(value))
 }
 
+/// Whether member `key` sets several properties of a gradient at once.
+pub(crate) fn is_gradient_end(class: ClassKind, key: &str) -> bool {
+    curves::sequence_ends(class, key).is_some()
+}
+
 /// Sets a gradient's sequence member from a sequence or a single value; false if
 /// `key` isn't one.
 pub(crate) fn gradient_new_index(

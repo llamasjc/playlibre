@@ -888,6 +888,8 @@ fn play_sounds(
         crate::pictures::Forget::Missing => {
             playing.loaded.retain(|_, s| s.is_some());
             playing.lengths.retain(|_, l| l.is_some());
+            // (These may have looked before the file came.)
+            playing.measuring.clear();
         }
         crate::pictures::Forget::Nothing => {}
     }

@@ -7,10 +7,12 @@
 use std::ffi::{CStr, c_int, c_void};
 
 use mlua::{Lua, ffi};
-use playlibre_instance::{CFrame, Rotation, Vec3};
+use playlibre_instance::{CFrame, Rotation, UDim, UDim2, Vec2, Vec3};
 
-use crate::names::{cframe, constructors, globals};
-use crate::types::{LuaCFrame, rotation_rows, rotation_xyz, rotation_yxz};
+use crate::names::{cframe, constructors, globals, gui_values};
+use crate::types::{
+    LuaCFrame, LuaUDim, LuaUDim2, LuaVector2, nearly, rotation_rows, rotation_xyz, rotation_yxz,
+};
 
 /// The function each of these stands in for, then the CFrame metatable, as
 /// itself and as a pointer.
@@ -57,10 +59,11 @@ unsafe fn angles_at(state: State, at: c_int) -> Option<[f32; 3]> {
     }
 }
 
-enum Answer {
+pub(crate) enum Answer {
     CFrame(CFrame),
     Vector(Vec3),
     Number(f32),
+    Bool(bool),
 }
 
 impl From<CFrame> for Answer {
@@ -83,6 +86,7 @@ unsafe fn give(state: State, answer: Option<Answer>) -> c_int {
             Some(Answer::CFrame(cf)) => mlua::userdata::push_owned_userdata(state, LuaCFrame(cf), META),
             Some(Answer::Vector(v)) => ffi::lua_pushvector(state, v.x, v.y, v.z),
             Some(Answer::Number(n)) => ffi::lua_pushnumber(state, f64::from(n)),
+            Some(Answer::Bool(b)) => ffi::lua_pushboolean(state, b.into()),
             None => {
                 let args = ffi::lua_gettop(state);
                 ffi::luaL_checkstack(state, 2, std::ptr::null());
@@ -126,6 +130,23 @@ unsafe extern "C-unwind" fn subtract(state: State) -> c_int {
     }
 }
 
+/// What `cf.key` is, for the members read most.
+#[inline]
+pub(crate) fn field(cf: &CFrame, key: &[u8]) -> Option<Answer> {
+    Some(match key {
+        b"Position" => Answer::Vector(cf.pos),
+        b"X" => Answer::Number(cf.pos.x),
+        b"Y" => Answer::Number(cf.pos.y),
+        b"Z" => Answer::Number(cf.pos.z),
+        b"LookVector" => Answer::Vector(-cf.rot.z),
+        b"RightVector" | b"XVector" => Answer::Vector(cf.rot.x),
+        b"UpVector" | b"YVector" => Answer::Vector(cf.rot.y),
+        b"ZVector" => Answer::Vector(cf.rot.z),
+        b"Rotation" => cf.rot.into(),
+        _ => return None,
+    })
+}
+
 unsafe extern "C-unwind" fn index(state: State) -> c_int {
     unsafe {
         let answer = (|| {
@@ -135,19 +156,7 @@ unsafe extern "C-unwind" fn index(state: State) -> c_int {
             let mut len = 0;
             let key = ffi::lua_tolstring(state, 2, &mut len);
             let key = std::slice::from_raw_parts(key.cast::<u8>(), len);
-            let cf = cframe_at(state, 1)?;
-            Some(match key {
-                b"Position" => Answer::Vector(cf.pos),
-                b"X" => Answer::Number(cf.pos.x),
-                b"Y" => Answer::Number(cf.pos.y),
-                b"Z" => Answer::Number(cf.pos.z),
-                b"LookVector" => Answer::Vector(-cf.rot.z),
-                b"RightVector" | b"XVector" => Answer::Vector(cf.rot.x),
-                b"UpVector" | b"YVector" => Answer::Vector(cf.rot.y),
-                b"ZVector" => Answer::Vector(cf.rot.z),
-                b"Rotation" => cf.rot.into(),
-                _ => return None,
-            })
+            field(&cframe_at(state, 1)?, key)
         })();
         give(state, answer)
     }
@@ -174,6 +183,8 @@ unsafe extern "C-unwind" fn namecall(state: State) -> c_int {
                 }
                 (b"VectorToWorldSpace", 1) => Answer::Vector(cf.rot.apply(vector_at(state, 2)?)),
                 (b"VectorToObjectSpace", 1) => Answer::Vector(cf.rot.transpose().apply(vector_at(state, 2)?)),
+                (b"FuzzyEq", 1) => Answer::Bool(nearly(cf, cframe_at(state, 2)?, None)),
+                (b"FuzzyEq", 2) => Answer::Bool(nearly(cf, cframe_at(state, 2)?, Some(number_at(state, 3)?))),
                 (b"Lerp", 2) => cf.lerp(cframe_at(state, 2)?, number_at(state, 3)?).into(),
                 _ => return None,
             })
@@ -283,24 +294,148 @@ unsafe fn stand_in(state: State, meta: c_int, (name, function): Function) {
     }
 }
 
+/// Pushes a value made of a few numbers, those left out being 0.
+unsafe fn made_of<T: 'static>(state: State, make: impl FnOnce([f32; 4]) -> T) -> c_int {
+    unsafe {
+        let numbers = (|| {
+            let mut out = [0.0; 4];
+            for (at, n) in (1..=ffi::lua_gettop(state)).zip(&mut out) {
+                if ffi::lua_type(state, at) != ffi::LUA_TNIL {
+                    *n = number_at(state, at)?;
+                }
+            }
+            Some(out)
+        })();
+        match numbers {
+            Some(numbers) => {
+                mlua::userdata::push_owned_userdata(state, make(numbers), META);
+                1
+            }
+            None => give(state, None),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn vector2(state: State) -> c_int {
+    unsafe { made_of(state, |[x, y, ..]| LuaVector2(Vec2::new(x, y))) }
+}
+
+unsafe extern "C-unwind" fn udim(state: State) -> c_int {
+    unsafe { made_of(state, |[scale, offset, ..]| LuaUDim(UDim::new(scale, offset))) }
+}
+
+unsafe extern "C-unwind" fn udim2(state: State) -> c_int {
+    unsafe { made_of(state, |[xs, xo, ys, yo]| LuaUDim2(UDim2::new(xs, xo, ys, yo))) }
+}
+
+unsafe extern "C-unwind" fn udim2_scale(state: State) -> c_int {
+    unsafe { made_of(state, |[x, y, ..]| LuaUDim2(UDim2::new(x, 0.0, y, 0.0))) }
+}
+
+unsafe extern "C-unwind" fn udim2_offset(state: State) -> c_int {
+    unsafe { made_of(state, |[x, y, ..]| LuaUDim2(UDim2::new(0.0, x, 0.0, y))) }
+}
+
+unsafe fn vector2_at(state: State, at: c_int) -> Option<Vec2> {
+    unsafe {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, META_POINTER)) {
+            return None;
+        }
+        mlua::userdata::userdata_ptr::<LuaVector2>(state, at).map(|v| (*v).0)
+    }
+}
+
+/// Sums on two Vector2s, or on one and a number that stands for both parts.
+unsafe fn sum(state: State, of: impl Fn(f32, f32) -> f32) -> c_int {
+    unsafe {
+        let operand = |at| vector2_at(state, at).or_else(|| number_at(state, at).map(|n| Vec2::new(n, n)));
+        match (operand(1), operand(2)) {
+            (Some(a), Some(b)) => {
+                let made = LuaVector2(Vec2::new(of(a.x, b.x), of(a.y, b.y)));
+                mlua::userdata::push_owned_userdata(state, made, META);
+                1
+            }
+            _ => give(state, None),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn add_vector2(state: State) -> c_int {
+    unsafe { sum(state, |a, b| a + b) }
+}
+
+unsafe extern "C-unwind" fn subtract_vector2(state: State) -> c_int {
+    unsafe { sum(state, |a, b| a - b) }
+}
+
+unsafe extern "C-unwind" fn multiply_vector2(state: State) -> c_int {
+    unsafe { sum(state, |a, b| a * b) }
+}
+
+unsafe extern "C-unwind" fn divide_vector2(state: State) -> c_int {
+    unsafe { sum(state, |a, b| a / b) }
+}
+
+const VECTOR2_OPERATORS: [Function; 4] = [
+    (c"__add", add_vector2),
+    (c"__sub", subtract_vector2),
+    (c"__mul", multiply_vector2),
+    (c"__div", divide_vector2),
+];
+
+/// The same for what makes a Vector2, UDim and UDim2, once their libraries
+/// are there.
+pub(crate) fn install_makers(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+    let quicker = |lib: &str, probe: mlua::AnyUserData, makers: &[(&str, Function)]| -> mlua::Result<()> {
+        let lib: mlua::Table = g.get(lib)?;
+        for (key, function) in makers {
+            let original: mlua::Function = lib.get(*key)?;
+            lib.set(*key, quick_maker(lua, &probe, original, *function)?)?;
+        }
+        Ok(())
+    };
+    let probe = lua.create_userdata(LuaVector2(Vec2::ZERO))?;
+    quicker(globals::VECTOR2, probe.clone(), &[(constructors::NEW, (c"new", vector2))])?;
+    put_on(lua, probe, &VECTOR2_OPERATORS)?;
+    let probe = lua.create_userdata(LuaUDim(UDim::default()))?;
+    quicker(globals::UDIM, probe, &[(constructors::NEW, (c"new", udim))])?;
+    let probe = lua.create_userdata(LuaUDim2(UDim2::default()))?;
+    let makers = [
+        (constructors::NEW, (c"new", udim2 as ffi::lua_CFunction)),
+        (gui_values::FROM_SCALE, (c"fromScale", udim2_scale)),
+        (gui_values::FROM_OFFSET, (c"fromOffset", udim2_offset)),
+    ];
+    quicker(globals::UDIM2, probe, &makers)
+}
+
+/// `function` standing in for `original`, which makes what `probe` is.
+fn quick_maker(
+    lua: &Lua,
+    probe: &mlua::AnyUserData,
+    original: mlua::Function,
+    function: Function,
+) -> mlua::Result<mlua::Function> {
+    unsafe {
+        lua.exec_raw((probe.clone(), original), |state| {
+            ffi::lua_getmetatable(state, 1);
+            ffi::lua_insert(state, 1);
+            stand_in(state, 1, function);
+            ffi::lua_replace(state, 1);
+            ffi::lua_settop(state, 1);
+        })
+    }
+}
+
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let lib: mlua::Table = lua.globals().get(globals::CFRAME)?;
     let probe = lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?;
     for (key, function) in MAKERS {
         let original: mlua::Function = lib.get(key)?;
-        let quick: mlua::Function = unsafe {
-            lua.exec_raw((probe.clone(), original), |state| {
-                ffi::lua_getmetatable(state, 1);
-                ffi::lua_insert(state, 1);
-                stand_in(state, 1, function);
-                ffi::lua_replace(state, 1);
-                ffi::lua_settop(state, 1);
-            })?
-        };
-        lib.set(key, quick)?;
+        lib.set(key, quick_maker(lua, &probe, original, function)?)?;
     }
     unsafe {
-        lua.exec_raw::<()>(probe, |state| {
+        lua.exec_raw::<()>(probe.clone(), |state| {
             ffi::lua_getmetatable(state, 1);
             let readonly = ffi::lua_getreadonly(state, 2);
             ffi::lua_setreadonly(state, 2, 0);
@@ -308,7 +443,21 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             ffi::lua_rawgetfield(state, 2, c"__index".as_ptr());
             stand_in(state, 2, (c"__namecall", namecall));
             ffi::lua_setfield(state, 2, c"__namecall".as_ptr());
-            for function in OPERATORS {
+            ffi::lua_setreadonly(state, 2, readonly);
+            ffi::lua_settop(state, 0);
+        })?;
+    }
+    put_on(lua, probe, &OPERATORS)
+}
+
+/// Puts `functions` in place of those in the metatable of `probe`'s type.
+fn put_on(lua: &Lua, probe: mlua::AnyUserData, functions: &[Function]) -> mlua::Result<()> {
+    unsafe {
+        lua.exec_raw::<()>(probe, |state| {
+            ffi::lua_getmetatable(state, 1);
+            let readonly = ffi::lua_getreadonly(state, 2);
+            ffi::lua_setreadonly(state, 2, 0);
+            for &function in functions {
                 if ffi::lua_rawgetfield(state, 2, function.0.as_ptr()) == ffi::LUA_TFUNCTION {
                     stand_in(state, 2, function);
                     ffi::lua_rawsetfield(state, 2, function.0.as_ptr());

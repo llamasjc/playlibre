@@ -150,6 +150,49 @@ fn server_time_follows_the_servers_clock_on_a_client() {
     assert_eq!(printed(&client), vec!["true"]);
 }
 
+/// Everyone's player scripts reach a joined computer, and they can arrive
+/// before the host has said which player is ours. Only our own may start:
+/// the host's player is first in the list, and running its copies too made
+/// every HUD those scripts build show up twice.
+#[test]
+fn a_joined_computer_starts_only_its_own_players_scripts() {
+    let mut tree = InstanceTree::new();
+    let players = tree.service(ClassKind::Players).unwrap();
+    let add_player = |tree: &mut InstanceTree, name: &str| {
+        let player = tree.create(ClassKind::Player, name).unwrap();
+        tree.set_parent(player, Some(players)).unwrap();
+        player
+    };
+    let host = add_player(&mut tree, "Host");
+    let bea = add_player(&mut tree, "Bea");
+    let client = ScriptRuntime::new_with_tree(tree).unwrap();
+    client.set_net_role(NetRole::Client);
+    // The players' scripts arrive from the host.
+    for (player, name) in [(host, "Host"), (bea, "Bea")] {
+        let mut t = client.tree().borrow_mut();
+        let scripts = t.create(ClassKind::PlayerScripts, "PlayerScripts").unwrap();
+        t.set_parent(scripts, Some(player)).unwrap();
+        let script = t.create(ClassKind::LocalScript, "Hud").unwrap();
+        t.set(script, Property::Source, PropertyValue::String(format!("print('hud of {name}')"))).unwrap();
+        t.set_parent(script, Some(scripts)).unwrap();
+    }
+    let changes = client.tree().borrow_mut().drain_changes();
+    assert!(client.fire_changes(&changes).is_empty());
+    assert!(client.step(0.016).is_empty());
+    assert!(printed(&client).iter().all(|l| !l.starts_with("hud")));
+    // Then the host says which one is ours.
+    client.set_local_player(Some(bea));
+    let script = {
+        let t = client.tree().borrow();
+        let scripts = t.find_first_child_of_class(bea, ClassKind::PlayerScripts).unwrap().unwrap();
+        t.find_first_child(scripts, "Hud").unwrap().unwrap()
+    };
+    // (The engine starts a newly adopted player's scripts itself.)
+    assert!(client.run_local_scripts(script).is_empty());
+    assert!(client.step(0.016).is_empty());
+    assert_eq!(printed(&client), ["hud of Bea"]);
+}
+
 #[test]
 fn fonts_and_times_cross_and_mixed_tables_keep_their_list() {
     let (server, client, player, _) = pair();

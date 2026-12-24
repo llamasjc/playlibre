@@ -56,6 +56,7 @@ impl EffectPictures {
             let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                 address_mode_u: ImageAddressMode::Repeat,
                 address_mode_v: ImageAddressMode::Repeat,
+                anisotropy_clamp: crate::pictures::ANISOTROPY,
                 ..ImageSamplerDescriptor::linear()
             });
             let bytes = crate::pictures::bytes_for(&owned)?;

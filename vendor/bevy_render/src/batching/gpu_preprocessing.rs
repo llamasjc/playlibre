@@ -1307,20 +1307,14 @@ impl UntypedPhaseIndirectParametersBuffers {
                 indirect_parameters_count: 0,
             });
             self.indexed
-                .view_to_indirect_parameters_batch_ranges
-                .entry(*retained_view_entity)
-                .or_default()
-                .push(indirect_parameters_range.clone());
+                .add_batch_range(*retained_view_entity, indirect_parameters_range);
         } else {
             self.non_indexed.batch_sets.push(IndirectBatchSet {
                 indirect_parameters_base: indirect_parameters_range.start,
                 indirect_parameters_count: 0,
             });
             self.non_indexed
-                .view_to_indirect_parameters_batch_ranges
-                .entry(*retained_view_entity)
-                .or_default()
-                .push(indirect_parameters_range.clone());
+                .add_batch_range(*retained_view_entity, indirect_parameters_range);
         }
     }
 
@@ -1455,6 +1449,27 @@ where
 pub trait MeshClassIndirectParameters: Clone + ShaderSize + WriteInto {
     /// Either the string "indexed" or "non-indexed".
     fn debug_label() -> &'static str;
+}
+
+impl<IP> MeshClassIndirectParametersBuffers<IP>
+where
+    IP: Clone + ShaderSize + WriteInto,
+{
+    /// Adds batches whose indirect draw parameters have to be built for a view.
+    ///
+    /// Each range takes a compute dispatch of its own, and in a sorted phase
+    /// often every item is a batch set. The shader goes by the batches alone,
+    /// so ranges that follow each other are built together.
+    fn add_batch_range(&mut self, view: RetainedViewEntity, range: Range<u32>) {
+        let ranges = self
+            .view_to_indirect_parameters_batch_ranges
+            .entry(view)
+            .or_default();
+        match ranges.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => ranges.push(range),
+        }
+    }
 }
 
 impl<IP> MeshClassIndirectParametersBuffers<IP>
@@ -1943,7 +1958,7 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
                         &Some((ref batch_set_key, ref bin_key)),
                     ) => {
                         if *current_batch_set_key == *batch_set_key {
-                            if *current_bin_key == *bin_key {
+                            if GFBD::same_batch(current_bin_key, bin_key, no_indirect_drawing) {
                                 SortedPhaseItemBatchability::BatchOk
                             } else if no_indirect_drawing {
                                 // Without indirect drawing, different meshes need separate batch sets
@@ -2579,11 +2594,10 @@ where
     ) where
         IP: Clone + ShaderSize + WriteInto,
     {
-        indirect_parameters_buffers
-            .view_to_indirect_parameters_batch_ranges
-            .entry(retained_view_entity)
-            .or_default()
-            .push(self.initial_indirect_parameters_index..self.indirect_parameters_index);
+        indirect_parameters_buffers.add_batch_range(
+            retained_view_entity,
+            self.initial_indirect_parameters_index..self.indirect_parameters_index,
+        );
     }
 }
 
@@ -2707,6 +2721,34 @@ pub fn prepare_indirect_parameters_build_jobs(
             }
         }
     }
+}
+
+/// Writes only what tells where the meshes are, in place of
+/// [`write_batched_instance_buffers`], for a frame that draws the batches of the
+/// last one.
+pub fn write_instance_input_buffers<GFBD>(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    mut buffers: ResMut<BatchedInstanceBuffers<GFBD::BufferData, GFBD::BufferInputData>>,
+    pipeline_cache: Res<PipelineCache>,
+    mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
+    mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
+    sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
+) where
+    GFBD: GetFullBatchData,
+{
+    buffers
+        .previous_input_buffer
+        .write_buffer(&render_device, &render_queue);
+    let current = &mut buffers.current_input_buffer.buffer;
+    current.write_buffers(&render_device, &render_queue);
+    current.prepare_to_populate_buffers(
+        &render_device,
+        &pipeline_cache,
+        &mut sparse_buffer_update_jobs,
+        &mut sparse_buffer_update_bind_groups,
+        &sparse_buffer_update_pipelines,
+    );
 }
 
 /// A system that writes all instance buffers to the GPU.

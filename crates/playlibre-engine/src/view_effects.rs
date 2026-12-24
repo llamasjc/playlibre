@@ -86,15 +86,19 @@ pub fn bloom_look(tree: &InstanceTree) -> Option<BloomLook> {
     })
 }
 
+/// The colour grading before a game's own. Tone mapping already draws a
+/// part in the sun close to its Color; extra contrast and saturation on top
+/// of it turned brown parts orange and dark ones black, so there is only a
+/// touch of colour here.
 pub fn base_grading() -> ColorGrading {
     let mut out = ColorGrading::default();
-    out.global.post_saturation = 1.15;
-    // Contrast pivots on mid grey in linear light, so any contrast in the
-    // shadows pushes everything darker than a quarter grey to pure black:
-    // night scenes and shaded sides lost all their colour. Only the
-    // midtones and highlights get the extra punch.
+    out.global.post_saturation = 1.06;
+    // Too little to see, but it keeps the contrast and tint steps in the
+    // shader from the start: a game that turns one on would otherwise wait
+    // for a new one to be made, and show wrong colours until then.
+    out.global.temperature = 1e-6;
     for section in [&mut out.midtones, &mut out.highlights] {
-        section.contrast = 1.1;
+        section.contrast = 1.0 + 1e-5;
     }
     out
 }
@@ -194,8 +198,11 @@ fn kept_effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
         .collect()
 }
 
+/// How many pixels wide full blur is, in a view 1080 pixels high.
 const FULL_BLUR: f32 = 32.0;
 
+/// What is blurred: things nearer than `from` and farther than `to` studs,
+/// and how many pixels wide the blur gets there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlurLook {
     pub from: f32,
@@ -215,6 +222,7 @@ pub fn blur_look(tree: &InstanceTree) -> Option<BlurLook> {
     }
     let id = *kept_effects(tree, ClassKind::DepthOfFieldEffect).first()?;
     let focus = kept_number(tree, id, "FocusDistance", 0.05).clamp(0.0, 200.0);
+    // Nothing is blurred this far to both sides of the focus.
     let radius = kept_number(tree, id, "InFocusRadius", 10.0).clamp(0.0, 50.0);
     let far = FULL_BLUR * kept_number(tree, id, "FarIntensity", 0.75).clamp(0.0, 1.0);
     let near = FULL_BLUR * kept_number(tree, id, "NearIntensity", 0.75).clamp(0.0, 1.0);
@@ -792,6 +800,100 @@ fn forget_strips(drawn: &mut HashMap<InstanceId, (u32, Batch)>, frame: u32, pain
 /// culling has to be told to keep them (see [`NoFrustumCulling`]).
 pub(crate) const SKY_DISTANCE: f32 = 60_000.0;
 
+/// The air of an Atmosphere, as the public API docs describe it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Air {
+    pub colour: playlibre_instance::Color3,
+    /// The colour away from the sun; it needs haze and glare to show.
+    pub decay: playlibre_instance::Color3,
+    /// How much is in the air (0 to 1), hiding what is far off.
+    pub density: f32,
+    /// 0 blends far things into the sky, 1 leaves them standing out from it.
+    pub offset: f32,
+    /// How hazy it is, above the horizon and into the distance (0 to 10).
+    pub haze: f32,
+    /// How much the air glows round the sun (0 to 10); it needs haze.
+    pub glare: f32,
+}
+
+impl Air {
+    pub fn of(tree: &InstanceTree, atmosphere: InstanceId) -> Self {
+        let n = |p, d: f64| tree.get_number(atmosphere, p).unwrap_or(d) as f32;
+        let grey = playlibre_instance::Color3::new(0.78, 0.78, 0.78);
+        let colour = tree.get_color(atmosphere, Property::Color).unwrap_or(grey);
+        let kept = |name: &str| match tree.get_extra(atmosphere, name) {
+            Ok(Some(PropertyValue::Number(n))) => n as f32,
+            _ => 0.0,
+        };
+        Self {
+            colour,
+            decay: match tree.get_extra(atmosphere, "Decay") {
+                Ok(Some(PropertyValue::Color3(c))) => c,
+                _ => playlibre_instance::Color3::from_rgb8(106, 112, 125),
+            },
+            density: n(Property::Density, 0.395).clamp(0.0, 1.0),
+            offset: kept("Offset").clamp(0.0, 1.0),
+            haze: n(Property::Haze, 0.0).clamp(0.0, 10.0),
+            glare: kept("Glare").clamp(0.0, 10.0),
+        }
+    }
+
+    /// The air of the tree's Lighting, if it holds an Atmosphere.
+    fn in_lighting(tree: &InstanceTree) -> Option<Self> {
+        let lighting = tree.service(ClassKind::Lighting)?;
+        let id = tree.find_first_child_of_class(lighting, ClassKind::Atmosphere).ok().flatten()?;
+        Some(Self::of(tree, id))
+    }
+
+    /// How fast it hides what is far off, per stud.
+    pub fn thickness(&self) -> f32 {
+        self.density * 0.004 + self.haze * 0.0015
+    }
+
+    /// How much of the sky at the horizon the haze covers.
+    pub(crate) fn cover(&self) -> f32 {
+        1.0 - (-0.35 * self.haze).exp()
+    }
+
+    /// How strongly the air glows round the sun, 0 to 1.
+    pub fn glow(&self) -> f32 {
+        self.glare / 10.0 * self.cover()
+    }
+
+    /// The air as it looks along `ahead`: the Decay colour takes over away
+    /// from the sun, as far as there is haze and glare.
+    pub fn towards(&self, ahead: Vec3, sun: Vec3) -> Self {
+        let away = 0.5 - 0.5 * ahead.dot(sun);
+        let k = away * (self.glare.min(1.0)) * self.cover();
+        let mix = |a: f32, b: f32| a + (b - a) * k;
+        let colour = playlibre_instance::Color3::new(
+            mix(self.colour.r, self.decay.r),
+            mix(self.colour.g, self.decay.g),
+            mix(self.colour.b, self.decay.b),
+        );
+        Self { colour, ..*self }
+    }
+
+    /// Its colour lit by the sky: grey-white by day, a dim moonlit grey at
+    /// night.
+    pub fn lit(&self, daylight: f32) -> playlibre_instance::Color3 {
+        let light = 0.3 + 0.7 * daylight;
+        let tone = |c: f32, moon: f32| c * light * (1.0 + (moon - 1.0) * (1.0 - daylight));
+        let moon = crate::view::MOONLIGHT;
+        playlibre_instance::Color3::new(
+            tone(self.colour.r, moon.x),
+            tone(self.colour.g, moon.y),
+            tone(self.colour.b, moon.z),
+        )
+    }
+
+    /// The colour of the sky at the horizon behind this air.
+    pub fn over(&self, horizon: Color, daylight: f32) -> Color {
+        let c = self.lit(daylight);
+        horizon.to_srgba().mix(&Srgba::rgb(c.r, c.g, c.b), self.cover()).into()
+    }
+}
+
 /// What the sky draws at the current time of day.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkyLook {
@@ -810,6 +912,8 @@ pub struct SkyLook {
     pub sun_dir: Vec3,
     /// How far into the day it is: 0 at night, 1 by day.
     pub daylight: f32,
+    /// The air, when the place has an Atmosphere.
+    pub air: Option<Air>,
     /// Where the main light shines from, and its colour.
     pub light_dir: Vec3,
     pub light_colour: Color,
@@ -843,6 +947,7 @@ pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
         glow: colours.glow,
         sun_dir,
         daylight: colours.daylight,
+        air: Air::in_lighting(tree),
         light_dir: colours.light_dir,
         light_colour: colours.light_colour,
         sun_picture: sky

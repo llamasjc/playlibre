@@ -2,9 +2,9 @@
 //! boxes and beams ask the renderer for.
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use playlibre_engine::view::atmosphere_fog;
 use playlibre_engine::view_effects::{
-    base_grading, beams, bloom_look, blur_look, exposure_compensation, grading, selection_boxes, tonemapping,
+    Air, base_grading, beams, bloom_look, blur_look, exposure_compensation, grading, selection_boxes,
+    tonemapping,
 };
 use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
@@ -81,9 +81,10 @@ fn atmosphere_thickens_with_density_and_haze() {
     let mut tree = InstanceTree::new();
     let lighting = tree.service(ClassKind::Lighting).unwrap();
     let air = add(&mut tree, ClassKind::Atmosphere, lighting);
-    let (_, normal) = atmosphere_fog(&tree, air);
+    let normal = Air::of(&tree, air).thickness();
     tree.set(air, Property::Haze, PropertyValue::Number(5.0)).unwrap();
-    let (colour, hazy) = atmosphere_fog(&tree, air);
+    let now = Air::of(&tree, air);
+    let (colour, hazy) = (now.colour, now.thickness());
     assert!(normal > 0.0 && hazy > normal);
     assert_eq!(colour, Color3::from_rgb8(199, 199, 199));
 }
@@ -213,7 +214,10 @@ fn night_is_dark_blue_and_moonlit_not_grey() {
 fn shadows_keep_their_colour() {
     // Contrast in the shadows turned everything darker than a quarter grey black.
     assert_eq!(base_grading().shadows.contrast, 1.0);
-    assert!(base_grading().midtones.contrast > 1.0);
+    let base = base_grading();
+    assert!((base.midtones.contrast - 1.0).abs() < 1e-3, "colours are drawn as they are");
+    // The shader has every step from the start (see `base_grading`).
+    assert!(base.midtones.contrast != 1.0 && base.global.temperature != 0.0);
 }
 
 #[test]
@@ -409,7 +413,6 @@ fn blur_and_depth_of_field_come_from_lighting() {
     let look = blur_look(&tree).unwrap();
     assert_eq!((look.from, look.to, look.near), (30.0, 90.0, 0.0), "only the distance blurs");
     tree.set_extra(dof, "FarIntensity", Some(PropertyValue::Number(0.0))).unwrap();
-    tree.set_extra(dof, "NearIntensity", Some(PropertyValue::Number(0.0))).unwrap();
     assert_eq!(blur_look(&tree), None, "no intensity, no blur");
 
     let blur = add(&mut tree, ClassKind::BlurEffect, lighting);
@@ -453,6 +456,64 @@ fn scripts_can_blur_the_view() {
     let tree = shared.borrow();
     assert_eq!(blur_look(&tree).unwrap().widest, 12.0);
     assert_eq!(playlibre_engine::sun_rays::rays_look(&tree).unwrap().intensity, 0.5);
+}
+
+/// The air, the sky's own light and shadow edges.
+mod air {
+    use bevy::prelude::Vec3;
+    use playlibre_engine::view::{shadow_edge, sky_at, with_sky};
+    use playlibre_engine::view_effects::Air;
+    use playlibre_instance::{ClassKind, Color3, InstanceTree, Property, PropertyValue};
+
+    fn an_atmosphere(extras: &[(&str, PropertyValue)]) -> Air {
+        let mut tree = InstanceTree::new();
+        let lighting = tree.service(ClassKind::Lighting).unwrap();
+        let air = tree.create(ClassKind::Atmosphere, "Atmosphere").unwrap();
+        tree.set_parent(air, Some(lighting)).unwrap();
+        tree.set(air, Property::Haze, PropertyValue::Number(3.0)).unwrap();
+        for (name, value) in extras {
+            tree.set_extra(air, name, Some(value.clone())).unwrap();
+        }
+        Air::of(&tree, air)
+    }
+
+    #[test]
+    fn decay_colours_the_air_away_from_the_sun_when_there_is_glare() {
+        let red = Color3::new(1.0, 0.0, 0.0);
+        let clear = an_atmosphere(&[("Decay", PropertyValue::Color3(red))]);
+        assert_eq!(clear.towards(Vec3::NEG_X, Vec3::X).colour, clear.colour);
+        let air =
+            an_atmosphere(&[("Decay", PropertyValue::Color3(red)), ("Glare", PropertyValue::Number(2.0))]);
+        let (towards, away) =
+            (air.towards(Vec3::X, Vec3::X).colour, air.towards(Vec3::NEG_X, Vec3::X).colour);
+        assert_eq!(towards, air.colour);
+        assert!(away.g < air.colour.g - 0.2 && away.r > away.g, "{away:?}");
+    }
+
+    #[test]
+    fn glare_needs_haze() {
+        let air = an_atmosphere(&[("Glare", PropertyValue::Number(10.0))]);
+        assert!(air.glow() > 0.3);
+        assert_eq!(Air { haze: 0.0, ..air }.glow(), 0.0);
+    }
+
+    #[test]
+    fn environment_diffuse_scale_adds_the_skys_light() {
+        let ambient = Color3::new(0.27, 0.27, 0.27);
+        let (noon, night) = (sky_at(12.0, 2.0), sky_at(0.0, 2.0));
+        assert_eq!(with_sky(ambient, &noon, 0.0), ambient);
+        let day = with_sky(ambient, &noon, 1.0);
+        assert!(day.r > ambient.r + 0.1 && day.b > day.r, "{day:?}");
+        let dark = with_sky(ambient, &night, 1.0);
+        assert!(dark.g - ambient.g < (day.g - ambient.g) * 0.3, "{dark:?}");
+    }
+
+    #[test]
+    fn shadow_softness_spreads_edges_past_the_usual_amount() {
+        assert!(shadow_edge(0.0) < 0.0);
+        assert_eq!(shadow_edge(0.2), 0.0);
+        assert!(shadow_edge(0.5) > 0.3 && (shadow_edge(1.0) - 1.0).abs() < 1e-5);
+    }
 }
 
 #[test]

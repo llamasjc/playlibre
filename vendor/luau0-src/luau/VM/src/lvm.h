@@ -23,13 +23,14 @@ LUAI_FUNC void luaV_dolen(lua_State* L, StkId ra, const TValue* rb);
 LUAI_FUNC const TValue* luaV_tonumber(const TValue* obj, TValue* n);
 LUAI_FUNC const LUA_VECTOR_TYPE* luaV_tovector(const TValue* obj);
 LUAI_FUNC int luaV_tostring(lua_State* L, StkId obj);
-LUAI_FUNC bool luaV_quickindex(lua_State* L, StkId obj, const TValue* key, StkId res);
 LUAI_FUNC void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val);
 LUAI_FUNC void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val);
 LUAI_FUNC void luaV_concat(lua_State* L, int total, int last);
 LUAI_FUNC void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t id, bool propagatenil);
 LUAI_FUNC void luaV_prepareFORN(lua_State* L, StkId plimit, StkId pstep, StkId pinit);
 LUAI_FUNC void luaV_callTM(lua_State* L, int nparams, int res);
+LUAI_FUNC bool luaV_quickget(lua_State* L, const TValue* obj, TString* key, int res);
+LUAI_FUNC bool luaV_quickset(lua_State* L, const TValue* obj, TString* key, const TValue* val);
 LUAI_FUNC void luaV_tryfuncTM(lua_State* L, StkId func);
 
 LUAI_FUNC void luau_execute(lua_State* L);

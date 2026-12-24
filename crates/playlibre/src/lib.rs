@@ -37,6 +37,7 @@ mod browse_feel;
 mod buy_credits;
 #[cfg(feature = "app")]
 mod command;
+mod crowd_test;
 #[cfg(feature = "app")]
 mod debugging;
 #[cfg(feature = "app")]
@@ -186,7 +187,7 @@ use bevy::render::render_resource::BlendState;
 #[cfg(feature = "app")]
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, PrimaryEguiContext};
 #[cfg(feature = "app")]
-use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin};
+use playlibre_engine::view::{EnginePlugin, EngineSet, EngineState, RenderPlugin, Upkeep};
 #[cfg(feature = "app")]
 use playlibre_instance::{InstanceId, InstanceTree};
 
@@ -253,6 +254,9 @@ pub struct Rejoin {
     pub tries: u32,
     pub next: Option<std::time::Instant>,
     pub probe: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Whether this game was ever fully joined: a game that never got in
+    /// says it couldn't connect, one that did says its connection dropped.
+    pub ever_in: bool,
 }
 
 #[cfg(feature = "app")]
@@ -826,24 +830,17 @@ fn open(args: Vec<String>) {
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     )
     .add_systems(Update, (viewport::draw_selection, viewport::draw_grid).after(EngineSet::Sync))
+    .add_systems(Update, toggle_fullscreen)
     .add_systems(
-        Update,
-        (
-            update_title,
-            toggle_fullscreen,
-            fit_window,
-            match_window,
-            remember_window,
-            game_menu::apply_access,
-            apply_vsync,
-        ),
+        Upkeep,
+        (update_title, fit_window, match_window, remember_window, game_menu::apply_access, apply_vsync),
     )
     // Any earlier in `Last`, a closed window hasn't been noticed yet and the
     // app is gone before the next frame.
     .add_systems(Last, stop_on_exit.in_set(bevy::app::OnAppExitSystems));
     playlibre_engine::aside::set_setup(gui::share_text_context);
     kept_gui::add(&mut app);
-    app.add_systems(Last, pace_menus);
+    app.add_systems(Upkeep, pace_menus);
     #[cfg(target_os = "android")]
     power::start();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -857,14 +854,11 @@ fn open(args: Vec<String>) {
         })
         .add_systems(Update, follow_lifecycle);
     }
+    // (Only on phones does this wait, which it has to do in every frame.)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(Last, cap_frame_rate);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    app.add_systems(
-        PreUpdate,
-        follow_screen_reader
-            .after(bevy_egui::EguiPreUpdateSet::InitContexts)
-            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
-    );
+    app.add_systems(Upkeep, (cap_frame_rate, follow_screen_reader));
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(
         PreUpdate,
@@ -1146,11 +1140,15 @@ fn pace_menus(engine: NonSend<EngineState>, mut winit: ResMut<bevy::winit::Winit
     }
 }
 
+/// Makes a window that is too big for the screen smaller. The window itself is
+/// asked, and `Window` keeps the size it really has until the answer comes: a
+/// tiling window manager (i3, sway) keeps its own size and never answers.
 #[cfg(feature = "app")]
 fn fit_window(
+    _main_thread: bevy::ecs::system::NonSendMarker,
     mut done: Local<bool>,
     monitors: Query<(&bevy::window::Monitor, Has<bevy::window::PrimaryMonitor>)>,
-    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
     if *done || MOBILE {
         return;
@@ -1158,13 +1156,25 @@ fn fit_window(
     let Some((monitor, _)) = monitors.iter().max_by_key(|(_, primary)| *primary) else { return };
     *done = true;
     let room = (monitor.physical_width as f32 * 0.92, monitor.physical_height as f32 * 0.88);
-    for mut window in &mut windows {
-        let (w, h) = (window.resolution.physical_width() as f32, window.resolution.physical_height() as f32);
+    for (entity, mut window) in &mut windows {
+        let (w, h) = (window.physical_width() as f32, window.physical_height() as f32);
         if w <= room.0 && h <= room.1 {
             continue;
         }
-        window.resolution.set_physical_resolution(w.min(room.0) as u32, h.min(room.1) as u32);
-        window.position = bevy::window::WindowPosition::Centered(bevy::window::MonitorSelection::Current);
+        bevy::winit::WINIT_WINDOWS.with_borrow(|all| {
+            let Some(real) = all.get_window(entity) else { return };
+            let mut size = real.inner_size();
+            (size.width, size.height) = (w.min(room.0) as u32, h.min(room.1) as u32);
+            if let Some(now) = real.request_inner_size(size) {
+                window.resolution.set_physical_resolution(now.width, now.height);
+            }
+            if let Some(screen) = real.current_monitor() {
+                let (mut at, whole) = (screen.position(), screen.size());
+                at.x += (whole.width as i32 - size.width as i32) / 2;
+                at.y += (whole.height as i32 - size.height as i32) / 2;
+                real.set_outer_position(at);
+            }
+        });
     }
 }
 
@@ -1172,7 +1182,7 @@ fn fit_window(
 fn match_window(
     _main_thread: bevy::ecs::system::NonSendMarker,
     time: Res<Time<Real>>,
-    mut asked: Local<f32>,
+    mut asked: Local<f64>,
     mut off: Local<u32>,
     mut windows: Query<(Entity, &mut Window), With<bevy::window::PrimaryWindow>>,
 ) {
@@ -1189,11 +1199,11 @@ fn match_window(
         });
     }
     // On X11 the frame waits for the window server's answer, so not every frame.
-    *asked += time.delta_secs();
-    if *asked < 0.1 {
+    let now = time.elapsed_secs_f64();
+    if now - *asked < 0.1 {
         return;
     }
-    *asked = 0.0;
+    *asked = now;
     let Some(size) =
         bevy::winit::WINIT_WINDOWS.with_borrow(|all| all.get_window(entity).map(|w| w.inner_size()))
     else {
@@ -1240,6 +1250,14 @@ fn stop_on_exit(
     if exits.read().next().is_some() {
         ui::keep_work_on_exit(&engine, &editor);
         ui::end_session(&mut engine, &mut editor);
+        // Leaving tells the host; the tunnel gets a moment to carry that
+        // and hang up before the app is gone, so the player leaves the
+        // game now and isn't left standing in it.
+        for tunnel in [editor.tunnel.take(), editor.edit_tunnel.take()].into_iter().flatten() {
+            if let Tunnel::Join(tunnel) = tunnel {
+                tunnel.close(std::time::Duration::from_millis(1500));
+            }
+        }
     }
 }
 

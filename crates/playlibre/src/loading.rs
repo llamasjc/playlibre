@@ -16,7 +16,7 @@ pub struct Loading {
     began: Option<f64>,
     came: Option<f64>,
     came_frames: u32,
-    /// The join's progress, and when it last went up.
+    /// The join's progress, and when it last changed.
     moved: Option<(f32, f64)>,
     done: Option<f64>,
     /// What the loading screen waited on, once it is done, for the Output.
@@ -58,13 +58,26 @@ impl Loading {
 
     /// Decides, from how loading is going, whether the screen should start
     /// to go.
-    fn advance(&mut self, now: f64, progress: Option<f32>, filling: bool) {
+    ///
+    /// While `trouble` says the network is struggling (the connection
+    /// dropped and is coming back, or the host has gone quiet) the screen
+    /// stays: going now would only show an empty sky.
+    fn advance(&mut self, now: f64, progress: Option<f32>, filling: bool, trouble: bool) {
         let Some(began) = self.began else { return };
+        if self.done.is_none() && trouble {
+            // The time without news doesn't count against the host.
+            self.came = None;
+            self.came_frames = 0;
+            let was = self.moved.map_or(progress.unwrap_or(0.0), |(p, _)| p);
+            self.moved = Some((progress.map_or(was, |p| p.max(was)), now));
+            return;
+        }
         if self.done.is_none() {
             if let Some(p) = progress {
                 self.came = None;
                 self.came_frames = 0;
-                if self.moved.is_none_or(|(was, _)| p > was) {
+                // (Lower when a dropped join starts over.)
+                if self.moved.is_none_or(|(was, _)| p != was) {
                     self.moved = Some((p, now));
                 }
             } else if self.came.is_none() {
@@ -104,7 +117,8 @@ impl Loading {
 
     /// Draws the loading screen over `view`. Returns true when the player
     /// taps its X to give up waiting (phones and tablets have no window to
-    /// close).
+    /// close). `trouble` is a line about the player's connection, shown
+    /// under the bar while it lasts.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -112,9 +126,10 @@ impl Loading {
         now: f64,
         progress: Option<f32>,
         filling: bool,
+        trouble: Option<&str>,
     ) -> bool {
         let Some(began) = self.began else { return false };
-        self.advance(now, progress, filling);
+        self.advance(now, progress, filling, trouble.is_some());
         let fade = self.done.map_or(1.0, |d| 1.0 - ((now - d) / FADE) as f32);
         if fade <= 0.0 {
             self.stop();
@@ -122,7 +137,11 @@ impl Loading {
         }
         ctx.request_repaint();
         let t = (now - began) as f32;
-        let shown = progress.unwrap_or(if self.came.is_some() { 1.0 } else { 0.0 });
+        let shown = progress.or(trouble.and(self.moved.map(|(p, _)| p))).unwrap_or(if self.came.is_some() {
+            1.0
+        } else {
+            0.0
+        });
         let alpha = fade.clamp(0.0, 1.0);
         egui::Area::new("loading".into())
             .fixed_pos(view.min)
@@ -130,7 +149,7 @@ impl Loading {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(view.size(), egui::Sense::click_and_drag());
-                draw(ui.painter(), rect, t, shown, alpha, self.title.as_deref(), self.by.as_deref());
+                draw(ui.painter(), rect, t, shown, alpha, self.title.as_deref(), self.by.as_deref(), trouble);
                 // Only while it is still loading, not as it fades away.
                 self.done.is_none() && close_button(ui, rect.intersect(ctx.content_rect()))
             })
@@ -156,6 +175,7 @@ fn fade_color(c: Color32, a: f32) -> Color32 {
     c.gamma_multiply(a)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     painter: &egui::Painter,
     rect: Rect,
@@ -164,6 +184,7 @@ fn draw(
     alpha: f32,
     title: Option<&str>,
     by: Option<&str>,
+    trouble: Option<&str>,
 ) {
     let dark = theme::dark();
     let (top, bottom, lit) = if dark {
@@ -257,6 +278,17 @@ fn draw(
         )
     };
     painter.rect_filled(shown, 2.0, fade_color(lit, alpha));
+    if let Some(trouble) = trouble {
+        let line = painter.layout(
+            trouble.to_owned(),
+            theme::display(15.0),
+            // A warm yellow that reads on the dark blue.
+            fade_color(Color32::from_rgb(255, 200, 96), alpha),
+            (rect.width() - 40.0).min(520.0),
+        );
+        let at = pos2(rect.center().x - line.size().x / 2.0, bar.bottom() + 18.0);
+        painter.galley(at, line, Color32::WHITE);
+    }
 }
 
 struct Cube {
@@ -361,7 +393,7 @@ mod tests {
     use super::*;
 
     fn frame(loading: &mut Loading, now: f64, progress: Option<f32>) {
-        loading.advance(now, progress, false);
+        loading.advance(now, progress, false, false);
     }
 
     #[test]
@@ -400,6 +432,29 @@ mod tests {
                 assert!(far <= reach, "drew {far:.1} from the middle, reach is {reach:.1}");
             }
         }
+    }
+
+    /// On weak Wi-Fi the connection can drop half way through the world.
+    /// The screen used to go as soon as the join stopped, leaving the
+    /// player in front of an empty blue sky.
+    #[test]
+    fn a_join_whose_connection_drops_keeps_the_screen_while_it_comes_back() {
+        let mut loading = Loading::default();
+        loading.start(0.0, None, None);
+        frame(&mut loading, 0.5, Some(0.4));
+        for i in 2..200 {
+            loading.advance(f64::from(i) * 0.5, None, false, true);
+        }
+        assert!(loading.covering(), "the screen went while the connection was down");
+        // Back, and the world comes again from the start.
+        for i in 200..260 {
+            frame(&mut loading, f64::from(i) * 0.5, Some((i - 200) as f32 / 200.0));
+        }
+        assert!(loading.covering());
+        for i in 0..=DRAWN_FRAMES {
+            frame(&mut loading, 131.0 + f64::from(i) * 0.1, None);
+        }
+        assert!(!loading.covering(), "the screen stayed after the world arrived");
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub(crate) struct WorldState {
     /// Where each screen GUI object was last drawn: corner and size.
     pub(crate) gui_rects: foldhash::HashMap<InstanceId, [f32; 4]>,
     /// The same, in the order they were drawn.
-    gui_order: Vec<InstanceId>,
+    gui_order: Vec<(InstanceId, [f32; 4])>,
     /// What the player plays with.
     pub(crate) devices: crate::Devices,
     /// Where the controller's sticks and triggers are.
@@ -899,7 +899,7 @@ pub(crate) fn gui_stack(lua: &Lua, x: f32, y: f32) -> Vec<InstanceId> {
         .gui_order
         .iter()
         .rev()
-        .copied()
+        .map(|(id, _)| *id)
         .filter(|id| {
             world
                 .gui_rects
@@ -935,7 +935,7 @@ pub(crate) fn gui_at(lua: &Lua, container: InstanceId, x: f32, y: f32) -> Vec<In
         .gui_order
         .iter()
         .rev()
-        .copied()
+        .map(|(id, _)| *id)
         .filter(|id| world.gui_rects.get(id).is_some_and(inside) && shows(*id))
         .collect()
 }
@@ -951,19 +951,19 @@ pub(crate) fn set_gui_rects(lua: &Lua, rects: Vec<(InstanceId, [f32; 4])>) {
         // (One listed twice counts where it was last.)
         let same = gui_rects.len() == rects.len()
             && gui_order.len() == rects.len()
-            && gui_order.iter().zip(&rects).all(|(a, (b, _))| a == b);
+            && gui_order.iter().zip(&rects).all(|((a, _), (b, _))| a == b);
         if same {
-            for (id, rect) in rects {
-                let kept = gui_rects.entry(id).or_insert(rect);
-                if *kept != rect {
-                    moved.push((id, Some(std::mem::replace(kept, rect)), rect));
+            for ((id, was), (_, rect)) in gui_order.iter_mut().zip(rects) {
+                if *was != rect {
+                    moved.push((*id, Some(*was), rect));
+                    gui_rects.insert(*id, rect);
+                    *was = rect;
                 }
             }
             false
         } else {
-            gui_order.clear();
-            gui_order.extend(rects.iter().map(|(id, _)| *id));
-            let new: foldhash::HashMap<InstanceId, [f32; 4]> = rects.into_iter().collect();
+            let new: foldhash::HashMap<InstanceId, [f32; 4]> = rects.iter().copied().collect();
+            *gui_order = rects;
             let old = std::mem::replace(gui_rects, new);
             for (id, rect) in gui_rects.iter() {
                 let before = old.get(id).copied();
@@ -1023,7 +1023,11 @@ pub(crate) fn set_grounds(lua: &Lua, grounds: HashMap<InstanceId, Vec3>) {
 
 /// How fast what `part` stands on carries it along.
 pub(crate) fn ground_of(lua: &Lua, part: InstanceId) -> Vec3 {
-    host(lua).world.borrow().grounds.get(&part).copied().unwrap_or_default()
+    ground_in(host(lua), part)
+}
+
+pub(crate) fn ground_in(host: &Host, part: InstanceId) -> Vec3 {
+    host.world.borrow().grounds.get(&part).copied().unwrap_or_default()
 }
 
 pub(crate) fn set_velocities(lua: &Lua, velocities: HashMap<InstanceId, Vec3>) {

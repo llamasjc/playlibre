@@ -83,16 +83,53 @@ fn with_terrain(
     best
 }
 
+/// Whether [`raycast`] would hit anything. Looks no further than the first
+/// thing found in the way.
+pub fn blocked(
+    tree: &InstanceTree,
+    origin: Vec3,
+    direction: Vec3,
+    keep: impl Fn(InstanceId) -> bool,
+) -> bool {
+    let reach = direction.length();
+    if reach <= 0.0 {
+        return false;
+    }
+    let dir = direction / reach;
+    let mut hit = None;
+    tree.visit_ray(origin, dir, reach, |part, entered| {
+        nearest_hit(tree, part, entered, origin, dir, reach, &keep, &mut hit) && hit.is_none()
+    });
+    hit.is_some()
+        || tree
+            .terrain()
+            .filter(|t| keep(*t))
+            .and_then(|t| tree.voxels(t).ok())
+            .is_some_and(|voxels| voxels.raycast(origin, dir, reach).is_some())
+}
+
 /// A ray from `origin` along the unit vector `dir` against one part: how
 /// far along it hits, and the outward normal there.
 pub fn ray_part(tree: &InstanceTree, part: InstanceId, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+    ray_part_within(tree, part, origin, dir, f32::INFINITY)
+}
+
+/// [`ray_part`], which may leave out a hit further along than `most`.
+fn ray_part_within(
+    tree: &InstanceTree,
+    part: InstanceId,
+    origin: Vec3,
+    dir: Vec3,
+    most: f32,
+) -> Option<(f32, Vec3)> {
     let pos = tree.get_vec3(part, Property::Position)?;
     let size = tree.get_vec3(part, Property::Size)?;
     // Most parts a ray is tried on are nowhere near it: when it passes the
     // ball round the part, how the part is turned doesn't matter.
     let to = pos - origin;
     let around = size.length() * 0.5 * 1.001 + 0.01 + to.length() * 1e-4;
-    if to.cross(dir).length() > around || to.dot(dir) < -around {
+    let along = to.dot(dir);
+    if along < -around || along - around > most || to.cross(dir).length() > around {
         return None;
     }
     let shape = match tree.get_enum(part, Property::Shape) {
@@ -376,6 +413,33 @@ mod tests {
 
     fn near(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn blocked_agrees_with_raycast() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut parts = Vec::new();
+        for i in 0..60 {
+            let p = tree.create(ClassKind::Part, "Part").unwrap();
+            let at =
+                Vec3::new((i * 37 % 80) as f32 - 40.0, (i * 11 % 30) as f32, (i * 53 % 90) as f32 - 45.0);
+            tree.set(p, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(3.0, 5.0, 2.0))).unwrap();
+            tree.set_parent(p, Some(ws)).unwrap();
+            parts.push(p);
+        }
+        let eye = Vec3::new(1.0, 12.0, 2.0);
+        let mut both = [0, 0];
+        for i in 0..400 {
+            let turn = i as f32 * 0.7;
+            let way = Vec3::new(turn.cos() * 40.0, (i % 41) as f32 - 20.0, turn.sin() * 40.0);
+            let keep = |p| p != parts[i % parts.len()];
+            let hit = raycast(&tree, eye, way, keep).is_some();
+            assert_eq!(blocked(&tree, eye, way, keep), hit);
+            both[usize::from(hit)] += 1;
+        }
+        assert!(both.iter().all(|n| *n > 20), "{both:?}");
     }
 
     #[test]
@@ -1390,7 +1454,8 @@ fn nearest_hit(
     if !tree.exists(part) || tree.is_destroyed(part).unwrap_or(true) {
         return true;
     }
-    let Some((t, normal)) = ray_part(tree, part, origin, dir) else { return true };
+    let most = best.map_or(reach, |b| b.distance.min(reach));
+    let Some((t, normal)) = ray_part_within(tree, part, origin, dir, most) else { return true };
     // (`keep` last: it may walk up the tree, and few parts are hit at all.)
     if t > reach || best.is_some_and(|b| b.distance <= t) || !keep(part) {
         return true;

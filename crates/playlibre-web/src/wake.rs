@@ -1,20 +1,35 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bevy::prelude::*;
+#[cfg(feature = "webgpu")]
+use bevy::render::{Render, RenderApp, RenderSystems, renderer::RenderQueue};
+use bevy::window::RequestRedraw;
 use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
+use bevy_egui::{EguiContext, EguiPreUpdateSet};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 const HIDDEN_STEP: f64 = 100.0;
 const IDLE_STEP: f64 = 250.0;
+/// Frames the graphics card may be behind by. With WebGPU a browser takes new
+/// frames however far behind the card is: while it got the first shaders
+/// ready, hundreds of frames queued up, and the page stood still until every
+/// one of them had been drawn.
+const MOST_BEHIND: u32 = 3;
+/// A frame is made after this long all the same, so a lost card is noticed.
+const LONGEST_WAIT: f64 = 10_000.0;
+
+/// Frames handed to the graphics card that it hasn't finished.
+static BEHIND: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static STEP: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
     static IDLE: Cell<bool> = const { Cell::new(false) };
-    static IDLE_LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static STEPPED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
 }
 
 pub fn idle(on: bool) {
@@ -46,6 +61,45 @@ pub fn setup(app: &mut App) {
     }
 }
 
+/// Counts the frames the graphics card has yet to finish (WebGL 2 makes the
+/// page wait by itself), and leaves making frames to [`frames`] alone.
+pub struct PacePlugin;
+
+impl Plugin for PacePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(PreUpdate, no_wake_ups.after(EguiPreUpdateSet::InitContexts))
+            .add_systems(Last, no_extra_frames);
+    }
+
+    #[cfg(feature = "webgpu")]
+    fn finish(&self, app: &mut App) {
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(Render, handed_over.in_set(RenderSystems::Cleanup));
+        }
+    }
+}
+
+/// The UI asks for another frame whenever something in it moves, by waking the
+/// page's event loop and with a message. Both made frames past the ones
+/// [`frames`] holds back.
+fn no_wake_ups(mut contexts: Query<&mut EguiContext, Added<EguiContext>>) {
+    for mut context in &mut contexts {
+        context.get_mut().set_request_repaint_callback(|_| {});
+    }
+}
+
+fn no_extra_frames(mut asked: ResMut<Messages<RequestRedraw>>) {
+    asked.clear();
+}
+
+#[cfg(feature = "webgpu")]
+fn handed_over(queue: Res<RenderQueue>) {
+    BEHIND.fetch_add(1, Ordering::Relaxed);
+    queue.on_submitted_work_done(|| {
+        BEHIND.fetch_sub(1, Ordering::Relaxed);
+    });
+}
+
 fn step() {
     STEP.with(|s| {
         if let Some(step) = s.borrow().as_ref() {
@@ -59,11 +113,15 @@ fn frames() {
     let again = next.clone();
     *next.borrow_mut() = Some(Closure::new(move || {
         request(&again);
-        if IDLE.get() && now() - IDLE_LAST.get() < IDLE_STEP {
+        let since = now() - STEPPED.get();
+        if IDLE.get() && since < IDLE_STEP {
+            return;
+        }
+        if BEHIND.load(Ordering::Relaxed) >= MOST_BEHIND && since < LONGEST_WAIT {
             return;
         }
         step();
-        IDLE_LAST.set(now());
+        STEPPED.set(now());
     }));
     request(&next);
 }

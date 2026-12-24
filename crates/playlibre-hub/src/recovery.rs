@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,10 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             at          INTEGER NOT NULL
         );",
     )
-    .map_err(|e| format!("could not set up the Hub database: {e}"))
+    .map_err(|e| format!("could not set up the Hub database: {e}"))?;
+    let _ = db.execute("ALTER TABLE moved ADD COLUMN whole INTEGER NOT NULL DEFAULT 0", []);
+    let _ = db.execute("ALTER TABLE moved ADD COLUMN numbered INTEGER NOT NULL DEFAULT 0", []);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -301,38 +304,151 @@ pub(crate) fn was_moved(db: &Connection, player_id: &str) -> bool {
         .is_some()
 }
 
-/// The columns that hold player ids, in every table.
-const ID_COLUMNS: [&str; 7] =
-    ["player_id", "from_id", "to_id", "author_id", "creator_id", "host_id", "reporter_id"];
+/// The columns that hold a player's id only in some rows or some tables:
+/// what is followed, reported or looked at by a moderator, and who made
+/// what a copy check compares with.
+const SOMETIMES_COLUMNS: [(&str, &str); 6] = [
+    ("follows", "target"),
+    ("notifications", "about"),
+    ("reports", "target"),
+    ("cleared", "target"),
+    ("mod_log", "target"),
+    ("prints", "owner"),
+];
+
+/// Every column that holds player ids, as (table, column).
+fn id_columns(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = db.prepare(
+        "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name <> 'moved'",
+    )?;
+    let all: Vec<(String, String)> =
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(all
+        .into_iter()
+        .filter(|(table, column)| {
+            crate::account_data::PERSON_COLUMNS.contains(&column.as_str())
+                || SOMETIMES_COLUMNS.contains(&(table.as_str(), column.as_str()))
+        })
+        .collect())
+}
+
+/// Accounts moved by a Hub that left some of their things behind (limited
+/// items, private servers, sales, followers, ...) get them now, once.
+pub(crate) fn finish_moves(db: &Connection) -> rusqlite::Result<()> {
+    let left: Vec<(String, String)> = db
+        .prepare("SELECT old_id, new_id FROM moved WHERE whole = 0")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    let columns = id_columns(&tx)?;
+    for (old, new) in &left {
+        for (table, column) in &columns {
+            // What the account did since stays.
+            tx.execute(
+                &format!("UPDATE OR IGNORE {table} SET {column} = ?2 WHERE {column} = ?1"),
+                params![old, new],
+            )?;
+        }
+    }
+    tx.execute("UPDATE moved SET whole = 1", [])?;
+    tx.commit()
+}
+
+/// Accounts moved by a Hub that gave them a new `UserId` each time get one
+/// to keep, once: the one they play with now, unless only an older one has
+/// anything saved in games.
+pub(crate) fn keep_user_ids(db: &Connection) -> rusqlite::Result<()> {
+    let accounts: Vec<String> = db
+        .prepare("SELECT DISTINCT new_id FROM moved WHERE numbered = 0")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    for account in accounts {
+        let before: Vec<String> = tx
+            .prepare("SELECT old_id FROM moved WHERE new_id = ?1 ORDER BY at DESC, rowid DESC")?
+            .query_map(params![account], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let now = crate::user_id_of(&account);
+        let mut keep = now;
+        for user_id in std::iter::once(now).chain(before.iter().map(|id| crate::user_id_of(id))) {
+            let saved: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM game_data WHERE value IS NOT NULL AND instr(key, ?1) > 0)",
+                params![user_id.to_string()],
+                |r| r.get(0),
+            )?;
+            if saved {
+                keep = user_id;
+                break;
+            }
+        }
+        tx.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![account, keep])?;
+    }
+    tx.execute("UPDATE moved SET numbered = 1", [])?;
+    tx.commit()
+}
+
+/// The `UserId` an account keeps, whatever key it has moved to. A key it
+/// has moved away from is `GONE`: whoever still holds it isn't that player.
+pub(crate) async fn user_id(
+    State(db): State<Db>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<i64>, StatusCode> {
+    let db = db.lock().unwrap();
+    if was_moved(&db, &id) {
+        return Err(StatusCode::GONE);
+    }
+    account_user_id(&db, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub(crate) fn account_user_id(db: &Connection, player_id: &str) -> rusqlite::Result<Option<i64>> {
+    db.query_row("SELECT user_id FROM accounts WHERE player_id = ?1", params![player_id], |r| {
+        Ok(r.get::<_, Option<i64>>(0)?.unwrap_or_else(|| crate::user_id_of(player_id)))
+    })
+    .optional()
+}
+
+/// Who a number from [`crate::user_id_of`] is now, if it was made from a key
+/// of an account that has moved: games may have saved it.
+pub(crate) fn moved_user(db: &Connection, user_id: i64) -> Option<String> {
+    let mut statement = db.prepare("SELECT old_id, new_id FROM moved").ok()?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()?;
+    rows.filter_map(Result::ok)
+        .find(|(old, new)| [old, new].into_iter().any(|id| crate::user_id_of(id) == user_id))
+        .map(|(_, new)| new)
+}
 
 /// Moves everything of `old` to `new`, with `password` as its new password.
 fn move_account(db: &mut Connection, old: &str, password: &PasswordSet) -> Result<(), Failure> {
     let new = &password.player_id;
     let tx = db.transaction().map_err(internal)?;
-    let tables: Vec<String> = tx
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-        .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
-        .map_err(internal)?;
+    // Games keep what they save by this number, so it stays the same.
+    let user_id = account_user_id(&tx, old).map_err(internal)?.unwrap_or_else(|| crate::user_id_of(old));
     for table in ["sessions", "resets", "passwords"] {
         tx.execute(&format!("DELETE FROM {table} WHERE player_id = ?1"), params![old]).map_err(internal)?;
     }
-    for table in &tables {
-        let columns: Vec<String> = tx
-            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
-            .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
-            .map_err(internal)?;
-        for column in columns.iter().filter(|c| ID_COLUMNS.contains(&c.as_str())) {
-            tx.execute(
-                &format!("UPDATE OR REPLACE {table} SET {column} = ?2 WHERE {column} = ?1"),
-                params![old, new],
-            )
-            .map_err(internal)?;
-        }
+    for (table, column) in id_columns(&tx).map_err(internal)? {
+        tx.execute(
+            &format!("UPDATE OR REPLACE {table} SET {column} = ?2 WHERE {column} = ?1"),
+            params![old, new],
+        )
+        .map_err(internal)?;
     }
+    tx.execute("UPDATE accounts SET user_id = ?2 WHERE player_id = ?1", params![new, user_id])
+        .map_err(internal)?;
     crate::password::store_password(&tx, new, password).map_err(internal)?;
     tx.execute("UPDATE moved SET new_id = ?2 WHERE new_id = ?1", params![old, new]).map_err(internal)?;
     tx.execute(
-        "INSERT OR REPLACE INTO moved (old_id, new_id, at) VALUES (?1, ?2, ?3)",
+        "INSERT OR REPLACE INTO moved (old_id, new_id, at, whole, numbered) VALUES (?1, ?2, ?3, 1, 1)",
         params![old, new, now()],
     )
     .map_err(internal)?;
@@ -559,7 +675,14 @@ pub(crate) async fn finish_reset(
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
     check_new_password(&db, &reset.password)?;
-    two_step_check(&db, &old, reset.two_step.as_deref())?;
+    if let Err(refused) = two_step_check(&db, &old, reset.two_step.as_deref()) {
+        // A wrong authenticator code uses up a try as a wrong email code does.
+        if refused.0 != StatusCode::UNAUTHORIZED {
+            db.execute("UPDATE resets SET tries = tries + 1 WHERE player_id = ?1", params![old])
+                .map_err(internal)?;
+        }
+        return Err(refused);
+    }
     move_account(&mut db, &old, &reset.password)?;
     let new = reset.password.player_id.clone();
     crate::security::record_sign_in(&db, &new, &caller.0);
@@ -578,5 +701,63 @@ mod tests {
         assert!(is_recovery_code(&code));
         assert!(!is_recovery_code("123 456"));
         assert_eq!(tidy_code(&code.to_uppercase().replace('-', " ")), tidy_code(&code));
+    }
+
+    /// A new column that holds players' ids has to move with them, so every
+    /// name that looks like an id is on one list or the other.
+    #[test]
+    fn every_id_column_is_known() {
+        const NOT_PEOPLE: [&str; 31] = [
+            "id",
+            "appeal_id",
+            "asset_id",
+            "badge_id",
+            "comment_id",
+            "entry_id",
+            "flag_id",
+            "game_id",
+            "group_id",
+            "item_id",
+            "log_id",
+            "login_id",
+            "message_id",
+            "notice_id",
+            "notification_id",
+            "party_id",
+            "pass_id",
+            "payment_id",
+            "payout_id",
+            "place_id",
+            "post_id",
+            "product_id",
+            "purchase_id",
+            "receipt_id",
+            "sale_id",
+            "server_id",
+            "session_id",
+            "trade_id",
+            "transfer_id",
+            "user_id",
+            "warning_id",
+        ];
+        let db = crate::open_db(None).unwrap();
+        let columns: Vec<(String, String)> = db
+            .prepare(
+                "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+                 WHERE m.type = 'table' AND (c.name = 'id' OR c.name GLOB '*[_]id' OR c.name GLOB '*[_]by')",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(columns.len() > 50);
+        for (table, column) in columns {
+            assert!(
+                NOT_PEOPLE.contains(&column.as_str())
+                    || crate::account_data::PERSON_COLUMNS.contains(&column.as_str()),
+                "is {table}.{column} a player's id? Add it to PERSON_COLUMNS or here"
+            );
+        }
     }
 }

@@ -65,11 +65,64 @@ pub fn faces() -> bool {
     FACES.get()
 }
 
+thread_local! {
+    static DETAIL: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// How many times its own size the canvas being drawn is drawn at.
+pub fn detail() -> f32 {
+    DETAIL.get()
+}
+
+/// Sets [`detail`] for the canvas about to be drawn.
+pub fn set_detail(detail: f32) {
+    DETAIL.set(detail);
+}
+
+/// Breaks `job` (laid out with no wrapping) into the lines the same text has
+/// in `like`, whatever size either is.
+pub fn keep_lines(job: &mut LayoutJob, like: &egui::Galley) {
+    let mut chars = job.text.char_indices();
+    let mut breaks = Vec::new();
+    for (i, row) in like.rows.iter().enumerate() {
+        let last = row.row.glyphs.len().checked_sub(1).and_then(|n| chars.nth(n));
+        if row.ends_with_newline {
+            chars.next();
+        } else if i + 1 < like.rows.len()
+            && let Some((at, c)) = last
+        {
+            breaks.push((at, c));
+        }
+    }
+    // From the end, so the places before stay where they are.
+    for (at, c) in breaks.into_iter().rev() {
+        if c == ' ' {
+            // The space the line broke at turns into the break.
+            job.text.replace_range(at..at + 1, "\n");
+            continue;
+        }
+        let after = at + c.len_utf8();
+        job.text.insert(after, '\n');
+        for section in &mut job.sections {
+            let range = &mut section.byte_range;
+            if range.start.0 >= after {
+                range.start.0 += 1;
+            }
+            if range.end.0 >= after {
+                range.end.0 += 1;
+            }
+        }
+    }
+}
+
 /// A font at `size` points, rounded to whole points: every size used keeps
 /// its own letters in the font texture, and once that fills up all text is
-/// drawn again from scratch, which blanks the screen for a frame.
+/// drawn again from scratch, which blanks the screen for a frame. On a
+/// canvas drawn bigger or smaller than it is (see [`set_detail`]), whole
+/// points of the canvas's own, so its text wraps the same at any size.
 pub fn face_font(size: f32, face: Face) -> FontId {
-    let size = size.round().max(1.0);
+    let detail = DETAIL.get();
+    let size = (size / detail).round().max(1.0) * detail;
     if face.mono {
         return FontId::monospace(size);
     }

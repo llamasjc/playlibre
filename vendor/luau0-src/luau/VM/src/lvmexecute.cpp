@@ -558,18 +558,6 @@ reentry:
                 }
                 else
                 {
-                    // playlibre: properties of instances
-                    if (ttisuserdata(rb) && uvalue(rb)->metatable && uvalue(rb)->metatable == L->global->quickmeta)
-                    {
-                        L->ci->savedpc = pc;
-                        if (luaV_quickindex(L, rb, kv, ra))
-                        {
-                            if (ttisstring(ra))
-                                VM_PROTECT(luaC_checkGC(L));
-                            VM_NEXT();
-                        }
-                    }
-
                     // fast-path: registered direct field handler
                     if (ttisuserdata(rb))
                     {
@@ -607,6 +595,19 @@ reentry:
                         // fall through to slow path
                     }
 
+                    // PlayLibre: the host may know at once (see lua_setquickaccess)
+                    if (ttisuserdata(rb) && L->global->quickget)
+                    {
+                        bool quick;
+                        VM_PROTECT(quick = luaV_quickget(L, rb, tsvalue(kv), LUAU_INSN_A(insn)));
+                        if (quick)
+                            VM_NEXT();
+
+                        // (the stack may have moved)
+                        ra = VM_REG(LUAU_INSN_A(insn));
+                        rb = VM_REG(LUAU_INSN_B(insn));
+                    }
+
                     // fast-path: user data with C __index TM
                     const TValue* fn = 0;
                     if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_INDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
@@ -642,6 +643,17 @@ reentry:
                             const LUA_VECTOR_TYPE* v = vvalue(rb); // silences ubsan when indexing v[]
                             setnvalue(ra, v[ic]);
                             VM_NEXT();
+                        }
+
+                        // PlayLibre: the host may know at once (see lua_setquickaccess)
+                        if (L->global->quickget)
+                        {
+                            bool quick;
+                            VM_PROTECT(quick = luaV_quickget(L, rb, tsvalue(kv), LUAU_INSN_A(insn)));
+                            if (quick)
+                                VM_NEXT();
+                            ra = VM_REG(LUAU_INSN_A(insn));
+                            rb = VM_REG(LUAU_INSN_B(insn));
                         }
 
                         fn = fasttm(L, L->global->mt[LUA_TVECTOR], TM_INDEX);
@@ -745,6 +757,18 @@ reentry:
                 }
                 else
                 {
+                    // PlayLibre: the host may know at once (see lua_setquickaccess)
+                    if (ttisuserdata(rb) && L->global->quickset)
+                    {
+                        bool quick;
+                        VM_PROTECT(quick = luaV_quickset(L, rb, tsvalue(kv), ra));
+                        if (quick)
+                            VM_NEXT();
+
+                        ra = VM_REG(LUAU_INSN_A(insn));
+                        rb = VM_REG(LUAU_INSN_B(insn));
+                    }
+
                     // fast-path: user data with C __newindex TM
                     const TValue* fn = 0;
                     if (ttisuserdata(rb) && (fn = fasttm(L, uvalue(rb)->metatable, TM_NEWINDEX)) && ttisfunction(fn) && clvalue(fn)->isC)
@@ -988,14 +1012,13 @@ reentry:
                     LuaTable* mt = ttisuserdata(rb) ? uvalue(rb)->metatable : L->global->mt[ttype(rb)];
                     const TValue* tmi = 0;
 
-                    LuaTable* quick = mt && mt == L->global->quickmeta ? L->global->quickmethods : nullptr;
-                    const TValue* tmn = quick ? nullptr : fasttm(L, mt, TM_NAMECALL);
+                    const TValue* tmn = fasttm(L, mt, TM_NAMECALL);
                     const TValue* method = nullptr;
 
                     // PlayLibre: __namecall may be a table of methods, for when __index is a function; what it lacks is looked up as usual
-                    if (quick || (tmn && ttistable(tmn)))
+                    if (tmn && ttistable(tmn))
                     {
-                        LuaTable* h = quick ? quick : hvalue(tmn);
+                        LuaTable* h = hvalue(tmn);
                         LuaNode* n = &h->node[LUAU_INSN_C(insn) & h->nodemask8];
 
                         if (LUAU_LIKELY(ttisstring(gkey(n)) && tsvalue(gkey(n)) == tsvalue(kv) && !ttisnil(gval(n))))

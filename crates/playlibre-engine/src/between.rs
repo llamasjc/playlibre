@@ -1,6 +1,8 @@
 //! Frames drawn between two game frames. The game (input, scripts, physics,
 //! GUI) runs at most [`MOST_STEPS`] times a second, and less often when it
 //! is heavy; the frames between move what was moving, and the camera, on.
+//!
+//! Off (see [`BETWEEN`]): the game runs once in every frame drawn.
 
 use bevy::app::Main;
 use bevy::ecs::message::MessageCursor;
@@ -24,6 +26,10 @@ use crate::aside::Away;
 use crate::physics::{Blend, TICK};
 use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, Walking, to_bevy};
 
+/// Whether to draw such frames. Scripts written for the reference platform
+/// count on Heartbeat, Stepped and RenderStepped once in every frame drawn,
+/// with the time that frame took, however many frames there are a second.
+const BETWEEN: bool = false;
 /// Steps a second for games light enough, as a multiple of the physics rate.
 const MOST_STEPS: u32 = 4;
 /// The camera moving further than this in one step was a cut.
@@ -256,6 +262,11 @@ pub struct Shown {
     pub slow: u32,
 }
 
+/// While this is there, every frame is one between, and nothing is moved in it.
+/// For tests.
+#[derive(Resource)]
+pub struct HoldGame;
+
 /// The mean time of a frame between, since the last game frame.
 #[derive(Resource, Default)]
 pub(crate) struct BetweenTime(pub Option<f32>);
@@ -332,6 +343,9 @@ fn gap(extra: f32) -> f32 {
 fn frame(world: &mut World) {
     let mut now = Instant::now();
     world.resource_scope(|world, mut pace: Mut<Pace>| {
+        if world.contains_resource::<HoldGame>() {
+            return draw_between(world, &mut pace);
+        }
         let last = pace.frame.replace(now);
         if let Some(last) = last {
             let took = (now - last).as_secs_f32();
@@ -496,7 +510,7 @@ fn window_size(world: &World, windows: &mut Windows) -> Option<UVec2> {
 
 /// Whether frames may be drawn between game frames now.
 fn allowed(world: &World, pace: &mut Pace) -> bool {
-    world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
+    BETWEEN && world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
 }
 
 fn visible(world: &World, pace: &mut Pace) -> bool {

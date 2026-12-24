@@ -985,9 +985,9 @@ struct Memo {
     /// The parent each printed child had when its parent was printed, so
     /// that a child moving away reprints the parent it left.
     parents: foldhash::HashMap<InstanceId, InstanceId>,
-    /// Which tree the prints are of (its address), and how far into its
+    /// Which tree the prints are of (its epoch), and how far into its
     /// touched and moved logs they had read.
-    synced: Option<(usize, usize, usize)>,
+    synced: Option<(u64, usize, usize)>,
     sizes: foldhash::HashMap<(InstanceId, u64, [u32; 5]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
@@ -1106,9 +1106,9 @@ fn print_one(
 /// every pass a full reprint in games that make and remove parts all the
 /// time.)
 fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
-    let at = (tree as *const InstanceTree as usize, tree.touched_len(), tree.arranged_len());
+    let at = (tree.touched_epoch(), tree.touched_len(), tree.arranged_len());
     let fresh = match m.synced {
-        Some((addr, read, moved_read)) if addr == at.0 && read <= at.1 && moved_read <= at.2 => {
+        Some((epoch, read, moved_read)) if epoch == at.0 && read <= at.1 && moved_read <= at.2 => {
             let (epoch, touched) = tree.touched_since(read);
             let (moved_epoch, moved) = tree.arranged_since(moved_read);
             if epoch != tree.touched_epoch()
@@ -1346,6 +1346,14 @@ fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: T
     if text.is_empty() {
         return (0.0, 0.0);
     }
+    // On a canvas drawn bigger or smaller, by its own size (see `draw_text`).
+    let detail = crate::rich_text::detail();
+    if detail != 1.0 {
+        crate::rich_text::set_detail(1.0);
+        let (w, h) = measure_text_in(text, size / detail, width / detail, rich.map(|k| k / detail), look);
+        crate::rich_text::set_detail(detail);
+        return (w * detail, h * detail);
+    }
     let laid = TEXT_CONTEXT.with_borrow(|ctx| {
         ctx.as_ref().map(|ctx| {
             // Laying text out (and reading its tags) every frame is most of
@@ -1556,7 +1564,7 @@ pub fn draw(
     crate::gui_pieces::begin(ui.ctx(), {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut h = foldhash::fast::FixedState::with_seed(0x51).build_hasher();
-        (tree as *const InstanceTree as usize, FONTS.get(), painter.layer_id()).hash(&mut h);
+        (tree.touched_epoch(), FONTS.get(), painter.layer_id()).hash(&mut h);
         (boxes.typing, boxes.navigated, selected).hash(&mut h);
         [ui.ctx().pixels_per_point(), px].map(f32::to_bits).hash(&mut h);
         [area.min.x, area.min.y, area.max.x, area.max.y].map(f32::to_bits).hash(&mut h);
@@ -1703,14 +1711,21 @@ fn draw_text(
         Some(most) => visible_graphemes(&text, most as i64, rich),
         None => text,
     };
+    // A sign's canvas is drawn `detail` times its own size (see
+    // `canvas_detail`). Letters are not quite as wide for their height at
+    // every size, so what fits and where lines break is worked out at the
+    // canvas's own size, or text would jump about as the player walks up.
+    let detail = crate::rich_text::detail();
+    let (room, size) = (rect.size() / detail, size / detail);
     let truncate = match extra_number(tree, id, "TextTruncate").map(|n| n as u32) {
         Some(1) if !scaled && !rich => Truncate::AtEnd,
         Some(2) if !scaled && !rich => Truncate::SplitWord,
         _ => Truncate::No,
     };
+    crate::rich_text::set_detail(1.0);
     let look = text_look(tree, id);
     let lay_text = |text: &str, size: f32| {
-        let width = if wrapped { rect.width().max(1.0) } else { f32::INFINITY };
+        let width = if wrapped { room.x.max(1.0) } else { f32::INFINITY };
         let mut job = text_job(text, size, look, colour, width, None);
         job.halign = halign;
         painter.layout_job(job)
@@ -1721,14 +1736,18 @@ fn draw_text(
         let size = size.clamp(1.0, 100.0);
         truncated(&text, truncate, |t| {
             let g = lay_text(t, size);
-            g.size().x <= rect.width() + 0.5 && g.size().y <= rect.height().max(size) + 0.5
+            g.size().x <= room.x + 0.5 && g.size().y <= room.y.max(size) + 0.5
         })
     };
-    let lay = |size: f32| {
-        let width = if wrapped || scaled { rect.width().max(1.0) } else { f32::INFINITY };
+    let job = |size: f32, width: f32, scale: f32| {
         let mut job = text_job(&text, size, look, colour, width, rich.then_some(scale));
         job.halign = halign;
-        painter.layout_job(job)
+        job
+    };
+    let wraps = wrapped || scaled;
+    let lay = |size: f32| {
+        let width = if wraps { room.x.max(1.0) } else { f32::INFINITY };
+        painter.layout_job(job(size, width, scale / detail))
     };
     // A text size constraint keeps the size (scaled or not) within its limits.
     let (least, most) = match child_of_class(tree, id, ClassKind::UITextSizeConstraint) {
@@ -1738,25 +1757,25 @@ fn draw_text(
         }
         None => (1.0, 100.0),
     };
-    let galley = if scaled {
+    let size = if scaled {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             text.hash(&mut h);
-            for v in [rect.width(), rect.height(), least, most, scale] {
+            for v in [room.x, room.y, least, most, scale / detail] {
                 v.to_bits().hash(&mut h);
             }
             (rich, wrapped, look.face).hash(&mut h);
             look.line.to_bits().hash(&mut h);
             h.finish()
         };
-        let lo = FITS.with_borrow(|f| f.get(&key).copied()).unwrap_or_else(|| {
+        FITS.with_borrow(|f| f.get(&key).copied()).unwrap_or_else(|| {
             // The biggest whole size that fits, found by halving the gap.
             let (mut lo, mut hi) = (least.round().max(1.0), most.round().max(1.0) + 1.0);
             while hi - lo > 1.0 {
                 let mid = ((lo + hi) / 2.0).floor();
                 let g = lay(mid);
-                if g.size().x <= rect.width() + 0.5 && g.size().y <= rect.height() + 0.5 {
+                if g.size().x <= room.x + 0.5 && g.size().y <= room.y + 0.5 {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -1769,11 +1788,24 @@ fn draw_text(
                 f.insert(key, lo);
             });
             lo
-        });
-        lay(lo)
+        })
     } else {
-        lay(size.max(least).min(most.max(least)))
+        size.max(least).min(most.max(least))
     };
+    crate::rich_text::set_detail(detail);
+    let galley = if detail == 1.0 {
+        lay(size)
+    } else {
+        let mut big = job(size * detail, f32::INFINITY, scale);
+        if wraps {
+            crate::rich_text::set_detail(1.0);
+            let own = lay(size);
+            crate::rich_text::set_detail(detail);
+            crate::rich_text::keep_lines(&mut big, &own);
+        }
+        painter.layout_job(big)
+    };
+    let slack = 0.5 * detail;
     let bounds = galley.rect;
     let left = match x {
         TextXAlignment::Left => rect.min.x,
@@ -1790,7 +1822,7 @@ fn draw_text(
     // keeps the clip of what's around it: every change of clip starts a
     // new batch for the graphics card, and a screen of labels each with
     // its own was a draw call per label.
-    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |(_, w)| w.max(0.5)));
+    let ink = galley.mesh_bounds.translate(pos.to_vec2()).expand(stroke.map_or(0.0, |(_, w)| w.max(slack)));
     let clipped;
     let painter = if bounds_rect.contains_rect(ink) {
         painter
@@ -1799,7 +1831,7 @@ fn draw_text(
         &clipped
     };
     if let Some((stroke_colour, width)) = stroke {
-        let w = width.max(0.5);
+        let w = width.max(slack);
         for (dx, dy) in [
             (-1.0, 0.0),
             (1.0, 0.0),
@@ -1876,15 +1908,43 @@ fn draw_image(
     {
         name = hover.clone();
     }
+    use crate::images::Sampled;
     let pixelated = extra_enum(tree, id, "ResampleMode") == Some(1);
-    let found = crate::images::texture_sampled(painter.ctx(), &name, pixelated);
-    crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, found));
-    let Some((texture, picture)) = found else { return };
+    let whole = if pixelated { Sampled::Pixelated } else { Sampled::Halved(0) };
+    let Some((_, picture)) = crate::images::copy(painter.ctx(), &name, whole) else {
+        crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, whole, None));
+        return;
+    };
     let scale = match tree.get_enum(id, Property::ScaleType) {
         Some(playlibre_instance::EnumValue::ScaleType(s)) => s,
         _ => playlibre_instance::ScaleType::Stretch,
     };
     let (shown, size) = image_rect(tree, id, picture);
+    // (Sliced pictures keep their corners at their own size.)
+    let tile = match scale {
+        playlibre_instance::ScaleType::Tile => {
+            let part = match extra(tree, id, "TileSize") {
+                Some(PropertyValue::UDim2(u)) => *u,
+                _ => UDim2::new(1.0, 0.0, 1.0, 0.0),
+            };
+            res2(part, Vec2::new(rect.width(), rect.height()), k)
+        }
+        _ => Vec2::ZERO,
+    };
+    let (at, uv) = crate::images::placement(rect, size, scale);
+    let drawn = match scale {
+        playlibre_instance::ScaleType::Slice => size * uv.size(),
+        playlibre_instance::ScaleType::Tile => egui::vec2(tile.x, tile.y),
+        _ => at.size(),
+    } * painter.ctx().pixels_per_point();
+    let copy = if pixelated {
+        Sampled::Pixelated
+    } else {
+        Sampled::Halved(crate::images::halvings(size * uv.size(), drawn))
+    };
+    let found = crate::images::copy(painter.ctx(), &name, copy);
+    crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, copy, found));
+    let Some((texture, _)) = found else { return };
     let mut tint = tree
         .get_color(id, Property::ImageColor)
         .or_else(|| extra_color(tree, id, "ImageColor3"))
@@ -1908,23 +1968,12 @@ fn draw_image(
             return;
         }
         playlibre_instance::ScaleType::Tile => {
-            let tile = res2(
-                extra(tree, id, "TileSize")
-                    .and_then(|v| match v {
-                        PropertyValue::UDim2(u) => Some(*u),
-                        _ => None,
-                    })
-                    .unwrap_or(UDim2::new(1.0, 0.0, 1.0, 0.0)),
-                Vec2::new(rect.width(), rect.height()),
-                k,
-            );
             let quads = tiled(rect, shown, egui::vec2(tile.x, tile.y));
             painter.add(quads_mesh(texture, &quads, color(tint, alpha)));
             return;
         }
         _ => {}
     }
-    let (at, uv) = crate::images::placement(rect, size, scale);
     let uv = Rect::from_min_max(
         shown.min + uv.min.to_vec2() * shown.size(),
         shown.min + uv.max.to_vec2() * shown.size(),
@@ -2717,10 +2766,12 @@ impl Shadow {
 /// pixels (at most 128). Returns whether it was drawn: a picture that
 /// can't be loaded leaves the system pointer.
 pub fn draw_cursor(ctx: &egui::Context, icon: &str, at: Pos2) -> bool {
-    let Some((texture, picture)) = crate::images::texture(ctx, icon) else { return false };
+    let Some((_, picture)) = crate::images::texture(ctx, icon) else { return false };
     let px = gui_px(ctx);
     let longest = picture.x.max(picture.y).max(1.0);
     let size = picture * (128.0 / longest).min(1.0) * px;
+    let times = crate::images::halvings(picture, size * ctx.pixels_per_point());
+    let Some((texture, _)) = crate::images::texture_smaller(ctx, icon, times) else { return false };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("game-cursor")));
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     painter.image(texture, Rect::from_center_size(at, size), uv, Color32::WHITE);
@@ -3026,7 +3077,8 @@ fn board_blocked(
             |p: InstanceId| p == part || model.is_some_and(|m| tree.is_descendant_of(p, m).unwrap_or(false));
         let eye = Vec3::new(eye.x, eye.y, eye.z);
         let solid = |p: InstanceId| tree.get_number(p, Property::Transparency).unwrap_or(0.0) < 0.01;
-        playlibre_instance::geometry::raycast(tree, eye, (at - eye) * 0.98, |p| !own(p) && solid(p)).is_some()
+        // (`solid` first: `own` may walk up the tree.)
+        playlibre_instance::geometry::blocked(tree, eye, (at - eye) * 0.98, |p| solid(p) && !own(p))
     })
 }
 
@@ -3266,6 +3318,40 @@ pub fn surface_canvas(
     Some((transform, egui::vec2(studs.x * per_stud, studs.y * per_stud)))
 }
 
+thread_local! {
+    /// How big each surface GUI's canvas was last drawn (see [`canvas_detail`]).
+    static DETAILS: std::cell::RefCell<foldhash::HashMap<InstanceId, f32>> = Default::default();
+}
+
+/// How many times bigger or smaller than its own size a surface GUI's canvas
+/// is drawn before it is bent onto its face, so its letters, pictures and
+/// edges are made for the size they show at: a sign up close is as sharp as
+/// the screen, and one far off isn't jagged. `corners` are where the
+/// canvas's corners show, clockwise from its top left, and `was` what it was
+/// drawn at last. Doubles and halves only: letters come out the same shape
+/// at each, and the font picture holds few sizes.
+fn canvas_detail(canvas: egui::Vec2, corners: &[Pos2], was: Option<f32>) -> f32 {
+    let &[a, b, c, d] = corners else { return 1.0 };
+    let across = (b - a).length().max((c - d).length()) / canvas.x.max(1.0);
+    let down = (d - a).length().max((c - b).length()) / canvas.y.max(1.0);
+    // Seen from the side it is squeezed one way: between the two, but
+    // nearer the sharper.
+    let want = (across * down).sqrt().max(across.max(down) * 0.6);
+    if !want.is_finite() || want <= 0.0 {
+        return 1.0;
+    }
+    let step = want.log2();
+    // Walking to and fro at the edge between two doesn't flip each time.
+    if let Some(was) = was
+        && (-0.9..=0.4).contains(&(step - was.log2()))
+    {
+        return was;
+    }
+    // At most 4 times, and no canvas bigger than a big screen.
+    let most = (4096.0 / canvas.max_elem().max(1.0)).log2().floor().clamp(0.0, 2.0);
+    (step - 0.25).ceil().clamp(-3.0, most).exp2()
+}
+
 /// A point on a surface GUI's canvas (pixels from its top left) in the world.
 pub fn canvas_to_world(face: &bevy::prelude::Transform, canvas: egui::Vec2, at: Pos2) -> bevy::prelude::Vec3 {
     let local = bevy::prelude::Vec3::new(at.x / canvas.x - 0.5, 0.5 - at.y / canvas.y, 0.0);
@@ -3317,17 +3403,76 @@ fn bend(
             .iter()
             .map(|mesh| {
                 let mut mesh = egui::Mesh::clone(mesh);
-                for v in &mut mesh.vertices {
-                    let (x, y) = (v.pos.x.clamp(0.0, canvas.x), v.pos.y.clamp(0.0, canvas.y));
-                    v.pos = seen.to_screen(BVec3::new(x, y, 0.0))?;
-                }
-                Some(std::sync::Arc::new(mesh))
+                let on_face = |at: Pos2| {
+                    let (x, y) = (at.x.clamp(0.0, canvas.x), at.y.clamp(0.0, canvas.y));
+                    seen.to_screen(BVec3::new(x, y, 0.0))
+                };
+                bend_mesh(&mut mesh, on_face).then(|| Arc::new(mesh))
             })
             .collect();
         kept.retain(|_, bent| pass.wrapping_sub(bent.used) < 120);
         kept.insert(board, Bent { flat, place, used: pass, meshes: meshes.clone() });
         meshes
     })
+}
+
+/// Moves a mesh's points to where `bend` puts them (`false` when one has
+/// nowhere to go). A triangle is filled as if it were flat to the screen,
+/// so a picture or gradient on a face seen from the side came out kinked
+/// along the middle: big triangles are cut into smaller ones until that is
+/// too small to see.
+fn bend_mesh(mesh: &mut egui::Mesh, bend: impl Fn(Pos2) -> Option<Pos2>) -> bool {
+    /// How far off, in points, the middle of an edge may be filled.
+    const OFF: f32 = 0.75;
+    /// How many times a triangle is cut in four at most.
+    const CUTS: u32 = 4;
+    let mut bent = Vec::with_capacity(mesh.vertices.len());
+    for v in &mesh.vertices {
+        let Some(p) = bend(v.pos) else { return false };
+        bent.push(p);
+    }
+    let mut out = Vec::with_capacity(mesh.indices.len());
+    let mut todo: Vec<([u32; 3], u32)> = Vec::new();
+    let mut middles: foldhash::HashMap<(u32, u32), u32> = Default::default();
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        todo.push((*tri, 0));
+        while let Some((tri, cuts)) = todo.pop() {
+            let [a, b, c] = tri;
+            let look = |i: u32| (mesh.vertices[i as usize].uv, mesh.vertices[i as usize].color);
+            // One colour all over: nothing in it can be out of place.
+            let plain = look(a) == look(b) && look(b) == look(c);
+            let edges = [(a, b), (b, c), (c, a)];
+            let cut = !plain
+                && cuts < CUTS
+                && edges.iter().any(|&(i, j)| {
+                    let middle = mesh.vertices[i as usize].pos.lerp(mesh.vertices[j as usize].pos, 0.5);
+                    let flat = bent[i as usize].lerp(bent[j as usize], 0.5);
+                    // Too short to be off by that much.
+                    bent[i as usize].distance_sq(bent[j as usize]) > 64.0
+                        && bend(middle).is_some_and(|m| m.distance_sq(flat) > OFF * OFF)
+                });
+            if !cut {
+                out.extend(tri);
+                continue;
+            }
+            let [ab, bc, ca] = edges.map(|(i, j)| {
+                *middles.entry((i.min(j), i.max(j))).or_insert_with(|| {
+                    let (v, w) = (mesh.vertices[i as usize], mesh.vertices[j as usize]);
+                    let pos = v.pos.lerp(w.pos, 0.5);
+                    let color = v.color.lerp_to_gamma(w.color, 0.5);
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: v.uv.lerp(w.uv, 0.5), color });
+                    bent.push(bend(pos).unwrap_or(bent[i as usize].lerp(bent[j as usize], 0.5)));
+                    mesh.vertices.len() as u32 - 1
+                })
+            });
+            todo.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]].map(|t| (t, cuts + 1)));
+        }
+    }
+    mesh.indices = out;
+    for (v, p) in mesh.vertices.iter_mut().zip(bent) {
+        v.pos = p;
+    }
+    true
 }
 
 /// Draws every surface GUI in the world on its part's face, and returns
@@ -3374,12 +3519,20 @@ pub fn surfaces(
             let from = Vec3::new(eye.x, eye.y, eye.z);
             let toward = Vec3::new(centre.x, centre.y, centre.z) - from;
             if blocked_kept(now, board, || {
-                playlibre_instance::geometry::raycast(tree, from, toward * 0.98, |p| Some(p) != part)
-                    .is_some()
+                playlibre_instance::geometry::blocked(tree, from, toward * 0.98, |p| Some(p) != part)
             }) {
                 continue;
             }
         }
+        let detail = DETAILS.with_borrow_mut(|d| {
+            if d.len() > 4096 {
+                d.clear();
+            }
+            let detail = canvas_detail(canvas, &corners, d.get(&board).copied());
+            d.insert(board, detail);
+            detail
+        });
+        let canvas = canvas * detail;
         // Where the pointer falls on the canvas: along its ray to the face.
         let on_canvas = pointer.and_then(|p| {
             let ray = ray_at(ctx, (cam, gt), p)?;
@@ -3398,11 +3551,12 @@ pub fn surfaces(
         let flat = egui::Painter::new(ctx.clone(), layer, rect);
         let mut scratch = TextBoxes::default();
         print_tree(tree, board);
-        let scale = own_scale(tree, board);
+        let scale = own_scale(tree, board) * detail;
         let print = hash(&(
             (print_of(board), FONTS.get(), selected),
-            [canvas.x, canvas.y, scale, ctx.pixels_per_point()].map(f32::to_bits),
+            [canvas.x, canvas.y, scale, detail, ctx.pixels_per_point()].map(f32::to_bits),
         ));
+        crate::rich_text::set_detail(detail);
         crate::gui_pieces::hanging(
             &flat,
             board,
@@ -3415,6 +3569,7 @@ pub fn surfaces(
                 draw_children(flat, tree, board, rect, scale, on_canvas, selected, hit, boxes);
             },
         );
+        crate::rich_text::set_detail(1.0);
         let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             let shapes = list.all_entries().cloned().collect();
@@ -3533,6 +3688,50 @@ pub fn hotbar(ui: &egui::Ui, tree: &InstanceTree, tools: &[(InstanceId, bool)]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next game's screens are drawn anew, though its objects have the
+    /// numbers the last one's had and more happened in it already.
+    #[test]
+    fn nothing_of_the_last_game_stays_on_screen() {
+        let game = |say: &str, more: usize| {
+            let mut t = InstanceTree::new();
+            let screen = t.create(ClassKind::ScreenGui, "Screen").unwrap();
+            t.set_parent(screen, Some(t.workspace())).unwrap();
+            let label = t.create(ClassKind::TextLabel, "Label").unwrap();
+            let size = PropertyValue::UDim2(UDim2::new(0.5, 0.0, 0.5, 0.0));
+            t.set(label, Property::GuiSize, size).unwrap();
+            t.set(label, Property::Text, PropertyValue::String(say.into())).unwrap();
+            t.set_parent(label, Some(screen)).unwrap();
+            for _ in 0..more {
+                let part = t.create(ClassKind::Part, "Part").unwrap();
+                t.set_parent(part, Some(t.workspace())).unwrap();
+            }
+            t
+        };
+        let ctx = egui::Context::default();
+        let run = |tree: &InstanceTree| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                draw(ui, tree, tree.workspace(), ui.max_rect(), None, &mut TextBoxes::default());
+                crate::gui_pieces::check_fonts(ui.ctx());
+            });
+            crate::gui_pieces::merged(ctx.tessellate(out.shapes, out.pixels_per_point))
+        };
+        let mut tree = game("The game before", 0);
+        for _ in 0..5 {
+            run(&tree);
+        }
+        tree = game("Another", 50);
+        let shown = run(&tree);
+        MEMO.with_borrow_mut(|m| *m = Memo::default());
+        crate::gui_pieces::forget();
+        let fresh = run(&tree);
+        let corners = |made: &[(Rect, egui::Mesh)]| made.iter().map(|m| m.1.vertices.len()).sum::<usize>();
+        assert_eq!(corners(&shown), corners(&fresh));
+    }
 
     #[test]
     fn sliced_and_tiled_pictures() {
@@ -4039,6 +4238,93 @@ mod tests {
         assert_eq!(surface_canvas(&tree, board).unwrap().1, egui::vec2(80.0, 10.0));
         tree.set(board, Property::Enabled, PropertyValue::Bool(false)).unwrap();
         assert!(surface_canvas(&tree, board).is_none());
+    }
+
+    #[test]
+    fn a_picture_seen_from_the_side_is_not_kinked() {
+        // A face going away to the right: x is squeezed towards 200.
+        let bend = |p: Pos2| Some(Pos2::new(p.x * 2.0 / (1.0 + p.x / 100.0), p.y / (1.0 + p.x / 100.0)));
+        let square = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let mut mesh = egui::Mesh::default();
+        mesh.add_rect_with_uv(square, whole, Color32::WHITE);
+        assert!(bend_mesh(&mut mesh, bend));
+        // Every triangle's edges are filled where the picture belongs.
+        assert!(mesh.is_valid() && mesh.indices.len() > 6);
+        for tri in mesh.indices.chunks(3) {
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                let (a, b) = (mesh.vertices[tri[i] as usize], mesh.vertices[tri[j] as usize]);
+                let uv = a.uv.lerp(b.uv, 0.5);
+                let belongs = bend(Pos2::new(uv.x * 100.0, uv.y * 100.0)).unwrap();
+                assert!(belongs.distance(a.pos.lerp(b.pos, 0.5)) < 1.0, "{belongs:?}");
+            }
+        }
+        // One colour all over, or facing the screen, it stays two triangles.
+        let mut plain = egui::Mesh::default();
+        plain.add_colored_rect(square, Color32::RED);
+        assert!(bend_mesh(&mut plain, bend) && plain.indices.len() == 6);
+        let mut flat = egui::Mesh::default();
+        flat.add_rect_with_uv(square, whole, Color32::WHITE);
+        assert!(bend_mesh(&mut flat, |p| Some(p + egui::vec2(5.0, 5.0))) && flat.indices.len() == 6);
+        assert!(!bend_mesh(&mut flat, |_| None), "behind the camera");
+    }
+
+    #[test]
+    fn a_sign_is_drawn_for_the_size_it_shows_at() {
+        let canvas = egui::vec2(400.0, 200.0);
+        let at = |w: f32, h: f32, was| {
+            let r = Rect::from_min_size(Pos2::new(50.0, 50.0), egui::vec2(w, h));
+            canvas_detail(canvas, &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], was)
+        };
+        assert_eq!(at(400.0, 200.0, None), 1.0);
+        assert_eq!(at(800.0, 400.0, None), 2.0);
+        assert_eq!(at(100.0, 50.0, None), 0.25);
+        // Never past 4 times, however close, nor below an eighth.
+        assert_eq!(at(9000.0, 4500.0, None), 4.0);
+        assert_eq!(at(4.0, 2.0, None), 0.125);
+        // Between two sizes it keeps the one it had.
+        assert_eq!((at(500.0, 250.0, Some(1.0)), at(500.0, 250.0, Some(2.0))), (1.0, 2.0));
+        assert_eq!(at(0.0, 0.0, None), 1.0);
+    }
+
+    /// Text on a sign breaks into the same lines however near it is, or it
+    /// would jump about as the player walks up to it.
+    #[test]
+    fn a_signs_text_wraps_the_same_at_every_size() {
+        let ctx = egui::Context::default();
+        let words = "Makes every <b>machine twice</b> as fast for as long as\nyou own the <i>factory</i>. \
+                     Donaudampfschifffahrtsgesellschaft — buy it once.";
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for size in [9.0, 14.0, 15.0, 18.4, 31.0] {
+                for width in [90.0, 163.0, 210.0, 333.0] {
+                    let job = |detail: f32, width: f32| {
+                        crate::rich_text::set_detail(detail);
+                        let job = crate::rich_text::job(
+                            words,
+                            size * detail,
+                            crate::rich_text::Face::default(),
+                            Color32::WHITE,
+                            width,
+                            detail,
+                        );
+                        crate::rich_text::set_detail(1.0);
+                        job
+                    };
+                    let lines = |g: &egui::Galley| {
+                        let row =
+                            |r: &egui::epaint::text::PlacedRow| r.row.glyphs.iter().map(|g| g.chr).collect();
+                        g.rows.iter().map(row).map(|l: String| l.trim_end().to_owned()).collect::<Vec<_>>()
+                    };
+                    let own = ui.painter().layout_job(job(1.0, width));
+                    for detail in [0.5, 2.0, 4.0] {
+                        let mut big = job(detail, f32::INFINITY);
+                        crate::rich_text::keep_lines(&mut big, &own);
+                        let big = ui.painter().layout_job(big);
+                        assert_eq!(lines(&big), lines(&own), "size {size}, {width} wide, {detail} times");
+                    }
+                }
+            }
+        });
     }
 
     #[test]
@@ -4688,6 +4974,106 @@ mod tests {
         );
     }
 
+    /// Plays a place file with no window for `GUI_SECONDS` (default 40) and
+    /// saves its player's screen GUI, drawn as the app draws it, as raw
+    /// RGBA (1280x720) to `GUI_SHOT`. `GUI_EDITS` changes the game's
+    /// scripts first, as `PP_EDITS` does for the place probe. Shows whether a
+    /// game's own GUI comes out, without a graphics card.
+    #[test]
+    #[ignore = "plays a whole place; run by hand"]
+    fn place_gui_picture() {
+        let (Some(place), Some(out)) = (std::env::var_os("GUI_PLACE"), std::env::var_os("GUI_SHOT")) else {
+            return;
+        };
+        let mut tree = crate::open::open(std::path::Path::new(&place)).expect("the place opens").tree;
+        let edits =
+            std::env::var_os("GUI_EDITS").map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_default();
+        for (old, new) in edits.lines().filter_map(|l| l.split_once(" ==> ")) {
+            let (old, new) = (old.replace("\\n", "\n"), new.replace("\\n", "\n"));
+            for id in tree.descendants(tree.root()).unwrap() {
+                let Some(source) = tree.get_string(id, Property::Source) else { continue };
+                if source.contains(old.as_str()) {
+                    let changed = source.replace(old.as_str(), &new);
+                    tree.set(id, Property::Source, PropertyValue::String(changed)).unwrap();
+                }
+            }
+        }
+        let seconds: f32 = std::env::var("GUI_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
+        let dt = 1.0 / 60.0;
+        // With GUI_JOIN, a host plays the place and the picture is of a
+        // second computer that joined it.
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(tree));
+        let (mut host, mut session) = if std::env::var_os("GUI_JOIN").is_some() {
+            let host =
+                playlibre_engine::PlaySession::host(shared, 0, None, true).expect("the place is hosted");
+            let address = format!("127.0.0.1:{}", host.host_address().unwrap().port());
+            let empty = std::rc::Rc::new(std::cell::RefCell::new(InstanceTree::new()));
+            let guest = playlibre_engine::PlaySession::join(empty, &address, "Guest").expect("it joins");
+            (Some(host), guest)
+        } else {
+            let mut solo = playlibre_engine::PlaySession::start(shared, true).expect("the place starts");
+            solo.load_characters_now();
+            (None, solo)
+        };
+        let began = std::time::Instant::now();
+        for i in 0..(seconds / dt) as usize {
+            if let Some(wait) = std::time::Duration::from_secs_f32(i as f32 * dt).checked_sub(began.elapsed())
+            {
+                std::thread::sleep(wait);
+            }
+            if let Some(host) = host.as_mut() {
+                host.step(dt, Default::default());
+                host.take_log();
+            }
+            session.step(dt, Default::default());
+            for line in session.take_log() {
+                println!("{}", line.text);
+            }
+        }
+        let shared = session.runtime().tree().clone();
+        let tree = shared.borrow();
+        let root = session.player_gui().expect("a player GUI");
+        let ctx = egui::Context::default();
+        let (w, h) = (1280usize, 720usize);
+        let mut textures = std::collections::HashMap::new();
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let mut boxes = TextBoxes::default();
+                draw(ui, &tree, root, ui.max_rect(), None, &mut boxes);
+                println!("{} GUI objects drawn", boxes.rects.len());
+            });
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    match delta.pos {
+                        None => {
+                            textures.insert(*id, (**img).clone());
+                        }
+                        Some([x, y]) => {
+                            let t: &mut egui::ColorImage = textures.get_mut(id).unwrap();
+                            for row in 0..img.size[1] {
+                                for col in 0..img.size[0] {
+                                    t.pixels[(y + row) * t.size[0] + x + col] =
+                                        img.pixels[row * img.size[0] + col];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            last = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+        let px = paint(&last, &textures, w, h);
+        let bytes: Vec<u8> =
+            px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        std::fs::write(out, bytes).unwrap();
+    }
+
     /// Paints egui's triangles into an RGBA picture on the processor, so a
     /// GUI can be compared pixel for pixel without a graphics card.
     fn paint(
@@ -4748,11 +5134,19 @@ mod tests {
                         }
                         if let Some(t) = tex {
                             let (u, vv) = (mix(&|vv| vv.uv.x), mix(&|vv| vv.uv.y));
-                            let tx = ((u * t.size[0] as f32) as usize).min(t.size[0] - 1);
-                            let ty = ((vv * t.size[1] as f32) as usize).min(t.size[1] - 1);
-                            let tc = t.pixels[ty * t.size[0] + tx].to_array();
-                            for i in 0..4 {
-                                src[i] *= tc[i] as f32 / 255.0;
+                            // The four pixels round it, as a graphics card does.
+                            let (tx, ty) = (u * t.size[0] as f32 - 0.5, vv * t.size[1] as f32 - 0.5);
+                            let (fx, fy) = (tx - tx.floor(), ty - ty.floor());
+                            let at = |x: f32, y: f32, i: usize| {
+                                let x = (x.max(0.0) as usize).min(t.size[0] - 1);
+                                let y = (y.max(0.0) as usize).min(t.size[1] - 1);
+                                t.pixels[y * t.size[0] + x].to_array()[i] as f32 / 255.0
+                            };
+                            let (tx, ty) = (tx.floor(), ty.floor());
+                            for (i, s) in src.iter_mut().enumerate() {
+                                let top = at(tx, ty, i) * (1.0 - fx) + at(tx + 1.0, ty, i) * fx;
+                                let low = at(tx, ty + 1.0, i) * (1.0 - fx) + at(tx + 1.0, ty + 1.0, i) * fx;
+                                *s *= top * (1.0 - fy) + low * fy;
                             }
                         }
                         let d = &mut px[y * w + x];
@@ -4764,6 +5158,32 @@ mod tests {
             }
         }
         px
+    }
+
+    /// Puts the pictures egui made or changed this frame into `textures`.
+    fn take_textures(
+        delta: &egui::TexturesDelta,
+        textures: &mut std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+    ) {
+        for (id, deltas) in &delta.set {
+            for change in deltas {
+                let egui::ImageData::Color(img) = &change.image;
+                match change.pos {
+                    None => {
+                        textures.insert(*id, (**img).clone());
+                    }
+                    Some([x, y]) => {
+                        let t: &mut egui::ColorImage = textures.get_mut(id).unwrap();
+                        for row in 0..img.size[1] {
+                            for col in 0..img.size[0] {
+                                t.pixels[(y + row) * t.size[0] + x + col] =
+                                    img.pixels[row * img.size[0] + col];
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Draws the shop through a few frames of scrolling, a ticking clock
@@ -4797,25 +5217,7 @@ mod tests {
                 let mut boxes = TextBoxes::default();
                 draw(ui, &tree, root, ui.max_rect(), None, &mut boxes);
             });
-            for (id, deltas) in &out.textures_delta.set {
-                for delta in deltas {
-                    let egui::ImageData::Color(img) = &delta.image;
-                    match delta.pos {
-                        None => {
-                            textures.insert(*id, (**img).clone());
-                        }
-                        Some([x, y]) => {
-                            let t: &mut egui::ColorImage = textures.get_mut(id).unwrap();
-                            for row in 0..img.size[1] {
-                                for col in 0..img.size[0] {
-                                    t.pixels[(y + row) * t.size[0] + x + col] =
-                                        img.pixels[row * img.size[0] + col];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            take_textures(&out.textures_delta, &mut textures);
             last = ctx.tessellate(out.shapes, out.pixels_per_point);
         }
         let px = paint(&last, &textures, w, h);
@@ -4823,6 +5225,85 @@ mod tests {
             px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
         std::fs::write(out, bytes).unwrap();
         println!("{} batches", last.len());
+    }
+
+    /// Pictures of a sign (a surface GUI) up close, a little way off, far
+    /// off and from the side, one above the other, as raw RGBA (640x1440) in
+    /// SIGN_SHOT, to see how sharp its letters and pictures come out.
+    #[test]
+    #[ignore]
+    fn sign_picture() {
+        use bevy::prelude::{
+            Camera, GlobalTransform, PerspectiveProjection, Transform, UVec2, Vec3 as V3, default,
+        };
+        let Some(out) = std::env::var_os("SIGN_SHOT") else { return };
+        if let Some(folder) = std::env::var_os("SIGN_PICTURES") {
+            crate::images::set_folders(vec![folder.into()]);
+        }
+        let mut tree = InstanceTree::new();
+        let part = tree.create(ClassKind::Part, "Sign").unwrap();
+        tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(8.0, 4.0, 0.2))).unwrap();
+        tree.set_parent(part, Some(tree.workspace())).unwrap();
+        let board = gui(&mut tree, ClassKind::SurfaceGui, part, "Screen");
+        let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
+        let back = gui(&mut tree, ClassKind::Frame, board, "Back");
+        set(&mut tree, back, Property::GuiSize, u2(1.0, 0.0, 1.0, 0.0));
+        set(&mut tree, back, Property::BackgroundColor, PropertyValue::Color3(Color3::new(0.1, 0.13, 0.2)));
+        let lines =
+            [(0.0, 34.0, "Upgrade shop"), (40.0, 18.0, "Level 12 of 50"), (64.0, 14.0, "Costs 1,250")];
+        for (y, size, text) in lines {
+            let label = gui(&mut tree, ClassKind::TextLabel, back, text);
+            set(&mut tree, label, Property::GuiPosition, u2(0.0, 10.0, 0.0, 10.0 + y));
+            set(&mut tree, label, Property::GuiSize, u2(0.6, 0.0, 0.0, size + 6.0));
+            set(&mut tree, label, Property::BackgroundTransparency, PropertyValue::Number(1.0));
+            set(&mut tree, label, Property::TextColor, PropertyValue::Color3(Color3::WHITE));
+            set(&mut tree, label, Property::TextSize, PropertyValue::Number(size.into()));
+            set(&mut tree, label, Property::Text, PropertyValue::String(text.into()));
+        }
+        let story = gui(&mut tree, ClassKind::TextLabel, back, "Story");
+        let words =
+            "Makes every machine twice as fast for as long as you own the factory. Buy it once and keep it.";
+        set(&mut tree, story, Property::GuiPosition, u2(0.0, 10.0, 0.0, 110.0));
+        set(&mut tree, story, Property::GuiSize, u2(0.5, 0.0, 0.0, 80.0));
+        set(&mut tree, story, Property::TextWrapped, PropertyValue::Bool(true));
+        set(&mut tree, story, Property::Text, PropertyValue::String(words.into()));
+        let coin = gui(&mut tree, ClassKind::ImageLabel, back, "Coin");
+        set(&mut tree, coin, Property::GuiPosition, u2(1.0, -150.0, 0.0, 30.0));
+        set(&mut tree, coin, Property::GuiSize, u2(0.0, 130.0, 0.0, 130.0));
+        set(&mut tree, coin, Property::BackgroundTransparency, PropertyValue::Number(1.0));
+        set(&mut tree, coin, Property::Image, PropertyValue::String("coin25.png".into()));
+
+        let (w, h) = (640usize, 360usize);
+        let lens = PerspectiveProjection { fov: 70f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() };
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view = bevy::camera::CameraProjection::get_clip_from_view(&lens);
+        let physical_size = UVec2::new(w as u32, h as u32);
+        cam.computed.target_info = Some(bevy::camera::RenderTargetInfo { physical_size, scale_factor: 1.0 });
+        let mut bytes = Vec::new();
+        let ctx = egui::Context::default();
+        let mut textures = std::collections::HashMap::new();
+        // The sign's front looks towards -Z.
+        for eye in [(0.6, 0.6, -2.2), (0.0, 0.0, -5.0), (0.0, 0.0, -16.0), (-7.0, 1.0, -3.5)] {
+            let from = V3::new(eye.0, eye.1, eye.2);
+            let to = if eye.2 > -3.0 { V3::new(eye.0, eye.1, 0.0) } else { V3::ZERO };
+            let gt = GlobalTransform::from(Transform::from_translation(from).looking_at(to, V3::Y));
+            let mut last = Vec::new();
+            for _ in 0..12 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    surfaces(ui, &tree, (&cam, &gt), None);
+                });
+                take_textures(&out.textures_delta, &mut textures);
+                last = ctx.tessellate(out.shapes, out.pixels_per_point);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let px = paint(&last, &textures, w, h);
+            bytes.extend(px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)));
+        }
+        std::fs::write(out, bytes).unwrap();
     }
 
     /// Layout and drawing kept from earlier frames must come out the same
@@ -4977,5 +5458,104 @@ mod tests {
             }
         }
         assert!(buttons > 0 && covered, "nothing to compare: {buttons} {covered}");
+    }
+
+    /// Screens on parts must look the same drawn from kept pieces as drawn
+    /// afresh, wherever the camera is and whatever changes on them.
+    #[test]
+    fn kept_faces_match_fresh_ones() {
+        use bevy::prelude::{Quat, Transform, Vec3};
+        let mut tree = InstanceTree::new();
+        let workspace = tree.workspace();
+        let u2 = |a, b, c, d| PropertyValue::UDim2(UDim2::new(a, b, c, d));
+        let mut labels = Vec::new();
+        for n in 0..3 {
+            let part = tree.create(ClassKind::Part, "HumanoidRootPart").unwrap();
+            let at = playlibre_instance::Vec3::new(n as f32 * 7.0 - 7.0, 3.0, 0.0);
+            tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            let size = playlibre_instance::Vec3::new(6.0, 4.0, 1.0);
+            tree.set(part, Property::Size, PropertyValue::Vec3(size)).unwrap();
+            let turned = playlibre_instance::Vec3::new(10.0 * n as f32, 180.0 + 15.0 * n as f32, 0.0);
+            tree.set(part, Property::Orientation, PropertyValue::Vec3(turned)).unwrap();
+            tree.set_parent(part, Some(workspace)).unwrap();
+            let board = tree.create(ClassKind::SurfaceGui, "Board").unwrap();
+            tree.set_parent(board, Some(part)).unwrap();
+            for (class, y) in
+                [(ClassKind::Frame, 0.0), (ClassKind::TextLabel, 0.1), (ClassKind::TextButton, 0.6)]
+            {
+                let object = tree.create(class, "Object").unwrap();
+                tree.set(object, Property::GuiSize, u2(0.9, 0.0, 0.3, 0.0)).unwrap();
+                tree.set(object, Property::GuiPosition, u2(0.05, 0.0, y, 0.0)).unwrap();
+                if class != ClassKind::Frame {
+                    let words = PropertyValue::String(format!("Board {n}"));
+                    tree.set(object, Property::Text, words).unwrap();
+                    labels.push(object);
+                }
+                tree.set_parent(object, Some(board)).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let (cam, _) = eye_view(&tree, &mut None).unwrap();
+        let run = |tree: &InstanceTree, eye: &Transform, fresh: bool, pointer: Option<Pos2>| {
+            if fresh {
+                MEMO.with_borrow_mut(|m| *m = Memo::default());
+                crate::gui_pieces::forget();
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                events: vec![pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved)],
+                ..Default::default()
+            };
+            let mut hit = None;
+            let out = ctx.run_ui(input, |ui| {
+                hit = surfaces(ui, tree, (&cam, &(*eye).into()), None);
+                crate::gui_pieces::check_fonts(ui.ctx());
+            });
+            (hit, crate::gui_pieces::merged(ctx.tessellate(out.shapes, out.pixels_per_point)))
+        };
+        let mut hits = 0;
+        for step in 0..12 {
+            let changed = labels[step % labels.len()];
+            match step % 4 {
+                1 => {
+                    let words = PropertyValue::String(format!("Now {step}, and longer"));
+                    tree.set(changed, Property::Text, words).unwrap();
+                }
+                2 => tree.set(changed, Property::Visible, PropertyValue::Bool(false)).unwrap(),
+                3 => tree.set(changed, Property::GuiSize, u2(0.5, 0.0, 0.25, 0.0)).unwrap(),
+                _ => {}
+            }
+            let side = step as f32 * 0.4 - 2.0;
+            let eye =
+                Transform::from_xyz(side * 3.0, 4.0, 14.0 - side.abs()).looking_at(Vec3::Y * 3.0, Vec3::Y);
+            for pointer in [None, Some(Pos2::new(960.0, 560.0)), Some(Pos2::new(700.0, 600.0))] {
+                for _ in 0..4 {
+                    // (As pieces are kept while the camera goes by.)
+                    let past = eye.with_rotation(eye.rotation * Quat::from_rotation_y(0.01));
+                    run(&tree, &past, false, pointer);
+                }
+                let kept = run(&tree, &eye, false, pointer);
+                run(&tree, &eye, true, pointer);
+                let fresh = run(&tree, &eye, true, pointer);
+                assert_eq!(kept.0, fresh.0, "under the pointer at step {step}");
+                assert_eq!(kept.1.len(), fresh.1.len(), "batches at step {step}");
+                assert!(!fresh.1.is_empty(), "nothing in view at step {step}");
+                for (a, b) in kept.1.iter().zip(&fresh.1) {
+                    assert_eq!(a.0, b.0);
+                    assert_eq!(a.1.indices.len(), b.1.indices.len(), "step {step}");
+                    // Triangle by triangle: where a mesh ends decides where
+                    // the corners `bend_mesh` adds are in the list.
+                    let corners = |mesh: &egui::Mesh| -> Vec<_> {
+                        mesh.indices.iter().map(|&i| mesh.vertices[i as usize]).collect()
+                    };
+                    let near = |x: &egui::epaint::Vertex, y: &egui::epaint::Vertex| {
+                        (x.pos - y.pos).length() < 0.02 && (x.uv - y.uv).length() < 1e-4 && x.color == y.color
+                    };
+                    assert!(corners(&a.1).iter().zip(&corners(&b.1)).all(|(x, y)| near(x, y)), "step {step}");
+                }
+                hits += usize::from(fresh.0.is_some());
+            }
+        }
+        assert!(hits > 0, "nothing was pointed at");
     }
 }

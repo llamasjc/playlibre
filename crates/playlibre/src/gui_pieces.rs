@@ -21,8 +21,8 @@ use crate::gui::{GuiHit, TextBoxes};
 
 /// Something a piece shows that can change without the game's GUI changing.
 pub enum Look {
-    /// A picture by name, and what it was found to be.
-    Picture(String, Option<(egui::TextureId, egui::Vec2)>),
+    /// A picture by name, which copy of it, and what it was found to be.
+    Picture(String, crate::images::Sampled, Option<(egui::TextureId, egui::Vec2)>),
     /// The picture of a frame showing 3D models, and what it was made for.
     Models(crate::viewport_frame::For, egui::TextureId),
 }
@@ -30,7 +30,7 @@ pub enum Look {
 impl Look {
     fn same(&self, ctx: &egui::Context) -> bool {
         match self {
-            Look::Picture(name, was) => crate::images::texture(ctx, name) == *was,
+            Look::Picture(name, copy, was) => crate::images::copy(ctx, name, *copy) == *was,
             Look::Models(what, was) => crate::viewport_frame::made(what) == Some(*was),
         }
     }
@@ -457,7 +457,7 @@ impl Notes {
         self.points.extend(more.points.iter().map(|o| Point { ..*o }));
         self.scrolls.extend_from_slice(&more.scrolls);
         self.looks.extend(more.looks.iter().map(|l| match l {
-            Look::Picture(name, was) => Look::Picture(name.clone(), *was),
+            Look::Picture(name, copy, was) => Look::Picture(name.clone(), *copy, *was),
             Look::Models(what, was) => Look::Models(*what, *was),
         }));
     }

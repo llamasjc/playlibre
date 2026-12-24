@@ -21,7 +21,15 @@ window.playlibreCrash = (text, version) => {
   panicked = true;
   sendCrash(HUB, text, version);
 };
-window.addEventListener('error', (e) => panicked || sendCrash(HUB, e.error?.stack || e.message));
+window.addEventListener('error', (e) => {
+  if (panicked) return;
+  sendCrash(HUB, e.error?.stack || e.message);
+  // The player can also stop without a word of its own, by running out of memory for one.
+  if (e.error instanceof WebAssembly.RuntimeError) {
+    panicked = true;
+    stopped(String(e.error.message || e.error));
+  }
+});
 window.addEventListener('unhandledrejection', (e) => panicked || sendCrash(HUB, e.reason?.stack || e.reason));
 
 const sounds = [];
@@ -62,6 +70,8 @@ function savedSession() {
 }
 
 function say(text, error) {
+  // Once the player has stopped, only the reason for it stays up.
+  if (panicked && !error) return;
   $('note').textContent = text;
   $('note').className = error ? 'error' : 'soft';
 }
@@ -95,19 +105,38 @@ function browserCanPlay() {
 const NO_GPU = 'playlibre.webgl';
 const REJOIN = 'playlibre.rejoin';
 const REJOIN_REST = 60_000;
+const STARTING_MS = 20_000;
 let onGpu = false;
+let pressed = false;
 let joined = false;
+let joinedAt = Infinity;
 let leaving = false;
 
 function useWebGL() {
   try {
     sessionStorage.setItem(NO_GPU, '1');
     if (sessionStorage.getItem(NO_GPU) !== '1') return false;
+    // Play presses itself again if it had been pressed.
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: last?.at || 0, join: pressed }));
   } catch {
     return false;
   }
   leaving = true;
   location.reload();
+  return true;
+}
+
+/** Shows why the player stopped, with a way to start it again, unless it can start again with WebGL 2. */
+function stopped(why) {
+  const starting = performance.now() - joinedAt <= STARTING_MS;
+  if (leaving || (onGpu && starting && useWebGL())) return false;
+  leaving = true;
+  $('start').hidden = false;
+  $('bar').hidden = true;
+  $('go').hidden = true;
+  $('again').hidden = false;
+  say(`The game stopped working. ${why}`, true);
   return true;
 }
 
@@ -327,12 +356,7 @@ $('game').addEventListener('webglcontextlost', () => {
 });
 
 window.playlibreCrashed = (json) => {
-  if (leaving || (onGpu && !joined && useWebGL())) return;
-  leaving = true;
-  $('start').hidden = false;
-  $('go').disabled = false;
-  $('go').onclick = () => location.reload();
-  say(JSON.parse(json).crash, true);
+  if (!stopped(JSON.parse(json).crash)) return;
   const send = $('send');
   send.hidden = false;
   send.onclick = async () => {
@@ -346,6 +370,8 @@ window.playlibreCrashed = (json) => {
     }
   };
 };
+
+$('again').addEventListener('click', () => location.reload());
 
 $('game').addEventListener('mousedown', (e) => {
   if (e.button === 1) e.preventDefault();
@@ -389,6 +415,7 @@ async function main() {
   $('go').addEventListener('click', async () => {
     if (leaving) return;
     $('go').disabled = true;
+    pressed = true;
     for (const sound of sounds) sound.resume().catch(() => {});
     try {
       say('Finding a server…');
@@ -402,6 +429,7 @@ async function main() {
       $('game').focus();
       web.join(url);
       joined = true;
+      joinedAt = performance.now();
     } catch (e) {
       waiting = false;
       if (panicked) return;

@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
 
+use mlua::userdata::lua_pushfoundudata;
 use mlua::{Lua, ffi};
 use std::rc::Rc;
 
@@ -14,11 +15,12 @@ use playlibre_instance::{
     Rotation, StandIn, UDim, UDim2, Vec2, Vec3,
 };
 
-use crate::bindings::{Host, LuaInstance, host};
-use crate::bindings::{LuaColor3, LuaEnumItem};
+use crate::bindings::LuaColor3;
+use crate::bindings::{Host, LuaInstance, Objects, host};
 use crate::gui_layout::Ask;
 use crate::known::{self, atom_at};
 use crate::names;
+use crate::quick::{self, Given};
 use crate::types::{LuaCFrame, LuaUDim, LuaUDim2, LuaVector2};
 
 type Kind = (ClassKind, StandIn);
@@ -37,10 +39,17 @@ pub(crate) struct Members {
     children: RefCell<Vec<foldhash::HashSet<Box<[u8]>>>>,
     /// Whether any script listens for a part's `LocalTransparencyModifier`.
     pub(crate) fade_heard: Cell<bool>,
+    /// What scripts listen to for a change of some member that isn't one of
+    /// the saved properties.
+    pub(crate) heard: RefCell<foldhash::HashSet<InstanceId>>,
     kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
     /// The plain properties of `reads` again, by class and the number of
     /// their name (see [`known`]).
     known: RefCell<Vec<Box<[Option<Property>]>>>,
+    /// The same for `writes`.
+    known_writes: RefCell<Vec<Box<[Option<Property>]>>>,
+    /// The metatables of the kinds of userdata in [`quick`].
+    metatables: Cell<[usize; quick::KINDS]>,
     /// The answers of `kinds` again, by class and the number of the name.
     known_kinds: RefCell<Vec<Box<[Option<bool>]>>>,
     /// The same for the classes others stand in for, by their number.
@@ -57,7 +66,12 @@ pub(crate) struct Members {
     walk: RefCell<Option<Walk>>,
 }
 
-type PlainMember = (Box<str>, Option<PropertyValue>);
+struct PlainMember {
+    class: Box<str>,
+    start: Option<PropertyValue>,
+    /// Whether setting it only keeps the value on the object.
+    settable: bool,
+}
 
 /// From how many objects on what `GetDescendants` gave is remembered, and
 /// how many objects those lists have in them at most.
@@ -73,8 +87,9 @@ struct Lists {
     clock: u64,
     /// What `clock` was when old ones were last dropped.
     swept: u64,
-    /// The tree's structure when outdated ones were last dropped.
-    structure: u64,
+    /// The tree's structure and how much it had destroyed when outdated ones
+    /// were last dropped.
+    looked: (u64, u64),
 }
 
 impl Lists {
@@ -126,13 +141,15 @@ pub(crate) fn drop_outdated_lists(lua: &Lua) {
     let tables = {
         let tree = host.tree.borrow();
         let mut lists = host.fast.lists.borrow_mut();
-        let structure = tree.game_structure();
-        if lists.structure == structure {
+        let now = (tree.game_structure(), tree.destroy_count());
+        if lists.looked == now {
             return;
         }
-        lists.structure = structure;
+        lists.looked = now;
         host.fast.walk.take();
-        lists.retain(|root, list| tree.watched_descendants(root) == Some(list.stamp))
+        lists.retain(|root, list| {
+            tree.watched_descendants(root) == Some(list.stamp) && !tree.is_destroyed(root).unwrap_or(true)
+        })
     };
     if tables.is_empty() {
         return;
@@ -289,6 +306,9 @@ impl Members {
 
     pub(crate) fn note_write(&self, class: ClassKind, key: &str, property: Property) {
         Self::note(&self.writes, class, key, property);
+        if let Some(atom) = known::atom_of(key.as_bytes()) {
+            Self::note_known(&self.known_writes, class as usize, atom, property);
+        }
     }
 
     /// `instance.key` was a child: no member of the class is called that.
@@ -304,26 +324,37 @@ impl Members {
     }
 
     pub(crate) fn knows_plain(&self, class: &str, key: &str) -> bool {
-        self.plain.borrow().get(key.as_bytes()).is_some_and(|of| of.iter().any(|(c, _)| &**c == class))
+        self.plain.borrow().get(key.as_bytes()).is_some_and(|of| of.iter().any(|m| &*m.class == class))
     }
 
     pub(crate) fn note_plain(&self, class: &str, key: &str, start: Option<PropertyValue>) {
         let mut plain = self.plain.borrow_mut();
         let of = plain.entry(key.as_bytes().into()).or_default();
-        match of.iter_mut().find(|(c, _)| &**c == class) {
-            Some(known) => known.1 = start,
-            None => of.push((class.into(), start)),
+        match of.iter_mut().find(|m| &*m.class == class) {
+            Some(known) => known.start = start,
+            None => of.push(PlainMember { class: class.into(), start, settable: false }),
         }
     }
 
-    /// What such a member of `id` reads as.
+    /// A script set such a member, which did nothing but keep the value.
+    pub(crate) fn note_plain_set(&self, class: &str, key: &str) {
+        let mut plain = self.plain.borrow_mut();
+        if let Some(of) = plain.get_mut(key.as_bytes())
+            && let Some(known) = of.iter_mut().find(|m| &*m.class == class)
+        {
+            known.settable = true;
+        }
+    }
+
+    /// What such a member of `id` reads as, and whether it is known to be
+    /// `settable`.
     fn plain_member(
         &self,
         tree: &InstanceTree,
         id: InstanceId,
         class: ClassKind,
         key: &[u8],
-    ) -> Option<PropertyValue> {
+    ) -> Option<(PropertyValue, bool)> {
         let plain = self.plain.borrow();
         let of = plain.get(key)?;
         let extras = tree.extras(id).ok()?;
@@ -336,13 +367,15 @@ impl Members {
             _ => String::new(),
         };
         let name = if other.is_empty() { names::class_name(class) } else { &other };
-        let start = of.iter().find(|(c, _)| &**c == name)?.1.as_ref()?;
-        match extras.get(std::str::from_utf8(key).ok()?) {
+        let known = of.iter().find(|m| &*m.class == name)?;
+        let start = known.start.as_ref()?;
+        let value = match extras.get(std::str::from_utf8(key).ok()?) {
             None => Some(start.clone()),
             Some(kept) => {
                 (std::mem::discriminant(kept) == std::mem::discriminant(start)).then(|| kept.clone())
             }
-        }
+        };
+        Some((value?, known.settable))
     }
 
     fn is_child(&self, class: ClassKind, key: &[u8]) -> bool {
@@ -374,13 +407,10 @@ impl Members {
     }
 }
 
-const CACHE: c_int = ffi::lua_upvalueindex(2);
-const HOST: c_int = ffi::lua_upvalueindex(3);
-const META: c_int = ffi::lua_upvalueindex(4);
-const CFRAME_META: c_int = ffi::lua_upvalueindex(5);
-const METHODS: c_int = ffi::lua_upvalueindex(6);
-const TYPES: c_int = ffi::lua_upvalueindex(7);
-const W_TYPES: c_int = ffi::lua_upvalueindex(6);
+const HOST: c_int = ffi::lua_upvalueindex(2);
+const META: c_int = ffi::lua_upvalueindex(3);
+const METHODS: c_int = ffi::lua_upvalueindex(4);
+const TYPES: c_int = ffi::lua_upvalueindex(5);
 
 const CFRAME: ffi::lua_Integer = 1;
 const COLOR3: ffi::lua_Integer = 2;
@@ -397,10 +427,11 @@ const BOUND: ffi::lua_Integer = 9;
 
 type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
 
-const QUICK: [Method; 10] = [
+const QUICK: [Method; 13] = [
     (c"IsA", is_a),
     (c"GetAttribute", get_attribute),
     (c"SetAttribute", set_attribute),
+    (c"HasTag", has_tag),
     (c"FindFirstChild", find_first_child),
     (c"FindFirstChildOfClass", find_first_child_of_class),
     (c"FindFirstChildWhichIsA", find_first_child_which_is_a),
@@ -408,11 +439,12 @@ const QUICK: [Method; 10] = [
     (c"FindFirstAncestorOfClass", find_first_ancestor_of_class),
     (c"GetChildren", get_children),
     (c"GetDescendants", get_descendants),
+    (c"GetPlayers", get_players),
+    (c"GetServerTimeNow", get_server_time_now),
 ];
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
-    let probe = lua.create_numbered_userdata(LuaInstance(InstanceId::from_bits(0)), 0)?;
-    let cache: mlua::Table = lua.named_registry_value(crate::bindings::INSTANCE_CACHE)?;
+    let probe = lua.create_userdata(LuaInstance::sample())?;
     let host = host(lua) as *const Host as *mut c_void;
     let types = lua.create_sequence_from([
         lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?,
@@ -429,45 +461,44 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let item = crate::bindings::enum_item(lua, EnumValue::Shape(PartShape::Block))?;
     unsafe {
         let (mut meta, mut cframe_meta) = (std::ptr::null_mut(), std::ptr::null_mut());
-        lua.exec_raw::<()>((probe, cache, types, enums, item), |state| {
-            ffi::lua_getmetatable(state, 5);
-            ffi::lua_rawseti(state, 3, ENUM_ITEM);
+        lua.exec_raw::<()>((probe, types, enums, item), |state| {
+            ffi::lua_getmetatable(state, 4);
+            ffi::lua_rawseti(state, 2, ENUM_ITEM);
             ffi::lua_pop(state, 1);
-            ffi::lua_rawseti(state, 3, ENUMS);
+            ffi::lua_rawseti(state, 2, ENUMS);
             for i in 1..=5 {
-                ffi::lua_rawgeti(state, 3, i);
+                ffi::lua_rawgeti(state, 2, i);
                 ffi::lua_getmetatable(state, -1);
-                ffi::lua_rawseti(state, 3, i);
+                ffi::lua_rawseti(state, 2, i);
                 ffi::lua_pop(state, 1);
             }
-            ffi::lua_rawgeti(state, 3, CFRAME);
+            ffi::lua_rawgeti(state, 2, CFRAME);
             cframe_meta = ffi::lua_topointer(state, -1) as *mut c_void;
             ffi::lua_pop(state, 1);
             ffi::lua_getmetatable(state, 1);
-            meta = ffi::lua_topointer(state, 4) as *mut c_void;
-            let readonly = ffi::lua_getreadonly(state, 4);
+            meta = ffi::lua_topointer(state, 3) as *mut c_void;
+            let readonly = ffi::lua_getreadonly(state, 3);
+            ffi::lua_setreadonly(state, 3, 0);
+            ffi::lua_rawgetfield(state, 3, c"__mlua_methods".as_ptr());
+            let methods_readonly = ffi::lua_getreadonly(state, 4);
             ffi::lua_setreadonly(state, 4, 0);
-            ffi::lua_rawgetfield(state, 4, c"__mlua_methods".as_ptr());
-            let methods_readonly = ffi::lua_getreadonly(state, 5);
-            ffi::lua_setreadonly(state, 5, 0);
             for (name, f) in QUICK {
-                ffi::lua_rawgetfield(state, 5, name.as_ptr());
+                ffi::lua_rawgetfield(state, 4, name.as_ptr());
                 if ffi::lua_type(state, -1) != ffi::LUA_TFUNCTION {
                     ffi::lua_pop(state, 1);
                     continue;
                 }
-                ffi::lua_pushvalue(state, 2);
                 ffi::lua_pushlightuserdata(state, host);
                 ffi::lua_pushlightuserdata(state, meta);
-                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 4, None);
-                ffi::lua_rawsetfield(state, 5, name.as_ptr());
+                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 3, None);
+                ffi::lua_rawsetfield(state, 4, name.as_ptr());
             }
             {
                 let props: foldhash::HashSet<&str> =
                     Property::ALL.iter().map(|p| names::property_name(*p)).collect();
                 let mut methods = (*(host as *const Host)).fast.methods.borrow_mut();
                 ffi::lua_pushnil(state);
-                while ffi::lua_next(state, 5) != 0 {
+                while ffi::lua_next(state, 4) != 0 {
                     if let Some(k) = text_at(state, -2)
                         && !std::str::from_utf8(k).is_ok_and(|k| props.contains(k))
                     {
@@ -480,41 +511,44 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             // vendor/luau0-src) without calling `index` for it.
             ffi::lua_createtable(state, 0, 128);
             ffi::lua_pushnil(state);
-            while ffi::lua_next(state, 5) != 0 {
+            while ffi::lua_next(state, 4) != 0 {
                 let method = text_at(state, -2).is_some_and(|k| (*(host as *const Host)).fast.is_method(k));
                 if method {
                     ffi::lua_pushvalue(state, -2);
                     ffi::lua_insert(state, -2);
-                    ffi::lua_rawset(state, 6);
+                    ffi::lua_rawset(state, 5);
                 } else {
                     ffi::lua_pop(state, 1);
                 }
             }
-            ffi::lua_rawgeti(state, 3, WAIT_FOR_CHILD);
-            ffi::lua_rawsetfield(state, 6, c"WaitForChild".as_ptr());
-            ffi::lua_setreadonly(state, 6, 1);
+            ffi::lua_rawgeti(state, 2, WAIT_FOR_CHILD);
+            ffi::lua_rawsetfield(state, 5, c"WaitForChild".as_ptr());
+            ffi::lua_setreadonly(state, 5, 1);
             // (Set the usual way, so Luau notices there is one now.)
-            ffi::lua_setfield(state, 4, c"__namecall".as_ptr());
-            ffi::lua_setreadonly(state, 5, methods_readonly);
-            ffi::lua_rawgetfield(state, 4, c"__mlua_index".as_ptr());
-            ffi::lua_pushvalue(state, 2);
+            ffi::lua_setfield(state, 3, c"__namecall".as_ptr());
+            ffi::lua_setreadonly(state, 4, methods_readonly);
+            ffi::lua_rawgetfield(state, 3, c"__mlua_index".as_ptr());
             ffi::lua_pushlightuserdata(state, host);
             ffi::lua_pushlightuserdata(state, meta);
-            ffi::lua_pushlightuserdata(state, cframe_meta);
-            ffi::lua_pushvalue(state, 5);
-            ffi::lua_pushvalue(state, 3);
-            ffi::lua_pushcclosurek(state, index, c"__index".as_ptr(), 7, None);
-            ffi::lua_rawsetfield(state, 4, c"__index".as_ptr());
-            ffi::lua_rawgetfield(state, 4, c"__newindex".as_ptr());
+            ffi::lua_pushvalue(state, 4);
             ffi::lua_pushvalue(state, 2);
+            ffi::lua_pushcclosurek(state, index, c"__index".as_ptr(), 5, None);
+            ffi::lua_rawsetfield(state, 3, c"__index".as_ptr());
+            ffi::lua_rawgetfield(state, 3, c"__newindex".as_ptr());
             ffi::lua_pushlightuserdata(state, host);
             ffi::lua_pushlightuserdata(state, meta);
-            ffi::lua_pushlightuserdata(state, cframe_meta);
-            ffi::lua_pushvalue(state, 3);
-            ffi::lua_pushcclosurek(state, new_index, c"__newindex".as_ptr(), 6, None);
-            ffi::lua_rawsetfield(state, 4, c"__newindex".as_ptr());
-            ffi::lua_setreadonly(state, 4, readonly);
-            lua_setquickindex(state, 4, 2, host, quick_index);
+            ffi::lua_pushcclosurek(state, new_index, c"__newindex".as_ptr(), 3, None);
+            ffi::lua_rawsetfield(state, 3, c"__newindex".as_ptr());
+            ffi::lua_setreadonly(state, 3, readonly);
+            // Luau asks for the plain ones without calling these.
+            ffi::lua_settop(state, 3);
+            for at in [CFRAME, COLOR3, VECTOR2, UDIM2, UDIM, ENUM_ITEM] {
+                ffi::lua_rawgeti(state, 2, at);
+            }
+            let metatables = std::array::from_fn(|i| ffi::lua_topointer(state, 3 + i as c_int) as usize);
+            (*(host as *const Host)).fast.metatables.set(metatables);
+            ffi::lua_rawgeti(state, 2, ENUMS);
+            quick::install(state, host.cast());
             ffi::lua_settop(state, 0);
         })?;
         let mover: mlua::Function = lua.exec_raw((), |state| {
@@ -527,18 +561,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     }
 }
 
-/// The instance a userdata stands for: they are all made with its number.
-#[inline(always)]
-unsafe fn instance_in(data: *const c_void) -> InstanceId {
-    InstanceId::from_bits(unsafe { mlua::userdata::userdata_number::<LuaInstance>(data) })
-}
-
 unsafe fn instance_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Option<InstanceId> {
     unsafe {
         if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, meta)) {
             return None;
         }
-        Some(instance_in(ffi::lua_touserdata(state, at)))
+        mlua::userdata::userdata_ptr::<LuaInstance>(state, at).map(|ud| (*ud).0)
     }
 }
 
@@ -568,12 +596,14 @@ unsafe fn key<'a>(state: *mut ffi::lua_State) -> Option<&'a [u8]> {
 /// string can run a collection, but without a trip to the allocator.
 type Text = smallvec::SmallVec<[u8; 64]>;
 
-enum Read {
+pub(crate) enum Read {
     Nil,
     Bool(bool),
     Number(f64),
     Vector(Vec3),
     Text(Text),
+    /// Text where the tree keeps it: good until the tree changes.
+    Kept(*const u8, usize),
     Static(&'static str),
     Instance(InstanceId),
     CFrame(CFrame),
@@ -582,6 +612,20 @@ enum Read {
     UDim2(UDim2),
     UDim(UDim),
     Enum(EnumValue),
+}
+
+fn joint_half(tree: &InstanceTree, id: InstanceId, class: ClassKind, key: &str) -> Option<CFrame> {
+    let (pos, turn) = crate::compat::joint_halves(class, key)?;
+    let turn = Rotation::from_orientation(tree.get_vec3(id, turn).unwrap_or_default());
+    Some(CFrame::new(tree.get_vec3(id, pos).unwrap_or_default(), turn))
+}
+
+fn current_camera(tree: &InstanceTree, workspace: InstanceId) -> Option<InstanceId> {
+    tree.find_first_child_of_class(workspace, ClassKind::Camera).ok()?
+}
+
+fn viewport_size(host: &Host) -> Vec2 {
+    crate::parallel::readings().map_or_else(|| host.world.borrow().viewport, |r| r.viewport)
 }
 
 fn cframe_of(tree: &InstanceTree, id: InstanceId) -> Option<CFrame> {
@@ -616,26 +660,28 @@ fn worked_out(
         b"LocalPlayer" if class == ClassKind::Players => {
             crate::services::local_player_in(host, tree).map(Read::Instance)
         }
-        b"C0" | b"C1" => {
-            let key = std::str::from_utf8(key).ok()?;
-            let (pos, turn) = crate::compat::joint_halves(class, key)?;
-            let turn = Rotation::from_orientation(tree.get_vec3(id, turn).unwrap_or_default());
-            Some(Read::CFrame(CFrame::new(tree.get_vec3(id, pos).unwrap_or_default(), turn)))
-        }
         b"AssemblyLinearVelocity" if class.is_physical() => {
             Some(Read::Vector(crate::world::velocity_in(host, tree, id)))
         }
         b"AssemblyAngularVelocity" if class.is_physical() => {
             Some(Read::Vector(crate::world::spin_in(host, tree, id)))
         }
+        b"MoveDirection" if class == ClassKind::Humanoid => {
+            let model = tree.parent(id).ok()?;
+            let root = model.and_then(|m| tree.find_first_child(m, names::character::ROOT_PART).ok()?);
+            let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, tree, root));
+            let ground = root.map_or(Vec3::ZERO, |root| crate::world::ground_in(host, root));
+            Some(Read::Vector(crate::compat::move_direction(v - ground)))
+        }
         b"WorldPosition"
             if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>
         {
             world_position(tree, id, class).map(Read::Vector)
         }
-        _ => match host.fast.plain_member(tree, id, class, key)? {
+        _ => match host.fast.plain_member(tree, id, class, key)?.0 {
             PropertyValue::Bool(b) => Some(Read::Bool(b)),
             PropertyValue::Number(n) => Some(Read::Number(n)),
+            PropertyValue::Vec3(v) => Some(Read::Vector(v)),
             _ => None,
         },
     }
@@ -657,11 +703,10 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
     }
     let class = tree.class(id).ok()?;
     if key == b"CurrentCamera" && class == ClassKind::Workspace {
-        return tree.find_first_child_of_class(id, ClassKind::Camera).ok()?.map(Read::Instance);
+        return current_camera(&tree, id).map(Read::Instance);
     }
     if key == b"ViewportSize" && class == ClassKind::Camera {
-        let size = crate::parallel::readings().map_or_else(|| host.world.borrow().viewport, |r| r.viewport);
-        return Some(Read::Vector2(size));
+        return Some(Read::Vector2(viewport_size(host)));
     }
     if key == b"CFrame" {
         if !crate::bindings::has_cframe(class) {
@@ -734,12 +779,24 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
     let kind = tree.kind(id)?;
     let class = kind.0;
     match atom {
-        known::NAME => return Some(Read::Text(Text::from_slice(tree.name(id).ok()?.as_bytes()))),
+        known::NAME => {
+            let name = tree.name(id).ok()?;
+            return Some(Read::Kept(name.as_ptr(), name.len()));
+        }
         known::PARENT => return tree.parent(id).ok()?.map(Read::Instance),
         known::CLASS_NAME => return Some(Read::Static(kind_name(kind))),
-        known::CFRAME if class.is_physical() && crate::bindings::has_cframe(class) => {
+        known::CFRAME if crate::bindings::has_cframe(class) => {
             return cframe_of(&tree, id).map(Read::CFrame);
         }
+        known::C0 => return joint_half(&tree, id, class, names::joint::C0).map(Read::CFrame),
+        known::C1 => return joint_half(&tree, id, class, names::joint::C1).map(Read::CFrame),
+        known::CURRENT_CAMERA if class == ClassKind::Workspace => {
+            return current_camera(&tree, id).map(Read::Instance);
+        }
+        known::VIEWPORT_SIZE if class == ClassKind::Camera => {
+            return Some(Read::Vector2(viewport_size(host)));
+        }
+        known::WORLD_POSITION => return world_position(&tree, id, class).map(Read::Vector),
         _ => {}
     }
     let property = Members::known(&host.fast.known, class as usize, atom)?;
@@ -747,7 +804,7 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
         PropertyValue::Bool(b) => Read::Bool(*b),
         PropertyValue::Number(n) => Read::Number(*n),
         PropertyValue::Vec3(v) => Read::Vector(*v),
-        PropertyValue::String(s) => Read::Text(Text::from_slice(s.as_bytes())),
+        PropertyValue::String(s) => Read::Kept(s.as_ptr(), s.len()),
         PropertyValue::Ref(Some(r)) => Read::Instance(*r),
         PropertyValue::Ref(None) => Read::Nil,
         PropertyValue::Color3(c) => Read::Color3(*c),
@@ -758,90 +815,16 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
     })
 }
 
-/// What Luau asks for before it calls [`index`] (see `lua_setquickindex` in
-/// vendor/luau0-src).
-#[repr(C)]
-struct Quick {
-    number: f64,
-    text: *const u8,
-    len: usize,
-    vector: [f32; 3],
-}
-
-const QUICK_NONE: c_int = 0;
-const QUICK_NIL: c_int = 1;
-const QUICK_BOOL: c_int = 2;
-const QUICK_NUMBER: c_int = 3;
-const QUICK_VECTOR: c_int = 4;
-const QUICK_TEXT: c_int = 5;
-const QUICK_INSTANCE: c_int = 6;
-
-type QuickIndex = unsafe extern "C-unwind" fn(*const c_void, *const c_void, c_int, *mut Quick) -> c_int;
-
-unsafe extern "C-unwind" {
-    fn lua_setquickindex(
-        state: *mut ffi::lua_State,
-        metatable: c_int,
-        cache: c_int,
-        data: *const c_void,
-        index: QuickIndex,
-    );
-}
-
-/// The properties of [`read_known`] that need no userdata made for them.
-/// Text stays in the tree: Luau copies it before anything can change it.
-unsafe extern "C-unwind" fn quick_index(
-    host: *const c_void,
-    data: *const c_void,
-    atom: c_int,
-    out: *mut Quick,
-) -> c_int {
-    let (host, id, out) = unsafe { (&*host.cast::<Host>(), instance_in(data), &mut *out) };
-    let atom = atom as usize;
-    let Ok(tree) = host.tree.try_borrow() else { return QUICK_NONE };
-    let Some(kind) = tree.kind(id) else { return QUICK_NONE };
-    let mut text = |text: &str| {
-        (out.text, out.len) = (text.as_ptr(), text.len());
-        QUICK_TEXT
-    };
-    match atom {
-        known::NAME => return tree.name(id).map_or(QUICK_NONE, text),
-        known::PARENT => {
-            let Ok(Some(parent)) = tree.parent(id) else { return QUICK_NONE };
-            out.number = parent.to_bits() as f64;
-            return QUICK_INSTANCE;
-        }
-        known::CLASS_NAME => return text(kind_name(kind)),
-        known::CFRAME => return QUICK_NONE,
-        known::WORLD_POSITION => {
-            let Some(at) = world_position(&tree, id, kind.0) else { return QUICK_NONE };
-            out.vector = [at.x, at.y, at.z];
-            return QUICK_VECTOR;
-        }
-        _ => {}
+/// `thing.key`, if it can be told without calling anything. A method can't:
+/// it is found by its name in a table.
+pub(crate) fn read_quick(host: &Host, id: InstanceId, atom: Option<usize>, key: &[u8]) -> Option<Read> {
+    if let Some(value) = atom.and_then(|atom| read_known(host, id, atom)) {
+        return Some(value);
     }
-    let value = Members::known(&host.fast.known, kind.0 as usize, atom).and_then(|p| tree.value(id, p));
-    match value {
-        Some(PropertyValue::Bool(b)) => {
-            out.number = f64::from(*b);
-            QUICK_BOOL
-        }
-        Some(PropertyValue::Number(n)) => {
-            out.number = *n;
-            QUICK_NUMBER
-        }
-        Some(PropertyValue::Vec3(v)) => {
-            out.vector = [v.x, v.y, v.z];
-            QUICK_VECTOR
-        }
-        Some(PropertyValue::String(s)) => text(s),
-        Some(PropertyValue::Ref(Some(r))) => {
-            out.number = r.to_bits() as f64;
-            QUICK_INSTANCE
-        }
-        Some(PropertyValue::Ref(None)) => QUICK_NIL,
-        _ => QUICK_NONE,
+    if host.fast.is_method(key) {
+        return None;
     }
+    read(host, id, key)
 }
 
 #[cold]
@@ -899,15 +882,18 @@ unsafe fn push_with(state: *mut ffi::lua_State, value: Read, types: c_int) -> bo
             Read::Text(s) => {
                 ffi::lua_pushlstring(state, s.as_ptr() as *const _, s.len());
             }
+            Read::Kept(s, len) => {
+                ffi::lua_pushlstring(state, s as *const _, len);
+            }
             Read::Static(s) => {
                 ffi::lua_pushlstring(state, s.as_ptr() as *const _, s.len());
             }
             Read::Instance(id) => {
-                ffi::lua_pushnumber(state, id.to_bits() as f64);
-                if ffi::lua_rawget(state, CACHE) != ffi::LUA_TUSERDATA {
-                    ffi::lua_pop(state, 1);
+                let Some(object) = (*(ffi::lua_touserdata(state, HOST) as *const Host)).objects.get(id)
+                else {
                     return false;
-                }
+                };
+                lua_pushfoundudata(state, object);
             }
         }
         true
@@ -974,9 +960,8 @@ unsafe fn push_bound(state: *mut ffi::lua_State) -> bool {
 }
 
 const ORIGINAL: c_int = ffi::lua_upvalueindex(1);
-const M_CACHE: c_int = ffi::lua_upvalueindex(2);
-const M_HOST: c_int = ffi::lua_upvalueindex(3);
-const M_META: c_int = ffi::lua_upvalueindex(4);
+const M_HOST: c_int = ffi::lua_upvalueindex(2);
+const M_META: c_int = ffi::lua_upvalueindex(3);
 
 unsafe fn method_self<'a>(state: *mut ffi::lua_State) -> Option<(InstanceId, &'a Host)> {
     unsafe {
@@ -1003,12 +988,10 @@ unsafe fn push_found(state: *mut ffi::lua_State, found: Option<Option<InstanceId
                 1
             }
             Some(Some(id)) => {
-                ffi::lua_pushnumber(state, id.to_bits() as f64);
-                if ffi::lua_rawget(state, M_CACHE) == ffi::LUA_TUSERDATA {
-                    return 1;
-                }
-                ffi::lua_pop(state, 1);
-                original(state)
+                let host = &*(ffi::lua_touserdata(state, M_HOST) as *const Host);
+                let Some(object) = host.objects.get(id) else { return original(state) };
+                lua_pushfoundudata(state, object);
+                1
             }
             None => original(state),
         }
@@ -1105,6 +1088,23 @@ unsafe extern "C-unwind" fn set_attribute(state: *mut ffi::lua_State) -> c_int {
     }
 }
 
+unsafe extern "C-unwind" fn has_tag(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let has = (|| {
+            let (id, host) = method_self(state)?;
+            let tag = std::str::from_utf8(text_at(state, 2)?).ok()?;
+            host.tree.try_borrow().ok()?.has_tag(id, tag).ok()
+        })();
+        match has {
+            Some(has) => {
+                ffi::lua_pushboolean(state, has as c_int);
+                1
+            }
+            None => original(state),
+        }
+    }
+}
+
 unsafe extern "C-unwind" fn find_first_child(state: *mut ffi::lua_State) -> c_int {
     unsafe {
         let found = (|| {
@@ -1175,21 +1175,16 @@ unsafe extern "C-unwind" fn find_first_ancestor_of_class(state: *mut ffi::lua_St
 
 /// Leaves a table of the objects for `ids`, in order, on the stack. The
 /// first argument is an instance.
-unsafe fn push_list(state: *mut ffi::lua_State, ids: &[InstanceId]) {
+pub(crate) unsafe fn push_list(state: *mut ffi::lua_State, objects: &Rc<Objects>, ids: &[InstanceId]) {
     unsafe {
         ffi::luaL_checkstack(state, 6, std::ptr::null());
         ffi::lua_getmetatable(state, 1);
         let meta = ffi::lua_gettop(state);
         ffi::lua_createtable(state, ids.len() as c_int, 0);
         for (i, id) in ids.iter().enumerate() {
-            let key = id.to_bits() as f64;
-            ffi::lua_pushnumber(state, key);
-            if ffi::lua_rawget(state, M_CACHE) != ffi::LUA_TUSERDATA {
-                ffi::lua_pop(state, 1);
-                mlua::userdata::push_numbered_userdata(state, LuaInstance(*id), id.to_bits(), meta);
-                ffi::lua_pushnumber(state, key);
-                ffi::lua_pushvalue(state, -2);
-                ffi::lua_rawset(state, M_CACHE);
+            match objects.get(*id) {
+                Some(object) => lua_pushfoundudata(state, object),
+                None => objects.push_new(state, *id, meta),
             }
             ffi::lua_rawseti(state, meta + 1, i as ffi::lua_Integer + 1);
         }
@@ -1198,13 +1193,54 @@ unsafe fn push_list(state: *mut ffi::lua_State, ids: &[InstanceId]) {
 
 unsafe extern "C-unwind" fn get_children(state: *mut ffi::lua_State) -> c_int {
     unsafe {
-        let ids: Option<smallvec::SmallVec<[InstanceId; 32]>> = (|| {
+        let list = (|| {
             let (id, host) = method_self(state)?;
-            Some(host.tree.try_borrow().ok()?.children(id).ok()?.into())
+            let ids: smallvec::SmallVec<[InstanceId; 32]> =
+                host.tree.try_borrow().ok()?.children(id).ok()?.into();
+            Some((host, ids))
         })();
-        let Some(ids) = ids else { return original(state) };
-        push_list(state, &ids);
+        let Some((host, ids)) = list else { return original(state) };
+        push_list(state, &host.objects, &ids);
         1
+    }
+}
+
+/// `Players:GetPlayers()`. (A team's players are found the usual way.)
+unsafe extern "C-unwind" fn get_players(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let list = (|| {
+            let (id, host) = method_self(state)?;
+            let tree = host.tree.try_borrow().ok()?;
+            if tree.service(ClassKind::Players) != Some(id) {
+                return None;
+            }
+            let children = tree.children(id).ok()?.iter().copied();
+            let ids: smallvec::SmallVec<[InstanceId; 32]> =
+                children.filter(|c| tree.class(*c) == Ok(ClassKind::Player)).collect();
+            Some((host, ids))
+        })();
+        let Some((host, ids)) = list else { return original(state) };
+        push_list(state, &host.objects, &ids);
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn get_server_time_now(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let now = (|| {
+            let (id, host) = method_self(state)?;
+            if host.tree.try_borrow().ok()?.class(id) != Ok(ClassKind::Workspace) {
+                return None;
+            }
+            Some(crate::compat::server_time_now(host))
+        })();
+        match now {
+            Some(now) => {
+                ffi::lua_pushnumber(state, now);
+                1
+            }
+            None => original(state),
+        }
     }
 }
 
@@ -1273,7 +1309,7 @@ unsafe fn push_long(
             let known = list.table.is_some();
             drop(lists);
             if !known {
-                push_list(state, &ids);
+                push_list(state, &host.objects, &ids);
                 let places = (1..=ids.len() as ffi::lua_Integer).map(|i| {
                     ffi::lua_rawgeti(state, -1, i);
                     let place = ffi::lua_touserdata(state, -1).cast_const();
@@ -1313,8 +1349,7 @@ unsafe extern "C-unwind" fn get_descendants(state: *mut ffi::lua_State) -> c_int
         }
         let ids = (|| {
             let tree = host.tree.try_borrow().ok()?;
-            // The workspace's list is kept by the tree between changes, and
-            // one that long is filled faster from Luau.
+            // The workspace's list is kept by the tree between changes.
             if id == tree.workspace() {
                 return None;
             }
@@ -1328,7 +1363,7 @@ unsafe extern "C-unwind" fn get_descendants(state: *mut ffi::lua_State) -> c_int
             None => Err(ids),
         };
         if let Err(ids) = left {
-            push_list(state, &ids);
+            push_list(state, &host.objects, &ids);
         }
         1
     }
@@ -1351,62 +1386,50 @@ unsafe extern "C-unwind" fn is_descendant_of(state: *mut ffi::lua_State) -> c_in
     }
 }
 
-/// The value being set, when it is a `T` (whose metatable is `which` of the types).
-unsafe fn typed<T: Copy + 'static>(state: *mut ffi::lua_State, which: ffi::lua_Integer) -> Option<T> {
-    unsafe {
-        ffi::lua_rawgeti(state, W_TYPES, which);
-        let same = std::ptr::eq(ffi::lua_getmetatablepointer(state, 3), ffi::lua_topointer(state, -1));
-        ffi::lua_pop(state, 1);
-        if !same {
-            return None;
-        }
-        mlua::userdata::userdata_ptr::<T>(state, 3).map(|v| *v)
+/// The value to set `property` to, in things that start with `start` as it.
+fn incoming(property: Property, start: Option<&PropertyValue>, given: Given) -> Option<PropertyValue> {
+    if property == Property::Name {
+        return given.text().map(|s| PropertyValue::String(String::from_utf8_lossy(s).into_owned()));
     }
+    Some(match start? {
+        PropertyValue::Number(_) => PropertyValue::Number(given.number()?),
+        PropertyValue::Bool(_) => PropertyValue::Bool(given.boolean()?),
+        PropertyValue::Vec3(_) => PropertyValue::Vec3(given.vector()?),
+        PropertyValue::Color3(_) => PropertyValue::Color3(given.color3()?),
+        PropertyValue::UDim2(_) => PropertyValue::UDim2(given.udim2()?),
+        PropertyValue::Vec2(_) => PropertyValue::Vec2(given.vector2()?),
+        PropertyValue::String(_) => {
+            PropertyValue::String(String::from_utf8_lossy(given.text()?).into_owned())
+        }
+        PropertyValue::Enum(start) => {
+            PropertyValue::Enum(given.enum_item().filter(|item| item.kind() == start.kind())?)
+        }
+        PropertyValue::UDim(_) | PropertyValue::Ref(_) => return None,
+    })
 }
 
-unsafe fn incoming(state: *mut ffi::lua_State, property: Property) -> Option<PropertyValue> {
-    unsafe {
-        if let Some(kind) = property.enum_kind() {
-            if ffi::lua_type(state, 3) != ffi::LUA_TUSERDATA {
-                return None;
-            }
-            let item = typed::<LuaEnumItem>(state, ENUM_ITEM)?.0;
-            return (item.kind() == kind).then_some(PropertyValue::Enum(item));
-        }
-        Some(match (property.expected_kind(), ffi::lua_type(state, 3)) {
-            ("number", ffi::LUA_TNUMBER) => PropertyValue::Number(ffi::lua_tonumber(state, 3)),
-            ("bool", ffi::LUA_TBOOLEAN) => PropertyValue::Bool(ffi::lua_toboolean(state, 3) != 0),
-            ("Vec3", ffi::LUA_TVECTOR) => {
-                let v = ffi::lua_tovector(state, 3);
-                PropertyValue::Vec3(Vec3::new(*v, *v.add(1), *v.add(2)))
-            }
-            ("Color3", ffi::LUA_TUSERDATA) => PropertyValue::Color3(typed::<LuaColor3>(state, COLOR3)?.0),
-            ("UDim2", ffi::LUA_TUSERDATA) => PropertyValue::UDim2(typed::<LuaUDim2>(state, UDIM2)?.0),
-            ("Vec2", ffi::LUA_TUSERDATA) => PropertyValue::Vec2(typed::<LuaVector2>(state, VECTOR2)?.0),
-            ("string", ffi::LUA_TSTRING) => {
-                let mut len = 0;
-                let s = ffi::lua_tolstring(state, 3, &mut len);
-                let bytes = std::slice::from_raw_parts(s.cast::<u8>(), len);
-                PropertyValue::String(String::from_utf8_lossy(bytes).into_owned())
-            }
-            _ => return None,
-        })
-    }
-}
-
-fn write(
-    host: &Host,
-    id: InstanceId,
-    key: &[u8],
-    value: impl FnOnce(Property) -> Option<PropertyValue>,
-) -> bool {
+fn write(host: &Host, id: InstanceId, atom: Option<usize>, key: &[u8], given: Given) -> bool {
     if crate::parallel::active() {
         return false;
     }
     let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
     let Ok(class) = tree.class(id) else { return false };
-    let Some(property) = Members::find(&host.fast.writes, class, key) else { return false };
-    let Some(value) = value(property) else { return false };
+    let property = match atom {
+        Some(atom) => Members::known(&host.fast.known_writes, class as usize, atom),
+        None => Members::find(&host.fast.writes, class, key),
+    };
+    let Some(property) = property else { return false };
+    // The same text again, as counters and labels are set to every frame.
+    if let Some(text) = given.text() {
+        let same = match property {
+            Property::Name => tree.name(id).is_ok_and(|name| name.as_bytes() == text),
+            _ => matches!(tree.value(id, property), Some(PropertyValue::String(s)) if s.as_bytes() == text),
+        };
+        if same {
+            return true;
+        }
+    }
+    let Some(value) = incoming(property, class.starting_value(property), given) else { return false };
     if tree.set(id, property, value).is_err() {
         return false;
     }
@@ -1414,6 +1437,40 @@ fn write(
         crate::bindings::note_move(host, id);
     }
     true
+}
+
+/// `thing.key = given`, if it can be done without calling anything.
+pub(crate) fn write_quick(
+    host: &Host,
+    id: InstanceId,
+    atom: Option<usize>,
+    key: &[u8],
+    given: Given,
+) -> bool {
+    match atom {
+        Some(known::CFRAME) => return given.cframe().is_some_and(|cf| write_cframe(host, id, cf)),
+        Some(known::C0) => {
+            return given.cframe().is_some_and(|cf| write_joint(host, id, names::joint::C0, cf));
+        }
+        Some(known::C1) => {
+            return given.cframe().is_some_and(|cf| write_joint(host, id, names::joint::C1, cf));
+        }
+        Some(known::FADE) => return given.number().is_some_and(|fade| write_fade(host, id, fade)),
+        Some(known::PARENT) => {
+            return match given.instance() {
+                None => given.is_nil() && same_parent(host, id, None),
+                parent => same_parent(host, id, parent),
+            };
+        }
+        _ => {}
+    }
+    if write(host, id, atom, key, given) {
+        return true;
+    }
+    let plain = given.number().map(PropertyValue::Number);
+    let plain = plain.or_else(|| given.boolean().map(PropertyValue::Bool));
+    let plain = plain.or_else(|| given.vector().map(PropertyValue::Vec3));
+    plain.is_some_and(|value| write_plain(host, id, key, value))
 }
 
 unsafe fn cframe_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Option<CFrame> {
@@ -1445,11 +1502,25 @@ fn same_parent(host: &Host, id: InstanceId, parent: Option<InstanceId>) -> bool 
         && (parent.is_some() || !host.fast.stand_in_parents.get())
 }
 
-/// Whether a member only the class database knows already is `value`.
-fn same_plain(host: &Host, id: InstanceId, key: &[u8], value: &PropertyValue) -> bool {
-    let Ok(tree) = host.tree.try_borrow() else { return false };
+/// Sets a member only the class database knows to another value of its kind,
+/// unless a script would hear of it.
+fn write_plain(host: &Host, id: InstanceId, key: &[u8], value: PropertyValue) -> bool {
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
     let Ok(class) = tree.class(id) else { return false };
-    host.fast.plain_member(&tree, id, class, key).as_ref() == Some(value)
+    let Some((before, settable)) = host.fast.plain_member(&tree, id, class, key) else { return false };
+    if before == value {
+        return true;
+    }
+    // (Classes there is no kind for may be the layer's, which hears of all.)
+    if !settable
+        || std::mem::discriminant(&before) != std::mem::discriminant(&value)
+        || tree.plain_class(id).is_none_or(|class| class == ClassKind::Other)
+        || crate::parallel::active()
+        || host.fast.heard.borrow().contains(&id)
+    {
+        return false;
+    }
+    std::str::from_utf8(key).is_ok_and(|key| tree.set_extra(id, key, Some(value)).is_ok())
 }
 
 fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
@@ -1458,6 +1529,19 @@ fn write_cframe(host: &Host, id: InstanceId, cf: CFrame) -> bool {
     }
     let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
     pose(host, &mut tree, id, cf)
+}
+
+fn write_joint(host: &Host, id: InstanceId, key: &str, cf: CFrame) -> bool {
+    if crate::parallel::active() {
+        return false;
+    }
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+    let Some((pos, turn)) = tree.class(id).ok().and_then(|class| crate::compat::joint_halves(class, key))
+    else {
+        return false;
+    };
+    tree.set(id, pos, PropertyValue::Vec3(cf.pos)).is_ok()
+        && tree.set(id, turn, PropertyValue::Vec3(cf.rot.to_orientation())).is_ok()
 }
 
 /// Sets a part's `LocalTransparencyModifier`, unless a script would hear of it.
@@ -1506,38 +1590,47 @@ unsafe extern "C-unwind" fn move_parts(state: *mut ffi::lua_State) -> c_int {
     }
 }
 
+/// What a script sets something to, from place 3 of the stack.
+unsafe fn given(state: *mut ffi::lua_State, host: &Host) -> quick::Value {
+    unsafe {
+        let mut kind = quick::NO_KIND;
+        let payload = match ffi::lua_type(state, 3) {
+            ffi::LUA_TNUMBER => quick::Payload { number: ffi::lua_tonumber(state, 3) },
+            ffi::LUA_TVECTOR => {
+                let v = ffi::lua_tovector(state, 3);
+                quick::Payload { vector: [*v, *v.add(1), *v.add(2)] }
+            }
+            ffi::LUA_TSTRING => {
+                let mut len = 0;
+                let data = ffi::lua_tolstring(state, 3, &mut len);
+                quick::Payload { text: quick::Text { data, len } }
+            }
+            ffi::LUA_TUSERDATA => {
+                let meta = ffi::lua_getmetatablepointer(state, 3) as usize;
+                let metatables = host.fast.metatables.get();
+                kind = metatables.iter().position(|m| *m == meta).map_or(kind, |at| at as c_int);
+                quick::Payload { userdata: ffi::lua_touserdata(state, 3) }
+            }
+            _ => quick::Payload { boolean: ffi::lua_toboolean(state, 3) },
+        };
+        quick::Value::new(payload, kind)
+    }
+}
+
+/// Luau asks [`quick`] first and calls this for the rest, and where a name is
+/// worked out by the script (`thing[name] = value`).
 unsafe extern "C-unwind" fn new_index(state: *mut ffi::lua_State) -> c_int {
     unsafe {
-        let done = match (instance(state), key(state)) {
-            (Some((id, host)), Some(b"CFrame")) => {
-                cframe_at(state, 3, CFRAME_META).is_some_and(|cf| write_cframe(host, id, cf))
-            }
-            (Some((id, host)), Some(b"LocalTransparencyModifier")) => {
-                ffi::lua_type(state, 3) == ffi::LUA_TNUMBER
-                    && write_fade(host, id, ffi::lua_tonumber(state, 3))
-            }
-            (Some((id, host)), Some(b"Parent")) => match ffi::lua_type(state, 3) {
-                ffi::LUA_TNIL => same_parent(host, id, None),
-                _ => instance_at(state, 3, META).is_some_and(|p| same_parent(host, id, Some(p))),
-            },
-            (Some((id, host)), Some(key)) => {
-                write(host, id, key, |p| incoming(state, p))
-                    || match ffi::lua_type(state, 3) {
-                        ffi::LUA_TNUMBER => {
-                            same_plain(host, id, key, &PropertyValue::Number(ffi::lua_tonumber(state, 3)))
-                        }
-                        ffi::LUA_TBOOLEAN => {
-                            same_plain(host, id, key, &PropertyValue::Bool(ffi::lua_toboolean(state, 3) != 0))
-                        }
-                        _ => false,
-                    }
-            }
-            _ => false,
-        };
-        if done {
-            return 0;
-        }
         ffi::lua_settop(state, 3);
+        if let Some((id, host)) = instance(state)
+            && let Some(key) = key(state)
+        {
+            let value = given(state, host);
+            let given = Given { type_: ffi::lua_type(state, 3), value: &value };
+            if write_quick(host, id, atom_at(state, 2), key, given) {
+                return 0;
+            }
+        }
         ffi::lua_pushvalue(state, ffi::lua_upvalueindex(1));
         ffi::lua_insert(state, 1);
         ffi::lua_call(state, 3, 0);

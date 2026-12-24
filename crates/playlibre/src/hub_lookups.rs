@@ -1,9 +1,41 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use playlibre_engine::net::{KnownUserId, UserIdLookup};
 use playlibre_engine::{PlaySession, pictures};
 use playlibre_hub::{ASSET_PREFIX, AssetKind, GroupRole, HubClient, asset_hash};
 use playlibre_instance::serde_json::{Value, json};
+
+/// How long an answer about a player's `UserId` is good for.
+const KNOWN_FOR: Duration = Duration::from_secs(60);
+
+/// Asks the Hub for the `UserId` of players who join, off the game's thread.
+/// When the Hub doesn't answer, it is the one their key starts out with.
+pub fn user_ids(hub: HubClient) -> UserIdLookup {
+    type Known = HashMap<String, (Instant, KnownUserId)>;
+    let known: Arc<Mutex<Known>> = Arc::default();
+    Box::new(move |account| {
+        let mut list = known.lock().unwrap();
+        if let Some((at, user_id)) = list.get(account)
+            && (*user_id == KnownUserId::Asking || at.elapsed() < KNOWN_FOR)
+        {
+            return *user_id;
+        }
+        list.retain(|_, (at, _)| at.elapsed() < KNOWN_FOR);
+        list.insert(account.to_owned(), (Instant::now(), KnownUserId::Asking));
+        let (hub, known, account) = (hub.clone(), known.clone(), account.to_owned());
+        std::thread::spawn(move || {
+            let answer = match hub.user_id(&account).or_else(|_| hub.user_id(&account)) {
+                Ok(Some(user_id)) => KnownUserId::Is(user_id),
+                Ok(None) => KnownUserId::Nobody,
+                Err(_) => KnownUserId::Is(playlibre_hub::user_id_of(&account)),
+            };
+            known.lock().unwrap().insert(account, (Instant::now(), answer));
+        });
+        KnownUserId::Asking
+    })
+}
 
 type Done = Arc<Mutex<Vec<Answer>>>;
 
@@ -171,7 +203,7 @@ fn look_up(hub: &HubClient, key: &str, account: Option<String>) -> Option<Value>
                 "Name": page.group.name,
                 "Description": page.group.about,
                 "EmblemUrl": "",
-                "Owner": owner.map(|o| json!({ "Id": playlibre_hub::user_id_of(&o.player_id), "Name": o.name })),
+                "Owner": owner.map(|o| json!({ "Id": hub.user_id_or_first(&o.player_id), "Name": o.name })),
                 "Roles": roles,
             }))
         }
@@ -194,7 +226,7 @@ fn look_up(hub: &HubClient, key: &str, account: Option<String>) -> Option<Value>
                 "AssetTypeId": item.kind.asset_type(),
                 "IsPublicDomain": item.listed,
                 "Created": created,
-                "CreatorId": playlibre_hub::user_id_of(&item.creator_id),
+                "CreatorId": hub.user_id_or_first(&item.creator_id),
                 "CreatorName": item.creator.unwrap_or_default(),
             }))
         }
@@ -251,7 +283,7 @@ fn user_json(p: &playlibre_hub::Profile) -> Value {
     let c = |c: playlibre_instance::Color3| json!([c.r, c.g, c.b]);
     json!({
         "name": p.name,
-        "user_id": playlibre_hub::user_id_of(&p.player_id),
+        "user_id": p.user_id(),
         "days": p.joined_secs_ago / 86_400,
         "verified": p.verified,
         "colors": {
@@ -271,6 +303,22 @@ mod tests {
     fn times_read_as_scripts_expect() {
         assert_eq!(super::iso_time(0), "1970-01-01T00:00:00Z");
         assert_eq!(super::iso_time(1_797_364_171), "2026-12-15T19:49:31Z");
+    }
+
+    #[test]
+    fn user_ids_of_joining_players_come_from_the_hub_or_their_key() {
+        use playlibre_engine::net::KnownUserId;
+        let running = playlibre_hub::start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        // One Hub that answers, and one that isn't there.
+        for url in [running.url(), "http://127.0.0.1:1".to_owned()] {
+            let user_ids = super::user_ids(playlibre_hub::HubClient::new(&url));
+            assert_eq!(user_ids("some-key"), KnownUserId::Asking);
+            let answer = (0..500).find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Some(user_ids("some-key")).filter(|known| *known != KnownUserId::Asking)
+            });
+            assert_eq!(answer, Some(KnownUserId::Is(playlibre_hub::user_id_of("some-key"))));
+        }
     }
 
     #[test]

@@ -86,6 +86,13 @@ pub(crate) struct HighlightLooks {
     pieces: u64,
 }
 
+impl HighlightLooks {
+    /// Whether any are drawn, and a number that changes with what they are on.
+    pub(crate) fn drawn(&self) -> (bool, u64) {
+        (self.shown, self.pieces)
+    }
+}
+
 #[derive(bevy::ecs::schedule::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Painted;
 
@@ -150,7 +157,14 @@ pub(crate) fn build(app: &mut App) {
         .init_gpu_resource::<PaintUniform>()
         .add_render_command::<MaskItem, DrawMask>()
         .add_systems(RenderStartup, init_pipelines.after(MeshPipelineSystems))
-        .add_systems(ExtractSchedule, extract)
+        .add_systems(
+            ExtractSchedule,
+            (extract, extract_areas, extract_looks.run_if(crate::again::same_after_step)),
+        )
+        .add_systems(
+            Render,
+            write_looks.in_set(RenderSystems::PrepareResources).run_if(crate::again::same_after_step),
+        )
         .add_systems(
             Render,
             (
@@ -300,8 +314,8 @@ fn sync_highlights(
     }
     let mut class = VisibilityClass::default();
     class.push(TypeId::of::<HighlightPiece>());
-    kept.changes += 1;
-    looks.pieces = kept.changes;
+    // Moving a piece is no reason to list them all again.
+    let mut remade = false;
     let mut watched: HashSet<InstanceId> = HashSet::new();
     let mut watched_drawn = EntityHashSet::default();
     let mut undrawn: Vec<InstanceId> = Vec::new();
@@ -349,6 +363,7 @@ fn sync_highlights(
             {
                 if m.0 != mesh {
                     m.0 = mesh;
+                    remade = true;
                 }
                 t.set_if_neq(transform);
                 if g.value != tag.value {
@@ -356,6 +371,7 @@ fn sync_highlights(
                 }
                 if (p.slot, p.occluded) != (piece.slot, occluded) {
                     *p = piece;
+                    remade = true;
                 }
                 continue;
             }
@@ -371,6 +387,7 @@ fn sync_highlights(
                 .insert(class.clone())
                 .id();
             pieces.0.insert(key, entity);
+            remade = true;
         }
     }
     pieces.0.retain(|key, entity| {
@@ -378,8 +395,11 @@ fn sync_highlights(
             return true;
         }
         commands.entity(*entity).despawn();
+        remade = true;
         false
     });
+    kept.changes += u64::from(remade);
+    looks.pieces = kept.changes;
     *kept = Kept {
         tree: at,
         epoch,
@@ -409,35 +429,68 @@ type Moving = (With<HighlightPiece>, Or<(Changed<GlobalTransform>, Changed<Aabb>
 fn extract(
     mut commands: Commands,
     looks: Extract<Res<HighlightLooks>>,
-    cameras: Extract<Query<(Entity, RenderEntity, &Camera, &GlobalTransform), With<Camera3d>>>,
-    boxes: Extract<Query<(&GlobalTransform, Option<&Aabb>), With<HighlightPiece>>>,
-    moved: Extract<Query<(), Moving>>,
-    mut around: Local<Around>,
+    cameras: Extract<Query<(Entity, &Camera), With<Camera3d>>>,
     mut phases: ResMut<ViewSortedRenderPhases<MaskItem>>,
     mut live: Local<HashSet<RetainedViewEntity>>,
 ) {
     commands.insert_resource(looks.clone());
     live.clear();
-    let moved = !moved.is_empty();
     if looks.shown {
-        if moved || around.of.is_none() || around.pieces != looks.pieces {
-            *around = Around { pieces: looks.pieces, of: box_round(boxes.iter()) };
-        }
-        for (entity, drawn, camera, at) in &cameras {
+        for (entity, camera) in &cameras {
             if camera.is_active {
                 let view = RetainedViewEntity::new(entity.into(), None, 0);
                 phases.prepare_for_new_frame(view);
                 live.insert(view);
-                let Some(whole) = camera.physical_viewport_rect() else { continue };
-                let area = around.of.map_or(Some(whole), |around| {
-                    let reach = camera.physical_target_size().map_or(0, |s| reach(s.y)) + 2;
-                    area(camera.clip_from_view() * at.affine().inverse(), around, whole, reach)
-                });
-                commands.entity(drawn).insert(Area(area));
             }
         }
     }
     phases.retain(|view, _| live.contains(view));
+}
+
+/// In every frame, as the camera can turn in ones that draw the same things.
+#[allow(clippy::type_complexity)]
+fn extract_areas(
+    mut commands: Commands,
+    looks: Extract<Res<HighlightLooks>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &GlobalTransform), With<Camera3d>>>,
+    boxes: Extract<Query<(&GlobalTransform, Option<&Aabb>), With<HighlightPiece>>>,
+    moved: Extract<Query<(), Moving>>,
+    mut around: Local<Around>,
+) {
+    let moved = !moved.is_empty();
+    if !looks.shown {
+        return;
+    }
+    if moved || around.of.is_none() || around.pieces != looks.pieces {
+        *around = Around { pieces: looks.pieces, of: box_round(boxes.iter()) };
+    }
+    for (drawn, camera, at) in &cameras {
+        let Some(whole) = camera.physical_viewport_rect().filter(|_| camera.is_active) else { continue };
+        let area = around.of.map_or(Some(whole), |around| {
+            let reach = camera.physical_target_size().map_or(0, |s| reach(s.y)) + 2;
+            area(camera.clip_from_view() * at.affine().inverse(), around, whole, reach)
+        });
+        commands.entity(drawn).insert(Area(area));
+    }
+}
+
+/// For frames that draw the same things: only the colours can be new.
+fn extract_looks(looks: Extract<Res<HighlightLooks>>, mut last: ResMut<HighlightLooks>) {
+    if looks.shown {
+        last.clone_from(&looks);
+    }
+}
+
+fn write_looks(
+    looks: Res<HighlightLooks>,
+    mut uniform: ResMut<PaintUniform>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+) {
+    if looks.shown {
+        uniform.0.set(PaintLooks { fill: looks.fill, line: looks.line });
+        uniform.0.write_buffer(&device, &queue);
+    }
 }
 
 /// `None` when some piece has no box yet.

@@ -735,7 +735,7 @@ fn extract_mesh_materials<M: Material>(
 
     // PlayLibre: what changed was looked for already.
     if found.as_ref().is_some_and(|found| {
-        let follows = found.follows(&mut last_read);
+        let follows = found.follows_look(&mut last_read);
         if follows {
             let changed = if changed.is_changed() { &changed.changed[..] } else { &[] };
             for &entity in found.seen.iter().chain(changed) {

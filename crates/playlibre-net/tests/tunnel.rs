@@ -117,3 +117,41 @@ fn the_games_datagrams_go_through_too() {
     }
     echo.join().unwrap();
 }
+
+/// On weak Wi-Fi the game's connection drops and it connects again. The
+/// tunnel used to serve one connection only, so with a join code a dropped
+/// game could never come back.
+#[test]
+fn a_game_whose_connection_dropped_comes_back_through_the_same_tunnel() {
+    let game = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = game.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = game.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n].to_ascii_uppercase()).unwrap();
+        }
+    });
+    let host = HostTunnel::start(&Identity::generate(), Network::LocalOnly, port).unwrap();
+    let start = Instant::now();
+    let code = loop {
+        if let Some(code) = host.code() {
+            break code;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no join code");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let join = JoinTunnel::start(&Identity::generate(), Network::LocalOnly, &code).unwrap();
+    for line in [&b"first time\n"[..], b"back again\n"] {
+        let mut player = TcpStream::connect(join.local_addr()).unwrap();
+        player.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        player.write_all(line).unwrap();
+        let mut reply = [0u8; 64];
+        let n = player.read(&mut reply).unwrap();
+        assert_eq!(&reply[..n], line.to_ascii_uppercase().as_slice(), "{:?}", join.error());
+        // The game gives up on this connection.
+        drop(player);
+    }
+    server.join().unwrap();
+}

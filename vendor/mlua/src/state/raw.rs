@@ -22,7 +22,7 @@ use crate::types::{
     LuaType, MaybeSend, ReentrantMutex, RegistryKey, ThreadEventCallback, ValueRef, XRc,
 };
 use crate::userdata::{
-    AnyUserData, MetaMethod, Numbered, RawUserDataRegistry, UserData, UserDataRegistry, UserDataStorage,
+    AnyUserData, MetaMethod, RawUserDataRegistry, UserData, UserDataRegistry, UserDataStorage,
     init_userdata_metatable,
 };
 use crate::util::{
@@ -1168,19 +1168,9 @@ impl RawLua {
         })
     }
 
-    /// `data`, with a number next to it that can be read without a look
-    /// at `data` itself (see [`crate::userdata::userdata_number`]).
-    pub(crate) unsafe fn make_numbered_userdata<T>(&self, data: T, number: u64) -> Result<AnyUserData>
-    where
-        T: UserData + 'static,
-    {
-        let data = Numbered { data: UserDataStorage::new(data), number };
-        self.make_userdata_with_metatable(data, || self.userdata_metatable_id::<T>())
-    }
-
-    unsafe fn make_userdata_with_metatable<S>(
+    unsafe fn make_userdata_with_metatable<T>(
         &self,
-        data: S,
+        data: UserDataStorage<T>,
         get_metatable_id: impl FnOnce() -> Result<c_int>,
     ) -> Result<AnyUserData> {
         let state = self.state();
@@ -1189,7 +1179,7 @@ impl RawLua {
 
         // We generate metatable first to make sure it *always* available when userdata pushed
         let mt_id = get_metatable_id()?;
-        let protect = !self.unlikely_memory_error_for(mem::size_of::<S>());
+        let protect = !self.unlikely_memory_error_for(mem::size_of::<UserDataStorage<T>>());
         push_userdata(state, data, protect)?;
         ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, mt_id as _);
         ffi::lua_setmetatable(state, -2);

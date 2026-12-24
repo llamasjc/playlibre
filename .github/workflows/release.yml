@@ -753,18 +753,24 @@ jobs:
     needs: [check, web-half]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: web-half-*
           path: web-player
           merge-multiple: true
-      - name: Package
+      - name: Check the files
         run: |
           for file in playlibre_web{,_webgpu}{.js,_bg.wasm} NotoSansSC-Regular.otf emoji.bin; do
             for end in "" .gz .zst; do
               [[ -s "web-player/$file$end" ]] || { echo "::error::Missing $file$end"; exit 1; }
             done
           done
+      - name: Start it in Chrome
+        # A player that builds can still stop at its first frame.
+        run: node packaging/web/check-player.mjs web-player
+      - name: Pack
+        run: |
           mkdir player && tar czf player/playlibre-web-player.tar.gz -C web-player .
       - uses: actions/upload-artifact@v4
         with:

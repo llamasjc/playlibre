@@ -1049,6 +1049,13 @@ pub(crate) fn set_host(
     if let Some(why) = host_ban(db, &host) {
         return Err((StatusCode::FORBIDDEN, format!("that account may not host servers: {why}")));
     }
+    // Let in again soon after being taken off: their servers may run at once.
+    db.execute(
+        "UPDATE server_log SET shut_reason = NULL, shut_until = NULL
+         WHERE game_id = ?1 AND host_id = ?2 AND shut_reason = ?3",
+        params![game_id, host, SHUT_BY_CREATOR],
+    )
+    .map_err(internal)?;
     let has_account: bool = db
         .query_row("SELECT 1 FROM accounts WHERE player_id = ?1", params![host], |_| Ok(()))
         .optional()

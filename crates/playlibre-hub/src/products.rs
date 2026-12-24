@@ -192,7 +192,8 @@ pub fn buy(db: &Connection, b: &BuyProduct) -> Result<Receipt, Failed> {
     }
     let sale = Sale {
         buyer_id: b.player_id.clone(),
-        seller_id,
+        // A group's game pays the group, as its passes do.
+        seller_id: crate::groups::earner(db, &game_id, &seller_id),
         game_id: Some(game_id.clone()),
         item_id: format!("product-{}", b.product_id),
         kind: "product".into(),
@@ -259,7 +260,9 @@ pub(crate) async fn change_product(
         .query_row("SELECT author_id FROM games WHERE game_id = ?1", params![game_id], |r| r.get(0))
         .optional()
         .map_err(internal)?;
-    if author.flatten().as_deref() != Some(c.player_id.as_str()) {
+    if author.flatten().as_deref() != Some(c.player_id.as_str())
+        && !crate::groups::may_edit(&db, &game_id, &c.player_id)
+    {
         return Err((StatusCode::FORBIDDEN, "only the game's creator can sell things in it".into()));
     }
     if c.action != PassAction::Remove {

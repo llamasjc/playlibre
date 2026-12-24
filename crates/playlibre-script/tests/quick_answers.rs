@@ -640,6 +640,312 @@ fn tables_keyed_by_cells_hold_every_cell() {
 }
 
 #[test]
+fn values_have_their_fields_and_keep_their_errors() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local function near(a, b) return math.abs(a - b) < 1e-5 end
+        for _ = 1, 3 do
+            local v, u, d, c = Vector2.new(3, 4), UDim2.new(1, 2, 3, 4), UDim.new(5, 6), Color3.new(0, 0.5, 1)
+            assert(v.X == 3 and v.Y == 4 and v.Magnitude == 5)
+            assert(u.X.Scale == 1 and u.X.Offset == 2 and u.Y.Scale == 3 and u.Y.Offset == 4)
+            assert(u.X == UDim.new(1, 2) and d.Scale == 5 and d.Offset == 6)
+            assert(c.R == 0 and c.G == 0.5 and c.B == 1)
+            assert(UDim2.fromScale(1, 2) == UDim2.new(1, 0, 2, 0) and UDim2.fromOffset(1, 2) == UDim2.new(0, 1, 0, 2))
+            assert(UDim2.new() == UDim2.new(0, 0, 0, 0))
+            assert(Vector2.new() == Vector2.zero and Vector2.new(1) == Vector2.new(1, 0))
+            local w = Vector3.new(0, 3, 4)
+            assert(w.Magnitude == 5 and near(w.Unit.Y, 0.6) and w:Dot(Vector3.new(1, 1, 1)) == 7)
+            local cf = CFrame.new(1, 2, 3)
+            assert(cf.X == 1 and cf.Position == Vector3.new(1, 2, 3) and cf.LookVector == Vector3.new(0, 0, -1))
+            assert(Enum.Material.Neon.Name == "Neon" and Enum.Material.Neon.Value == 288)
+        end
+        for _, bad in {
+            function() return Vector2.new(1, 2).Nope end,
+            function() return Enum.Material.Neon.Nope end,
+            function() return Vector3.new(1, 2, 3).Nope end,
+            function() Vector2.new(1, 2).X = 3 end,
+            function() return workspace.Nope end,
+        } do
+            local ok, err = pcall(bad)
+            print(ok, err ~= nil and tostring(err):find(debug.info(bad, "a") and "[NX]") ~= nil)
+        end
+        "#,
+    );
+    // (What the first two are asked for is nothing, rather than an error.)
+    assert_eq!(out, ["true false", "true false", "false true", "false true", "false true"]);
+}
+
+#[test]
+fn values_are_equal_when_what_they_hold_is() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        a.Parent = workspace
+        for _ = 1, 3 do
+            print(
+                a == workspace:FindFirstChild("Part"), a == b, a ~= b, a == nil,
+                Vector2.new(1, 2) == Vector2.new(1, 2), Vector2.new(1, 2) == Vector2.new(1, 3),
+                CFrame.new(1, 2, 3) == CFrame.new(1, 2, 3), CFrame.new(1, 2, 3) ~= CFrame.new(),
+                Color3.new(1, 0, 0) == Color3.new(1, 0, 0), UDim.new(1, 2) == Vector2.new(1, 2),
+                a.Material == Enum.Material.Plastic, a.Material == Enum.Material.Neon,
+                Vector2.new(0 / 0, 1) == Vector2.new(0 / 0, 1)
+            )
+        end
+        "#,
+    );
+    let line = "true false true false true false true true true false true false false";
+    assert_eq!(out, [line; 3]);
+}
+
+#[test]
+fn setting_a_property_tells_its_listeners_and_says_what_is_wrong() {
+    let rt = runtime();
+    let mut out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        part:GetPropertyChangedSignal("Transparency"):Connect(function() print("seen", part.Transparency) end)
+        part:GetPropertyChangedSignal("Name"):Connect(function() print("called", part.Name) end)
+        for i = 1, 3 do part.Transparency = 0.5 end
+        part.Name = "Part"
+        part.Name = "Door"
+        part.Material = Enum.Material.Neon
+        part.Size = Vector3.new(1, 2, 3)
+        part.Color = Color3.new(1, 0, 0)
+        part.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, math.rad(90), 0)
+        print(part.Material.Name, part.Size, part.Color == Color3.new(1, 0, 0), part.Orientation)
+        for _, bad in {
+            function() part.Transparency = "much" end,
+            function() part.Material = Enum.PartType.Ball end,
+            function() part.Size = 5 end,
+            function() part.Parent = 5 end,
+            function() part.ClassName = "Model" end,
+            function() part.Nope = 1 end,
+        } do
+            print((pcall(bad)))
+        end
+        part:Destroy()
+        print(part.Name, part.Parent, (pcall(function() part.Parent = workspace end)))
+        "#,
+    );
+    let changes = rt.tree().borrow_mut().drain_changes();
+    assert!(rt.fire_changes(&changes).is_empty());
+    out.extend(rt.take_output().into_iter().map(|l| l.text));
+    let mut heard: Vec<_> =
+        out.extract_if(.., |l| l.starts_with("seen") || l.starts_with("called")).collect();
+    heard.sort();
+    assert_eq!(heard, ["called Door", "seen 0.5"]);
+    assert_eq!(out[0], "Neon 1, 2, 3 true 0, 90, 0");
+    assert_eq!(out[1..7], ["false"; 6]);
+    assert_eq!(out[7], "Door nil false");
+}
+
+#[test]
+fn joints_the_camera_and_tags_answer() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local weld = Instance.new("Weld")
+        weld.Parent = workspace
+        weld.C0 = CFrame.new(1, 2, 3) * CFrame.Angles(0, math.rad(30), 0)
+        weld.C1 = CFrame.new(4, 5, 6)
+        local _, turn = weld.C0:ToOrientation()
+        print(weld.C0.Position, math.round(math.deg(turn)), weld.C1.Position)
+        print((pcall(function() weld.C0 = 5 end)))
+        local folder = Instance.new("Folder")
+        local child = Instance.new("Folder")
+        child.Name = "C0"
+        child.Parent = folder
+        print(folder.C0 == child, (pcall(function() folder.C0 = CFrame.new() end)))
+        local camera = workspace.CurrentCamera or Instance.new("Camera", workspace)
+        print(workspace.CurrentCamera == camera, typeof(camera.ViewportSize))
+        camera.CFrame = CFrame.new(7, 8, 9)
+        print(camera.CFrame.Position)
+        weld:AddTag("Loose")
+        print(weld:HasTag("Loose"), weld:HasTag("Tight"), (pcall(weld.HasTag, weld)))
+        "#,
+    );
+    assert_eq!(
+        out,
+        ["1, 2, 3 30 4, 5, 6", "false", "true false", "true Vector2", "7, 8, 9", "true false false"]
+    );
+}
+
+#[test]
+fn small_values_compare_and_add_up_as_before() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local v, w = Vector2.new(3, 4), Vector2.new(1, 2)
+        print(v.X, v.Y, v.Magnitude, v.Unit, v + w, v - w, v * w, v / w)
+        print(v * 2, 2 * v, v / 2, 6 / w, v + 1, v:Dot(w), Vector2.new(), Vector2.new(5), Vector2.new("5", 6))
+        print(v == Vector2.new(3, 4), v == w, v ~= w, v == 3, v == UDim2.new())
+        for _, wrong in {
+            function() return v + "a" end,
+            function() return v.Nothing end,
+            function() return v + nil end,
+            function() return Vector2.new({}) end,
+        } do
+            print((pcall(wrong)))
+        end
+        local cf = CFrame.new(1, 2, 3)
+        print(cf == CFrame.new(1, 2, 3), cf == CFrame.new(1, 2, 4), cf == CFrame.Angles(0, 1, 0))
+        print(cf:FuzzyEq(CFrame.new(1, 2, 3.00005)), cf:FuzzyEq(CFrame.new(1, 2, 3.05)),
+            cf:FuzzyEq(CFrame.new(1, 2, 3.05), 0.1), cf:FuzzyEq(cf, nil), (pcall(cf.FuzzyEq, cf, 1)))
+        print(UDim2.new(1, 2, 3, 4) == UDim2.new(1, 2, 3, 4), UDim2.new(1, 2, 3, 4) == UDim2.new(1, 2, 3, 5),
+            UDim.new(1, 2) == UDim.new(1, 2), UDim.new(1, 2) == UDim.new(1, 3))
+        print(Color3.new(1, 0, 0) == Color3.new(1, 0, 0), Color3.new(1, 0, 0) == Color3.new(1, 0, 1))
+        print(Enum.Material.Wood == Enum.Material.Wood, Enum.Material.Wood == Enum.Material.Plastic)
+        local a, b = Instance.new("Part"), Instance.new("Part")
+        print(a == a, a == b, a ~= b, a == nil, a == cf)
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "3 4 5 0.6, 0.8 4, 6 2, 2 3, 8 3, 2",
+            "6, 8 6, 8 1.5, 2 6, 3 4, 5 11 0, 0 5, 0 5, 6",
+            "true false true false false",
+            "false",
+            "true",
+            "false",
+            "false",
+            "true false false",
+            "true false true true false",
+            "true false true false",
+            "true false",
+            "true false",
+            "true false true false false",
+        ]
+    );
+}
+
+#[test]
+fn members_kept_on_the_object_are_set_at_once_and_still_heard() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local sign, other = Instance.new("BillboardGui"), Instance.new("BillboardGui")
+        print(sign.StudsOffsetWorldSpace, other.StudsOffsetWorldSpace)
+        for i = 1, 3 do
+            sign.StudsOffsetWorldSpace = Vector3.new(0, i, 0)
+            print(sign.StudsOffsetWorldSpace, other.StudsOffsetWorldSpace)
+        end
+        local heard = 0
+        other:GetPropertyChangedSignal("StudsOffsetWorldSpace"):Connect(function() heard += 1 end)
+        for i = 1, 3 do other.StudsOffsetWorldSpace = Vector3.new(i, 0, 0) end
+        print(other.StudsOffsetWorldSpace, heard)
+        print((pcall(function() sign.StudsOffsetWorldSpace = 3 end)), sign.StudsOffsetWorldSpace)
+
+        local turn = Instance.new("UIGradient")
+        for i = 1, 3 do turn.Rotation = i * 10 print(turn.Rotation) end
+        for i = 1, 2 do
+            turn.Color = ColorSequence.new(Color3.new(i / 2, 0, 0), Color3.new(0, 1, 0))
+            turn.Transparency = NumberSequence.new(i / 4, 1)
+        end
+        print(turn.Color.Keypoints[1].Value, turn.Transparency.Keypoints[1].Value)
+        "#,
+    );
+    assert_eq!(out[..4], ["0, 0, 0 0, 0, 0", "0, 1, 0 0, 0, 0", "0, 2, 0 0, 0, 0", "0, 3, 0 0, 0, 0"]);
+    assert_eq!(out[4], "3, 0, 0 3");
+    assert_eq!(out[6..], ["10", "20", "30", "1, 0, 0 0.5"]);
+}
+
+#[test]
+fn players_time_and_walking_are_answered_as_before() {
+    let rt = runtime();
+    let root = {
+        let mut tree = rt.tree().borrow_mut();
+        let workspace = tree.workspace();
+        let model = tree.create(ClassKind::Model, "Walker").unwrap();
+        tree.set_parent(model, Some(workspace)).unwrap();
+        let humanoid = tree.create(ClassKind::Humanoid, "Humanoid").unwrap();
+        tree.set_parent(humanoid, Some(model)).unwrap();
+        let root = tree.create(ClassKind::Part, names::character::ROOT_PART).unwrap();
+        tree.set_parent(root, Some(model)).unwrap();
+        root
+    };
+    rt.set_velocities([(root, Vec3::new(3.0, 9.0, 0.0))].into());
+    let out = run(
+        &rt,
+        r#"
+        local walker = workspace.Walker.Humanoid
+        for _ = 1, 2 do print(walker.MoveDirection, Instance.new("Humanoid").MoveDirection) end
+        workspace.Walker.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0.05, 5, 0)
+        print(walker.MoveDirection)
+        local players = game:GetService("Players")
+        print(#players:GetPlayers(), (pcall(function() return workspace:GetPlayers() end)))
+        local a = workspace:GetServerTimeNow()
+        local b = workspace:GetServerTimeNow()
+        print(b >= a, a > 1e9, (pcall(function() return players:GetServerTimeNow() end)))
+        "#,
+    );
+    assert_eq!(out, ["1, 0, 0 0, 0, 0", "1, 0, 0 0, 0, 0", "0, 0, 0", "0 false", "true true false"]);
+}
+
+#[test]
+fn members_the_layer_keeps_are_only_announced_where_heard() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = workspace
+        for _, name in { "Quiet", "Heard" } do
+            local frame = Instance.new("Frame")
+            frame.Name = name
+            frame.Parent = gui
+            -- Asking for a member the layer answers doesn't count as listening.
+            print(frame.AbsoluteSize, frame.Interactable)
+        end
+        gui.Heard:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() print("size") end)
+        gui.Heard:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() print("position") end)
+        -- Kept by the layer, on a plain class and on one it makes itself.
+        local value = Instance.new("CFrameValue")
+        value:GetPropertyChangedSignal("Value"):Connect(function() print("value") end)
+        value.Value = CFrame.new(1, 2, 3)
+        local action = Instance.new("InputAction")
+        action:GetPropertyChangedSignal("Enabled"):Connect(function() print("action") end)
+        action.Enabled = false
+        "#,
+    );
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert_eq!(out[2..], ["value", "action"]);
+    let ids: Vec<_> = {
+        let tree = rt.tree().borrow();
+        let gui = tree.find_first_child(tree.workspace(), "ScreenGui").unwrap().unwrap();
+        ["Quiet", "Heard"].map(|name| tree.find_first_child(gui, name).unwrap().unwrap()).to_vec()
+    };
+    let place = |x: f32, w: f32| rt.set_gui_rects(ids.iter().map(|id| (*id, [x, 0.0, w, 10.0])).collect());
+    place(0.0, 10.0);
+    frame(&rt);
+    place(5.0, 10.0);
+    assert_eq!(frame(&rt), ["position"]);
+    place(5.0, 20.0);
+    assert_eq!(frame(&rt), ["size"]);
+}
+
+#[test]
+fn render_steps_run_again_after_all_were_unbound() {
+    let rt = runtime();
+    run(&rt, r#"game:GetService("RunService"):BindToRenderStep("a", 1, function() print("a") end)"#);
+    assert_eq!(frame(&rt), ["a"]);
+    run(&rt, r#"game:GetService("RunService"):UnbindFromRenderStep("a")"#);
+    assert!(frame(&rt).is_empty());
+    run(&rt, r#"game:GetService("RunService"):BindToRenderStep("b", 1, function() print("b") end)"#);
+    assert_eq!(frame(&rt), ["b"]);
+    assert_eq!(frame(&rt), ["b"]);
+}
+
+#[test]
 fn hundreds_of_lists_are_remembered_and_let_go_of() {
     let rt = runtime();
     let out = run(

@@ -38,6 +38,10 @@ struct Colours {
     sun: Vec4,
     light: Vec4,
     light_colour: Vec4,
+    /// The colours of the air towards the sun and away from it (sRGB), how much
+    /// of the horizon it covers, and how much higher up the sky the haze reaches.
+    air: Vec4,
+    decay: Vec4,
 }
 
 impl Colours {
@@ -46,7 +50,17 @@ impl Colours {
             let l = c.to_linear();
             Vec4::new(l.red, l.green, l.blue, 1.0)
         };
-        let light = linear(look.light_colour).truncate() * haze(look.daylight);
+        let mut light = linear(look.light_colour).truncate() * haze(look.daylight);
+        let (mut air, mut decay) = (Vec4::ZERO, Vec4::ONE);
+        if let Some(a) = look.air.filter(|a| a.haze > 0.0) {
+            let lit = |ahead: Vec3| {
+                let c = a.towards(ahead, look.sun_dir).lit(look.daylight);
+                Vec3::new(c.r, c.g, c.b)
+            };
+            air = lit(look.sun_dir).extend(a.cover());
+            decay = lit(-look.sun_dir).extend(1.0 + a.haze * 0.2);
+            light += Vec3::new(1.0, 0.9, 0.72) * a.glow() * look.daylight;
+        }
         Self {
             zenith: linear(look.zenith),
             horizon: linear(look.horizon),
@@ -54,6 +68,8 @@ impl Colours {
             sun: look.sun_dir.extend(look.glow),
             light: look.light_dir.extend(HAZE_TIGHTNESS),
             light_colour: light.extend(1.0),
+            air,
+            decay,
         }
     }
 
@@ -62,6 +78,8 @@ impl Colours {
         far(self.zenith, other.zenith)
             || far(self.horizon, other.horizon)
             || far(self.light_colour, other.light_colour)
+            || far(self.air, other.air)
+            || far(self.decay, other.decay)
             || (self.sun.w - other.sun.w).abs() > 0.01
             || self.sun.truncate().angle_between(other.sun.truncate()) > 0.005
             || self.light.truncate().angle_between(other.light.truncate()) > 0.005
@@ -146,4 +164,34 @@ fn sync_sky(
         bevy::light::NotShadowReceiver,
         NoFrustumCulling,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view_effects::Air;
+    use playlibre_instance::{ClassKind, Color3, InstanceTree};
+
+    #[test]
+    fn haze_covers_the_horizon_and_glare_lights_the_sky_round_the_sun() {
+        let tree = InstanceTree::new();
+        let look = sky_look(&tree).unwrap();
+        assert!(tree.service(ClassKind::Lighting).is_some());
+        let colours = |air| Colours::of(&SkyLook { air, ..look.clone() });
+        let air = Air {
+            colour: Color3::new(0.8, 0.8, 0.8),
+            decay: Color3::new(1.0, 0.0, 0.0),
+            density: 0.4,
+            offset: 0.0,
+            haze: 3.0,
+            glare: 10.0,
+        };
+        let (none, glare) = (colours(None), colours(Some(air)));
+        let hazy = colours(Some(Air { glare: 0.0, ..air }));
+        assert_eq!(colours(Some(Air { haze: 0.0, ..air })), none);
+        assert!(hazy.air.w > 0.5 && hazy.decay.w > 1.0 && hazy.light_colour == none.light_colour);
+        assert_eq!(hazy.air.truncate(), hazy.decay.truncate());
+        assert!(glare.light_colour.x > none.light_colour.x + 0.2);
+        assert!(glare.decay.y < glare.air.y - 0.2);
+    }
 }

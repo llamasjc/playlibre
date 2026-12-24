@@ -71,6 +71,9 @@ pub enum Change {
     },
     /// A terrain's cells changed.
     VoxelsChanged(InstanceId),
+    /// The Value of a value object that keeps it by name (a CFrameValue's or
+    /// a BrickColorValue's) changed.
+    ValueChanged(InstanceId),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -163,6 +166,25 @@ static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the logs of one tree from those of any other, also one put in its
+/// place in memory (another game opened, an edit undone): how far a reader got
+/// in the one says nothing about the other. One more than it is never used.
+#[derive(Debug)]
+struct Epoch(u64);
+
+impl Epoch {
+    fn new() -> Self {
+        Self(next_revision() << 1)
+    }
+}
+
+/// (A copy goes its own way from here on.)
+impl Clone for Epoch {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl InstanceData {
@@ -421,23 +443,20 @@ pub struct InstanceTree {
     changes: Vec<Change>,
     changes_taken: u64,
     /// Instances whose place in the world may have changed (moved, resized,
-    /// reparented, destroyed), for spatial indexes to catch up on; and how
-    /// many times the log was restarted.
+    /// reparented, destroyed), for spatial indexes to catch up on.
     moved: Vec<InstanceId>,
-    moved_epoch: u64,
     /// Where in the whole history `moved[0]` is (old entries are dropped).
     moved_base: usize,
     /// Instances whose properties, attributes or tags changed.
     touched: Vec<InstanceId>,
-    touched_epoch: u64,
     /// Where in the whole history `touched[0]` is (old entries are dropped).
     touched_base: usize,
     /// The entries of `moved` that did more than move: made, resized,
     /// reparented, destroyed, (un)anchored or given another shape.
     arranged: Vec<InstanceId>,
-    arranged_epoch: u64,
     /// Where in the whole history `arranged[0]` is (old entries are dropped).
     arranged_base: usize,
+    epoch: Epoch,
     /// How far into each log (moved, touched, arranged) anyone has read: an entry
     /// past that still waits for every reader, so the same instance needn't
     /// go in again.
@@ -447,8 +466,8 @@ pub struct InstanceTree {
     tag_index: foldhash::HashMap<String, foldhash::HashSet<InstanceId>>,
     tag_changes: u64,
     tagged_cache: Cache<TaggedCache>,
-    /// Bumped whenever something in the workspace is reparented or destroyed
-    /// (or something moves in or out of it).
+    /// A new number whenever something in the workspace is reparented or
+    /// destroyed (or something moves in or out of it), one no other tree had.
     structure: u64,
     /// Bumped whenever anything at all is reparented or destroyed.
     structure_all: u64,
@@ -715,13 +734,11 @@ impl InstanceTree {
             workspace: InstanceId { index: 0, generation: 0 },
             services: Vec::new(),
             moved: Vec::new(),
-            moved_epoch: 0,
             moved_base: 0,
             touched: Vec::new(),
-            touched_epoch: 0,
             touched_base: 0,
             arranged: Vec::new(),
-            arranged_epoch: 0,
+            epoch: Epoch::new(),
             arranged_base: 0,
             read_up_to: Default::default(),
             changes: Vec::new(),
@@ -729,7 +746,7 @@ impl InstanceTree {
             tag_index: Default::default(),
             tag_changes: 0,
             tagged_cache: Default::default(),
-            structure: 0,
+            structure: next_revision(),
             structure_all: 0,
             destroys: 0,
             class_cache: Default::default(),
@@ -1122,7 +1139,7 @@ impl InstanceTree {
         self.note_under(old_parent);
         self.note_under(new_parent);
         if from == Place::World || to == Place::World {
-            self.structure += 1;
+            self.structure = next_revision();
         }
         let mut crossed: Vec<(InstanceId, String)> = Vec::new();
         if from != Place::Nowhere || to != Place::Nowhere {
@@ -1224,6 +1241,41 @@ impl InstanceTree {
             .map(|(slot, index)| InstanceId { index: index as u32, generation: slot.generation })
     }
 
+    /// Instances outside the game that were not destroyed (nothing is their
+    /// parent), in some of the tree's [`len_slots`](Self::len_slots) places.
+    pub fn loose_in(&self, places: std::ops::Range<usize>) -> impl Iterator<Item = InstanceId> + '_ {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        self.slots[start..end]
+            .iter()
+            .zip(start..)
+            .map(|(slot, index)| (slot, InstanceId { index: index as u32, generation: slot.generation }))
+            .filter(|(slot, id)| {
+                *id != self.root && slot.data.as_ref().is_some_and(|d| d.parent.is_none() && !d.destroyed)
+            })
+            .map(|(_, id)| id)
+    }
+
+    /// Calls `visit` with every instance in some of the tree's places that
+    /// names another in a property (a weld its parts), and the one it names.
+    pub fn visit_refs_in(
+        &self,
+        places: std::ops::Range<usize>,
+        mut visit: impl FnMut(InstanceId, InstanceId),
+    ) {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        for (slot, index) in self.slots[start..end].iter().zip(start..) {
+            let Some(data) = slot.data.as_ref() else { continue };
+            let extras = data.rare().extras.iter().map(|(_, value)| value);
+            for value in data.props.iter().chain(extras) {
+                if let PropertyValue::Ref(Some(target)) = value {
+                    visit(InstanceId { index: index as u32, generation: slot.generation }, *target);
+                }
+            }
+        }
+    }
+
     /// How many places for instances the tree has, taken or free.
     pub fn len_slots(&self) -> usize {
         self.slots.len()
@@ -1297,7 +1349,7 @@ impl InstanceTree {
             }
         } else {
             let slot = prop_slot(class, property).ok_or(TreeError::NoSuchProperty { class, property })?;
-            if starting_props(class)[slot].kind_name() != value.kind_name() {
+            if !starting_props(class)[slot].same_kind(&value) {
                 return Err(wrong_type(&value));
             }
             let value = match (property, value) {
@@ -1498,6 +1550,9 @@ impl InstanceTree {
                 self.renames += 1;
             }
             self.note_touched(id);
+            if name == "Value" && matches!(class, ClassKind::CFrameValue | ClassKind::BrickColorValue) {
+                self.changes.push(Change::ValueChanged(id));
+            }
             if name == STAND_IN {
                 self.classes.renamed(id, class as usize);
                 let at = id.index as usize;
@@ -2038,13 +2093,19 @@ impl InstanceTree {
     pub fn touched_since(&self, from: usize) -> (u64, &[InstanceId]) {
         self.read_up_to[1].raise(self.touched_base + self.touched.len());
         match from.checked_sub(self.touched_base).and_then(|at| self.touched.get(at..)) {
-            Some(entries) => (self.touched_epoch, entries),
-            None => (self.touched_epoch.wrapping_add(1), &[]),
+            Some(entries) => (self.epoch.0, entries),
+            None => (self.epoch.0 + 1, &[]),
         }
     }
 
+    /// A copy whose logs count as this tree's own, for a reader that goes
+    /// through the copy (on another thread) and then follows this one.
+    pub fn clone_to_follow(&self) -> Self {
+        Self { epoch: Epoch(self.epoch.0), ..self.clone() }
+    }
+
     pub fn touched_epoch(&self) -> u64 {
-        self.touched_epoch
+        self.epoch.0
     }
 
     /// How long the touched log is now (where to read from next time).
@@ -2195,16 +2256,16 @@ impl InstanceTree {
     pub fn moved_since(&self, from: usize) -> (u64, &[InstanceId]) {
         self.read_up_to[0].raise(self.moved_base + self.moved.len());
         match from.checked_sub(self.moved_base).and_then(|at| self.moved.get(at..)) {
-            Some(entries) => (self.moved_epoch, entries),
+            Some(entries) => (self.epoch.0, entries),
             // What it wanted was dropped (or it read another tree): start over.
-            None => (self.moved_epoch.wrapping_add(1), &[]),
+            None => (self.epoch.0 + 1, &[]),
         }
     }
 
     /// The moved log's epoch now, to compare [`moved_since`](Self::moved_since)'s with.
     #[inline]
     pub fn moved_epoch(&self) -> u64 {
-        self.moved_epoch
+        self.epoch.0
     }
 
     #[inline]
@@ -2229,14 +2290,14 @@ impl InstanceTree {
     pub fn arranged_since(&self, from: usize) -> (u64, &[InstanceId]) {
         self.read_up_to[2].raise(self.arranged_base + self.arranged.len());
         match from.checked_sub(self.arranged_base).and_then(|at| self.arranged.get(at..)) {
-            Some(entries) => (self.arranged_epoch, entries),
-            None => (self.arranged_epoch.wrapping_add(1), &[]),
+            Some(entries) => (self.epoch.0, entries),
+            None => (self.epoch.0 + 1, &[]),
         }
     }
 
     #[inline]
     pub fn arranged_epoch(&self) -> u64 {
-        self.arranged_epoch
+        self.epoch.0
     }
 
     /// How long the arranged log is now (where to read from next time).
@@ -2732,5 +2793,26 @@ mod tests {
             read = tree.touched_len();
         }
         assert_ne!(tree.touched_since(0).0, tree.touched_epoch());
+    }
+
+    #[test]
+    fn a_log_is_never_taken_for_another_trees() {
+        let mut tree = InstanceTree::new();
+        part(&mut tree, "A");
+        let (epoch, read) = (tree.touched_epoch(), tree.touched_len());
+        assert_eq!(tree.clone_to_follow().touched_since(read).0, epoch);
+        for other in [tree.clone(), InstanceTree::new()] {
+            for since in [other.touched_since(0).0, other.moved_since(0).0, other.arranged_since(0).0] {
+                assert_ne!(since, epoch);
+            }
+            assert_ne!(other.touched_since(usize::MAX).0, epoch);
+        }
+        // Nor is how the workspace is put together, after as many changes.
+        let mut other = tree.clone();
+        for game in [&mut tree, &mut other] {
+            let new = part(game, "B");
+            game.set_parent(new, Some(game.workspace())).unwrap();
+        }
+        assert_ne!(tree.workspace_structure(), other.workspace_structure());
     }
 }

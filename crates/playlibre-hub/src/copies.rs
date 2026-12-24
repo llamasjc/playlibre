@@ -26,6 +26,12 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
 }
 
 fn fill(db: &Connection) -> rusqlite::Result<()> {
+    // Games that were taken down keep no prints.
+    db.execute(
+        "DELETE FROM prints WHERE game_id NOT LIKE 'market:%' AND game_id NOT LIKE 'starter:%'
+             AND game_id NOT IN (SELECT game_id FROM games)",
+        [],
+    )?;
     let games: Vec<(String, String, String)> = db
         .prepare(
             "SELECT game_id, COALESCE(author_id, game_id), place FROM games

@@ -187,6 +187,9 @@ struct lua_UdataDirectAccessData
 ** `global state', shared by all threads of this state
 */
 // clang-format off
+// how many big weak tables are looked through in pieces in one collection
+#define GC_WEAKSCANS 32
+
 typedef struct global_State
 {
     stringtable strt; // hash table for strings
@@ -205,6 +208,19 @@ typedef struct global_State
     struct LuaTable* parttable; // black, or gray and also in `grayagain'; NULL when there is none
     int partindex;              // slots marked so far: the array part first, then the nodes
     int partrestarts;           // times a resize made it start over
+
+    // big weak tables looked through ahead of the atomic step (see startweakscan in lgc.cpp)
+    struct WeakScan
+    {
+        struct LuaTable* table; // black; once it is gray, the atomic step does it all over
+        int first;              // where its slots start in `weakslots'
+        int count;
+        uint8_t kind; // which sides are weak: see weakkind in lgc.cpp
+    } weakscans[GC_WEAKSCANS];
+    int weakscanned; // how many there are; the last one is `parttable' while it is under way
+    int* weakslots;  // slots that may have to be cleared, in order
+    int weakslotsused;
+    int weakslotssize;
 
     size_t GCthreshold;                       // when totalbytes >= GCthreshold, run GC step
     size_t totalbytes;                        // number of bytes currently allocated
@@ -266,13 +282,6 @@ typedef struct global_State
     // per-tag direct field dispatch tables; NULL until first field is registered for that tag
     struct LuaTable* udatadirectfields[UTAG_INTERNAL_LIMIT];
 
-    // playlibre: see lua_setquickindex
-    struct LuaTable* quickmeta;
-    struct LuaTable* quickmethods;
-    struct LuaTable* quickcache;
-    const void* quickdata;
-    lua_QuickIndex quickindex;
-
     // cached closures for fast protected calls
     struct Closure* builtinPcall;
     struct Closure* builtinXpcall;
@@ -286,6 +295,14 @@ typedef struct global_State
 #ifdef LUAI_GCMETRICS
     GCMetrics gcmetrics;
 #endif
+
+    // PlayLibre: see lua_setquickaccess
+    void* quickhost;
+    lua_QuickGet quickget;
+    lua_QuickSet quickset;
+    lua_QuickEqual quickequal;
+    struct LuaTable* quickkinds[LUA_QUICKKINDS];
+    struct LuaTable* quickitems;
 } global_State;
 // clang-format on
 

@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 use bevy_egui::egui;
 use playlibre_engine::pictures;
 
@@ -13,6 +14,88 @@ thread_local! {
     static LOADED: RefCell<HashMap<String, Option<(egui::TextureHandle, egui::Vec2)>>> =
         RefCell::new(HashMap::new());
     static SEEN: Cell<pictures::Seen> = const { Cell::new(pictures::Seen::NEVER) };
+    /// Smaller copies of pictures drawn much smaller than they are, by name
+    /// and how many times they were halved.
+    static SMALLER: RefCell<HashMap<(String, u32), Smaller>> = RefCell::new(HashMap::new());
+}
+
+enum Smaller {
+    Making(Task<Option<egui::ColorImage>>),
+    /// Uploaded, and in which pass: it can be drawn from the next one.
+    Ready(egui::TextureHandle, u64),
+    Failed,
+}
+
+/// The smallest copy of a picture worth making, in pixels.
+const SMALLEST: f32 = 8.0;
+
+/// How many times a picture is halved before it is drawn, when `size`
+/// pixels of it are shown over `over` pixels of the screen. The graphics
+/// card looks at four pixels for each one it draws: a picture shown at less
+/// than half its size would skip most of its own and come out jagged.
+pub fn halvings(size: egui::Vec2, over: egui::Vec2) -> u32 {
+    if size.min_elem() <= 0.0 || over.min_elem() <= 0.0 || !size.is_finite() || !over.is_finite() {
+        return 0;
+    }
+    let shrunk = (size / over).min_elem();
+    let most = (size.min_elem() / SMALLEST).max(1.0).log2();
+    (shrunk.max(1.0).log2() + 0.25).min(most).max(0.0) as u32
+}
+
+/// Which copy of a picture is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampled {
+    /// The picture itself with hard edges between its pixels.
+    Pixelated,
+    /// Smooth, halved this many times over (see [`halvings`]).
+    Halved(u32),
+}
+
+/// The picture called `name` as the copy asked for, and its whole size.
+pub fn copy(ctx: &egui::Context, name: &str, sampled: Sampled) -> Option<(egui::TextureId, egui::Vec2)> {
+    match sampled {
+        Sampled::Pixelated => texture_sampled(ctx, name, true),
+        Sampled::Halved(times) => texture_smaller(ctx, name, times),
+    }
+}
+
+/// [`texture`], as a copy halved `times` over (see [`halvings`]). Copies are
+/// made away from the frame; until one is ready the picture itself is given.
+pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<(egui::TextureId, egui::Vec2)> {
+    let whole = texture(ctx, name)?;
+    let name = name.trim();
+    if times == 0 || name.starts_with(playlibre_script::drawn::PREFIX) {
+        return Some(whole);
+    }
+    let pass = ctx.cumulative_pass_nr();
+    SMALLER.with_borrow_mut(|smaller| {
+        let slot = smaller.entry((name.to_owned(), times)).or_insert_with(|| {
+            let name = name.to_owned();
+            let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
+            Smaller::Making(pool.spawn(async move {
+                let (size, pixels) = pictures::decode_png(&pictures::bytes_for(&name)?)?;
+                let (size, pixels) = pictures::smaller(size, pixels, times);
+                Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+            }))
+        });
+        if let Smaller::Making(task) = slot {
+            ctx.request_repaint();
+            if !task.is_finished() {
+                return Some(whole);
+            }
+            *slot = match block_on(poll_once(task)).flatten() {
+                Some(picture) => {
+                    let label = format!("image:{name}/{times}");
+                    Smaller::Ready(ctx.load_texture(label, picture, egui::TextureOptions::LINEAR), pass)
+                }
+                None => Smaller::Failed,
+            };
+        }
+        match slot {
+            Smaller::Ready(handle, made) if pass > *made => Some((handle.id(), whole.1)),
+            _ => Some(whole),
+        }
+    })
 }
 
 /// Where plain picture names are looked for, first to last.
@@ -42,7 +125,10 @@ pub fn texture_sampled(
         let mut seen = SEEN.get();
         match seen.check() {
             // A different game: names may mean other files now.
-            pictures::Forget::All => loaded.clear(),
+            pictures::Forget::All => {
+                loaded.clear();
+                SMALLER.with_borrow_mut(HashMap::clear);
+            }
             // Files came from the Hub: pictures shown already stay.
             pictures::Forget::Missing => loaded.retain(|_, p| p.is_some()),
             pictures::Forget::Nothing => {}
@@ -132,6 +218,21 @@ pub fn placement(
 mod tests {
     use super::*;
     use playlibre_instance::ScaleType;
+
+    #[test]
+    fn pictures_drawn_small_are_halved_first() {
+        let square = |side: f32| egui::vec2(side, side);
+        assert_eq!(halvings(square(256.0), square(256.0)), 0);
+        assert_eq!(halvings(square(256.0), square(160.0)), 0);
+        assert_eq!(halvings(square(256.0), square(128.0)), 1);
+        assert_eq!(halvings(square(1024.0), square(40.0)), 4);
+        // Never made bigger, never to nothing, and squashed one way only it
+        // keeps the pixels the other way.
+        assert_eq!(halvings(square(16.0), square(300.0)), 0);
+        assert_eq!(halvings(square(16.0), square(1.0)), 1);
+        assert_eq!(halvings(square(256.0), egui::vec2(256.0, 16.0)), 0);
+        assert_eq!(halvings(square(0.0), square(10.0)), 0);
+    }
 
     #[test]
     fn pictures_fit_crop_and_stretch() {

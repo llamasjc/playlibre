@@ -2,7 +2,7 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{Handle, embedded_asset, load_embedded_asset};
 use bevy_camera::{Camera, Camera3d};
 use bevy_core_pipeline::{
-    prepass::{DepthPrepass, ViewPrepassTextures},
+    prepass::DepthPrepass,
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_ecs::{
@@ -34,7 +34,7 @@ use bevy_render::{
     sync_component::SyncComponentPlugin,
     sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
-    view::{Msaa, ViewUniform, ViewUniformOffset, ViewUniforms},
+    view::{Msaa, ViewDepthStencilTexture, ViewUniform, ViewUniformOffset, ViewUniforms},
 };
 use bevy_shader::{Shader, ShaderDefVal, load_shader_library};
 use bevy_utils::prelude::default;
@@ -795,7 +795,7 @@ fn prepare_ssao_bind_groups(
     views: Query<(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
-        &ViewPrepassTextures,
+        &ViewDepthStencilTexture,
     )>,
 ) {
     let (Some(view_uniforms), Some(globals_uniforms)) = (
@@ -805,10 +805,8 @@ fn prepare_ssao_bind_groups(
         return;
     };
 
-    for (entity, ssao_resources, prepass_textures) in &views {
-        let Some(depth_view) = prepass_textures.depth_only_view() else {
-            continue;
-        };
+    for (entity, ssao_resources, view_depth) in &views {
+        let depth_view = &view_depth.attachment.texture.default_view;
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
             &pipeline_cache.get_bind_group_layout(&pipelines.common_bind_group_layout),

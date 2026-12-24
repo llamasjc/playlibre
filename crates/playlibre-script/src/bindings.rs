@@ -21,7 +21,6 @@ use crate::names::{self, constructors, globals};
 use crate::parallel::{Shared, SharedCell};
 use crate::{OutputLevel, OutputLine, ScriptError, SharedTree};
 
-pub(crate) const INSTANCE_CACHE: &str = "playlibre.instance_cache";
 pub(crate) const WAIT_FOR_CHILD_FN: &str = "playlibre.wait_for_child";
 const SIGNAL_WAIT_FN: &str = "playlibre.signal_wait";
 /// How long a script may run without yielding before it is stopped.
@@ -442,12 +441,8 @@ pub(crate) struct Host {
     /// How much memory must be in use before garbage is collected early
     /// again, and before it is all collected at once (see `keep_in_limit`).
     collect_at: Cell<Option<(usize, usize)>>,
-    /// The weak-valued table of each instance's one userdata, by its id's
-    /// bits (kept here so finding it doesn't go through the registry).
-    instance_cache: RefCell<Option<Table>>,
-    /// A Luau function that turns a list of instance numbers into their
-    /// objects in place (see [`instance_list`]).
-    fill_instances: RefCell<Option<Function>>,
+    /// Where each instance's one userdata is.
+    pub(crate) objects: Rc<Objects>,
     pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
@@ -512,6 +507,11 @@ pub(crate) struct Host {
     /// How long each script has run, and how many times it was resumed.
     pub(crate) script_time: RefCell<ScriptTimes>,
     pub(crate) lenient_keys: RefCell<foldhash::HashSet<InstanceId>>,
+    pub(crate) every_step: std::cell::OnceCell<crate::lenient::EveryStep>,
+    /// Whether scripts bound anything to the render step.
+    pub(crate) render_steps: Cell<bool>,
+    /// Whether a script drew on a picture since they were last sent.
+    pub(crate) drawn: Cell<bool>,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
@@ -1140,28 +1140,123 @@ pub(crate) fn as_enum(kind: EnumKind, value: &Value) -> Option<EnumValue> {
 // Instances
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LuaInstance(pub(crate) InstanceId);
+/// What scripts have for an instance. There is only one for each (see
+/// [`push_instance`]), until Luau frees it.
+pub(crate) struct LuaInstance(pub(crate) InstanceId, Rc<Objects>);
+
+impl LuaInstance {
+    /// One that isn't kept track of, to look at its metatable.
+    pub(crate) fn sample() -> Self {
+        Self(InstanceId::from_bits(0), Rc::default())
+    }
+}
+
+impl Drop for LuaInstance {
+    fn drop(&mut self) {
+        self.1.gone(self.0);
+    }
+}
+
+/// Where the userdata of each instance scripts came across is.
+///
+/// It keeps none of them alive: each takes itself off when Luau frees it.
+/// (A Lua table with weak values does the same, but the garbage collector
+/// looks through all of such a table in one go, twice, and a big game's
+/// table held up a frame for 5 ms each time.)
+#[derive(Default)]
+pub(crate) struct Objects {
+    /// By the instance's place in the tree, with the rest of its number.
+    places: RefCell<Vec<(u32, *mut std::ffi::c_void)>>,
+    /// The few that found another instance's object in their place, or
+    /// whose place is out of the ordinary.
+    others: RefCell<foldhash::HashMap<InstanceId, *mut std::ffi::c_void>>,
+}
+
+impl Objects {
+    fn place(id: InstanceId) -> (usize, u32) {
+        let bits = id.to_bits();
+        (bits as u32 as usize, (bits >> 32) as u32)
+    }
+
+    /// Where the userdata of `id` is. Luau may have found it to be garbage
+    /// and not have freed it yet, so it takes `lua_pushfoundudata` to use it.
+    #[inline]
+    pub(crate) fn get(&self, id: InstanceId) -> Option<*mut std::ffi::c_void> {
+        let (at, rest) = Self::place(id);
+        match self.places.borrow().get(at) {
+            Some(&(r, object)) if r == rest && !object.is_null() => Some(object),
+            _ => self.others.borrow().get(&id).copied(),
+        }
+    }
+
+    /// The instances that have one.
+    fn all(&self) -> impl Iterator<Item = InstanceId> {
+        let places = self.places.borrow();
+        let mut all: Vec<InstanceId> = self.others.borrow().keys().copied().collect();
+        all.extend(
+            places
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, object))| !object.is_null())
+                .map(|(at, (rest, _))| InstanceId::from_bits((u64::from(*rest) << 32) | at as u64)),
+        );
+        all.into_iter()
+    }
+
+    fn put(&self, id: InstanceId, object: *mut std::ffi::c_void) {
+        let (at, rest) = Self::place(id);
+        let mut places = self.places.borrow_mut();
+        if at >= places.len() && at < playlibre_instance::MOST_INSTANCES {
+            places.resize(at + 1, (0, std::ptr::null_mut()));
+        }
+        match places.get_mut(at) {
+            Some(place) if place.1.is_null() => *place = (rest, object),
+            _ => {
+                self.others.borrow_mut().insert(id, object);
+            }
+        }
+    }
+
+    fn gone(&self, id: InstanceId) {
+        let (at, rest) = Self::place(id);
+        match self.places.borrow_mut().get_mut(at) {
+            Some(place) if place.0 == rest && !place.1.is_null() => place.1 = std::ptr::null_mut(),
+            _ => {
+                self.others.borrow_mut().remove(&id);
+            }
+        }
+    }
+
+    /// Makes the userdata of `id`, which has none, at the top of the stack.
+    ///
+    /// # Safety
+    ///
+    /// `metatable` must be where the one of [`LuaInstance`] is on the stack.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn push_new(
+        self: &Rc<Self>,
+        state: *mut mlua::ffi::lua_State,
+        id: InstanceId,
+        metatable: std::ffi::c_int,
+    ) {
+        unsafe {
+            mlua::userdata::push_owned_userdata(state, LuaInstance(id, self.clone()), metatable);
+            self.put(id, mlua::ffi::lua_touserdata(state, -1));
+        }
+    }
+}
 
 /// Returns the one userdata for `id`, so the same instance is always the
 /// same Lua value (it works as a table key and with `rawequal`).
+#[allow(unsafe_code)]
 pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserData> {
-    let kept = host(lua).instance_cache.borrow();
-    let looked_up: Table;
-    let cache = match kept.as_ref() {
-        Some(cache) => cache,
-        None => {
-            looked_up = lua.named_registry_value(INSTANCE_CACHE)?;
-            &looked_up
-        }
-    };
-    // A number key: no string to build for each lookup (ids fit in a double).
-    let key = id.to_bits() as f64;
-    if let Some(existing) = cache.raw_get::<Option<AnyUserData>>(key)? {
-        return Ok(existing);
+    let objects = &host(lua).objects;
+    if let Some(object) = objects.get(id) {
+        // SAFETY: Luau hasn't freed it, or it would have taken itself off.
+        return unsafe { lua.found_userdata(object) };
     }
-    let ud = lua.create_numbered_userdata(LuaInstance(id), id.to_bits())?;
-    cache.raw_set(key, &ud)?;
+    let ud = lua.create_userdata(LuaInstance(id, objects.clone()))?;
+    objects.put(id, ud.to_pointer().cast_mut());
     Ok(ud)
 }
 
@@ -1171,8 +1266,10 @@ pub(crate) fn push_instance(lua: &Lua, id: InstanceId) -> mlua::Result<AnyUserDa
 /// can be freed.
 pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
     crate::fast::drop_outdated_lists(lua);
+    if ids.is_empty() {
+        return Default::default();
+    }
     let host = host(lua);
-    let cache = host.instance_cache.borrow().clone();
     let connections = host.connections.borrow();
     let running = host.running_scripts.borrow();
     let soon: std::collections::HashSet<InstanceId> = host
@@ -1185,8 +1282,7 @@ pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<I
     ids.iter()
         .copied()
         .filter(|id| {
-            let key = id.to_bits() as f64;
-            cache.as_ref().is_some_and(|c| c.raw_get::<Value>(key).is_ok_and(|v| !v.is_nil()))
+            host.objects.get(*id).is_some()
                 || connections.targets.contains_key(id)
                 || connections.watched.contains_key(id)
                 || connections.owners.contains_key(id)
@@ -1196,33 +1292,48 @@ pub(crate) fn held(lua: &Lua, ids: &[InstanceId]) -> std::collections::HashSet<I
         .collect()
 }
 
+/// Those of `ids`, instances outside the game, that something other than
+/// a script's object for them may still need (see [`held`] for the rest):
+/// animations, and what a script put in a service that only stands in.
+pub(crate) fn held_outside(lua: &Lua, ids: &[InstanceId]) -> Vec<InstanceId> {
+    let host = host(lua);
+    let named: foldhash::HashSet<InstanceId> = host.animations.borrow().named().collect();
+    let stand_ins = host.fast.stand_in_parents.get().then(|| stand_in_parents(lua).ok()).flatten();
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            named.contains(id)
+                || stand_ins
+                    .as_ref()
+                    .is_some_and(|t| t.raw_get::<Value>(id.to_bits().to_string()).is_ok_and(|v| !v.is_nil()))
+        })
+        .collect()
+}
+
 /// Every instance a VM that [`hears_nothing`](Host::hears_nothing) holds,
 /// as [`held`] would find them.
 pub(crate) fn holding(lua: &Lua) -> std::collections::HashSet<InstanceId> {
     let host = host(lua);
-    let mut all = std::collections::HashSet::new();
-    if let Some(cache) = host.instance_cache.borrow().as_ref() {
-        all.extend(cache.pairs::<f64, Value>().flatten().map(|(bits, _)| InstanceId::from_bits(bits as u64)));
-    }
+    let mut all: std::collections::HashSet<InstanceId> = host.objects.all().collect();
     all.extend(host.debris.borrow().iter().map(|(d, _)| *d));
     all.extend(host.tweens.borrow().list.iter().map(|t| t.instance));
     all
 }
 
 /// A script table holding the objects for `ids`, in order.
+#[allow(unsafe_code)]
 pub(crate) fn instance_list(lua: &Lua, ids: Vec<InstanceId>) -> mlua::Result<Table> {
-    let out = lua.create_sequence_from(ids.into_iter().map(|id| id.to_bits() as f64))?;
-    let fill = host(lua).fill_instances.borrow().clone();
-    match fill {
-        Some(fill) => fill.call::<()>(&out)?,
-        None => {
-            for i in 1..=out.raw_len() {
-                let key: f64 = out.raw_get(i)?;
-                out.raw_set(i, push_instance(lua, InstanceId::from_bits(key as u64))?)?;
-            }
-        }
+    let Some(first) = ids.first() else { return lua.create_table() };
+    let first = push_instance(lua, *first)?;
+    let objects = host(lua).objects.clone();
+    // SAFETY: the first argument is an instance, as `push_list` needs.
+    unsafe {
+        lua.exec_raw(first, |state| {
+            crate::fast::push_list(state, &objects, &ids);
+            mlua::ffi::lua_replace(state, 1);
+            mlua::ffi::lua_settop(state, 1);
+        })
     }
-    Ok(out)
 }
 
 pub(crate) fn as_instance(value: &Value) -> Option<InstanceId> {
@@ -1996,7 +2107,13 @@ impl UserData for LuaInstance {
                 return Ok(());
             }
             let Some(property) = names::property_from_name(class, key) else {
-                if crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value)? {
+                let set =
+                    |value| crate::lenient::new_index(lua, id, class, push_instance(lua, id)?, key, value);
+                let known = match key {
+                    "Value" if is_value_object(class) => set_kept_value(lua, id, || set(value))?,
+                    _ => set(value)?,
+                };
+                if known {
                     return Ok(());
                 }
                 return Err(not_a_member(lua, id, key));
@@ -2020,7 +2137,7 @@ impl UserData for LuaInstance {
                 && !(class == ClassKind::Humanoid
                     && matches!(property, Property::Health | Property::MaxHealth))
                 && !(property == Property::Disabled && is_script_class(class))
-                && class != ClassKind::UIGradient
+                && !crate::effects::is_gradient_end(class, key)
                 && !crate::effects::is_range(property)
                 && (property.enum_kind().is_some()
                     || matches!(
@@ -2420,6 +2537,30 @@ fn set_heard_now(
     Ok(())
 }
 
+/// The same for a value object whose Value is kept by name (a CFrameValue's):
+/// `set` sets it, and says whether it could.
+fn set_kept_value(lua: &Lua, id: InstanceId, set: impl FnOnce() -> mlua::Result<bool>) -> mlua::Result<bool> {
+    let kept = || host(lua).tree.borrow().get_extra(id, "Value").ok().flatten();
+    let shown = || push_instance(lua, id)?.get::<Value>("Value");
+    let heard = host(lua).connections.borrow().is_watched(&id);
+    let was = kept();
+    let before = if heard { Some(shown()?) } else { None };
+    if !set()? {
+        return Ok(false);
+    }
+    if kept() != was {
+        // (The tree's note of it is heard already.)
+        *host(lua).values_heard.borrow_mut().entry(id).or_default() += 1;
+    }
+    if let Some(before) = before {
+        let now = shown()?;
+        if !now.equals(&before)? {
+            fire(lua, SignalKind::Changed(id), || Ok(std::iter::once(now.clone()).collect()));
+        }
+    }
+    Ok(true)
+}
+
 fn create_tween(lua: &Lua, target: Value, info: Value, goals: Table) -> mlua::Result<LuaTween> {
     let id = as_instance(&target).ok_or_else(|| mlua::Error::runtime("Create expects an Instance"))?;
     let info = match &info {
@@ -2547,7 +2688,7 @@ impl UserData for LuaTween {
             playback_state(lua, state)
         });
         fields.add_field_method_get("Instance", |lua, this| {
-            Ok(this.with(lua, |t| t.instance).map(LuaInstance))
+            this.with(lua, |t| t.instance).map(|id| push_instance(lua, id)).transpose()
         });
         fields.add_field_method_get("TweenInfo", |lua, this| Ok(this.with(lua, |t| t.info)));
         fields.add_field_method_get("ClassName", |_, _| Ok(names::tween::TYPE_NAME));
@@ -3160,6 +3301,9 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         to_start: shares.to_start,
         script_time: RefCell::new(Default::default()),
         lenient_keys: RefCell::new(Default::default()),
+        every_step: std::cell::OnceCell::new(),
+        render_steps: Cell::new(false),
+        drawn: Cell::new(false),
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),
@@ -3199,40 +3343,13 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         world: shares.world,
         net: shares.net,
         groups: shares.groups,
-        instance_cache: RefCell::new(None),
-        fill_instances: RefCell::new(None),
+        objects: Rc::default(),
         gui_layout: Default::default(),
         values_heard: RefCell::new(Default::default()),
         to_client: RefCell::new(Vec::new()),
         lanes: shares.lanes,
     })
     .map_err(|_| mlua::Error::runtime("the host state is already installed"))?;
-
-    // Weak-valued cache so each instance has exactly one userdata.
-    let cache = lua.create_table()?;
-    let cache_meta = lua.create_table()?;
-    cache_meta.set("__mode", "v")?;
-    cache.set_metatable(Some(cache_meta))?;
-    *host(lua).instance_cache.borrow_mut() = Some(cache.clone());
-    // Lists of instances are filled in Luau: a cache lookup there is a
-    // fraction of what each one costs from Rust; only new objects come back.
-    let make = lua.create_function(|lua, key: f64| push_instance(lua, InstanceId::from_bits(key as u64)))?;
-    let fill: Function = lua
-        .load(
-            "local cache, make = ...\n\
-             return function(t)\n\
-                 for i = 1, #t do\n\
-                     local key = t[i]\n\
-                     local u = cache[key]\n\
-                     if u == nil then u = make(key) end\n\
-                     t[i] = u\n\
-                 end\n\
-             end",
-        )
-        .set_name("=instances")
-        .call((cache.clone(), make))?;
-    *host(lua).fill_instances.borrow_mut() = Some(fill);
-    lua.set_named_registry_value(INSTANCE_CACHE, cache)?;
 
     let g = lua.globals();
     g.set(globals::GAME, push_instance(lua, root)?)?;
@@ -3812,39 +3929,27 @@ pub(crate) fn stop_script(lua: &Lua, id: InstanceId) {
     }
 }
 
-/// Whether a script sits where scripts of its kind run: a `Script` in the
-/// workspace or the server script service, a `LocalScript` in a player's
-/// scripts, GUI, backpack or character.
-fn runs_where_it_is(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> bool {
-    let Ok(class) = tree.class(id) else { return false };
-    let mut at = tree.parent(id).ok().flatten();
-    while let Some(a) = at {
-        let Ok(c) = tree.class(a) else { return false };
-        match class {
-            ClassKind::Script if matches!(c, ClassKind::Workspace | ClassKind::ServerScriptService) => {
-                return true;
-            }
-            ClassKind::LocalScript
-                if matches!(c, ClassKind::PlayerScripts | ClassKind::PlayerGui | ClassKind::Backpack) =>
-            {
-                return true;
-            }
-            ClassKind::LocalScript if c == ClassKind::Model => {
-                let players = tree.service(ClassKind::Players);
-                let is_character = players.is_some_and(|ps| {
-                    tree.children(ps)
-                        .map(|cs| cs.iter().any(|p| tree.get_ref(*p, Property::Character) == Some(a)))
-                        .unwrap_or(false)
-                });
-                if is_character {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        at = tree.parent(a).ok().flatten();
+/// The player whose local scripts run on this computer. A joined computer
+/// waits until the host has said which player it is: before that the
+/// first player in the list is someone else (the host's own player), whose
+/// scripts must never start here.
+fn script_owner(lua: &Lua) -> Option<InstanceId> {
+    let role = crate::net::role(lua);
+    if role == crate::net::NetRole::Client {
+        return host(lua).net.borrow().local_player;
     }
-    false
+    crate::services::local_player(lua)
+}
+
+/// Whether a script sits where scripts of its kind run on this computer
+/// (see [`script_homes`]).
+fn runs_here(
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+    role: crate::net::NetRole,
+    me: Option<InstanceId>,
+) -> bool {
+    tree.class(id).is_ok_and(|class| script_homes(tree, id, role, me).contains(&class))
 }
 
 /// Queues the scripts that were put where they run (a cloned script
@@ -3866,7 +3971,7 @@ fn queue_moved_scripts(lua: &Lua, changes: &[Change]) {
         return;
     }
     let role = crate::net::role(lua);
-    let me = crate::services::local_player(lua);
+    let me = script_owner(lua);
     let host = host(lua);
     let tree = host.tree.borrow();
     let running = host.running_scripts.borrow();
@@ -3878,7 +3983,6 @@ fn queue_moved_scripts(lua: &Lua, changes: &[Change]) {
                 if !running.contains(&id)
                     && !queue.contains(&id)
                     && tree.get_bool(id, Property::Disabled) != Some(true)
-                    && runs_where_it_is(&tree, id)
                 {
                     queue.push(id);
                 }
@@ -3930,6 +4034,11 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
         return Vec::new();
     }
     let queued = std::mem::take(&mut *host(lua).to_start.borrow_mut());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let role = crate::net::role(lua);
+    let me = script_owner(lua);
     let mut errors = Vec::new();
     for id in queued {
         let source = {
@@ -3939,7 +4048,7 @@ fn start_enabled_scripts(lua: &Lua) -> Vec<ScriptError> {
             if !alive
                 || tree.get_bool(id, Property::Disabled) == Some(true)
                 || host.running_scripts.borrow().contains(&id)
-                || !runs_where_it_is(&tree, id)
+                || !runs_here(&tree, id, role, me)
             {
                 continue;
             }
@@ -3970,6 +4079,7 @@ fn stop_destroyed_scripts(lua: &Lua) {
         if host.destroys_seen.replace(Some(tree.destroy_count())) == Some(tree.destroy_count()) {
             return;
         }
+        crate::fast::drop_outdated_lists(lua);
         // Each script looked at once, not each of its (maybe thousands of)
         // connections and waiting threads.
         let mut connections = host.connections.borrow_mut();
@@ -4287,7 +4397,12 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
         (!conns.watched.is_empty(), conns.tags > 0, conns.tools > 0)
     };
     let sets_heard = host(lua).tag_sets_heard.get();
-    if !any_watched && !tags_heard && !tools_heard && !sets_heard {
+    if !any_watched
+        && !tags_heard
+        && !tools_heard
+        && !sets_heard
+        && !changes.iter().any(|c| matches!(c, Change::ValueChanged(_)))
+    {
         return Vec::new();
     }
     // CollectionService.TagAdded fires when the first instance in the game
@@ -4474,6 +4589,22 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                                 .collect())
                         });
                     }
+                }
+            }
+            Change::ValueChanged(id) => {
+                // Set by a script here, it was heard right then. Otherwise
+                // the server or another Actor's script set it.
+                if heard.get_mut(id).filter(|n| **n > 0).map(|n| *n -= 1).is_some() {
+                    continue;
+                }
+                if watched(id) {
+                    fire(lua, SignalKind::Changed(*id), || {
+                        let object = push_instance(lua, *id)?;
+                        Ok(std::iter::once(object.get::<Value>("Value")?).collect())
+                    });
+                }
+                if crate::lenient::has_kept(lua, *id) {
+                    let _ = crate::lenient::fire_changed(lua, *id, "Value");
                 }
             }
             Change::AttributeChanged { id, name } if watched(id) => {

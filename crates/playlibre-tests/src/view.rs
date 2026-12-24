@@ -130,12 +130,11 @@ fn aim_off_screen(
 ) {
     for entity in &cameras {
         if !*done {
-            let image = images.add(Image::new_target_texture(
-                size.0.x,
-                size.0.y,
-                TextureFormat::Rgba8UnormSrgb,
-                None,
-            ));
+            let mut image =
+                Image::new_target_texture(size.0.x, size.0.y, TextureFormat::Rgba8UnormSrgb, None);
+            // (So that tests can read it back.)
+            image.texture_descriptor.usage |= bevy::render::render_resource::TextureUsages::COPY_SRC;
+            let image = images.add(image);
             commands.entity(entity).insert(RenderTarget::Image(image.clone().into()));
             commands.insert_resource(Target(image));
             *done = true;
@@ -161,6 +160,15 @@ struct Size(UVec2);
 /// An app playing `tree` at graphics `level`, drawing `size` pictures off
 /// screen, with `riders` moved every frame.
 pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
+    make(tree, riders, size, level, std::env::var_os("PP_SERIAL").is_some())
+}
+
+/// The same, but a frame is drawn when its update returns.
+pub fn app_in_order(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
+    make(tree, riders, size, level, true)
+}
+
+fn make(tree: InstanceTree, riders: Riders, size: UVec2, level: u8, in_order: bool) -> App {
     let mut engine = EngineState::new(InstanceTree::new());
     *engine.tree.borrow_mut() = tree;
     let mut session =
@@ -169,7 +177,7 @@ pub fn app(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     engine.session = Some(session);
 
     let mut plugins = DefaultPlugins.build();
-    if std::env::var_os("PP_SERIAL").is_some() {
+    if in_order {
         // Draw on the main thread, so a frame's time includes its drawing.
         plugins = plugins.disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>();
     }

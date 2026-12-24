@@ -12,6 +12,7 @@
 #include "lbuffer.h"
 
 #include <string.h>
+#include <algorithm>
 #include <stdio.h>
 
 LUAU_FASTFLAGVARIABLE(LuauEnumMoreEdges)
@@ -39,6 +40,17 @@ static void validateref(global_State* g, GCObject* f, TValue* v)
 
 static void validateslot(global_State* g, LuaTable* h, int index, TValue* v)
 {
+    // what a weak table looked through ahead of time may lose is white, and written down
+    if (global_State::WeakScan* scan = luaC_weakscan(g, h))
+    {
+        if (isblack(obj2gco(h)) && iscollectable(v) && iswhite(gcvalue(v)) && !(h == g->parttable && index >= g->partindex))
+        {
+            LUAU_ASSERT(!isdead(g, gcvalue(v)));
+            LUAU_ASSERT(std::binary_search(g->weakslots + scan->first, g->weakslots + scan->first + scan->count, index));
+            return;
+        }
+    }
+
     // a table marked in part is black, but what is in the rest of it may still be white
     if (h == g->parttable && index >= g->partindex)
         LUAU_ASSERT(!iscollectable(v) || !isdead(g, gcvalue(v)));

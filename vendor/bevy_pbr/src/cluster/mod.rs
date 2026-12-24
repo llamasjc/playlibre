@@ -274,6 +274,10 @@ impl GlobalClusterableObjectMeta {
 }
 
 impl GpuClusteredLights {
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut GpuClusteredLight> {
+        self.data.values_mut().get_mut(index)
+    }
+
     fn new(buffer_binding_type: BufferBindingType) -> Self {
         match buffer_binding_type {
             BufferBindingType::Storage { .. } => Self::storage(),

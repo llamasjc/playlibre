@@ -328,7 +328,9 @@ fn sectional_color_grading(
         (*color_grading).contrast.x,
         level < (*color_grading).midtone_range.x - LEVEL_MARGIN,
     );
-    color = 0.5 + (color - 0.5) * contrast;
+    // Around mid grey, which is 0.18 in linear light: around 0.5, a little
+    // more contrast turned everything in the shade black.
+    color = 0.18 + (color - 0.18) * contrast;
 
     // Account for exposure.
     color = color * exp2((*color_grading).exposure);
