@@ -49,6 +49,7 @@ pub use self::error::Error;
 /// [reflection_database]: Deserializer#method.reflection_database
 pub struct Deserializer<'db> {
     database: &'db ReflectionDatabase<'db>,
+    skip: Option<fn(&str) -> bool>,
 }
 
 impl<'db> Deserializer<'db> {
@@ -56,13 +57,20 @@ impl<'db> Deserializer<'db> {
     pub fn new() -> Self {
         Self {
             database: rbx_reflection_database::get().unwrap(),
+            skip: None,
         }
     }
 
     /// Sets what reflection database for the deserializer to use.
     #[inline]
     pub fn reflection_database(self, database: &'db ReflectionDatabase<'db>) -> Self {
-        Self { database }
+        Self { database, ..self }
+    }
+
+    /// Leaves out properties whose name `skip` returns true for.
+    #[inline]
+    pub fn skip_properties(self, skip: fn(&str) -> bool) -> Self {
+        Self { skip: Some(skip), ..self }
     }
 
     /// Deserialize a binary model or place from the given stream using
