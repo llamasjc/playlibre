@@ -1868,6 +1868,8 @@ impl InstanceTree {
         copy.parent = None;
         copy.parent_locked = false;
         copy.destroyed = false;
+        // The logs know the copy under its own id, not yet in any of them.
+        copy.logged = [u64::MAX; 3];
         let new_id = self.alloc(copy);
         copies.insert(id, new_id);
         self.changes.push(Change::Created(new_id));
@@ -2653,6 +2655,21 @@ mod tests {
             tree.drain_changes(),
             vec![Change::PropertyChanged { id: p, property: Property::Position }]
         );
+    }
+
+    #[test]
+    fn a_copy_of_something_that_just_changed_is_logged_too() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let part = tree.create(ClassKind::Part, "Part").unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        tree.set(part, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+        let copy = tree.clone_subtree(part).unwrap();
+        tree.set_parent(copy, Some(ws)).unwrap();
+        tree.set(copy, Property::Anchored, PropertyValue::Bool(false)).unwrap();
+        assert!(tree.moved_since(0).1.contains(&copy));
+        assert!(tree.touched_since(0).1.contains(&copy));
+        assert!(tree.arranged_since(0).1.contains(&copy));
     }
 
     #[test]
