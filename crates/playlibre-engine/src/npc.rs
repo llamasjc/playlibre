@@ -151,8 +151,7 @@ impl Npcs {
                 continue;
             }
             let Some(pos) = tree.get_vec3(part, Property::Position) else { continue };
-            let turn =
-                Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
+            let turn = tree.turn(part);
             walk.target = pos + turn.apply(local);
         }
     }

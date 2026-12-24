@@ -18,7 +18,7 @@ use bevy::render::uniform::{ComponentUniforms, DynamicUniformIndex, UniformCompo
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
-use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
+use playlibre_instance::{ClassKind, InstanceTree, Property};
 
 use crate::view::{CameraRig, EngineState};
 
@@ -32,10 +32,7 @@ pub fn rays_look(tree: &InstanceTree) -> Option<RaysLook> {
     let lighting = tree.service(ClassKind::Lighting);
     let ws = tree.workspace();
     let camera = tree.find_first_child_of_class(ws, ClassKind::Camera).ok().flatten();
-    let number = |id, key: &str, default: f32| match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n as f32,
-        _ => default,
-    };
+    let number = |id, key: &str, default: f32| tree.extra_finite(id, key).map_or(default, |n| n as f32);
     let id = [lighting, camera]
         .into_iter()
         .flatten()
@@ -43,7 +40,7 @@ pub fn rays_look(tree: &InstanceTree) -> Option<RaysLook> {
         .find(|c| {
             tree.class(*c) == Ok(ClassKind::SunRaysEffect)
                 && tree.get_bool(*c, Property::Enabled) != Some(false)
-                && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
+                && tree.extra_bool(*c, "Enabled") != Some(false)
         })?;
     let look = RaysLook {
         intensity: number(id, "Intensity", 0.25).clamp(0.0, 1.0),
@@ -245,6 +242,8 @@ fn rays(
 
 #[cfg(test)]
 mod tests {
+    use playlibre_instance::PropertyValue;
+
     use super::*;
 
     #[test]

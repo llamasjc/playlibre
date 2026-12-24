@@ -151,27 +151,6 @@ pub fn keep_in_place(tree: &mut InstanceTree, joint: InstanceId) {
     let _ = tree.set(joint, Property::C1Orientation, PropertyValue::Vec3(Vec3::ZERO));
 }
 
-/// Turns each motor towards its DesiredAngle and puts the parts that welds
-/// and motors hold at the place their C0 and C1 give, working out from
-/// each assembly's root (which physics moves) so the root itself stays put.
-/// Returns the eyes and hats it then put back on those bodies' heads.
-pub fn pose_joints(tree: &mut InstanceTree, dt: f32) -> Vec<InstanceId> {
-    pose_joints_of(tree, dt, &|_| true).1
-}
-
-/// [`pose_joints`] for the parts `ours` says this computer moves. Returns
-/// the parts of ours that joints hold (to a part of ours or of someone
-/// else's): those go where the joint puts them, not where physics would.
-/// Then, as [`pose_joints`] does, the eyes and hats put on heads.
-pub fn pose_joints_of(
-    tree: &mut InstanceTree,
-    dt: f32,
-    ours: &dyn Fn(InstanceId) -> bool,
-) -> (Vec<InstanceId>, Vec<InstanceId>) {
-    let ws = tree.workspace();
-    Joints::find(tree, ws).pose(tree, dt, ours)
-}
-
 /// Whether it is on, its parts, its name's kind, and the model whose body it might be in.
 type JointKey = (bool, Option<InstanceId>, Option<InstanceId>, u8, Option<InstanceId>);
 
@@ -602,11 +581,6 @@ impl Welds {
     /// Works out the assemblies, notes where each carried part sits on its
     /// root, and tells physics which parts to hold still and which pairs
     /// to let pass through each other.
-    pub fn before_physics(&mut self, tree: &InstanceTree, physics: &mut Physics) {
-        self.before_physics_with(tree, physics, &assemblies(tree).into());
-    }
-
-    /// [`before_physics`](Self::before_physics) with the assemblies already worked out.
     pub fn before_physics_with(
         &mut self,
         tree: &InstanceTree,
@@ -920,7 +894,7 @@ mod tests {
             assert_eq!(groups.to_vec(), assemblies(&tree), "step {step}");
             kept.before_physics_with(&tree, &mut physics, &groups);
             let mut fresh = Welds::default();
-            fresh.before_physics(&tree, &mut Physics::default());
+            fresh.before_physics_with(&tree, &mut Physics::default(), &assemblies(&tree).into());
             let roots = |w: &Welds| {
                 let mut all: Vec<_> = w.carried.iter().map(|(p, c)| (*p, c.root)).collect();
                 all.sort();

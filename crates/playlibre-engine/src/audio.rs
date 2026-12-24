@@ -6,20 +6,14 @@
 use std::collections::HashMap;
 
 use bevy::prelude::Vec3;
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 use playlibre_script::reflection::{default_number, enum_item};
 
 use crate::sound_effects::Effect;
 use crate::sounds::SoundState;
+use crate::video::text;
 
 const DEEPEST: usize = 32;
-
-pub(crate) fn class_of(tree: &InstanceTree, id: InstanceId) -> Option<String> {
-    match tree.get(id, Property::OtherClass) {
-        Ok(PropertyValue::String(c)) => Some(c),
-        _ => None,
-    }
-}
 
 fn number(tree: &InstanceTree, class: &str, id: InstanceId, key: &str) -> f32 {
     match tree.get_extra(id, key) {
@@ -31,13 +25,6 @@ fn number(tree: &InstanceTree, class: &str, id: InstanceId, key: &str) -> f32 {
 
 fn flag(tree: &InstanceTree, class: &str, id: InstanceId, key: &str) -> bool {
     number(tree, class, id, key) != 0.0
-}
-
-fn text(tree: &InstanceTree, id: InstanceId, key: &str) -> String {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::String(s))) => s,
-        _ => String::new(),
-    }
 }
 
 fn link(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<InstanceId> {
@@ -89,8 +76,7 @@ fn place(tree: &InstanceTree, id: InstanceId, camera: Option<Vec3>) -> Option<(V
         ClassKind::Attachment => crate::movers::attachment_world(tree, at).map(|(p, _)| (to_bevy(p), None)),
         c if c.is_physical() => {
             let pos = tree.get_vec3(at, Property::Position)?;
-            let rot =
-                Rotation::from_orientation(tree.get_vec3(at, Property::Orientation).unwrap_or_default());
+            let rot = tree.turn(at);
             let look = rot.apply(playlibre_instance::Vec3::new(0.0, 0.0, -1.0));
             Some((to_bevy(pos), Some(to_bevy(look))))
         }
@@ -318,10 +304,7 @@ pub fn audible_players(
         graph.walk(id, Path { gain: 1.0, effects: Vec::new(), at: None }, 0, &mut best);
         let Some(path) = best else { continue };
         let volume = number(tree, class, id, "Volume").clamp(0.0, 3.0) * path.gain;
-        let from = match tree.get_extra(id, "playlibre.from") {
-            Ok(Some(PropertyValue::Number(n))) if n.is_finite() && n > 0.0 => n as f32,
-            _ => 0.0,
-        };
+        let from = tree.extra_finite(id, "playlibre.from").filter(|n| *n > 0.0).map_or(0.0, |n| n as f32);
         out.push((
             id,
             SoundState {
@@ -340,5 +323,5 @@ pub fn audible_players(
 
 /// Whether `id` is an audio player (rather than a sound).
 pub fn is_player(tree: &InstanceTree, id: InstanceId) -> bool {
-    class_of(tree, id).as_deref() == Some("AudioPlayer")
+    tree.get_str(id, Property::OtherClass) == Some("AudioPlayer")
 }

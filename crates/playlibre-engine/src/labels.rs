@@ -5,7 +5,7 @@
 
 use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use playlibre_instance::geometry::raycast_close;
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, Vec3};
 
 /// The usual display distance, in studs.
 const USUAL_DISTANCE: f64 = 100.0;
@@ -37,17 +37,11 @@ const NO_OCCLUSION: f64 = 0.0;
 const ENEMY_OCCLUSION: f64 = 1.0;
 
 fn number(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<f64> {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n),
-        _ => None,
-    }
+    tree.extra_number(id, key)
 }
 
 fn text(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<String> {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::String(s))) if !s.is_empty() => Some(s),
-        _ => None,
-    }
+    tree.extra_text(id, key).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 /// The viewing player's name and health display distances (theirs, or

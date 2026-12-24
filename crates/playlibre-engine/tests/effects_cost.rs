@@ -19,11 +19,9 @@ use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
+use common::{DT, env, resident_mib};
 
 fn v(x: f32, y: f32, z: f32) -> PropertyValue {
     PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z))
@@ -141,12 +139,6 @@ fn map() -> InstanceTree {
         tree.set(link, Property::Attachment1, PropertyValue::Ref(Some(b))).unwrap();
     }
     tree
-}
-
-fn resident_mib() -> f64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-    let pages: f64 = statm.split_whitespace().nth(1).and_then(|p| p.parse().ok()).unwrap_or(0.0);
-    pages * 4096.0 / (1024.0 * 1024.0)
 }
 
 #[test]

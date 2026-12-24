@@ -2,19 +2,12 @@
 
 use playlibre_engine::session::{RESPAWN_DELAY, start_on};
 use playlibre_engine::{CharacterInput, LogLevel};
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3};
 use playlibre_script::UserInput;
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn part(tree: &mut InstanceTree, class: ClassKind, name: &str, pos: Vec3, size: Vec3) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(tree.workspace())).unwrap();
-    tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
-    tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
-    tree.set(id, Property::Anchored, PropertyValue::Bool(true)).unwrap();
-    id
-}
+use common::{DT, part_of};
 
 fn script(tree: &mut InstanceTree, name: &str, source: &str) {
     let id = tree.create(ClassKind::Script, name).unwrap();
@@ -24,8 +17,8 @@ fn script(tree: &mut InstanceTree, name: &str, source: &str) {
 
 fn world() -> InstanceTree {
     let mut tree = InstanceTree::new();
-    part(&mut tree, ClassKind::Part, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(100.0, 1.0, 100.0));
-    let spawn = part(
+    part_of(&mut tree, ClassKind::Part, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(100.0, 1.0, 100.0));
+    let spawn = part_of(
         &mut tree,
         ClassKind::SpawnLocation,
         "Spawn",
@@ -69,7 +62,7 @@ fn character_spawns_on_the_spawn_and_walks() {
 fn holding_jump_against_a_steep_wall_does_not_climb_it() {
     let mut tree = world();
     let wall =
-        part(&mut tree, ClassKind::Part, "Wall", Vec3::new(20.0, 0.0, 0.0), Vec3::new(4.0, 200.0, 40.0));
+        part_of(&mut tree, ClassKind::Part, "Wall", Vec3::new(20.0, 0.0, 0.0), Vec3::new(4.0, 200.0, 40.0));
     tree.set(wall, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, 0.0, -20.0))).unwrap();
     let mut session = start_on(tree, true).unwrap();
     let character = session.character().unwrap();
@@ -87,7 +80,7 @@ fn holding_jump_against_a_steep_wall_does_not_climb_it() {
 #[test]
 fn kill_brick_kills_and_the_character_respawns() {
     let mut tree = world();
-    part(&mut tree, ClassKind::Part, "Lava", Vec3::new(10.0, 0.5, 0.0), Vec3::new(4.0, 1.0, 4.0));
+    part_of(&mut tree, ClassKind::Part, "Lava", Vec3::new(10.0, 0.5, 0.0), Vec3::new(4.0, 1.0, 4.0));
     script(
         &mut tree,
         "KillBrick",
@@ -138,7 +131,7 @@ fn script_errors_reach_the_log() {
 #[test]
 fn players_join_get_leaderstats_and_respawn() {
     let mut tree = world();
-    part(&mut tree, ClassKind::Part, "Lava", Vec3::new(30.0, 0.5, 0.0), Vec3::new(4.0, 1.0, 4.0));
+    part_of(&mut tree, ClassKind::Part, "Lava", Vec3::new(30.0, 0.5, 0.0), Vec3::new(4.0, 1.0, 4.0));
     script(
         &mut tree,
         "Stats",
@@ -160,7 +153,7 @@ fn players_join_get_leaderstats_and_respawn() {
     );
     let mut session = start_on(tree, true).unwrap();
     let tree = session.runtime().tree().clone();
-    let player = session.player().unwrap();
+    let player = session.local_player().unwrap();
     let first = session.character().unwrap();
     assert_eq!(tree.borrow().get_ref(player, Property::Character), Some(first.model));
 
@@ -201,10 +194,10 @@ fn guis_are_copied_and_parts_can_be_clicked() {
         end)
     "#;
     tree.set(local, Property::Source, PropertyValue::String(source.into())).unwrap();
-    let button = part(&mut tree, ClassKind::Part, "Button", Vec3::new(4.0, 1.0, 0.0), Vec3::ONE);
+    let button = part_of(&mut tree, ClassKind::Part, "Button", Vec3::new(4.0, 1.0, 0.0), Vec3::ONE);
     let detector = tree.create(ClassKind::ClickDetector, "ClickDetector").unwrap();
     tree.set_parent(detector, Some(button)).unwrap();
-    let far = part(&mut tree, ClassKind::Part, "Far", Vec3::new(90.0, 1.0, 0.0), Vec3::ONE);
+    let far = part_of(&mut tree, ClassKind::Part, "Far", Vec3::new(90.0, 1.0, 0.0), Vec3::ONE);
     let far_detector = tree.create(ClassKind::ClickDetector, "ClickDetector").unwrap();
     tree.set_parent(far_detector, Some(far)).unwrap();
 
@@ -239,7 +232,8 @@ fn a_click_detector_in_a_model_clicks_its_parts() {
     let mut tree = world();
     let machine = tree.create(ClassKind::Model, "Machine").unwrap();
     tree.set_parent(machine, Some(tree.workspace())).unwrap();
-    let body = part(&mut tree, ClassKind::Part, "Body", Vec3::new(6.0, 3.0, 0.0), Vec3::new(4.0, 6.0, 4.0));
+    let body =
+        part_of(&mut tree, ClassKind::Part, "Body", Vec3::new(6.0, 3.0, 0.0), Vec3::new(4.0, 6.0, 4.0));
     tree.set_parent(body, Some(machine)).unwrap();
     let detector = tree.create(ClassKind::ClickDetector, "ClickDetector").unwrap();
     tree.set_parent(detector, Some(machine)).unwrap();
@@ -264,7 +258,7 @@ fn a_click_detector_in_a_model_clicks_its_parts() {
 fn launch_pads_explosions_and_the_camera() {
     let mut tree = world();
     let crate_id =
-        part(&mut tree, ClassKind::Part, "Crate", Vec3::new(20.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+        part_of(&mut tree, ClassKind::Part, "Crate", Vec3::new(20.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
     tree.set(crate_id, Property::Anchored, PropertyValue::Bool(false)).unwrap();
     script(
         &mut tree,
@@ -311,7 +305,7 @@ fn launch_pads_explosions_and_the_camera() {
 fn npcs_walk_where_they_are_sent_and_teams_pick_spawns() {
     let mut tree = world();
     // A second spawn for the red team, away from the neutral one.
-    let red_spawn = part(
+    let red_spawn = part_of(
         &mut tree,
         ClassKind::SpawnLocation,
         "RedSpawn",
@@ -811,7 +805,7 @@ fn starter_player_sets_speeds_and_the_fall_height_is_the_workspaces() {
     tree.set(starter, Property::CharacterJumpPower, PropertyValue::Number(80.0)).unwrap();
     let ws = tree.workspace();
     tree.set(ws, Property::FallenPartsDestroyHeight, PropertyValue::Number(-20.0)).unwrap();
-    let rock = part(&mut tree, ClassKind::Part, "Rock", Vec3::new(200.0, -15.0, 0.0), Vec3::ONE);
+    let rock = part_of(&mut tree, ClassKind::Part, "Rock", Vec3::new(200.0, -15.0, 0.0), Vec3::ONE);
     tree.set(rock, Property::Anchored, PropertyValue::Bool(false)).unwrap();
     let mut session = start_on(tree, true).unwrap();
     let character = session.character().unwrap();
@@ -1012,7 +1006,8 @@ fn pressing_on_a_gui_object_fires_its_input_events() {
 #[test]
 fn sounds_play_stop_and_end() {
     let mut tree = world();
-    let bell = part(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    let bell =
+        part_of(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
     let ding = tree.create(ClassKind::Sound, "Ding").unwrap();
     tree.set(ding, Property::SoundId, PropertyValue::String("playlibre://chime".into())).unwrap();
     tree.set_parent(ding, Some(bell)).unwrap();
@@ -1140,7 +1135,8 @@ fn sounds_in_the_sound_service_play_everywhere() {
 #[test]
 fn sound_effects_reach_the_renderer() {
     let mut tree = world();
-    let bell = part(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    let bell =
+        part_of(&mut tree, ClassKind::Part, "Bell", Vec3::new(0.0, 5.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
     let ding = tree.create(ClassKind::Sound, "Ding").unwrap();
     tree.set(ding, Property::SoundId, PropertyValue::String("playlibre://chime".into())).unwrap();
     tree.set_parent(ding, Some(bell)).unwrap();
@@ -1314,8 +1310,9 @@ fn characters_have_r6_joints_that_scripts_can_turn() {
 #[test]
 fn each_key_uses_the_nearest_prompt_for_that_key() {
     let mut tree = world();
-    let near = part(&mut tree, ClassKind::Part, "Near", Vec3::new(3.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
-    let far = part(&mut tree, ClassKind::Part, "Far", Vec3::new(-6.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let near =
+        part_of(&mut tree, ClassKind::Part, "Near", Vec3::new(3.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let far = part_of(&mut tree, ClassKind::Part, "Far", Vec3::new(-6.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
     for (on, name) in [(near, "E"), (far, "H")] {
         let p = tree.create(ClassKind::ProximityPrompt, name).unwrap();
         tree.set_parent(p, Some(on)).unwrap();

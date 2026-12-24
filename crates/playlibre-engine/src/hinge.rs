@@ -28,8 +28,7 @@
 use bevy::platform::collections::HashMap;
 
 use playlibre_instance::{
-    ActuatorType, CFrame, ClassKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue, Rotation,
-    Vec3,
+    ActuatorType, CFrame, ClassKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue, Vec3,
 };
 use playlibre_script::names;
 
@@ -54,7 +53,7 @@ fn report(tree: &mut InstanceTree, id: InstanceId, p: Property, name: &str, valu
         if tree.get_number(id, p) != Some(value) {
             let _ = tree.set(id, p, PropertyValue::Number(value));
         }
-    } else if !matches!(tree.get_extra(id, name), Ok(Some(PropertyValue::Number(n))) if n == value) {
+    } else if tree.extra_number(id, name) != Some(value) {
         let _ = tree.set_extra(id, name, Some(PropertyValue::Number(value)));
     }
 }
@@ -66,17 +65,6 @@ pub(crate) fn slid(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> Optio
     Some((f1.pos - f0.pos).dot(f0.rot.x))
 }
 
-fn pose(tree: &InstanceTree, part: InstanceId) -> Option<(Vec3, Vec3)> {
-    Some((
-        tree.get_vec3(part, Property::Position)?,
-        tree.get_vec3(part, Property::Orientation).unwrap_or_default(),
-    ))
-}
-
-fn cframe(pose: (Vec3, Vec3)) -> CFrame {
-    CFrame::new(pose.0, Rotation::from_orientation(pose.1))
-}
-
 /// An attachment's frame in its part's space, and the part it's on.
 pub fn attachment_local(tree: &InstanceTree, attachment: InstanceId) -> Option<(CFrame, InstanceId)> {
     if tree.class(attachment).ok()? != ClassKind::Attachment || tree.is_destroyed(attachment).ok()? {
@@ -86,17 +74,15 @@ pub fn attachment_local(tree: &InstanceTree, attachment: InstanceId) -> Option<(
     if !tree.class(part).ok()?.is_physical() {
         return None;
     }
-    let local = CFrame::new(
-        tree.get_vec3(attachment, Property::Position).unwrap_or_default(),
-        Rotation::from_orientation(tree.get_vec3(attachment, Property::Orientation).unwrap_or_default()),
-    );
+    let local =
+        CFrame::new(tree.get_vec3(attachment, Property::Position).unwrap_or_default(), tree.turn(attachment));
     Some((local, part))
 }
 
 /// An attachment's frame in the world, and the part it's on.
 pub fn attachment_frame(tree: &InstanceTree, attachment: InstanceId) -> Option<(CFrame, InstanceId)> {
     let (local, part) = attachment_local(tree, attachment)?;
-    Some((cframe(pose(tree, part)?) * local, part))
+    Some((tree.part_cframe(part)? * local, part))
 }
 
 /// A frame as a position and rotation, for the physics engine.
@@ -125,13 +111,12 @@ fn number(tree: &InstanceTree, id: InstanceId, p: Property) -> f32 {
 /// from `LowerAngle` to `UpperAngle` degrees, 45 either way unless set.
 fn hinge_limits(tree: &InstanceTree, hinge: InstanceId) -> Option<(f32, f32)> {
     use names::constraint as names;
-    let enabled = matches!(tree.get_extra(hinge, names::LIMITS_ENABLED), Ok(Some(PropertyValue::Bool(true))));
+    let enabled = tree.extra_bool(hinge, names::LIMITS_ENABLED) == Some(true);
     if !enabled {
         return None;
     }
-    let degrees = |key: &str, default: f32| match tree.get_extra(hinge, key) {
-        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(-180.0, 180.0),
-        _ => default,
+    let degrees = |key: &str, default: f32| {
+        tree.extra_number(hinge, key).map_or(default, |n| (n as f32).clamp(-180.0, 180.0))
     };
     let lo = degrees(names::LOWER_ANGLE, -45.0).to_radians();
     let hi = degrees(names::UPPER_ANGLE, 45.0).to_radians();
@@ -142,10 +127,9 @@ fn hinge_limits(tree: &InstanceTree, hinge: InstanceId) -> Option<(f32, f32)> {
 /// how far it can twist about it.
 fn ball_limits(tree: &InstanceTree, ball: InstanceId) -> (Option<f32>, Option<(f32, f32)>) {
     use names::constraint as names;
-    let on = |key: &str| matches!(tree.get_extra(ball, key), Ok(Some(PropertyValue::Bool(true))));
-    let degrees = |key: &str, default: f32| match tree.get_extra(ball, key) {
-        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(-180.0, 180.0),
-        _ => default,
+    let on = |key: &str| tree.extra_bool(ball, key) == Some(true);
+    let degrees = |key: &str, default: f32| {
+        tree.extra_number(ball, key).map_or(default, |n| (n as f32).clamp(-180.0, 180.0))
     };
     let cone = on(names::LIMITS_ENABLED).then(|| degrees(names::UPPER_ANGLE, 45.0).abs().to_radians());
     let twist = on(names::TWIST_LIMITS_ENABLED).then(|| {
@@ -161,10 +145,6 @@ pub(crate) fn angle_of(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> O
     let (f0, _) = attachment_frame(tree, a0)?;
     let (f1, _) = attachment_frame(tree, a1)?;
     Some(angle_between(&f0, &f1))
-}
-
-fn frame_axis(tree: &InstanceTree, part: InstanceId) -> Rotation {
-    Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default())
 }
 
 impl Hinges {
@@ -209,7 +189,7 @@ impl Hinges {
                     let most =
                         crate::kept_joints::kept_number(tree, hinge, "MotorMaxAcceleration", f32::INFINITY);
                     if most.is_finite() {
-                        let axis = (frame_axis(tree, p0) * l0.rot).x;
+                        let axis = (tree.turn(p0) * l0.rot).x;
                         let spin = |p| physics.angular_velocity(welds.root_for(p));
                         let now = (spin(p1) - spin(p0)).dot(axis);
                         let step = most.abs() * dt;

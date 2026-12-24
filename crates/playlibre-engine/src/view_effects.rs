@@ -113,16 +113,14 @@ fn grading_effect(tree: &InstanceTree) -> Option<InstanceId> {
         .flat_map(|holder| tree.children(holder).map(|c| c.to_vec()).unwrap_or_default())
         .find(|c| {
             matches!(tree.get(*c, Property::OtherClass), Ok(PropertyValue::String(n)) if n == "ColorGradingEffect")
-                && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
+                && tree.extra_bool(*c, "Enabled") != Some(false)
         })
 }
 
 /// The tone mapping the tree asks for: Retro on a ColorGradingEffect is
 /// the older, harsher look.
 pub fn tonemapping(tree: &InstanceTree) -> Tonemapping {
-    let retro = grading_effect(tree).is_some_and(
-        |id| matches!(tree.get_extra(id, "TonemapperPreset"), Ok(Some(PropertyValue::Number(n))) if n == 1.0),
-    );
+    let retro = grading_effect(tree).is_some_and(|id| tree.extra_number(id, "TonemapperPreset") == Some(1.0));
     if retro { Tonemapping::ReinhardLuminance } else { Tonemapping::AcesFitted }
 }
 
@@ -192,10 +190,7 @@ pub fn grading(tree: &InstanceTree) -> ColorGrading {
 }
 
 fn kept_effects(tree: &InstanceTree, class: ClassKind) -> Vec<InstanceId> {
-    effects(tree, class)
-        .into_iter()
-        .filter(|id| !matches!(tree.get_extra(*id, "Enabled"), Ok(Some(PropertyValue::Bool(false)))))
-        .collect()
+    effects(tree, class).into_iter().filter(|id| tree.extra_bool(*id, "Enabled") != Some(false)).collect()
 }
 
 /// How many pixels wide full blur is, in a view 1080 pixels high.
@@ -402,10 +397,7 @@ pub struct Adornment {
 }
 
 fn kept_number(tree: &InstanceTree, id: InstanceId, key: &str, default: f32) -> f32 {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) => n as f32,
-        _ => default,
-    }
+    tree.extra_number(id, key).map_or(default, |n| n as f32)
 }
 
 fn kept_vec3(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<playlibre_instance::Vec3> {
@@ -449,7 +441,7 @@ pub fn handle_adornments(tree: &InstanceTree) -> Vec<Adornment> {
             },
             _ => continue,
         };
-        if matches!(tree.get_extra(id, "Visible"), Ok(Some(PropertyValue::Bool(false)))) {
+        if tree.extra_bool(id, "Visible") == Some(false) {
             continue;
         }
         let Ok(Some(PropertyValue::Ref(Some(part)))) = tree.get_extra(id, "playlibre.adornee") else {
@@ -653,15 +645,10 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
             continue;
         };
         let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
-        let kept = |name, d: f32| match tree.get_extra(id, name) {
-            Ok(Some(PropertyValue::Number(v))) if v.is_finite() => v as f32,
-            _ => d,
-        };
+        let kept = |name, d: f32| tree.extra_finite(id, name).map_or(d, |v| v as f32);
         let (width0, width1) = (n(Property::Width0, 1.0).max(0.0), n(Property::Width1, 1.0).max(0.0));
-        let texture = match tree.get_extra(id, "Texture") {
-            Ok(Some(PropertyValue::String(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
-            _ => None,
-        };
+        let texture =
+            tree.extra_text(id, "Texture").map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
         let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
         let transparency = n(Property::Transparency, 0.0).clamp(0.0, 1.0);
         let glow = n(Property::LightEmission, 0.0).clamp(0.0, 1.0);
@@ -821,10 +808,7 @@ impl Air {
         let n = |p, d: f64| tree.get_number(atmosphere, p).unwrap_or(d) as f32;
         let grey = playlibre_instance::Color3::new(0.78, 0.78, 0.78);
         let colour = tree.get_color(atmosphere, Property::Color).unwrap_or(grey);
-        let kept = |name: &str| match tree.get_extra(atmosphere, name) {
-            Ok(Some(PropertyValue::Number(n))) => n as f32,
-            _ => 0.0,
-        };
+        let kept = |name: &str| tree.extra_number(atmosphere, name).map_or(0.0, |n| n as f32);
         Self {
             colour,
             decay: match tree.get_extra(atmosphere, "Decay") {
@@ -1342,10 +1326,7 @@ pub struct TrailLook {
 
 pub fn trail_look(tree: &InstanceTree, id: InstanceId) -> TrailLook {
     let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
-    let kept = |name, d: f32| match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(v))) if v.is_finite() => v as f32,
-        _ => d,
-    };
+    let kept = |name, d: f32| tree.extra_finite(id, name).map_or(d, |v| v as f32);
     let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
     TrailLook {
         lifetime: n(Property::TrailLifetime, 2.0).max(0.01),
@@ -1357,13 +1338,10 @@ pub fn trail_look(tree: &InstanceTree, id: InstanceId) -> TrailLook {
         width: crate::effects::number_curve(tree, id, "WidthScale", 1.0),
         brightness: crate::effects::brightness(tree, id),
         additive: n(Property::LightEmission, 0.0) >= 0.5,
-        face_camera: matches!(tree.get_extra(id, "FaceCamera"), Ok(Some(PropertyValue::Bool(true)))),
+        face_camera: tree.extra_bool(id, "FaceCamera") == Some(true),
         min_length: kept("MinLength", 0.1).max(0.0),
         max_length: kept("MaxLength", 0.0).max(0.0),
-        texture: match tree.get_extra(id, "Texture") {
-            Ok(Some(PropertyValue::String(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
-            _ => None,
-        },
+        texture: tree.extra_text(id, "Texture").map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned),
         texture_length: kept("TextureLength", 1.0).max(1e-3),
         texture_mode: match kept("TextureMode", 0.0) as i64 {
             1 => BeamTextureMode::Wrap,

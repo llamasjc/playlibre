@@ -527,10 +527,6 @@ impl PlaySession {
         self.killcam.is_some()
     }
 
-    pub fn skip_killcam(&mut self) {
-        self.killcam = None;
-    }
-
     /// The session being drawn: a killcam while one plays.
     pub fn shown(&self) -> &PlaySession {
         self.killcam.as_deref().unwrap_or(self)
@@ -554,7 +550,7 @@ impl PlaySession {
                 self.killcam = None;
             }
         }
-        let me = self.player();
+        let me = self.local_player();
         let character = self.character();
         let Some(recorder) = &mut self.recorder else { return };
         recorder.me = me;
@@ -823,10 +819,10 @@ mod tests {
         };
         run(&mut host, &mut guest, 240);
         assert!(guest.character().is_some(), "the guest never got a character");
-        let (me, them) = (host.player().unwrap(), {
+        let (me, them) = (host.local_player().unwrap(), {
             let t = host_tree.borrow();
             let players = t.service(ClassKind::Players).unwrap();
-            t.children(players).unwrap().iter().copied().find(|p| Some(*p) != host.player()).unwrap()
+            t.children(players).unwrap().iter().copied().find(|p| Some(*p) != host.local_player()).unwrap()
         });
         {
             let mut t = host_tree.borrow_mut();

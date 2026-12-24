@@ -24,9 +24,7 @@
 //! stay steady.
 
 use playlibre_instance::physical::Assembly;
-use playlibre_instance::{
-    CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3,
-};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 use playlibre_script::names;
 
 use crate::hinge::{attachment_local, frame};
@@ -42,10 +40,9 @@ pub fn attachment_world(tree: &InstanceTree, attachment: InstanceId) -> Option<(
     if !tree.class(part).ok()?.is_physical() {
         return None;
     }
-    let pos = tree.get_vec3(part, Property::Position)?;
-    let rot = Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
+    let at = tree.part_cframe(part)?;
     let offset = tree.get_vec3(attachment, Property::Position).unwrap_or_default();
-    Some((CFrame::new(pos, rot).point_to_world(offset), part))
+    Some((at.point_to_world(offset), part))
 }
 
 /// One end of a constraint: the assembly it moves and how heavy that is.
@@ -347,7 +344,7 @@ fn as_joint(
 
 /// Applies every enabled mover and constraint in the workspace, and
 /// returns the ropes and springs to hand physics as joints. Call after
-/// [`Welds::before_physics`] and before [`Physics::step`].
+/// [`Welds::before_physics_with`] and before [`Physics::step`].
 pub fn apply(
     tree: &InstanceTree,
     welds: &Welds,

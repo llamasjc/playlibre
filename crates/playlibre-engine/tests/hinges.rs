@@ -6,16 +6,9 @@ use playlibre_instance::{
     ActuatorType, ClassKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue, Vec3,
 };
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn part(tree: &mut InstanceTree, name: &str, pos: Vec3, size: Vec3, anchored: bool) -> InstanceId {
-    let id = tree.create(ClassKind::Part, name).unwrap();
-    tree.set_parent(id, Some(tree.workspace())).unwrap();
-    tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
-    tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
-    tree.set(id, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
-    id
-}
+use common::{DT, part};
 
 /// An attachment whose X axis points along world Z (when its part isn't turned).
 fn attach(tree: &mut InstanceTree, part: InstanceId, offset: Vec3) -> InstanceId {

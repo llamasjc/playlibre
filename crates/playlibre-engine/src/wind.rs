@@ -16,8 +16,5 @@ pub fn global_wind(tree: &InstanceTree) -> playlibre_instance::Vec3 {
 }
 
 pub fn air_density(tree: &InstanceTree) -> f32 {
-    match tree.get_extra(tree.workspace(), "AirDensity") {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => (n as f32).clamp(0.0, 1.0),
-        _ => AIR_DENSITY,
-    }
+    tree.extra_finite(tree.workspace(), "AirDensity").map_or(AIR_DENSITY, |n| (n as f32).clamp(0.0, 1.0))
 }

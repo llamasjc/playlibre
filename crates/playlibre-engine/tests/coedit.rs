@@ -4,11 +4,9 @@
 use playlibre_engine::coedit::CoEdit;
 use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
-fn add(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(parent)).unwrap();
-    id
-}
+mod common;
+
+use common::add;
 
 fn named(tree: &InstanceTree, parent: InstanceId, name: &str) -> Option<InstanceId> {
     tree.find_first_child(parent, name).ok().flatten()

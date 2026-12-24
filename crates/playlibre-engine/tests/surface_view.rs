@@ -8,7 +8,6 @@
 //!
 //! `SV_SHOT=view.png` also saves what the view drew.
 
-use std::io::Write;
 use std::time::Duration;
 
 use bevy::camera::RenderTarget;
@@ -19,41 +18,9 @@ use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, PartLink, PartSurface, RenderPlugin};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
-/// A PNG of `side` by `side` pixels, made from `pixel`.
-fn png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        out.extend((data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend(kind);
-        out.extend(data);
-        let mut crc = !0u32;
-        for b in &out[start..] {
-            crc ^= u32::from(*b);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-            }
-        }
-        out.extend((!crc).to_be_bytes());
-    }
-    let mut raw = Vec::new();
-    for y in 0..side {
-        raw.push(0);
-        for x in 0..side {
-            raw.extend(pixel(x, y));
-        }
-    }
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    z.write_all(&raw).unwrap();
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(side.to_be_bytes());
-    header.extend(side.to_be_bytes());
-    header.extend([8, 6, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &header);
-    chunk(&mut out, b"IDAT", &z.finish().unwrap());
-    chunk(&mut out, b"IEND", &[]);
-    out
-}
+mod common;
+
+use common::png;
 
 /// A ball as an .obj file, with picture positions.
 fn ball_obj() -> String {

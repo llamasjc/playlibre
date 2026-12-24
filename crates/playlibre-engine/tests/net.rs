@@ -10,19 +10,11 @@ use playlibre_instance::{
     Rotation, StreamOutBehavior, Vec3,
 };
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
+
+use common::{DT, add, code};
+
 const AXES: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
-
-fn add(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(parent)).unwrap();
-    id
-}
-
-fn code(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str, source: &str) {
-    let id = add(tree, class, parent, name);
-    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
-}
 
 fn block(tree: &mut InstanceTree, name: &str, pos: Vec3, size: Vec3) -> InstanceId {
     let ws = tree.workspace();
@@ -152,7 +144,7 @@ fn a_joined_player_sees_the_world_and_plays_in_it() {
     assert!(find(&guest, |t| t.service(ClassKind::Players).unwrap(), "Player1").is_some());
     // Server code stays on the host.
     assert!(find(&guest, |t| t.service(ClassKind::ServerScriptService).unwrap(), "Game").is_none());
-    let guest_player = guest.player().unwrap();
+    let guest_player = guest.local_player().unwrap();
     assert_eq!(guest.runtime().tree().borrow().name(guest_player).unwrap(), "Bea");
 
     until(&mut host, &mut guest, CharacterInput::default(), |h, g| {

@@ -12,7 +12,6 @@
 //! fewer frames, `RC_SIZE=1280x720` draws that many pixels, `RC_LEVEL=1` draws at that graphics level, and `RC_NO_DECALS=1` or `RC_NO_MODELS=1` leaves those out, and `RC_PHONE=1` draws
 //! as a phone or tablet does (at level 5 unless `RC_LEVEL` says), `RC_EMPTY=1` draws only the floor, `RC_LAMPS=200` puts lamps in that many houses, `RC_PASSES=1` prints each render pass's time, and `RC_STAGES=1` prints the processor time of each drawing stage.
 
-use std::io::Write;
 use std::time::{Duration, Instant};
 
 use bevy::camera::RenderTarget;
@@ -23,41 +22,9 @@ use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, NormalId, Property, PropertyValue};
 
-/// A PNG of `side` by `side` pixels, made from `pixel`.
-fn png(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        out.extend((data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend(kind);
-        out.extend(data);
-        let mut crc = !0u32;
-        for b in &out[start..] {
-            crc ^= u32::from(*b);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-            }
-        }
-        out.extend((!crc).to_be_bytes());
-    }
-    let mut raw = Vec::new();
-    for y in 0..side {
-        raw.push(0);
-        for x in 0..side {
-            raw.extend(pixel(x, y));
-        }
-    }
-    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    z.write_all(&raw).unwrap();
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut header = Vec::new();
-    header.extend(side.to_be_bytes());
-    header.extend(side.to_be_bytes());
-    header.extend([8, 6, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &header);
-    chunk(&mut out, b"IDAT", &z.finish().unwrap());
-    chunk(&mut out, b"IEND", &[]);
-    out
-}
+mod common;
+
+use common::{png, resident_mib};
 
 /// A ball of about 2,000 triangles as an .obj file.
 fn ball_obj() -> String {
@@ -216,14 +183,6 @@ fn sway(engine: NonSend<EngineState>, time: Res<Time>, mut parts: Local<Option<V
         at.y = 5.0 + (time.elapsed_secs() * 2.0 + at.x).sin() * 3.0;
         tree.set(*part, Property::Position, PropertyValue::Vec3(at)).unwrap();
     }
-}
-
-/// The memory the process holds now, in MiB (the software renderer's
-/// "graphics memory" is in it too).
-fn resident_mib() -> f64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-    let pages: f64 = statm.split_whitespace().nth(1).and_then(|p| p.parse().ok()).unwrap_or(0.0);
-    pages * 4096.0 / (1024.0 * 1024.0)
 }
 
 #[test]
