@@ -1529,7 +1529,7 @@ impl PartMeshes {
     }
 
     /// The rough copies of `shape`'s mesh, and how many times its size away
-    /// each is drawn from: their outlines are then within half a pixel of
+    /// each is drawn from: their outlines are then within a pixel of
     /// round on a 1080p screen.
     fn rough(&self, shape: PartShape) -> &[(f32, Handle<Mesh>)] {
         match shape {
@@ -2162,10 +2162,10 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         cylinder: meshes.add(cylinder_mesh(24)),
         wedge: meshes.add(wedge_mesh()),
         balls: [
-            (30.0, meshes.add(Sphere::new(0.5).mesh().uv(12, 8))),
-            (60.0, meshes.add(Sphere::new(0.5).mesh().uv(8, 5))),
+            (15.0, meshes.add(Sphere::new(0.5).mesh().uv(12, 8))),
+            (30.0, meshes.add(Sphere::new(0.5).mesh().uv(8, 5))),
         ],
-        cylinders: [(60.0, meshes.add(cylinder_mesh(10)))],
+        cylinders: [(30.0, meshes.add(cylinder_mesh(10)))],
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
         clothes: crate::clothes::Shape::ALL.map(|s| meshes.add(clothes_mesh(s))),
     });
