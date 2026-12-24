@@ -2354,3 +2354,71 @@ fn a_joined_player_hears_the_hosts_sounds_and_groups() {
     assert!(state.playing);
     assert!((state.volume - 0.25).abs() < 1e-6, "{}", state.volume);
 }
+
+#[test]
+fn what_a_guests_event_changes_is_heard_while_others_move() {
+    let mut tree = game();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    code(
+        &mut tree,
+        ClassKind::Script,
+        sss,
+        "Mine",
+        r#"
+        local npc = Instance.new("Model")
+        npc.Name = "Walker"
+        local root = Instance.new("Part")
+        root.Name = "HumanoidRootPart"
+        root.Anchored = true
+        root.Parent = npc
+        Instance.new("Humanoid").Parent = npc
+        npc.Parent = workspace
+        game:GetService("RunService").Heartbeat:Connect(function(dt)
+            root.Position += Vector3.new(dt * 5, 0, 0)
+        end)
+        local lamp = workspace.Lamp
+        lamp:SetAttribute("Left", 40)
+        lamp:GetAttributeChangedSignal("Left"):Connect(function()
+            lamp.Size = Vector3.one * (1 + lamp:GetAttribute("Left"))
+            print("heard " .. lamp:GetAttribute("Left"))
+        end)
+        local mine = Instance.new("RemoteEvent")
+        mine.Name = "Mine"
+        mine.OnServerEvent:Connect(function()
+            lamp:SetAttribute("Left", lamp:GetAttribute("Left") - 1)
+        end)
+        mine.Parent = game.ReplicatedStorage
+        "#,
+    );
+    let starter = tree.service(ClassKind::StarterGui).unwrap();
+    let screen = add(&mut tree, ClassKind::ScreenGui, starter, "Miner");
+    code(
+        &mut tree,
+        ClassKind::LocalScript,
+        screen,
+        "Miner",
+        r#"
+        local mine = game.ReplicatedStorage:WaitForChild("Mine")
+        for _ = 1, 40 do
+            task.wait(0.05)
+            mine:FireServer()
+        end
+        "#,
+    );
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, false).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Miner")
+            .unwrap();
+    let ws = |t: &InstanceTree| t.workspace();
+    until(&mut host, &mut guest, CharacterInput::default(), |h, g| {
+        [h, g].into_iter().all(|s| {
+            let Some(lamp) = find(s, ws, "Lamp") else { return false };
+            let tree = s.runtime().tree().borrow();
+            tree.get_attribute(lamp, "Left") == Ok(Some(PropertyValue::Number(0.0)))
+                && tree.get_vec3(lamp, Property::Size) == Some(Vec3::new(1.0, 1.0, 1.0))
+        })
+    });
+    let heard = printed(&mut host).iter().filter(|l| l.starts_with("heard ")).count();
+    assert_eq!(heard, 40);
+}

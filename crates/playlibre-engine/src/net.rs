@@ -5515,13 +5515,10 @@ impl PlaySession {
         let Some(seen) = seen else { return act(self) };
         let tree = self.runtime.tree().clone();
         let skip = self.avatars[index].character.map(|c| c.model);
-        let undo = {
-            let mut t = tree.borrow_mut();
-            t.take_changes(&mut self.changes);
-            rewind.back_to(&mut t, seen, rewind.newest().unwrap_or_else(host_clock), skip)
-        };
+        let now = rewind.newest().unwrap_or_else(host_clock);
+        let undo = rewind.back_to(&mut tree.borrow_mut(), seen, now, skip);
         let out = act(self);
-        crate::rewind::Rewind::undo(&mut tree.borrow_mut(), undo, &mut self.changes);
+        crate::rewind::Rewind::undo(&mut tree.borrow_mut(), undo);
         out
     }
 

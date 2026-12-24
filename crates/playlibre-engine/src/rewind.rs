@@ -1,6 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
-use playlibre_instance::{Change, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
 pub const MOST_BACK: f64 = 0.5;
 const KEEP: f64 = 0.6;
@@ -118,7 +118,7 @@ impl Rewind {
             if was == then {
                 continue;
             }
-            put(tree, pose.part, then);
+            tree.without_changes(|tree| put(tree, pose.part, then));
             if let Some(set) = place(tree, pose.part) {
                 undo.moved.push((pose.part, was, set));
             }
@@ -126,24 +126,12 @@ impl Rewind {
         undo
     }
 
-    pub(crate) fn undo(tree: &mut InstanceTree, undo: Undo, changes: &mut Vec<Change>) {
-        if undo.moved.is_empty() {
-            return;
-        }
-        let mut quiet = HashSet::new();
+    pub(crate) fn undo(tree: &mut InstanceTree, undo: Undo) {
         for (part, was, set) in undo.moved {
             if place(tree, part) == Some(set) {
-                put(tree, part, was);
-                quiet.insert(part);
+                tree.without_changes(|tree| put(tree, part, was));
             }
         }
-        let mut fresh = Vec::new();
-        tree.take_changes(&mut fresh);
-        fresh.retain(|c| {
-            !matches!(c, Change::PropertyChanged { id, property: Property::Position | Property::Orientation }
-                if quiet.contains(id))
-        });
-        changes.extend(fresh);
     }
 }
 
@@ -180,14 +168,15 @@ mod tests {
             rewind.record(&tree, step as f64 / 60.0);
         }
         let now = 29.0 / 60.0;
-        let mut changes = Vec::new();
-        tree.take_changes(&mut changes);
-        changes.clear();
+        tree.clear_changes();
+        tree.set_attribute(root, "Left", Some(PropertyValue::Number(5.0))).unwrap();
         let undo = rewind.back_to(&mut tree, 10.5 / 60.0, now, None);
         assert!((x(&tree, root) - 10.5).abs() < 1e-3);
-        Rewind::undo(&mut tree, undo, &mut changes);
+        tree.set_attribute(root, "Left", Some(PropertyValue::Number(4.0))).unwrap();
+        Rewind::undo(&mut tree, undo);
         assert_eq!(x(&tree, root), 29.0);
-        assert!(changes.is_empty());
+        let left = playlibre_instance::Change::AttributeChanged { id: root, name: "Left".into() };
+        assert_eq!(tree.changes(), [left.clone(), left]);
     }
 
     #[test]
@@ -205,8 +194,7 @@ mod tests {
         let undo = rewind.back_to(&mut tree, 0.0, now, Some(me));
         assert_eq!(x(&tree, mine), 59.0);
         assert!((x(&tree, theirs) - (59.0 - MOST_BACK as f32 * 60.0)).abs() < 1e-2);
-        let mut changes = Vec::new();
-        Rewind::undo(&mut tree, undo, &mut changes);
+        Rewind::undo(&mut tree, undo);
         assert_eq!(x(&tree, theirs), 59.0);
     }
 
@@ -221,8 +209,7 @@ mod tests {
         }
         let undo = rewind.back_to(&mut tree, 2.0 / 60.0, 9.0 / 60.0, None);
         at(&mut tree, root, 100.0);
-        let mut changes = Vec::new();
-        Rewind::undo(&mut tree, undo, &mut changes);
+        Rewind::undo(&mut tree, undo);
         assert_eq!(x(&tree, root), 100.0);
     }
 

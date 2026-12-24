@@ -36,6 +36,9 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
   connection comes back, instead of leaving to an empty world.
 - **Multiplayer:** big games no longer load forever on a slow connection.
   A message over 1 MB that arrived in pieces was never read to its end.
+- **Multiplayer:** what a player's action changes on the server is heard by
+  the game's scripts even while other characters move, so a mined boulder
+  shrinks with every hit.
 - **Multiplayer:** a seat or kart is free again when the player in it
   leaves the game.
 - **Multiplayer:** welds, seats and values that point at something which

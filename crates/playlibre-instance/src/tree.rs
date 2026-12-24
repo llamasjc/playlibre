@@ -2412,6 +2412,13 @@ impl InstanceTree {
         self.changes.clear();
     }
 
+    /// Runs `edit` without recording the changes it makes.
+    pub fn without_changes(&mut self, edit: impl FnOnce(&mut Self)) {
+        let kept = self.changes.len();
+        edit(self);
+        self.changes.truncate(kept);
+    }
+
     /// Number of live slots (destroyed but unpurged instances included).
     pub fn len(&self) -> usize {
         self.held()
