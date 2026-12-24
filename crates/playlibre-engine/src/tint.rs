@@ -10,7 +10,6 @@ use crate::part_changes::{self, PartChanges};
 use crate::view::{MaterialTextures, PartAppearance, SharedMaterials, alpha_of, material_for};
 
 const TINTED: u32 = 1 << 24;
-const DRESSED: u32 = 3 << 24;
 const FADED: u32 = 4 << 24;
 
 /// How see-through all parts are for the material they share. Its alpha is 1,
@@ -49,16 +48,12 @@ pub(crate) fn material(look: &PartAppearance, textures: &MaterialTextures) -> St
     material
 }
 
-pub(crate) fn tag(look: &PartAppearance) -> MeshTag {
+fn tag(look: &PartAppearance) -> MeshTag {
     if faded(look) {
         return MeshTag::new(FADED | (alpha_of(look) * 65535.0).round() as u32);
     }
     let [r, g, b, _] = look.color.to_srgba().to_u8_array();
     MeshTag::new(TINTED | u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
-}
-
-pub(crate) fn dressed_tag(look: &PartAppearance) -> MeshTag {
-    MeshTag::new(tag(look).value & 0xff_ffff | DRESSED)
 }
 
 type TintedPart =
