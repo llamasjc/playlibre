@@ -1133,6 +1133,14 @@ impl Character {
         drive(tree, physics, self.root, self.humanoid, input, dt);
     }
 
+    /// Whether it has something under its feet. Physics doesn't move an
+    /// anchored character, so what it stands on is looked for.
+    pub(crate) fn stands(&self, tree: &InstanceTree, physics: &Physics) -> bool {
+        physics.is_grounded(self.root)
+            || tree.get_bool(self.root, Property::Anchored) == Some(true)
+                && floor_material(tree, physics, self.model, self.root).is_some()
+    }
+
     /// Tells scripts whether the character is climbing or swimming (for
     /// its humanoid's state and events). Call after [`Character::drive`].
     pub fn share_moving(&self, tree: &mut InstanceTree, physics: &Physics) {
@@ -1153,7 +1161,7 @@ impl Character {
         }
         let floor = if physics.is_in_water(self.root) {
             Material::Water
-        } else if physics.is_grounded(self.root) {
+        } else if self.stands(tree, physics) {
             physics.floor_of(self.root, || {
                 floor_material(tree, physics, self.model, self.root).unwrap_or(Material::Air)
             })

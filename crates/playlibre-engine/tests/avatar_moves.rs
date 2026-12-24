@@ -64,6 +64,30 @@ fn jumping_throws_the_arms_up() {
 }
 
 #[test]
+fn an_anchored_character_stands_with_its_arms_down() {
+    let mut session = session();
+    let rest = arm_lift(&session);
+    let root = session.character().unwrap().root;
+    let lift_at = |session: &mut PlaySession, up: f32| {
+        {
+            let mut t = session.runtime().tree().borrow_mut();
+            t.set(root, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            t.set(root, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, up, 0.0))).unwrap();
+        }
+        for _ in 0..60 {
+            session.step(DT, CharacterInput::default());
+        }
+        arm_lift(session)
+    };
+    for up in [2.0, 4.0] {
+        let lift = lift_at(&mut session, up);
+        assert!((lift - rest).abs() < 0.2, "{up}: {rest} {lift}");
+    }
+    let lift = lift_at(&mut session, 20.0);
+    assert!(lift > rest + 1.0, "{rest} {lift}");
+}
+
+#[test]
 fn a_disabled_animate_script_stops_them() {
     let mut session = session();
     session

@@ -204,6 +204,40 @@ const SLOT_KEYS: [KeyCode; 9] = [
     KeyCode::Eight,
     KeyCode::Nine,
 ];
+
+/// What a character moves on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Footing {
+    Air,
+    #[default]
+    Ground,
+    Climb,
+    Water,
+}
+
+impl Footing {
+    pub(crate) fn of(tree: &InstanceTree, physics: &Physics, c: Character) -> Self {
+        if physics.is_climbing(c.root) {
+            Self::Climb
+        } else if physics.is_in_water(c.root) {
+            Self::Water
+        } else if c.stands(tree, physics) {
+            Self::Ground
+        } else {
+            Self::Air
+        }
+    }
+
+    pub(crate) fn from_number(n: u64) -> Self {
+        match n {
+            1 => Self::Ground,
+            2 => Self::Climb,
+            3 => Self::Water,
+            _ => Self::Air,
+        }
+    }
+}
+
 /// One player in the game, and what the session keeps track of for them.
 #[derive(Debug)]
 pub(crate) struct Avatar {
@@ -247,6 +281,8 @@ pub(crate) struct Avatar {
     /// where it last said the character is.
     pub(crate) moved_to: Option<Vec3>,
     pub(crate) ride: crate::ride::Ride,
+    /// And what it said the character was on.
+    pub(crate) footing: Footing,
     /// The force field a spawn location gave their character, and the
     /// seconds before it goes.
     pub(crate) shield: Option<(InstanceId, f32)>,
@@ -289,6 +325,7 @@ impl Avatar {
             input: CharacterInput::default(),
             moved_to: None,
             ride: Default::default(),
+            footing: Footing::default(),
             shield: None,
             teleports: 0,
             look: None,
@@ -1109,18 +1146,19 @@ impl PlaySession {
             return;
         }
         // Jumping off the ground and falling into water make sounds.
-        let (grounded, wet) =
-            (self.physics.is_grounded(character.root), self.physics.is_in_water(character.root));
+        let itself = avatar.moves_itself(&tree);
+        let on = if itself { avatar.footing } else { Footing::of(&tree, &self.physics, character) };
+        let (grounded, wet) = (on == Footing::Ground, on == Footing::Water);
         let rising = self.physics.velocity(character.root).y > 10.0;
         let jumped = avatar.was_grounded && !grounded && rising;
         let mut sounds = Vec::new();
         avatar.jump_quiet = (avatar.jump_quiet - dt).max(0.0);
-        if avatar.was_grounded && !grounded && rising && avatar.jump_quiet <= 0.0 {
+        if !itself && avatar.was_grounded && !grounded && rising && avatar.jump_quiet <= 0.0 {
             avatar.jump_quiet = JUMP_QUIET;
             avatar.jumps = avatar.jumps.wrapping_add(1);
             sounds.push(("Jumping", Some(jump_pitch(avatar.jumps))));
         }
-        if wet && !avatar.was_wet {
+        if !itself && wet && !avatar.was_wet {
             sounds.push(("Splash", None));
         }
         (avatar.was_grounded, avatar.was_wet) = (grounded, wet);
@@ -1168,7 +1206,7 @@ impl PlaySession {
         avatar.moves.step(crate::animate::Frame {
             grounded,
             jumped,
-            climbing: self.physics.is_climbing(character.root),
+            climbing: on == Footing::Climb,
             wet,
             sitting,
             speed,

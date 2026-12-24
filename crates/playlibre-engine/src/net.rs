@@ -42,7 +42,7 @@ use crate::character::{Character, CharacterInput};
 use crate::chunks::{Chunks, Role};
 use crate::lane::{self, Lane};
 use crate::rep::{self, Field, InOp, Kind};
-use crate::session::{Avatar, Blast, PlaySession};
+use crate::session::{Avatar, Blast, Footing, PlaySession};
 use crate::snap;
 
 /// The port a hosted game listens on unless told otherwise.
@@ -1686,7 +1686,7 @@ pub(crate) struct Joined {
     moves_on_way: VecDeque<u64>,
     moves_heard: bool,
     move_sent: Option<Instant>,
-    fast_move: Option<(Instant, [f32; 7])>,
+    fast_move: Option<(Instant, [f32; 8])>,
     /// How often the host was asked what its clock reads, and when last.
     clock_asks: (u32, Option<Instant>),
     carry_on: Option<(Vec3, f32, Vec3)>,
@@ -6379,8 +6379,14 @@ impl PlaySession {
             let _ = t.set(c.root, Property::Position, PropertyValue::Vec3(pos));
             let _ = t.set(c.root, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, yaw, 0.0)));
         }
-        self.physics.set_velocity(c.root, vel.unwrap_or_default());
-        self.avatars[index].moved_to = Some(pos);
+        let v = vel.unwrap_or_default();
+        self.physics.set_velocity(c.root, v);
+        let avatar = &mut self.avatars[index];
+        avatar.moved_to = Some(pos);
+        avatar.footing = message.get("on").and_then(Json::as_u64).map_or_else(
+            || if v.y.abs() < 1.0 { Footing::Ground } else { Footing::Air },
+            Footing::from_number,
+        );
     }
 
     /// On the host: joined players' characters that something here moved
@@ -7026,7 +7032,8 @@ impl PlaySession {
             tree.borrow().get_vec3(c.root, Property::Orientation).unwrap_or_default(),
         );
         let v = self.physics.velocity(c.root);
-        let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z];
+        let on = Footing::of(&tree.borrow(), &self.physics, c) as u8;
+        let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z, f32::from(on)];
         if !warped
             && fast
             && joined.fast_move.is_some_and(|(at, was)| {
@@ -7059,6 +7066,7 @@ impl PlaySession {
             "pos": [pos.x, pos.y, pos.z],
             "yaw": yaw,
             "vel": [v.x, v.y, v.z],
+            "on": on,
             "warp": warped,
         });
         // Each move is out of date by the next frame, so it goes as a

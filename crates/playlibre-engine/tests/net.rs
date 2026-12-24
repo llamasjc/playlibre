@@ -2422,3 +2422,41 @@ fn what_a_guests_event_changes_is_heard_while_others_move() {
     let heard = printed(&mut host).iter().filter(|l| l.starts_with("heard ")).count();
     assert_eq!(heard, 40);
 }
+
+/// How high the host has the guest's right hand over its shoulder.
+fn host_sees_hand(host: &PlaySession) -> Option<f32> {
+    use playlibre_instance::Rotation;
+    let t = host.runtime().tree().borrow();
+    let m = t.get_ref(*host.players().get(1)?, Property::Character)?;
+    let arm = t.find_first_child(m, "Right Arm").ok()??;
+    let turn = Rotation::from_orientation(t.get_vec3(arm, Property::Orientation)?);
+    Some(turn.apply(Vec3::new(0.0, -1.0, 0.0)).y)
+}
+
+#[test]
+fn a_joined_player_standing_still_has_their_arms_down() {
+    let tree = Rc::new(RefCell::new(game()));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    let idle = CharacterInput::default();
+    until(&mut host, &mut guest, idle, |h, g| g.character().is_some() && host_sees(h).is_some());
+    let settle = |host: &mut PlaySession, guest: &mut PlaySession| {
+        for _ in 0..90 {
+            host.step(DT, idle);
+            guest.step(DT, idle);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    settle(&mut host, &mut guest);
+    let hand = host_sees_hand(&host).unwrap();
+    assert!(hand < -0.9, "{hand}");
+    until(&mut host, &mut guest, CharacterInput { jump: true, ..idle }, |h, _| {
+        host_sees_hand(h).is_some_and(|y| y > 0.0)
+    });
+    settle(&mut host, &mut guest);
+    let hand = host_sees_hand(&host).unwrap();
+    assert!(hand < -0.9, "{hand}");
+}
