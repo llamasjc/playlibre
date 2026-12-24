@@ -398,17 +398,23 @@ fn blur_and_depth_of_field_come_from_lighting() {
     let lighting = tree.service(ClassKind::Lighting).unwrap();
     let dof = add(&mut tree, ClassKind::DepthOfFieldEffect, lighting);
     let look = blur_look(&tree).expect("depth of field");
-    assert!(look.focus >= 1.0 && look.widest > 0.0);
+    assert!(look.from == 0.0 && look.to > 10.0 && look.widest > 0.0);
     tree.set_extra(dof, "FocusDistance", Some(PropertyValue::Number(40.0))).unwrap();
     tree.set_extra(dof, "InFocusRadius", Some(PropertyValue::Number(0.0))).unwrap();
-    assert_eq!(blur_look(&tree).unwrap().focus, 40.0);
+    let look = blur_look(&tree).unwrap();
+    assert_eq!((look.from, look.to), (40.0, 40.0));
+    tree.set_extra(dof, "FocusDistance", Some(PropertyValue::Number(60.0))).unwrap();
+    tree.set_extra(dof, "InFocusRadius", Some(PropertyValue::Number(30.0))).unwrap();
+    tree.set_extra(dof, "NearIntensity", Some(PropertyValue::Number(0.0))).unwrap();
+    let look = blur_look(&tree).unwrap();
+    assert_eq!((look.from, look.to, look.near), (30.0, 90.0, 0.0), "only the distance blurs");
     tree.set_extra(dof, "FarIntensity", Some(PropertyValue::Number(0.0))).unwrap();
     tree.set_extra(dof, "NearIntensity", Some(PropertyValue::Number(0.0))).unwrap();
     assert_eq!(blur_look(&tree), None, "no intensity, no blur");
 
     let blur = add(&mut tree, ClassKind::BlurEffect, lighting);
     let look = blur_look(&tree).expect("a blur");
-    assert_eq!((look.focus, look.widest), (0.0, 24.0), "a blur blurs everything");
+    assert_eq!((look.to, look.widest), (0.0, 24.0), "a blur blurs everything");
     tree.set_extra(blur, "Size", Some(PropertyValue::Number(10.0))).unwrap();
     assert_eq!(blur_look(&tree).unwrap().widest, 10.0);
     tree.set_extra(blur, "Enabled", Some(PropertyValue::Bool(false))).unwrap();
