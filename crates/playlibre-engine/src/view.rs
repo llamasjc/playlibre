@@ -1367,6 +1367,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::devices::VirtualInput>()
             .init_resource::<crate::devices::ScreenTouches>()
             .init_resource::<crate::devices::PadsInMenu>()
+            .init_resource::<Walking>()
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
@@ -4401,8 +4402,10 @@ fn play_input(
     in_menu: Res<crate::devices::PadsInMenu>,
     touch: Res<crate::devices::VirtualInput>,
     mut input: ResMut<PlayInput>,
+    mut walk: ResMut<Walking>,
 ) {
     input.0 = CharacterInput::default();
+    walk.0 = None;
     if !engine.is_playing() {
         return;
     }
@@ -4411,63 +4414,77 @@ fn play_input(
     // A game can hand walking over to its scripts (`Scriptable`).
     let modes = engine.session.as_ref().map(|s| s.movement_modes()).unwrap_or_default();
     let on_screen = if modes.touch_off { Vec2::ZERO } else { touch.stick };
-    let stick = (pad.stick + on_screen).clamp_length_max(1.0);
-    let look = rigs.iter().next().map(|(t, _)| t.forward().as_vec3()).unwrap_or(Vec3::NEG_Z);
-    let walk = crate::devices::walk_direction(stick, look);
-    // In first person the character faces where the camera looks.
-    let face = rigs.iter().find(|(_, rig)| first_person(rig)).map(|(_, rig)| rig.yaw.to_degrees());
-    input.0 = CharacterInput {
-        move_dir: playlibre_instance::Vec3::new(walk.x, 0.0, walk.z),
+    let now = Walk {
+        stick: (pad.stick + on_screen).clamp_length_max(1.0),
         jump: pad.jump || touch.jump,
-        throttle: stick.y,
-        steer: stick.x,
-        face,
+        keys: !capture.keyboard && !modes.keys_off,
+        first_person: rigs.iter().any(|(_, rig)| first_person(rig)),
     };
-    // Swimming goes where the camera looks: up or down as well.
-    let tilt = |input: &mut CharacterInput| {
-        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-        let ahead = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
-        input.move_dir.y = (look.y * flat.dot(ahead)).clamp(-1.0, 1.0);
-    };
-    tilt(&mut input.0);
-    if capture.keyboard || modes.keys_off {
-        return;
-    }
-    // While moving round the GUI the arrow keys are the GUI's.
-    let navigating = crate::devices::gui_navigating();
-    let pressed = |key: KeyCode| keys.pressed(key) && !(navigating && ARROWS.iter().any(|(k, _)| *k == key));
-    // Relative to where the camera looks, flattened onto the ground.
-    let forward = Vec3::new(look.x, 0.0, look.z).try_normalize().unwrap_or(Vec3::NEG_Z);
-    let right = Vec3::new(-forward.z, 0.0, forward.x);
-    let mut dir = Vec3::ZERO;
-    if pressed(KeyCode::KeyW) || pressed(KeyCode::ArrowUp) {
-        dir += forward;
-    }
-    if pressed(KeyCode::KeyS) || pressed(KeyCode::ArrowDown) {
-        dir -= forward;
-    }
-    if pressed(KeyCode::KeyD) || pressed(KeyCode::ArrowRight) {
-        dir += right;
-    }
-    if pressed(KeyCode::KeyA) || pressed(KeyCode::ArrowLeft) {
-        dir -= right;
-    }
-    let dir = dir.normalize_or_zero();
-    let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| {
-        (plus.iter().any(|k| pressed(*k)) as i32 - minus.iter().any(|k| pressed(*k)) as i32) as f32
-    };
-    if dir != Vec3::ZERO {
-        input.0.move_dir = playlibre_instance::Vec3::new(dir.x, 0.0, dir.z);
-        tilt(&mut input.0);
-    }
-    input.0.jump |= pressed(KeyCode::Space);
-    let throttle = axis([KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
-    let steer = axis([KeyCode::KeyD, KeyCode::ArrowRight], [KeyCode::KeyA, KeyCode::ArrowLeft]);
-    if throttle != 0.0 {
-        input.0.throttle = throttle;
-    }
-    if steer != 0.0 {
-        input.0.steer = steer;
+    let turn = rigs.iter().next().map(|(t, _)| t.rotation).unwrap_or_default();
+    // (A key let go again within the frame was pressed too.)
+    input.0 = now.input(|key| keys.pressed(key) || keys.just_pressed(key), turn);
+    walk.0 = Some(now);
+}
+
+/// What the character's input is made of besides the keys and the camera.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk {
+    stick: Vec2,
+    jump: bool,
+    keys: bool,
+    first_person: bool,
+}
+
+/// The last game frame's [`Walk`], while a game is played.
+#[derive(Resource, Default)]
+pub(crate) struct Walking(pub Option<Walk>);
+
+impl Walk {
+    pub fn input(&self, pressed: impl Fn(KeyCode) -> bool, turn: Quat) -> CharacterInput {
+        let look = turn * Vec3::NEG_Z;
+        let walk = crate::devices::walk_direction(self.stick, look);
+        let mut input = CharacterInput {
+            move_dir: playlibre_instance::Vec3::new(walk.x, 0.0, walk.z),
+            jump: self.jump,
+            throttle: self.stick.y,
+            steer: self.stick.x,
+            // In first person the character faces where the camera looks.
+            face: self.first_person.then(|| turn.to_euler(EulerRot::YXZ).0.to_degrees()),
+        };
+        // Swimming goes where the camera looks: up or down as well.
+        let tilt = |input: &mut CharacterInput| {
+            let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+            let ahead = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
+            input.move_dir.y = (look.y * flat.dot(ahead)).clamp(-1.0, 1.0);
+        };
+        tilt(&mut input);
+        if !self.keys {
+            return input;
+        }
+        // While moving round the GUI the arrow keys are the GUI's.
+        let navigating = crate::devices::gui_navigating();
+        let pressed = |key: KeyCode| pressed(key) && !(navigating && ARROWS.iter().any(|(k, _)| *k == key));
+        // Relative to where the camera looks, flattened onto the ground.
+        let forward = Vec3::new(look.x, 0.0, look.z).try_normalize().unwrap_or(Vec3::NEG_Z);
+        let right = Vec3::new(-forward.z, 0.0, forward.x);
+        let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| {
+            (plus.iter().any(|k| pressed(*k)) as i32 - minus.iter().any(|k| pressed(*k)) as i32) as f32
+        };
+        let throttle = axis([KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
+        let steer = axis([KeyCode::KeyD, KeyCode::ArrowRight], [KeyCode::KeyA, KeyCode::ArrowLeft]);
+        let dir = (forward * throttle + right * steer).normalize_or_zero();
+        if dir != Vec3::ZERO {
+            input.move_dir = playlibre_instance::Vec3::new(dir.x, 0.0, dir.z);
+            tilt(&mut input);
+        }
+        input.jump |= pressed(KeyCode::Space);
+        if throttle != 0.0 {
+            input.throttle = throttle;
+        }
+        if steer != 0.0 {
+            input.steer = steer;
+        }
+        input
     }
 }
 
@@ -6124,6 +6141,36 @@ mod tests {
         let focus = tree.get_attribute(tree.workspace(), "Focus").unwrap();
         let Some(playlibre_instance::PropertyValue::Vec3(focus)) = focus else { panic!("{focus:?}") };
         assert!(focus.x.abs() < 5.0 && focus.z.abs() < 5.0 && focus.y > 1.0, "{focus:?}");
+    }
+
+    #[test]
+    fn a_key_let_go_within_the_frame_still_counts() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+        tree.set_parent(floor, Some(ws)).unwrap();
+        let mut engine = EngineState::new(tree);
+        engine.session = Some(PlaySession::start(engine.tree.clone(), true).unwrap());
+        let mut app = App::new();
+        app.insert_non_send(engine)
+            .init_resource::<InputCapture>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::devices::PadsInMenu>()
+            .init_resource::<crate::devices::VirtualInput>()
+            .init_resource::<PlayInput>()
+            .init_resource::<Walking>()
+            .add_systems(Update, play_input);
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        for key in [KeyCode::Space, KeyCode::KeyW] {
+            keys.press(key);
+            keys.release(key);
+        }
+        app.update();
+        let input = app.world().resource::<PlayInput>().0;
+        assert!(input.jump && input.move_dir.z < -0.9, "{input:?}");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update();
+        assert_eq!(app.world().resource::<PlayInput>().0, CharacterInput::default());
     }
 
     #[test]

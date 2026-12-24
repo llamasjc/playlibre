@@ -7,7 +7,7 @@ use playlibre_script::{
     MouseRay, NetRole, OutputLevel, ScriptRuntime, SharedTree, UserInput, VelocityRequest, names,
 };
 
-use crate::character::{Character, CharacterInput};
+use crate::character::{Character, CharacterInput, Newest};
 use crate::physics::Physics;
 
 /// How long a character stays dead before respawning, in seconds, unless
@@ -452,6 +452,10 @@ pub struct PlaySession {
     pub(crate) camera_moved: bool,
     /// What scripts saw and moved in the last step.
     pub(crate) scripted: Option<Scripted>,
+    /// What the player does by now, while a step runs on its own thread.
+    pub(crate) newest: Option<Newest>,
+    /// Whether the player's input walks and jumps.
+    controls: (bool, bool),
     pub(crate) recorder: Option<Box<crate::replay::Recorder>>,
     pub(crate) feed: Option<Box<crate::replay::Feed>>,
     pub(crate) follow: Option<u64>,
@@ -527,6 +531,8 @@ impl PlaySession {
             place_id: 0,
             camera_moved: false,
             scripted: None,
+            newest: None,
+            controls: (true, true),
             recorder: None,
             feed: None,
             follow: None,
@@ -1257,6 +1263,12 @@ impl PlaySession {
                 break;
             }
         }
+    }
+
+    /// Tells scripts of what pressing or clicking something changed, so that
+    /// what they change in turn shows with it.
+    pub fn settle_input(&mut self) {
+        self.settle_changes();
     }
 
     /// The mouse moved or its wheel turned. The GUI objects under the
@@ -2193,22 +2205,39 @@ impl PlaySession {
         if let Some(feed) = &mut self.feed {
             feed.pump(dt);
         }
-        let input = if self.killcam.is_some() { CharacterInput::default() } else { input };
+        let input = if self.killcam.is_some() {
+            self.newest = None;
+            CharacterInput::default()
+        } else {
+            input
+        };
         self.step_game(dt, input);
+        self.newest = None;
         self.after_step(dt);
     }
 
-    fn step_game(&mut self, dt: f32, mut input: CharacterInput) {
-        self.tidy();
-        // (Scripts see which way the player walks, flat.)
-        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-        let (walk, jump) = self.runtime.player_controls(flat);
+    /// The player's input as it is now, if it changed since the step began.
+    pub(crate) fn newest_input(&self, input: CharacterInput) -> CharacterInput {
+        self.newest.as_ref().map_or(input, |newest| self.controlled(newest.get()))
+    }
+
+    fn controlled(&self, mut input: CharacterInput) -> CharacterInput {
+        let (walk, jump) = self.controls;
         if !walk {
             input.move_dir = Vec3::ZERO;
             input.throttle = 0.0;
             input.steer = 0.0;
         }
         input.jump &= jump;
+        input
+    }
+
+    fn step_game(&mut self, dt: f32, input: CharacterInput) {
+        self.tidy();
+        // (Scripts see which way the player walks, flat.)
+        let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
+        self.controls = self.runtime.player_controls(flat);
+        let input = self.controlled(input);
         match self.runtime.net_role() {
             NetRole::Client => {
                 self.client_step(dt, input);
@@ -2446,6 +2475,7 @@ impl PlaySession {
         }
         self.npcs.follow_parts(&tree.borrow());
         let local = self.local();
+        let input = self.newest_input(input);
         let mut inputs: Vec<CharacterInput> = self
             .avatars
             .iter()

@@ -18,9 +18,10 @@ use web_time::{Duration, Instant};
 
 use playlibre_instance::InstanceId;
 
+use crate::CharacterInput;
 use crate::aside::Away;
 use crate::physics::{Blend, TICK};
-use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, to_bevy};
+use crate::view::{CameraRig, EngineState, PartLink, PlayInput, StepTime, Walking, to_bevy};
 
 /// Steps a second for games light enough, as a multiple of the physics rate.
 const MOST_STEPS: u32 = 4;
@@ -149,6 +150,7 @@ struct Pace {
     away: Option<Away>,
     window: Option<UVec2>,
     motion: MessageCursor<MouseMotion>,
+    keys: MessageCursor<KeyboardInput>,
 }
 
 /// The step a game frame shows, when it ran on the other thread.
@@ -189,6 +191,7 @@ pub(crate) fn build(app: &mut App) {
             away: None,
             window: None,
             motion: MessageCursor::default(),
+            keys: MessageCursor::default(),
         })
         .init_schedule(Frame)
         .init_schedule(Between)
@@ -263,6 +266,9 @@ fn frame(world: &mut World) {
                 back
             });
             let Some((engine, took)) = back else {
+                if let Some(input) = input_now(world, &pace.keys) {
+                    away.hear(input);
+                }
                 pace.away = Some(away);
                 return draw_between(world, pace);
             };
@@ -301,6 +307,7 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     if let Some(mut here) = world.get_resource_mut::<DrawOnMainThread>() {
         here.0 = false;
     }
+    HURRY.store(false, std::sync::atomic::Ordering::Relaxed);
     let drawn = std::mem::take(&mut pace.drawn);
     world.resource_mut::<BetweenTime>().0 = (drawn > 0).then_some(pace.between_cost);
     pace.game = now;
@@ -344,6 +351,9 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     pace.window = window_size(world);
     if let Some(messages) = world.get_resource::<Messages<MouseMotion>>() {
         pace.motion.clear(messages);
+    }
+    if let Some(messages) = world.get_resource::<Messages<KeyboardInput>>() {
+        pace.keys.clear(messages);
     }
     let ending = world.get_resource::<Messages<AppExit>>().is_some_and(|m| !m.is_empty());
     if aside
@@ -404,12 +414,43 @@ fn room(world: &World, pace: &Pace, since: f32) -> bool {
     since + half < motion.gap && (motion.riders.is_empty() || motion.behind + since < TICK)
 }
 
+static HURRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the next frame be a game frame: the player did something that shows
+/// only then.
+pub fn hurry() {
+    HURRY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The character's input with the keys and the camera as they are now, not
+/// as they were in the last game frame.
+fn input_now(world: &mut World, cursor: &MessageCursor<KeyboardInput>) -> Option<CharacterInput> {
+    let walk = world.get_resource::<Walking>()?.0?;
+    let turn = world.query_filtered::<&Transform, With<CameraRig>>().iter(world).next()?.rotation;
+    let keys = world.get_resource::<ButtonInput<KeyCode>>()?;
+    let messages = world.get_resource::<Messages<KeyboardInput>>()?;
+    let mut cursor = cursor.clone();
+    let news: Vec<_> =
+        cursor.read(messages).filter(|m| !m.repeat).map(|m| (m.key_code, m.state.is_pressed())).collect();
+    // (A key pressed and let go again since counts for this step.)
+    let pressed = |key| {
+        let mut heard = news.iter().filter(|n| n.0 == key).map(|n| n.1).peekable();
+        if heard.peek().is_none() {
+            keys.pressed(key) || keys.just_pressed(key)
+        } else {
+            heard.any(|down| down)
+        }
+    };
+    Some(walk.input(pressed, turn))
+}
+
 /// Whether something happened that the game should hear of at once.
 fn asked(world: &mut World, pace: &Pace) -> bool {
     fn any<M: Message>(world: &World) -> bool {
         world.get_resource::<Messages<M>>().is_some_and(|m| m.iter_current_update_messages().next().is_some())
     }
-    any::<KeyboardInput>(world)
+    HURRY.load(std::sync::atomic::Ordering::Relaxed)
+        || any::<KeyboardInput>(world)
         || any::<MouseButtonInput>(world)
         || any::<MouseWheel>(world)
         || any::<TouchInput>(world)
@@ -739,6 +780,40 @@ mod tests {
         };
         assert_eq!(run(true), Some(PropertyValue::Number(30.0)));
         assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn a_running_step_hears_keys_pressed_since() {
+        let walked = |hear: bool| {
+            let mut tree = InstanceTree::new();
+            let ws = tree.workspace();
+            let floor = tree.create(ClassKind::Part, "Floor").unwrap();
+            let v = |x, y, z| PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z));
+            tree.set(floor, Property::Size, v(100.0, 1.0, 100.0)).unwrap();
+            tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+            tree.set_parent(floor, Some(ws)).unwrap();
+            let script = tree.create(ClassKind::Script, "Busy").unwrap();
+            let source = "game:GetService('RunService').Heartbeat:Connect(function() local t = os.clock() while os.clock() - t < 0.05 do end end)";
+            tree.set(script, Property::Source, PropertyValue::String(source.into())).unwrap();
+            tree.set_parent(script, Some(ws)).unwrap();
+            let mut engine = EngineState::new(tree);
+            let mut session = crate::PlaySession::start(engine.tree.clone(), true).unwrap();
+            session.load_characters_now();
+            engine.session = Some(session);
+            crate::view::step_engine(&mut engine, TICK, Default::default());
+            let root = engine.session.as_ref().unwrap().character().unwrap().root;
+            let mut away = crate::aside::start(engine, TICK, Default::default());
+            if hear {
+                away.hear(CharacterInput {
+                    move_dir: playlibre_instance::Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                });
+            }
+            let engine = away.take(None).unwrap().0;
+            engine.session.as_ref().unwrap().physics().velocity(root).x
+        };
+        assert_eq!(walked(false), 0.0);
+        assert!(walked(true) > 1.0);
     }
 
     #[test]

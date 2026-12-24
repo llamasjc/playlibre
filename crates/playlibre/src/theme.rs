@@ -250,6 +250,8 @@ pub fn install(ctx: &egui::Context) -> bool {
     }
     ctx.data_mut(|d| d.insert_temp(id, true));
     ctx.set_fonts(fonts());
+    // One more after a click, and one when that needs new letters.
+    ctx.options_mut(|o| o.max_passes = 3.try_into().unwrap());
     ctx.all_styles_mut(style);
     if crate::MOBILE {
         fingers(ctx);

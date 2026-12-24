@@ -34,6 +34,21 @@ pub struct CharacterInput {
     pub face: Option<f32>,
 }
 
+/// The player's newest input, for a step already running.
+#[derive(Clone, Default)]
+pub(crate) struct Newest(std::sync::Arc<std::sync::Mutex<CharacterInput>>);
+
+impl Newest {
+    pub fn get(&self) -> CharacterInput {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "view")]
+    pub fn set(&self, input: CharacterInput) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = input;
+    }
+}
+
 /// The instances that make up a character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Character {

@@ -227,6 +227,26 @@ fn keys_in_a_game_are_the_games() {
 }
 
 #[test]
+fn only_changes_to_the_games_screens_draw_the_ui_again() {
+    let mut tree = InstanceTree::new();
+    let screens = tree.create(ClassKind::Folder, "PlayerGui").unwrap();
+    let label = tree.create(ClassKind::TextLabel, "Label").unwrap();
+    let part = tree.create(ClassKind::Part, "Part").unwrap();
+    tree.set_parent(label, Some(screens)).unwrap();
+    tree.set_parent(part, Some(tree.workspace())).unwrap();
+    let read = |tree: &InstanceTree| (tree.touched_len(), tree.arranged_len());
+    let from = read(&tree);
+    tree.set(part, Property::Transparency, PropertyValue::Number(0.5)).unwrap();
+    assert!(!screens_changed(&tree, Some(screens), from));
+    tree.set(label, Property::Text, PropertyValue::String("Hi".into())).unwrap();
+    assert!(screens_changed(&tree, Some(screens), from));
+    let from = read(&tree);
+    assert!(!screens_changed(&tree, Some(screens), from));
+    tree.destroy(label).unwrap();
+    assert!(screens_changed(&tree, Some(screens), from));
+}
+
+#[test]
 fn picking_a_part_opens_the_explorer_down_to_it() {
     let mut desk = Desk::new(templates::blank());
     let deep = {

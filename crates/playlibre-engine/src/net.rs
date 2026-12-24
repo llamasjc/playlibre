@@ -5419,6 +5419,7 @@ impl PlaySession {
             self.physics.set_collision_rules(self.runtime.collision_rules());
         }
         joined.movers_wait += dt;
+        let input = self.newest_input(input);
         let mut physics = 0.0;
         let own = self.avatars.iter().position(|a| !a.remote);
         if let Some(index) = own {
