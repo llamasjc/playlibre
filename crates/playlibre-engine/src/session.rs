@@ -250,6 +250,8 @@ pub(crate) struct Avatar {
     /// While the character waits for that look: seconds before it stops
     /// waiting (see [`APPEARANCE_WAIT`]).
     pub(crate) appearance_wait: Option<f32>,
+    /// The seat it was last in, until its computer moves it again.
+    pub(crate) left: Option<InstanceId>,
     pub(crate) held_prompts: Vec<InstanceId>,
 }
 
@@ -282,6 +284,7 @@ impl Avatar {
             teleports: 0,
             look: None,
             appearance_wait: None,
+            left: None,
             held_prompts: Vec::new(),
         }
     }
@@ -442,7 +445,7 @@ pub struct PlaySession {
     pub(crate) welds: crate::weld::Welds,
     pub(crate) owners: crate::own::Owners,
     /// Parts that hinges let turn.
-    hinges: crate::hinge::Hinges,
+    pub(crate) hinges: crate::hinge::Hinges,
     /// The network connection, when the game is hosted or joined.
     pub(crate) link: crate::net::Link,
     /// The next `UserId` to give a player who joins.
@@ -2641,9 +2644,7 @@ impl PlaySession {
                     continue;
                 }
                 asked.push((part, id));
-                if self.owners.owned.contains_key(&id) {
-                    self.owners.pushed.insert(id);
-                }
+                self.owners.push(id, request);
                 let v = match request {
                     VelocityRequest::Set(v) => v,
                     VelocityRequest::Add(dv) => self.physics.velocity(id) + dv,
@@ -2667,7 +2668,10 @@ impl PlaySession {
             let player_models: Vec<InstanceId> =
                 self.avatars.iter().filter_map(|a| a.character.map(|c| c.model)).collect();
             let poses = self.npcs.before_physics(&mut tree, &mut self.physics, &player_models, dt);
-            crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt);
+            crate::seat::drive_vehicles(&mut tree, &mut self.physics, dt, &|seat| {
+                let root = self.welds.root_for(seat);
+                self.owners.owned.get(&root).is_none_or(|o| !o.heard).then_some(root)
+            });
             let (_, on_heads, groups) = self.welds.pose_joints(&mut tree, dt, &|_| true);
             self.physics.set_on_heads(on_heads);
             let pushed: Vec<_> = asked
@@ -2688,10 +2692,10 @@ impl PlaySession {
             let ticks = due > 0.0;
             if ticks {
                 let ties = crate::movers::apply(&tree, &self.welds, &mut self.physics, &goals, due);
-                self.hinges.before_physics(&tree, &mut self.physics, due, ties, &self.welds);
+                self.hinges.before_physics(&tree, &mut self.physics, due, ties, &self.welds, &|_| true);
             }
             for avatar in &self.avatars {
-                avatar.seating.hold(&tree, &mut self.physics, avatar.character);
+                avatar.seating.hold(&mut self.physics, &self.welds, avatar.character);
             }
             for (part, owned) in &self.owners.owned {
                 if owned.heard {
@@ -2926,7 +2930,9 @@ impl PlaySession {
                     let away = (pos - at).normalize_or_zero() + Vec3::new(0.0, 0.6, 0.0);
                     let speed = (pressure / 5_000.0).min(250.0) / mass.sqrt()
                         * (1.0 - distance / radius.max(0.01) * 0.5);
-                    let v = self.physics.velocity(part) + away.normalize_or_zero() * speed;
+                    let more = away.normalize_or_zero() * speed;
+                    self.owners.push(part, VelocityRequest::Add(more));
+                    let v = self.physics.velocity(part) + more;
                     self.physics.set_velocity(part, v);
                 }
             }

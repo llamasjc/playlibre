@@ -45,11 +45,22 @@ fn forward(tree: &InstanceTree, seat: InstanceId) -> Vec3 {
     if flat == Vec3::ZERO { Vec3::new(0.0, 0.0, -1.0) } else { flat }
 }
 
-/// The parts a seat moves with: its weld assembly, or just itself.
-fn assembly(tree: &InstanceTree, seat: InstanceId) -> (InstanceId, Vec<InstanceId>) {
-    match weld::assemblies(tree).into_iter().find(|g| g.contains(&seat)) {
-        Some(parts) => (weld::root_of(tree, &parts), parts),
-        None => (seat, vec![seat]),
+/// Where a character sitting on `seat` has its root, and how that is turned.
+pub(crate) fn place_on(tree: &InstanceTree, seat: InstanceId) -> Option<(Vec3, Vec3)> {
+    let (pos, size) = (tree.get_vec3(seat, Property::Position)?, tree.get_vec3(seat, Property::Size)?);
+    let o = tree.get_vec3(seat, Property::Orientation).unwrap_or_default();
+    let up = Rotation::from_orientation(o).apply(Vec3::new(0.0, size.y / 2.0 + SIT_HEIGHT, 0.0));
+    Some((pos + up, Vec3::new(0.0, o.y, 0.0)))
+}
+
+/// Sets a vehicle seat's `ThrottleFloat` and `SteerFloat`.
+pub(crate) fn set_controls(tree: &mut InstanceTree, seat: InstanceId, throttle: f32, steer: f32) {
+    // The float versions take a stick's part-way pushes as they are;
+    // the whole-number `Throttle` and `Steer` follow them, rounded.
+    for (property, value) in [(Property::ThrottleFloat, throttle), (Property::SteerFloat, steer)] {
+        if tree.get_number(seat, property) != Some(value as f64) {
+            let _ = tree.set(seat, property, PropertyValue::Number(value as f64));
+        }
     }
 }
 
@@ -147,37 +158,26 @@ impl Seating {
         }
         if tree.class(seat) == Ok(ClassKind::VehicleSeat) {
             let (throttle, steer) = vehicle_input(tree, seat, &input);
-            // The float versions take a stick's part-way pushes as they are;
-            // the whole-number `Throttle` and `Steer` follow them, rounded.
-            for (property, value) in [(Property::ThrottleFloat, throttle), (Property::SteerFloat, steer)] {
-                if tree.get_number(seat, property) != Some(value as f64) {
-                    let _ = tree.set(seat, property, PropertyValue::Number(value as f64));
-                }
-            }
+            set_controls(tree, seat, throttle, steer);
         }
         (CharacterInput::default(), None)
     }
 
     /// Holds the sitting character still during the physics step.
-    pub fn hold(&self, tree: &InstanceTree, physics: &mut Physics, character: Option<Character>) {
+    pub fn hold(&self, physics: &mut Physics, welds: &weld::Welds, character: Option<Character>) {
         let (Some(character), Some(seat)) = (character, self.seat) else { return };
-        let (_, parts) = assembly(tree, seat);
+        let root = welds.root_for(seat);
+        let mut parts: Vec<InstanceId> = welds.carried_by(root).collect();
+        parts.push(root);
         physics.carry(character.root, &parts);
     }
 
     /// After physics: puts the sitting character on its seat.
     pub fn after_physics(&self, tree: &mut InstanceTree, character: Option<Character>, body: &mut Body) {
         let (Some(character), Some(seat)) = (character, self.seat) else { return };
-        let (Some(pos), Some(size)) =
-            (tree.get_vec3(seat, Property::Position), tree.get_vec3(seat, Property::Size))
-        else {
-            return;
-        };
-        let o = tree.get_vec3(seat, Property::Orientation).unwrap_or_default();
-        let up = Rotation::from_orientation(o).apply(Vec3::new(0.0, size.y / 2.0 + SIT_HEIGHT, 0.0));
-        let _ = tree.set(character.root, Property::Position, PropertyValue::Vec3(pos + up));
-        let facing = PropertyValue::Vec3(Vec3::new(0.0, o.y, 0.0));
-        let _ = tree.set(character.root, Property::Orientation, facing);
+        let Some((pos, facing)) = place_on(tree, seat) else { return };
+        let _ = tree.set(character.root, Property::Position, PropertyValue::Vec3(pos));
+        let _ = tree.set(character.root, Property::Orientation, PropertyValue::Vec3(facing));
         character.follow(tree, body);
     }
 
@@ -200,13 +200,19 @@ pub const FULL_TURN_SPEED: f32 = 5.0;
 /// rolls, grips the ground so it doesn't slide sideways, and turns it at up
 /// to `TurnSpeed` × [`TURN_RATE`] radians a second while it moves. It is
 /// kept upright and steady: knocks off walls don't set it spinning.
-pub fn drive_vehicles(tree: &mut InstanceTree, physics: &mut Physics, dt: f32) {
+/// `root_of` gives the part physics moves for a seat, if this computer does.
+pub fn drive_vehicles(
+    tree: &mut InstanceTree,
+    physics: &mut Physics,
+    dt: f32,
+    root_of: &dyn Fn(InstanceId) -> Option<InstanceId>,
+) {
     for seat in tree.descendants_of_class(tree.workspace(), ClassKind::VehicleSeat) {
+        let Some(root) = root_of(seat) else { continue };
         // The float versions, so a stick pushed part way drives part way.
         let throttle =
             (tree.get_number(seat, Property::ThrottleFloat).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
         let steer = (tree.get_number(seat, Property::SteerFloat).unwrap_or(0.0) as f32).clamp(-1.0, 1.0);
-        let (root, _) = assembly(tree, seat);
         if tree.get_bool(root, Property::Anchored) != Some(false) || !physics.is_grounded(root) {
             continue;
         }

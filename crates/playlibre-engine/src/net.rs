@@ -33,8 +33,8 @@ use web_time::Instant;
 
 use playlibre_instance::serde_json::{self, Map, Value as Json, json};
 use playlibre_instance::{
-    ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property, PropertyValue,
-    StreamOutBehavior, Vec3, place,
+    CFrame, ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property,
+    PropertyValue, Rotation, StreamOutBehavior, Vec3, place,
 };
 use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
 
@@ -66,7 +66,9 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 14: the sound service (and the sounds and sound groups in it) is shared.
 /// 15: spot lights have `Face`; surface lights have their own settings.
 /// 16: parts fall to -500 by default, and anchored parts can be conveyors.
-pub const PROTOCOL: u64 = 17;
+/// 18: a player's computer moves the vehicle they drive, and loose parts
+///     that joints hold together.
+pub const PROTOCOL: u64 = 18;
 /// Messages longer than this many bytes are sent compressed.
 pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -1651,6 +1653,11 @@ pub(crate) struct Joined {
     bases: snap::Bases,
     acks: Vec<u64>,
     owned: HashSet<u64>,
+    /// Every part we move: those and what they carry.
+    drives: HashSet<InstanceId>,
+    /// The seat we drive.
+    riding: Option<InstanceId>,
+    refused: Vec<u64>,
     sent_parts: HashMap<InstanceId, [f32; 12]>,
     part_moves: u64,
     parts_at: Option<Instant>,
@@ -1788,6 +1795,9 @@ const MOST_DATAGRAMS_IN: usize = 4096;
 /// A part put further than this away jumps there.
 const GLIDE_JUMP: f32 = 40.0;
 const PARTS_EVERY: Duration = Duration::from_millis(30);
+/// Further than this from the seat they left, a character was moved by a script.
+const OFF_SEAT: f32 = 6.0;
+const DRIVEN_EVERY: Duration = Duration::from_millis(15);
 const PARTS_FULL_EVERY: Duration = Duration::from_secs(1);
 const PARTS_PER_MESSAGE: usize = 5;
 
@@ -3545,7 +3555,7 @@ impl Joined {
             }
             // While we move our character, its parts are where we say.
             let carried = self.carries(tree, id);
-            let ours = carried || self.owned.contains(&host);
+            let ours = carried || self.drives.contains(&id);
             // A newer move already came by datagram: this one is out of date.
             let moves = op.moves();
             let stale = moves && self.motion_at.get(&id).is_some_and(|at| *at > self.stream_step);
@@ -3553,7 +3563,10 @@ impl Joined {
                 self.motion_at.insert(id, self.stream_step);
             }
             if ours || stale {
-                Self::fields(tree, id, op, true, &mut links);
+                let steered = self.riding == Some(id);
+                Self::fields_but(tree, id, op, &mut links, |p| {
+                    matches!(p, Property::Position | Property::Orientation) || steered && is_control(p)
+                });
                 if carried && !stale && moves {
                     let was = self.heard.get(&id).map(|h| h.1).or_else(|| tree.pose(id)).unwrap_or_default();
                     let at = op.vec3(Property::Position).unwrap_or(was.0);
@@ -3614,8 +3627,20 @@ impl Joined {
         placed: bool,
         links: &mut Vec<(InstanceId, Property, Option<u64>)>,
     ) {
+        Self::fields_but(tree, id, op, links, |p| {
+            placed && matches!(p, Property::Position | Property::Orientation)
+        });
+    }
+
+    fn fields_but(
+        tree: &mut InstanceTree,
+        id: InstanceId,
+        op: &InOp,
+        links: &mut Vec<(InstanceId, Property, Option<u64>)>,
+        skip: impl Fn(Property) -> bool,
+    ) {
         for (property, field) in &op.props {
-            if placed && matches!(property, Property::Position | Property::Orientation) {
+            if skip(*property) {
                 continue;
             }
             match field {
@@ -3754,7 +3779,7 @@ impl Joined {
             self.heard.insert(id, (step, at));
             return;
         }
-        if self.owned.contains(&bits) {
+        if self.drives.contains(&id) {
             return;
         }
         let Some((from, turn)) = tree.pose(id) else {
@@ -3765,7 +3790,13 @@ impl Joined {
         self.glide_to(tree, id, (from, turn), to, stamp);
     }
 
-    fn take_own(&mut self, tree: &mut InstanceTree, physics: &mut crate::physics::Physics, message: &Json) {
+    fn take_own(
+        &mut self,
+        tree: &mut InstanceTree,
+        physics: &mut crate::physics::Physics,
+        welds: &mut crate::weld::Welds,
+        message: &Json,
+    ) {
         let rows = |key: &str| -> Vec<(u64, Vec<f32>)> {
             message
                 .get(key)
@@ -3789,31 +3820,89 @@ impl Joined {
             self.owned.remove(&bits);
             let Some(id) = self.local(bits) else { continue };
             self.sent_parts.remove(&id);
-            self.glide.remove(&id);
-            if v.len() >= 6 {
-                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(v[0], v[1], v[2])));
-                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
+            self.drives.remove(&id);
+            let carried = welds.let_go(id);
+            let to = <[f32; 6]>::try_from(v).ok().map(pose_from);
+            let stamp = self.stamp(self.timeline.newest());
+            for (part, offset) in carried.into_iter().chain([(id, CFrame::default())]) {
+                self.drives.remove(&part);
+                self.glide.remove(&part);
+                if let (Some((p, o)), Some(from)) = (to, tree.pose(part)) {
+                    let at = CFrame::new(p, Rotation::from_orientation(o)) * offset;
+                    let to = if part == id { (p, o) } else { (at.pos, at.rot.to_orientation()) };
+                    self.glide_to(tree, part, from, to, stamp);
+                }
             }
         }
+        type Parts = Option<Vec<(InstanceId, CFrame)>>;
+        let mut with: HashMap<u64, (u64, Parts)> = HashMap::new();
+        for row in message.get("with").and_then(Json::as_array).into_iter().flatten() {
+            let Some([unit, root, parts @ ..]) = row.as_array().map(Vec::as_slice) else { continue };
+            let (Some(unit), Some(root)) = (unit.as_u64(), root.as_u64()) else { continue };
+            let parts = parts
+                .iter()
+                .map(|p| {
+                    let p = p.as_array()?;
+                    let id = self.local_of(p.first()?)?;
+                    let v: Vec<f32> = p[1..].iter().filter_map(Json::as_f64).map(|x| x as f32).collect();
+                    let (p, o) = pose_from(v.try_into().ok()?);
+                    Some((id, CFrame::new(p, Rotation::from_orientation(o))))
+                })
+                .collect();
+            with.insert(root, (unit, parts));
+        }
+        let missing: HashSet<u64> = with
+            .iter()
+            .filter(|(root, (_, parts))| parts.is_none() || self.local(**root).is_none())
+            .map(|(_, (unit, _))| *unit)
+            .collect();
+        self.refused.extend(&missing);
         for (bits, v) in rows("add") {
-            if self.owned.len() >= crate::own::MOST {
-                break;
+            let (unit, parts) = with.remove(&bits).unwrap_or((bits, None));
+            if missing.contains(&unit) {
+                continue;
             }
+            let Some(id) = self.local(bits) else {
+                self.refused.push(bits);
+                continue;
+            };
+            let Ok(v) = <[f32; 12]>::try_from(v) else { continue };
             self.owned.insert(bits);
-            let Some(id) = self.local(bits) else { continue };
-            self.glide.remove(&id);
-            if v.len() >= 12 {
-                let _ = tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(v[0], v[1], v[2])));
-                let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
-                physics.set_velocity(id, Vec3::new(v[6], v[7], v[8]));
-                physics.set_angular_velocity(id, Vec3::new(v[9], v[10], v[11]));
+            let parts = parts.unwrap_or_default();
+            for part in parts.iter().map(|(p, _)| *p).chain([id]) {
+                self.glide.remove(&part);
+                self.drives.insert(part);
+            }
+            let _ = tree.set(id, Property::Position, PropertyValue::Vec3(Vec3::new(v[0], v[1], v[2])));
+            let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
+            welds.take_on(id, &parts);
+            welds.put_on(tree, id);
+            physics.set_velocity(id, Vec3::new(v[6], v[7], v[8]));
+            physics.set_angular_velocity(id, Vec3::new(v[9], v[10], v[11]));
+        }
+        for (bits, v) in rows("push") {
+            let (Some(id), &[set, x, y, z, ax, ay, az, spin, wx, wy, wz]) = (self.local(bits), v.as_slice())
+            else {
+                continue;
+            };
+            if !self.owned.contains(&bits) {
+                continue;
+            }
+            let push = crate::own::Push {
+                set: (set != 0.0).then_some(Vec3::new(x, y, z)),
+                add: Vec3::new(ax, ay, az),
+                spin: (spin != 0.0).then_some(Vec3::new(wx, wy, wz)),
+            };
+            physics.set_velocity(id, push.on(physics.velocity(id)));
+            if let Some(spin) = push.spin {
+                physics.set_angular_velocity(id, spin);
             }
         }
     }
 
     /// Whether `id` is our own character's, or goes along with it, while we move it.
     fn carries(&self, tree: &InstanceTree, id: InstanceId) -> bool {
-        self.owning
+        (self.owning || self.riding.is_some())
             && (self.along.contains(&id)
                 || self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false)))
     }
@@ -3843,11 +3932,19 @@ impl Joined {
     }
 
     fn report_parts(&mut self, tree: &InstanceTree, physics: &crate::physics::Physics, now: Instant) {
+        if !self.refused.is_empty() {
+            let refused = std::mem::take(&mut self.refused);
+            self.conn.send(&json!({ "t": "unown", "p": refused }));
+        }
         if self.owned.is_empty() {
             self.sent_parts.clear();
             return;
         }
-        if self.parts_at.is_some_and(|at| now.saturating_duration_since(at) < PARTS_EVERY) {
+        let fast = self.fast_up(now);
+        let every = if self.riding.is_some() && fast { DRIVEN_EVERY } else { PARTS_EVERY };
+        if self.parts_at.is_some_and(|at| now.saturating_duration_since(at) < every)
+            || !fast && self.conn.unsent_len() >= 2048
+        {
             return;
         }
         self.parts_at = Some(now);
@@ -3858,7 +3955,11 @@ impl Joined {
         let mut rows = Vec::new();
         let owned: Vec<u64> = self.owned.iter().copied().collect();
         for bits in owned {
-            let Some(id) = self.local(bits) else { continue };
+            let Some(id) = self.local(bits) else {
+                self.refused.push(bits);
+                self.owned.remove(&bits);
+                continue;
+            };
             let (Some(p), Some(o)) =
                 (tree.get_vec3(id, Property::Position), tree.get_vec3(id, Property::Orientation))
             else {
@@ -3875,7 +3976,7 @@ impl Joined {
             }
             self.sent_parts.insert(id, row);
             let mut r = vec![json!(bits)];
-            r.extend(row.iter().map(|x| json!(x)));
+            r.extend(row.iter().map(|x| short(*x)));
             rows.push(Json::Array(r));
         }
         for chunk in rows.chunks(PARTS_PER_MESSAGE) {
@@ -4062,6 +4163,43 @@ fn move_json(input: CharacterInput) -> Json {
         "throttle": input.throttle,
         "steer": input.steer,
     })
+}
+
+/// A number as a message carries it, to a thousandth.
+fn short(x: f32) -> Json {
+    json!((f64::from(x) * 1000.0).round() / 1000.0)
+}
+
+fn pose_from(v: [f32; 6]) -> (Vec3, Vec3) {
+    (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]))
+}
+
+fn is_control(p: Property) -> bool {
+    matches!(p, Property::ThrottleFloat | Property::SteerFloat | Property::Throttle | Property::Steer)
+}
+
+/// Whether a wall stands between two places a vehicle went.
+fn wall_across(tree: &InstanceTree, physics: &crate::physics::Physics, from: Vec3, to: Vec3) -> bool {
+    let step = to - from;
+    let length = step.length();
+    if length < 0.25 {
+        return false;
+    }
+    let solid = |part: InstanceId| {
+        tree.class(part).is_ok_and(|c| c != ClassKind::Terrain)
+            && tree.get_bool(part, Property::CanCollide) != Some(false)
+            && tree.get_bool(part, Property::Anchored) == Some(true)
+    };
+    [0.0, 1.5, 4.0].iter().all(|up| {
+        let start = Vec3::new(from.x, from.y + up, from.z);
+        physics.raycast(tree, start, step, solid).is_some_and(|hit| hit.distance < length - 0.1)
+    })
+}
+
+/// How far a vehicle went. Falling is free.
+fn travelled(from: Vec3, to: Vec3) -> f32 {
+    let d = Vec3::new(to.x - from.x, 0.0, to.z - from.z).length() + (to.y - from.y).max(0.0);
+    if d.is_finite() { d } else { f32::INFINITY }
 }
 
 fn vec3_from(json: Option<&Json>) -> Option<Vec3> {
@@ -4290,6 +4428,9 @@ impl PlaySession {
             bases: snap::Bases::default(),
             acks: Vec::new(),
             owned: HashSet::new(),
+            drives: HashSet::new(),
+            riding: None,
+            refused: Vec::new(),
             sent_parts: HashMap::new(),
             part_moves: 0,
             parts_at: None,
@@ -5111,6 +5252,14 @@ impl PlaySession {
                             .and_then(|c| tree.borrow().get_vec3(c.root, Property::Position));
                         self.take_part_moves(player, near, &message);
                     }
+                    "unown" => {
+                        let parts = message.get("p").and_then(Json::as_array).into_iter().flatten();
+                        for part in parts.filter_map(Json::as_u64).map(InstanceId::from_bits) {
+                            if self.owners.owned.get(&part).is_some_and(|o| o.player == player) {
+                                self.owners.refused.insert(part);
+                            }
+                        }
+                    }
                     "fire" => {
                         let stream = host.streaming.then_some(&peer.stream);
                         let remote = id_in(&message, "r", stream)
@@ -5650,7 +5799,9 @@ impl PlaySession {
                 if typed.is_some() { "rep" } else { message.get("t").and_then(Json::as_str).unwrap_or("") };
             match kind {
                 "ka" => joined.conn.keeps_alive = true,
-                "own" => joined.take_own(&mut tree.borrow_mut(), &mut self.physics, &message),
+                "own" => {
+                    joined.take_own(&mut tree.borrow_mut(), &mut self.physics, &mut self.welds, &message);
+                }
                 // What the host's clock read when it sent this.
                 "time" => {
                     if let Some(s) = message.get("s").and_then(Json::as_f64) {
@@ -5939,18 +6090,22 @@ impl PlaySession {
         self.camera_moved = self.runtime.take_camera_set();
         self.note_scripted(before_scripts);
         change_events += at.elapsed().as_secs_f64();
-        let (held, on_heads, _) =
-            self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
+        let (held, on_heads, _) = self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| {
+            !joined.back.contains_key(&id) || joined.drives.contains(&id)
+        });
         self.physics.set_on_heads(on_heads);
         joined.movers_wait += dt;
         if let Some(model) = joined.own_model.filter(|_| own.is_some()) {
             let mut t = tree.borrow_mut();
             self.welds.pose_joints_within(&mut t, model, &|id| !joined.back.contains_key(&id));
-            if joined.owning {
+            if joined.owning || joined.riding.is_some() {
                 self.welds.carry_within(&mut t, model, &|id| joined.heard.get(&id).copied());
             }
         }
-        if own.is_none() || !joined.owning {
+        if own.is_none() {
+            joined.riding = None;
+        }
+        if own.is_none() || !(joined.owning || joined.riding.is_some()) {
             let at = Instant::now();
             let mut t = tree.borrow_mut();
             if ticks {
@@ -5958,9 +6113,11 @@ impl PlaySession {
                 others.extend(held.iter().copied());
                 self.physics.set_assemblies(others, []);
             }
+            self.move_given(&joined, &mut t, dt, ticks);
             self.push_local_parts(&mut joined, &t, None, ticks);
             self.physics.hear_touches([]);
             self.physics.step(&mut t, dt);
+            self.welds.put_given(&mut t);
             physics += at.elapsed().as_secs_f64();
         }
         self.held = held;
@@ -6159,12 +6316,20 @@ impl PlaySession {
         let mut found = Vec::new();
         for avatar in &mut self.avatars {
             if !avatar.moves_itself(&t) {
+                avatar.left = avatar.seating.seat();
                 avatar.moved_to = None;
                 continue;
             }
             let Some(c) = avatar.character else { continue };
             let Some(pos) = t.get_vec3(c.root, Property::Position) else { continue };
-            match avatar.moved_to {
+            // A script put them somewhere as they got up.
+            let put = avatar
+                .left
+                .take()
+                .and_then(|seat| crate::seat::place_on(&t, seat))
+                .filter(|(at, _)| (*at - pos).length() > OFF_SEAT)
+                .map(|(at, _)| at);
+            match avatar.moved_to.or(put) {
                 Some(at) if (at - pos).length() > 0.05 => {
                     avatar.teleports += 1;
                     avatar.moved_to = Some(pos);
@@ -6187,6 +6352,10 @@ impl PlaySession {
             if l > most { v * (most / l) } else { v }
         };
         let tree = self.runtime.tree().clone();
+        let now = Instant::now();
+        let seat = self.avatar_of(player).and_then(|i| self.avatars[i].seating.seat());
+        let driven = seat.map(|s| self.welds.root_for(s));
+        let unit = driven.and_then(|root| self.owners.owned.get(&root)).map(|o| o.unit);
         let mut t = tree.borrow_mut();
         for row in message.get("p").and_then(Json::as_array).into_iter().flatten() {
             let Some(row) = row.as_array().filter(|r| r.len() == 13) else { continue };
@@ -6204,7 +6373,15 @@ impl PlaySession {
                 continue;
             }
             let pos = Vec3::new(v[0], v[1], v[2]);
-            if near.is_none_or(|n| (n - pos).length() > KEEP * 2.0) {
+            if near.is_none_or(|n| (n - pos).length() > KEEP * 2.0) && Some(owned.unit) != unit {
+                continue;
+            }
+            let from = owned.placed.0;
+            let travel =
+                owned.travel.get_or_insert_with(|| Allowance::new(MOST_SPEED, MOST_SPEED * 0.5, now));
+            let through = driven == Some(part) && wall_across(&t, &self.physics, from, pos);
+            if through || !travel.spend(travelled(from, pos), now) {
+                self.owners.refused.insert(part);
                 continue;
             }
             let _ = t.set(part, Property::Position, PropertyValue::Vec3(pos));
@@ -6218,11 +6395,12 @@ impl PlaySession {
             owned.velocity = cap(Vec3::new(v[6], v[7], v[8]), MOST_SPEED);
             owned.spin = cap(Vec3::new(v[9], v[10], v[11]), MOST_SPIN);
             owned.heard = true;
+            self.welds.put_on(&mut t, part);
         }
     }
 
     fn assign_owners(&mut self, host: &Hosting) -> Vec<(InstanceId, Json)> {
-        use crate::own::{COOL, Candidate, EVERY, KEEP, MOST, Owned, choose};
+        use crate::own::{COOL, Candidate, EVERY, KEEP, MOST, MOST_PARTS, Owned, choose, unit};
         let tree = self.runtime.tree().clone();
         let now = Instant::now();
         for (part, owner) in self.runtime.take_owner_requests() {
@@ -6242,124 +6420,213 @@ impl PlaySession {
             .filter_map(|a| {
                 let c = a.character.filter(|c| !c.is_dead(&t))?;
                 let at = t.get_vec3(c.root, Property::Position)?;
-                Some(Candidate {
-                    player: a.player,
-                    at,
-                    remote: a.moves_itself(&t) && joined.contains(&a.player),
-                })
+                Some(Candidate { player: a.player, at, remote: a.remote && joined.contains(&a.player) })
             })
             .collect();
+        let (welds, physics) = (&self.welds, &self.physics);
         let mut drops: Vec<(InstanceId, InstanceId)> = Vec::new();
         let mut adds: Vec<(InstanceId, InstanceId)> = Vec::new();
-        let crate::own::Owners { owned, cool, pushed, explicit, frame, loose } = &mut self.owners;
-        let pushed = std::mem::take(pushed);
+        let mut pushes: Vec<(InstanceId, Json)> = Vec::new();
+        let crate::own::Owners { owned, cool, pushed, explicit, frame, loose, refused, seats } =
+            &mut self.owners;
+        let mut gone: HashMap<InstanceId, bool> = HashMap::new();
         cool.retain(|_, until| *until > now);
+        for (part, push) in std::mem::take(pushed) {
+            let Some(o) = owned.get_mut(&part) else {
+                if cool.contains_key(&part) {
+                    cool.insert(part, now + COOL);
+                }
+                continue;
+            };
+            if !o.pushed(now) {
+                gone.insert(o.unit, true);
+                continue;
+            }
+            let row = |v: Option<Vec3>| {
+                let v3 = v.unwrap_or_default();
+                [f32::from(v.is_some()), v3.x, v3.y, v3.z]
+            };
+            let (set, add, spin) = (row(push.set), push.add, row(push.spin));
+            let numbers = set.into_iter().chain([add.x, add.y, add.z]).chain(spin).map(short);
+            pushes.push((o.player, std::iter::once(json!(bits(part))).chain(numbers).collect()));
+        }
         explicit.retain(|part, _| t.exists(*part) && !t.is_destroyed(*part).unwrap_or(true));
-        owned.retain(|part, o| {
+        for (part, o) in owned.iter() {
             let live = t.exists(*part)
                 && !t.is_destroyed(*part).unwrap_or(true)
                 && t.get_bool(*part, Property::Anchored) == Some(false)
                 && t.is_descendant_of(*part, ws).unwrap_or(false)
+                && !welds.is_carried(*part)
                 && players.iter().any(|c| c.player == o.player && c.remote);
-            let pose = t.get_vec3(*part, Property::Position).zip(t.get_vec3(*part, Property::Orientation));
             let moved = o.heard
-                && pose.is_some_and(|(p, r)| {
+                && t.pose(*part).is_some_and(|(p, r)| {
                     (p - o.placed.0).length() > 0.01 || (r - o.placed.1).length() > 0.01
                 });
-            if live && !moved && !pushed.contains(part) {
-                return true;
+            if !live || moved || refused.contains(part) {
+                *gone.entry(o.unit).or_default() |= live;
             }
-            if live {
+        }
+        refused.clear();
+        owned.retain(|part, o| {
+            let Some(cools) = gone.get(&o.unit) else { return true };
+            if *cools {
                 cool.insert(*part, now + COOL);
             }
             drops.push((o.player, *part));
             false
         });
+        let sitting: Vec<(InstanceId, InstanceId)> =
+            self.avatars.iter().filter_map(|a| Some((a.seating.seat()?, a.player))).collect();
+        let sat = *seats != sitting;
         *frame = frame.wrapping_add(1);
-        if (*frame).is_multiple_of(EVERY) && players.iter().any(|c| c.remote) {
-            let roots = self.welds.roots();
-            let jointed = self.physics.jointed();
+        if (sat || (*frame).is_multiple_of(EVERY)) && players.iter().any(|c| c.remote) {
+            let held = |p: InstanceId| t.get_bool(p, Property::Anchored) != Some(false);
+            let mut links: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+            for (a, b) in physics.joined_pairs() {
+                let (a, b) = (welds.root_for(a), welds.root_for(b));
+                if a != b && !held(a) && !held(b) {
+                    links.entry(a).or_default().push(b);
+                    links.entry(b).or_default().push(a);
+                }
+            }
+            let drivers: HashMap<InstanceId, InstanceId> = sitting
+                .iter()
+                .filter(|(seat, _)| t.class(*seat) == Ok(ClassKind::VehicleSeat))
+                .map(|(seat, player)| (welds.root_for(*seat), *player))
+                .collect();
+            let asked: HashMap<InstanceId, Option<InstanceId>> =
+                explicit.iter().map(|(part, owner)| (welds.root_for(*part), *owner)).collect();
             let mut count: HashMap<InstanceId, usize> = HashMap::new();
             for o in owned.values() {
                 *count.entry(o.player).or_default() += 1;
             }
-            let loose: Vec<InstanceId> = loose.update(&t).iter().copied().collect();
-            for part in loose {
-                let current = owned.get(&part).map(|o| o.player);
-                let wanted = explicit.get(&part).copied();
+            let loose = loose.update(&t);
+            let first = drivers.keys().copied().filter(|root| loose.contains(root));
+            let all: Vec<InstanceId> = first.chain(loose.iter().copied()).collect();
+            let mut seen: HashSet<InstanceId> = HashSet::new();
+            for part in all {
+                if seen.contains(&part) || welds.is_carried(part) {
+                    continue;
+                }
                 let Some(pos) = t.get_vec3(part, Property::Position) else { continue };
-                if current.is_none()
-                    && wanted.is_none()
-                    && !players.iter().any(|c| c.remote && (c.at - pos).length() <= KEEP)
+                let near = players.iter().any(|c| c.remote && (c.at - pos).length() <= KEEP);
+                if !near
+                    && !owned.contains_key(&part)
+                    && !drivers.contains_key(&part)
+                    && !asked.contains_key(&part)
                 {
                     continue;
                 }
-                let free = !roots.contains(&part)
-                    && !self.welds.is_carried(part)
-                    && !jointed.contains(&part)
-                    && !cool.contains_key(&part)
-                    && crate::own::free_part(&t, part);
-                let want = if free { choose(current, pos, &players, wanted) } else { None };
-                if want == current {
+                let roots = unit(part, &links);
+                seen.extend(&roots);
+                let current = roots.iter().find_map(|r| owned.get(r)).map(|o| o.player);
+                let wanted = roots.iter().find_map(|r| asked.get(r).copied());
+                let driver = roots.iter().find_map(|r| drivers.get(r)).copied();
+                let with: Vec<(InstanceId, Vec<InstanceId>)> = roots
+                    .iter()
+                    .map(|root| {
+                        let mut parts: Vec<InstanceId> = welds.carried_by(*root).collect();
+                        parts.sort_unstable();
+                        (*root, parts)
+                    })
+                    .collect();
+                let size = with.iter().map(|(_, parts)| parts.len() + 1).sum::<usize>();
+                let free = (size <= MOST_PARTS || driver.is_some())
+                    && !roots.iter().any(|r| cool.contains_key(r))
+                    && with
+                        .iter()
+                        .flat_map(|(root, parts)| parts.iter().chain([root]))
+                        .all(|p| crate::own::free_part(&t, *p));
+                let want = match (free, wanted, driver) {
+                    (false, ..) => None,
+                    (_, None, Some(driver)) => {
+                        players.iter().find(|c| c.player == driver && c.remote).map(|c| c.player)
+                    }
+                    _ => choose(current, pos, &players, wanted),
+                };
+                let same = with.iter().all(|(root, parts)| {
+                    owned.get(root).map(|o| (o.player, o.unit)) == want.map(|p| (p, roots[0]))
+                        && owned.get(root).is_none_or(|o| o.parts == *parts)
+                });
+                if same {
                     continue;
                 }
-                if let Some(c) = current {
-                    owned.remove(&part);
-                    drops.push((c, part));
-                    *count.entry(c).or_default() -= 1;
+                for root in &roots {
+                    if let Some(o) = owned.remove(root) {
+                        *count.entry(o.player).or_default() -= 1;
+                        drops.push((o.player, *root));
+                    }
                 }
                 let Some(p) = want else { continue };
                 let n = count.entry(p).or_default();
-                if *n >= MOST {
+                if *n + roots.len() > MOST && driver.is_none() {
                     continue;
                 }
-                *n += 1;
-                let turn = t.get_vec3(part, Property::Orientation).unwrap_or_default();
-                owned.insert(
-                    part,
-                    Owned {
-                        player: p,
-                        heard: false,
-                        placed: (pos, turn),
-                        velocity: self.physics.velocity(part),
-                        spin: self.physics.angular_velocity(part),
-                    },
-                );
-                adds.push((p, part));
+                *n += roots.len();
+                for (root, parts) in with {
+                    owned.insert(
+                        root,
+                        Owned {
+                            player: p,
+                            heard: false,
+                            placed: t.pose(root).unwrap_or_default(),
+                            velocity: physics.velocity(root),
+                            spin: physics.angular_velocity(root),
+                            unit: roots[0],
+                            parts,
+                            travel: None,
+                            pushes: None,
+                        },
+                    );
+                    adds.push((p, root));
+                }
             }
         }
-        if drops.is_empty() && adds.is_empty() {
+        *seats = sitting;
+        if drops.is_empty() && adds.is_empty() && pushes.is_empty() {
             return Vec::new();
         }
-        let mut news: HashMap<InstanceId, (Vec<Json>, Vec<Json>)> = HashMap::new();
-        for (player, part) in drops {
-            let p = t.get_vec3(part, Property::Position).unwrap_or_default();
-            let o = t.get_vec3(part, Property::Orientation).unwrap_or_default();
-            news.entry(player).or_default().1.push(json!([bits(part), p.x, p.y, p.z, o.x, o.y, o.z]));
+        #[derive(Default)]
+        struct News {
+            add: Vec<Json>,
+            with: Vec<Json>,
+            drop: Vec<Json>,
+            push: Vec<Json>,
         }
-        for (player, part) in adds {
-            let Some(own) = self.owners.owned.get(&part) else { continue };
-            let (p, o, v, w) = (own.placed.0, own.placed.1, own.velocity, own.spin);
-            news.entry(player).or_default().0.push(json!([
-                bits(part),
-                p.x,
-                p.y,
-                p.z,
-                o.x,
-                o.y,
-                o.z,
-                v.x,
-                v.y,
-                v.z,
-                w.x,
-                w.y,
-                w.z
-            ]));
+        let mut news: HashMap<InstanceId, News> = HashMap::new();
+        let flat = |(p, o): (Vec3, Vec3)| [p.x, p.y, p.z, o.x, o.y, o.z];
+        for (player, part) in &drops {
+            let mut row = vec![json!(bits(*part))];
+            row.extend(flat(t.pose(*part).unwrap_or_default()).map(|x| json!(x)));
+            news.entry(*player).or_default().drop.push(Json::Array(row));
+        }
+        for (player, part) in &adds {
+            let Some(own) = owned.get(part) else { continue };
+            let (v, w) = (own.velocity, own.spin);
+            let mut row = vec![json!(bits(*part))];
+            row.extend(flat(own.placed).into_iter().chain([v.x, v.y, v.z, w.x, w.y, w.z]).map(|x| json!(x)));
+            let news = news.entry(*player).or_default();
+            news.add.push(Json::Array(row));
+            let mut with = vec![json!(bits(own.unit)), json!(bits(*part))];
+            for p in &own.parts {
+                let offset = welds.offset_of(*p).unwrap_or_default();
+                let mut row = vec![json!(bits(*p))];
+                row.extend(flat((offset.pos, offset.rot.to_orientation())).map(|x| json!(x)));
+                with.push(Json::Array(row));
+            }
+            news.with.push(Json::Array(with));
+        }
+        for (player, row) in pushes {
+            news.entry(player).or_default().push.push(row);
         }
         drop(t);
-        self.runtime.set_network_owners(self.owners.owners());
+        if !drops.is_empty() || !adds.is_empty() {
+            self.runtime.set_network_owners(self.owners.owners());
+        }
         news.into_iter()
-            .map(|(player, (add, drop))| (player, json!({ "t": "own", "add": add, "drop": drop })))
+            .map(|(player, n)| {
+                (player, json!({ "t": "own", "add": n.add, "with": n.with, "drop": n.drop, "push": n.push }))
+            })
             .collect()
     }
 
@@ -6392,7 +6659,7 @@ impl PlaySession {
     ) {
         for (id, request) in self.runtime.take_velocity_requests() {
             let ours = !joined.back.contains_key(&id)
-                || joined.back.get(&id).is_some_and(|b| joined.owned.contains(b))
+                || joined.drives.contains(&id)
                 || own.is_some_and(|m| t.is_descendant_of(id, m).unwrap_or(false));
             let id = self.moved_by(t, id);
             if !ours || t.get_bool(id, Property::Anchored) != Some(false) {
@@ -6410,7 +6677,101 @@ impl PlaySession {
         if ticks {
             let goals = self.runtime.drag_goals();
             let dt = std::mem::take(&mut joined.movers_wait);
-            crate::movers::apply(t, &self.welds, &mut self.physics, &goals, dt);
+            let mut ties = crate::movers::apply(t, &self.welds, &mut self.physics, &goals, dt);
+            if joined.drives.is_empty() {
+                self.physics.set_joints(Vec::new());
+            } else {
+                let ours = |p: InstanceId| joined.drives.contains(&p);
+                ties.retain(|j| ours(j.part0) || ours(j.part1));
+                self.hinges.before_physics(t, &mut self.physics, dt, ties, &self.welds, &ours);
+            }
+        }
+    }
+
+    /// On a joined computer: readies the parts it moves for physics.
+    fn move_given(&mut self, joined: &Joined, t: &mut InstanceTree, dt: f32, ticks: bool) {
+        if !joined.drives.is_empty() {
+            crate::seat::drive_vehicles(t, &mut self.physics, dt, &|seat| {
+                joined.drives.contains(&seat).then(|| self.welds.root_for(seat))
+            });
+        }
+        if ticks {
+            self.welds.hold_given(t, &mut self.physics);
+        }
+    }
+
+    /// The seat our own character drives from here: one of the parts we move.
+    fn driven_seat(&self, joined: &Joined, t: &InstanceTree, c: Character) -> Option<InstanceId> {
+        t.get_ref(c.humanoid, Property::SeatPart).filter(|s| joined.drives.contains(s) && !c.is_dead(t))
+    }
+
+    /// Drives the vehicle our own character `c` sits in, and keeps everyone in it on their seats.
+    fn drive_own(
+        &mut self,
+        joined: &mut Joined,
+        t: &mut InstanceTree,
+        (c, seat): (Character, InstanceId),
+        input: CharacterInput,
+        dt: f32,
+        held: &[InstanceId],
+    ) {
+        if t.class(seat) == Ok(ClassKind::VehicleSeat) {
+            let (throttle, steer) = crate::seat::vehicle_input(t, seat, &input);
+            crate::seat::set_controls(t, seat, throttle, steer);
+        }
+        let ticks = self.physics.tick_due(dt);
+        let people: Vec<(InstanceId, Option<InstanceId>)> = t
+            .service(ClassKind::Players)
+            .map(|players| t.children(players).unwrap_or_default())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|player| t.get_ref(*player, Property::Character))
+            .map(|model| {
+                let humanoid = t.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten();
+                (model, humanoid.and_then(|h| t.get_ref(h, Property::SeatPart)))
+            })
+            .collect();
+        if ticks {
+            self.carry_others(joined, t, c, held);
+            let solid = |p: &InstanceId| t.get_bool(*p, Property::CanCollide) == Some(true);
+            let bodies: Vec<InstanceId> = people
+                .iter()
+                .flat_map(|(model, _)| t.descendants_of_class(*model, ClassKind::Part))
+                .filter(solid)
+                .collect();
+            for part in joined.drives.iter().filter(|p| solid(p)) {
+                for body in &bodies {
+                    self.physics.pass_through(*part, *body);
+                }
+            }
+        }
+        self.move_given(joined, t, dt, ticks);
+        self.push_local_parts(joined, t, Some(c.model), ticks);
+        self.physics.carry(c.root, &[]);
+        self.physics.hear_touches([]);
+        self.physics.set_own(None);
+        self.physics.step(t, dt);
+        self.welds.put_given(t);
+        for (model, seat) in people {
+            let Some(seat) = seat.filter(|s| joined.drives.contains(s)) else { continue };
+            let Ok(Some(root)) = t.find_first_child(model, playlibre_script::names::character::ROOT_PART)
+            else {
+                continue;
+            };
+            let (Some(to), Some(from)) = (crate::seat::place_on(t, seat), t.pose(root)) else { continue };
+            if to == from {
+                self.physics.ride(t, root, seat);
+                continue;
+            }
+            let frame = |(p, o): (Vec3, Vec3)| CFrame::new(p, Rotation::from_orientation(o));
+            let by = frame(to) * frame(from).inverse();
+            for part in t.descendants_of_class(model, ClassKind::Part) {
+                let Some(at) = t.pose(part) else { continue };
+                let at = by * frame(at);
+                let (p, o) = if part == root { to } else { (at.pos, at.rot.to_orientation()) };
+                let _ = t.set_pose(part, p, o);
+            }
+            self.physics.ride(t, root, seat);
         }
     }
 
@@ -6452,6 +6813,7 @@ impl PlaySession {
         let requests = self.runtime.take_move_requests();
         let Some(c) = self.avatars[index].character else {
             joined.owning = false;
+            joined.riding = None;
             self.welds.along.clear();
             joined.take_along(&mut tree.borrow_mut(), &[]);
             return;
@@ -6486,6 +6848,14 @@ impl PlaySession {
             // What scripts welded on since comes along from the start.
             self.welds.carry_within(&mut tree.borrow_mut(), c.model, &|id| joined.heard.get(&id).copied());
         }
+        let riding = self.driven_seat(joined, &tree.borrow(), c);
+        if let Some(left) = joined.riding.filter(|s| riding != Some(*s) && joined.drives.contains(s)) {
+            crate::seat::set_controls(&mut tree.borrow_mut(), left, 0.0, 0.0);
+        }
+        joined.riding = riding;
+        if let Some(seat) = riding {
+            self.drive_own(joined, &mut tree.borrow_mut(), (c, seat), input, dt, held);
+        }
         joined.owning = {
             let mut t = tree.borrow_mut();
             let owning = !c.is_dead(&t) && t.get_ref(c.humanoid, Property::SeatPart).is_none();
@@ -6498,6 +6868,7 @@ impl PlaySession {
                 if ticks {
                     self.carry_others(joined, &t, c, held);
                 }
+                self.move_given(joined, &mut t, dt, ticks);
                 self.push_local_parts(joined, &t, Some(c.model), ticks);
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
@@ -6520,13 +6891,16 @@ impl PlaySession {
         }
         self.pose_character(index, input, dt);
         self.welds.pose_joints_within(&mut tree.borrow_mut(), c.model, &|id| !joined.back.contains_key(&id));
-        if !joined.owning {
+        if !joined.owning && riding.is_none() {
             self.welds.along.clear();
             joined.take_along(&mut tree.borrow_mut(), &[]);
             return;
         }
         self.welds.carry_within(&mut tree.borrow_mut(), c.model, &|id| joined.heard.get(&id).copied());
         joined.take_along(&mut tree.borrow_mut(), &self.welds.along);
+        if riding.is_some() {
+            return;
+        }
         let (Some(model), Some(pos)) =
             (joined.back.get(&c.model).copied(), tree.borrow().get_vec3(c.root, Property::Position))
         else {
@@ -7193,7 +7567,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (17, 16103249109964775563),
+            (18, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

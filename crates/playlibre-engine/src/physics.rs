@@ -1107,6 +1107,11 @@ impl Physics {
         self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect()
     }
 
+    /// The pairs of parts that joints hold.
+    pub(crate) fn joined_pairs(&self) -> impl Iterator<Item = (InstanceId, InstanceId)> + '_ {
+        self.joints.iter().map(|j| (j.part0, j.part1))
+    }
+
     /// Sets the joints (hinges, ropes, springs) between parts.
     pub fn set_joints(&mut self, joints: Vec<JointSpec>) {
         self.joints = joints;

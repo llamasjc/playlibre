@@ -149,7 +149,8 @@ pub(crate) fn angle_of(tree: &InstanceTree, a0: InstanceId, a1: InstanceId) -> O
 
 impl Hinges {
     /// Works out every hinge and its motor, and hands them to physics as
-    /// joints (alongside `others`, the other joints this step).
+    /// joints (alongside `others`, the other joints this step), those with
+    /// a part that is `ours` to move.
     pub fn before_physics(
         &mut self,
         tree: &InstanceTree,
@@ -157,6 +158,7 @@ impl Hinges {
         dt: f32,
         others: Vec<JointSpec>,
         welds: &Welds,
+        ours: &dyn Fn(InstanceId) -> bool,
     ) {
         let ws = tree.workspace();
         let welded = |a: InstanceId, b: InstanceId| welds.root_for(a) == welds.root_for(b);
@@ -284,6 +286,7 @@ impl Hinges {
             }
             joints.push(JointSpec { id, part0: p0, part1: p1, frame0: frame(l0), frame1: frame(l1), kind });
         }
+        joints.retain(|j| ours(j.part0) || ours(j.part1));
         physics.set_joints(joints);
     }
 

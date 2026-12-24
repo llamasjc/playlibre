@@ -41,6 +41,18 @@ impl Carry {
         Carry { root, offset, turn, placed: now, root_at: None, told: None }
     }
 
+    /// Puts `part` at its place on its root, which is at `root`.
+    fn put(&mut self, tree: &mut InstanceTree, part: InstanceId, root: (Vec3, Vec3)) {
+        if self.root_at != Some(root) {
+            let cf = cframe(root) * self.offset;
+            self.placed = (cf.pos, cf.rot.to_orientation());
+            self.root_at = Some(root);
+        }
+        if pose(tree, part) != Some(self.placed) {
+            let _ = tree.set_pose(part, self.placed.0, self.placed.1);
+        }
+    }
+
     /// Takes the host's word on where it sits, when that is new.
     fn hear(&mut self, said: CFrame) {
         let differs = |old: &CFrame| {
@@ -73,6 +85,8 @@ pub struct Welds {
     roots_changed: bool,
     /// Parts outside our own character's model that it carries, on a joined computer.
     pub(crate) along: Vec<InstanceId>,
+    /// Roots the host gave a joined computer to move, with what they carry.
+    given: HashSet<InstanceId>,
 }
 
 /// A part's place as the host said it, and the step it was there.
@@ -642,16 +656,6 @@ impl Welds {
 
     /// Puts every carried part back at its place on its root.
     pub fn after_physics(&mut self, tree: &mut InstanceTree) {
-        let put = |tree: &mut InstanceTree, part: InstanceId, carry: &mut Carry, root: (Vec3, Vec3)| {
-            if carry.root_at != Some(root) {
-                let cf = cframe(root) * carry.offset;
-                carry.placed = (cf.pos, cf.rot.to_orientation());
-                carry.root_at = Some(root);
-            }
-            if pose(tree, part) != Some(carry.placed) {
-                let _ = tree.set_pose(part, carry.placed.0, carry.placed.1);
-            }
-        };
         if let Some(known) = &mut self.known
             && known.look(tree)
         {
@@ -659,7 +663,7 @@ impl Welds {
                 let Some(root) = pose(tree, known.roots[i]) else { continue };
                 for part in &known.groups[i] {
                     if let Some(carry) = self.carried.get_mut(part) {
-                        put(tree, *part, carry, root);
+                        carry.put(tree, *part, root);
                     }
                 }
             }
@@ -668,7 +672,7 @@ impl Welds {
         self.known = None;
         for (part, carry) in &mut self.carried {
             let Some(root) = pose(tree, carry.root) else { continue };
-            put(tree, *part, carry, root);
+            carry.put(tree, *part, root);
         }
     }
 
@@ -724,6 +728,8 @@ impl Welds {
             along.extend(others);
         }
         self.along = along;
+        let given = &self.given;
+        carried.extend(self.carried.drain().filter(|(_, c)| given.contains(&c.root)));
         self.carried = carried;
         self.roots_changed = true;
         self.known = None;
@@ -737,6 +743,72 @@ impl Welds {
             (Some(seen), Some(joints)) => !Rc::ptr_eq(seen, &joints.groups),
             _ => true,
         }
+    }
+
+    /// On a joined computer: `root` is ours to move from here on, and
+    /// carries `parts` where the host says they sit on it.
+    pub(crate) fn take_on(&mut self, root: InstanceId, parts: &[(InstanceId, CFrame)]) {
+        self.let_go(root);
+        self.given.insert(root);
+        for (part, offset) in parts {
+            let turn = crate::physics::orientation_quat(offset.rot.to_orientation());
+            let placed = (Vec3::ZERO, Vec3::ZERO);
+            let carry = Carry { root, offset: *offset, turn, placed, root_at: None, told: None };
+            self.carried.insert(*part, carry);
+        }
+        self.known = None;
+        self.roots_changed = true;
+    }
+
+    /// The host moves `root` again. Returns what it carried.
+    pub(crate) fn let_go(&mut self, root: InstanceId) -> Vec<(InstanceId, CFrame)> {
+        if !self.given.remove(&root) {
+            return Vec::new();
+        }
+        let parts =
+            self.carried.iter().filter(|(_, c)| c.root == root).map(|(p, c)| (*p, c.offset)).collect();
+        self.carried.retain(|_, c| c.root != root);
+        self.known = None;
+        self.roots_changed = true;
+        parts
+    }
+
+    /// Before physics on a joined computer: takes in where scripts and
+    /// joints put the parts our roots carry, and tells physics.
+    pub(crate) fn hold_given(&mut self, tree: &InstanceTree, physics: &mut Physics) {
+        let mut welded = HashMap::new();
+        for (part, carry) in self.carried.iter_mut().filter(|(_, c)| self.given.contains(&c.root)) {
+            if let (Some(root), Some(now)) = (pose(tree, carry.root), pose(tree, *part))
+                && now != carry.placed
+            {
+                *carry = Carry::new(carry.root, root, now);
+            }
+            welded.insert(*part, (carry.root, (carry.offset.pos, carry.turn)));
+        }
+        physics.set_welds(welded);
+    }
+
+    /// Puts what the roots given to us carry back in place.
+    pub(crate) fn put_given(&mut self, tree: &mut InstanceTree) {
+        for (part, carry) in self.carried.iter_mut().filter(|(_, c)| self.given.contains(&c.root)) {
+            let Some(root) = pose(tree, carry.root) else { continue };
+            carry.put(tree, *part, root);
+        }
+    }
+
+    /// Puts what `root` carries back on it now, after something moved it.
+    pub(crate) fn put_on(&mut self, tree: &mut InstanceTree, root: InstanceId) {
+        let Some(at) = pose(tree, root) else { return };
+        let parts: Vec<InstanceId> = self.carried_by(root).collect();
+        for part in parts {
+            if let Some(carry) = self.carried.get_mut(&part) {
+                carry.put(tree, part, at);
+            }
+        }
+    }
+
+    pub(crate) fn offset_of(&self, part: InstanceId) -> Option<CFrame> {
+        self.carried.get(&part).map(|c| c.offset)
     }
 
     /// The root of each carried part, if any changed since last asked.
@@ -760,9 +832,9 @@ impl Welds {
         parts.filter(move |p| self.carried.get(p).is_some_and(|c| c.root == root))
     }
 
-    /// Every part that is carried.
+    /// Every part that is carried, but for those on roots given to us.
     pub fn all_carried(&self) -> impl Iterator<Item = InstanceId> + '_ {
-        self.carried.keys().copied()
+        self.carried.iter().filter(|(_, c)| !self.given.contains(&c.root)).map(|(id, _)| *id)
     }
 
     pub fn roots(&self) -> HashSet<InstanceId> {
