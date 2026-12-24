@@ -118,6 +118,81 @@ jobs:
           packaging/ci/check-android-lib.sh target/${{ matrix.target }}/ci/libplaylibre.so \
             ${{ matrix.machine }} ${{ matrix.class }} ${{ matrix.target }}
 
+  browser:
+    # The player for web browsers, with WebGL 2 and with WebGPU: it builds,
+    # and joins a real game in Chrome and draws it. It used to be built only
+    # for a release, so it broke without anyone noticing.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-browser
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/playlibre-web-tools
+          key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
+      - name: Build
+        run: WEB_PLAYER_QUICK=1 packaging/web/build-player.sh target/web-player
+      - name: Build a game server to join
+        run: cargo build --locked --profile ci -p playlibre --no-default-features --bin playlibre
+      - name: Play a game in Chrome
+        run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --picture browser.png
+      - name: Play with good graphics
+        run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --graphics 8 --picture browser-good.png
+      - name: Play as a phone
+        run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --touch --picture browser-phone.png
+      - name: Play with WebGPU
+        run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --webgpu --graphics 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-pictures
+          path: browser*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  iphone:
+    # A type check only, on Linux: see the script. Releases build the app.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-iphone
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: packaging/ci/check-iphone.sh
+
+  arm32:
+    # Scripts, instances and the engine tested as the 32-bit ARM code old
+    # Android phones run, on an emulated processor.
+    name: tests (32-bit ARM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-arm32
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+      - run: packaging/ci/test-arm32.sh
+
   bench:
     # Times the engine's hot paths on this commit and the one before it, on
     # the same runner, and fails when something got much slower.

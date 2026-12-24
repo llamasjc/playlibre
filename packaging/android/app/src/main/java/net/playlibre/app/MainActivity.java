@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.DisplayCutout;
@@ -36,6 +37,19 @@ public class MainActivity extends GameActivity {
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemBars();
+    }
+
+    /**
+     * Android is taking the window away for good. GameActivity's own
+     * onDestroy waits for the native side to end, but that only ends when
+     * the player quits from PlayLibre's menu, so both would wait for each
+     * other and the app would freeze. Ending the process frees everything,
+     * and the next start gets a fresh one.
+     */
+    @Override
+    protected void onDestroy() {
+        Process.killProcess(Process.myPid());
+        super.onDestroy();
     }
 
     @Override

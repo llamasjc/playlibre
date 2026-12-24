@@ -4,6 +4,9 @@
 #
 #   bash packaging/web/build-player.sh [out-dir]     (default: target/web-player)
 #
+# With WEB_PLAYER_QUICK=1 it builds the same code in a third of the time, but
+# bigger and slower: enough to see whether it builds and plays (CI does).
+#
 # It needs Rust (the toolchain in rust-toolchain or 1.97+), git and curl, on
 # Linux x86_64. Luau, the scripting language, is C++, and a browser has no C
 # library, so the first run also downloads the WASI SDK (a clang and C
@@ -93,12 +96,20 @@ export AR_wasm32_unknown_unknown="$sdk/bin/llvm-ar"
 export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS -msimd128"
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -C target-feature=+simd128 -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
 cd "$root"
+quick="${WEB_PLAYER_QUICK:-}"
+if [ -n "$quick" ]; then
+    export CARGO_PROFILE_WEB_LTO=false CARGO_PROFILE_WEB_CODEGEN_UNITS=16
+fi
 build() {
     local name="$1"
     shift
     cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
-    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "target/wasm32-unknown-unknown/web/playlibre_web.wasm"
+    wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/playlibre_web.wasm"
     local wasm="$out/${name}_bg.wasm"
+    if [ -n "$quick" ]; then
+        echo "export const WASM_SIZE = $(stat -c %s "$wasm");" >> "$out/$name.js"
+        return
+    fi
     "$binaryen/bin/wasm-opt" -O4 --low-memory-unused --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
         --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling \
         "$wasm" -o "$wasm.opt"
@@ -114,6 +125,7 @@ build playlibre_web
 build playlibre_web_webgpu --no-default-features --features webgpu
 cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
 for f in "$out/NotoSansSC-Regular.otf" "$out/emoji.bin"; do
+    [ -z "$quick" ] || break
     gzip -9kf "$f"
     zstd -19 -qf "$f"
     if command -v brotli >/dev/null; then brotli -q 11 -f "$f"; fi
