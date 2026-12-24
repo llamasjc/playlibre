@@ -64,6 +64,9 @@ pub enum Change {
     },
     /// A terrain's cells changed.
     VoxelsChanged(InstanceId),
+    /// The Value of a value object that keeps it by name (a CFrameValue's or
+    /// a BrickColorValue's) changed.
+    ValueChanged(InstanceId),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -1515,6 +1518,9 @@ impl InstanceTree {
                 self.renames += 1;
             }
             self.note_touched(id);
+            if name == "Value" && matches!(class, ClassKind::CFrameValue | ClassKind::BrickColorValue) {
+                self.changes.push(Change::ValueChanged(id));
+            }
             if name == STAND_IN {
                 self.classes.renamed(id, class as usize);
                 let at = id.index as usize;

@@ -112,7 +112,8 @@ fn needed(before: &InstanceTree, after: &InstanceTree, changes: &[Change]) -> BT
             Change::AttributeChanged { id, .. }
             | Change::TagAdded { id, .. }
             | Change::TagRemoved { id, .. }
-            | Change::VoxelsChanged(id) => {
+            | Change::VoxelsChanged(id)
+            | Change::ValueChanged(id) => {
                 if old(id) {
                     need.insert("change");
                 }

@@ -2670,8 +2670,6 @@ add(props, "Shirt", { ShirtTemplate = "", Color3 = Color3.new(1, 1, 1) })
 add(props, "Pants", { PantsTemplate = "", Color3 = Color3.new(1, 1, 1) })
 add(props, "CFrameValue", { Value = CFrame.new() })
 add(props, "BrickColorValue", { Value = BrickColor.new("Medium stone grey") })
-plain_signals("CFrameValue", { "Changed" })
-plain_signals("BrickColorValue", { "Changed" })
 
 -- Players and the game -------------------------------------------------------
 
