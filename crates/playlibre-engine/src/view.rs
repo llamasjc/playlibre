@@ -1550,8 +1550,9 @@ impl PartMeshes {
 /// instead of 32 without): normals as two 16-bit numbers, texture
 /// positions and colours as 16-bit fractions, and 16-bit indices when
 /// there are few enough corners. Texture positions stay full size when
-/// they span so far that a step would show (a wobbling texture). Places
-/// stay full size: packed ones weren't drawn at all.
+/// they span so far that a step would show (a wobbling texture), and with
+/// WebGL 2, where each mesh with packed ones needs a bind group of its own.
+/// Places stay full size: packed ones weren't drawn at all.
 pub(crate) fn pack_mesh(mesh: &mut Mesh) {
     use bevy::mesh::{AttributeQuantization, VertexAttributeValues};
     let uv_span = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
@@ -1564,7 +1565,7 @@ pub(crate) fn pack_mesh(mesh: &mut Mesh) {
         _ => f32::INFINITY,
     };
     let _ = mesh.compress_normals();
-    if uv_span <= 64.0 {
+    if uv_span <= 64.0 && !WEBGL {
         let _ = mesh.compress_uv0();
     }
     if mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some() {
@@ -2192,7 +2193,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         },
         Transform::from_xyz(-18.0, 16.0, 24.0).with_rotation(rig.rotation()),
     ));
-    let mut sun = commands.spawn((
+    commands.spawn((
         Sun,
         bevy::camera::visibility::RenderLayers::from_layers(&[0, SHADOW_LAYER]),
         DirectionalLight {
@@ -2214,10 +2215,8 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         // Its size carries ShadowSoftness to the shader (see shadows.wesl).
         bevy::light::SunDisk { angular_size: 0.0, intensity: 0.0 },
         Transform::from_xyz(8.0, 20.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        bevy::pbr::MovingShadows::default(),
     ));
-    if !WEBGL {
-        sun.insert(bevy::pbr::MovingShadows::default());
-    }
     if !WEBGL {
         commands.spawn((
             SkyFill,

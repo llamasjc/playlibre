@@ -1237,6 +1237,8 @@ pub fn prepare_lights(
     let max_texture_array_layers = 1;
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     let max_texture_cubes = 1;
+    // One more for what moves (see `MovingShadows`).
+    let max_directional_layers = max_texture_array_layers.max(2);
 
     // When storage buffers are available, rect lights are clustered.
     // Otherwise they fall back to a non-clustered uniform capped at `MAX_RECT_LIGHTS`.
@@ -1535,7 +1537,7 @@ pub fn prepare_lights(
 
         num_directional_cascades_enabled = num_directional_cascades_enabled
             .max(num_directional_cascades_for_this_view)
-            .min(max_texture_array_layers);
+            .min(max_directional_layers);
     }
 
     global_clusterable_object_meta
@@ -1604,9 +1606,11 @@ pub fn prepare_lights(
                     .min(render_device.limits().max_texture_dimension_2d),
                 height: (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
+                // (With WebGL 2, a texture of one layer is no array.)
                 depth_or_array_layers: (num_directional_cascades_enabled
                     + spot_light_shadow_maps_count)
-                    .max(1) as u32,
+                    .max(if MAX_CASCADES_PER_LIGHT == 1 { 2 } else { 1 })
+                    as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1628,14 +1632,7 @@ pub fn prepare_lights(
             .create_view(&TextureViewDescriptor {
                 label: Some("directional_light_shadow_map_array_texture_view"),
                 format: None,
-                #[cfg(any(
-                    not(feature = "webgl"),
-                    not(target_arch = "wasm32"),
-                    feature = "webgpu"
-                ))]
                 dimension: Some(TextureViewDimension::D2Array),
-                #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-                dimension: Some(TextureViewDimension::D2),
                 usage: None,
                 aspect: TextureAspect::DepthOnly,
                 base_mip_level: 0,
@@ -1872,7 +1869,7 @@ pub fn prepare_lights(
 
                 if num_directional_cascades_enabled_for_this_view
                     + cascades * light.maps_per_cascade()
-                    <= max_texture_array_layers
+                    <= max_directional_layers
                 {
                     flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED;
                     num_cascades += cascades;
@@ -3103,11 +3100,6 @@ pub struct ShadowBatchSetKey {
     /// The function used to draw.
     pub draw_function: DrawFunctionId,
 
-    /// The ID of a bind group specific to the material.
-    ///
-    /// In the case of PBR, this is the `MaterialBindGroupIndex`.
-    pub material_bind_group_index: Option<u32>,
-
     /// The IDs of the slabs of GPU memory in the mesh allocator that contain
     /// the mesh data.
     ///
@@ -3115,6 +3107,11 @@ pub struct ShadowBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+
+    /// The ID of a bind group specific to the material.
+    ///
+    /// In the case of PBR, this is the `MaterialBindGroupIndex`.
+    pub material_bind_group_index: Option<u32>,
 }
 
 impl PhaseItemBatchSetKey for ShadowBatchSetKey {

@@ -220,11 +220,6 @@ pub struct Opaque3dBatchSetKey {
     /// The function used to draw.
     pub draw_function: DrawFunctionId,
 
-    /// The ID of a bind group specific to the material instance.
-    ///
-    /// In the case of PBR, this is the `MaterialBindGroupIndex`.
-    pub material_bind_group_index: Option<u32>,
-
     /// The IDs of the slabs of GPU memory in the mesh allocator that contain
     /// the mesh data.
     ///
@@ -232,6 +227,11 @@ pub struct Opaque3dBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+
+    /// The ID of a bind group specific to the material instance.
+    ///
+    /// In the case of PBR, this is the `MaterialBindGroupIndex`.
+    pub material_bind_group_index: Option<u32>,
 
     /// Index of the slab that the lightmap resides in, if a lightmap is
     /// present.

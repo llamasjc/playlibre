@@ -67,9 +67,7 @@ impl Plugin for ShadowHoldPlugin {
         app.add_plugins(ExtractResourcePlugin::<Kept>::default());
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
         render.add_systems(Render, skip.in_set(RenderSystems::PrepareResources));
-        if bevy::pbr::MAX_CASCADES_PER_LIGHT > 1 {
-            render.add_systems(Render, widen.in_set(RenderSystems::PrepareAssets));
-        }
+        render.add_systems(Render, widen.in_set(RenderSystems::PrepareAssets));
     }
 }
 

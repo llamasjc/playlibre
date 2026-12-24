@@ -785,8 +785,7 @@ fn mesh_uniform(
 ) -> Option<MeshUniform> {
     let RenderMeshInstances::CpuBuilding(ref instances) = **instances else { return None };
     let instance = instances.get(&main_entity)?;
-    let first_vertex = allocator.mesh_vertex_slice(&instance.mesh_asset_id()).map_or(0, |s| s.range.start);
-    let metadata = allocator.mesh_metadata_slice(&instance.mesh_asset_id()).map(|s| s.range.start);
+    let (first_vertex, metadata) = allocator.mesh_starts(&instance.mesh_asset_id()).unwrap_or_default();
     Some(MeshUniform::new(
         &instance.transforms,
         first_vertex,

@@ -3075,20 +3075,14 @@ impl GetBatchData for MeshPipeline {
         };
         let mesh_instance = mesh_instances.get(&main_entity)?;
         let mesh_asset_id = mesh_instance.mesh_asset_id();
-        let first_vertex_index = match mesh_allocator.mesh_vertex_slice(&mesh_asset_id) {
-            Some(mesh_vertex_slice) => mesh_vertex_slice.range.start,
-            None => 0,
-        };
+        let (first_vertex_index, metadata_index) =
+            mesh_allocator.mesh_starts(&mesh_asset_id).unwrap_or_default();
         let mesh_slabs = mesh_allocator.mesh_slabs(&mesh_asset_id)?;
         let maybe_lightmap = lightmaps.render_lightmaps.get(&main_entity);
 
         let current_skin_index = skin_uniforms.skin_index(main_entity);
         let morph_descriptor_index = morph_indices.morph_descriptor_index(main_entity);
         let material_bind_group_index = mesh_instance.material_bindings_index();
-
-        let metadata_index = mesh_allocator
-            .mesh_metadata_slice(&mesh_asset_id)
-            .map(|mesh_metadata_slice| mesh_metadata_slice.range.start);
 
         Some((
             MeshUniform::new(
@@ -3170,18 +3164,12 @@ impl GetFullBatchData for MeshPipeline {
         };
         let mesh_instance = mesh_instances.get(&main_entity)?;
         let mesh_asset_id = mesh_instance.mesh_asset_id();
-        let first_vertex_index = match mesh_allocator.mesh_vertex_slice(&mesh_asset_id) {
-            Some(mesh_vertex_slice) => mesh_vertex_slice.range.start,
-            None => 0,
-        };
+        let (first_vertex_index, metadata_index) =
+            mesh_allocator.mesh_starts(&mesh_asset_id).unwrap_or_default();
         let maybe_lightmap = lightmaps.render_lightmaps.get(&main_entity);
 
         let current_skin_index = skin_uniforms.skin_index(main_entity);
         let morph_descriptor_index = morph_indices.morph_descriptor_index(main_entity);
-
-        let metadata_index = mesh_allocator
-            .mesh_metadata_slice(&mesh_asset_id)
-            .map(|mesh_metadata_slice| mesh_metadata_slice.range.start);
 
         Some(MeshUniform::new(
             &mesh_instance.transforms,
@@ -4904,6 +4892,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         let Some(slices) = mesh_allocator.mesh_draw_slices(&mesh_asset_id) else {
             return RenderCommandResult::Skip;
         };
+        let base_vertex = slices.base_vertex;
         let (vertex_buffer, vertex_range) = slices.vertex;
 
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
@@ -4928,7 +4917,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                     PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_) => {
                         pass.draw_indexed(
                             index_range.start..(index_range.start + *count),
-                            vertex_range.start as i32,
+                            base_vertex,
                             batch_range.clone(),
                         );
                     }

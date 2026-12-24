@@ -1,6 +1,6 @@
 //! Manages mesh vertex and index buffers.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, vec::Vec};
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
 use bevy_derive::{Deref, DerefMut};
@@ -11,7 +11,7 @@ use bevy_ecs::{
     world::{FromWorld, World},
 };
 use bevy_log::warn;
-use bevy_mesh::Indices;
+use bevy_mesh::{Indices, MeshAttributeCompressionFlags};
 use bevy_platform::collections::HashMap;
 use bevy_shape::{Aabb2d, BoundingVolume};
 use core::ops::Range;
@@ -54,13 +54,12 @@ pub struct MeshAllocator {
 
     places: HashMap<AssetId<Mesh>, MeshPlace>,
 
-    /// Whether we can pack multiple vertex arrays into a single slab on this
-    /// platform.
+    /// Whether a draw can say where in its slab a mesh's vertices start.
     ///
     /// This corresponds to [`DownlevelFlags::BASE_VERTEX`], which is unset on
-    /// WebGL 2. On this platform, we must give each vertex array its own
-    /// buffer, because we can't adjust the first vertex when we perform a draw.
-    general_vertex_slabs_supported: bool,
+    /// WebGL 2. There the first vertex is added to the indices instead, and a
+    /// slab holds no more vertices than 16-bit indices reach.
+    base_vertex_supported: bool,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -105,16 +104,20 @@ pub type MeshSlabId = SlabId<MeshSlabItem>;
 /// allocated.
 pub type MeshBufferSlice<'a> = SlabAllocationBufferSlice<'a, MeshSlabItem>;
 
-/// Where a mesh's vertex and index data are.
+/// Where a mesh's data is.
 struct MeshPlace {
-    vertex: (MeshSlabId, Range<u32>),
-    index: Option<(MeshSlabId, Range<u32>)>,
+    slabs: MeshSlabs,
+    vertices: Range<u32>,
+    indices: Range<u32>,
+    metadata: Option<u32>,
 }
 
 /// The buffers and ranges in elements that a mesh is drawn from.
 pub struct MeshDrawSlices<'a> {
     pub vertex: (&'a Buffer, Range<u32>),
     pub index: Option<(&'a Buffer, Range<u32>)>,
+    /// What an indexed draw has to add to the indices.
+    pub base_vertex: i32,
 }
 
 /// The [`SlabItem`] implementation that describes the information needed to
@@ -240,10 +243,8 @@ impl Plugin for MeshAllocatorPlugin {
 
 impl FromWorld for MeshAllocator {
     fn from_world(world: &mut World) -> Self {
-        // Note whether we're on WebGL 2. In this case, we must give every
-        // vertex array its own slab.
         let render_adapter = world.resource::<RenderAdapter>();
-        let general_vertex_slabs_supported = render_adapter
+        let base_vertex_supported = render_adapter
             .get_downlevel_capabilities()
             .flags
             .contains(DownlevelFlags::BASE_VERTEX);
@@ -257,7 +258,7 @@ impl FromWorld for MeshAllocator {
         Self {
             slab_allocator,
             places: HashMap::default(),
-            general_vertex_slabs_supported,
+            base_vertex_supported,
         }
     }
 }
@@ -288,28 +289,92 @@ pub fn allocate_and_free_meshes(
     );
 }
 
+/// How many vertices 16-bit indices reach: the last value restarts a strip,
+/// and slots hold up to four vertices.
+const MOST_REACHED: u64 = 65532;
+
+/// A browser on Windows copies a whole buffer again when a piece of it changes.
+const WEBGL_INDEX_SLAB: u64 = 4 * 1024 * 1024;
+
+fn smaller_slabs(settings: &SlabAllocatorSettings, most: u64) -> SlabAllocatorSettings {
+    let max_slab_size = settings.max_slab_size.min(most);
+    SlabAllocatorSettings {
+        min_slab_size: settings.min_slab_size.min(max_slab_size),
+        max_slab_size,
+        large_threshold: settings.large_threshold.min(max_slab_size / 2),
+        growth_factor: settings.growth_factor,
+    }
+}
+
+/// Without storage buffers every mesh with metadata is drawn with a bind group
+/// of its own, so there only packed ones, which can't do without, have any.
+fn has_metadata(
+    mesh: &Mesh,
+    in_storage: bool,
+    mesh_vertex_buffer_layouts: &mut MeshVertexBufferLayouts,
+) -> bool {
+    let known = mesh.final_aabb.is_some() || mesh.final_uv_ranges.iter().any(Option::is_some);
+    known
+        && (in_storage
+            || mesh
+                .get_mesh_vertex_buffer_layout(mesh_vertex_buffer_layouts)
+                .0
+                .get_attribute_compression()
+                .intersects(
+                    MeshAttributeCompressionFlags::COMPRESS_POSITION
+                        | MeshAttributeCompressionFlags::COMPRESS_UV0
+                        | MeshAttributeCompressionFlags::COMPRESS_UV1,
+                ))
+}
+
+fn moved_indices(indices: &Indices, by: u32) -> Vec<u8> {
+    match indices {
+        Indices::U16(indices) => indices
+            .iter()
+            .flat_map(|i| i.wrapping_add(by as u16).to_ne_bytes())
+            .collect(),
+        Indices::U32(indices) => indices
+            .iter()
+            .flat_map(|i| i.wrapping_add(by).to_ne_bytes())
+            .collect(),
+    }
+}
+
 impl MeshAllocator {
     /// Returns the buffers and ranges of both the vertex and the index data,
     /// with fewer lookups than asking for one after the other.
     pub fn mesh_draw_slices(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshDrawSlices<'_>> {
         let place = self.places.get(mesh_id)?;
-        let (slab, range) = &place.vertex;
-        let vertex = (self.buffer_for_slab(*slab)?, range.clone());
-        let index = match &place.index {
-            Some((slab, range)) => Some((self.buffer_for_slab(*slab)?, range.clone())),
+        let vertex = (
+            self.buffer_for_slab(place.slabs.vertex_slab_id)?,
+            place.vertices.clone(),
+        );
+        let index = match place.slabs.index_slab_id {
+            Some(slab) => Some((self.buffer_for_slab(slab)?, place.indices.clone())),
             None => None,
         };
-        Some(MeshDrawSlices { vertex, index })
+        let base_vertex = self.base_vertex(&place.vertices);
+        Some(MeshDrawSlices { vertex, index, base_vertex })
+    }
+
+    /// What an indexed draw of the mesh with these vertices has to add to the indices.
+    pub fn base_vertex(&self, vertices: &Range<u32>) -> i32 {
+        if self.base_vertex_supported { vertices.start as i32 } else { 0 }
     }
 
     fn note_place(&mut self, mesh_id: &AssetId<Mesh>) {
-        let vertex = self.mesh_id_to_vertex_slab(mesh_id).copied();
-        let vertex = vertex.zip(self.mesh_vertex_slice(mesh_id).map(|s| s.range));
-        let index = self.mesh_id_to_index_slab(mesh_id).copied();
-        let index = index.zip(self.mesh_index_slice(mesh_id).map(|s| s.range));
-        if let Some(vertex) = vertex {
-            self.places.insert(*mesh_id, MeshPlace { vertex, index });
-        }
+        let Some(vertex_slab_id) = self.mesh_id_to_vertex_slab(mesh_id).copied() else { return };
+        let Some(vertices) = self.mesh_vertex_slice(mesh_id).map(|s| s.range) else { return };
+        let slabs = MeshSlabs {
+            vertex_slab_id,
+            index_slab_id: self.mesh_id_to_index_slab(mesh_id).copied(),
+            metadata_slab_id: self.mesh_id_to_metadata_slab(mesh_id).copied(),
+            #[cfg(feature = "morph")]
+            morph_target_slab_id: self.mesh_id_to_morph_target_slab(mesh_id).copied(),
+        };
+        let indices = self.mesh_index_slice(mesh_id).map_or(0..0, |s| s.range);
+        let metadata = self.mesh_metadata_slice(mesh_id).map(|s| s.range.start);
+        self.places.insert(*mesh_id, MeshPlace { slabs, vertices, indices, metadata });
     }
 
     /// Returns the buffer and range within that buffer of the metadata for
@@ -384,13 +449,13 @@ impl MeshAllocator {
     /// index buffer, the corresponding element in the returned tuple will be
     /// None.
     pub fn mesh_slabs(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshSlabs> {
-        Some(MeshSlabs {
-            vertex_slab_id: self.mesh_id_to_vertex_slab(mesh_id).cloned()?,
-            index_slab_id: self.mesh_id_to_index_slab(mesh_id).cloned(),
-            metadata_slab_id: self.mesh_id_to_metadata_slab(mesh_id).cloned(),
-            #[cfg(feature = "morph")]
-            morph_target_slab_id: self.mesh_id_to_morph_target_slab(mesh_id).cloned(),
-        })
+        self.places.get(mesh_id).map(|place| place.slabs)
+    }
+
+    /// Returns the first vertex of the mesh with the given ID, and the place of
+    /// its metadata if it has any.
+    pub fn mesh_starts(&self, mesh_id: &AssetId<Mesh>) -> Option<(u32, Option<u32>)> {
+        self.places.get(mesh_id).map(|place| (place.vertices.start, place.metadata))
     }
 
     /// Returns the number of index allocations that this mesh allocator
@@ -466,6 +531,15 @@ impl MeshAllocator {
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
     ) {
+        let metadata_in_storage =
+            !crate::storage_buffers_are_unsupported(&render_device.limits());
+        let small;
+        let index_settings = if self.base_vertex_supported {
+            &**mesh_allocator_settings
+        } else {
+            small = smaller_slabs(mesh_allocator_settings, WEBGL_INDEX_SLAB);
+            &small
+        };
         let mut allocation_stage = self.slab_allocator.stage_allocation();
 
         // Loop over each mesh that was extracted this frame.
@@ -476,10 +550,12 @@ impl MeshAllocator {
                 continue;
             }
 
+            let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
+
             // Allocate metadata.
-            if mesh.final_aabb.is_some() || mesh.final_uv_ranges.iter().any(Option::is_some) {
+            if has_metadata(mesh, metadata_in_storage, mesh_vertex_buffer_layouts) {
                 // If storage buffers are unsupported, we allocate uniform buffers for each mesh.
-                if crate::storage_buffers_are_unsupported(&render_device.limits()) {
+                if !metadata_in_storage {
                     allocation_stage.allocate_large(
                         &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
                         ElementLayout::metadata(false),
@@ -494,22 +570,21 @@ impl MeshAllocator {
                 }
             }
 
-            // Allocate vertex data. Note that we can only pack mesh vertex data
-            // together if the platform supports it.
-            let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
-            if self.general_vertex_slabs_supported {
-                allocation_stage.allocate(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-                    vertex_buffer_size,
-                    vertex_element_layout,
-                    mesh_allocator_settings,
-                );
+            // Allocate vertex data.
+            let reachable;
+            let vertex_settings = if self.base_vertex_supported {
+                &**mesh_allocator_settings
             } else {
-                allocation_stage.allocate_large(
-                    &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-                    vertex_element_layout,
-                );
-            }
+                let most = MOST_REACHED * vertex_element_layout.size;
+                reachable = smaller_slabs(mesh_allocator_settings, most);
+                &reachable
+            };
+            allocation_stage.allocate(
+                &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                vertex_buffer_size,
+                vertex_element_layout,
+                vertex_settings,
+            );
 
             // Allocate index data.
             if let (Some(index_buffer_data), Some(index_element_layout)) =
@@ -519,7 +594,7 @@ impl MeshAllocator {
                     &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
                     index_buffer_data.len() as u64,
                     index_element_layout,
-                    mesh_allocator_settings,
+                    index_settings,
                 );
             }
 
@@ -544,7 +619,9 @@ impl MeshAllocator {
             if vertex_buffer_size == 0 {
                 continue;
             }
-            self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
+            if has_metadata(mesh, metadata_in_storage, mesh_vertex_buffer_layouts) {
+                self.copy_mesh_metadata(mesh_id, mesh, render_device, render_queue);
+            }
             self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
             self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
             #[cfg(feature = "morph")]
@@ -630,6 +707,19 @@ impl MeshAllocator {
     ) {
         let Some(index_data) = mesh.get_index_buffer_bytes() else {
             return;
+        };
+
+        let first_vertex = match self.mesh_vertex_slice(mesh_id) {
+            Some(slice) if !self.base_vertex_supported => slice.range.start,
+            _ => 0,
+        };
+        let moved: Vec<u8>;
+        let index_data = match mesh.indices() {
+            Some(indices) if first_vertex > 0 => {
+                moved = moved_indices(indices, first_vertex);
+                &moved
+            }
+            _ => index_data,
         };
 
         // Call the generic function.
@@ -828,14 +918,11 @@ mod tests {
     }
 
     /// Builds a [`MeshAllocator`] backed by an empty slab allocator.
-    ///
-    /// Clearing `general_vertex_slabs_supported` sends every vertex array into a
-    /// slab of its own.
-    fn mesh_allocator(general_vertex_slabs_supported: bool) -> MeshAllocator {
+    fn mesh_allocator(base_vertex_supported: bool) -> MeshAllocator {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
             places: HashMap::default(),
-            general_vertex_slabs_supported,
+            base_vertex_supported,
         }
     }
 
@@ -1116,7 +1203,7 @@ mod tests {
         build: fn(AssetId<Mesh>, Mesh) -> ExtractedAssets<RenderMesh>,
         build_mesh: fn() -> Mesh,
         settings: MeshAllocatorSettings,
-        general_vertex_slabs_supported: bool,
+        base_vertex_supported: bool,
     }
 
     impl Default for SteadyStateCase {
@@ -1125,7 +1212,7 @@ mod tests {
                 build: extracted_mesh,
                 build_mesh: test_mesh,
                 settings: MeshAllocatorSettings::default(),
-                general_vertex_slabs_supported: true,
+                base_vertex_supported: true,
             }
         }
     }
@@ -1137,12 +1224,12 @@ mod tests {
             build,
             build_mesh,
             settings,
-            general_vertex_slabs_supported,
+            base_vertex_supported,
         } = case;
 
         let (render_device, render_queue) = create_dummy_device();
         let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
-        let mut mesh_allocator = mesh_allocator(general_vertex_slabs_supported);
+        let mut mesh_allocator = mesh_allocator(base_vertex_supported);
 
         let mesh_id = mesh_id(1);
 
@@ -1220,17 +1307,56 @@ mod tests {
         );
     }
 
-    /// The other route to a dedicated slab, taken when the platform cannot
-    /// share vertex slabs at all.
     #[test]
-    fn reextracting_a_mesh_without_general_vertex_slabs_does_not_grow_the_slabs() {
+    fn reextracting_a_mesh_without_base_vertices_does_not_grow_the_slabs() {
         assert_steady_state(
             SteadyStateCase {
                 build_mesh: full_mesh,
-                general_vertex_slabs_supported: false,
+                base_vertex_supported: false,
                 ..SteadyStateCase::default()
             },
             32,
         );
+    }
+
+    #[test]
+    fn meshes_share_reachable_slabs_without_base_vertices() {
+        let (render_device, render_queue) = create_dummy_device();
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(false);
+        let ids: Vec<_> = (1..=2000).map(mesh_id).collect();
+        let mut extracted = ExtractedAssets::<RenderMesh>::default();
+        for id in &ids {
+            let mut mesh = test_mesh();
+            mesh.insert_indices(Indices::U16((0..64).collect()));
+            extracted.extracted.push((*id, mesh));
+            extracted.added.insert(*id);
+        }
+        mesh_allocator.allocate_meshes(
+            &MeshAllocatorSettings::default(),
+            &extracted,
+            &mut layouts,
+            &render_device,
+            &render_queue,
+        );
+        let mut slabs: Vec<_> = Vec::new();
+        for id in &ids {
+            let slices = mesh_allocator.mesh_draw_slices(id).unwrap();
+            assert_eq!(slices.base_vertex, 0);
+            assert!(slices.vertex.1.end <= u16::MAX as u32);
+            let slab = mesh_allocator.mesh_slabs(id).unwrap().vertex_slab_id;
+            if !slabs.contains(&slab) {
+                slabs.push(slab);
+            }
+        }
+        assert_eq!(slabs.len(), 2);
+    }
+
+    #[test]
+    fn moved_indices_keep_their_size() {
+        let small: Vec<u8> = [7u16, 9].iter().flat_map(|i| i.to_ne_bytes()).collect();
+        let large: Vec<u8> = [7u32, 9].iter().flat_map(|i| i.to_ne_bytes()).collect();
+        assert_eq!(moved_indices(&Indices::U16(vec![2, 4]), 5), small);
+        assert_eq!(moved_indices(&Indices::U32(vec![2, 4]), 5), large);
     }
 }

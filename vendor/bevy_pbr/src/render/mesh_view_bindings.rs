@@ -287,14 +287,7 @@ fn layout_entries(
             // Directional Shadow Texture Array
             (
                 5,
-                #[cfg(any(
-                    not(feature = "webgl"),
-                    not(target_arch = "wasm32"),
-                    feature = "webgpu"
-                ))]
                 texture_2d_array(TextureSampleType::Depth),
-                #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-                texture_2d(TextureSampleType::Depth),
             ),
             // Directional Shadow Texture Array Comparison Sampler
             (6, sampler(SamplerBindingType::Comparison)),

@@ -447,7 +447,7 @@ pub fn volumetric_fog(
                 render_pass.set_index_buffer(*index_buffer_slice.buffer.slice(..), *index_format);
                 render_pass.draw_indexed(
                     index_buffer_slice.range.start..(index_buffer_slice.range.start + count),
-                    vertex_buffer_slice.range.start as i32,
+                    mesh_allocator.base_vertex(&vertex_buffer_slice.range),
                     0..1,
                 );
             }
