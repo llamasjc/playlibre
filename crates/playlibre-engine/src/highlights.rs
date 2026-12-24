@@ -69,6 +69,9 @@ use crate::view::{EngineState, PartEntities, PartLink, PartMeshes};
 pub(crate) const SLOTS: usize = 32;
 
 const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+const TILES_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+/// Pixels across each tile, as in highlight.wesl and highlight_tiles.wesl.
+const TILE: u32 = 32;
 
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
@@ -142,6 +145,7 @@ pub(crate) fn build(app: &mut App) {
         return;
     }
     embedded_asset!(app, "highlight_mask.wesl");
+    embedded_asset!(app, "highlight_tiles.wesl");
     embedded_asset!(app, "highlight.wesl");
     app.add_plugins((
         ExtractComponentPlugin::<HighlightPiece>::default(),
@@ -542,8 +546,9 @@ struct MaskPipeline {
 struct PaintPipeline {
     layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    fullscreen: FullscreenShader,
     shader: Handle<Shader>,
+    tiles_layout: BindGroupLayoutDescriptor,
+    tiles: CachedRenderPipelineId,
 }
 
 #[derive(Resource, Default)]
@@ -560,6 +565,7 @@ fn init_pipelines(
     device: Res<RenderDevice>,
     mesh_pipeline: Res<MeshPipeline>,
     fullscreen: Res<FullscreenShader>,
+    cache: Res<PipelineCache>,
     assets: Res<AssetServer>,
 ) {
     commands.insert_resource(MaskPipeline {
@@ -569,14 +575,40 @@ fn init_pipelines(
     let layout = BindGroupLayoutDescriptor::new(
         "highlight",
         &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
+            ShaderStages::VERTEX_FRAGMENT,
             (
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
                 uniform_buffer::<PaintLooks>(false),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
+    let tiles_layout = BindGroupLayoutDescriptor::new(
+        "highlight tiles",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+            ),
+        ),
+    );
+    let tiles = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("highlight tiles".into()),
+        layout: vec![tiles_layout.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: load_embedded_asset!(assets.as_ref(), "highlight_tiles.wesl"),
+            targets: vec![Some(ColorTargetState {
+                format: TILES_FORMAT,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            ..default()
+        }),
+        ..default()
+    });
     commands.insert_resource(PaintPipeline {
         layout,
         sampler: device.create_sampler(&SamplerDescriptor {
@@ -584,8 +616,9 @@ fn init_pipelines(
             min_filter: FilterMode::Linear,
             ..default()
         }),
-        fullscreen: fullscreen.clone(),
         shader: load_embedded_asset!(assets.as_ref(), "highlight.wesl"),
+        tiles_layout,
+        tiles,
     });
 }
 
@@ -652,7 +685,7 @@ impl SpecializedRenderPipeline for PaintPipeline {
         RenderPipelineDescriptor {
             label: Some("highlight".into()),
             layout: vec![self.layout.clone()],
-            vertex: self.fullscreen.to_vertex_state(),
+            vertex: VertexState { shader: self.shader.clone(), ..default() },
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
                 targets: vec![Some(ColorTargetState {
@@ -935,6 +968,7 @@ fn queue_pieces(
 struct Mask {
     samples: Option<CachedTexture>,
     resolved: CachedTexture,
+    tiles: CachedTexture,
 }
 
 #[derive(Component)]
@@ -989,11 +1023,28 @@ fn prepare_masks(
         };
         let samples = (msaa.samples() > 1).then(|| texture("highlight mask samples", msaa.samples()));
         let resolved = texture("highlight mask", 1);
+        let tiles = textures.get(
+            &device,
+            TextureDescriptor {
+                label: Some("highlight tiles"),
+                size: Extent3d {
+                    width: size.x.div_ceil(TILE),
+                    height: size.y.div_ceil(TILE),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TILES_FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
         let mut pipeline = |format| paints.specialize(&cache, &paint, format);
         let main = pipeline(view.target_format);
         let output = target.out_texture_view_format().map_or(main, pipeline);
         commands.entity(entity).insert((
-            Mask { samples, resolved },
+            Mask { samples, resolved, tiles },
             PaintPipelineId { main, output },
             KeepDepth,
         ));
@@ -1050,14 +1101,45 @@ fn paint(
     let Some(area) = area.0 else { return };
     let id = if on_output { id.output } else { id.main };
     let Some(render_pipeline) = cache.get_render_pipeline(id) else { return };
+    let Some(tiles_pipeline) = cache.get_render_pipeline(pipeline.tiles) else { return };
     let Some(binding) = uniform.0.binding() else { return };
     let output = on_output.then(|| target.out_texture_color_attachment(None)).flatten();
     let attachment = output.unwrap_or_else(|| target.get_unsampled_color_attachment());
     let bind_group = ctx.render_device().create_bind_group(
         Some("highlight"),
         &cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::sequential((&mask.resolved.default_view, &pipeline.sampler, binding)),
+        &BindGroupEntries::sequential((
+            &mask.resolved.default_view,
+            &pipeline.sampler,
+            binding,
+            &mask.tiles.default_view,
+        )),
     );
+    let tiles_group = ctx.render_device().create_bind_group(
+        Some("highlight tiles"),
+        &cache.get_bind_group_layout(&pipeline.tiles_layout),
+        &BindGroupEntries::sequential((&mask.resolved.default_view, &pipeline.sampler)),
+    );
+    {
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("highlight tiles"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &mask.tiles.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(default()), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let (from, to) = (area.min / TILE, area.max.map(|v| v.div_ceil(TILE)));
+        pass.set_scissor_rect(from.x, from.y, to.x - from.x, to.y - from.y);
+        pass.set_pipeline(tiles_pipeline);
+        pass.set_bind_group(0, &tiles_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("highlight"),
         color_attachments: &[Some(attachment)],
@@ -1069,7 +1151,8 @@ fn paint(
     pass.set_scissor_rect(area.min.x, area.min.y, area.width(), area.height());
     pass.set_pipeline(render_pipeline);
     pass.set_bind_group(0, &bind_group, &[]);
-    pass.draw(0..3, 0..1);
+    let row = 6 * mask.tiles.texture.width();
+    pass.draw(area.min.y / TILE * row..area.max.y.div_ceil(TILE) * row, 0..1);
 }
 
 #[cfg(test)]
