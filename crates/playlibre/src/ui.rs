@@ -429,6 +429,12 @@ pub fn editor_ui(
     let mut actions: Vec<Action> = Vec::new();
     // Everything in the Output also goes to a log file.
     editor.log_file.write_new(&engine.log);
+    if engine.log.len() > MOST_LOG {
+        let old = engine.log.len() - MOST_LOG / 2;
+        engine.log.drain(..old);
+        editor.log_file.dropped(old);
+        editor.output_cache = Default::default();
+    }
     crate::report::crash_screen(&ctx, &mut editor.crash, &editor.sending);
     recovery_screen(&ctx, engine, editor);
     if leaving_screen(&ctx, engine, editor, now) {
@@ -3784,6 +3790,8 @@ fn output(
     }
     editor.output_cache = cache;
 }
+
+const MOST_LOG: usize = 40_000;
 
 /// What the Output panel shows, kept between frames: a big game prints
 /// thousands of lines, and going over all of them every frame made the

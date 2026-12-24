@@ -119,6 +119,10 @@ impl LogFile {
         }
     }
 
+    pub fn dropped(&mut self, lines: usize) {
+        self.written = self.written.saturating_sub(lines);
+    }
+
     fn line(&mut self, text: &str) {
         for f in &mut self.files {
             let _ = writeln!(f, "{text}");
