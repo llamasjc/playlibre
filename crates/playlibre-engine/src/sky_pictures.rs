@@ -132,11 +132,12 @@ impl SkyPictures {
         let mut ready = true;
         for name in names.into_iter().flatten() {
             let owned = name.clone();
-            let got = self.loads.get(name, move || {
-                let bytes = crate::pictures::bytes_for(&owned)?;
+            let got = self.loads.get(name, async move {
                 // Clamped at the edges, so the sides of a skybox meet
                 // without a seam.
-                let (image, solid) = crate::pictures::decode_solid(&bytes, ImageSampler::linear())?;
+                let (image, _, solid) =
+                    crate::pictures::view_picture(owned, ImageSampler::linear(), crate::pictures::MAX_SIDE)
+                        .await?;
                 Some((image, u32::from(!solid)))
             });
             ready &= !matches!(got, crate::pictures::Got::Loading);

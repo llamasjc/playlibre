@@ -287,11 +287,15 @@ async function fetchOnce(name, again) {
 }
 
 function startWorker(url, wasm) {
-  try {
-    const worker = new Worker('/play/worker.js', { type: 'module' });
-    worker.postMessage({ url, wasm });
-    window.playlibreWorker = worker;
-  } catch {}
+  const count = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+  window.playlibreWorkers = [];
+  for (let i = 0; i < count; i++) {
+    try {
+      const worker = new Worker('/play/worker.js', { type: 'module' });
+      worker.postMessage({ url, wasm });
+      window.playlibreWorkers.push(worker);
+    } catch {}
+  }
 }
 
 async function init(gpu) {

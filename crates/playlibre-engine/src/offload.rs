@@ -2,11 +2,16 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub const TERRAIN: u8 = 0;
+pub const PICTURE: u8 = 1;
+pub const MODEL: u8 = 2;
+
+pub type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>>>>;
 
 pub trait Worker {
     fn send(&self, kind: u8, job: Vec<u8>) -> bool;
     fn take(&self, kind: u8) -> Option<Vec<u8>>;
     fn alive(&self) -> bool;
+    fn call(&self, kind: u8, job: Vec<u8>) -> Option<Reply>;
 }
 
 thread_local! {
@@ -21,9 +26,17 @@ pub(crate) fn worker() -> Option<Rc<dyn Worker>> {
     WORKER.with_borrow(|w| w.clone()).filter(|w| w.alive())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn call(kind: u8, job: Vec<u8>) -> Option<Vec<u8>> {
+    let reply = worker()?.call(kind, job)?;
+    reply.await
+}
+
 pub fn work(kind: u8, job: &[u8]) -> Vec<u8> {
     match kind {
         TERRAIN => crate::terrain_view::work(job),
+        PICTURE => crate::pictures::picture_work(job),
+        MODEL => crate::mesh_files::model_work(job),
         _ => Vec::new(),
     }
 }

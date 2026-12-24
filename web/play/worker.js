@@ -1,9 +1,9 @@
 let web = null;
 const queue = [];
 
-function run([kind, job]) {
+function run([kind, job, id]) {
   const out = web.work(kind, job);
-  postMessage([kind, out], [out.buffer]);
+  postMessage(id === undefined ? [kind, out] : [kind, out, id], [out.buffer]);
 }
 
 onmessage = async ({ data }) => {

@@ -83,9 +83,8 @@ impl PictureStream {
     }
 }
 
-pub fn load_start(name: &str, sampler: ImageSampler) -> Option<(Image, u32)> {
-    let bytes = crate::pictures::bytes_for(name)?;
-    crate::pictures::decode_for_view_at(&bytes, sampler, START_SIDE)
+pub async fn load_start(name: String, sampler: ImageSampler) -> Option<(Image, u32)> {
+    crate::pictures::view_picture(name, sampler, START_SIDE).await.map(|(image, full, _)| (image, full))
 }
 
 fn level_for(want: f32, full: u32) -> u32 {
@@ -247,8 +246,7 @@ pub(crate) fn stream_pictures(
         let p = stream.pictures.get_mut(&id).unwrap();
         let (name, sampler) = (p.name.clone(), p.sampler.clone());
         p.loading = Some(pool.spawn(async move {
-            let bytes = crate::pictures::bytes_for(&name)?;
-            crate::pictures::decode_for_view_at(&bytes, sampler, side)
+            crate::pictures::view_picture(name, sampler, side).await.map(|(image, full, _)| (image, full))
         }));
     }
 }

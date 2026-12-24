@@ -52,15 +52,16 @@ impl EffectPictures {
         }
         let key = name.to_owned();
         let owned = key.clone();
-        self.loads.get(&key, move || {
-            let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
-                anisotropy_clamp: crate::pictures::ANISOTROPY,
-                ..ImageSamplerDescriptor::linear()
-            });
-            let bytes = crate::pictures::bytes_for(&owned)?;
-            Some((crate::pictures::decode_for_view(&bytes, sampler)?, 0))
+        let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            anisotropy_clamp: crate::pictures::ANISOTROPY,
+            ..ImageSamplerDescriptor::linear()
+        });
+        self.loads.get(&key, async move {
+            let (image, ..) =
+                crate::pictures::view_picture(owned, sampler, crate::pictures::MAX_SIDE).await?;
+            Some((image, 0))
         })
     }
 }

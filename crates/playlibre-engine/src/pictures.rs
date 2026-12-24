@@ -804,16 +804,6 @@ pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     view_from_pixels(image.data?, width, height, sampler, false)
 }
 
-/// [`decode_for_view`], and whether nothing in the picture is see-through.
-#[cfg(feature = "view")]
-pub(crate) fn decode_solid(bytes: &[u8], sampler: ImageSampler) -> Option<(Image, bool)> {
-    let image = decode(bytes, ImageSampler::Default)?;
-    let (width, height) = (image.width(), image.height());
-    let pixels = image.data?;
-    let solid = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
-    Some((view_from_pixels(pixels, width, height, sampler, false)?, solid))
-}
-
 #[cfg(feature = "view")]
 pub fn full_side(width: u32, height: u32) -> u32 {
     let mut side = width.max(height);
@@ -907,6 +897,18 @@ fn view_pixels(
         (false, _, true) => TextureFormat::Rgba8Unorm,
         (false, _, false) => TextureFormat::Rgba8UnormSrgb,
     };
+    Some(view_image(data, width, height, format, levels, sampler))
+}
+
+#[cfg(feature = "view")]
+fn view_image(
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    levels: u32,
+    sampler: ImageSampler,
+) -> Image {
     let mut image = Image::new_uninit(
         bevy::render::render_resource::Extent3d { width, height, depth_or_array_layers: 1 },
         bevy::render::render_resource::TextureDimension::D2,
@@ -916,7 +918,81 @@ fn view_pixels(
     image.texture_descriptor.mip_level_count = levels;
     image.data = Some(data);
     image.sampler = sampler;
-    Some(image)
+    image
+}
+
+#[cfg(feature = "view")]
+const FORMATS: [TextureFormat; 4] = [
+    TextureFormat::Rgba8UnormSrgb,
+    TextureFormat::Rgba8Unorm,
+    TextureFormat::Etc2Rgb8UnormSrgb,
+    TextureFormat::Etc2Rgba8UnormSrgb,
+];
+
+#[cfg(feature = "view")]
+pub(crate) async fn view_picture(
+    name: String,
+    sampler: ImageSampler,
+    side: u32,
+) -> Option<(Image, u32, bool)> {
+    let bytes = bytes_for(&name)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut w = crate::offload::Writer::default();
+        w.u8(u8::from(PACK.load(Ordering::Relaxed)));
+        w.u32(side);
+        w.bytes(&bytes);
+        if let Some(out) = crate::offload::call(crate::offload::PICTURE, w.0).await {
+            return picture_done(&out, sampler);
+        }
+    }
+    view_picture_now(&bytes, sampler, side, PACK.load(Ordering::Relaxed))
+}
+
+#[cfg(feature = "view")]
+fn view_picture_now(
+    bytes: &[u8],
+    sampler: ImageSampler,
+    side: u32,
+    pack: bool,
+) -> Option<(Image, u32, bool)> {
+    let image = decode(bytes, ImageSampler::Default)?;
+    let (width, height) = (image.width(), image.height());
+    let pixels = image.data?;
+    let solid = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let image = view_pixels(pixels, width, height, sampler, false, pack, side.max(1))?;
+    Some((image, full_side(width, height), solid))
+}
+
+#[cfg(feature = "view")]
+pub(crate) fn picture_work(job: &[u8]) -> Vec<u8> {
+    let mut r = crate::offload::Reader(job);
+    let (Some(pack), Some(side), Some(bytes)) = (r.u8(), r.u32(), r.bytes()) else { return vec![0] };
+    let Some((image, full, solid)) = view_picture_now(bytes, ImageSampler::Default, side, pack != 0) else {
+        return vec![0];
+    };
+    let format = FORMATS.iter().position(|f| *f == image.texture_descriptor.format).unwrap_or(0);
+    let mut w = crate::offload::Writer::default();
+    w.u8(1);
+    w.u8(format as u8);
+    w.u32(image.width());
+    w.u32(image.height());
+    w.u32(image.texture_descriptor.mip_level_count);
+    w.u32(full);
+    w.u8(u8::from(solid));
+    w.bytes(image.data.as_deref().unwrap_or_default());
+    w.0
+}
+
+#[cfg(all(feature = "view", target_arch = "wasm32"))]
+fn picture_done(out: &[u8], sampler: ImageSampler) -> Option<(Image, u32, bool)> {
+    let mut r = crate::offload::Reader(out);
+    (r.u8()? == 1).then_some(())?;
+    let format = *FORMATS.get(usize::from(r.u8()?))?;
+    let (width, height, levels, full) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    let solid = r.u8()? != 0;
+    let data = r.bytes()?.to_vec();
+    Some((view_image(data, width, height, format, levels, sampler), full, solid))
 }
 
 #[cfg(feature = "view")]
@@ -1135,14 +1211,14 @@ impl<K: Clone + Eq + std::hash::Hash> Loads<K> {
     pub(crate) fn get(
         &mut self,
         key: &K,
-        load: impl FnOnce() -> Option<(Image, u32)> + Send + 'static,
+        load: impl bevy::tasks::ConditionalSendFuture<Output = Option<(Image, u32)>> + 'static,
     ) -> Got {
         if let Some(found) = self.loaded.get(key) {
             return found.clone().map_or(Got::Missing, Got::Ready);
         }
         if !self.loading.contains_key(key) {
             let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-            self.loading.insert(key.clone(), (pool.spawn(async move { load() }), false));
+            self.loading.insert(key.clone(), (pool.spawn(load), false));
         }
         Got::Loading
     }

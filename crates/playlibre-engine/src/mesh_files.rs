@@ -253,14 +253,7 @@ impl Model {
     /// kept only on the graphics side once it's there (its bounds stay).
     #[cfg(feature = "view")]
     pub fn to_mesh(&self) -> Mesh {
-        let (positions, normals, uvs, indices) = weld(&self.positions, &self.normals, &self.uvs);
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-            .with_inserted_indices(indices);
-        crate::view::pack_mesh(&mut mesh);
-        mesh
+        welded_mesh(weld(&self.positions, &self.normals, &self.uvs))
     }
 
     /// Like [`to_mesh`](Self::to_mesh), with the tangents a bump picture
@@ -277,6 +270,17 @@ impl Model {
         crate::view::pack_mesh(&mut mesh);
         Some(mesh)
     }
+}
+
+#[cfg(feature = "view")]
+fn welded_mesh((positions, normals, uvs, indices): Welded) -> Mesh {
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(indices);
+    crate::view::pack_mesh(&mut mesh);
+    mesh
 }
 
 #[cfg(feature = "view")]
@@ -461,6 +465,11 @@ impl Model {
     /// A much rougher copy, only its shape, for drawing its shadow.
     #[cfg(feature = "view")]
     pub fn shadow(&self) -> Option<Mesh> {
+        self.shadow_parts().map(shadow_mesh)
+    }
+
+    #[cfg(feature = "view")]
+    fn shadow_parts(&self) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
         let triangles = self.positions.len() / 3;
         if triangles < FAR_MIN_TRIANGLES {
             return None;
@@ -497,12 +506,15 @@ impl Model {
         for (i, sum, n) in corners.into_values() {
             positions[i as usize] = (sum / n).to_array();
         }
-        Some(
-            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-                .with_inserted_indices(Indices::U32(indices)),
-        )
+        Some((positions, indices))
     }
+}
+
+#[cfg(feature = "view")]
+fn shadow_mesh((positions, indices): (Vec<[f32; 3]>, Vec<u32>)) -> Mesh {
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_indices(Indices::U32(indices))
 }
 
 /// A model made ready for the graphics card away from the frame: its mesh
@@ -568,11 +580,80 @@ fn others(handle: &Handle<Mesh>, ours: usize) -> bool {
 }
 
 /// Reads a model and makes its meshes (on a worker thread).
-#[cfg(feature = "view")]
+#[cfg(all(feature = "view", not(target_arch = "wasm32")))]
 fn make(name: &str) -> Made {
     let model = load(name)?;
     let far = model.simplified().map(|far| far.to_mesh());
     Some((model.to_mesh(), far, model.shadow()))
+}
+
+#[cfg(feature = "view")]
+async fn make_away(name: String) -> Made {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let model = load(&name)?;
+        let mut w = crate::offload::Writer::default();
+        w.floats(model.positions.as_flattened());
+        w.floats(model.normals.as_flattened());
+        w.floats(model.uvs.as_flattened());
+        if let Some(out) = crate::offload::call(crate::offload::MODEL, w.0).await {
+            return model_done(&out);
+        }
+        let far = model.simplified().map(|far| far.to_mesh());
+        Some((model.to_mesh(), far, model.shadow()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    make(&name)
+}
+
+#[cfg(feature = "view")]
+fn write_welded(w: &mut crate::offload::Writer, (positions, normals, uvs, indices): &Welded) {
+    w.floats(positions.as_flattened());
+    w.floats(normals.as_flattened());
+    w.floats(uvs.as_flattened());
+    w.u32s(&indices.iter().map(|i| i as u32).collect::<Vec<_>>());
+}
+
+#[cfg(feature = "view")]
+pub(crate) fn model_work(job: &[u8]) -> Vec<u8> {
+    let mut r = crate::offload::Reader(job);
+    let (Some(positions), Some(normals), Some(uvs)) = (r.floats::<3>(), r.floats::<3>(), r.floats::<2>())
+    else {
+        return Vec::new();
+    };
+    let model = Model { positions, normals, uvs, size: Vec3::ONE };
+    let mut w = crate::offload::Writer::default();
+    w.u8(1);
+    write_welded(&mut w, &weld(&model.positions, &model.normals, &model.uvs));
+    match model.simplified() {
+        Some(far) => {
+            w.u8(1);
+            write_welded(&mut w, &weld(&far.positions, &far.normals, &far.uvs));
+        }
+        None => w.u8(0),
+    }
+    match model.shadow_parts() {
+        Some((positions, indices)) => {
+            w.u8(1);
+            w.floats(positions.as_flattened());
+            w.u32s(&indices);
+        }
+        None => w.u8(0),
+    }
+    w.0
+}
+
+#[cfg(all(feature = "view", target_arch = "wasm32"))]
+fn model_done(out: &[u8]) -> Made {
+    let mut r = crate::offload::Reader(out);
+    let welded = |r: &mut crate::offload::Reader| -> Option<Welded> {
+        Some((r.floats::<3>()?, r.floats::<3>()?, r.floats::<2>()?, Indices::U32(r.u32s()?)))
+    };
+    (r.u8()? == 1).then_some(())?;
+    let near = welded_mesh(welded(&mut r)?);
+    let far = if r.u8()? == 1 { Some(welded_mesh(welded(&mut r)?)) } else { None };
+    let shadow = if r.u8()? == 1 { Some(shadow_mesh((r.floats::<3>()?, r.u32s()?))) } else { None };
+    Some((near, far, shadow))
 }
 
 #[cfg(feature = "view")]
@@ -713,7 +794,7 @@ impl MeshFiles {
         if !self.loading.contains_key(name) {
             let owned = name.to_owned();
             let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-            self.loading.insert(name.to_owned(), pool.spawn(async move { make(&owned) }));
+            self.loading.insert(name.to_owned(), pool.spawn(make_away(owned)));
         }
         if self.missed.contains(name) { Found::Again } else { Found::Loading }
     }

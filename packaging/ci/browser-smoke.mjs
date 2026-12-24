@@ -105,9 +105,12 @@ const url = '/player/${module}.js';
 const web = await import(url);
 const wasm = await WebAssembly.compileStreaming(fetch('/player/${module}_bg.wasm'));
 await web.default({ module_or_path: wasm });
-const worker = new Worker('/play/worker.js', { type: 'module' });
-worker.postMessage({ url, wasm });
-window.playlibreWorker = worker;
+window.playlibreWorkers = [];
+for (let i = 0; i < Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1)); i++) {
+  const worker = new Worker('/play/worker.js', { type: 'module' });
+  worker.postMessage({ url, wasm });
+  window.playlibreWorkers.push(worker);
+}
 try { web.play(location.origin, 'Browser', ${JSON.stringify(game)}, 'standard', ''); } catch (e) {
   if (!String(e).includes('control flow')) throw e;
 }

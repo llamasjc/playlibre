@@ -4102,9 +4102,10 @@ fn use_mesh_textures(
                         let name = texture.0.clone();
                         let pool =
                             bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-                        let task = pool.spawn(async move {
-                            crate::picture_stream::load_start(&name, crate::pictures::sharp_sampler(false))
-                        });
+                        let task = pool.spawn(crate::picture_stream::load_start(
+                            name,
+                            crate::pictures::sharp_sampler(false),
+                        ));
                         cache.loading.insert(texture.0.clone(), task);
                     }
                     // Its colour until the picture is ready.
@@ -5976,9 +5977,10 @@ fn sync_decals(
             }
         } else {
             let (name, repeat) = key.clone();
-            match pictures.loads.get(&key, move || {
-                crate::picture_stream::load_start(&name, crate::pictures::sharp_sampler(repeat))
-            }) {
+            match pictures
+                .loads
+                .get(&key, crate::picture_stream::load_start(name, crate::pictures::sharp_sampler(repeat)))
+            {
                 Got::Ready(p) => p,
                 Got::Missing => return Got::Missing,
                 Got::Loading => return Got::Loading,
