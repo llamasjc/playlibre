@@ -2613,6 +2613,8 @@ impl PlaySession {
             } else {
                 self.physics.velocities().iter().map(|(k, v)| (*k, *v)).collect()
             };
+            let own = self.avatars.iter().find(|a| !a.remote).and_then(|a| a.character);
+            self.physics.set_own(own.filter(|c| !c.is_dead(&tree)).map(|c| c.root));
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();
@@ -2641,6 +2643,9 @@ impl PlaySession {
                 {
                     seat_changes.extend(avatar.seating.sit(&mut tree, c, seat));
                     avatar.seating.after_physics(&mut tree, avatar.character, &mut avatar.body);
+                }
+                if let (Some(c), Some(seat)) = (avatar.character, avatar.seating.seat()) {
+                    self.physics.ride(&tree, c.root, seat);
                 }
             }
             walks_ended.extend(ended);

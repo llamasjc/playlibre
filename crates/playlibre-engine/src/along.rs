@@ -127,11 +127,14 @@ pub(crate) fn go_along(
     };
     let pose = |(at, turn)| (to_bevy(at), orientation_quat(turn));
     let physics = session.physics();
-    let blend = physics.blends().get(&character.root).filter(|b| !motion.aside && b.after.0 == now.0);
+    let blend = physics
+        .drawn_between()
+        .find(|(id, at, _)| *id == character.root && !motion.aside && *at == now.0)
+        .map(|(.., blend)| (blend, physics.blend_amount()));
     let root = Root {
         seen: pose(scripted.root),
         now: pose(now),
-        blend: blend.map(|b| (physics.steered(character.root).unwrap_or(*b), physics.blend_amount())),
+        blend,
     };
     motion.root = Some(root);
 

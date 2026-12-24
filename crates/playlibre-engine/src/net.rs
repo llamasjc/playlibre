@@ -96,6 +96,9 @@ const MOVES_EVERY: Duration = Duration::from_millis(50);
 /// turned or changed speed without going anywhere, and which way the player
 /// steers: a sixtieth of a second, however many frames are drawn in it.
 const TURNS_EVERY: Duration = Duration::from_millis(15);
+/// How often it says there where its character went, which is somewhere else
+/// in every frame while it walks: about 60 times a second.
+const STEPS_EVERY: Duration = Duration::from_millis(12);
 const MOVES_ON_WAY: usize = 6;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
@@ -6204,6 +6207,7 @@ impl PlaySession {
                 c.drive(&t, &mut self.physics, input, dt);
                 c.share_moving(&mut t, &self.physics);
                 self.physics.hear_touches([]);
+                self.physics.set_own(Some(c.root));
                 self.physics.step(&mut t, dt);
             }
             owning
@@ -6244,8 +6248,12 @@ impl PlaySession {
         if !warped
             && fast
             && joined.fast_move.is_some_and(|(at, was)| {
-                let every = if was == row { MOVES_EVERY } else { TURNS_EVERY };
-                was[..3] == row[..3] && now.saturating_duration_since(at) < every
+                let every = match was {
+                    _ if was[..3] != row[..3] => STEPS_EVERY,
+                    _ if was == row => MOVES_EVERY,
+                    _ => TURNS_EVERY,
+                };
+                now.saturating_duration_since(at) < every
             })
         {
             return;
