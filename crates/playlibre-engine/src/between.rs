@@ -15,7 +15,7 @@ use bevy::render::MovedOnly;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::render::pipelined_rendering::DrawOnMainThread;
 use bevy::time::TimeUpdateStrategy;
-use bevy::window::{PresentMode, PrimaryWindow};
+use bevy::window::{CursorMoved, PresentMode, PrimaryWindow};
 use web_time::{Duration, Instant};
 
 use playlibre_instance::InstanceId;
@@ -596,6 +596,7 @@ fn asked(world: &World, pace: &mut Pace) -> bool {
         || any::<MouseButtonInput>(world)
         || any::<MouseWheel>(world)
         || any::<TouchInput>(world)
+        || (crate::view::CURSOR_DRAWN.load(std::sync::atomic::Ordering::Relaxed) && any::<CursorMoved>(world))
         || window_size(world, &mut pace.windows) != pace.window
 }
 

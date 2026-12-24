@@ -171,6 +171,11 @@ pub fn app_beside(tree: InstanceTree, size: UVec2, level: u8, add: &dyn Fn(&mut 
     app.get_schedule(playlibre_engine::seen::Beside).is_some().then_some(app)
 }
 
+/// As [`app`], with `more` added before it starts.
+pub fn app_with(tree: InstanceTree, riders: Riders, size: UVec2, level: u8, more: impl Fn(&mut App)) -> App {
+    make(tree, riders, size, level, std::env::var_os("PP_SERIAL").is_some(), Some(&more))
+}
+
 /// The same, but a frame is drawn when its update returns.
 pub fn app_in_order(tree: InstanceTree, riders: Riders, size: UVec2, level: u8) -> App {
     make(tree, riders, size, level, true, None)

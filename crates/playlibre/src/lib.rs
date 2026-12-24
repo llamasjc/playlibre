@@ -1018,15 +1018,22 @@ fn present_mode(vsync: bool) -> bevy::window::PresentMode {
 }
 
 /// How many frames may be on their way to the screen; the window gets one
-/// picture more than that to draw into. `None` leaves it at Bevy's 2.
+/// picture more than that to draw into.
 ///
 /// Asking for the next picture waits until one is free. With VSync off, one
 /// of the usual three is on the screen, one waits for the screen and the
 /// card is still drawing the third, so each frame would have to wait for the
 /// card to finish the one before. A fourth lets the two work side by side.
+/// With VSync on, each frame waiting in line is one refresh later on the
+/// screen, so on computers only one may wait. Phones keep Bevy's 2, as
+/// their frames often take nearly a whole refresh.
 #[cfg(feature = "app")]
 fn frame_latency(vsync: bool) -> Option<std::num::NonZero<u32>> {
-    if vsync { None } else { std::num::NonZero::new(3) }
+    std::num::NonZero::new(match (vsync, MOBILE) {
+        (false, _) => 3,
+        (true, false) => 1,
+        (true, true) => 2,
+    })
 }
 
 #[cfg(feature = "app")]
