@@ -1679,6 +1679,7 @@ pub(crate) struct Joined {
     fast_move: Option<(Instant, [f32; 7])>,
     /// How often the host was asked what its clock reads, and when last.
     clock_asks: (u32, Option<Instant>),
+    carry_on: Option<(Vec3, f32, Vec3)>,
 }
 
 /// Leaving (Leave, closing the app, joining elsewhere) tells the host
@@ -4306,6 +4307,7 @@ impl PlaySession {
             move_sent: None,
             fast_move: None,
             clock_asks: (0, None),
+            carry_on: None,
         }));
         if watching {
             return Ok(session);
@@ -4451,6 +4453,18 @@ impl PlaySession {
             }
         }
         Ok(again)
+    }
+
+    pub fn take_place_of(&mut self, old: &PlaySession) {
+        let Link::Client(joined) = &mut self.link else { return };
+        let Some(c) = old.character() else { return };
+        let t = old.runtime.tree().borrow();
+        if c.is_dead(&t) {
+            return;
+        }
+        let Some(pos) = t.get_vec3(c.root, Property::Position) else { return };
+        let yaw = t.get_vec3(c.root, Property::Orientation).unwrap_or_default().y;
+        joined.carry_on = Some((pos, yaw, old.physics.velocity(c.root)));
     }
 
     /// Whether this joined game has its whole world and the player in it,
@@ -6469,7 +6483,17 @@ impl PlaySession {
             input.move_dir = self.npcs.input_for(c.humanoid, pos).move_dir;
         }
         self.runtime.watch_moves(Some(c.root));
-        let warped = self.runtime.take_watched_moved();
+        let mut warped = self.runtime.take_watched_moved();
+        if let Some((pos, yaw, v)) = joined.carry_on.take() {
+            let mut t = tree.borrow_mut();
+            if !c.is_dead(&t) && t.get_ref(c.humanoid, Property::SeatPart).is_none() {
+                let _ = t.set(c.root, Property::Position, PropertyValue::Vec3(pos));
+                let _ = t.set(c.root, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, yaw, 0.0)));
+                c.follow(&mut t, &mut self.avatars[index].body);
+                self.physics.set_velocity(c.root, v);
+                warped = true;
+            }
+        }
         if joined.owning && self.welds.changed_within() {
             // What scripts welded on since comes along from the start.
             self.welds.carry_within(&mut tree.borrow_mut(), c.model, &|id| joined.heard.get(&id).copied());

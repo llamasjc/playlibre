@@ -58,8 +58,9 @@ impl EngineState {
         if !self.rejoining.as_ref().is_some_and(PlaySession::arrived) {
             return false;
         }
-        let Some(fresh) = self.rejoining.take() else { return false };
+        let Some(mut fresh) = self.rejoining.take() else { return false };
         if let Some(mut old) = self.session.take() {
+            fresh.take_place_of(&old);
             old.stop();
             self.log.extend(old.take_log());
         }
