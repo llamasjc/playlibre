@@ -104,6 +104,7 @@ const MOVES_ON_WAY: usize = 6;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
 const APPLY_BUDGET: Duration = Duration::from_millis(8);
+const MEASURED_OPS: u64 = 100;
 /// The same while the app's loading screen is up: nothing to keep smooth
 /// but its animation, so fewer, fuller frames bring the world in sooner on
 /// a slow device (each frame has its own fixed cost).
@@ -1662,6 +1663,8 @@ pub(crate) struct Joined {
     parts_at: Option<Instant>,
     parts_full_at: Option<Instant>,
     stream_step: u64,
+    /// Seconds scripts spend on each operation taken in.
+    script_cost: f64,
     /// The newest step taken in from the connection, and the one last told the host.
     taken: (u64, u64),
     /// The host's clock when the `rep` lines being read now were written
@@ -4404,6 +4407,7 @@ impl PlaySession {
             parts_at: None,
             parts_full_at: None,
             stream_step: 0,
+            script_cost: 0.0,
             taken: (0, 0),
             stream_clock: None,
             moves: 0,
@@ -5737,7 +5741,7 @@ impl PlaySession {
         }
         let budget = if loading_screen() { LOADING_APPLY_BUDGET } else { APPLY_BUDGET };
         let began = web_time::Instant::now();
-        while began.elapsed() < budget
+        while began.elapsed().as_secs_f64() + joined.script_cost * (ops_applied as f64) < budget.as_secs_f64()
             && let Some(incoming) = joined.inbox.pop_front()
         {
             let (mut message, mut typed) = match incoming {
@@ -6009,6 +6013,10 @@ impl PlaySession {
         self.collect(errors);
         self.changes = changes;
         let mut change_events = at.elapsed().as_secs_f64();
+        if ops_applied >= MEASURED_OPS {
+            let each = change_events / ops_applied as f64;
+            joined.script_cost = each.max(joined.script_cost * 0.9 + each * 0.1);
+        }
         let at = Instant::now();
         let errors = self.runtime.advance(dt as f64);
         self.collect(errors);
