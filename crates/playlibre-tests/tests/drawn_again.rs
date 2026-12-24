@@ -127,7 +127,7 @@ fn between_steps() {
     assert!(again_in > 2);
 }
 
-/// The game goes on in these, and the camera turns a little.
+/// The game goes on in these, and the camera turns.
 #[test]
 #[ignore = "draws with the machine's graphics; run by hand"]
 fn after_steps() {
@@ -136,11 +136,9 @@ fn after_steps() {
     let mut before = picture(&app);
     let mut again_in = 0;
     for frame in 0..400 {
-        if frame % 20 == 0 {
-            let world = app.world_mut();
-            for mut rig in world.query::<&mut CameraRig>().iter_mut(world) {
-                rig.yaw += 0.01;
-            }
+        let world = app.world_mut();
+        for mut rig in world.query::<&mut CameraRig>().iter_mut(world) {
+            rig.yaw += 0.001;
         }
         app.update();
         if !drew_again(&app) {

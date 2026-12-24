@@ -6,7 +6,7 @@
 use std::any::TypeId;
 
 use bevy::camera::CameraOutputMode;
-use bevy::camera::primitives::{CascadesFrusta, Frustum};
+use bevy::camera::primitives::{Aabb, CascadesFrusta, Frustum};
 use bevy::camera::visibility::{CascadesVisibleEntities, VisibleEntities};
 use bevy::core_pipeline::core_3d::Transparent3d;
 use bevy::core_pipeline::prepass::{PreviousViewData, PreviousViewUniforms, ViewPrepassTextures};
@@ -17,6 +17,7 @@ use bevy::ecs::component::ComponentId;
 use bevy::gizmos::{GizmoAsset, GizmoHandles};
 use bevy::light::cluster::Clusters;
 use bevy::light::{Cascades, DirectionalLightShadowMap, PointLightShadowMap};
+use bevy::math::{Vec3A, Vec4Swizzles};
 use bevy::pbr::decal::ForwardDecalMaterial;
 use bevy::pbr::{
     ChangedMeshes, EntitiesNeedingSpecialization, LightMeta, MeshCullingDataBuffer, MeshInputUniform,
@@ -154,6 +155,7 @@ pub(crate) fn build(app: &mut App) {
     let Some(mut extract) = render.take_extract() else { return };
     let mut temporary = None;
     let mut watch = Watch::default();
+    let mut order = Vec::new();
     render
         .init_resource::<SameScene>()
         .init_resource::<Bound>()
@@ -173,8 +175,9 @@ pub(crate) fn build(app: &mut App) {
         .set_extract(move |main, render| {
             let between = crate::between::was_between(main);
             // (It has to look in each game frame, whatever `ready` says.)
-            let same =
-                (between || watch.nothing_new(main, render)) && ready(render) && in_order(main, render);
+            let same = (between || watch.nothing_new(main, render))
+                && ready(render)
+                && in_order(main, render, &mut order);
             render.insert_resource(SameScene(same));
             render.insert_resource(AfterStep(!between));
             if !same {
@@ -195,23 +198,78 @@ fn ready(render: &World) -> bool {
             .is_some_and(|support| support.max_supported_mode == GpuPreprocessingMode::Culling)
 }
 
-/// Whether what is see-through is still drawn from back to front, now that the
-/// cameras may have moved.
-fn in_order(main: &World, render: &World) -> bool {
-    fn sorted<I: SortedPhaseItem>(
+/// More pairs than this are not looked at.
+const SWAPPED: usize = 400;
+
+/// Whether what is see-through would still look the same in the order it was
+/// last drawn in, now that the cameras and the things have moved. Two things
+/// that swapped places only matter where one covers the other.
+fn in_order(main: &World, render: &World, kept: &mut Vec<(f32, Entity)>) -> bool {
+    fn fine<I: SortedPhaseItem>(
         main: &World,
         render: &World,
+        kept: &mut Vec<(f32, Entity)>,
         distance: fn(&I, &ViewRangefinder3d) -> f32,
     ) -> bool {
         let Some(phases) = render.get_resource::<ViewSortedRenderPhases<I>>() else { return true };
         phases.iter().filter(|(_, phase)| phase.items.len() > 1).all(|(view, phase)| {
-            let Some(at) = main.get::<GlobalTransform>(view.main_entity.id()) else { return false };
+            let camera = view.main_entity.id();
+            let (Some(at), Some(camera)) = (main.get::<GlobalTransform>(camera), main.get::<Camera>(camera))
+            else {
+                return false;
+            };
+            let clip = camera.clip_from_view() * at.to_matrix().inverse();
             let range = ViewRangefinder3d::from_world_from_view(&at.affine());
-            phase.items.values().map(|item| distance(item, &range)).is_sorted()
+            // Sorts them again, one by one, to come by each pair that swapped.
+            let mut left = SWAPPED;
+            kept.clear();
+            phase.items.values().all(|item| {
+                let (far, entity) = (distance(item, &range), item.main_entity().id());
+                let mut place = kept.len();
+                while place > 0 && kept[place - 1].0 > far {
+                    place -= 1;
+                    let covered = |entity| covered(main, &clip, entity);
+                    let pair = covered(entity).zip(covered(kept[place].1));
+                    if left == 0 || !pair.is_some_and(|(a, b)| apart(a, b)) {
+                        return false;
+                    }
+                    left -= 1;
+                }
+                kept.insert(place, (far, entity));
+                true
+            })
         })
     }
-    sorted::<Transparent3d>(main, render, |item, range| item.sorting_info.sort_distance(range))
-        && sorted::<Transmissive3d>(main, render, |item, range| item.sorting_info.sort_distance(range))
+    fine::<Transparent3d>(main, render, kept, |item, range| item.sorting_info.sort_distance(range))
+        && fine::<Transmissive3d>(main, render, kept, |item, range| item.sorting_info.sort_distance(range))
+}
+
+/// The part of the picture that a thing may cover, from -1 to 1 each way. None
+/// when that is not known.
+fn covered(main: &World, clip_from_world: &Mat4, entity: Entity) -> Option<Rect> {
+    let (at, bounds) = (main.get::<GlobalTransform>(entity)?, main.get::<Aabb>(entity)?);
+    let clip = *clip_from_world * at.to_matrix();
+    let (mut min, mut max) = (Vec2::MAX, Vec2::MIN);
+    for corner in 0..8 {
+        let side = |bit: u8| if corner & bit == 0 { -1.0 } else { 1.0 };
+        let corner = bounds.center + bounds.half_extents * Vec3A::new(side(1), side(2), side(4));
+        let point = clip * corner.extend(1.0);
+        // (A corner behind the eye.)
+        if point.w < 1e-3 {
+            return None;
+        }
+        let point = point.xy() / point.w;
+        (min, max) = (min.min(point), max.max(point));
+    }
+    Some(Rect { min, max })
+}
+
+/// Whether no point of the picture is in both. They may touch.
+fn apart(a: Rect, b: Rect) -> bool {
+    /// Some pixels.
+    const NEAR: f32 = 0.005;
+    let picture = Rect { min: Vec2::splat(-1.0), max: Vec2::ONE };
+    a.intersect(b.inflate(NEAR)).intersect(picture.inflate(NEAR)).is_empty()
 }
 
 type Temporary = QueryState<Entity, With<TemporaryRenderEntity>>;
@@ -379,7 +437,8 @@ impl Watch {
             let ticks = main.get_resource_change_ticks_by_id(*id);
             ticks.is_some_and(|ticks| last.is_none_or(|last| ticks.is_changed(last, now)))
         };
-        let same = views
+        let (kinds, lists) = views;
+        let same = kinds
             && synced
             && highlights
             && !self.resources.iter().any(changed)
@@ -393,19 +452,25 @@ impl Watch {
                 .get_resource::<GizmoHandles>()
                 .is_some_and(|g| g.handles().values().any(Option::is_some))
             && render.get_resource::<PipelineCache>().is_some_and(|c| c.waiting_pipelines().next().is_none());
-        self.settling = if same { self.settling.saturating_sub(1) } else { SETTLE };
+        self.settling = match (same, lists) {
+            (false, _) => SETTLE,
+            // What came into view was loaded long ago.
+            (true, false) => self.settling.saturating_sub(1).max(1),
+            (true, true) => self.settling.saturating_sub(1),
+        };
         self.settling == 0
     }
 
-    fn same_views(&mut self, main: &mut World, last: Option<Tick>, now: Tick) -> bool {
+    fn same_views(&mut self, main: &mut World, last: Option<Tick>, now: Tick) -> (bool, bool) {
         let (cameras, copies) =
             self.queries.get_or_insert_with(|| (main.query_filtered(), main.query_filtered()));
         // (Pictures of the screen are taken in frames made ready in full.)
         let mut same = last.is_some() && copies.is_empty(main, Tick::new(0), now);
-        let Some(unwatched) = main.get_resource::<Unwatched>() else { return false };
+        let Some(unwatched) = main.get_resource::<Unwatched>() else { return (false, false) };
         let news = |ticks: Option<ComponentTicks>| {
             ticks.is_some_and(|ticks| last.is_none_or(|last| ticks.is_changed(last, now)))
         };
+        let mut lists = true;
         self.kinds_now.clear();
         self.lenses_now.clear();
         let mut at = 0;
@@ -438,17 +503,17 @@ impl Watch {
                     && !entity.get::<SpotLight>().is_some_and(|l| l.shadow_maps_enabled);
             }
             for list in entity.get::<VisibleEntities>().iter().flat_map(|v| v.entities.values()) {
-                same &= look(list);
+                lists &= look(list);
             }
             let cascades = entity.get::<CascadesVisibleEntities>();
             for list in cascades.iter().flat_map(|v| v.entities.values()).flatten() {
-                same &= look(&list.entities);
+                lists &= look(&list.entities);
             }
         }
         same &= self.kinds == self.kinds_now && self.lenses == self.lenses_now;
         std::mem::swap(&mut self.kinds, &mut self.kinds_now);
         std::mem::swap(&mut self.lenses, &mut self.lenses_now);
-        same
+        (same, lists)
     }
 }
 
@@ -502,4 +567,31 @@ fn watched_resources(main: &World) -> Vec<ComponentId> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_covers_what() {
+        let mut world = World::new();
+        let lens = PerspectiveProjection { fov: 1.0, aspect_ratio: 1.0, ..default() };
+        let clip = bevy::camera::CameraProjection::get_clip_from_view(&lens);
+        let mut covers = |x: f32, z: f32, size: Vec3| {
+            let at = GlobalTransform::from(Transform::from_xyz(x, 0.0, z).with_scale(size));
+            let unit = Aabb { center: Vec3A::ZERO, half_extents: Vec3A::splat(0.5) };
+            let entity = world.spawn((at, unit)).id();
+            covered(&world, &clip, entity)
+        };
+        let ahead = covers(0.0, -10.0, Vec3::ONE).unwrap();
+        assert!(!apart(ahead, covers(0.0, -20.0, Vec3::ONE).unwrap()));
+        assert!(!apart(ahead, covers(1.4, -20.0, Vec3::ONE).unwrap()));
+        assert!(apart(ahead, covers(1.8, -20.0, Vec3::ONE).unwrap()));
+        // A long one next to it, and two that are both out of the picture.
+        assert!(apart(ahead, covers(2.0, -20.0, Vec3::new(0.5, 30.0, 0.5)).unwrap()));
+        let far_right = covers(20.0, -20.0, Vec3::ONE).unwrap();
+        assert!(apart(far_right, far_right));
+        assert!(covers(0.0, 0.0, Vec3::ONE).is_none());
+    }
 }

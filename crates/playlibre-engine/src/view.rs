@@ -1418,6 +1418,8 @@ impl Plugin for RenderPlugin {
         crate::seen::build(app);
         crate::ready::add(app);
         crate::schedules::build(app);
+        // (The light itself says when it changes.)
+        crate::again::leave_unwatched::<LightLink>(app);
         crate::schedules::build_update(app);
     }
 }
