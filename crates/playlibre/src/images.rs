@@ -1,6 +1,7 @@
 //! Pictures for image labels and buttons, drawn with egui. Finding and
 //! decoding them is [`playlibre_engine::pictures`]; each one is decoded
-//! once and kept.
+//! once and kept. Big ones are decoded away from the frame, which a menu
+//! full of them would otherwise hold up; they show once they are ready.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,8 +12,7 @@ use bevy_egui::egui;
 use playlibre_engine::pictures;
 
 thread_local! {
-    static LOADED: RefCell<HashMap<String, Option<(egui::TextureHandle, egui::Vec2)>>> =
-        RefCell::new(HashMap::new());
+    static LOADED: RefCell<HashMap<String, Loaded>> = RefCell::new(HashMap::new());
     static SEEN: Cell<pictures::Seen> = const { Cell::new(pictures::Seen::NEVER) };
     /// Smaller copies of pictures drawn much smaller than they are, by name
     /// and how many times they were halved.
@@ -98,6 +98,36 @@ pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<(e
     })
 }
 
+enum Loaded {
+    Decoding(Task<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle, egui::Vec2),
+    Missing,
+}
+
+/// Pictures with at most this many pixels are decoded at once: it takes
+/// about a millisecond, and icons that change as they are pointed at don't
+/// go missing for a frame.
+const SMALL: usize = 256 * 256;
+/// The same for files that don't say their size where a PNG does, in bytes.
+const SMALL_FILE: usize = 16 * 1024;
+
+fn small(bytes: &[u8]) -> bool {
+    match bytes {
+        [0x89, b'P', b'N', b'G', _, _, _, _, _, _, _, _, b'I', b'H', b'D', b'R', rest @ ..]
+            if rest.len() >= 8 =>
+        {
+            let side = |at: usize| u32::from_be_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
+            side(0) as usize * side(4) as usize <= SMALL
+        }
+        _ => bytes.len() <= SMALL_FILE,
+    }
+}
+
+fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let (size, pixels) = pictures::decode_png(bytes)?;
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
 /// Where plain picture names are looked for, first to last.
 pub fn set_folders(folders: Vec<PathBuf>) {
     pictures::set_folders(folders);
@@ -130,20 +160,37 @@ pub fn texture_sampled(
                 SMALLER.with_borrow_mut(HashMap::clear);
             }
             // Files came from the Hub: pictures shown already stay.
-            pictures::Forget::Missing => loaded.retain(|_, p| p.is_some()),
+            pictures::Forget::Missing => loaded.retain(|_, p| !matches!(p, Loaded::Missing)),
             pictures::Forget::Nothing => {}
         }
         SEEN.set(seen);
         let key = if pixelated { format!("{name}\u{1}pixelated") } else { name.to_owned() };
-        let slot = loaded.entry(key).or_insert_with(|| {
-            let (size, pixels) = pictures::decode_png(&pictures::bytes_for(name)?)?;
-            let picture = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+        let ready = |picture: Option<egui::ColorImage>| {
+            let Some(picture) = picture else { return Loaded::Missing };
+            let size = egui::vec2(picture.size[0] as f32, picture.size[1] as f32);
             let options =
                 if pixelated { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
-            let handle = ctx.load_texture(format!("image:{name}"), picture, options);
-            Some((handle, egui::vec2(size[0] as f32, size[1] as f32)))
+            Loaded::Ready(ctx.load_texture(format!("image:{name}"), picture, options), size)
+        };
+        let slot = loaded.entry(key).or_insert_with(|| match pictures::bytes_for(name) {
+            Some(bytes) if small(&bytes) => ready(decode(&bytes)),
+            Some(bytes) => {
+                let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
+                Loaded::Decoding(pool.spawn(async move { decode(&bytes) }))
+            }
+            None => Loaded::Missing,
         });
-        slot.as_ref().map(|(handle, size)| (handle.id(), *size))
+        if let Loaded::Decoding(task) = slot {
+            if task.is_finished() {
+                *slot = ready(block_on(poll_once(task)).flatten());
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        match slot {
+            Loaded::Ready(handle, size) => Some((handle.id(), *size)),
+            _ => None,
+        }
     })
 }
 
@@ -245,5 +292,23 @@ mod tests {
         assert_eq!(at, rect);
         assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.25), egui::pos2(1.0, 0.75)));
         assert_eq!(placement(rect, square, ScaleType::Stretch).0, rect);
+    }
+
+    #[test]
+    fn big_pictures_are_decoded_away_from_the_frame() {
+        let folder = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/icons"));
+        assert!(small(&std::fs::read(folder.join("playlibre-48.png")).unwrap()));
+        assert!(!small(&std::fs::read(folder.join("playlibre-512.png")).unwrap()));
+        let ctx = egui::Context::default();
+        let shown = |name: &str| texture(&ctx, name).map(|(_, size)| size.x);
+        set_folders(vec![folder]);
+        assert_eq!(shown("playlibre-48.png"), Some(48.0));
+        assert_eq!(shown("missing.png"), None);
+        assert_eq!(shown("playlibre-512.png"), None);
+        let began = std::time::Instant::now();
+        while shown("playlibre-512.png").is_none() && began.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(shown("playlibre-512.png"), Some(512.0));
     }
 }
