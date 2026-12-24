@@ -174,6 +174,26 @@ fn shared_tables_and_bindable_events_reach_every_vm() {
     assert_eq!(printed(&rt), ["count 6000 3 1"]);
 }
 
+#[test]
+fn shared_tables_keep_strings_that_are_not_text() {
+    let mut tree = InstanceTree::new();
+    let workspace = tree.workspace();
+    add_script(
+        &mut tree,
+        workspace,
+        "Keep",
+        r#"
+        local packed = string.pack("<d", -1234.5) .. "\0\255\128"
+        local shared = SharedTable.new()
+        shared.cells = packed
+        shared[packed] = 7
+        print(shared.cells == packed, shared[packed])
+        "#,
+    );
+    let rt = start(tree);
+    assert_eq!(printed(&rt), ["true 7"]);
+}
+
 /// Several Actors' parallel code really runs at the same time: each waits
 /// (spinning, for at most a few seconds) until another one is running too.
 #[test]

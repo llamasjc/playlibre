@@ -14,7 +14,7 @@ use playlibre_instance::InstanceId;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Number(u64),
-    Text(String),
+    Text(Arc<[u8]>),
 }
 
 #[derive(Debug, Clone)]
@@ -22,7 +22,7 @@ enum Item {
     Bool(bool),
     Number(f64),
     Vector([f32; 3]),
-    Text(String),
+    Text(Arc<[u8]>),
     Instance(InstanceId),
     Table(SharedTable),
 }
@@ -70,7 +70,7 @@ fn key(value: &Value) -> mlua::Result<Key> {
         Value::Integer(n) => Ok(Key::Number((*n as f64).to_bits())),
         Value::Number(n) if n.is_nan() => Err(err("a SharedTable key can't be NaN")),
         Value::Number(n) => Ok(Key::Number((if *n == 0.0 { 0.0 } else { *n }).to_bits())),
-        Value::String(s) => Ok(Key::Text(s.to_str()?.to_owned())),
+        Value::String(s) => Ok(Key::Text((&*s.as_bytes()).into())),
         other => {
             Err(err(format!("a SharedTable key must be a string or a number, not a {}", other.type_name())))
         }
@@ -92,7 +92,7 @@ fn item(value: &Value, depth: usize) -> mlua::Result<Option<Item>> {
         Value::Integer(n) => Item::Number(*n as f64),
         Value::Number(n) => Item::Number(*n),
         Value::Vector(v) => Item::Vector([v.x(), v.y(), v.z()]),
-        Value::String(s) => Item::Text(s.to_str()?.to_owned()),
+        Value::String(s) => Item::Text((&*s.as_bytes()).into()),
         Value::Table(t) => Item::Table(from_table(t, depth + 1)?),
         Value::UserData(ud) => {
             if let Ok(st) = ud.borrow::<SharedTable>() {
