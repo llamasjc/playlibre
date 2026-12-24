@@ -55,6 +55,8 @@ const LOOK_AGAIN: (f32, f32) = (0.5, 8.0);
 const TRY: f32 = 0.1;
 /// Game frames left out of a try, as things settle.
 const SETTLE: u32 = 3;
+/// The fewest game frames a try goes by.
+const LEAST: u32 = 8;
 const SLOW_SCREEN: f32 = 0.012;
 /// How long to wait for a step when nothing moves before looking for input
 /// and drawing again.
@@ -96,7 +98,7 @@ impl Rider {
 /// `overlap.rs` whether its frames come sooner.)
 pub(crate) struct Choice {
     pub on: bool,
-    trying: bool,
+    pub trying: bool,
     /// Seconds since a try began or ended, and game frames.
     since: f32,
     games: u32,
@@ -109,6 +111,8 @@ pub(crate) struct Choice {
     wait: f32,
     /// How much less time a frame has to take the other way.
     worth: f32,
+    /// The same for going back.
+    pub back: f32,
 }
 
 impl Default for Choice {
@@ -121,6 +125,7 @@ impl Choice {
     pub fn new(worth: f32) -> Self {
         Self {
             worth,
+            back: worth,
             on: false,
             trying: false,
             since: 0.0,
@@ -141,10 +146,11 @@ impl Choice {
                 self.took += took;
                 self.frames += frames as f32;
             }
-            if self.since > TRY && self.frames > 0.0 {
+            if self.since > TRY && self.games >= SETTLE + LEAST {
                 self.trying = false;
                 let (usual, tried) = (self.usual, self.took / self.frames);
-                if tried < usual * (1.0 - self.worth) {
+                let worth = if self.on { self.worth } else { self.back };
+                if tried < usual * (1.0 - worth) {
                     self.usual = tried;
                     self.wait = LOOK_AGAIN.0;
                 } else {
@@ -482,9 +488,15 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     world.run_schedule(bevy::app::Main);
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
-        let may = world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing())
-            && if cfg!(target_arch = "wasm32") { shown() } else { visible(world, pace) };
-        crate::overlap::run(world, pace.period, since, may);
+        let lately = crate::overlap::Lately {
+            took: pace.period,
+            since,
+            step: pace.step_cost,
+            may: world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing())
+                && if cfg!(target_arch = "wasm32") { shown() } else { in_view(world) },
+            synced: synced(world, pace),
+        };
+        crate::overlap::run(world, lately);
     }
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;
@@ -537,25 +549,32 @@ fn shown() -> bool {
 }
 
 fn visible(world: &World, pace: &mut Pace) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic))
-        || crate::view::FPS_CAP.load(Relaxed) > 0
-        || crate::view::LOADING_SCREEN.load(Relaxed)
-        || crate::view::MENU_SCREEN.load(Relaxed)
-        || crate::view::view_hidden()
-        || world
-            .get_resource::<bevy::light::cluster::GlobalClusterSettings>()
-            .is_some_and(|c| c.gpu_clustering.is_none())
-    {
-        return false;
-    }
     // Waiting for the screen already spaces the frames out, unless the game
     // can't keep up with it.
-    pace.step_cost > SLOW_SCREEN
-        || (pace.step_peak > SLOW_SCREEN && crate::aside::possible())
-        || pace.windows.iter(world).all(|w| {
-            matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
-        })
+    in_view(world)
+        && (pace.step_cost > SLOW_SCREEN
+            || (pace.step_peak > SLOW_SCREEN && crate::aside::possible())
+            || !synced(world, pace))
+}
+
+/// Whether the game is what is being drawn, as fast as it can be.
+fn in_view(world: &World) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic))
+        && crate::view::FPS_CAP.load(Relaxed) == 0
+        && !crate::view::LOADING_SCREEN.load(Relaxed)
+        && !crate::view::MENU_SCREEN.load(Relaxed)
+        && !crate::view::view_hidden()
+        && world
+            .get_resource::<bevy::light::cluster::GlobalClusterSettings>()
+            .is_none_or(|c| c.gpu_clustering.is_some())
+}
+
+/// Whether frames wait for the screen's turn.
+fn synced(world: &World, pace: &mut Pace) -> bool {
+    !pace.windows.iter(world).all(|w| {
+        matches!(w.present_mode, PresentMode::Mailbox | PresentMode::Immediate | PresentMode::AutoNoVsync)
+    })
 }
 
 fn room(world: &World, pace: &Pace, since: f32) -> bool {

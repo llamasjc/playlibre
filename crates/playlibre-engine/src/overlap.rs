@@ -15,8 +15,8 @@
 //! The order in which input, steps and pictures follow each other stays the
 //! same, and there is one step for each picture. It is only done where frames
 //! come sooner so, which takes a main thread that holds them back and cores that
-//! are free, and where there are many of them: with VSync the picture would wait
-//! for the screen's next turn after its input.
+//! are free. With VSync the picture would wait for the screen's next turn after
+//! its input, so there only while the game can't keep up with the screen.
 
 use bevy::app::MainScheduleOrder;
 use bevy::ecs::schedule::{Holding, InternedScheduleLabel, ScheduleLabel, SingleThreadedExecutor};
@@ -37,9 +37,19 @@ use crate::view::{EngineState, PlayInput};
 /// take more than that.
 const QUICK: f32 = 0.004;
 const SLOW: f32 = 0.006;
+/// So are those of games with steps longer than this, in seconds, until they
+/// take less than the second.
+const HEAVY_STEP: f32 = 0.005;
+const LIGHT_STEP: f32 = 0.003;
+/// With VSync, frames that take longer than this miss the screen's turns.
+const MISSED: f32 = 0.0175;
+/// How much longer frames may take the plain way with VSync to go back to it.
+const AS_GOOD: f32 = 0.03;
 /// Not while frames are held back for the graphics card for longer than this
 /// on average, in seconds. The next one's input would have been read before.
 const HELD_BACK: f32 = 0.000_1;
+/// The same for heavy games, as a share of the frame.
+const HELD_SHARE: f32 = 0.25;
 /// How much sooner frames have to come. With other threads in the way there is
 /// little gain, and input takes some tenths of a millisecond longer to show.
 const WORTH: f32 = 0.1;
@@ -89,6 +99,8 @@ pub(crate) struct Overlap {
     unfinished: bool,
     /// Whether nothing speaks against it.
     quick: bool,
+    /// The same for a game with long steps.
+    heavy: bool,
     on: bool,
     held_back: f32,
     /// What the main thread does in a frame, without the step or waiting for it.
@@ -109,6 +121,7 @@ impl Default for Overlap {
         Self {
             unfinished: false,
             quick: false,
+            heavy: false,
             on: false,
             held_back: 0.0,
             work: 0.0,
@@ -205,7 +218,36 @@ fn on_the_clock(world: &mut World, on: bool, work: impl FnOnce(&mut World)) {
     world.insert_resource(sent);
 }
 
+/// How frames come lately.
+pub(crate) struct Lately {
+    /// How long they take, and the last one did.
+    pub took: f32,
+    pub since: f32,
+    /// How long the game's steps take.
+    pub step: f32,
+    /// Whether nothing speaks against it in this frame.
+    pub may: bool,
+    /// Whether they wait for the screen.
+    pub synced: bool,
+}
+
 impl Overlap {
+    fn choose(&mut self, lately: &Lately) -> bool {
+        let &Lately { took, since, step, may, synced } = lately;
+        let quick = took < if self.quick { SLOW } else { QUICK };
+        self.quick = quick && may && !synced && self.held_back < HELD_BACK;
+        let going = self.heavy && (self.choice.on || self.choice.trying);
+        self.heavy = may
+            && !self.quick
+            && step > if going { LIGHT_STEP } else { HEAVY_STEP }
+            && (going || (!synced || took > MISSED) && self.held_back < took * HELD_SHARE);
+        self.choice.back = if self.heavy && synced { -AS_GOOD } else { WORTH };
+        if (self.quick || self.heavy) && since < 0.25 {
+            self.choice.note(since, 1);
+        }
+        (self.quick || self.heavy) && self.choice.on
+    }
+
     fn choose_for_screen(&mut self, may: bool, step: f32) -> bool {
         let screen = SCREEN.load(std::sync::atomic::Ordering::Relaxed) as f32 * 1e-9;
         let full = screen * if self.on { ROOM } else { FULL };
@@ -214,16 +256,15 @@ impl Overlap {
 }
 
 /// Runs the whole of [`bevy::app::Main`], or as much of it as should be done
-/// now. `took` is how long frames take lately, `since` how long the last one
-/// did, and `may` whether nothing speaks against it in this frame.
-pub(crate) fn run(world: &mut World, took: f32, since: f32, may: bool) {
+/// now.
+pub(crate) fn run(world: &mut World, lately: Lately) {
     let began = Instant::now();
     #[cfg(target_arch = "wasm32")]
     let drawn = world.get_resource::<Drawing>().map_or(0.0, |d| d.took.as_secs_f32());
     #[cfg(not(target_arch = "wasm32"))]
     let drawn = 0.0;
     let late = !world.resource::<Overlap>().unfinished;
-    run_frame(world, took, since, may);
+    run_frame(world, lately);
     let step = world.get_resource::<crate::view::StepTime>().map_or(0.0, |s| s.0);
     let mut overlap = world.resource_mut::<Overlap>();
     let waited = std::mem::take(&mut overlap.waited);
@@ -232,7 +273,7 @@ pub(crate) fn run(world: &mut World, took: f32, since: f32, may: bool) {
     overlap.work += (work.clamp(0.0, 0.1) - overlap.work) * 0.1;
 }
 
-fn run_frame(world: &mut World, took: f32, since: f32, may: bool) {
+fn run_frame(world: &mut World, lately: Lately) {
     let when = *world.resource::<Overlapping>();
     #[cfg(not(target_arch = "wasm32"))]
     let waited =
@@ -242,20 +283,17 @@ fn run_frame(world: &mut World, took: f32, since: f32, may: bool) {
     let step = world.get_resource::<crate::view::StepTime>().map_or(0.0, |s| s.0);
     let mut overlap = world.resource_mut::<Overlap>();
     overlap.held_back += (waited.min(0.01) - overlap.held_back) * 0.05;
-    let quick = took < if overlap.quick { SLOW } else { QUICK };
-    overlap.quick = quick && may && overlap.held_back < HELD_BACK;
-    if overlap.quick && since < 0.1 {
-        overlap.choice.note(since, 1);
-    }
-    let screen = overlap.choose_for_screen(may, step);
+    let screen = overlap.choose_for_screen(lately.may, step);
+    let better = overlap.choose(&lately);
     overlap.on = match when {
         Overlapping::Auto if cfg!(target_arch = "wasm32") => screen,
-        Overlapping::Auto => overlap.quick && overlap.choice.on,
+        Overlapping::Auto => better,
         Overlapping::Always => true,
         Overlapping::Never => false,
     };
-    let (on, unfinished) = (overlap.on, overlap.unfinished);
+    let (on, unfinished, quick) = (overlap.on, overlap.unfinished, overlap.quick);
     world.resource_mut::<HandOverLater>().0 = unfinished;
+    crate::aside::stay_awake(quick || cfg!(target_arch = "wasm32"));
     let possible = world.contains_resource::<Schedules>()
         && world.resource::<Schedules>().contains(Beside)
         && world.contains_resource::<Drawing>()
@@ -383,7 +421,7 @@ fn step_beside(world: &mut World, work: impl FnOnce(&mut World)) {
 
 #[cfg(test)]
 mod tests {
-    use super::Overlap;
+    use super::*;
 
     #[test]
     fn overlaps_only_where_a_frame_would_miss_the_screen() {
@@ -394,5 +432,34 @@ mod tests {
         assert!(overlap.choose_for_screen(true, 0.005));
         assert!(!overlap.choose_for_screen(true, 0.003));
         assert!(!overlap.choose_for_screen(false, 0.009));
+    }
+
+    /// The share of frames overlapped where they take `plain` or `beside`.
+    fn played(overlap: &mut Overlap, plain: f32, beside: f32, step: f32, synced: bool) -> f32 {
+        let (mut took, mut on) = (plain, 0);
+        for _ in 0..4000 {
+            let since = if overlap.on { beside } else { plain };
+            took += (since - took) * 0.1;
+            overlap.on = overlap.choose(&Lately { took, since, step, may: true, synced });
+            on += usize::from(overlap.on);
+        }
+        on as f32 / 4000.0
+    }
+
+    #[test]
+    fn heavy_games_step_beside_the_picture_until_they_keep_up() {
+        let mut overlap = Overlap::default();
+        assert!(played(&mut overlap, 0.025, 0.017, 0.014, true) > 0.9);
+        assert!(played(&mut overlap, 0.0167, 0.0167, 0.006, true) < 0.1);
+        assert!(played(&mut overlap, 0.025, 0.0245, 0.006, true) < 0.2);
+        let mut overlap = Overlap::default();
+        assert!(played(&mut overlap, 0.012, 0.008, 0.007, false) > 0.9);
+        assert_eq!(played(&mut overlap, 0.009, 0.007, 0.002, false), 0.0);
+    }
+
+    #[test]
+    fn frames_that_wait_for_the_card_are_drawn_the_plain_way() {
+        let mut overlap = Overlap { held_back: 0.01, ..Default::default() };
+        assert_eq!(played(&mut overlap, 0.025, 0.017, 0.006, true), 0.0);
     }
 }

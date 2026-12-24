@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, channel};
 
 use web_time::{Duration, Instant};
@@ -56,6 +57,14 @@ pub fn set_setup(make: fn() -> Setup) {
 /// How long a thread stays awake for what it waits for.
 const AWAKE: Duration = Duration::from_millis(1);
 
+static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
+
+/// Whether steps follow each other so quickly that falling asleep between
+/// them takes too long.
+pub(crate) fn stay_awake(yes: bool) {
+    STAY_AWAKE.store(yes, Relaxed);
+}
+
 /// Waits for the next message. Falling asleep and being woken again takes a
 /// good part of a millisecond on some computers, longer than most waits here,
 /// so at first this only lets other threads go ahead.
@@ -65,7 +74,9 @@ fn receive<T>(from: &Receiver<T>) -> Result<T, RecvError> {
         match from.try_recv() {
             Ok(it) => return Ok(it),
             Err(TryRecvError::Disconnected) => return Err(RecvError),
-            Err(TryRecvError::Empty) if began.elapsed() > AWAKE => return from.recv(),
+            Err(TryRecvError::Empty) if !STAY_AWAKE.load(Relaxed) || began.elapsed() > AWAKE => {
+                return from.recv();
+            }
             Err(TryRecvError::Empty) => std::thread::yield_now(),
         }
     }
