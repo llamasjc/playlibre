@@ -13,7 +13,7 @@ use bevy::render::view::ColorGrading;
 use playlibre_instance::geometry::Region;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
-use crate::sprites::{Batch, Colours, Paint, Painter, Shape, Sprite};
+use crate::sprites::{Batch, Colours, Paint, Painter, Shape, Sprite, pack_point};
 use crate::view::{CameraRig, EngineSet, EngineState, PartMeshes, to_bevy};
 
 pub(crate) fn build(app: &mut App) {
@@ -542,6 +542,10 @@ pub struct BeamShape {
     pub colour: playlibre_instance::Color3,
     pub transparency: f32,
     pub glow: f32,
+    /// Colour and opacity from Attachment0 (0) to Attachment1 (1).
+    pub colours: Vec<(f32, Vec3)>,
+    pub opacity: Vec<(f32, f32)>,
+    pub brightness: f32,
     pub texture: Option<String>,
     pub texture_length: f32,
     pub texture_mode: BeamTextureMode,
@@ -583,13 +587,28 @@ impl BeamShape {
     /// The points it's drawn through, from Attachment0 to Attachment1: one
     /// straight piece unless it bends.
     pub fn points(&self) -> Vec<(f32, Vec3)> {
-        let pieces = if self.curved() { self.segments.clamp(1, 1000) } else { 1 };
+        let pieces = if self.curved() || self.shaded() { self.segments.clamp(1, 1000) } else { 1 };
         (0..=pieces)
             .map(|i| {
                 let t = i as f32 / pieces as f32;
                 (t, self.at(t))
             })
             .collect()
+    }
+
+    /// Whether its colour or opacity changes along it.
+    pub fn shaded(&self) -> bool {
+        self.colours.len() > 2
+            || self.opacity.len() > 2
+            || self.colours.windows(2).any(|w| w[0].1 != w[1].1)
+            || self.opacity.windows(2).any(|w| w[0].1 != w[1].1)
+    }
+
+    /// Its colour and opacity `t` (0 to 1) along it.
+    pub fn colour_at(&self, t: f32) -> LinearRgba {
+        let c = crate::effects::sample_colour(&self.colours, t);
+        let c = LinearRgba::from(Color::srgb(c.x, c.y, c.z));
+        LinearRgba { alpha: crate::effects::sample_number(&self.opacity, t).clamp(0.0, 1.0), ..c }
     }
 
     /// How many times the picture repeats along `length` studs of beam.
@@ -635,6 +654,9 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
             Ok(Some(PropertyValue::String(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
             _ => None,
         };
+        let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
+        let transparency = n(Property::Transparency, 0.0).clamp(0.0, 1.0);
+        let glow = n(Property::LightEmission, 0.0).clamp(0.0, 1.0);
         out.push(BeamShape {
             id,
             from,
@@ -645,9 +667,15 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
             width0,
             width1,
             segments: kept("Segments", 10.0).round().clamp(1.0, 1000.0) as u32,
-            colour: tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE),
-            transparency: n(Property::Transparency, 0.0).clamp(0.0, 1.0),
-            glow: n(Property::LightEmission, 0.0).clamp(0.0, 1.0),
+            colour,
+            transparency,
+            glow,
+            colours: crate::effects::colour_curve(tree, id, "Color", Vec3::new(colour.r, colour.g, colour.b)),
+            opacity: crate::effects::number_curve(tree, id, "Transparency", transparency)
+                .into_iter()
+                .map(|(t, v)| (t, 1.0 - v.clamp(0.0, 1.0)))
+                .collect(),
+            brightness: crate::effects::brightness(tree, id),
             texture,
             texture_length: kept("TextureLength", 1.0),
             texture_mode: match kept("TextureMode", 0.0) as i64 {
@@ -689,11 +717,19 @@ pub fn beam_strip(beam: &BeamShape, eye: Vec3) -> Vec<(Vec3, Vec3, f32)> {
     strip
 }
 
-const STRIP_PAINT: Paint =
-    Paint { picture: None, emissive: LinearRgba::BLACK, unlit: true, opaque: false, two_sided: true };
+const STRIP_PAINT: Paint = Paint {
+    picture: None,
+    emissive: LinearRgba::BLACK,
+    unlit: true,
+    opaque: false,
+    two_sided: true,
+    additive: false,
+};
 
-fn strip_colour(c: playlibre_instance::Color3, alpha: f32) -> Colours<1> {
-    Colours::new([Color::srgba(c.r, c.g, c.b, alpha)])
+/// What a strip's colours are scaled by: its brightness, white.
+fn strip_scale(brightness: f32) -> Colours<1> {
+    let b = brightness.max(1e-3);
+    Colours::new([Color::linear_rgb(b, b, b)])
 }
 
 /// How far a beam's picture has run along it at `seconds`: only the part of
@@ -729,13 +765,13 @@ fn sync_beams(
         };
         // Positive speeds run the picture from Attachment0 towards Attachment1.
         let shift = if picture.is_some() { beam_scroll(beam.texture_speed, seconds) } else { 0.0 };
-        let paint = Paint { picture, ..STRIP_PAINT };
+        let paint = Paint { picture, additive: beam.glow >= 0.5, ..STRIP_PAINT };
         let (seen, batch) = drawn.entry(beam.id).or_default();
         *seen = *frame;
-        let colour = strip_colour(beam.colour, 1.0 - beam.transparency);
-        painter.draw(batch, Shape::Strip, &paint, &colour, |pieces| {
-            for (left, right, along) in beam_strip(&beam, eye) {
-                pieces.point(left, right, along - shift, 1.0);
+        let points = beam.points();
+        painter.draw(batch, Shape::Strip, &paint, &strip_scale(beam.brightness), |pieces| {
+            for ((left, right, along), (t, _)) in beam_strip(&beam, eye).into_iter().zip(points) {
+                pieces.point(left, right, along - shift, pack_point(beam.colour_at(t)));
             }
         });
     }
@@ -1111,10 +1147,11 @@ fn sync_sky(
     }
 }
 
-/// The trail a pair of attachments leaves: where they were, and when.
+/// The trail a pair of attachments leaves: where they were, when, and how
+/// far their middle had gone by then.
 #[derive(Debug, Default, Clone)]
 pub struct TrailHistory {
-    points: std::collections::VecDeque<(f32, Vec3, Vec3)>,
+    points: std::collections::VecDeque<(f32, Vec3, Vec3, f32)>,
 }
 
 const TRAIL_STEP: f32 = 1.0 / 90.0;
@@ -1123,13 +1160,23 @@ impl TrailHistory {
     /// Notes where the attachments are at `time`, and forgets what is older
     /// than `lifetime`. A point is only added once they've moved a little.
     pub fn record(&mut self, time: f32, a: Vec3, b: Vec3, lifetime: f32) {
-        let moved = self.points.back().is_none_or(|(_, pa, pb)| pa.distance(a) + pb.distance(b) > 0.1);
+        self.record_within(time, a, b, lifetime, 0.05, 0.0);
+    }
+
+    /// As [`record`](Self::record), adding a point once the middle has
+    /// moved `min` studs, and keeping at most `max` studs of trail (0 for
+    /// no limit).
+    pub fn record_within(&mut self, time: f32, a: Vec3, b: Vec3, lifetime: f32, min: f32, max: f32) {
+        let middle = (a + b) / 2.0;
+        let gone = |(_, pa, pb, _): &(f32, Vec3, Vec3, f32)| ((*pa + *pb) / 2.0).distance(middle);
+        let moved = self.points.back().is_none_or(|p| gone(p) > min.max(1e-3));
         if moved {
             let n = self.points.len();
             if n >= 2 && time - self.points[n - 2].0 < TRAIL_STEP {
                 self.points.pop_back();
             }
-            self.points.push_back((time, a, b));
+            let run = self.points.back().map_or(0.0, |p| p.3 + gone(p));
+            self.points.push_back((time, a, b, run));
         } else if let Some(last) = self.points.back_mut() {
             // Still standing: the newest end stays fresh.
             last.0 = time;
@@ -1137,12 +1184,33 @@ impl TrailHistory {
         while self.points.front().is_some_and(|(t, ..)| time - *t > lifetime) {
             self.points.pop_front();
         }
+        if max > 0.0
+            && let Some(newest) = self.points.back().map(|p| p.3)
+        {
+            while self.points.len() > 2 && self.points.get(1).is_some_and(|p| newest - p.3 > max) {
+                self.points.pop_front();
+            }
+        }
     }
 
     /// The strip's corners, oldest first, with how faded each pair is
     /// (0 is new, 1 is about to vanish).
     pub fn strip(&self, time: f32, lifetime: f32) -> impl ExactSizeIterator<Item = (Vec3, Vec3, f32)> {
-        self.points.iter().map(move |(t, a, b)| (*a, *b, ((time - t) / lifetime.max(1e-3)).clamp(0.0, 1.0)))
+        self.points
+            .iter()
+            .map(move |(t, a, b, _)| (*a, *b, ((time - t) / lifetime.max(1e-3)).clamp(0.0, 1.0)))
+    }
+
+    /// As [`strip`](Self::strip), with how far each pair's middle had
+    /// gone since the trail began, in studs.
+    pub fn strip_run(
+        &self,
+        time: f32,
+        lifetime: f32,
+    ) -> impl ExactSizeIterator<Item = (Vec3, Vec3, f32, f32)> {
+        self.points
+            .iter()
+            .map(move |(t, a, b, run)| (*a, *b, ((time - t) / lifetime.max(1e-3)).clamp(0.0, 1.0), *run))
     }
 
     pub fn clear(&mut self) {
@@ -1150,15 +1218,106 @@ impl TrailHistory {
     }
 }
 
+/// How a trail is drawn, from its settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrailLook {
+    pub lifetime: f32,
+    pub colours: Vec<(f32, Vec3)>,
+    pub opacity: Vec<(f32, f32)>,
+    pub width: Vec<(f32, f32)>,
+    pub brightness: f32,
+    pub additive: bool,
+    pub face_camera: bool,
+    pub min_length: f32,
+    pub max_length: f32,
+    pub texture: Option<String>,
+    pub texture_length: f32,
+    pub texture_mode: BeamTextureMode,
+}
+
+pub fn trail_look(tree: &InstanceTree, id: InstanceId) -> TrailLook {
+    let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
+    let kept = |name, d: f32| match tree.get_extra(id, name) {
+        Ok(Some(PropertyValue::Number(v))) if v.is_finite() => v as f32,
+        _ => d,
+    };
+    let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
+    TrailLook {
+        lifetime: n(Property::TrailLifetime, 2.0).max(0.01),
+        colours: crate::effects::colour_curve(tree, id, "Color", Vec3::new(colour.r, colour.g, colour.b)),
+        opacity: crate::effects::number_curve(tree, id, "Transparency", n(Property::Transparency, 0.0))
+            .into_iter()
+            .map(|(t, v)| (t, 1.0 - v.clamp(0.0, 1.0)))
+            .collect(),
+        width: crate::effects::number_curve(tree, id, "WidthScale", 1.0),
+        brightness: crate::effects::brightness(tree, id),
+        additive: n(Property::LightEmission, 0.0) >= 0.5,
+        face_camera: matches!(tree.get_extra(id, "FaceCamera"), Ok(Some(PropertyValue::Bool(true)))),
+        min_length: kept("MinLength", 0.1).max(0.0),
+        max_length: kept("MaxLength", 0.0).max(0.0),
+        texture: match tree.get_extra(id, "Texture") {
+            Ok(Some(PropertyValue::String(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+            _ => None,
+        },
+        texture_length: kept("TextureLength", 1.0).max(1e-3),
+        texture_mode: match kept("TextureMode", 0.0) as i64 {
+            1 => BeamTextureMode::Wrap,
+            2 => BeamTextureMode::Static,
+            _ => BeamTextureMode::Stretch,
+        },
+    }
+}
+
+impl TrailLook {
+    /// Its colour and opacity `age` (0 to 1) through its life.
+    pub fn colour_at(&self, age: f32) -> LinearRgba {
+        let c = crate::effects::sample_colour(&self.colours, age);
+        let c = LinearRgba::from(Color::srgb(c.x, c.y, c.z));
+        LinearRgba { alpha: crate::effects::sample_number(&self.opacity, age).clamp(0.0, 1.0), ..c }
+    }
+
+    /// Where along the picture a pair is: `age` through its life, `back`
+    /// studs behind the newest, `run` studs since the trail began.
+    pub fn along(&self, age: f32, back: f32, run: f32) -> f32 {
+        match self.texture_mode {
+            BeamTextureMode::Stretch => age * self.texture_length,
+            BeamTextureMode::Wrap => back / self.texture_length,
+            BeamTextureMode::Static => -run / self.texture_length,
+        }
+    }
+}
+
+/// A trail's two edges at one point: as recorded, scaled about the middle
+/// by `scale`, or turned to face `eye` along `heading` when it faces the camera.
+pub fn trail_edges(a: Vec3, b: Vec3, scale: f32, heading: Vec3, eye: Option<Vec3>) -> (Vec3, Vec3) {
+    let middle = (a + b) / 2.0;
+    let half = (b - a) / 2.0 * scale;
+    match eye {
+        Some(eye) => {
+            let side = heading.cross(eye - middle).normalize_or(half.normalize_or(Vec3::Y));
+            let reach = half.length();
+            (middle - side * reach, middle + side * reach)
+        }
+        None => (middle - half, middle + half),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_trails(
     engine: NonSend<EngineState>,
     time: Res<Time>,
     mut painter: Painter,
+    mut images: ResMut<Assets<Image>>,
+    mut pictures: Local<crate::effects::EffectPictures>,
+    rigs: Query<&Transform, (With<CameraRig>, Without<Sprite>)>,
     mut histories: Local<HashMap<InstanceId, TrailHistory>>,
     mut drawn: Local<HashMap<InstanceId, (u32, Batch)>>,
     mut frame: Local<u32>,
+    mut corners: Local<Vec<(Vec3, Vec3, f32, f32)>>,
 ) {
     let now = time.elapsed_secs();
+    let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
+    pictures.refresh(Some(&mut images));
     *frame = frame.wrapping_add(1);
     let tree = engine.tree.borrow();
     for id in tree.descendants_of_class(tree.workspace(), ClassKind::Trail) {
@@ -1170,21 +1329,34 @@ fn sync_trails(
         let (Some(a), Some(b)) = (point(Property::Attachment0), point(Property::Attachment1)) else {
             continue;
         };
-        let n = |p, d: f64| tree.get_number(id, p).unwrap_or(d) as f32;
-        let lifetime = n(Property::TrailLifetime, 2.0).max(0.01);
         let history = histories.entry(id).or_default();
         if tree.get_bool(id, Property::Enabled) == Some(false) {
             history.clear();
             continue;
         }
-        history.record(now, a, b, lifetime);
-        let colour = tree.get_color(id, Property::Color).unwrap_or(playlibre_instance::Color3::WHITE);
-        let colour = strip_colour(colour, 1.0 - n(Property::Transparency, 0.0).clamp(0.0, 1.0));
+        let look = trail_look(&tree, id);
+        history.record_within(now, a, b, look.lifetime, look.min_length, look.max_length);
+        let picture = match look.texture.as_deref().map(|t| pictures.get(t)) {
+            Some(crate::pictures::Got::Ready(p)) => Some(p),
+            _ => None,
+        };
+        let textured = picture.is_some();
+        let paint = Paint { picture, additive: look.additive, ..STRIP_PAINT };
+        corners.clear();
+        corners.extend(history.strip_run(now, look.lifetime));
+        let count = corners.len();
         let (seen, batch) = drawn.entry(id).or_default();
         *seen = *frame;
-        painter.draw(batch, Shape::Strip, &STRIP_PAINT, &colour, |pieces| {
-            for (a, b, age) in history.strip(now, lifetime) {
-                pieces.point(a, b, 0.0, 1.0 - age);
+        painter.draw(batch, Shape::Strip, &paint, &strip_scale(look.brightness), |pieces| {
+            for i in 0..count {
+                let (a, b, age, run) = corners[i];
+                let back = corners[count - 1].3 - run;
+                let mid = |k: usize| (corners[k].0 + corners[k].1) / 2.0;
+                let heading = mid((i + 1).min(count - 1)) - mid(i.saturating_sub(1));
+                let scale = crate::effects::sample_number(&look.width, age);
+                let (left, right) = trail_edges(a, b, scale, heading, look.face_camera.then_some(eye));
+                let along = if textured { look.along(age, back, run) } else { 0.0 };
+                pieces.point(left, right, along, pack_point(look.colour_at(age)));
             }
         });
     }

@@ -294,7 +294,7 @@ fn particle_values_ranges_and_sequences() {
     );
     let out = printed(&rt);
     assert_eq!(out[0], "5 10 5 5 NumberRange");
-    assert_eq!(out[1], "1 3 7 7 1, 0, 0 0.25 2");
+    assert_eq!(out[1], "1 3 7 7 0 1 0 0 0 1 0 0 1 0 0 0.25 0 1 1 0 0 2 0 1 2 0");
     assert_eq!(out[2], "2 1 0, 1, 0");
     assert!(out[3].starts_with("false"), "{}", out[3]);
     assert!(out[4].starts_with("false"), "{}", out[4]);
