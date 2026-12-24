@@ -209,16 +209,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var dp1 = vec3(0.0);
     var dp2 = vec3(0.0);
 @if(VERTEX_UVS_A) {
-    let textured = (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u;
-    let depth = select(0.0, unpack2x16float(in.surface_ids.y).y, textured);
-    let texel = max(fwidth(uv).x, fwidth(uv).y);
-    let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
-    let h = log2(max(lum, 1e-4));
-    dh = vec2(dpdxFine(h), dpdyFine(h));
-    dp1 = dpdx(in.world_position.xyz);
-    dp2 = dpdy(in.world_position.xyz);
-    let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
-    relief = select(0.0, depth * fade, lum > 1e-3);
+    // Browsers want the condition from a uniform.
+@if(BINDLESS)
+    let depth = unpack2x16float(in.surface_ids.y).y;
+@else
+    let depth = select(
+        0.0,
+        pbr_bindings::material.parallax_depth_scale,
+        pbr_bindings::material.max_parallax_layer_count == 0.0,
+    );
+    if depth != 0.0 && (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+        let texel = max(fwidth(uv).x, fwidth(uv).y);
+        let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+        let h = log2(max(lum, 1e-4));
+        dh = vec2(dpdxFine(h), dpdyFine(h));
+        dp1 = dpdx(in.world_position.xyz);
+        dp2 = dpdy(in.world_position.xyz);
+        let fade = 1.0 - smoothstep(3.0 / 256.0, 12.0 / 256.0, texel);
+        relief = select(0.0, depth * fade, lum > 1e-3);
+    }
 }
 
     var colour = base.rgb;

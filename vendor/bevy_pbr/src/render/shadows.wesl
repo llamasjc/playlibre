@@ -190,22 +190,17 @@ fn cascade_spot(
     surface_normal: vec3<f32>,
 ) -> CascadeSpot {
     let light = &view_bindings::lights.directional_lights[light_id];
-    var spot = CascadeSpot(vec3(0.0, 0.0, -1.0), 1.0, vec2(0u));
-    for (var i: u32 = 0u; i < u32(constants::MAX_CASCADES_PER_LIGHT); i = i + 1u) {
-        if (i == cascade_index) {
-            // The normal bias is scaled to the texel size.
-            let texel_size = (*light).cascades[i].texel_size;
-            let normal_offset = (*light).shadow_normal_bias * texel_size * surface_normal.xyz;
-            let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
-            // Cascades are never in perspective, so w is always 1.
-            let ndc = ((*light).cascades[i].clip_from_world
-                * vec4(frag_position.xyz + normal_offset + depth_offset, 1.0)).xyz;
-            if (all(abs(ndc.xy) <= vec2(1.0)) && ndc.z <= 1.0) {
-                spot.at = vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, ndc.z);
-            }
-            spot.texel_size = texel_size;
-            spot.moving = (*light).cascades[i].moving;
-        }
+    // Looked up by index: picking from all of them takes more registers than
+    // Intel's wide mode has left once vertex colours are used.
+    let cascade = &(*light).cascades[cascade_index];
+    // The normal bias is scaled to the texel size.
+    let normal_offset = (*light).shadow_normal_bias * (*cascade).texel_size * surface_normal.xyz;
+    let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
+    // Cascades are never in perspective, so w is always 1.
+    let ndc = ((*cascade).clip_from_world * vec4(frag_position.xyz + normal_offset + depth_offset, 1.0)).xyz;
+    var spot = CascadeSpot(vec3(0.0, 0.0, -1.0), (*cascade).texel_size, (*cascade).moving);
+    if (all(abs(ndc.xy) <= vec2(1.0)) && ndc.z <= 1.0) {
+        spot.at = vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, ndc.z);
     }
     return spot;
 }
