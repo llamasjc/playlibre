@@ -319,6 +319,8 @@ fn smooth_faces_at(
                         }
                         points[known[at[k]] as usize]
                     });
+                    let up = quad.iter().map(|(_, n)| n[1]).sum::<f32>() / 4.0;
+                    let material = side_material(material, up);
                     let slot = match shared.iter().position(|(m, _)| *m == material) {
                         Some(slot) => slot,
                         None => {
@@ -390,6 +392,18 @@ fn smooth_faces_at(
         }
     }
     out
+}
+
+/// How far up a face may lean before grass on it shows as bare earth.
+const STEEP: f32 = 0.6;
+
+/// What a face of `material` is drawn in, `up` being how far it faces up:
+/// grass on cliffs, overhangs and walls shows its earth.
+fn side_material(material: Material, up: f32) -> Material {
+    match material {
+        Material::Grass | Material::LeafyGrass if up < STEEP => Material::Ground,
+        _ => material,
+    }
 }
 
 /// Where a point is in `faces`, put in the first time (a box's point is
@@ -905,6 +919,7 @@ fn levels_wanted(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32)) -> u8 {
 /// made again from the cells when they change). Its points are given from
 /// `middle`.
 fn mesh_of(mut faces: Faces, middle: Vec3) -> Mesh {
+    let colors: Vec<[f32; 4]> = faces.positions.iter().map(|p| shade(*p)).collect();
     if middle != Vec3::ZERO {
         for p in &mut faces.positions {
             *p = (Vec3::from_array(*p) - middle).to_array();
@@ -914,9 +929,38 @@ fn mesh_of(mut faces: Faces, middle: Vec3) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, faces.positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, faces.normals)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, faces.uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
         .with_inserted_indices(Indices::U32(faces.indices));
     crate::view::pack_mesh(&mut mesh);
     mesh
+}
+
+/// A slow, gentle change of brightness across the ground, so a material's
+/// texture doesn't read as the same tile over and over.
+fn shade(p: [f32; 3]) -> [f32; 4] {
+    let hash = |x: i32, y: i32, z: i32| {
+        let mut n = (x as u32).wrapping_mul(374_761_393)
+            ^ (y as u32).wrapping_mul(2_246_822_519)
+            ^ (z as u32).wrapping_mul(668_265_263);
+        n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+        (n ^ (n >> 16)) as f32 / u32::MAX as f32
+    };
+    let noise = |scale: f32| {
+        let q = [p[0] / scale, p[1] / scale, p[2] / scale];
+        let f = q.map(f32::floor);
+        let t = std::array::from_fn::<f32, 3, _>(|i| {
+            let t = q[i] - f[i];
+            t * t * (3.0 - 2.0 * t)
+        });
+        let (x, y, z) = (f[0] as i32, f[1] as i32, f[2] as i32);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let row = |dy: i32, dz: i32| lerp(hash(x, y + dy, z + dz), hash(x + 1, y + dy, z + dz), t[0]);
+        let near = lerp(row(0, 0), row(0, 1), t[2]);
+        let far = lerp(row(1, 0), row(1, 1), t[2]);
+        lerp(near, far, t[1])
+    };
+    let v = 0.9 + 0.1 * noise(56.0) + 0.05 * noise(15.0);
+    [v, v, v, 1.0]
 }
 
 fn ground_material(look: &PartAppearance, textures: &MaterialTextures) -> StandardMaterial {
@@ -2133,6 +2177,18 @@ mod tests {
     }
 
     #[test]
+    fn grass_shows_earth_on_its_sides() {
+        let mut v = Voxels::new();
+        let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        v.fill_block(Vec3::new(32.0, 32.0, 32.0), axes, Vec3::new(40.0, 40.0, 40.0), Some(Material::Grass));
+        let faces = smooth_faces(&v, (0, 0, 0));
+        let ups = |m: Material| faces[&m].normals.iter().map(|n| n[1]).collect::<Vec<_>>();
+        assert!(ups(Material::Grass).iter().all(|y| *y > 0.0));
+        assert!(ups(Material::Ground).iter().any(|y| y.abs() > 0.99));
+        assert!(ups(Material::Ground).iter().any(|y| y.abs() < 0.01));
+    }
+
+    #[test]
     fn smooth_ground_has_no_gap_between_chunks() {
         let mut v = Voxels::new();
         let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
@@ -2142,15 +2198,16 @@ mod tests {
         let mut edges: HashMap<([i32; 3], [i32; 3]), i32> = HashMap::new();
         let key = |p: [f32; 3]| p.map(|v| (v * 1000.0).round() as i32);
         for chunk in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, -1, 0), (1, -1, 0), (0, 0, -1), (1, 0, -1)] {
-            let Some(grass) = smooth_faces(&v, chunk).remove(&Material::Grass) else { continue };
-            for tri in grass.indices.chunks(3) {
-                for i in 0..3 {
-                    let (a, b) = (
-                        key(grass.positions[tri[i] as usize]),
-                        key(grass.positions[tri[(i + 1) % 3] as usize]),
-                    );
-                    let e = if a < b { (a, b) } else { (b, a) };
-                    *edges.entry(e).or_default() += 1;
+            for faces in smooth_faces(&v, chunk).into_values() {
+                for tri in faces.indices.chunks(3) {
+                    for i in 0..3 {
+                        let (a, b) = (
+                            key(faces.positions[tri[i] as usize]),
+                            key(faces.positions[tri[(i + 1) % 3] as usize]),
+                        );
+                        let e = if a < b { (a, b) } else { (b, a) };
+                        *edges.entry(e).or_default() += 1;
+                    }
                 }
             }
         }

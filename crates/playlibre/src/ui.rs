@@ -2394,6 +2394,8 @@ fn terrain_bar(ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>
         ui.selectable_value(&mut brush.mode, BrushMode::Add, t("Add"));
         ui.selectable_value(&mut brush.mode, BrushMode::Dig, t("Dig"));
         ui.selectable_value(&mut brush.mode, BrushMode::Paint, t("Paint"));
+        ui.selectable_value(&mut brush.mode, BrushMode::Smooth, t("Smooth"));
+        ui.selectable_value(&mut brush.mode, BrushMode::Flatten, t("Flatten"));
         ui.separator();
         egui::ComboBox::from_id_salt("terrain-material")
             .selected_text(playlibre_script::names::enum_item_name(EnumValue::Material(brush.material)))
