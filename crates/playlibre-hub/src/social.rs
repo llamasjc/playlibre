@@ -175,6 +175,11 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             player_id   TEXT PRIMARY KEY,
             last_seen   INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS web_playing (
+            player_id   TEXT PRIMARY KEY,
+            server_id   TEXT NOT NULL,
+            last_seen   INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS signed (
             player_id   TEXT NOT NULL,
             kind        TEXT NOT NULL,
@@ -183,6 +188,49 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
         );",
     )
     .map_err(|e| format!("could not set up the Hub database: {e}"))
+}
+
+/// Notes that a player is on `server_id` in a web browser.
+pub(crate) fn web_playing(db: &Connection, player_id: &str, server_id: &str) {
+    let _ = db.execute(
+        "INSERT INTO web_playing (player_id, server_id, last_seen) VALUES (?1, ?2, ?3)
+         ON CONFLICT(player_id) DO UPDATE SET server_id = ?2, last_seen = ?3",
+        params![player_id, server_id, now()],
+    );
+}
+
+pub(crate) fn web_left(db: &Connection, player_id: &str, server_id: &str) {
+    let _ = db.execute(
+        "DELETE FROM web_playing WHERE player_id = ?1 AND server_id = ?2",
+        params![player_id, server_id],
+    );
+}
+
+/// What a player plays in a web browser.
+pub(crate) struct WebGame {
+    pub server_id: String,
+    pub game: String,
+    pub game_id: String,
+}
+
+pub(crate) fn web_game(db: &Connection, player_id: &str, alive: i64) -> Option<WebGame> {
+    db.query_row(
+        "SELECT w.server_id, s.game, f.game_id FROM web_playing w
+         JOIN servers s ON s.server_id = w.server_id JOIN fleet f ON f.server_id = w.server_id
+         WHERE w.player_id = ?1 AND w.last_seen >= ?2 AND s.last_seen >= ?2",
+        params![player_id, alive],
+        |r| {
+            let target: String = r.get(2)?;
+            Ok(WebGame {
+                server_id: r.get(0)?,
+                game: r.get(1)?,
+                game_id: crate::fleet::game_of(&target).to_owned(),
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
 }
 
 /// Checks a signed time is near now and newer than the player's last one
@@ -486,6 +534,11 @@ pub(crate) async fn list_friends(
     let mut friends = Vec::new();
     for (player_id, name, look, online, game, game_id, server_id, app_seen, number, web_seen) in rows {
         let in_app = online == Some(true) && app_seen.is_some_and(|t| t >= alive);
+        let web = if in_app && game.is_some() { None } else { web_game(&db, &player_id, alive) };
+        let (in_app, game, game_id, server_id) = match web {
+            Some(w) => (true, Some(w.game), Some(w.game_id), Some(w.server_id)),
+            None => (in_app, game, game_id, server_id),
+        };
         let on_web = web_seen.is_some_and(|t| t >= alive);
         let last_seen = match (app_seen, web_seen) {
             (Some(a), Some(w)) => Some(a.max(w)),
@@ -533,4 +586,57 @@ pub(crate) async fn list_friends(
         rank(a).cmp(&rank(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(Json(Friends { friends, incoming, outgoing }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn friends_see_games_played_in_a_browser() {
+        let me = [3; 32];
+        let id = crate::player_id_of(&me);
+        let db = crate::open_db(None).unwrap();
+        let at = now();
+        for (who, name, number) in [(id.as_str(), "Me", 1), ("bo", "Bo", 2)] {
+            db.execute(
+                "INSERT INTO accounts (player_id, name, about, look, signed_at, created, number)
+                 VALUES (?1, ?2, '', 'null', 0, ?3, ?4)",
+                params![who, name, at, number],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO friends VALUES (?1, 'bo', 1, 0)", params![id]).unwrap();
+        db.execute(
+            "INSERT INTO servers (server_id, secret, name, game, code, players, max_players, kind, first_seen, last_seen)
+             VALUES ('s', '', 'PlayLibre server', 'Tower', 'c', 1, 8, 1, ?1, ?1)",
+            params![at],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO fleet (server_id, game_id, udp_port, started) VALUES ('s', 'g#p2', 1, 0)",
+            [],
+        )
+        .unwrap();
+        let db: Db = Arc::new(Mutex::new(db));
+        let bo = async || {
+            let time = now_ms();
+            let signature = crate::sign(&me, &friends_list_message(&id, time));
+            let signed = Query(ListSigned { time, signature });
+            list_friends(State(db.clone()), UrlPath(id.clone()), signed).await.unwrap().0.friends.remove(0)
+        };
+        assert!(!bo().await.online);
+
+        web_playing(&db.lock().unwrap(), "bo", "s");
+        let friend = bo().await;
+        assert!(friend.online);
+        assert_eq!((friend.game.as_deref(), friend.game_id.as_deref()), (Some("Tower"), Some("g")));
+        assert_eq!(friend.server.unwrap().code, "c");
+
+        web_left(&db.lock().unwrap(), "bo", "elsewhere");
+        assert!(bo().await.game.is_some());
+        web_left(&db.lock().unwrap(), "bo", "s");
+        assert!(bo().await.game.is_none());
+    }
 }

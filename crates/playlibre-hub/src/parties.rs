@@ -358,6 +358,12 @@ fn view(db: &Connection, me: &str) -> Result<PartyView, Failure> {
     let mut members = Vec::new();
     for (player_id, number, name, look, online, game, server_id, app_seen, web_seen) in rows {
         let in_app = online == Some(true) && app_seen.is_some_and(|t| t >= alive);
+        let web =
+            if in_app && game.is_some() { None } else { crate::social::web_game(db, &player_id, alive) };
+        let (in_app, game, server_id) = match web {
+            Some(w) => (true, Some(w.game), Some(w.server_id)),
+            None => (in_app, game, server_id),
+        };
         let server = match (&server_id, in_app) {
             (Some(server_id), true) if crate::places::may_see(db, server_id, me) => db
                 .query_row(

@@ -33,6 +33,8 @@ const SIGNED_WITHIN: i64 = 300;
 /// (the game itself takes at most 4 MiB in one message from a player).
 const MAX_FROM_BROWSER: usize = 4 * 1024 * 1024;
 
+const SEEN_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The most at once from one address.
 const MAX_FROM_ONE: usize = 8;
 
@@ -55,6 +57,31 @@ impl FromOne {
         }
         *n += 1;
         Some(Self(who.to_owned()))
+    }
+}
+
+/// A signed-in player's friends see the game they play while this is kept.
+struct Seen {
+    db: Db,
+    player: String,
+    server_id: String,
+}
+
+impl Seen {
+    fn new(db: Db, player: String, server_id: String) -> Self {
+        let seen = Self { db, player, server_id };
+        seen.again();
+        seen
+    }
+
+    fn again(&self) {
+        crate::social::web_playing(&self.db.lock().unwrap(), &self.player, &self.server_id);
+    }
+}
+
+impl Drop for Seen {
+    fn drop(&mut self) {
+        crate::social::web_left(&self.db.lock().unwrap(), &self.player, &self.server_id);
     }
 }
 
@@ -112,7 +139,10 @@ pub(crate) async fn web_play(
     upgrade.max_message_size(MAX_FROM_BROWSER).on_upgrade(move |socket| async move {
         let _slot = slot;
         match found {
-            Ok((door, player)) => bridge(socket, door, player).await,
+            Ok((door, player)) => {
+                let seen = player.clone().map(|player| Seen::new(db, player, server_id));
+                bridge(socket, door, player, seen).await;
+            }
             Err(why) => close(socket, why).await,
         }
     })
@@ -157,7 +187,12 @@ async fn close(mut socket: WebSocket, why: String) {
 
 /// Passes bytes between the browser and the server's web door until either
 /// side hangs up.
-async fn bridge(socket: WebSocket, (port, password): (u16, String), player: Option<String>) {
+async fn bridge(
+    socket: WebSocket,
+    (port, password): (u16, String),
+    player: Option<String>,
+    seen: Option<Seen>,
+) {
     let mut game = None;
     for _ in 0..10 {
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
@@ -178,8 +213,14 @@ async fn bridge(socket: WebSocket, (port, password): (u16, String), player: Opti
     let mut heard = false;
     if game.write_all(line.as_bytes()).await.is_ok() {
         let mut buf = vec![0u8; 64 * 1024];
+        let mut still_here = tokio::time::interval(SEEN_EVERY);
         loop {
             tokio::select! {
+                _ = still_here.tick() => {
+                    if let Some(seen) = &seen {
+                        seen.again();
+                    }
+                }
                 from_browser = socket.recv() => match from_browser {
                     Some(Ok(Message::Binary(bytes))) => {
                         if game.write_all(&bytes).await.is_err() {

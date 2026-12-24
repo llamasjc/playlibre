@@ -226,6 +226,7 @@ pub(crate) fn ban_player(db: &Connection, id: &str, reason: &str, until: Option<
     .map_err(|e| e.to_string())?;
     let _ = db.execute("DELETE FROM presence WHERE player_id = ?1", params![id]);
     let _ = db.execute("DELETE FROM web_presence WHERE player_id = ?1", params![id]);
+    let _ = db.execute("DELETE FROM web_playing WHERE player_id = ?1", params![id]);
     let _ = crate::parties::leave(db, id);
     let _ = db.execute("DELETE FROM servers WHERE host_id = ?1", params![id]);
     Ok(())

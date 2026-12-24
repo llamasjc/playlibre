@@ -196,6 +196,7 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         "verified",
         "wallet_clock",
         "wallets",
+        "web_playing",
         "web_presence",
         "warnings",
         "appeals",
