@@ -596,3 +596,32 @@ fn full_weak_tables_keep_what_is_held() {
     .call::<()>(step)
     .unwrap();
 }
+
+/// What building a world leaves behind goes soon after, even when the game
+/// makes hardly anything new from then on.
+#[test]
+fn leftovers_go_while_a_quiet_game_plays() {
+    const MB: usize = 1024 * 1024;
+    let rt = runtime();
+    rt.run(
+        "Builder",
+        r#"
+        _G.kept = {}
+        for i = 1, 300000 do _G.kept[i] = { i, i } end
+        local junk = {}
+        for i = 1, 1500000 do junk[i] = { i, i } end
+        "#,
+    )
+    .unwrap();
+    let built = rt.used_memory();
+    for _ in 0..60 * 90 {
+        let errors = rt.step(1.0 / 60.0);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let after = rt.used_memory();
+    rt.collect_garbage();
+    let kept = rt.used_memory();
+    assert!(built > kept + 80 * MB, "it left a lot behind: {built}, {kept} of it kept");
+    assert!(after < kept + 8 * MB, "that is gone: {after}, {kept} kept");
+    rt.run("Check", "for i = 1, 300000 do assert(_G.kept[i][2] == i) end").unwrap();
+}
