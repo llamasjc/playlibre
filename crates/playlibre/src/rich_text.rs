@@ -144,14 +144,15 @@ pub fn keep_lines(job: &mut LayoutJob, like: &egui::Galley) {
     }
 }
 
-/// A font at `size` points, rounded to whole points: every size used keeps
+/// The font for text whose lines are `size` points tall (TextSize is the
+/// height of a line), rounded to whole points: every size used keeps
 /// its own letters in the font texture, and once that fills up all text is
 /// drawn again from scratch, which blanks the screen for a frame. On a
 /// canvas drawn bigger or smaller than it is (see [`set_detail`]), whole
 /// points of the canvas's own, so its text wraps the same at any size.
 pub fn face_font(size: f32, face: Face) -> FontId {
     let detail = DETAIL.get();
-    let size = (size / detail).round().max(1.0) * detail;
+    let size = (size / 1.2 / detail).round().max(1.0) * detail;
     if face.mono {
         return FontId::monospace(size);
     }
@@ -168,10 +169,9 @@ pub fn face_font(size: f32, face: Face) -> FontId {
 
 pub fn plain_job(text: &str, size: f32, face: Face, colour: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::simple(text.to_owned(), face_font(size, face), colour, width);
-    if face.italic {
-        for s in &mut job.sections {
-            s.format.italics = true;
-        }
+    for s in &mut job.sections {
+        s.format.italics = face.italic;
+        s.format.line_height = Some(size);
     }
     job
 }
@@ -454,6 +454,7 @@ fn write(job: &mut LayoutJob, text: &str, style: Style) {
         font_id: face_font(style.size, style.face),
         color: style.colour,
         italics: style.italics,
+        line_height: Some(style.size),
         ..Default::default()
     };
     if style.underline {
@@ -466,7 +467,10 @@ fn write(job: &mut LayoutJob, text: &str, style: Style) {
         format.background = mark;
     }
     if style.face.weight == Weight::Bold && (style.face.mono || !FACES.get()) {
-        format.font_id = FontId::new((style.size * 1.04).round().max(1.0), format.font_id.family.clone());
+        format.font_id = FontId::new(
+            (format.font_id.size / DETAIL.get() * 1.04).ceil() * DETAIL.get(),
+            format.font_id.family.clone(),
+        );
     }
     if style.small_caps {
         // Lower-case letters as smaller capitals.
@@ -494,7 +498,10 @@ fn small_caps_run(job: &mut LayoutJob, run: &str, lower: bool, format: &TextForm
     }
     let mut format = format.clone();
     if lower {
-        format.font_id = FontId::new((size * 0.8).round().max(1.0), format.font_id.family.clone());
+        format.font_id = FontId::new(
+            (size * 0.8 / 1.2 / DETAIL.get()).round().max(1.0) * DETAIL.get(),
+            format.font_id.family.clone(),
+        );
     }
     job.append(&run.to_uppercase(), 0.0, format);
 }
@@ -529,7 +536,7 @@ mod tests {
         );
         assert_eq!(j.text, "a\nb redX");
         let red = j.sections.iter().find(|s| s.format.color == Color32::from_rgb(255, 0, 0)).unwrap();
-        assert_eq!(red.format.font_id.size, 20.0);
+        assert_eq!(red.format.line_height, Some(20.0));
         assert_eq!(plain("1 < 2 <!-- note -->ok <unknown>"), "1 < 2 ok <unknown>");
         assert_eq!(plain("✦ Play <b>✦</b>✦"), "✦ Play ✦✦");
         assert!(colour("#✦ab").is_none());
@@ -551,8 +558,8 @@ mod tests {
             f32::INFINITY,
             1.0,
         );
-        assert_eq!(j.sections[1].format.font_id, crate::theme::display_bold(14.0));
-        assert_eq!(j.sections[2].format.font_id, crate::theme::light(14.0));
+        assert_eq!(j.sections[1].format.font_id, crate::theme::display_bold(12.0));
+        assert_eq!(j.sections[2].format.font_id, crate::theme::light(12.0));
         set_faces(false);
     }
 }

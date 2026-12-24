@@ -1633,8 +1633,7 @@ fn text_job(
     tags.resize(job.sections.len(), None);
     if look.line > 1.0 {
         for s in &mut job.sections {
-            let row = s.format.font_id.size * 1.2;
-            s.format.line_height = Some(row * look.line);
+            s.format.line_height = s.format.line_height.map(|row| row * look.line);
         }
     }
     (job, tags)
@@ -1692,7 +1691,7 @@ fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: T
             lines += (n / per_line).ceil().max(1.0);
             widest = widest.max(n.min(per_line));
         }
-        (widest * size * 0.55, lines.max(1.0) * size * 1.2)
+        (widest * size * 0.55, lines.max(1.0) * size)
     })
 }
 
@@ -2199,6 +2198,15 @@ fn draw_text(
         crate::rich_text::keep_lines(&mut job, &own);
     }
     let (size, slack) = (size * detail, 0.5 * detail);
+    if wrapped && !scaled {
+        // Lines that would end below the box aren't drawn.
+        let whole = painter.layout_job(job.clone());
+        let fit = whole.rows.iter().take_while(|r| r.rect().max.y <= rect.height() + slack).count().max(1);
+        if fit < whole.rows.len() {
+            job.wrap.max_rows = fit;
+            job.wrap.overflow_character = None;
+        }
+    }
     // Letters not shown yet keep their place.
     let paint = |colour_of: &dyn Fn(usize) -> Option<Color32>| {
         let mut job = job.clone();
@@ -3043,12 +3051,12 @@ pub fn text_box_field(
         Some(EnumValue::TextYAlignment(TextYAlignment::Bottom)) => egui::Align::BOTTOM,
         _ => egui::Align::Center,
     };
-    let font = egui::FontId::proportional(size);
+    let face = face_of(tree, id);
     let colour = color(c, 1.0);
     // Lines wrap at the box's edge only when its TextWrapped is on.
     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
         let width = if wrapped { width } else { f32::INFINITY };
-        let mut job = egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), colour, width);
+        let mut job = crate::rich_text::plain_job(text.as_str(), size, face, colour, width);
         job.halign = halign;
         ui.ctx().fonts_mut(|f| f.layout_job(job))
     };
@@ -3059,7 +3067,7 @@ pub fn text_box_field(
     };
     let field = field
         .frame(egui::Frame::NONE)
-        .font(egui::FontId::proportional(size))
+        .font(crate::rich_text::face_font(size, face))
         .text_color(colour)
         .hint_text(hint)
         .desired_width(rect.width())
