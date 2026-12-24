@@ -308,19 +308,13 @@ impl<'db, R: Read> DeserializerState<'db, R> {
 
         let referents = chunk.read_referent_array(number_instances as usize)?;
 
-        let (class_descriptor, prop_capacity) =
-            if let Some(class) = self.deserializer.database.classes.get(type_name.as_str()) {
-                (Some(class), class.default_properties.len())
-            } else {
-                (None, 0)
-            };
+        let class_descriptor = self.deserializer.database.classes.get(type_name.as_str());
 
         // TODO: Check object_format and check for service markers if it's 1?
 
         let start = self.instances.len();
         for (key, referent) in referents.enumerate() {
-            let builder =
-                InstanceBuilder::with_property_capacity(type_name.as_str(), prop_capacity);
+            let builder = InstanceBuilder::new(type_name.as_str());
 
             let replaced_referent = self.instance_key_by_ref.insert(
                 referent,
@@ -363,6 +357,9 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     pub(super) fn decode_prop_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
         let type_id = chunk.read_le_u32()?;
         let prop_name = chunk.read_string()?;
+        if self.deserializer.skip.is_some_and(|skip| skip(&prop_name)) {
+            return Ok(());
+        }
 
         let &TypeInfo {
             type_name,
