@@ -111,6 +111,12 @@ function codec.encode(v)
         for _, x in { v.Origin.X, v.Origin.Y, v.Origin.Z, v.Direction.X, v.Direction.Y, v.Direction.Z } do
             table.insert(out, n(x))
         end
+    elseif kind == "Faces" or kind == "Axes" then
+        for name in string.gmatch(tostring(v), "%w+") do table.insert(out, name) end
+    elseif kind == "Font" then
+        table.insert(out, v.Weight.Name); table.insert(out, v.Style.Name); table.insert(out, v.Family)
+    elseif kind == "EnumItem" then
+        table.insert(out, tostring(v.EnumType)); table.insert(out, v.Name)
     else
         return nil
     end
@@ -244,6 +250,7 @@ fn get_tags(lua: &Lua, id: InstanceId) -> mlua::Result<Vec<String>> {
 
 impl UserData for CollectionService {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
         for event in ["TagAdded", "TagRemoved"] {
             fields.add_field_function_get(event, move |lua, obj: mlua::AnyUserData| {
                 host(lua).tag_sets_heard.set(true);
@@ -445,7 +452,7 @@ impl UserData for Mouse {
             fields.add_field_method_get(name, |_, _| Ok(Signal(SignalKind::MouseKeyDown)));
         }
         fields.add_field_method_get(mouse::KEY_UP, |_, _| Ok(Signal(SignalKind::MouseKeyUp)));
-        fields.add_meta_field(MetaMethod::Type, mouse::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {

@@ -240,6 +240,10 @@ fn url_encode(text: &str) -> String {
 }
 
 impl UserData for HttpService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         crate::lenient::add_service_members(m, "HttpService");
         m.add_method(http::JSON_ENCODE, |_, _, value: Value| {

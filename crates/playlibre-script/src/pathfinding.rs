@@ -15,6 +15,10 @@ fn runtime_err(message: impl Into<String>) -> mlua::Error {
 pub(crate) struct PathfindingService;
 
 impl UserData for PathfindingService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "PathfindingService");
         methods.add_method(names::CREATE_PATH, |_, _, params: Option<Table>| {
@@ -46,7 +50,7 @@ impl UserData for Path {
         fields.add_field_method_get(names::STATUS, |lua, this| {
             crate::bindings::enum_item(lua, EnumValue::PathStatus(this.status))
         });
-        fields.add_meta_field(MetaMethod::Type, names::PATH_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

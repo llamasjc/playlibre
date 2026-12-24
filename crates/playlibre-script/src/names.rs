@@ -506,7 +506,6 @@ pub mod user_input {
     pub const GET_KEYS_PRESSED: &str = "GetKeysPressed";
     pub const GET_MOUSE_BUTTONS_PRESSED: &str = "GetMouseButtonsPressed";
     pub const GET_MOUSE_DELTA: &str = "GetMouseDelta";
-    pub const INPUT_OBJECT_TYPE_NAME: &str = "InputObject";
     pub const KEY_CODE: &str = "KeyCode";
     pub const USER_INPUT_TYPE: &str = "UserInputType";
     pub const POSITION: &str = "Position";

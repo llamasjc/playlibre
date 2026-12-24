@@ -117,7 +117,7 @@ local function key_type(name, check)
 			and rawget(a, "Value") == rawget(b, "Value")
 			and rawget(a, "Interpolation") == rawget(b, "Interpolation")
 	end
-	meta.__type = name
+	meta.__typeof = name
 	local function new(time, value, mode)
 		if type(time) ~= "number" then
 			error(name .. ".new expects a time", 2)
@@ -168,7 +168,7 @@ end
 PointMeta.__tostring = function(p)
 	return "Path2DControlPoint(" .. tostring(rawget(p, "Position")) .. ")"
 end
-PointMeta.__type = "Path2DControlPoint"
+PointMeta.__typeof = "Path2DControlPoint"
 local function control_point(position, left, right)
 	local zero = UDim2.new()
 	return setmetatable({
@@ -310,7 +310,7 @@ local function curve(class, meta, lerp, value_type)
 		end,
 		InsertKey = function(self, key)
 			if not is_key(key, meta) then
-				error(class .. ":InsertKey expects a " .. meta.__type, 2)
+				error(class .. ":InsertKey expects a " .. meta.__typeof, 2)
 			end
 			local list = keys(current())
 			local i = sorted_insert(list, copy_key(key))
@@ -336,7 +336,7 @@ local function curve(class, meta, lerp, value_type)
 			local list = {}
 			for _, k in ipairs(new or {}) do
 				if not is_key(k, meta) then
-					error(class .. ":SetKeys expects " .. meta.__type .. "s", 2)
+					error(class .. ":SetKeys expects " .. meta.__typeof .. "s", 2)
 				end
 				sorted_insert(list, copy_key(k))
 			end
@@ -2824,3 +2824,302 @@ for _, class in ipairs({ "PartOperation", "UnionOperation", "NegateOperation", "
 		end,
 	})
 end
+
+------------------------------------------------------------------------------
+-- Buying, avatars, groups and friends
+------------------------------------------------------------------------------
+
+local function unavailable(name)
+	return function()
+		error(name .. " isn't available in playlibre", 2)
+	end
+end
+
+local receipt_handlers = {}
+
+-- The bound handler for a receipt: one asking for its product first.
+function L.receipt_handler(kind, product)
+	local any
+	for _, h in ipairs(receipt_handlers) do
+		if h.conn.Connected and h.kind == kind then
+			if h.filter == nil then
+				any = any or h.fn
+			elseif table.find(h.filter, product) then
+				return h.fn
+			end
+		end
+	end
+	return any
+end
+
+service_signals("MarketplaceService", {
+	"PromptBulkPurchaseFinished", "PromptRobloxSubscriptionPurchaseFinished",
+})
+service_methods("MarketplaceService", {
+	BindReceiptHandler = function(_, kind, handler, filter)
+		if type(handler) ~= "function" then
+			error("BindReceiptHandler expects a function", 2)
+		end
+		local bound = { kind = kind, fn = handler, filter = filter and table.clone(filter) }
+		bound.conn = new_signal():Connect(handler)
+		local gone = bound.conn.Disconnect
+		bound.conn.Disconnect = function(conn)
+			local i = table.find(receipt_handlers, bound)
+			if i then
+				table.remove(receipt_handlers, i)
+			end
+			gone(conn)
+		end
+		table.insert(receipt_handlers, bound)
+		return bound.conn
+	end,
+	GetUserSubscriptionDetailsAsync = function()
+		return { SubscriptionState = Enum.SubscriptionState.NeverSubscribed }
+	end,
+	GetRobloxSubscriptionDetailsAsync = function()
+		return { IsSubscribed = false }
+	end,
+	GetUsersPriceLevelsAsync = function(_, ids)
+		local out = {}
+		for _, id in ipairs(ids) do
+			table.insert(out, { UserId = id, PriceLevel = 1000 })
+		end
+		return out
+	end,
+	OpenShop = function() end,
+	PromptBulkPurchase = function(self, player)
+		task.defer(function()
+			self.PromptBulkPurchaseFinished:Fire(player, Enum.MarketplaceBulkPurchasePromptStatus.Error, { Items = {} })
+		end)
+	end,
+	PromptCancelSubscription = function() end,
+	PromptRobloxSubscriptionPurchase = function() end,
+	PromptVIPServerPurchase = function() end,
+	PromptRobuxTransferAsync = unavailable("PromptRobuxTransferAsync"),
+	RankProductsAsync = function(self, products)
+		local out = {}
+		for _, p in ipairs(products) do
+			table.insert(out, { ProductIdentifier = p, ProductInfo = self:GetProductInfoAsync(p.Id, p.InfoType) })
+		end
+		return out
+	end,
+	RecommendTopProductsAsync = function()
+		return {}
+	end,
+})
+
+local ACCESSORY_OF = {
+	Hat = "Hat", HairAccessory = "Hair", FaceAccessory = "Face", NeckAccessory = "Neck",
+	ShoulderAccessory = "Shoulder", FrontAccessory = "Front", BackAccessory = "Back", WaistAccessory = "Waist",
+	TShirtAccessory = "TShirt", ShirtAccessory = "Shirt", PantsAccessory = "Pants", JacketAccessory = "Jacket",
+	SweaterAccessory = "Sweater", ShortsAccessory = "Shorts", LeftShoeAccessory = "LeftShoe",
+	RightShoeAccessory = "RightShoe", DressSkirtAccessory = "DressSkirt", EyebrowAccessory = "Eyebrow",
+	EyelashAccessory = "Eyelash",
+}
+
+local function refused(signal)
+	return function(self)
+		task.defer(function()
+			self[signal]:Fire(Enum.AvatarPromptResult.PermissionDenied)
+		end)
+	end
+end
+
+local function nothing()
+	return {}
+end
+
+local function copy_look(_, description)
+	return description:Clone()
+end
+
+service_signals("AvatarEditorService", {
+	"PromptCreateOutfitCompleted", "PromptDeleteOutfitCompleted", "PromptRenameOutfitCompleted",
+	"PromptSetFavoriteCompleted", "PromptUpdateOutfitCompleted",
+})
+service_methods("AvatarEditorService", {
+	CheckApplyDefaultClothing = copy_look,
+	ConformToAvatarRules = copy_look,
+	GetAccessoryType = function(_, kind)
+		return Enum.AccessoryType[ACCESSORY_OF[kind.Name] or "Unknown"]
+	end,
+	GetAvatarRules = function()
+		local function range(low, high)
+			return { Min = low, Max = high, Increment = 0.01 }
+		end
+		return {
+			PlayerAvatarTypes = { "R6", "R15" },
+			Scales = {
+				Height = range(0.9, 1.05), Width = range(0.7, 1), Head = range(0.95, 1),
+				Proportion = range(0, 1), BodyType = range(0, 1),
+			},
+			WearableAssetTypes = {},
+			AccessoryRefinementTypes = {},
+			MinimumDeltaEBodyColorDifference = 11.4,
+			ProportionsAndBodyTypeEnabledForUser = true,
+		}
+	end,
+	GetBatchItemDetails = nothing,
+	GetBundlesByAssetIdAsync = P.empty_pages,
+	GetFavorite = function()
+		return false
+	end,
+	GetHeadShapesAsync = nothing,
+	GetInventory = P.empty_pages,
+	GetOutfitDetails = nothing,
+	GetOutfits = P.empty_pages,
+	GetRecommendedAssets = nothing,
+	GetRecommendedBundles = nothing,
+	SearchCatalog = P.empty_pages,
+	PromptCreateOutfit = refused("PromptCreateOutfitCompleted"),
+	PromptDeleteOutfit = refused("PromptDeleteOutfitCompleted"),
+	PromptRenameOutfit = refused("PromptRenameOutfitCompleted"),
+	PromptSetFavorite = refused("PromptSetFavoriteCompleted"),
+	PromptUpdateOutfit = refused("PromptUpdateOutfitCompleted"),
+})
+
+service_methods("GroupService", {
+	GetRolesInGroupAsync = function(self, user, group)
+		local id = type(user) == "number" and user or user.Id
+		for _, g in ipairs(self:GetGroupsAsync(id)) do
+			if g.Id == group then
+				return { { Name = g.Role, Rank = g.Rank } }
+			end
+		end
+		return {}
+	end,
+	PromptJoinAsync = function(_, group)
+		local player = game:GetService("Players").LocalPlayer
+		if player and player:IsInGroup(group) then
+			return Enum.GroupMembershipStatus.AlreadyMember
+		end
+		return Enum.GroupMembershipStatus.None
+	end,
+})
+
+local function friends_in_server(self)
+	local out = {}
+	for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+		if p ~= self and self:IsFriendsWith(p.UserId) then
+			table.insert(out, p)
+		end
+	end
+	return out
+end
+add(methods, "Player", {
+	GetFriendsInServerAsync = friends_in_server,
+	GetFriendsInUniverseAsync = function(self)
+		local out = {}
+		for _, p in ipairs(friends_in_server(self)) do
+			table.insert(out, { VisitorId = p.UserId, PlaceId = game.PlaceId, GameId = game.JobId })
+		end
+		return out
+	end,
+	GetFriendsWhoPlayedAsync = function(self)
+		local out = {}
+		for _, p in ipairs(friends_in_server(self)) do
+			table.insert(out, p.UserId)
+		end
+		return out
+	end,
+})
+
+service_methods("KeyframeSequenceProvider", {
+	RegisterActiveKeyframeSequence = function(_, sequence)
+		return L.register_sequence(sequence)
+	end,
+	GetAnimationsAsync = P.empty_pages,
+})
+service_methods("InsertService", {
+	CreateMeshPartAsync = function(_, mesh, collision, render)
+		return game:GetService("AssetService"):CreateMeshPartAsync(
+			Content.fromUri(mesh),
+			{ CollisionFidelity = collision, RenderFidelity = render }
+		)
+	end,
+})
+
+------------------------------------------------------------------------------
+-- Body movers, billboards and terrain
+------------------------------------------------------------------------------
+
+local function within(v, most)
+	return Vector3.new(
+		math.clamp(v.X, -most.X, most.X),
+		math.clamp(v.Y, -most.Y, most.Y),
+		math.clamp(v.Z, -most.Z, most.Z)
+	)
+end
+local function body_velocity_force(self)
+	local part = self.Parent
+	if not (part and part:IsA("BasePart")) then
+		return Vector3.zero
+	end
+	return within((self.Velocity - part.AssemblyLinearVelocity) * self.P, self.MaxForce)
+end
+add(methods, "BodyVelocity", { GetLastForce = body_velocity_force, lastForce = body_velocity_force })
+local function body_position_force(self)
+	local part = self.Parent
+	if not (part and part:IsA("BasePart")) then
+		return Vector3.zero
+	end
+	return within((self.Position - part.Position) * self.P - part.AssemblyLinearVelocity * self.D, self.MaxForce)
+end
+add(methods, "BodyPosition", { GetLastForce = body_position_force, lastForce = body_position_force })
+add(P.signals, "BodyPosition", {
+	ReachedTarget = function(obj, sig)
+		local there = false
+		local watch
+		watch = game:GetService("RunService").Heartbeat:Connect(function()
+			local part = obj.Parent
+			if not part then
+				if not obj:IsDescendantOf(game) and #sig.handlers == 0 then
+					watch:Disconnect()
+				end
+				return
+			end
+			local near = part:IsA("BasePart") and (part.Position - obj.Position).Magnitude < 0.5
+			if near and not there then
+				sig:Fire()
+			end
+			there = near
+		end)
+	end,
+})
+
+add(getters, "BillboardGui", {
+	CurrentDistance = function(self)
+		local camera = workspace.CurrentCamera
+		local on = self.Adornee or self.Parent
+		if not camera or typeof(on) ~= "Instance" then
+			return 0
+		end
+		local at = on:IsA("Attachment") and on.WorldPosition or on:IsA("PVInstance") and on:GetPivot().Position
+		return at and (camera.CFrame.Position - at).Magnitude or 0
+	end,
+})
+
+P.plain_signals("Terrain", { "Touched", "TouchEnded" })
+add(methods, "Terrain", {
+	CanCollideWith = function(_, part)
+		return part.CanCollide
+	end,
+	GetVelocityAtPosition = function()
+		return Vector3.zero
+	end,
+	GetNoCollisionConstraints = nothing,
+	IsGrounded = function()
+		return true
+	end,
+	Resize = function()
+		return false
+	end,
+})
+for _, class in ipairs({ "Decal", "Texture" }) do
+	add(props, class, { ResampleMode = "ResamplerMode.Default" })
+end
+add(props, "Terrain", { GrassLength = 0.7 })
+add(props, "Atmosphere", { StartDistance = 0 })
+add(props, "HandleAdornment", { DoubleSided = false })
+add(props, "TextChatCommand", { MatchMode = "TextChatCommandMatchMode.StartsWith" })
+add(props, "StarterPlayer", { CreateDefaultPlayerModule = true, EnableDynamicHeads = "LoadDynamicHeads.Default" })

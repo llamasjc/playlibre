@@ -1975,6 +1975,7 @@ struct RunService;
 
 impl UserData for RunService {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
         fields.add_field_method_get(names::services::HEARTBEAT, |_, _| Ok(Signal(SignalKind::Heartbeat)));
         fields.add_field_method_get(names::services::STEPPED, |_, _| Ok(Signal(SignalKind::Stepped)));
         fields.add_field_method_get(names::services::RENDER_STEPPED, |_, _| {
@@ -2245,6 +2246,10 @@ struct TweenState {
 struct TweenService;
 
 impl UserData for TweenService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "TweenService");
         methods.add_method(names::methods::CREATE, |lua, _, (target, info, goals): (Value, Value, Table)| {
@@ -2463,7 +2468,7 @@ impl UserData for LuaTween {
         fields.add_field_method_get("TweenInfo", |lua, this| Ok(this.with(lua, |t| t.info)));
         fields.add_field_method_get("ClassName", |_, _| Ok(names::tween::TYPE_NAME));
         fields.add_field_method_get("Name", |_, _| Ok(names::tween::TYPE_NAME));
-        fields.add_meta_field(MetaMethod::Type, names::tween::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

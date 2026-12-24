@@ -121,6 +121,7 @@ local function make_enum(name, items)
 		__tostring = function()
 			return name
 		end,
+		__typeof = "Enum",
 	})
 	local value = 0
 	for _, item in ipairs(items) do
@@ -299,6 +300,7 @@ function L.add_enums(lib, database)
 				__tostring = function()
 					return name
 				end,
+				__typeof = "Enum",
 			})
 			for _, pair in ipairs(items) do
 				if rawget(existing, pair[1]) == nil then
@@ -340,6 +342,14 @@ function L.add_enums(lib, database)
 			return list
 		end)
 	end
+	if getmetatable(lib) == nil then
+		setmetatable(lib, {
+			__tostring = function()
+				return "Enums"
+			end,
+			__typeof = "Enums",
+		})
+	end
 	-- Looking items up by name or number, on every enumeration.
 	for name, t in pairs(lib) do
 		if type(t) == "table" and getmetatable(t) == nil then
@@ -372,6 +382,7 @@ function L.add_enums(lib, database)
 				__tostring = function()
 					return name
 				end,
+				__typeof = "Enum",
 			})
 		end
 	end
@@ -3924,8 +3935,17 @@ local function ordered_store(name, scope)
 		end)
 		return L.list_pages(rows, size)
 	end
+	store.Name = "Instance"
+	store.ClassName = "OrderedDataStore"
+	function store.IsA(_, class)
+		return class == "OrderedDataStore" or class == "GlobalDataStore" or class == "Instance"
+	end
 	return setmetatable(store, {
+		__typeof = "Instance",
 		__index = function(_, k)
+			if k == "Parent" then
+				return service("DataStoreService")
+			end
 			error(tostring(k) .. " is not a valid member of OrderedDataStore", 2)
 		end,
 		__tostring = function()
@@ -5659,7 +5679,7 @@ local function stand_in(name, def, key_id)
 		__tostring = function()
 			return name
 		end,
-		__type = name,
+		__typeof = "Instance",
 	})
 	return obj
 end
@@ -9990,11 +10010,11 @@ do
 		end
 		g.PathWaypoint = table.freeze({
 			new = function(position, action, label)
-				return table.freeze({
+				return table.freeze(setmetatable({
 					Position = position or Vector3.zero,
 					Action = action or Enum.PathWaypointAction.Walk,
 					Label = label or "",
-				})
+				}, { __typeof = "PathWaypoint" }))
 			end,
 		})
 		g.Vector3.FromAxis = function(axis)
@@ -10162,8 +10182,14 @@ do
 			end,
 		})
 		-- Content: a picture by address, or one a script draws (an EditableImage).
+		local ContentMeta = {
+			__typeof = "Content",
+			__eq = function(a, b)
+				return a.SourceType == b.SourceType and a.Uri == b.Uri and a.Object == b.Object
+			end,
+		}
 		local function content(kind, uri, object)
-			return table.freeze({ SourceType = kind, Uri = uri, Object = object })
+			return table.freeze(setmetatable({ SourceType = kind, Uri = uri, Object = object }, ContentMeta))
 		end
 		g.Content = table.freeze({
 			none = content("None", nil, nil),
@@ -10235,6 +10261,10 @@ do
 		end
 		local Region3Meta = {}
 		Region3Meta.__index = Region3Meta
+		Region3Meta.__typeof = "Region3"
+		Region3Meta.__eq = function(a, b)
+			return a.CFrame == b.CFrame and a.Size == b.Size
+		end
 		Region3Meta.__tostring = function(r)
 			return tostring(r.CFrame.Position) .. "; " .. tostring(r.Size)
 		end
@@ -10269,7 +10299,10 @@ do
 			end,
 		})
 
-		local RectMeta = {}
+		local RectMeta = { __typeof = "Rect" }
+		RectMeta.__eq = function(a, b)
+			return a.Min == b.Min and a.Max == b.Max
+		end
 		RectMeta.__index = function(r, k)
 			if k == "Width" then
 				return r.Max.X - r.Min.X
@@ -10289,9 +10322,29 @@ do
 			end,
 		})
 
-		local function flags(names)
+		local function flags(kind, names)
+			local meta = {
+				__typeof = kind,
+				__eq = function(a, b)
+					for _, n in ipairs(names) do
+						if a[n] ~= b[n] then
+							return false
+						end
+					end
+					return true
+				end,
+				__tostring = function(t)
+					local on = {}
+					for _, n in ipairs(names) do
+						if t[n] then
+							table.insert(on, n)
+						end
+					end
+					return table.concat(on, ", ")
+				end,
+			}
 			return function(...)
-				local t = {}
+				local t = setmetatable({}, meta)
 				for _, n in ipairs(names) do
 					t[n] = false
 				end
@@ -10302,11 +10355,12 @@ do
 				return t
 			end
 		end
-		g.Faces = table.freeze({ new = flags({ "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
-		g.Axes = table.freeze({ new = flags({ "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+		g.Faces = table.freeze({ new = flags("Faces", { "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
+		g.Axes = table.freeze({ new = flags("Axes", { "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
 
 		local FontMeta = {}
 		FontMeta.__index = FontMeta
+		FontMeta.__typeof = "Font"
 		FontMeta.__eq = function(a, b)
 			return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
 		end
@@ -10918,6 +10972,7 @@ L.parts = {
 	methods = methods,
 	signals = signals,
 	plain_signals = plain_signals,
+	signals = signals,
 	new_signal = new_signal,
 	slot = slot,
 	NIL = NIL,

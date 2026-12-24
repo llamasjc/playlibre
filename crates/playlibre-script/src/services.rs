@@ -55,6 +55,7 @@ struct UserInputService;
 
 impl UserData for UserInputService {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
         use names::events::*;
         fields.add_field_method_get(INPUT_BEGAN, |_, _| Ok(Signal(SignalKind::InputBegan)));
         fields.add_field_method_get(INPUT_ENDED, |_, _| Ok(Signal(SignalKind::InputEnded)));
@@ -236,7 +237,7 @@ impl UserData for InputObject {
             ))
         });
         fields.add_field_method_get(user_input::DELTA, |_, _| Ok(LuaVector3(playlibre_instance::Vec3::ZERO)));
-        fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 }
 
@@ -289,7 +290,7 @@ impl UserData for ChangedInput {
             };
             Ok(LuaVector3(playlibre_instance::Vec3::new(dx, dy, 0.0)))
         });
-        fields.add_meta_field(MetaMethod::Type, user_input::INPUT_OBJECT_TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 }
 
@@ -420,6 +421,10 @@ pub(crate) fn input(lua: &Lua, input: UserInput, began: bool, processed: bool) -
 struct DataStoreService;
 
 impl UserData for DataStoreService {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method(
             data_store::GET_DATA_STORE,
@@ -669,7 +674,7 @@ impl DataStore {
 
 impl UserData for DataStore {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(MetaMethod::Type, data_store::TYPE_NAME);
+        fields.add_meta_field(MetaMethod::Type, "Instance");
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -916,6 +921,10 @@ pub(crate) fn load_data(lua: &Lua, json: &str) -> Result<(), String> {
 struct Debris;
 
 impl UserData for Debris {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         crate::lenient::add_service_members(methods, "Debris");
         for name in [debris::ADD_ITEM, debris::OLD_ADD_ITEM] {

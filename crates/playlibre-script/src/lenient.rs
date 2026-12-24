@@ -732,7 +732,7 @@ pub(crate) fn after_sandbox(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-fn layer(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn layer(lua: &Lua) -> mlua::Result<Table> {
     lua.named_registry_value(LAYER_KEY)
 }
 
@@ -912,7 +912,7 @@ pub(crate) fn index(
         if matches!(found, Value::Number(_) | Value::Integer(_) | Value::Boolean(_)) {
             note_plain(lua, &api_name, key, &groups)?;
         }
-        return Ok(Some(found));
+        return crate::reflection::or_default(lua, &api_name, key, found).map(Some);
     }
     note_plain(lua, &api_name, key, &groups)?;
     crate::reflection::default_value(lua, &api_name, key)
@@ -999,7 +999,7 @@ pub(crate) fn service_index(lua: &Lua, service: &str, obj: AnyUserData, key: &st
     let groups = lua.create_sequence_from([service])?;
     let key_id = format!("service:{service}");
     match lookup(lua, key_id.clone(), Value::UserData(obj), key, groups)? {
-        Some(value) => Ok(value),
+        Some(value) => crate::reflection::or_default(lua, service, key, value),
         None if let Some(value) = common(lua, &key_id, service, key)? => Ok(value),
         None if crate::reflection::has_property(service, key) => {
             Ok(crate::reflection::default_value(lua, service, key)?.unwrap_or(Value::Nil))
@@ -1060,7 +1060,7 @@ pub(crate) fn add_object_members<T: mlua::UserData + 'static, M: mlua::UserDataM
         let key_id = key(&*obj.borrow::<T>()?);
         let groups = lua.create_sequence_from([class])?;
         if let Some(v) = lookup(lua, key_id.clone(), Value::UserData(obj), &k, groups)? {
-            return Ok(v);
+            return crate::reflection::or_default(lua, class, &k, v);
         }
         match common(lua, &key_id, class, &k)? {
             Some(v) => Ok(v),
@@ -1364,13 +1364,14 @@ pub(crate) fn fire_event(lua: &Lua, id: InstanceId, key: &str, args: MultiValue)
 /// class database's properties. Anything else is "not a valid member".
 pub(crate) fn dress_service(lua: &Lua, t: &Table, name: &'static str) -> mlua::Result<()> {
     let meta = lua.create_table()?;
+    meta.set("__typeof", "Instance")?;
     meta.set(
         "__index",
         lua.create_function(move |lua, (_t, key): (Value, String)| {
             let (found, value): (bool, Value) =
                 layer(lua)?.get::<Function>("service_extra")?.call((name, key.as_str()))?;
             if found {
-                return Ok(value);
+                return crate::reflection::or_default(lua, name, &key, value);
             }
             if crate::reflection::has_property(name, &key) {
                 return Ok(crate::reflection::default_value(lua, name, &key)?.unwrap_or(Value::Nil));

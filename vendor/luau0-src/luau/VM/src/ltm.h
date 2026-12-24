@@ -37,6 +37,7 @@ typedef enum
     TM_CONCAT,
     TM_TYPE,
     TM_METATABLE,
+    TM_TYPEOF, // names a table in typeof
 
     TM_N // number of elements in the enum
 } TMS;

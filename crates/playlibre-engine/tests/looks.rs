@@ -156,7 +156,7 @@ fn animations_move_the_limbs_and_stop() {
     printed.extend(run_for(&mut session, 120));
     assert!((arm_height(&session) - resting).abs() < 0.05);
     let out: Vec<String> = printed.into_iter().filter(|t| !t.is_empty()).collect();
-    assert_eq!(out, vec!["AnimationTrack 2 false false", "1", "stopped false"]);
+    assert_eq!(out, vec!["Instance 2 false false", "1", "stopped false"]);
     // A missing animation is a clear error.
     let err = session
         .runtime()

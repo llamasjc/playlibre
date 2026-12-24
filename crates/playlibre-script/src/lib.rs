@@ -901,9 +901,10 @@ impl ScriptRuntime {
             let func = self
                 .lua
                 .load(
-                    "local done, id, userId, productId, spent = ...
+                    "local done, bound, id, userId, productId, spent = ...
                      local market = game:GetService(\"MarketplaceService\")
-                     local callback = rawget(market, \"ProcessReceipt\")
+                     local callback = bound(Enum.ReceiptType.DeveloperProduct, productId)
+                         or rawget(market, \"ProcessReceipt\")
                      if type(callback) ~= \"function\" then
                          done(id, false)
                          return
@@ -912,18 +913,21 @@ impl ScriptRuntime {
                          PlayerId = userId,
                          PlaceIdWherePurchased = game.PlaceId,
                          PurchaseId = tostring(id),
+                         ReceiptType = Enum.ReceiptType.DeveloperProduct,
                          ProductId = productId,
                          CurrencyType = Enum.CurrencyType.Robux,
                          CurrencySpent = spent,
                      })
-                     done(id, ok and decision == Enum.ProductPurchaseDecision.PurchaseGranted)
+                     done(id, ok and (decision == Enum.ProductPurchaseDecision.PurchaseGranted
+                         or decision == Enum.ReceiptDecision.Processed))
                      if not ok then
                          error(decision, 0)
                      end",
                 )
                 .set_name("=MarketplaceService")
                 .into_function()?;
-            let args = (done, receipt.id, receipt.user_id, receipt.product_id, receipt.price);
+            let bound = lenient::layer(&self.lua)?.get::<mlua::Function>("receipt_handler")?;
+            let args = (done, bound, receipt.id, receipt.user_id, receipt.product_id, receipt.price);
             let args = mlua::IntoLuaMulti::into_lua_multi(args, &self.lua)?;
             bindings::spawn(&self.lua, func, args, "MarketplaceService", None)
         };
