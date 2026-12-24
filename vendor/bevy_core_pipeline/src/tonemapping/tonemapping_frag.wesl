@@ -1,7 +1,4 @@
-import bevy_render::{
-    view::View,
-    maths::powsafe,
-};
+import bevy_render::view::View;
 import package::{
     fullscreen_vertex_shader::FullscreenVertexOutput,
     tonemapping::{tone_mapping, screen_space_dither},
@@ -39,11 +36,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var output_rgb = tone_mapping(hdr_color, view.color_grading).rgb;
 
 @if(DEBAND_DITHER) {
-    output_rgb = powsafe(output_rgb.rgb, 1.0 / 2.2);
-    output_rgb = output_rgb + screen_space_dither(in.position.xy);
-    // This conversion back to linear space is required because our output texture format is
-    // SRGB; the GPU will assume our output is linear and will apply an SRGB conversion.
-    output_rgb = powsafe(output_rgb.rgb, 2.2);
+    // As if added to the sRGB colour, like in the main pass without glow.
+    output_rgb = max(output_rgb + 2.2 * screen_space_dither(in.position.xy) * sqrt(max(output_rgb, vec3(0.0))), vec3(0.0));
 }
 
     return vec4<f32>(output_rgb, hdr_color.a);

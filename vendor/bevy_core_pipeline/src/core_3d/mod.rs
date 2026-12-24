@@ -105,6 +105,12 @@ pub struct OneMainPass;
 #[derive(Component, Clone, Copy, Default)]
 pub struct KeepDepth;
 
+/// For cameras where nothing reads the prepass's own copy of the depth.
+/// Corner shading reads the depth itself.
+#[derive(Component, Clone, Copy, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct NoDepthCopy;
+
 pub struct Core3dPlugin;
 
 impl Plugin for Core3dPlugin {
@@ -118,6 +124,7 @@ impl Plugin for Core3dPlugin {
                 SkyboxPlugin,
                 ExtractComponentPlugin::<Camera3d>::default(),
                 ExtractComponentPlugin::<OneMainPass>::default(),
+                ExtractComponentPlugin::<NoDepthCopy>::default(),
             ))
             .add_systems(PostUpdate, check_msaa);
 
@@ -689,12 +696,16 @@ pub fn prepare_core_3d_depth_textures(
     )>,
 ) {
     let mut render_target_usage = <HashMap<_, _>>::default();
-    for (_, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
+    for (_, camera, depth_prepass, camera_3d, msaa) in &views_3d {
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
         if depth_prepass.is_some() {
             // Required to read the output of the prepass
             usage |= TextureUsages::COPY_SRC;
+            // (WebGL can't read multisampled textures.)
+            if *msaa == Msaa::Off {
+                usage |= TextureUsages::TEXTURE_BINDING;
+            }
         }
         render_target_usage
             .entry(camera.target.clone())
