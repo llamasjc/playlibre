@@ -5,6 +5,9 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Android:** the app installs over older copies again. Phones with a copy
+  from before 0.1.39 said the package appears to be invalid, because newer
+  releases had a lower version code.
 - **Multiplayer:** a weak Wi-Fi or phone connection no longer leaves
   players looking at an empty blue sky. A join whose key exchange took
   more than 10 seconds was taken for "a different version of PlayLibre"
