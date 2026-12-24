@@ -188,13 +188,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if (tag >> 24u) == 4u {
         base.a *= f32(tag & 0xffffu) / 65535.0;
     }
-@if(VERTEX_COLORS) {
-    if (tag >> 24u) == 3u {
-        let c = unpack4x8unorm(tag).rgb;
-        let tint = select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
-        base = vec4(mix(tint * in.color.rgb, base.rgb, base.a), 1.0);
-    }
-}
 
     base = pbr_functions::alpha_discard(flags, in.surface_look.w, base);
 

@@ -1437,7 +1437,6 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::clusters::Clusters>()
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
-            .init_resource::<crate::bodies::Bodies>()
             .add_systems(
                 DressParts,
                 (
@@ -1454,7 +1453,6 @@ impl Plugin for RenderPlugin {
                     crate::tint::tint_parts,
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
-                    crate::bodies::dress_bodies,
                     crate::clusters::cluster_parts,
                     forget_unused_materials,
                 )
@@ -5699,7 +5697,7 @@ struct DecalSync {
     structure: u64,
     arranged_epoch: u64,
     arranged: usize,
-    fade: (u32, Option<InstanceId>, u32),
+    fade: (u32, Option<InstanceId>),
     /// Every decal and texture in the workspace.
     ids: Vec<InstanceId>,
     /// Those and the parts they are on, each with which of `ids` to look at
@@ -5772,7 +5770,6 @@ fn sync_decals(
     mut sync: Local<DecalSync>,
     mut drawn: Query<(Entity, &mut DecalLink, &mut Transform, &mut MeshMaterial3d<DecalMaterial>)>,
     own: Res<SelfFade>,
-    bodies: Res<crate::bodies::Bodies>,
 ) {
     let Some(meshes) = meshes else { return };
     let tree = engine.tree.borrow();
@@ -5782,7 +5779,7 @@ fn sync_decals(
     // pictures or the player's own fading changed, or the tree is new).
     let tree_ptr = std::rc::Rc::as_ptr(&engine.tree) as usize;
     let (epoch, _) = tree.touched_since(sync.read);
-    let fade = (own.fade.to_bits(), own.model, bodies.generation);
+    let fade = (own.fade.to_bits(), own.model);
     let forget = pictures.seen.check();
     let arrived = {
         let stream = &mut *stream;
@@ -5851,9 +5848,6 @@ fn sync_decals(
         if let Some(layer) = crate::clothes::Layer::of(&tree, id) {
             // Clothes: their picture cut up over the model's body parts.
             let Some(model) = part else { continue };
-            if bodies.clothed.contains(&model) {
-                continue;
-            }
             let limbs: Vec<(crate::clothes::Limb, InstanceId)> = crate::clothes::Limb::ALL
                 .into_iter()
                 .filter_map(|l| Some((l, tree.find_first_child(model, l.name()).ok().flatten()?)))

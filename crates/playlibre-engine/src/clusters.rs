@@ -208,7 +208,6 @@ pub(crate) fn cluster_parts(
     mut shown: Query<&mut Visibility, (With<Cluster>, Without<PartLink>)>,
     ready: Res<crate::ready::MeshesReady>,
     beat: Res<crate::beat::Beat>,
-    dressed: Query<(), With<crate::bodies::Dressed>>,
 ) {
     let _timed = crate::view::TimedSync::merging();
     let state = &mut *state;
@@ -363,7 +362,7 @@ pub(crate) fn cluster_parts(
     let end = (state.look_at + state.looking.len() / CHECK_EVERY as usize + 1).min(state.looking.len());
     for i in state.look_at..end {
         let entity = state.looking[i];
-        if state.member_of.contains_key(&entity) || !calm(state, entity, frame) || dressed.contains(entity) {
+        if state.member_of.contains_key(&entity) || !calm(state, entity, frame) {
             continue;
         }
         let Ok((transform, mesh, look, file, texture, visibility, anchored, _)) = parts.get(entity) else {
@@ -408,7 +407,6 @@ pub(crate) fn cluster_parts(
             !state.member_of.contains_key(m)
                 && calm(state, *m, frame)
                 && !surfaced.contains(*m)
-                && !dressed.contains(*m)
                 && parts.get(*m).is_ok_and(|(place, _, look, file, texture, shown, anchored, _)| {
                     surface(look) == Some(key.3)
                         && file.0.is_empty()

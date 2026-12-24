@@ -236,8 +236,7 @@ fn bones_draw_skinned() {
         world.query::<&SkinnedMesh>().iter(world).count()
     };
     assert_eq!(skinned, 1);
-    let l = brick.limbs;
-    for limb in [l.torso, l.left_arm, l.right_arm, l.left_leg, l.right_leg, brick.head] {
+    for limb in brick.limbs.parts().into_iter().chain([brick.head]) {
         assert!(shown(&mut app, limb), "brick bodies are as they were");
     }
     assert!(!shown(&mut app, tail));
