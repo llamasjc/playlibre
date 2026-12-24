@@ -13,9 +13,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: sccache
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
-  SCCACHE_CACHE_SIZE: 1500M
 
 jobs:
   check:
@@ -124,8 +122,8 @@ jobs:
             pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
 
       - name: Make room for the LTO build
-        # The fat LTO link needs more memory than an ARM runner has: it was
-        # shut down partway once every build had fat LTO.
+        # With fat LTO the link needed more memory than an ARM runner has, and
+        # the runner was shut down partway. Thin LTO needs less; this is spare.
         if: runner.os == 'Linux'
         run: |
           sudo swapoff -a
@@ -248,8 +246,9 @@ jobs:
           path: ${{ env.ASSET }}
           if-no-files-found: error
           retention-days: 7
+      - uses: ./.github/actions/trim-cache
 
-  mac-half:
+  mac:
     name: Build (${{ matrix.name }})
     needs: check
     if: needs.check.outputs.skip != 'true'
@@ -257,7 +256,12 @@ jobs:
     # waiting for one were cancelled after 15 minutes. iOS stays on the
     # newest, as App Store uploads need the latest SDK.
     runs-on: macos-15
+    permissions:
+      actions: read
+      contents: read
     env:
+      NOTARIZE: ${{ needs.check.outputs.release == 'true' && secrets.MACOS_CERTIFICATE != '' }}
+      VERSION: ${{ needs.check.outputs.version }}
       PLAYLIBRE_VERSION: ${{ needs.check.outputs.version }}
     strategy:
       fail-fast: false
@@ -265,8 +269,10 @@ jobs:
         include:
           - name: macos-arm64
             target: aarch64-apple-darwin
+            other: macos-x86_64
           - name: macos-x86_64
             target: x86_64-apple-darwin
+            other: macos-arm64
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
@@ -285,23 +291,29 @@ jobs:
           path: half/playlibre-${{ matrix.target }}
           if-no-files-found: error
           retention-days: 1
-
-  mac:
-    name: Package (macOS universal)
-    needs: [check, mac-half]
-    runs-on: macos-15
-    env:
-      NOTARIZE: ${{ needs.check.outputs.release == 'true' && secrets.MACOS_CERTIFICATE != '' }}
-      VERSION: ${{ needs.check.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: half-*
-          path: half
-          merge-multiple: true
+      # The half that is done last joins the two and packs the app. That takes
+      # a minute, but in a job of its own it had to wait for another Mac: 35
+      # minutes for v0.1.87. Should both finish at once, both pack it.
+      - name: Get the other half
+        id: other
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTHER: ${{ matrix.other }}
+        run: |
+          for try in 1 2 3; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=half-$OTHER" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
+            if [[ -n "$id" ]]; then
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > other.zip
+              unzip -o other.zip -d half && rm other.zip
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The other half isn't done yet, so its job packs the app."
       - name: Import certificate
-        if: env.NOTARIZE == 'true'
+        if: steps.other.outputs.ready == 'true' && env.NOTARIZE == 'true'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -314,6 +326,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
           rm cert.p12
       - name: Build .dmg
+        if: steps.other.outputs.ready == 'true'
         shell: bash
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -360,11 +373,14 @@ jobs:
           tar -czf "dist/$dir.app.tar.gz" -C "$dir" PlayLibre.app
           mv "$dir.dmg" dist/
       - uses: actions/upload-artifact@v4
+        if: steps.other.outputs.ready == 'true'
         with:
           name: dist-macos-universal
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+      - uses: ./.github/actions/trim-cache
 
   hub:
     name: Build (Hub server)
@@ -389,6 +405,7 @@ jobs:
           name: dist-hub
           path: hub/*
           if-no-files-found: error
+      - uses: ./.github/actions/trim-cache
 
   server:
     name: Build (server ${{ matrix.name }})
@@ -440,6 +457,7 @@ jobs:
           name: dist-server-${{ matrix.name }}
           path: server/*
           if-no-files-found: error
+      - uses: ./.github/actions/trim-cache
 
   android-lib:
     name: Build (Android ${{ matrix.abi }})
@@ -464,9 +482,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Make room for the LTO build
-        # The fat LTO link of each Android library needs more memory than the
-        # runner has: the armv7 link ran it out and the runner was shut down
-        # (v0.1.13 and v0.1.14). Swap and the disk freed for it cover that. The
+        # With fat LTO the link of each Android library needed more memory than
+        # the runner has, and the runner was shut down (v0.1.13 and v0.1.14). Swap and the disk freed for it cover that. The
         # build also leaves out the same LLVM step as the ARM Linux one above.
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -486,7 +503,6 @@ jobs:
         shell: bash
         env:
           CARGO_PROFILE_DIST_STRIP: "false"
-          CARGO_PROFILE_DIST_LTO: fat
           PLAYLIBRE_VERSION: ${{ needs.check.outputs.version }}
         run: |
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
@@ -503,6 +519,7 @@ jobs:
           path: target/${{ matrix.target }}/dist/libplaylibre.so
           if-no-files-found: error
           retention-days: 1
+      - uses: ./.github/actions/trim-cache
 
   android:
     name: Build (Android)
@@ -693,18 +710,24 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+      - uses: ./.github/actions/trim-cache
 
-  web-player:
-    # Play in browser on the website: the engine built for WebAssembly.
-    name: Build (browser player)
+  web-half:
+    # Play in browser on the website: the engine built for WebAssembly, once
+    # for WebGL 2 and once for WebGPU.
+    name: Build (browser player, ${{ matrix.part }})
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [webgl, webgpu]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
         with:
-          cache: dist-web-player
+          cache: dist-web-${{ matrix.part }}
           targets: wasm32-unknown-unknown
       - uses: actions/cache@v4
         with:
@@ -713,10 +736,36 @@ jobs:
           path: ~/.cache/playlibre-web-tools
           key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
       - name: Build
+        env:
+          WEB_PLAYER_PART: ${{ matrix.part }}
+        run: bash packaging/web/build-player.sh web-player
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-half-${{ matrix.part }}
+          path: web-player
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: ./.github/actions/trim-cache
+
+  web-player:
+    name: Package (browser player)
+    needs: [check, web-half]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: web-half-*
+          path: web-player
+          merge-multiple: true
+      - name: Package
         run: |
-          bash packaging/web/build-player.sh web-player
-          tar czf playlibre-web-player.tar.gz -C web-player .
-          mkdir player && mv playlibre-web-player.tar.gz player/
+          for file in playlibre_web{,_webgpu}{.js,_bg.wasm} NotoSansSC-Regular.otf emoji.bin; do
+            for end in "" .gz .zst; do
+              [[ -s "web-player/$file$end" ]] || { echo "::error::Missing $file$end"; exit 1; }
+            done
+          done
+          mkdir player && tar czf player/playlibre-web-player.tar.gz -C web-player .
       - uses: actions/upload-artifact@v4
         with:
           name: dist-web-player

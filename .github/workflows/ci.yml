@@ -12,9 +12,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTC_WRAPPER: sccache
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
-  SCCACHE_CACHE_SIZE: 1500M
   # Launch checks must not update the app, ping the Hub or set up the
   # `playlibre` command on the runner.
   PLAYLIBRE_NO_UPDATE: "1"
@@ -45,6 +43,7 @@ jobs:
         run: cargo build --locked -p playlibre
       - name: Launch check
         run: packaging/ci/smoke.sh target/debug/playlibre window
+      - uses: ./.github/actions/trim-cache
 
   check-other-platforms:
     name: check (${{ matrix.os }})
@@ -71,12 +70,13 @@ jobs:
       - name: Launch check
         shell: bash
         run: packaging/ci/smoke.sh target/debug/playlibre${{ runner.os == 'Windows' && '.exe' || '' }} server
+      - uses: ./.github/actions/trim-cache
 
   android:
     # Both Android libraries build and would load on Android 8 (API 26):
     # right machine, 16 KB pages, the entry points GameActivity calls, and
-    # only system libraries that exist there. The release build adds fat
-    # LTO on top; the nightly workflow checks that one fits in memory.
+    # only system libraries that exist there. The release build adds LTO
+    # on top; the nightly workflow checks that one fits in memory.
     name: android (${{ matrix.abi }})
     strategy:
       fail-fast: false
@@ -114,6 +114,7 @@ jobs:
         run: |
           packaging/ci/check-android-lib.sh target/${{ matrix.target }}/ci/libplaylibre.so \
             ${{ matrix.machine }} ${{ matrix.class }} ${{ matrix.target }}
+      - uses: ./.github/actions/trim-cache
 
   browser:
     # The player for web browsers, with WebGL 2 and with WebGPU: it builds,
@@ -138,6 +139,7 @@ jobs:
         run: WEB_PLAYER_QUICK=1 packaging/web/build-player.sh target/web-player
       - name: Build a game server to join
         run: cargo build --locked --profile ci -p playlibre --no-default-features --bin playlibre
+      - uses: ./.github/actions/trim-cache
       - name: Play a game in Chrome
         run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --picture browser.png
       - name: Play with good graphics
@@ -186,6 +188,7 @@ jobs:
           targets: armv7-unknown-linux-gnueabihf
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
       - run: packaging/ci/test-arm32.sh
+      - uses: ./.github/actions/trim-cache
 
   bench:
     # Times the engine's hot paths on this commit and the one before it, on
