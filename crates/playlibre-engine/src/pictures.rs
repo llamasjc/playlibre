@@ -804,6 +804,16 @@ pub fn decode_for_view(bytes: &[u8], sampler: ImageSampler) -> Option<Image> {
     view_from_pixels(image.data?, width, height, sampler, false)
 }
 
+/// [`decode_for_view`], and whether nothing in the picture is see-through.
+#[cfg(feature = "view")]
+pub(crate) fn decode_solid(bytes: &[u8], sampler: ImageSampler) -> Option<(Image, bool)> {
+    let image = decode(bytes, ImageSampler::Default)?;
+    let (width, height) = (image.width(), image.height());
+    let pixels = image.data?;
+    let solid = pixels.chunks_exact(4).all(|p| p[3] == 255);
+    Some((view_from_pixels(pixels, width, height, sampler, false)?, solid))
+}
+
 #[cfg(feature = "view")]
 pub fn full_side(width: u32, height: u32) -> u32 {
     let mut side = width.max(height);

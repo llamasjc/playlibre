@@ -99,15 +99,24 @@ impl Material for SkyMaterial {
 #[derive(Component)]
 struct SkyBall;
 
+/// How long a game's skybox is up, in seconds, before the sky behind it is
+/// left out: its shaders may still be on their way.
+const COVERED_AFTER: f32 = 3.0;
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_sky(
     engine: NonSend<EngineState>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
     rigs: Query<&Transform, (With<CameraRig>, Without<SkyBall>)>,
+    pictures: Res<crate::sky_pictures::SkyPictures>,
+    time: Res<Time<Real>>,
+    mut covered: Local<f32>,
     mut balls: Query<(&mut Transform, &mut Visibility, &MeshMaterial3d<SkyMaterial>), With<SkyBall>>,
 ) {
-    let look = sky_look(&engine.tree.borrow());
+    *covered = if pictures.covers { *covered + time.delta_secs() } else { 0.0 };
+    let look = sky_look(&engine.tree.borrow()).filter(|_| *covered < COVERED_AFTER);
     let Some(look) = look else {
         for (_, mut visibility, _) in &mut balls {
             visibility.set_if_neq(Visibility::Hidden);

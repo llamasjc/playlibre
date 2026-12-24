@@ -36,8 +36,11 @@ fn fade(t: f32, dir: vec3<f32>, colour: vec3<f32>) -> vec3<f32> {
 fn soft(p: vec3<f32>) -> f32 {
     let q = p + wind();
     let n = textureSampleLevel(noise, noise_sampler, q / BASE_SCALE, 0.0).r;
-    let e = textureSampleLevel(noise, noise_sampler, q / DETAIL_SCALE, 0.0).g;
     let lo = 1.0 - look.shape.x * 0.85 - 0.05;
+    if n <= lo {
+        return 0.0;
+    }
+    let e = textureSampleLevel(noise, noise_sampler, q / DETAIL_SCALE, 0.0).g;
     return smoothstep(lo, lo + 0.3, n - e * 0.06);
 }
 

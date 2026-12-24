@@ -103,13 +103,24 @@ pub fn body_picture(tree: &InstanceTree, sky: InstanceId, body: Body) -> Option<
 pub(crate) struct SkyPictures {
     seen: crate::pictures::Seen,
     loads: crate::pictures::Loads<String>,
+    /// Pictures with nothing see-through in them.
+    solid: std::collections::HashSet<String>,
+    /// Whether the skybox hides the whole built-in sky.
+    pub(crate) covers: bool,
     /// Changes whenever pictures were let go of, so what is drawn looks again.
     version: u64,
 }
 
 impl SkyPictures {
     fn refresh(&mut self, images: &mut Assets<Image>) {
-        self.loads.poll(images, |_, _, _, _| {});
+        let solid = &mut self.solid;
+        self.loads.poll(images, |name, _, _, see_through| {
+            if see_through == 0 {
+                solid.insert(name.clone());
+            } else {
+                solid.remove(name);
+            }
+        });
         let forget = self.seen.check();
         if forget != crate::pictures::Forget::Nothing {
             self.loads.forget(forget);
@@ -125,7 +136,8 @@ impl SkyPictures {
                 let bytes = crate::pictures::bytes_for(&owned)?;
                 // Clamped at the edges, so the sides of a skybox meet
                 // without a seam.
-                Some((crate::pictures::decode_for_view(&bytes, ImageSampler::linear())?, 0))
+                let (image, solid) = crate::pictures::decode_solid(&bytes, ImageSampler::linear())?;
+                Some((image, u32::from(!solid)))
             });
             ready &= !matches!(got, crate::pictures::Got::Loading);
         }
@@ -196,6 +208,11 @@ pub(crate) fn sync_skybox(
         for (entity, _) in &faces {
             commands.entity(entity).despawn();
         }
+        pictures.covers = wanted.as_ref().is_some_and(|faces| {
+            faces.iter().all(|f| {
+                f.as_ref().is_some_and(|name| pictures.solid.contains(name) && pictures.get(name).is_some())
+            })
+        });
         for (face, name) in FACES.iter().zip(wanted.iter().flatten()) {
             let Some(name) = name else { continue };
             let Some(picture) = pictures.get(name) else { continue };
@@ -210,6 +227,7 @@ pub(crate) fn sync_skybox(
                 bevy::light::NotShadowCaster,
                 bevy::light::NotShadowReceiver,
                 NoFrustumCulling,
+                bevy::render::batching::NoAutomaticBatching,
             ));
         }
         shown.faces = wanted;
