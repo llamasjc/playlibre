@@ -84,18 +84,11 @@ fn follow(
     mut commands: Commands,
     cameras: Query<(Entity, &Camera, &GlobalTransform, Option<&SunRays>), With<CameraRig>>,
 ) {
-    let (look, clock, brightness) = {
+    let (look, day) = {
         let tree = engine.tree.borrow();
-        let lighting = tree.service(ClassKind::Lighting);
-        let read = |p| lighting.and_then(|l| tree.get_number(l, p)).map(|n| n as f32);
-        (
-            rays_look(&tree),
-            read(Property::ClockTime).unwrap_or(14.0),
-            read(Property::Brightness).unwrap_or(2.0),
-        )
+        (rays_look(&tree), crate::view::sky_now(&tree))
     };
-    let day = crate::view::sky_at(clock, brightness);
-    let sun = crate::view::sun_direction(clock);
+    let sun = day.sun;
     for (entity, camera, at, current) in &cameras {
         let wanted = look.and_then(|look| {
             let forward = at.forward().as_vec3();

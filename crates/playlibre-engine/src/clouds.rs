@@ -278,12 +278,7 @@ fn sync_clouds(
 ) {
     let (cover, sky) = {
         let tree = engine.tree.borrow();
-        let lighting = tree.service(ClassKind::Lighting);
-        let read = |p, d: f64| lighting.and_then(|l| tree.get_number(l, p)).unwrap_or(d) as f32;
-        (
-            cloud_cover(&tree),
-            crate::view::sky_at(read(Property::ClockTime, 14.0), read(Property::Brightness, 2.0)),
-        )
+        (cloud_cover(&tree), crate::view::sky_now(&tree))
     };
     let shown = cover.filter(|_| quality.as_ref().is_none_or(|q| q.clouds()));
     let Some(cover) = shown else {

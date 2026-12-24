@@ -2998,6 +2998,7 @@ pub struct DayLight {
     pub glow: f32,
     /// 1 in full daylight, 0 in full night.
     pub daylight: f32,
+    pub sun: Vec3,
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -3005,11 +3006,16 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+const LATITUDE: f32 = 41.733;
+const EARTH_TILT: f32 = 23.5;
+
 /// Which way the sun is at a time of day (hours, 0 to 24): up at 6,
-/// overhead at noon, down at 18. The moon is always opposite.
-pub fn sun_direction(clock: f32) -> Vec3 {
+/// highest at noon, down at 18, leaning over by the latitude (degrees).
+/// The moon is always opposite.
+pub fn sun_direction(clock: f32, latitude: f32) -> Vec3 {
     let angle = (clock - 6.0) / 12.0 * std::f32::consts::PI;
-    Vec3::new(angle.cos(), angle.sin(), 0.35).normalize()
+    let (lean, reach) = (latitude - EARTH_TILT).to_radians().sin_cos();
+    Vec3::new(angle.cos() * reach, angle.sin() * reach, lean)
 }
 
 /// The night sky straight up: a deep navy, never pure black.
@@ -3027,7 +3033,21 @@ const MOON_LUX: f32 = 1600.0;
 /// How the sky and the light look at a time of day (hours, 0 to 24) and
 /// brightness (Lighting.Brightness).
 pub fn sky_at(clock: f32, brightness: f32) -> DayLight {
-    let sun = sun_direction(clock);
+    sky_under(sun_direction(clock, LATITUDE), brightness)
+}
+
+pub fn sky_now(tree: &InstanceTree) -> DayLight {
+    let lighting = tree.service(ClassKind::Lighting);
+    let read = |p| lighting.and_then(|l| tree.get_number(l, p)).map(|n| n as f32);
+    let latitude = match lighting.map(|l| tree.get_extra(l, "GeographicLatitude")) {
+        Some(Ok(Some(playlibre_instance::PropertyValue::Number(n)))) => n as f32,
+        _ => LATITUDE,
+    };
+    let sun = sun_direction(read(Property::ClockTime).unwrap_or(14.0), latitude);
+    sky_under(sun, read(Property::Brightness).unwrap_or(2.0))
+}
+
+fn sky_under(sun: Vec3, brightness: f32) -> DayLight {
     let height = sun.y;
     // How far into the day: the sky brightens from a little before sunrise
     // and is fully bright once the sun is a quarter of the way up.
@@ -3062,6 +3082,7 @@ pub fn sky_at(clock: f32, brightness: f32) -> DayLight {
         horizon: rgb(horizon),
         glow: dusk,
         daylight,
+        sun,
     }
 }
 
@@ -3130,7 +3151,7 @@ fn update_lighting(
             number("ShadowSoftness").unwrap_or(USUAL_SOFTNESS),
         )
     };
-    let (clock, brightness, tint, exposure, fog, haze, streaming) = {
+    let (look, tint, exposure, fog, haze, streaming) = {
         let tree = engine.tree.borrow();
         let lighting = tree.service(ClassKind::Lighting);
         let atmosphere =
@@ -3138,8 +3159,7 @@ fn update_lighting(
         let read = |p| lighting.and_then(|l| tree.get_number(l, p)).map(|n| n as f32);
         let colour = |p| lighting.and_then(|l| tree.get_color(l, p));
         (
-            read(Property::ClockTime).unwrap_or(14.0),
-            read(Property::Brightness).unwrap_or(2.0),
+            sky_now(&tree),
             // Ambient lights everywhere at any hour; OutdoorAmbient lights the
             // outdoors and dims at night (see `night_ambient`).
             (
@@ -3169,7 +3189,6 @@ fn update_lighting(
             _ => None,
         })
         .fold(streaming, f32::min);
-    let look = sky_at(clock, brightness);
     let (dir, sun_colour) = (look.light_dir, look.light_colour);
     let sky = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight));
     // Exposure brightens (or darkens) everything, a stop at a time.
@@ -3220,7 +3239,7 @@ fn update_lighting(
         Some(air) => {
             // Looking away from the sun, the air takes on the Decay colour.
             let ahead = lenses.iter().next().map_or(Vec3::NEG_Z, |(_, eye)| *eye.forward());
-            let colour = air.towards(ahead, sun_direction(clock)).lit(look.daylight);
+            let colour = air.towards(ahead, look.sun).lit(look.daylight);
             // The farther Offset is up, the less of the sky far things take
             // on, so they stand out against it.
             let own = 0.5 + 0.5 * air.offset;

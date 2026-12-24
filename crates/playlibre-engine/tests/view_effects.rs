@@ -616,3 +616,18 @@ fn trails_keep_to_their_longest() {
     let (a, b) = trail_edges(V::ZERO, V::Y * 2.0, 1.0, V::X, Some(V::new(0.0, 10.0, 0.0)));
     assert!((a.y - 1.0).abs() < 1e-5 && (b.y - 1.0).abs() < 1e-5 && (a - b).length() > 1.99);
 }
+
+#[test]
+fn the_sun_leans_with_the_latitude() {
+    use playlibre_engine::view::sky_now;
+    let mut tree = InstanceTree::new();
+    let lighting = tree.service(ClassKind::Lighting).unwrap();
+    tree.set(lighting, Property::ClockTime, PropertyValue::Number(12.0)).unwrap();
+    let mut lean = |latitude: f64| {
+        tree.set_extra(lighting, "GeographicLatitude", Some(PropertyValue::Number(latitude))).unwrap();
+        sky_now(&tree).sun
+    };
+    assert!((lean(23.5).y - 1.0).abs() < 1e-4);
+    assert!((lean(0.0).z + 0.3987).abs() < 1e-3);
+    assert!(lean(60.0).z > 0.5);
+}

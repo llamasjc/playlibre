@@ -926,14 +926,11 @@ pub fn sky_look(tree: &InstanceTree) -> Option<SkyLook> {
     let lighting = tree.service(ClassKind::Lighting)?;
     let sky = tree.find_first_child_of_class(lighting, ClassKind::Sky).ok().flatten();
     let n = |p, d: f64| sky.and_then(|s| tree.get_number(s, p)).unwrap_or(d) as f32;
-    let clock = tree.get_number(lighting, Property::ClockTime).unwrap_or(14.0) as f32;
-    let brightness = tree.get_number(lighting, Property::Brightness).unwrap_or(2.0) as f32;
-    // The same path as the light in `view::sky_at`; the moon is opposite.
-    let sun_dir = crate::view::sun_direction(clock);
+    let colours = crate::view::sky_now(tree);
+    let sun_dir = colours.sun;
     let shown = sky.and_then(|s| tree.get_bool(s, Property::CelestialBodiesShown)) != Some(false);
     let up = |dir: Vec3, size: f32| (shown && dir.y > -0.1 && size > 0.0).then_some((dir, size.min(60.0)));
     let night = (1.0 - (sun_dir.y * 4.0 + 0.6)).clamp(0.0, 1.0);
-    let colours = crate::view::sky_at(clock, brightness);
     Some(SkyLook {
         sun: up(sun_dir, n(Property::SunAngularSize, 21.0)),
         moon: up(-sun_dir, n(Property::MoonAngularSize, 11.0)),
