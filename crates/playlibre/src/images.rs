@@ -143,6 +143,7 @@ pub fn texture_sampled(
     name: &str,
     pixelated: bool,
 ) -> Option<(egui::TextureId, egui::Vec2)> {
+    forget_drawn();
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -197,6 +198,14 @@ pub fn texture_sampled(
 thread_local! {
     /// Pictures scripts draw, uploaded: by name, the version uploaded and its texture.
     static DRAWN: RefCell<HashMap<String, (u64, egui::TextureHandle)>> = RefCell::new(HashMap::new());
+    static DRAWN_SEEN: Cell<u64> = const { Cell::new(0) };
+}
+
+fn forget_drawn() {
+    let changes = playlibre_script::drawn::changes();
+    if DRAWN_SEEN.replace(changes) != changes {
+        DRAWN.with_borrow_mut(|d| d.retain(|name, _| playlibre_script::drawn::image(name).is_some()));
+    }
 }
 
 /// A picture a script draws (an EditableImage), uploaded again when it changed.

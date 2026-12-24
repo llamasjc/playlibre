@@ -559,6 +559,7 @@ pub(crate) struct Host {
     /// Worked out sizes with a change event, and what they last were (see
     /// `lenient::sizes_changed`).
     pub(crate) sizes_heard: RefCell<Vec<crate::lenient::Heard>>,
+    pub(crate) drawn_keys: crate::drawn::Keys,
     /// Finished threads kept to run the next handler in.
     pub(crate) spare_threads: RefCell<Vec<Thread>>,
     pub(crate) debug: RefCell<Option<crate::debugger::Debugger>>,
@@ -3476,6 +3477,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         render_steps: Cell::new(false),
         drawn: Cell::new(false),
         sizes_heard: RefCell::new(Vec::new()),
+        drawn_keys: Default::default(),
         spare_threads: RefCell::new(Vec::new()),
         debug: RefCell::new(None),
         fast: Default::default(),

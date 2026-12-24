@@ -59,6 +59,30 @@ pub(crate) fn forget(key: &str) {
     }
 }
 
+/// The pictures one VM's scripts drew, gone when the VM is.
+#[derive(Default)]
+pub(crate) struct Keys(std::cell::RefCell<std::collections::HashSet<String>>);
+
+impl Keys {
+    pub(crate) fn store(&self, key: String, size: [usize; 2], rgba: Vec<u8>) {
+        store(&key, size, rgba);
+        self.0.borrow_mut().insert(key);
+    }
+
+    pub(crate) fn forget(&self, key: &str) {
+        forget(key);
+        self.0.borrow_mut().remove(key);
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        for key in self.0.get_mut().iter() {
+            forget(key);
+        }
+    }
+}
+
 pub type PictureLoader = fn(&str) -> Option<([usize; 2], Vec<u8>)>;
 pub type MeshLoader = fn(&str) -> Option<Vec<f32>>;
 

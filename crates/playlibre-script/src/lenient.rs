@@ -752,10 +752,11 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     // A script's drawn picture changed: hand its pixels to the renderer.
     layer.set(
         "editable_store",
-        lua.create_function(|_, (key, w, h, pixels): (String, usize, usize, Option<mlua::Buffer>)| {
+        lua.create_function(|lua, (key, w, h, pixels): (String, usize, usize, Option<mlua::Buffer>)| {
+            let drawn = &crate::bindings::host(lua).drawn_keys;
             match pixels {
-                Some(pixels) => crate::drawn::store(&key, [w, h], pixels.to_vec()),
-                None => crate::drawn::forget(&key),
+                Some(pixels) => drawn.store(key, [w, h], pixels.to_vec()),
+                None => drawn.forget(&key),
             }
             Ok(())
         })?,

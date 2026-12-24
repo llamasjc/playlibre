@@ -81,3 +81,24 @@ fn a_texture_shows_the_pixels_a_script_wrote() {
     assert_eq!(drawn.rgba, [0, 255, 0, 255]);
     assert_eq!(out[1].text, "true");
 }
+
+#[test]
+fn pictures_go_when_the_game_does() {
+    let rt = ScriptRuntime::new_with_tree(playlibre_instance::InstanceTree::new()).unwrap();
+    rt.run(
+        "Map",
+        r#"
+        local img = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(1, 1) })
+        img:WritePixelsBuffer(Vector2.zero, Vector2.new(1, 1), buffer.create(4))
+        local label = Instance.new("ImageLabel")
+        label.ImageContent = Content.fromObject(img)
+        print(label.Image)
+        "#,
+    )
+    .unwrap();
+    assert!(rt.step(0.1).is_empty());
+    let name = rt.take_output().remove(0).text;
+    assert!(playlibre_script::drawn::image(&name).is_some());
+    drop(rt);
+    assert!(playlibre_script::drawn::image(&name).is_none());
+}
