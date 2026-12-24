@@ -4155,6 +4155,106 @@ mod tests {
         );
     }
 
+    /// Plays a place file with no window for `GUI_SECONDS` (default 40) and
+    /// saves its player's screen GUI, drawn as the app draws it, as raw
+    /// RGBA (1280x720) to `GUI_SHOT`. `GUI_EDITS` changes the game's
+    /// scripts first, as `PP_EDITS` does for the place probe. Shows whether a
+    /// game's own GUI comes out, without a graphics card.
+    #[test]
+    #[ignore = "plays a whole place; run by hand"]
+    fn place_gui_picture() {
+        let (Some(place), Some(out)) = (std::env::var_os("GUI_PLACE"), std::env::var_os("GUI_SHOT")) else {
+            return;
+        };
+        let mut tree = crate::open::open(std::path::Path::new(&place)).expect("the place opens").tree;
+        let edits =
+            std::env::var_os("GUI_EDITS").map(|f| std::fs::read_to_string(f).unwrap()).unwrap_or_default();
+        for (old, new) in edits.lines().filter_map(|l| l.split_once(" ==> ")) {
+            let (old, new) = (old.replace("\\n", "\n"), new.replace("\\n", "\n"));
+            for id in tree.descendants(tree.root()).unwrap() {
+                let Some(source) = tree.get_string(id, Property::Source) else { continue };
+                if source.contains(old.as_str()) {
+                    let changed = source.replace(old.as_str(), &new);
+                    tree.set(id, Property::Source, PropertyValue::String(changed)).unwrap();
+                }
+            }
+        }
+        let seconds: f32 = std::env::var("GUI_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40.0);
+        let dt = 1.0 / 60.0;
+        // With GUI_JOIN, a host plays the place and the picture is of a
+        // second computer that joined it.
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(tree));
+        let (mut host, mut session) = if std::env::var_os("GUI_JOIN").is_some() {
+            let host =
+                playlibre_engine::PlaySession::host(shared, 0, None, true).expect("the place is hosted");
+            let address = format!("127.0.0.1:{}", host.host_address().unwrap().port());
+            let empty = std::rc::Rc::new(std::cell::RefCell::new(InstanceTree::new()));
+            let guest = playlibre_engine::PlaySession::join(empty, &address, "Guest").expect("it joins");
+            (Some(host), guest)
+        } else {
+            let mut solo = playlibre_engine::PlaySession::start(shared, true).expect("the place starts");
+            solo.load_characters_now();
+            (None, solo)
+        };
+        let began = std::time::Instant::now();
+        for i in 0..(seconds / dt) as usize {
+            if let Some(wait) = std::time::Duration::from_secs_f32(i as f32 * dt).checked_sub(began.elapsed())
+            {
+                std::thread::sleep(wait);
+            }
+            if let Some(host) = host.as_mut() {
+                host.step(dt, Default::default());
+                host.take_log();
+            }
+            session.step(dt, Default::default());
+            for line in session.take_log() {
+                println!("{}", line.text);
+            }
+        }
+        let shared = session.runtime().tree().clone();
+        let tree = shared.borrow();
+        let root = session.player_gui().expect("a player GUI");
+        let ctx = egui::Context::default();
+        let (w, h) = (1280usize, 720usize);
+        let mut textures = std::collections::HashMap::new();
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let mut boxes = TextBoxes::default();
+                draw(ui, &tree, root, ui.max_rect(), None, &mut boxes);
+                println!("{} GUI objects drawn", boxes.rects.len());
+            });
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = &delta.image;
+                    match delta.pos {
+                        None => {
+                            textures.insert(*id, (**img).clone());
+                        }
+                        Some([x, y]) => {
+                            let t: &mut egui::ColorImage = textures.get_mut(id).unwrap();
+                            for row in 0..img.size[1] {
+                                for col in 0..img.size[0] {
+                                    t.pixels[(y + row) * t.size[0] + x + col] =
+                                        img.pixels[row * img.size[0] + col];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            last = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+        let px = paint(&last, &textures, w, h);
+        let bytes: Vec<u8> =
+            px.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        std::fs::write(out, bytes).unwrap();
+    }
+
     /// Paints egui's triangles into an RGBA picture on the processor, so a
     /// GUI can be compared pixel for pixel without a graphics card.
     fn paint(

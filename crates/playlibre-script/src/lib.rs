@@ -456,6 +456,14 @@ impl ScriptRuntime {
         self.vms().iter().flat_map(|lua| bindings::held(lua, ids)).collect()
     }
 
+    /// Like [`held`](Self::held), for instances outside the game that were
+    /// never destroyed, which animations may still need too.
+    pub fn held_outside(&self, ids: &[InstanceId]) -> std::collections::HashSet<InstanceId> {
+        let mut held = self.held(ids);
+        held.extend(self.vms().iter().flat_map(|lua| bindings::held_outside(lua, ids)));
+        held
+    }
+
     /// Runs source code as a new script. Signal handlers it connects stay
     /// alive, and if it calls `task.wait` it continues during later steps.
     /// Errors raised before its first wait are returned here; later ones

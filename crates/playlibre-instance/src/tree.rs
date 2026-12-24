@@ -1206,6 +1206,41 @@ impl InstanceTree {
             .map(|(slot, index)| InstanceId { index: index as u32, generation: slot.generation })
     }
 
+    /// Instances outside the game that were not destroyed (nothing is their
+    /// parent), in some of the tree's [`len_slots`](Self::len_slots) places.
+    pub fn loose_in(&self, places: std::ops::Range<usize>) -> impl Iterator<Item = InstanceId> + '_ {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        self.slots[start..end]
+            .iter()
+            .zip(start..)
+            .map(|(slot, index)| (slot, InstanceId { index: index as u32, generation: slot.generation }))
+            .filter(|(slot, id)| {
+                *id != self.root && slot.data.as_ref().is_some_and(|d| d.parent.is_none() && !d.destroyed)
+            })
+            .map(|(_, id)| id)
+    }
+
+    /// Calls `visit` with every instance in some of the tree's places that
+    /// names another in a property (a weld its parts), and the one it names.
+    pub fn visit_refs_in(
+        &self,
+        places: std::ops::Range<usize>,
+        mut visit: impl FnMut(InstanceId, InstanceId),
+    ) {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        for (slot, index) in self.slots[start..end].iter().zip(start..) {
+            let Some(data) = slot.data.as_ref() else { continue };
+            let extras = data.rare().extras.iter().map(|(_, value)| value);
+            for value in data.props.iter().chain(extras) {
+                if let PropertyValue::Ref(Some(target)) = value {
+                    visit(InstanceId { index: index as u32, generation: slot.generation }, *target);
+                }
+            }
+        }
+    }
+
     /// How many places for instances the tree has, taken or free.
     pub fn len_slots(&self) -> usize {
         self.slots.len()

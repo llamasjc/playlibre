@@ -48,6 +48,7 @@ pub mod labels;
 mod lane;
 #[cfg(feature = "view")]
 mod light_shaders;
+mod lost;
 pub mod mesh_files;
 pub mod movers;
 #[cfg(feature = "view")]
@@ -112,6 +113,7 @@ pub mod weld;
 pub mod wind;
 
 pub use character::{Character, CharacterInput};
+pub use net::{SharedInstance, SharedValue};
 pub use session::{Blast, FrameTimes, LogEntry, LogLevel, PlaySession};
 
 /// `x` held between `lo` and `hi`, never panicking as `clamp` does: limits

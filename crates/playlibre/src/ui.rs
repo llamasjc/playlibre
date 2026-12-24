@@ -978,6 +978,14 @@ pub fn editor_ui(
     if let Some(captions) = captions {
         crate::game_menu::captions(&ctx, central, captions);
     }
+    let trouble = net_trouble(engine, editor);
+    // While the game comes back after a drop, the loading screen follows
+    // the new connection.
+    let progress = engine
+        .rejoining
+        .as_ref()
+        .and_then(PlaySession::joining)
+        .or_else(|| engine.session.as_ref().and_then(PlaySession::joining));
     if editor.player_mode {
         game_menu(&ctx, editor, engine.session.as_ref(), central, &mut actions, quality.as_mut());
         if let Some(session) = engine.session.as_mut().filter(|_| !editor.paused) {
@@ -1003,7 +1011,8 @@ pub fn editor_ui(
         Some(session) if editor.loading.active() => {
             let filling = playlibre_engine::view::VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
             let view = full_bleed(central, ctx.content_rect(), ctx.viewport_rect());
-            if editor.loading.show(&ctx, view, now, session.joining(), filling) {
+            let line = trouble.as_ref().map(NetTrouble::loading_line);
+            if editor.loading.show(&ctx, view, now, progress, filling, line) {
                 editor.loading.stop();
                 actions.push(Action::Stop);
             }
@@ -1013,6 +1022,14 @@ pub fn editor_ui(
         }
         Some(_) => {}
         None => editor.loading.stop(),
+    }
+    // Over the game, not tucked away in the menu: it's the player's
+    // network, and they should see so.
+    if editor.player_mode
+        && !editor.loading.covering()
+        && let Some(trouble) = &trouble
+    {
+        connection_banner(&ctx, editor, trouble, central, &mut actions);
     }
     playlibre_engine::view::LOADING_SCREEN
         .store(editor.loading.hides_world(), std::sync::atomic::Ordering::Relaxed);
@@ -1712,14 +1729,17 @@ fn session_status(
                 Some(Tunnel::Join(tunnel)) => Some(tunnel),
                 _ => None,
             };
-            if let Some(error) = tunnel.and_then(|t| t.error()) {
-                theme::status(ui, theme::RED, "Could not reach the host").on_hover_text(&error);
-                crate::report::button(ui, &format!("Could not reach the host: {error}"));
-            } else if session.disconnected() && session.can_reconnect() {
+            if session.disconnected() && session.can_reconnect() {
+                // Said the same way as over the game: it's the player's network.
                 if editor.rejoin.tries < REJOIN_TRIES {
-                    theme::status(ui, theme::AMBER, "Connection lost · trying to reconnect…");
+                    theme::status(ui, theme::AMBER, "Your connection dropped · reconnecting…");
+                } else if editor.rejoin.ever_in {
+                    theme::status(ui, theme::RED, "Your connection dropped");
                 } else {
-                    theme::status(ui, theme::RED, "Connection lost");
+                    theme::status(ui, theme::RED, "Couldn't connect to the game");
+                }
+                if let Some(error) = tunnel.and_then(|t| t.error()) {
+                    ui.label(RichText::new(icon::INFO).color(theme::MUTED)).on_hover_text(&error);
                 }
                 if ui.button(t("Reconnect")).clicked() {
                     actions.push(Action::Reconnect);
@@ -4450,20 +4470,164 @@ pub(crate) fn data_path(editor: &Editor) -> PathBuf {
 
 /// Ends the play session, if there is one: the player leaves, then saved
 /// data is written. Returns whether a session was running.
-/// How many times a joined game whose connection dropped tries to come
-/// back by itself (a second apart, then 2, 4, 8 and 16), before it waits
-/// for the Reconnect button.
+/// After this many tries to bring back a dropped game, the screen says it
+/// is still trying, and tries come [`REJOIN_WAIT_MOST`] seconds apart.
 const REJOIN_TRIES: u32 = 5;
+/// The longest wait between tries (they start a second apart and double).
+const REJOIN_WAIT_MOST: u64 = 10;
+/// How long the host may say nothing before the player is told their
+/// connection is weak (it says something every second while all is well).
+const WEAK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What is wrong with the player's connection to a joined game, if
+/// anything: shown over the game and on the loading screen, so players
+/// see it is their network (and what to do) instead of an empty sky.
+enum NetTrouble {
+    /// Connected, but the host has gone quiet for a few seconds.
+    Weak,
+    /// The connection dropped; the game is coming back by itself.
+    Dropped { tries: u32 },
+    /// It never got in, and the tries so far didn't reach the game.
+    Unreachable,
+}
+
+impl NetTrouble {
+    fn loading_line(&self) -> &'static str {
+        match self {
+            NetTrouble::Weak => t("Your connection is weak · still loading…"),
+            NetTrouble::Dropped { .. } => t("Your connection dropped · reconnecting…"),
+            NetTrouble::Unreachable => t("Couldn't connect to the game. Check your Wi-Fi or mobile data."),
+        }
+    }
+}
+
+fn net_trouble(engine: &EngineState, editor: &Editor) -> Option<NetTrouble> {
+    let session = engine.session.as_ref().filter(|s| s.is_joined())?;
+    if session.disconnected() {
+        if !session.can_reconnect() {
+            // Ended, removed, turned away or another version: said elsewhere.
+            return None;
+        }
+        let tries = editor.rejoin.tries;
+        if !editor.rejoin.ever_in && tries >= REJOIN_TRIES {
+            return Some(NetTrouble::Unreachable);
+        }
+        return Some(NetTrouble::Dropped { tries });
+    }
+    session.host_quiet().filter(|q| *q >= WEAK_AFTER).map(|_| NetTrouble::Weak)
+}
+
+/// The card over the game that says what the player's connection is doing,
+/// with Reconnect and Leave once it has dropped. The world stays behind it
+/// as it was.
+fn connection_banner(
+    ctx: &egui::Context,
+    editor: &Editor,
+    trouble: &NetTrouble,
+    view: egui::Rect,
+    actions: &mut Vec<Action>,
+) {
+    let touch = editor.touch.seen;
+    let top = under_top_bar(view, touch);
+    let width = (view.width() - 32.0).min(440.0);
+    egui::Area::new("connection-banner".into())
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+        .show(ctx, |ui| {
+            theme::panel().show(ui, |ui| {
+                ui.set_width(width);
+                let (glyph, title, line) = match trouble {
+                    NetTrouble::Weak => (
+                        icon::WIFI_LOW,
+                        t("Your connection is weak"),
+                        t("Waiting for the game… Check your Wi-Fi or mobile data."),
+                    ),
+                    NetTrouble::Dropped { tries } if *tries < REJOIN_TRIES => (
+                        icon::WIFI_SLASH,
+                        t("Your connection dropped"),
+                        t("Check your Wi-Fi or mobile data. Reconnecting…"),
+                    ),
+                    NetTrouble::Dropped { .. } => (
+                        icon::WIFI_SLASH,
+                        t("Your connection dropped"),
+                        t("Check your Wi-Fi or mobile data. Still trying to reconnect…"),
+                    ),
+                    NetTrouble::Unreachable => (
+                        icon::WIFI_SLASH,
+                        t("Couldn't connect to the game"),
+                        t("Check your Wi-Fi or mobile data, then try again."),
+                    ),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(glyph).size(22.0).color(theme::AMBER));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title).strong().size(16.0).color(theme::HEADING));
+                        ui.label(RichText::new(line).color(theme::TEXT));
+                    });
+                });
+                if matches!(trouble, NetTrouble::Weak) {
+                    return;
+                }
+                ui.add_space(8.0);
+                let height = if touch { 44.0 } else { 32.0 };
+                ui.columns(2, |c| {
+                    if theme::wide_button(&mut c[0], theme::Kind::Plain, icon::SIGN_OUT, t("Leave"), height)
+                        .clicked()
+                    {
+                        actions.push(Action::Stop);
+                    }
+                    if theme::wide_button(
+                        &mut c[1],
+                        theme::Kind::Primary,
+                        icon::ARROW_CLOCKWISE,
+                        t("Reconnect"),
+                        height,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Reconnect);
+                    }
+                });
+            });
+        });
+}
 
 /// Brings a joined game whose connection dropped (Wi-Fi that blinked, a
-/// computer that slept) back by itself when the host answers again.
+/// computer that slept, a phone between towers) back by itself, trying
+/// until the player leaves. Each try joins into a world of its own while
+/// the old one stays on screen, and takes its place once it has arrived
+/// (see [`EngineState::take_over_rejoin`]).
 fn rejoin_tick(engine: &mut EngineState, editor: &mut Editor) {
     let Some(session) = engine.session.as_ref() else {
         editor.rejoin = Default::default();
+        engine.rejoining = None;
         return;
     };
+    if session.arrived() {
+        editor.rejoin.ever_in = true;
+    }
+    if let Some(fresh) = &engine.rejoining {
+        if !fresh.disconnected() {
+            return;
+        }
+        // That try dropped too (its log lines have gone to the Output).
+        let Some(fresh) = engine.rejoining.take() else { return };
+        if fresh.can_reconnect() {
+            editor.rejoin.tries += 1;
+        } else {
+            // The game itself said no (it ended, is full, or runs another
+            // version): show that rather than keep trying.
+            if let Some(mut old) = engine.session.take() {
+                old.stop();
+                engine.log.extend(old.take_log());
+            }
+            engine.tree = fresh.runtime().tree().clone();
+            engine.session = Some(fresh);
+        }
+        return;
+    }
     if !session.can_reconnect() {
-        if session.character().is_some() {
+        if session.arrived() {
             // Back in and playing: the next drop starts counting again.
             editor.rejoin.tries = 0;
         }
@@ -4472,16 +4636,12 @@ fn rejoin_tick(engine: &mut EngineState, editor: &mut Editor) {
         return;
     }
     let rejoin = &mut editor.rejoin;
-    if rejoin.tries >= REJOIN_TRIES {
-        return;
-    }
     let now = std::time::Instant::now();
     if let Some(probe) = &rejoin.probe {
         match probe.try_recv() {
             Ok(true) => {
                 rejoin.probe = None;
-                rejoin.tries += 1;
-                rejoin_now(engine);
+                start_rejoin(engine, editor);
             }
             Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 rejoin.probe = None;
@@ -4491,16 +4651,26 @@ fn rejoin_tick(engine: &mut EngineState, editor: &mut Editor) {
         }
         return;
     }
-    let next = *rejoin.next.get_or_insert(now + std::time::Duration::from_secs(1 << rejoin.tries.min(4)));
+    let wait = (1u64 << rejoin.tries.min(4)).min(REJOIN_WAIT_MOST);
+    let next = *rejoin.next.get_or_insert(now + std::time::Duration::from_secs(wait));
     if now < next {
         return;
     }
     rejoin.next = None;
     let Some(address) = session.joined_address() else { return };
+    use std::net::ToSocketAddrs;
+    let target = address.to_socket_addrs().ok().and_then(|mut a| a.next());
+    if target.is_some_and(|a| a.ip().is_loopback()) {
+        // A join code's tunnel on this computer: always there, and it finds
+        // the host again itself. Knocking on it would start a connection.
+        start_rejoin(engine, editor);
+        return;
+    }
+    // See whether the host answers first, away from the game's thread, so
+    // a network that is down doesn't freeze the picture.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        use std::net::ToSocketAddrs;
-        let up = address.to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
+        let up = target.is_some_and(|a| {
             std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok()
         });
         let _ = tx.send(up);
@@ -4508,15 +4678,22 @@ fn rejoin_tick(engine: &mut EngineState, editor: &mut Editor) {
     rejoin.probe = Some(rx);
 }
 
-/// Joins the game whose connection dropped again, as the same player.
-fn rejoin_now(engine: &mut EngineState) {
-    let Some(session) = engine.session.as_mut() else { return };
-    if !session.can_reconnect() {
+/// Starts joining the game whose connection dropped again, as the same
+/// player, beside the world on screen.
+fn start_rejoin(engine: &mut EngineState, editor: &mut Editor) {
+    let Some(session) = engine.session.as_ref() else { return };
+    if !session.can_reconnect() || engine.rejoining.is_some() {
         return;
     }
-    match session.reconnect() {
-        Ok(()) => log(engine, LogLevel::Info, "Reconnecting to the game…"),
-        Err(e) => log(engine, LogLevel::Warn, format!("Could not reconnect: {e}")),
+    match session.rejoin() {
+        Ok(fresh) => {
+            engine.rejoining = Some(fresh);
+            log(engine, LogLevel::Info, "Reconnecting to the game…");
+        }
+        Err(e) => {
+            editor.rejoin.tries += 1;
+            log(engine, LogLevel::Warn, format!("Could not reconnect: {e}"));
+        }
     }
 }
 
@@ -4591,6 +4768,8 @@ fn replay_bar(ctx: &egui::Context, session: &mut PlaySession, view: egui::Rect, 
         });
 }
 
+/// Ends the play session, if there is one: the player leaves, then saved
+/// data is written. Returns whether a session was running.
 pub(crate) fn end_session(engine: &mut EngineState, editor: &mut Editor) -> bool {
     let Some(mut session) = engine.session.take() else { return false };
     engine.tree = session.runtime().tree().clone();
@@ -5616,8 +5795,12 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             }
         }
         Action::Reconnect => {
-            editor.rejoin = Default::default();
-            rejoin_now(engine);
+            // Now, instead of at the next try; a try already under way
+            // starts over.
+            let ever_in = editor.rejoin.ever_in;
+            editor.rejoin = crate::Rejoin { ever_in, ..Default::default() };
+            engine.rejoining = None;
+            start_rejoin(engine, editor);
         }
         Action::SaveReplay => {
             let Some(recording) = engine.session.as_ref().and_then(PlaySession::recording) else { return };

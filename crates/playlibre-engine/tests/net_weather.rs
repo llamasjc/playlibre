@@ -654,3 +654,99 @@ fn a_slow_connection_stays_quick_to_answer_while_much_moves() {
     }
     assert!(asked.elapsed() < Duration::from_secs(3), "answered after {:?}", asked.elapsed());
 }
+
+#[test]
+fn a_message_longer_than_one_steps_reading_arrives_over_a_slow_connection() {
+    // Text that doesn't compress, in one part of the world: more than a
+    // joining computer takes in at once, and coming a little at a time.
+    let mut tree = game();
+    let storage = tree.service(ClassKind::ReplicatedStorage).unwrap();
+    let long = add(&mut tree, ClassKind::StringValue, storage, "Long");
+    let mut seed = 7u64;
+    let text: String = (0..3_000_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            char::from(b'0' + (seed >> 40) as u8 % 75)
+        })
+        .collect();
+    tree.set(long, Property::StringValue, PropertyValue::String(text.clone())).unwrap();
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let slow = Weather { bandwidth: Some(1_000_000), ..Weather::CLEAR };
+    let proxy = Proxy::start(host_addr(&host), slow, 12);
+    let mut guests = vec![join(&proxy.address(), "Patient")];
+    wait_for(&mut host, &mut guests, 30.0, "the player to join", |_, g| joined(g));
+    let t = guests[0].runtime().tree().borrow();
+    let storage = t.service(ClassKind::ReplicatedStorage).unwrap();
+    let long = t.find_first_child(storage, "Long").unwrap().expect("the text is there");
+    assert!(t.get_string(long, Property::StringValue) == Some(text), "the text came through changed");
+}
+
+#[test]
+fn links_find_what_comes_later_or_goes_and_comes_back() {
+    let mut host = host_game();
+    let mut guests = vec![join(&host_addr(&host).to_string(), "Linker")];
+    wait_for(&mut host, &mut guests, 20.0, "the player to join", |_, g| joined(g));
+    let points = |g: &PlaySession, name: &str| {
+        let t = g.runtime().tree().borrow();
+        let link = t.find_first_child(t.workspace(), name).unwrap()?;
+        let to = t.get_ref(link, Property::ObjectValue)?;
+        (!t.is_destroyed(to).unwrap_or(true)).then(|| t.name(to).unwrap().to_owned())
+    };
+    // One points at something not in the world yet, the other at
+    // something that leaves it for a while.
+    host.runtime()
+        .run(
+            "link",
+            r#"
+            _G.Late = Instance.new("Part")
+            _G.Late.Name = "Late"
+            _G.Away = Instance.new("Part")
+            _G.Away.Name = "Away"
+            _G.Away.Parent = workspace
+            for name, to in { ToLate = _G.Late, ToAway = _G.Away } do
+                local v = Instance.new("ObjectValue")
+                v.Name = name
+                v.Value = to
+                v.Parent = workspace
+            end
+            "#,
+        )
+        .unwrap();
+    wait_for(&mut host, &mut guests, 10.0, "the links", |_, g| points(&g[0], "ToAway").is_some());
+    assert_eq!(points(&guests[0], "ToLate"), None);
+    host.runtime().run("move", "_G.Late.Parent = workspace _G.Away.Parent = nil").unwrap();
+    wait_for(&mut host, &mut guests, 10.0, "the late part", |_, g| {
+        points(&g[0], "ToLate").as_deref() == Some("Late")
+    });
+    assert_eq!(points(&guests[0], "ToAway"), None);
+    host.runtime().run("back", "_G.Away.Parent = workspace").unwrap();
+    wait_for(&mut host, &mut guests, 10.0, "the part that came back", |_, g| {
+        points(&g[0], "ToAway").as_deref() == Some("Away")
+    });
+}
+
+#[test]
+fn a_seat_is_free_again_when_whoever_sat_in_it_leaves() {
+    let mut tree = game();
+    let ws = tree.workspace();
+    let seat = add(&mut tree, ClassKind::Seat, ws, "Seat");
+    tree.set(seat, Property::Position, PropertyValue::Vec3(Vec3::new(30.0, 0.5, 0.0))).unwrap();
+    tree.set(seat, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let sits = |h: &PlaySession, name: &str| {
+        let t = h.runtime().tree().borrow();
+        let sitting = t.get_ref(seat, Property::Occupant)?;
+        let model = t.parent(sitting).ok().flatten()?;
+        Some(t.name(model) == Ok(name))
+    };
+    for name in ["First", "Second"] {
+        let mut guests = vec![join(&host_addr(&host).to_string(), name)];
+        wait_for(&mut host, &mut guests, 20.0, "the player to join", |_, g| joined(g));
+        host.runtime().run("sit", &format!("workspace.Seat:Sit(workspace.{name}.Humanoid)")).unwrap();
+        wait_for(&mut host, &mut guests, 5.0, "the player to sit down", |h, _| sits(h, name) == Some(true));
+        drop(guests);
+        wait_for(&mut host, &mut [], 5.0, "the player to leave", |h, _| h.joined_count() == 0);
+        let left = host.runtime().tree().borrow().get_ref(seat, Property::Occupant);
+        assert_eq!(left, None, "the seat is still taken by {name}, who left");
+    }
+}

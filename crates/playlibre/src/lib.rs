@@ -37,6 +37,7 @@ mod browse_feel;
 mod buy_credits;
 #[cfg(feature = "app")]
 mod command;
+mod crowd_test;
 #[cfg(feature = "app")]
 mod debugging;
 #[cfg(feature = "app")]
@@ -253,6 +254,9 @@ pub struct Rejoin {
     pub tries: u32,
     pub next: Option<std::time::Instant>,
     pub probe: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Whether this game was ever fully joined: a game that never got in
+    /// says it couldn't connect, one that did says its connection dropped.
+    pub ever_in: bool,
 }
 
 #[cfg(feature = "app")]
@@ -1229,6 +1233,14 @@ fn stop_on_exit(
     if exits.read().next().is_some() {
         ui::keep_work_on_exit(&engine, &editor);
         ui::end_session(&mut engine, &mut editor);
+        // Leaving tells the host; the tunnel gets a moment to carry that
+        // and hang up before the app is gone, so the player leaves the
+        // game now and isn't left standing in it.
+        for tunnel in [editor.tunnel.take(), editor.edit_tunnel.take()].into_iter().flatten() {
+            if let Tunnel::Join(tunnel) = tunnel {
+                tunnel.close(std::time::Duration::from_millis(1500));
+            }
+        }
     }
 }
 

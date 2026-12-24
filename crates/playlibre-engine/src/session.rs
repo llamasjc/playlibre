@@ -399,6 +399,9 @@ pub struct PlaySession {
     tidied_to: usize,
     pub(crate) changes: Vec<playlibre_instance::Change>,
     doomed: Vec<InstanceId>,
+    /// What scripts took out of the game and may have lost (see
+    /// [`crate::lost`]).
+    pub(crate) lost: crate::lost::Lost,
     graphics_level: Option<Option<u8>>,
     /// Explosions still being drawn: where, how big, and how long ago.
     pub(crate) blasts: Vec<Blast>,
@@ -490,6 +493,7 @@ impl PlaySession {
             tidied_to: 0,
             changes: Vec::new(),
             doomed: Vec::new(),
+            lost: Default::default(),
             graphics_level: None,
             blasts: Vec::new(),
             breaking: Default::default(),
@@ -639,9 +643,11 @@ impl PlaySession {
         let Some(index) = self.avatar_of(player).or(Some(index)).filter(|i| *i < self.avatars.len()) else {
             return;
         };
-        let avatar = self.avatars.remove(index);
+        let mut avatar = self.avatars.remove(index);
         let mut tree = self.runtime.tree().borrow_mut();
         if let Some(c) = avatar.character {
+            // Out of their seat first, or it would stay taken for good.
+            avatar.seating.stand(&mut tree, c);
             let _ = tree.destroy(c.model);
         }
         let _ = tree.destroy(player);
@@ -2236,6 +2242,7 @@ impl PlaySession {
     pub fn free_unused_now(&mut self) {
         self.runtime.collect_garbage();
         self.doomed.clear();
+        self.destroy_lost_now();
         let doomed = self.runtime.tree().borrow().destroyed();
         self.free(doomed);
     }
@@ -2259,10 +2266,16 @@ impl PlaySession {
             let from = if step == 0 { 0 } else { self.tidied_to };
             self.tidied_to = from + tree.len_slots().div_ceil(TIDY_SPREAD as usize);
             self.doomed.extend(tree.destroyed_in(from..self.tidied_to));
-        } else if step >= TIDY_EVERY - TIDY_SPREAD && !self.doomed.is_empty() {
-            let share = self.doomed.len().div_ceil((TIDY_EVERY - step) as usize);
-            let share = self.doomed.split_off(self.doomed.len() - share);
-            self.free(share);
+            self.lost.look(&tree, from..self.tidied_to);
+        } else if step >= TIDY_EVERY - TIDY_SPREAD {
+            if !self.doomed.is_empty() {
+                let share = self.doomed.len().div_ceil((TIDY_EVERY - step) as usize);
+                let share = self.doomed.split_off(self.doomed.len() - share);
+                self.free(share);
+            }
+            self.destroy_lost(TIDY_EVERY - step);
+        } else {
+            self.sift_lost(step - TIDY_SPREAD, TIDY_EVERY - 2 * TIDY_SPREAD);
         }
     }
 

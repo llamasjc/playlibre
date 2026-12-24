@@ -27,6 +27,11 @@ pub struct EngineState {
     pub log: Vec<LogEntry>,
     /// Particle bursts waiting to be sent out by the renderer.
     pub emits: Vec<(InstanceId, u32)>,
+    /// A joined game coming back after its connection dropped (see
+    /// [`PlaySession::rejoin`]): stepped out of sight while `session` keeps
+    /// showing the world as it was, then put in its place once it has
+    /// arrived.
+    pub rejoining: Option<PlaySession>,
 }
 
 impl EngineState {
@@ -36,11 +41,29 @@ impl EngineState {
             session: None,
             log: Vec::new(),
             emits: Vec::new(),
+            rejoining: None,
         }
     }
 
     pub fn is_playing(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Once the game in [`rejoining`](Self::rejoining) has its world and
+    /// the player in it, shows it instead of the session whose connection
+    /// dropped. Returns whether it did.
+    pub fn take_over_rejoin(&mut self) -> bool {
+        if !self.rejoining.as_ref().is_some_and(PlaySession::arrived) {
+            return false;
+        }
+        let Some(fresh) = self.rejoining.take() else { return false };
+        if let Some(mut old) = self.session.take() {
+            old.stop();
+            self.log.extend(old.take_log());
+        }
+        self.tree = fresh.runtime().tree().clone();
+        self.session = Some(fresh);
+        true
     }
 }
 
@@ -770,6 +793,19 @@ pub(crate) fn step_engine(engine: &mut EngineState, dt: f32, input: CharacterInp
     if !std::rc::Rc::ptr_eq(&engine.tree, &shown) {
         engine.tree = shown;
     }
+    if let Some(fresh) = engine.rejoining.as_mut() {
+        // Out of sight, and with nobody steering it yet.
+        let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fresh.step(dt, CharacterInput::default())
+        }));
+        if stepped.is_err() {
+            engine.rejoining = None;
+        } else {
+            engine.log.extend(fresh.take_log());
+            fresh.take_emits();
+        }
+    }
+    engine.take_over_rejoin();
     took
 }
 

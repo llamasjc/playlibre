@@ -17,7 +17,7 @@ use crate::server::Flags;
 const DT: f32 = 1.0 / 60.0;
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(args, &["--net", "--seconds"])?;
+    let flags = Flags::parse(args, &["--net", "--seconds", "--players", "--seed"])?;
     let game =
         flags.rest.first().ok_or("usage: playlibre test <game> [--join] [--net <weather>] [--seconds n]")?;
     let net = flags.get("--net").map(Weather::parse).transpose()?;
@@ -31,6 +31,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let loaded = began.elapsed();
     let check = Check::for_game(&tree);
     check.prepare(&mut tree);
+    if let Some(players) = flags.get("--players") {
+        let players = players.parse().map_err(|_| format!("--players needs a number, not {players}"))?;
+        let seed = match flags.get("--seed") {
+            Some(s) => s.parse().map_err(|_| format!("--seed needs a number, not {s}"))?,
+            None => 1,
+        };
+        println!("{game}: {players} pretend players for {seconds:.0} s, seed {seed}");
+        let options = crate::crowd_test::Options {
+            players,
+            seconds,
+            weather: net,
+            trouble: !flags.has("--steady"),
+            seed,
+        };
+        let failed = crate::crowd_test::run(tree, &options)?;
+        println!("{}", if failed { "failed" } else { "passed" });
+        return if failed { Err("the test failed".into()) } else { Ok(()) };
+    }
     let weather = net.unwrap_or(Weather::CLEAR);
     let mut how = format!("{game}: {}", if join { "joined" } else { "solo" });
     if net.is_some() {
