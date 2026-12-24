@@ -2636,10 +2636,10 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether automatic draws every pixel: always, on a computer with a
-    /// graphics card.
+    /// Whether automatic draws every pixel: on a computer with a graphics
+    /// card that isn't slow.
     fn every_pixel(&self) -> bool {
-        self.auto && !self.phone && !self.software
+        self.auto && !self.phone && !self.software && !self.weak
     }
 
     /// On a phone or tablet, how many pixels the 3D view draws for each
@@ -6245,7 +6245,7 @@ mod tests {
         }
         let mut weak = GraphicsQuality::default();
         weak.weak_card();
-        assert_eq!(weak.render_share(), 1.0);
+        assert_eq!(weak.render_share(), 0.8);
         assert_eq!(GraphicsQuality::new(false, 1).render_share(), 0.5);
         let mut cpu = GraphicsQuality::default();
         cpu.software();
