@@ -507,6 +507,11 @@ impl ScriptRuntime {
         held
     }
 
+    /// Lets go of what is kept about instances freed from the tree.
+    pub fn freed(&self, ids: &[InstanceId]) {
+        lanes::forget_actors(&self.lua, ids);
+    }
+
     /// Runs source code as a new script. Signal handlers it connects stay
     /// alive, and if it calls `task.wait` it continues during later steps.
     /// Errors raised before its first wait are returned here; later ones

@@ -126,6 +126,13 @@ pub enum LogLevel {
 
 /// The most `PlayLocalSound` copies kept waiting to be played.
 const MOST_LOCAL_SOUNDS: usize = 64;
+const MOST_SOUND_RESTARTS: usize = 1024;
+pub(crate) const MOST_EMITS: usize = 4096;
+
+pub(crate) fn keep_newest<T>(list: &mut Vec<T>, most: usize) {
+    let extra = list.len().saturating_sub(most);
+    list.drain(..extra);
+}
 
 /// A line for the output panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -2448,9 +2455,11 @@ impl PlaySession {
         let held = self.runtime.held(&doomed);
         doomed.retain(|id| !held.contains(id));
         self.runtime.tree().borrow_mut().purge(&doomed);
+        self.runtime.freed(&doomed);
         for id in &doomed {
             self.exploded.remove(id);
             self.died.remove(id);
+            self.npcs.forget(*id);
         }
         self.tidy_link(&doomed);
     }
@@ -2610,11 +2619,11 @@ impl PlaySession {
                 }
             }
             self.emits.extend(self.runtime.take_emit_requests());
+            keep_newest(&mut self.emits, MOST_EMITS);
             self.sound_restarts.extend(self.runtime.take_sound_restarts());
+            keep_newest(&mut self.sound_restarts, MOST_SOUND_RESTARTS);
             self.local_sounds.extend(self.runtime.take_local_sounds());
-            // Nothing takes them where nobody listens (a server on its own).
-            let extra = self.local_sounds.len().saturating_sub(MOST_LOCAL_SOUNDS);
-            self.local_sounds.drain(..extra);
+            keep_newest(&mut self.local_sounds, MOST_LOCAL_SOUNDS);
             for (seat, humanoid) in self.runtime.take_sit_requests() {
                 for avatar in &mut self.avatars {
                     if let Some(c) = avatar.character.filter(|c| c.humanoid == humanoid && !c.is_dead(&tree))

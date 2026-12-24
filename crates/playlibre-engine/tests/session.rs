@@ -1245,6 +1245,55 @@ fn using_a_tool_swings_the_arm() {
 }
 
 #[test]
+fn a_server_nobody_watches_does_not_pile_things_up() {
+    let mut tree = world();
+    script(
+        &mut tree,
+        "Busy",
+        r#"
+        local holder = Instance.new("Part")
+        holder.Anchored = true
+        local sparks = Instance.new("ParticleEmitter")
+        sparks.Enabled = false
+        sparks.Parent = holder
+        local hit = Instance.new("Sound")
+        hit.SoundId = "playlibre://chime"
+        hit.Parent = holder
+        holder.Parent = workspace
+        game:GetService("RunService").Heartbeat:Connect(function()
+            for i = 1, 60 do
+                sparks:Emit(1)
+                hit:Play()
+            end
+            local npc = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Anchored = true
+            root.Parent = npc
+            local humanoid = Instance.new("Humanoid")
+            humanoid.Parent = npc
+            npc.Parent = workspace
+            humanoid.Health = 0
+            task.delay(0.1, function() npc:Destroy() end)
+        end)
+        "#,
+    );
+    let mut session = start_on(tree, false).unwrap();
+    let mut most = 0;
+    for i in 0..1200 {
+        session.step(DT, CharacterInput::default());
+        if i == 599 {
+            session.free_unused_now();
+            most = session.bookkeeping_len();
+        }
+    }
+    session.free_unused_now();
+    assert!(session.bookkeeping_len() < most + 50, "{most} -> {}", session.bookkeeping_len());
+    assert!(session.take_emits().len() <= 4096);
+    assert!(session.take_sound_restarts().len() <= 1024);
+}
+
+#[test]
 fn characters_sound_when_they_jump() {
     let mut session = start_on(world(), true).unwrap();
     let shared = session.runtime().tree().clone();

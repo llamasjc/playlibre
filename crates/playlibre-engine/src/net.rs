@@ -4705,7 +4705,7 @@ impl PlaySession {
     /// world itself (what was sent, ids matched up, effects seen): for
     /// checking that a long game doesn't keep growing.
     pub fn bookkeeping_len(&self) -> usize {
-        let own = self.exploded.len() + self.died.len();
+        let own = self.exploded.len() + self.died.len() + self.npcs.dead_len();
         own + match &self.link {
             Link::Alone => 0,
             Link::Host(host) => {
@@ -6227,6 +6227,7 @@ impl PlaySession {
             b.age < crate::session::BLAST_TIME
         });
         self.emits.extend(self.runtime.take_emit_requests());
+        crate::session::keep_newest(&mut self.emits, crate::session::MOST_EMITS);
 
         let t = &mut self.frame_times;
         t.frames += 1;

@@ -315,6 +315,16 @@ pub(crate) fn held(main: &Lua, ids: &[InstanceId]) -> HashSet<InstanceId> {
     held
 }
 
+/// Forgets which lane actors that were freed ran in.
+pub(crate) fn forget_actors(main: &Lua, freed: &[InstanceId]) {
+    let mut actors = host(main).lanes.actor_lane.borrow_mut();
+    if !actors.is_empty() {
+        for id in freed {
+            actors.remove(id);
+        }
+    }
+}
+
 /// Notes what was destroyed, for the lanes that are away.
 pub(crate) fn note_destroyed(main: &Lua, changes: &[Change]) {
     for slot in host(main).lanes.pool.borrow_mut().iter_mut() {

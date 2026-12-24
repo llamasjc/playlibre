@@ -305,6 +305,14 @@ impl Npcs {
         (finished, died)
     }
 
+    pub fn dead_len(&self) -> usize {
+        self.dead.len()
+    }
+
+    pub fn forget(&mut self, humanoid: InstanceId) {
+        self.dead.remove(&humanoid);
+    }
+
     /// Ends the walks of humanoids (whose roots `root_of` finds) that got
     /// there or ran out of time. Walks whose humanoid is gone end too.
     pub fn finish_walks(
