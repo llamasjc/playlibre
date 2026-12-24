@@ -1,0 +1,39 @@
+name: Retry release
+
+# GitHub cancels a job that waits too long for a Mac ("The job was not
+# acquired by Runner"), and a release missing its Mac or iPhone app isn't
+# published. This starts such jobs again, up to four times, while the
+# release they belong to is still the newest.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      NUMBER: ${{ github.event.workflow_run.run_number }}
+      WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+    steps:
+      - name: Start jobs that never got a machine again
+        run: |
+          newest=$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs?per_page=1" --jq '.workflow_runs[0].run_number')
+          if (( newest > NUMBER )); then echo "A newer release is under way."; exit 0; fi
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100")
+          # A job that ran and failed would fail again.
+          broken=$(jq -r '.jobs[] | select(.conclusion == "failure" and (.name | test("aarch64|server") | not)) | .name' <<< "$jobs")
+          if [[ -n "$broken" ]]; then echo "These failed by themselves, so there is no point: $broken"; exit 0; fi
+          waited=$(jq -r '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .name' <<< "$jobs")
+          if [[ -z "$waited" ]]; then echo "No job was left without a machine."; exit 0; fi
+          echo "Never got a machine: $waited"
+          gh run rerun "$RUN" --failed

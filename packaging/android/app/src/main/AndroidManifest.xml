@@ -29,10 +29,13 @@
         android:enableOnBackInvokedCallback="false"
         android:hasCode="true">
         <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+        <!-- configChanges names every change there is: Android remakes the
+             window for any left out (a new text size, a SIM card found), and
+             a game can't move to a new window. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|grammaticalGender|fontWeightAdjustment"
             android:screenOrientation="sensorLandscape"
             android:launchMode="singleTask">
             <meta-data android:name="android.app.lib_name" android:value="playlibre" />

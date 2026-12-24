@@ -94,8 +94,13 @@ push the tag again.
 The release is made as a draft, every file is put on it, and only then is it
 published, in one step. Until then the website's Download page, the app's
 download links and Hub servers keep using the release before it, so a
-half-finished release is never what anyone gets. If a build fails, nothing
-is published at all.
+half-finished release is never what anyone gets. If a build that everyone
+needs fails, nothing is published at all. The builds that may be missing are
+the ARM ones and the servers for communities.
+
+GitHub sometimes has no Mac free and cancels those builds before they begin.
+The **Retry release** workflow then starts them again, up to four times, as
+long as no newer Release run exists.
 
 ## The `playlibre` command
 
