@@ -203,6 +203,8 @@ pub(crate) fn build(app: &mut App) {
     if crate::aside::spare_core() {
         render.init_resource::<bevy::render::renderer::SubmitAside>();
     }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    app.init_resource::<bevy::render::renderer::HoldBack>();
 }
 
 #[cfg(test)]

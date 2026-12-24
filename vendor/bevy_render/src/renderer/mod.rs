@@ -1,5 +1,7 @@
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
+#[cfg(not(target_arch = "wasm32"))]
+mod backlog;
 mod render_context;
 mod render_device;
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,6 +13,8 @@ pub use render_context::{
     RenderContextState, ViewQuery,
 };
 pub use render_device::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backlog::HoldBack;
 #[cfg(not(target_arch = "wasm32"))]
 pub use submit::{RenderQueue, SubmitAside};
 
@@ -139,6 +143,11 @@ pub fn render_system(
     world.resource::<RenderDevice>().drop_unused_bind_groups();
 
     #[cfg(not(target_arch = "wasm32"))]
+    let drawn = {
+        let queue = world.resource::<RenderQueue>();
+        queue.backlog.draw(queue.take_held())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     if aside {
         let commands = world.resource_mut::<PendingCommandBuffers>().take();
         let mut pictures = Vec::new();
@@ -147,7 +156,7 @@ pub fn render_system(
         });
         world
             .resource::<RenderQueue>()
-            .submit_aside(commands, pictures);
+            .submit_aside(commands, pictures, drawn);
         return;
     }
 
@@ -170,6 +179,12 @@ pub fn render_system(
         crate::gpu_readback::submit_readback_commands(world, &mut encoder);
 
         render_queue.submit([encoder.finish()]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let queue = world.resource::<RenderQueue>();
+        queue.backlog.submitted(drawn, core::time::Duration::ZERO, queue);
     }
 
     {

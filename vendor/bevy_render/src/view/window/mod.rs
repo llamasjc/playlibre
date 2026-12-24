@@ -326,7 +326,10 @@ pub fn prepare_windows(
         let surface = &surface_data.surface;
         let asked = bevy_platform::time::Instant::now();
         let current = surface.get_current_texture();
-        crate::renderer::add_screen_wait(asked.elapsed());
+        let waited = asked.elapsed();
+        crate::renderer::add_screen_wait(waited);
+        #[cfg(not(target_arch = "wasm32"))]
+        surface_data.render_queue.add_held(waited);
         match current {
             wgpu::CurrentSurfaceTexture::Success(surface_texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
